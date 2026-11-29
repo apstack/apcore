@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0b1]
+
+### Added
+
+- Expose governed typed module handles and normalize typed inputs and results across calls and streams.
+- Share a `CallBudget` across a call tree. A running module can report progress and request input through callbacks on its `Context`.
+- Bind approval resumption, scoped discovery and schema lookup to the caller's authority.
+
+### Changed
+
+- The default package supports in-memory execution. Use `apcore.full` and install the `all` extra for the complete host assembly, or install the extension extras the application uses.
+- The built-in approval gate rejects approval-required calls without a handler and gates destructive calls by default. Review the policy and persisted approvals before upgrading.
+- Reuse an event loop per synchronous calling thread and bound nested execution workers.
+
 ## [1.0.0a1]
 
 ### Added

@@ -70,11 +70,27 @@ jobs:
       - name: Package the macro and its SDK
         shell: bash
         run: |
-          cargo package --locked -p apcore-macros
-          # Cargo resolves the normalized SDK manifest against crates.io.
-          # Provide the same macro locally while the candidate is unpublished.
-          cargo --config "patch.crates-io.apcore-macros.path='$PWD/apcore-macros'" \
-            package --locked -p apcore --all-features
+          # Package both workspace crates together to stage the macro in
+          # Cargo's temporary registry. Keep the published dependency and its
+          # checksum in the SDK archive's lockfile.
+          rustup toolchain install 1.100.0 --profile minimal
+          cargo +1.100.0 package --locked --all-features -p apcore -p apcore-macros
+          python3 - <<'PYTHON'
+          import hashlib
+          from pathlib import Path
+          import tarfile
+          import tomllib
+
+          sdk, = Path("target/package").glob("apcore-[0-9]*.crate")
+          macros, = Path("target/package").glob("apcore-macros-[0-9]*.crate")
+          with tarfile.open(sdk) as archive:
+              lockfile = archive.extractfile(f"{sdk.stem}/Cargo.lock")
+              assert lockfile is not None
+              lock = tomllib.loads(lockfile.read().decode("utf-8"))
+          macro, = (package for package in lock["package"] if package["name"] == "apcore-macros")
+          assert macro["source"] == "registry+https://github.com/rust-lang/crates.io-index"
+          assert macro["checksum"] == hashlib.sha256(macros.read_bytes()).hexdigest()
+          PYTHON
       - name: Run downstream examples against the packaged crate
         shell: bash
         env:

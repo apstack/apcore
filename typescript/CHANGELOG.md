@@ -7,9 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-beta.1]
+
 ### Added
 
 - Add portable observability, explicit runtime profiles, and instance-owned Node discovery, lifecycle, and system module assembly.
+- Define typed governed modules from Standard Schema and share a `CallBudget` across a call tree. Running modules can report progress and request input through callbacks on their `Context`.
+- Bind approval resumption, scoped discovery and schema lookup to the caller's authority.
 
 ### Changed
 
