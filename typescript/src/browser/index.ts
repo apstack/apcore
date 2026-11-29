@@ -170,6 +170,9 @@ export {
   jsonSchemaToTypeBox,
   contentHashAsync,
 } from '../schema/loader-pure.js';
+export { InputRequiredError, prepareInputResume } from '../durable-input.js';
+export type { InputResume } from '../durable-input.js';
+
 export { parseArtifactRef, readArtifact } from '../artifact.js';
 export type { ArtifactRef, ArtifactContent, ArtifactStore } from '../artifact.js';
 

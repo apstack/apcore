@@ -77,6 +77,7 @@ from apcore.lifecycle import (
 from apcore.registry.types import DependencyInfo, DiscoveredModule, ModuleDescriptor
 from apcore.events.emitter import EventSubscriber
 from apcore.executor import Executor
+from apcore.durable_input import InputResume, prepare_input_resume
 from apcore.utils.redaction import REDACTED_VALUE, redact_sensitive
 
 # Module types
@@ -148,6 +149,7 @@ from apcore.errors import (
     IdTooLongError,
     InternalError,
     InvalidInputError,
+    InputRequiredError,
     InvalidParentIdError,
     InvalidSegmentError,
     ModuleDisabledError,
@@ -631,6 +633,8 @@ __all__ = [
     "ExecutionStrategy",
     "Executor",
     "Identity",
+    "InputRequiredError",
+    "InputResume",
     "Middleware",
     "Module",
     "ModuleAnnotations",
@@ -655,6 +659,7 @@ __all__ = [
     "close",
     "module",
     "redact_sensitive",
+    "prepare_input_resume",
     "register",
     "stream",
     "to_strict_schema",

@@ -1,0 +1,789 @@
+{
+  "description": "Host-level durable input prepare and strict owner/deadline binding",
+  "test_cases": [
+    {
+      "id": "direct_fresh_resume",
+      "record": {
+        "request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "expires_at_ms": 2000,
+        "module_id": "delivery.confirm",
+        "module_version": "1.2.3",
+        "caller_id": null,
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice"
+        },
+        "arguments": {
+          "job": "job-1",
+          "options": {
+            "priority": true
+          }
+        }
+      },
+      "identity": {
+        "issuer": "fixture",
+        "type": "user",
+        "id": "alice",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": null,
+      "answer": "north",
+      "now_ms": 1999,
+      "expected": "ready",
+      "arguments": {
+        "job": "job-1",
+        "options": {
+          "priority": true
+        },
+        "input_request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "answer": "north"
+      }
+    },
+    {
+      "id": "answer_may_be_null",
+      "record": {
+        "request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "expires_at_ms": 2000,
+        "module_id": "delivery.confirm",
+        "module_version": "1.2.3",
+        "caller_id": null,
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice"
+        },
+        "arguments": {
+          "job": "job-1",
+          "options": {
+            "priority": true
+          }
+        }
+      },
+      "identity": {
+        "issuer": "fixture",
+        "type": "user",
+        "id": "alice",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": null,
+      "answer": null,
+      "now_ms": 1999,
+      "expected": "ready",
+      "arguments": {
+        "job": "job-1",
+        "options": {
+          "priority": true
+        },
+        "input_request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "answer": null
+      }
+    },
+    {
+      "id": "nested_answer",
+      "record": {
+        "request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "expires_at_ms": 2000,
+        "module_id": "delivery.confirm",
+        "module_version": "1.2.3",
+        "caller_id": null,
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice"
+        },
+        "arguments": {
+          "job": "job-1",
+          "options": {
+            "priority": true
+          }
+        }
+      },
+      "identity": {
+        "issuer": "fixture",
+        "type": "user",
+        "id": "alice",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": null,
+      "answer": {
+        "destination": [
+          "north",
+          1,
+          false
+        ]
+      },
+      "now_ms": 1999,
+      "expected": "ready",
+      "arguments": {
+        "job": "job-1",
+        "options": {
+          "priority": true
+        },
+        "input_request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "answer": {
+          "destination": [
+            "north",
+            1,
+            false
+          ]
+        }
+      }
+    },
+    {
+      "id": "fresh_roles_used",
+      "record": {
+        "request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "expires_at_ms": 2000,
+        "module_id": "delivery.confirm",
+        "module_version": "1.2.3",
+        "caller_id": null,
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice"
+        },
+        "arguments": {
+          "job": "job-1",
+          "options": {
+            "priority": true
+          }
+        }
+      },
+      "identity": {
+        "issuer": "fixture",
+        "type": "user",
+        "id": "alice",
+        "roles": []
+      },
+      "caller_id": null,
+      "answer": "north",
+      "now_ms": 1999,
+      "expected": "ready",
+      "arguments": {
+        "job": "job-1",
+        "options": {
+          "priority": true
+        },
+        "input_request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "answer": "north"
+      }
+    },
+    {
+      "id": "exact_expiry",
+      "record": {
+        "request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "expires_at_ms": 2000,
+        "module_id": "delivery.confirm",
+        "module_version": "1.2.3",
+        "caller_id": null,
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice"
+        },
+        "arguments": {
+          "job": "job-1",
+          "options": {
+            "priority": true
+          }
+        }
+      },
+      "identity": {
+        "issuer": "fixture",
+        "type": "user",
+        "id": "alice",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": null,
+      "answer": "north",
+      "now_ms": 2000,
+      "expected": "unavailable"
+    },
+    {
+      "id": "expired",
+      "record": {
+        "request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "expires_at_ms": 2000,
+        "module_id": "delivery.confirm",
+        "module_version": "1.2.3",
+        "caller_id": null,
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice"
+        },
+        "arguments": {
+          "job": "job-1",
+          "options": {
+            "priority": true
+          }
+        }
+      },
+      "identity": {
+        "issuer": "fixture",
+        "type": "user",
+        "id": "alice",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": null,
+      "answer": "north",
+      "now_ms": 2001,
+      "expected": "unavailable"
+    },
+    {
+      "id": "different_issuer",
+      "record": {
+        "request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "expires_at_ms": 2000,
+        "module_id": "delivery.confirm",
+        "module_version": "1.2.3",
+        "caller_id": null,
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice"
+        },
+        "arguments": {
+          "job": "job-1",
+          "options": {
+            "priority": true
+          }
+        }
+      },
+      "identity": {
+        "issuer": "different",
+        "type": "user",
+        "id": "alice",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": null,
+      "answer": "north",
+      "now_ms": 1999,
+      "expected": "unavailable"
+    },
+    {
+      "id": "different_subject",
+      "record": {
+        "request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "expires_at_ms": 2000,
+        "module_id": "delivery.confirm",
+        "module_version": "1.2.3",
+        "caller_id": null,
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice"
+        },
+        "arguments": {
+          "job": "job-1",
+          "options": {
+            "priority": true
+          }
+        }
+      },
+      "identity": {
+        "issuer": "fixture",
+        "type": "user",
+        "id": "bob",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": null,
+      "answer": "north",
+      "now_ms": 1999,
+      "expected": "unavailable"
+    },
+    {
+      "id": "different_type",
+      "record": {
+        "request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "expires_at_ms": 2000,
+        "module_id": "delivery.confirm",
+        "module_version": "1.2.3",
+        "caller_id": null,
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice"
+        },
+        "arguments": {
+          "job": "job-1",
+          "options": {
+            "priority": true
+          }
+        }
+      },
+      "identity": {
+        "issuer": "fixture",
+        "type": "agent",
+        "id": "alice",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": null,
+      "answer": "north",
+      "now_ms": 1999,
+      "expected": "unavailable"
+    },
+    {
+      "id": "missing_issuer",
+      "record": {
+        "request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "expires_at_ms": 2000,
+        "module_id": "delivery.confirm",
+        "module_version": "1.2.3",
+        "caller_id": null,
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice"
+        },
+        "arguments": {
+          "job": "job-1",
+          "options": {
+            "priority": true
+          }
+        }
+      },
+      "identity": {
+        "type": "user",
+        "id": "alice",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": null,
+      "answer": "north",
+      "now_ms": 1999,
+      "expected": "unavailable"
+    },
+    {
+      "id": "different_caller",
+      "record": {
+        "request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "expires_at_ms": 2000,
+        "module_id": "delivery.confirm",
+        "module_version": "1.2.3",
+        "caller_id": null,
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice"
+        },
+        "arguments": {
+          "job": "job-1",
+          "options": {
+            "priority": true
+          }
+        }
+      },
+      "identity": {
+        "issuer": "fixture",
+        "type": "user",
+        "id": "alice",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": "worker.dispatch",
+      "answer": "north",
+      "now_ms": 1999,
+      "expected": "unavailable"
+    },
+    {
+      "id": "scoped_caller",
+      "record": {
+        "request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "expires_at_ms": 2000,
+        "module_id": "delivery.confirm",
+        "module_version": "1.2.3",
+        "caller_id": "worker.dispatch",
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice"
+        },
+        "arguments": {
+          "job": "job-1",
+          "options": {
+            "priority": true
+          }
+        }
+      },
+      "identity": {
+        "issuer": "fixture",
+        "type": "user",
+        "id": "alice",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": "worker.dispatch",
+      "answer": "north",
+      "now_ms": 1999,
+      "expected": "ready",
+      "arguments": {
+        "job": "job-1",
+        "options": {
+          "priority": true
+        },
+        "input_request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "answer": "north"
+      }
+    },
+    {
+      "id": "absent_record",
+      "record": null,
+      "identity": {
+        "issuer": "fixture",
+        "type": "user",
+        "id": "alice",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": null,
+      "answer": "north",
+      "now_ms": 1999,
+      "expected": "unavailable"
+    },
+    {
+      "id": "wrong_request_shape",
+      "record": {
+        "request_id": "missing",
+        "expires_at_ms": 2000,
+        "module_id": "delivery.confirm",
+        "module_version": "1.2.3",
+        "caller_id": null,
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice"
+        },
+        "arguments": {
+          "job": "job-1",
+          "options": {
+            "priority": true
+          }
+        }
+      },
+      "identity": {
+        "issuer": "fixture",
+        "type": "user",
+        "id": "alice",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": null,
+      "answer": "north",
+      "now_ms": 1999,
+      "expected": "unavailable"
+    },
+    {
+      "id": "nonpositive_expiry",
+      "record": {
+        "request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "expires_at_ms": 0,
+        "module_id": "delivery.confirm",
+        "module_version": "1.2.3",
+        "caller_id": null,
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice"
+        },
+        "arguments": {
+          "job": "job-1",
+          "options": {
+            "priority": true
+          }
+        }
+      },
+      "identity": {
+        "issuer": "fixture",
+        "type": "user",
+        "id": "alice",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": null,
+      "answer": "north",
+      "now_ms": 1999,
+      "expected": "unavailable"
+    },
+    {
+      "id": "missing_version",
+      "record": {
+        "request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "expires_at_ms": 2000,
+        "module_id": "delivery.confirm",
+        "module_version": "",
+        "caller_id": null,
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice"
+        },
+        "arguments": {
+          "job": "job-1",
+          "options": {
+            "priority": true
+          }
+        }
+      },
+      "identity": {
+        "issuer": "fixture",
+        "type": "user",
+        "id": "alice",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": null,
+      "answer": "north",
+      "now_ms": 1999,
+      "expected": "unavailable"
+    },
+    {
+      "id": "unexpected_record_key",
+      "record": {
+        "request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "expires_at_ms": 2000,
+        "module_id": "delivery.confirm",
+        "module_version": "1.2.3",
+        "caller_id": null,
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice"
+        },
+        "arguments": {
+          "job": "job-1",
+          "options": {
+            "priority": true
+          }
+        },
+        "private": "extra"
+      },
+      "identity": {
+        "issuer": "fixture",
+        "type": "user",
+        "id": "alice",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": null,
+      "answer": "north",
+      "now_ms": 1999,
+      "expected": "unavailable"
+    },
+    {
+      "id": "unexpected_owner_key",
+      "record": {
+        "request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "expires_at_ms": 2000,
+        "module_id": "delivery.confirm",
+        "module_version": "1.2.3",
+        "caller_id": null,
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice",
+          "extra": "field"
+        },
+        "arguments": {
+          "job": "job-1",
+          "options": {
+            "priority": true
+          }
+        }
+      },
+      "identity": {
+        "issuer": "fixture",
+        "type": "user",
+        "id": "alice",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": null,
+      "answer": "north",
+      "now_ms": 1999,
+      "expected": "unavailable"
+    },
+    {
+      "id": "approval_token_in_business_args",
+      "record": {
+        "request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "expires_at_ms": 2000,
+        "module_id": "delivery.confirm",
+        "module_version": "1.2.3",
+        "caller_id": null,
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice"
+        },
+        "arguments": {
+          "_approval_token": "value"
+        }
+      },
+      "identity": {
+        "issuer": "fixture",
+        "type": "user",
+        "id": "alice",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": null,
+      "answer": "north",
+      "now_ms": 1999,
+      "expected": "unavailable"
+    },
+    {
+      "id": "answer_in_business_args",
+      "record": {
+        "request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "expires_at_ms": 2000,
+        "module_id": "delivery.confirm",
+        "module_version": "1.2.3",
+        "caller_id": null,
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice"
+        },
+        "arguments": {
+          "answer": "north"
+        }
+      },
+      "identity": {
+        "issuer": "fixture",
+        "type": "user",
+        "id": "alice",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": null,
+      "answer": "north",
+      "now_ms": 1999,
+      "expected": "unavailable"
+    },
+    {
+      "id": "request_in_business_args",
+      "record": {
+        "request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "expires_at_ms": 2000,
+        "module_id": "delivery.confirm",
+        "module_version": "1.2.3",
+        "caller_id": null,
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice"
+        },
+        "arguments": {
+          "input_request_id": "existing"
+        }
+      },
+      "identity": {
+        "issuer": "fixture",
+        "type": "user",
+        "id": "alice",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": null,
+      "answer": "north",
+      "now_ms": 1999,
+      "expected": "unavailable"
+    },
+    {
+      "id": "unsafe_clock",
+      "record": {
+        "request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "expires_at_ms": 2000,
+        "module_id": "delivery.confirm",
+        "module_version": "1.2.3",
+        "caller_id": null,
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice"
+        },
+        "arguments": {
+          "job": "job-1",
+          "options": {
+            "priority": true
+          }
+        }
+      },
+      "identity": {
+        "issuer": "fixture",
+        "type": "user",
+        "id": "alice",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": null,
+      "answer": "north",
+      "now_ms": -1,
+      "expected": "invalid"
+    },
+    {
+      "id": "unsafe_number_answer",
+      "record": {
+        "request_id": "9b0b9d7134364bd4a37e55a137f094c3",
+        "expires_at_ms": 2000,
+        "module_id": "delivery.confirm",
+        "module_version": "1.2.3",
+        "caller_id": null,
+        "owner": {
+          "issuer": "fixture",
+          "type": "user",
+          "id": "alice"
+        },
+        "arguments": {
+          "job": "job-1",
+          "options": {
+            "priority": true
+          }
+        }
+      },
+      "identity": {
+        "issuer": "fixture",
+        "type": "user",
+        "id": "alice",
+        "roles": [
+          "dispatcher"
+        ]
+      },
+      "caller_id": null,
+      "answer": 9007199254740992,
+      "now_ms": 1999,
+      "expected": "invalid"
+    }
+  ]
+}

@@ -48,6 +48,8 @@ mod core_executor_spec;
 mod decorator_bindings_spec;
 #[path = "deep_chain_v150_spec.rs"]
 mod deep_chain_v150_spec;
+#[path = "durable_input_spec.rs"]
+mod durable_input_spec;
 #[path = "error_formatter_registry.rs"]
 mod error_formatter_registry;
 #[path = "error_system_spec.rs"]

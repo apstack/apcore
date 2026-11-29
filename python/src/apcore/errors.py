@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import threading
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
 __all__ = [
     "ModuleError",
@@ -44,6 +44,7 @@ __all__ = [
     "CircularCallError",
     "CallFrequencyExceededError",
     "InvalidInputError",
+    "InputRequiredError",
     "InvalidParentIdError",
     "ContextBindingError",
     "FuncMissingTypeHintError",
@@ -769,6 +770,31 @@ class InvalidInputError(ModuleError):
             "input.",
         )
         super().__init__(code=code, message=message, **kwargs)
+
+
+def _valid_input_request_id(value: object) -> TypeGuard[str]:
+    return type(value) is str and len(value) == 32 and all(char in "0123456789abcdef" for char in value)
+
+
+def _valid_input_milliseconds(value: object, *, minimum: int = 1) -> TypeGuard[int]:
+    return type(value) is int and minimum <= value <= (1 << 53) - 1
+
+
+class InputRequiredError(ModuleError):
+    """An application persisted a request for input before admitting a call."""
+
+    _default_retryable: bool | None = False
+
+    def __init__(self, request_id: str, expires_at_ms: int) -> None:
+        if not _valid_input_request_id(request_id) or not _valid_input_milliseconds(expires_at_ms):
+            raise InvalidInputError("Invalid input request metadata")
+        super().__init__(
+            code="INPUT_REQUIRED",
+            message="Additional input is required",
+            details={"request_id": request_id, "expires_at_ms": expires_at_ms},
+        )
+        self.request_id = request_id
+        self.expires_at_ms = expires_at_ms
 
 
 class InvalidParentIdError(ModuleError, ValueError):

@@ -27,6 +27,7 @@ pub mod context;
 pub mod context_key;
 pub mod context_keys;
 pub mod decorator;
+pub mod durable_input;
 pub mod error_formatter;
 pub mod errors;
 pub mod events;
@@ -109,6 +110,7 @@ pub use context_keys::{
     TRACING_SPANS,
 };
 pub use decorator::FunctionModule;
+pub use durable_input::{prepare_input_resume, InputRequiredError, InputResume};
 pub use error_formatter::{ErrorFormatter, ErrorFormatterRegistry};
 pub use errors::{
     ErrorCode, ErrorCodeRegistry, ModuleError, VersionIncompatibleError,
