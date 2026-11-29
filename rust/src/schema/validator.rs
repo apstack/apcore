@@ -300,7 +300,9 @@ impl SchemaValidator {
 /// meaningful while normalisation 2 removes the only cross-draft divergence
 /// apcore cares about.
 pub(crate) fn build_validator(schema: &Value) -> Result<Validator, String> {
-    let normalised = strip_nested_schema(schema, true);
+    let mut normalised = schema.clone();
+    let artifact_profile = super::artifact_reference::lower_artifact_references(&mut normalised)?;
+    strip_nested_schema(&mut normalised, true);
     jsonschema::options()
         // SchemaLoader owns the only filesystem-reference boundary. A host
         // enabling jsonschema's default Cargo features cannot add I/O here.
@@ -308,7 +310,13 @@ pub(crate) fn build_validator(schema: &Value) -> Result<Validator, String> {
         .with_keyword("multipleOf", DecimalMultipleOf::compile)
         .should_validate_formats(false)
         .build(&normalised)
-        .map_err(|e| e.to_string())
+        .map_err(|e| {
+            if artifact_profile {
+                e.masked().to_string()
+            } else {
+                e.to_string()
+            }
+        })
 }
 
 struct DecimalNumber {
@@ -434,30 +442,27 @@ impl Retrieve for LocalSchemaOnly {
     }
 }
 
-/// Deep-copy `value`, removing every nested `"$schema": "<uri>"` entry.
+/// Remove nested `"$schema": "<uri>"` entries from the validation-only tree.
 ///
 /// `top` marks the root object, whose declaration is preserved so the document's
 /// own draft is still detected. Non-string `$schema` values are kept: they can
 /// only be a property *named* `$schema`, never a meta-schema declaration.
-fn strip_nested_schema(value: &Value, top: bool) -> Value {
+fn strip_nested_schema(value: &mut Value, top: bool) {
     match value {
         Value::Object(map) => {
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (key, child) in map {
-                if key == "$schema" && !top && child.is_string() {
-                    continue;
-                }
-                out.insert(key.clone(), strip_nested_schema(child, false));
+            if !top && map.get("$schema").is_some_and(Value::is_string) {
+                map.remove("$schema");
             }
-            Value::Object(out)
+            for child in map.values_mut() {
+                strip_nested_schema(child, false);
+            }
         }
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| strip_nested_schema(item, false))
-                .collect(),
-        ),
-        other => other.clone(),
+        Value::Array(items) => {
+            for item in items {
+                strip_nested_schema(item, false);
+            }
+        }
+        _ => {}
     }
 }
 

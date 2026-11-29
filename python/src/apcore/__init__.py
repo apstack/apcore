@@ -21,6 +21,7 @@ from apcore.approval import (
     CallbackApprovalHandler,
     ScopedApprovalHandler,
 )
+from apcore.artifacts import ArtifactContent, ArtifactRef, ArtifactStore, read_artifact
 from apcore.cancel import CancelToken, ExecutionCancelledError
 from apcore.call_budget import CallBudget, CallBudgetSnapshot
 from apcore.capabilities import AccessHint, CallableDefinition, CapabilityPage, CapabilitySearchProvider, ModuleSummary
@@ -601,8 +602,12 @@ __all__ = [
     "ApprovalPendingError",
     "ApprovalRequest",
     "ApprovalResult",
+    "ArtifactContent",
+    "ArtifactRef",
+    "ArtifactStore",
     "AutoApproveHandler",
     "BoundModule",
+    "read_artifact",
     "CallBudget",
     "CallBudgetExceededError",
     "CallBudgetSnapshot",

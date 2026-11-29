@@ -14,6 +14,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod acl;
 pub mod acl_handlers;
 pub mod approval;
+pub mod artifacts;
 pub mod async_task;
 pub mod bindings;
 pub mod builtin_steps;
@@ -61,6 +62,10 @@ pub use apcore_macros::module;
 pub use approval::{
     AlwaysDenyHandler, ApprovalHandler, ApprovalRequest, ApprovalResult, AutoApproveHandler,
     CallbackApprovalHandler,
+};
+pub use artifacts::{
+    read_artifact, ArtifactContent, ArtifactRef, ArtifactStore, DEFAULT_ARTIFACT_READ_LIMIT,
+    MAX_ARTIFACT_BYTES,
 };
 pub use capability::{
     AccessHint, CallableDefinition, CapabilityPage, CapabilityQuery, CapabilitySearchProvider,

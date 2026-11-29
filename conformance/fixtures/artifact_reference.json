@@ -1,0 +1,542 @@
+{
+  "description": "Opt-in 2020-12 artifact references and media/size assertions",
+  "test_cases": [
+    {
+      "id": "bounded_reference",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "payload": {
+            "x-media-types": [
+              "application/json"
+            ],
+            "x-max-bytes": 7
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      },
+      "data": {
+        "payload": {
+          "id": "id_0",
+          "media_type": "application/json",
+          "size_bytes": 7
+        }
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "zero_bytes",
+      "schema": {
+        "x-artifact-ref": true
+      },
+      "data": {
+        "id": "id_0",
+        "media_type": "application/json",
+        "size_bytes": 0
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "unsafe_id",
+      "schema": {
+        "x-artifact-ref": true
+      },
+      "data": {
+        "id": "https://host.test/asset",
+        "media_type": "application/json",
+        "size_bytes": 7
+      },
+      "expected": "invalid_instance"
+    },
+    {
+      "id": "newline_in_id",
+      "schema": {
+        "x-artifact-ref": true
+      },
+      "data": {
+        "id": "id_0\n",
+        "media_type": "application/json",
+        "size_bytes": 7
+      },
+      "expected": "invalid_instance"
+    },
+    {
+      "id": "media_parameter",
+      "schema": {
+        "x-artifact-ref": true
+      },
+      "data": {
+        "id": "id_0",
+        "media_type": "text/plain;charset=utf-8",
+        "size_bytes": 7
+      },
+      "expected": "invalid_instance"
+    },
+    {
+      "id": "media_lowercase",
+      "schema": {
+        "x-artifact-ref": true
+      },
+      "data": {
+        "id": "id_0",
+        "media_type": "Text/plain",
+        "size_bytes": 7
+      },
+      "expected": "invalid_instance"
+    },
+    {
+      "id": "media_wildcard",
+      "schema": {
+        "x-artifact-ref": true
+      },
+      "data": {
+        "id": "id_0",
+        "media_type": "text/*",
+        "size_bytes": 7
+      },
+      "expected": "invalid_instance"
+    },
+    {
+      "id": "size_bool",
+      "schema": {
+        "x-artifact-ref": true
+      },
+      "data": {
+        "id": "id_0",
+        "media_type": "application/json",
+        "size_bytes": true
+      },
+      "expected": "invalid_instance"
+    },
+    {
+      "id": "size_fraction",
+      "schema": {
+        "x-artifact-ref": true
+      },
+      "data": {
+        "id": "id_0",
+        "media_type": "application/json",
+        "size_bytes": 1.5
+      },
+      "expected": "invalid_instance"
+    },
+    {
+      "id": "size_safe_limit",
+      "schema": {
+        "x-artifact-ref": true
+      },
+      "data": {
+        "id": "id_0",
+        "media_type": "application/json",
+        "size_bytes": 9007199254740991
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "size_outside_safe_limit",
+      "schema": {
+        "x-artifact-ref": true
+      },
+      "data": {
+        "id": "id_0",
+        "media_type": "application/json",
+        "size_bytes": 9007199254740992
+      },
+      "expected": "invalid_instance"
+    },
+    {
+      "id": "unexpected_location",
+      "schema": {
+        "x-artifact-ref": true
+      },
+      "data": {
+        "id": "id_0",
+        "media_type": "application/json",
+        "size_bytes": 7,
+        "url": "https://host.test/"
+      },
+      "expected": "invalid_instance"
+    },
+    {
+      "id": "over_bound",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "payload": {
+            "x-media-types": [
+              "application/json"
+            ],
+            "x-max-bytes": 7
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      },
+      "data": {
+        "payload": {
+          "id": "id_0",
+          "media_type": "application/json",
+          "size_bytes": 8
+        }
+      },
+      "expected": "invalid_instance"
+    },
+    {
+      "id": "wrong_type",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "payload": {
+            "x-media-types": [
+              "application/json"
+            ],
+            "x-max-bytes": 7
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      },
+      "data": {
+        "payload": {
+          "id": "id_0",
+          "media_type": "text/plain",
+          "size_bytes": 7
+        }
+      },
+      "expected": "invalid_instance"
+    },
+    {
+      "id": "optional_missing",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "payload": {
+            "x-media-types": [
+              "application/json"
+            ],
+            "x-max-bytes": 7
+          }
+        }
+      },
+      "data": {},
+      "expected": "valid"
+    },
+    {
+      "id": "homogeneous_items",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "payload": {
+            "type": "array",
+            "items": {
+              "x-artifact-ref": true
+            }
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      },
+      "data": {
+        "payload": [
+          {
+            "id": "id_0",
+            "media_type": "application/json",
+            "size_bytes": 7
+          },
+          {
+            "id": "id_0",
+            "media_type": "application/json",
+            "size_bytes": 7
+          }
+        ]
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "homogeneous_items_invalid",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "payload": {
+            "type": "array",
+            "items": {
+              "x-artifact-ref": true
+            }
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      },
+      "data": {
+        "payload": [
+          {
+            "id": "id_0",
+            "media_type": "application/json",
+            "size_bytes": 7
+          },
+          {
+            "id": "..",
+            "media_type": "application/json",
+            "size_bytes": 7
+          }
+        ]
+      },
+      "expected": "invalid_instance"
+    },
+    {
+      "id": "local_definition_and_sibling",
+      "schema": {
+        "type": "object",
+        "$defs": {
+          "media": {
+            "x-artifact-ref": true
+          }
+        },
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/media",
+            "x-max-bytes": 7
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      },
+      "data": {
+        "payload": {
+          "id": "id_0",
+          "media_type": "application/json",
+          "size_bytes": 7
+        }
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "local_definition_sibling_rejected",
+      "schema": {
+        "type": "object",
+        "$defs": {
+          "media": {
+            "x-artifact-ref": true
+          }
+        },
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/media",
+            "x-max-bytes": 7
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      },
+      "data": {
+        "payload": {
+          "id": "id_0",
+          "media_type": "application/json",
+          "size_bytes": 8
+        }
+      },
+      "expected": "invalid_instance"
+    },
+    {
+      "id": "nullable_branched",
+      "schema": {
+        "anyOf": [
+          {
+            "type": "null"
+          },
+          {
+            "x-artifact-ref": true
+          }
+        ]
+      },
+      "data": null,
+      "expected": "valid"
+    },
+    {
+      "id": "tagged_null",
+      "schema": {
+        "x-artifact-ref": true
+      },
+      "data": null,
+      "expected": "invalid_instance"
+    },
+    {
+      "id": "bad_tag",
+      "schema": {
+        "x-artifact-ref": false
+      },
+      "data": {
+        "id": "id_0",
+        "media_type": "application/json",
+        "size_bytes": 7
+      },
+      "expected": "invalid_schema"
+    },
+    {
+      "id": "bad_bound",
+      "schema": {
+        "x-max-bytes": true
+      },
+      "data": {
+        "id": "id_0",
+        "media_type": "application/json",
+        "size_bytes": 7
+      },
+      "expected": "invalid_schema"
+    },
+    {
+      "id": "empty_media_list",
+      "schema": {
+        "x-media-types": []
+      },
+      "data": {
+        "id": "id_0",
+        "media_type": "application/json",
+        "size_bytes": 7
+      },
+      "expected": "invalid_schema"
+    },
+    {
+      "id": "wildcard_declaration",
+      "schema": {
+        "x-media-types": [
+          "image/*"
+        ]
+      },
+      "data": {
+        "id": "id_0",
+        "media_type": "application/json",
+        "size_bytes": 7
+      },
+      "expected": "invalid_schema"
+    },
+    {
+      "id": "duplicate_declaration",
+      "schema": {
+        "x-media-types": [
+          "image/png",
+          "image/png"
+        ]
+      },
+      "data": {
+        "id": "id_0",
+        "media_type": "application/json",
+        "size_bytes": 7
+      },
+      "expected": "invalid_schema"
+    },
+    {
+      "id": "invalid_unused_definition",
+      "schema": {
+        "type": "object",
+        "$defs": {
+          "unused": {
+            "x-max-bytes": -1
+          }
+        }
+      },
+      "data": {},
+      "expected": "invalid_schema"
+    },
+    {
+      "id": "tagged_legacy_dialect",
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "x-artifact-ref": true
+      },
+      "data": {
+        "id": "id_0",
+        "media_type": "application/json",
+        "size_bytes": 7
+      },
+      "expected": "invalid_schema"
+    },
+    {
+      "id": "annotation_like_instance_values",
+      "schema": {
+        "type": "object",
+        "examples": [
+          {
+            "x-max-bytes": -1
+          }
+        ]
+      },
+      "data": {
+        "x-artifact-ref": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "unannotated_string",
+      "schema": {
+        "type": "string"
+      },
+      "data": "opaque-a2a-id",
+      "expected": "valid"
+    },
+    {
+      "id": "nested_tagged_legacy_dialect",
+      "schema": {
+        "type": "object",
+        "$defs": {
+          "legacy": {
+            "$id": "https://example.test/legacy-artifact",
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "x-artifact-ref": true
+          }
+        }
+      },
+      "data": {},
+      "expected": "invalid_schema"
+    },
+    {
+      "id": "draft_2020_uri_fragment",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema#",
+        "x-artifact-ref": true
+      },
+      "data": {
+        "id": "id_0",
+        "media_type": "application/json",
+        "size_bytes": 7
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "tag_under_legacy_ancestor",
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "new": {
+            "$id": "https://example.test/new",
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "x-artifact-ref": true
+          }
+        }
+      },
+      "data": {},
+      "expected": "invalid_schema"
+    },
+    {
+      "id": "invalid_empty_all_of",
+      "schema": {
+        "allOf": [],
+        "x-artifact-ref": true
+      },
+      "data": {
+        "id": "id_0",
+        "media_type": "application/json",
+        "size_bytes": 7
+      },
+      "expected": "invalid_schema"
+    }
+  ]
+}

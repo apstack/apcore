@@ -26,6 +26,8 @@ mod acl_system_spec;
 mod apcore_client_spec;
 #[path = "approval_system_spec.rs"]
 mod approval_system_spec;
+#[path = "artifact_reference_spec.rs"]
+mod artifact_reference_spec;
 #[path = "async_tasks_spec.rs"]
 mod async_tasks_spec;
 #[path = "call_chain_guard_spec.rs"]

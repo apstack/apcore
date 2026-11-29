@@ -170,6 +170,9 @@ export {
   jsonSchemaToTypeBox,
   contentHashAsync,
 } from '../schema/loader-pure.js';
+export { parseArtifactRef, readArtifact } from '../artifact.js';
+export type { ArtifactRef, ArtifactContent, ArtifactStore } from '../artifact.js';
+
 export { SchemaValidator } from '../schema/validator.js';
 export { SchemaStrategy, ExportProfile } from '../schema/types.js';
 export type {

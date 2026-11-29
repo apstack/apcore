@@ -21,8 +21,11 @@ import {
   type RedactionReferenceContext,
 } from '../utils/redaction-references.js';
 import { KEYWORD_MARKER } from './constants.js';
+import { lowerArtifactReferences } from './artifact-reference.js';
 
 const sourceSchemas = new WeakMap<TSchema, Record<string, unknown>>();
+const artifactValidationSchemas = new WeakMap<TSchema, TSchema>();
+const artifactValidation = new WeakSet<TSchema>();
 const referenceContexts = new WeakMap<Record<string, unknown>, RedactionReferenceContext>();
 
 /** @internal Return the original schema document for schema-aware capture. */
@@ -71,9 +74,36 @@ export function jsonSchemaToTypeBox(
   schema: Record<string, unknown>,
   root?: Record<string, unknown>,
 ): TSchema {
-  const converted = _convert(schema, root ?? schema);
+  const document = root ?? schema;
+  const lowered = lowerArtifactReferences(schema, document);
+  const converted = _convert(schema, document);
   sourceSchemas.set(converted, schema);
+  if (lowered.schema !== schema || lowered.root !== document) {
+    artifactValidationSchemas.set(converted, _compileArtifactValidation(lowered));
+  }
   return converted;
+}
+
+/** @internal Compile opted-in assertions without modifying the exported declaration. */
+export function withArtifactReferences(schema: TSchema): TSchema {
+  const validated = artifactValidationSchemas.get(schema);
+  if (validated !== undefined) return validated;
+  if (sourceSchemas.has(schema)) return schema;
+  const source = sourceSchemaFor(schema);
+  const lowered = lowerArtifactReferences(source);
+  return lowered.schema === source ? schema : _compileArtifactValidation(lowered);
+}
+
+/** @internal Artifact validation avoids diagnostics derived from runtime data. */
+export function isArtifactValidationSchema(schema: TSchema): boolean {
+  return artifactValidation.has(schema);
+}
+
+function _compileArtifactValidation(lowered: ReturnType<typeof lowerArtifactReferences>): TSchema {
+  const compiled = _convert(lowered.schema, lowered.root);
+  sourceSchemas.set(compiled, lowered.schema);
+  artifactValidation.add(compiled);
+  return compiled;
 }
 
 function _convert(schema: Record<string, unknown> | boolean, root: Record<string, unknown>): TSchema {
@@ -524,7 +554,7 @@ function _checkRef(
   }
   let converted = byRoot.get(root);
   if (converted === undefined) {
-    converted = jsonSchemaToTypeBox(target, root);
+    converted = _convert(target, root);
     byRoot.set(root, converted);
   }
   return Value.Check(converted, value);

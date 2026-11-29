@@ -1,6 +1,7 @@
 // APCore Protocol — Schema module
 // Spec reference: Schema loading, validation, export, and reference resolution
 
+mod artifact_reference;
 pub mod exporter;
 pub mod hardening;
 #[cfg(feature = "config")]

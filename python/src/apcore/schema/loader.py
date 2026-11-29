@@ -17,13 +17,15 @@ from pydantic.fields import FieldInfo
 from pydantic.functional_validators import AfterValidator, BeforeValidator
 from pydantic_core import PydanticCustomError, PydanticUndefined
 from referencing import Registry, Resource
+from referencing.exceptions import Unresolvable
 from referencing.jsonschema import DRAFT202012
 
 from apcore.config import Config
 from apcore.errors import SchemaNotFoundError, SchemaParseError
+from apcore.schema._artifact_assertions import lower_artifact_assertions
 from apcore.schema.hardening import _Draft202012DecimalValidator, _inherit_decimal_dialect, content_hash
 from apcore.schema.ref_resolver import RefResolver
-from apcore.schema.types import ResolvedSchema, SchemaDefinition, SchemaStrategy
+from apcore.schema.types import ResolvedSchema, SchemaDefinition, SchemaStrategy, _validation_failure_message
 from apcore.version import _negotiate_document_version
 
 __all__ = ["SchemaLoader"]
@@ -327,14 +329,14 @@ def _scalar_annotation(type_name: str) -> Any:
     return base
 
 
-def _to_jsonable(value: Any) -> Any:
+def _to_jsonable(value: Any, *, by_alias: bool = False) -> Any:
     """Convert a validated Pydantic value back to plain JSON data for a jsonschema check."""
     if isinstance(value, BaseModel):
-        return value.model_dump(mode="json")
+        return value.model_dump(mode="json", by_alias=True) if by_alias else value.model_dump(mode="json")
     if isinstance(value, dict):
-        return {k: _to_jsonable(v) for k, v in value.items()}
+        return {k: _to_jsonable(v, by_alias=by_alias) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_to_jsonable(v) for v in value]
+        return [_to_jsonable(v, by_alias=by_alias) for v in value]
     return value
 
 
@@ -343,6 +345,7 @@ def _make_schema_assertion(
     *,
     plain_data: bool = False,
     registry: Registry | None = None,
+    artifact: bool = False,
 ) -> Callable[[Any], Any]:
     """Build an AfterValidator asserting *sub_schema* on an already-typed value.
 
@@ -370,14 +373,21 @@ def _make_schema_assertion(
 
     def assert_sub_schema(value: Any) -> Any:
         data = value if plain_data else _to_jsonable(value)
-        for error in validator.iter_errors(data):
+        try:
+            error = next(validator.iter_errors(data), None)
+        except Unresolvable:
+            if not artifact:
+                raise
+            raise SchemaParseError("Unable to resolve a schema reference in the artifact declaration") from None
+        if error is not None:
             # `validator` is the failing keyword name (`enum`, `const`, `not`, …).
             # Passing it through as the error type keeps the reported `constraint`
             # specific instead of collapsing every combinator to "value".
+            keyword = str(error.validator or "value")
             raise PydanticCustomError(
-                cast(Any, str(error.validator or "value")),
-                error.message,
-                {"expected": error.validator_value},
+                cast(Any, keyword),
+                _validation_failure_message(keyword) if artifact else error.message,
+                None if artifact else {"expected": error.validator_value},
             )
         return value
 
@@ -395,11 +405,22 @@ class _SourceSchemaModel(BaseModel):
         return deepcopy(cls.__apcore_source_schema__)
 
 
-def _generate_source_model(schema: dict[str, Any], model_name: str) -> type[BaseModel]:
+class _ArtifactSourceSchemaModel(_SourceSchemaModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+
+def _generate_source_model(
+    schema: dict[str, Any], model_name: str, *, lowered_artifacts: dict[str, Any] | None = None
+) -> type[BaseModel]:
     # Binding payloads already use JSON values. The original contract can
     # validate directly, without narrowing a type or transforming values in
     # a generated annotation. Expose declared fields for native introspection.
-    validate = _as_model_before_validator(_make_schema_assertion(schema, plain_data=True))
+    artifact = lowered_artifacts is not None
+    validate = _as_model_before_validator(
+        _make_schema_assertion(
+            schema if lowered_artifacts is None else lowered_artifacts, plain_data=True, artifact=artifact
+        )
+    )
     required = set(schema.get("required", ()))
     fields: dict[str, Any] = {
         name: (Any, ... if name in required else None)
@@ -408,12 +429,14 @@ def _generate_source_model(schema: dict[str, Any], model_name: str) -> type[Base
     }
     model = create_model(  # type: ignore[call-overload]
         model_name,
-        __base__=_SourceSchemaModel,
+        __base__=_ArtifactSourceSchemaModel if artifact else _SourceSchemaModel,
         __validators__={"_apcore_source_contract": validate},
         **fields,
     )
     model.__apcore_source_schema__ = schema  # type: ignore[attr-defined]
     model.__apcore_has_assertions__ = True  # type: ignore[attr-defined]
+    if artifact:
+        model.__apcore_artifact_validation_schema__ = lowered_artifacts  # type: ignore[attr-defined]
     return model
 
 
@@ -656,8 +679,9 @@ class SchemaLoader:
         down unchanged through every nested model, so a ``$ref`` buried in
         ``properties`` still finds ``$defs`` at the top of the document.
         """
-        if validate_source:
-            return _generate_source_model(json_schema, model_name)
+        lowered = lower_artifact_assertions(json_schema) if root is None or validate_source else None
+        if validate_source or lowered is not None:
+            return _generate_source_model(json_schema, model_name, lowered_artifacts=lowered)
         if root is None:
             root = json_schema
         properties = json_schema.get("properties", {})
