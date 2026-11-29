@@ -6,20 +6,23 @@ documents in English and keep them in version control. Each active feature plan 
 `.claude/rules/planning.md`). Remove a feature's planning directory once it has shipped.
 Record lasting specifications, changes, and decisions in the spec, CHANGELOG, and decision records.
 
-## Active implementation plans
+## Implementation and verification records
 
-| Plan | Scope | Progress |
-|---|---|---|
-| [Module lifecycle](module-lifecycle/overview.md) | Owned shutdown, detailed removal, and managed reload in Python, TypeScript, and Rust | [Phases A and B complete](module-lifecycle/state.json) |
-| [APCore project review remediation](apcore-project-review-2026-11-26/overview.md) | Findings 1–8 and 26 across the runtime, wire contracts, observability, and conformance | [9 of 9 complete](apcore-project-review-2026-11-26/state.json) |
-| [Post-validation policy](post-validation-policy/overview.md) | Argument-value policy and approval binding across Core SDKs and MCP | [Local implementation and verification complete](post-validation-policy/state.json) |
-| [Typed module declarations](typed-module-declarations/overview.md) | Governed typed handles, Standard Schema support, compiled Rust packs, and MCP Golden Paths | [Local implementation and verification complete](typed-module-declarations/state.json) |
+| Phase | Work | Task record |
+| --- | --- | --- |
+| Alpha.1 | Execution and governance baseline, streaming completion, and Python Golden Path | [Delivery and candidate checks](microkernel-delivery/alpha-1.md) |
+| Alpha.2 | In-memory runtime profiles, governance defaults, and Surface migrations | [Delivery and performance baselines](microkernel-delivery/alpha-2.md) |
+| Alpha.3 | Post-validation policy and approval binding across Core and MCP | [Plan](post-validation-policy/overview.md), [task state](post-validation-policy/state.json) |
+| Alpha.4 | ACL-aware capability discovery | [Plan](capability-discovery/overview.md), [task state](capability-discovery/state.json) |
+| Alpha.5 | Trusted identity delegation and scope attenuation | [Plan](identity-delegation/overview.md), [task state](identity-delegation/state.json) |
+| Alpha.6 | Governed typed declarations and installed Golden Paths | [Plan](typed-module-declarations/overview.md), [task state](typed-module-declarations/state.json) |
+| Beta.1 | Call budgets, live interactions, and the Surface media pilot | [Plan](beta-closeout/overview.md), [final candidate verification](beta-closeout/tasks/verification.md), [task state](beta-closeout/state.json) |
 
-The review remediation restored the fixture inventory before the eight runtime changes. Its verification record covers the combined SDK, fixture, and documentation checks.
+The [module lifecycle plan](module-lifecycle/overview.md) and its
+[task state](module-lifecycle/state.json) record owned shutdown, detailed removal,
+and managed reload used by the Alpha.1 baseline. The Alpha.1 and Alpha.2 delivery
+records are the versioned entry points for the initial cross-repository work.
 
-## Cross-repository execution documents
-
-- [APCore microkernel cross-repository remediation and delivery plan](microkernel-delivery/plan.md)
-- [Microkernel first-batch execution record](microkernel-delivery/execution.md)
-- [Streaming completion contract and A2 candidate acceptance](microkernel-delivery/c2-execution.md)
-- [Component migration, downstream integration, and release verification](microkernel-delivery/remaining-execution.md)
+The Alpha.1 through Alpha.6 labels identify merged engineering milestones.
+See the Beta.1 verification record for the release candidate and the status of
+public package verification.

@@ -1,8 +1,8 @@
 {
   "feature": "beta-closeout",
   "created": "2026-11-28",
-  "updated": "2026-11-28",
-  "status": "in_progress",
+  "updated": "2026-11-29",
+  "status": "completed",
   "execution_order": [
     "python",
     "typescript",
@@ -12,8 +12,8 @@
   ],
   "progress": {
     "total_tasks": 5,
-    "completed": 4,
-    "in_progress": 1,
+    "completed": 5,
+    "in_progress": 0,
     "pending": 0
   },
   "tasks": [
@@ -45,7 +45,7 @@
       "id": "verification",
       "file": "tasks/verification.md",
       "title": "Cross-language and candidate verification",
-      "status": "in_progress",
+      "status": "completed",
       "dependencies": [
         "python",
         "typescript",
