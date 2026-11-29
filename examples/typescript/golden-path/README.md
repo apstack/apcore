@@ -7,7 +7,8 @@ requires approval for public lookups. The example's approval handler is
 a test double that records the arguments and immediately returns approval.
 
 Run this example in an ES module project with compatible `apcore-js` and
-`apcore-mcp` packages, `@modelcontextprotocol/sdk`, `zod`, and TypeScript.
+`apcore-mcp` packages, `@modelcontextprotocol/sdk`, `zod`, TypeScript,
+`@types/node`, and `@types/jsonwebtoken`.
 
 ```sh
 npx tsc --strict --module NodeNext --target ES2022 --outDir dist verify.ts
@@ -19,3 +20,25 @@ The optional `agent-tool.ts` example requires the `ai` package and
 same handle and the input schema from `core.getCallableDefinition(lookup.id)`.
 Use the returned tool in the `tools` option of your AI SDK call. It invokes the
 same executor as the MCP route. [AI SDK tool reference](https://ai-sdk.dev/docs/reference/ai-sdk-core/tool)
+
+## OpenAI Node SDK
+
+`openai-tool.ts` adapts the typed handle to an OpenAI Responses API function
+tool. Pass `lookupTool(definition.inputSchema)` in `responses.create({ tools })`
+using the schema returned by `core.getCallableDefinition(lookup.id)`. For a
+completed `function_call`, run `dispatchLookup(lookup, call)` and send the
+returned `function_call_output` in the next request's `input` along with the
+original response ID as `previous_response_id`. The bridge matches the result
+to the original `call_id`. The tool declaration uses the Core JSON Schema in
+non-strict mode. The bridge parses the generated arguments and Core validates
+and applies policy to the call. [OpenAI Node SDK tool calling](https://github.com/openai/openai-node/blob/main/docs/tools.md)
+
+With the dependencies above and Node.js 22 or newer, run both the SDK round
+trip over mocked HTTP and the same governed lookup through in-memory MCP.
+The example needs no provider credentials.
+
+```sh
+npm install openai@7.65.0
+npx tsc --strict --module NodeNext --target ES2022 --outDir dist verify-openai.ts
+node dist/verify-openai.js
+```

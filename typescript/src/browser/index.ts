@@ -198,7 +198,7 @@ export {
 // ---- Registry helpers (pure) ---------------------------------------------
 export { detectIdConflicts } from '../registry/conflicts.js';
 export type { ConflictResult, ConflictType, ConflictSeverity } from '../registry/conflicts.js';
-export type { ModuleDescriptor, DiscoveredModule, DependencyInfo } from '../registry/types.js';
+export type { ModuleDescriptor, DiscoveredModule, DependencyInfo, OutputDeclaration } from '../registry/types.js';
 export { classNameToSegment, discoverMultiClass } from '../registry/multi-class.js';
 export type { ClassDescriptor, MultiClassEntry } from '../registry/multi-class.js';
 

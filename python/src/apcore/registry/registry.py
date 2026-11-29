@@ -9,7 +9,7 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -29,8 +29,6 @@ from apcore.errors import (
     StreamingInterfaceError,
 )
 from apcore.lifecycle import (
-    DrainAbortedContext,
-    DrainContext,
     LifecycleError,
     LifecycleOperation,
     ReloadOptions,
@@ -45,21 +43,18 @@ from apcore.lifecycle import (
 )
 from apcore.registry.conflicts import ConflictSeverity, detect_id_conflicts
 from apcore.registry.dependencies import resolve_dependencies
-from apcore.registry.entry_point import resolve_entry_point
+from apcore.registry.entry_point import resolve_entry_point as resolve_entry_point
 from apcore.schema.annotations import governance_union
 from apcore.registry.metadata import (
-    load_id_map,
-    load_metadata,
     merge_module_metadata,
     parse_dependencies,
 )
-from apcore.registry.scanner import scan_extensions, scan_multi_root, scan_watched_source
-from apcore.registry.types import DependencyInfo, DiscoveredModule, ModuleDescriptor
+from apcore.registry.types import DependencyInfo, ModuleDescriptor
 from apcore.registry.validation import validate_module
 from apcore.registry.version import VersionedStore, matches_version_hint
 
 if TYPE_CHECKING:
-    from apcore.config import Config
+    from apcore.registry.filesystem_discovery import FilesystemDiscovery
 
 logger = logging.getLogger(__name__)
 _HookLoopFor = Callable[[str], asyncio.AbstractEventLoop | None]
@@ -127,19 +122,6 @@ class _PendingUnload:
     residuals: threading.Event | None = None
     unload_finished: bool = False
     error: LifecycleError | None = None
-
-
-@dataclass
-class _DrainProgress:
-    finished: bool = False
-    error: LifecycleError | None = None
-
-
-@dataclass(frozen=True)
-class _DiscoveryCandidate:
-    source: DiscoveredModule
-    entry_point: type
-    metadata: dict[str, Any]
 
 
 def _canonical_deprecation(deprecation: dict[str, Any]) -> str:
@@ -555,7 +537,7 @@ class Registry:
             # `scan_multi_root` below has always been able to do the work —
             # including the namespace prefixing `roots` exists for — and nothing
             # extracted the list from a `Config` to reach it.
-            self._extension_roots = self._roots_from_config(config)
+            self._extension_roots = self._filesystem_discovery().roots_from_config(config)
         else:
             self._extension_roots = [{"root": Config.get_default("extensions.root")}]
 
@@ -583,6 +565,7 @@ class Registry:
         self._id_map: dict[str, dict[str, Any]] = {}
         self._schema_cache: dict[str, dict[str, Any]] = {}
         self._config = config
+        self._logged_follow_symlinks_warning = False
         self._metrics_collector = metrics_collector
         self._pre_approval_hook = pre_approval_hook
         self._custom_discoverer: Discoverer | None = None
@@ -619,6 +602,7 @@ class Registry:
         self._shutdown_legacy_force = False
         self._shutdown_cancel_grace_ms: int | None = None
         self._unavailable: set[str] = set()
+        self._observer: Any = None
         self._watch_lifecycle: ReloadOptions | None = None
         self._watch_hook_loop: asyncio.AbstractEventLoop | None = None
         self._watched_replacements: dict[Path, _WatchedReplacement] = {}
@@ -628,76 +612,8 @@ class Registry:
         # Concurrent same-ID registrations see the in-flight set and raise DUPLICATE_MODULE_ID.
         self._in_flight: set[str] = set()
 
-        # Load the ID map: explicit argument > `id_map.overrides` > none.
-        #
-        # PROTOCOL_SPEC §9.1.1 declares `id_map.overrides` and nothing read it
-        # (apcore#118, decision D-71). The MECHANISM was implemented in all
-        # three SDKs — this class's `_apply_id_map_overrides` is stage 2 of
-        # discovery — and the map arrived only through this constructor's
-        # `id_map_path`. Measured before the fix: with `id_map.overrides`
-        # pointing at a map that renames `executor/orig/mod.py`, discovery still
-        # registered `executor.orig.mod`.
-        #
-        # The precedence is D-73's, and the same one `extensions.root` follows
-        # above: an API argument beats `Config`.
-        #
-        # Config paths share the project root (§9.2.2).
-        resolved_id_map = id_map_path
-        if resolved_id_map is None and config is not None:
-            from_config = config.get("id_map.overrides")
-            if isinstance(from_config, str) and from_config.strip():
-                resolved_id_map = config.resolve_path(from_config)
-        if resolved_id_map is not None:
-            self._id_map = load_id_map(resolved_id_map)
-
-    @staticmethod
-    def _roots_from_config(config: Config) -> list[dict[str, Any]]:
-        """`extensions.roots` if declared, else `extensions.root`, else the default.
-
-        Both element shapes `$defs/ExtensionsConfig` admits are accepted: a bare
-        path string and an object carrying an explicit `namespace`.
-
-        **Every entry gets a namespace here**, derived from the last path
-        segment when the entry does not name one — the same value
-        `scan_multi_root` would derive. Deriving it at this door rather than
-        leaving it to the scanner is what makes a ONE-element `roots` list
-        behave like an n-element one: the scan dispatches on "more than one root
-        or any namespace", so a lone `roots: ["./beta"]` would otherwise take
-        the single-root branch and prefix nothing. Nothing in the schema makes a
-        one-element list special, and `roots` versus `root` is the whole
-        distinction between namespaced and backward-compatible mode.
-
-        A `roots` list that is present but yields no usable entry falls through
-        to the single-root branch rather than scanning nothing: an empty list is
-        a configuration that discovers no modules, and silently discovering none
-        is the failure this whole audit is about.
-        """
-        declared = config.get("extensions.roots")
-        if isinstance(declared, list):
-            entries: list[dict[str, Any]] = []
-            for item in declared:
-                if isinstance(item, str) and item.strip():
-                    entries.append({"root": config.resolve_path(item), "namespace": Path(item).name})
-                elif isinstance(item, dict) and item.get("root"):
-                    root_value = item["root"]
-                    entries.append(
-                        {
-                            "root": config.resolve_path(str(root_value)),
-                            "namespace": item.get("namespace") or Path(str(root_value)).name,
-                        }
-                    )
-            if entries:
-                return entries
-            if declared:
-                logger.warning(
-                    "extensions.roots is declared with %d entry/entries and none of them "
-                    "names a root, so it was ignored and extensions.root is used instead. "
-                    "An entry is either a path string or an object with a 'root' key.",
-                    len(declared),
-                )
-
-        ext_root = config.get("extensions.root") or Config.get_default("extensions.root")
-        return [{"root": config.resolve_path(ext_root)}]
+        if id_map_path is not None or config is not None:
+            self._id_map = self._filesystem_discovery().id_map_from_config(config, id_map_path)
 
     # ----- Custom Discoverer / Validator -----
 
@@ -893,33 +809,8 @@ class Registry:
         path_filter: str | list[str] | None = None,
         hook_loop_for: _HookLoopFor | None = None,
     ) -> int:
-        """Run discovery using the default file-system scanning logic.
-
-        Orchestrates 8 named stages; per-stage logic lives in the dedicated
-        helpers below:
-
-        1. ``_scan_roots`` -- walk extension root(s) for candidate files.
-        2. ``_apply_path_filter`` -- narrow the candidate set (optional).
-        3. ``_apply_id_map_overrides`` -- apply overrides and validate final IDs.
-        4. ``_load_all_metadata`` -- read each module's metadata block.
-        5. ``_resolve_all_entry_points`` -- import the entry-point classes.
-        6. ``_validate_all`` then ``_index_discovered_modules`` -- validate
-           candidate classes and check conflicts among final IDs in the batch.
-        7. ``_resolve_load_order`` -- dependency-aware ordering.
-        8. ``_filter_id_conflicts`` then ``_register_in_order`` -- check the
-           published registry and register in order.
-
-        Mirrors the structure of
-        ``apcore-typescript/src/registry/registry.ts:_discoverDefault``.
-        """
-        max_depth, follow_symlinks, ignore_patterns = self._scan_params()
-        discovered = self._scan_roots(max_depth, follow_symlinks, ignore_patterns)
-        if path_filter is not None:
-            discovered = self._apply_path_filter(discovered, path_filter)
-        self._apply_id_map_overrides(discovered)
-        valid_ids = self._filter_invalid_discovery_ids(discovered)
-        candidates = self._resolve_all_entry_points(self._load_all_metadata(valid_ids))
-        selected = self._index_discovered_modules(self._validate_all(candidates))
+        """Load filesystem candidates and publish them in dependency order."""
+        discovered_count, selected = self._filesystem_discovery().collect(path_filter)
         valid_classes = {module_id: candidate.entry_point for module_id, candidate in selected.items()}
         raw_metadata = {module_id: candidate.metadata for module_id, candidate in selected.items()}
         load_order = self._resolve_load_order(valid_classes, raw_metadata)
@@ -927,215 +818,23 @@ class Registry:
         source_paths = {module_id: candidate.source.file_path for module_id, candidate in selected.items()}
         registered_count = self._register_in_order(load_order, valid_classes, raw_metadata, source_paths, hook_loop_for)
 
-        if registered_count == 0 and discovered:
+        if registered_count == 0 and discovered_count:
             logger.warning(
                 "No modules successfully registered from %d discovered files",
-                len(discovered),
+                discovered_count,
             )
         elif registered_count == 0:
             logger.warning("No modules discovered")
 
         return registered_count
 
+    def _filesystem_discovery(self) -> FilesystemDiscovery:
+        from apcore.registry.filesystem_discovery import FilesystemDiscovery
+
+        return FilesystemDiscovery(self)
+
     def _scan_params(self) -> tuple[int, bool, list[str]]:
-        """Resolve scan parameters from config, falling back to spec defaults.
-
-        Logs a WARN on the first call with ``follow_symlinks=True`` so
-        operators see the trust-boundary reminder in logs when they opt
-        into broader filesystem traversal. The scanner itself already
-        refuses to follow symlinks escaping the extension root (see
-        ``scan_extensions``); this log is a secondary signal that the
-        configuration enables a potentially sensitive feature.
-        """
-        if self._config is None:
-            return 8, False, []
-        max_depth = self._config.get("extensions.max_depth", 8)
-        follow_symlinks = self._config.get("extensions.follow_symlinks", False)
-        ignore_patterns = self._config.get("extensions.ignore_patterns", []) or []
-        if follow_symlinks and not getattr(self, "_logged_follow_symlinks_warning", False):
-            logger.warning(
-                "extensions.follow_symlinks=True — scanner will traverse symlinked "
-                "directories (confined to the extension root). Ensure the root is "
-                "trusted; see apcore.registry.entry_point for the trust-boundary note."
-            )
-            self._logged_follow_symlinks_warning = True
-        return (max_depth, follow_symlinks, list(ignore_patterns))
-
-    def _scan_roots(
-        self, max_depth: int, follow_symlinks: bool, ignore_patterns: list[str] | None = None
-    ) -> list[DiscoveredModule]:
-        """Stage 1 — walk extension root(s) and return DiscoveredModule entries."""
-        has_namespace = any("namespace" in r for r in self._extension_roots)
-        if len(self._extension_roots) > 1 or has_namespace:
-            discovered = scan_multi_root(
-                roots=self._extension_roots,
-                max_depth=max_depth,
-                follow_symlinks=follow_symlinks,
-                ignore_patterns=ignore_patterns,
-            )
-        else:
-            discovered = scan_extensions(
-                root=self._extension_roots[0]["root"],
-                max_depth=max_depth,
-                follow_symlinks=follow_symlinks,
-                ignore_patterns=ignore_patterns,
-            )
-        self._reject_ephemeral_discoveries(discovered)
-        return discovered
-
-    @staticmethod
-    def _reject_ephemeral_discoveries(discovered: list[DiscoveredModule]) -> None:
-        """Reject scanned or mapped IDs in the reserved ``ephemeral.*`` namespace.
-
-        Per protocol-spec §2.5.1, ``ephemeral.*`` is reserved
-        for programmatically-registered modules synthesized at runtime. Any
-        filesystem layout that produces such an ID is a configuration error —
-        either the directory is misnamed or the namespace prefix is being
-        misused.
-        """
-        ids = sorted(
-            {
-                dm.canonical_id
-                for dm in discovered
-                if isinstance(dm.canonical_id, str) and _is_ephemeral(dm.canonical_id)
-            }
-        )
-        if not ids:
-            return
-        raise InvalidInputError(
-            message=(
-                "Filesystem discovery produced module ID(s) in the reserved "
-                f"'ephemeral.*' namespace: {ids}. The ephemeral.* namespace is "
-                "reserved for programmatically-registered modules and may only "
-                "be used via Registry.register(). Rename the offending "
-                "directory or extension namespace, or correct the ID map."
-            ),
-            code=ErrorCodes.INVALID_MODULE_ID,
-        )
-
-    def _apply_path_filter(
-        self,
-        discovered: list[DiscoveredModule],
-        path_filter: str | list[str],
-    ) -> list[DiscoveredModule]:
-        """Filter ``discovered`` entries to those matching ``path_filter``.
-
-        Each entry's ``file_path`` is tested against the supplied glob
-        pattern(s) using :meth:`pathlib.PurePath.match`.  The match is tried
-        against both the absolute path and the path relative to each
-        configured extension root so that patterns like ``"*alpha*"`` work
-        as expected (PurePath.match anchors on the right-most segments).
-        """
-        from pathlib import PurePath
-
-        patterns: list[str]
-        if isinstance(path_filter, str):
-            patterns = [path_filter]
-        else:
-            patterns = list(path_filter)
-        if not patterns:
-            return discovered
-
-        resolved_roots = [Path(r["root"]).resolve() for r in self._extension_roots]
-
-        def _matches(path: Path) -> bool:
-            candidates: list[PurePath] = [PurePath(str(path))]
-            for root in resolved_roots:
-                try:
-                    candidates.append(PurePath(str(path.relative_to(root))))
-                except ValueError:
-                    continue
-            for cand in candidates:
-                for pat in patterns:
-                    if cand.match(pat):
-                        return True
-            return False
-
-        return [dm for dm in discovered if _matches(dm.file_path)]
-
-    def _apply_id_map_overrides(self, discovered: list[DiscoveredModule]) -> None:
-        """Apply ID-map overrides and check the resulting namespace."""
-        if not self._id_map:
-            return
-        resolved_roots = [Path(r["root"]).resolve() for r in self._extension_roots]
-        for dm in discovered:
-            rel_path: str | None = None
-            for root in resolved_roots:
-                try:
-                    rel_path = str(dm.file_path.relative_to(root))
-                    break
-                except ValueError:
-                    continue
-            if rel_path and rel_path in self._id_map:
-                dm.canonical_id = self._id_map[rel_path]["id"]
-        self._reject_ephemeral_discoveries(discovered)
-
-    @staticmethod
-    def _filter_invalid_discovery_ids(discovered: list[DiscoveredModule]) -> list[DiscoveredModule]:
-        """Check the final ID grammar before reading metadata or importing a module."""
-        valid: list[DiscoveredModule] = []
-        for dm in discovered:
-            try:
-                _validate_module_id(dm.canonical_id)
-            except InvalidInputError as exc:
-                logger.warning(
-                    "Skipping discovered module with invalid ID '%s' at %s: %s", dm.canonical_id, dm.file_path, exc
-                )
-                continue
-            valid.append(dm)
-        return valid
-
-    @staticmethod
-    def _load_all_metadata(discovered: list[DiscoveredModule]) -> list[tuple[DiscoveredModule, dict[str, Any]]]:
-        """Read each optional companion ``*_meta.yaml`` and retain its candidate."""
-        return [(dm, load_metadata(dm.meta_path) if dm.meta_path else {}) for dm in discovered]
-
-    def _resolve_all_entry_points(
-        self,
-        candidates: list[tuple[DiscoveredModule, dict[str, Any]]],
-    ) -> list[_DiscoveryCandidate]:
-        """Resolve each discovered file with its own entry-point metadata."""
-        resolved: list[_DiscoveryCandidate] = []
-        for dm, meta in candidates:
-            try:
-                entry_point = resolve_entry_point(dm.file_path, meta=meta, pre_approval_hook=self._pre_approval_hook)
-            except Exception as e:
-                logger.warning("Failed to resolve entry point for '%s': %s", dm.canonical_id, e)
-                continue
-            resolved.append(_DiscoveryCandidate(dm, entry_point, meta))
-        return resolved
-
-    def _validate_all(self, candidates: list[_DiscoveryCandidate]) -> list[_DiscoveryCandidate]:
-        """Run the custom or built-in validator over each class."""
-        valid: list[_DiscoveryCandidate] = []
-        for candidate in candidates:
-            if self._custom_validator is not None:
-                errors = self._custom_validator.validate(candidate.entry_point)
-            else:
-                errors = validate_module(candidate.entry_point)
-            if errors:
-                logger.warning("Module '%s' failed validation: %s", candidate.source.canonical_id, "; ".join(errors))
-                continue
-            valid.append(candidate)
-        return valid
-
-    @staticmethod
-    def _index_discovered_modules(candidates: list[_DiscoveryCandidate]) -> dict[str, _DiscoveryCandidate]:
-        """Keep the first valid candidate for each final ID in scan order."""
-        selected: dict[str, _DiscoveryCandidate] = {}
-        for candidate in candidates:
-            module_id = candidate.source.canonical_id
-            previous = selected.get(module_id)
-            if previous is not None:
-                logger.warning(
-                    "Duplicate module ID '%s' at %s, already found at %s. Skipping.",
-                    module_id,
-                    candidate.source.file_path,
-                    previous.source.file_path,
-                )
-                continue
-            selected[module_id] = candidate
-        return selected
+        return self._filesystem_discovery().scan_params()
 
     def _resolve_load_order(
         self,
@@ -2634,7 +2333,7 @@ class Registry:
         )
         return operation
 
-    def _snapshot_generations(self, module_ids: Iterator[str]) -> list[tuple[str, object | None]]:
+    def _snapshot_generations(self, module_ids: Iterator[str]) -> Sequence[tuple[str, object | None]]:
         """Capture registration identities under the Registry lock."""
         return [
             (module_id, self._lease_generations.setdefault(module_id, object()) if module_id in self._modules else None)
@@ -2644,7 +2343,7 @@ class Registry:
     def _run_removals(
         self,
         operation: LifecycleOperation,
-        registrations: list[tuple[str, object | None]],
+        registrations: Sequence[tuple[str, object | None]],
         drain_timeout_ms: int,
         operation_deadline: float | None = None,
         *,
@@ -2759,106 +2458,22 @@ class Registry:
         reload_policy: _ReloadDrainAction = "continue_waiting",
         cancel_grace_ms: int | None = None,
     ) -> tuple[_AbortReason | None, LifecycleError | None, bool]:
-        token = CancelToken()
-        context = DrainContext(operation._id, module_id, reason, token, deadline)
-        self._emit_lifecycle(
-            "module_drain_started",
+        from apcore.registry.hot_reload_drain import run_managed_drain
+
+        return run_managed_drain(
+            self,
             operation,
+            index,
             module_id,
-            {
-                "reason_kind": reason,
-                "drain_timeout_ms": drain_timeout_ms,
-            },
+            generation,
+            registration,
+            ready,
+            deadline,
+            drain_timeout_ms,
+            reason,
+            reload_policy=reload_policy,
+            cancel_grace_ms=cancel_grace_ms,
         )
-        progress = self._begin_drain_hooks(operation, index, module_id, registration, context)
-        with self._lifecycle_changed:
-            self._lifecycle_changed.wait_for(
-                lambda: progress.finished and (ready.is_set() or (reason == "reload" and progress.error is not None)),
-                timeout=max(0, deadline - time.monotonic()),
-            )
-            active = self._ref_counts.get(module_id, 0)
-            error_won = reason == "reload" and progress.finished and progress.error is not None
-            timed_out = not error_won and (not progress.finished or active > 0)
-            hook_running = not progress.finished
-            scopes = (
-                tuple(self._invocation_tokens.get(generation, ())) if timed_out and cancel_grace_ms is not None else ()
-            )
-        grace_deadline = None
-        if timed_out:
-            operation._update_module(index, drain_timed_out=True)
-            action = "cancel_then_force" if cancel_grace_ms is not None else reload_policy
-            self._emit_lifecycle(
-                "module_drain_timed_out",
-                operation,
-                module_id,
-                {
-                    "reason_kind": reason,
-                    "action": action,
-                    "active_count": active,
-                },
-                severity="warn",
-            )
-            if hook_running:
-                self._signal_lifecycle_token(token)
-            if cancel_grace_ms is not None:
-                grace_deadline = time.monotonic() + cancel_grace_ms / 1000
-                for scope in scopes:
-                    self._signal_lifecycle_token(scope)
-        with self._lifecycle_changed:
-            self._lifecycle_changed.wait_for(lambda: progress.finished)
-        if reason == "reload":
-            if timed_out and reload_policy == "abort_reload":
-                return "drain_timeout", LifecycleError(ErrorCodes.RELOAD_FAILED, "draining"), timed_out
-            if progress.error is not None:
-                return "drain_error", progress.error, timed_out
-        ready.wait(timeout=None if grace_deadline is None else max(0, grace_deadline - time.monotonic()))
-        return None, progress.error, timed_out
-
-    @staticmethod
-    def _signal_lifecycle_token(token: CancelToken) -> None:
-        try:
-            token.cancel()
-        except Exception as error:
-            logger.warning("Lifecycle cancellation listener failed: %s", type(error).__name__)
-
-    def _begin_drain_hooks(
-        self,
-        operation: LifecycleOperation,
-        index: int,
-        module_id: str,
-        registration: _RegistrationSnapshot,
-        context: DrainContext,
-    ) -> _DrainProgress:
-        progress = _DrainProgress()
-
-        def run() -> None:
-            try:
-                for instance in registration.instances():
-                    try:
-                        hook = getattr(instance, "on_drain", None)
-                        if callable(hook):
-                            operation._update_module(index, active_hook="on_drain")
-                            with _lifecycle_callback(self, operation._id):
-                                _call_lifecycle_hook(
-                                    hook, (context,), registration.hook_loop(instance), module_id, "on_drain"
-                                )
-                    except BaseException as error:
-                        progress.error = progress.error or LifecycleError._from_exception(error, "draining")
-            finally:
-                operation._update_module(index, active_hook=None)
-                with self._lifecycle_changed:
-                    progress.finished = True
-                    self._lifecycle_changed.notify_all()
-
-        try:
-            if any(callable(getattr(instance, "on_drain", None)) for instance in registration.instances()):
-                threading.Thread(target=run, name="apcore-module-drain", daemon=True).start()
-            else:
-                progress.finished = True
-        except Exception as error:
-            progress.error = LifecycleError._from_exception(error, "draining")
-            progress.finished = True
-        return progress
 
     def _emit_lifecycle(
         self, event: str, operation: LifecycleOperation, module_id: str, data: dict[str, Any], *, severity: str = "info"
@@ -2891,351 +2506,11 @@ class Registry:
         exact: bool = False,
         prepared: _WatchedReplacement | None = None,
     ) -> LifecycleOperation:
-        with self._lock:
-            self._require_open()
-            plan = [
-                (module_id, generation, self._snapshot_registration(module_id))
-                for module_id, generation in self._snapshot_generations(iter(module_ids))
-            ]
-        for module_id, generation, registration in plan:
-            if generation is None or registration is None:
-                if exact:
-                    raise ModuleNotFoundError(module_id=module_id)
-                continue
-            for module in registration.instances():
-                if callable(getattr(module, "on_drain", None)) and not callable(
-                    getattr(module, "on_drain_aborted", None)
-                ):
-                    raise InvalidInputError(
-                        message=f"Module '{module_id}' must pair on_drain with on_drain_aborted for managed reload"
-                    )
-        operation = LifecycleOperation("reload", registry=self)
-        operation._set_modules(iter(module_ids))
-        if not plan:
-            operation._complete()
-            return operation
+        from apcore.registry.hot_reload_drain import start_managed_reload
 
-        def run() -> None:
-            try:
-                for index, (module_id, generation, registration) in enumerate(plan):
-                    self._run_managed_reload(
-                        operation,
-                        index,
-                        module_id,
-                        generation,
-                        registration,
-                        drain_timeout_ms,
-                        policy,
-                        on_reloaded,
-                        prepared,
-                    )
-                operation._complete()
-            finally:
-                if prepared is not None:
-                    self._finish_watched_replacement(prepared)
-
-        operation._start(run, "loading")
-        return operation
-
-    def _run_managed_reload(
-        self,
-        operation: LifecycleOperation,
-        index: int,
-        module_id: str,
-        generation: object | None,
-        registration: _RegistrationSnapshot | None,
-        timeout_ms: int,
-        policy: _ReloadDrainAction,
-        on_reloaded: Callable[[str, str, str, str], None],
-        prepared: _WatchedReplacement | None,
-    ) -> None:
-        with self._lock:
-            if (
-                self._closed
-                or generation is None
-                or registration is None
-                or (prepared is not None and prepared.generation is not generation)
-                or self._lease_generations.get(module_id) is not generation
-                or module_id in self._draining
-                or module_id in self._in_flight
-                or module_id in self._unavailable
-                or (current := self._snapshot_registration(module_id)) is None
-                or current.module is not registration.module
-                or current.versions.keys() != registration.versions.keys()
-                or any(current.versions[key] is not value for key, value in registration.versions.items())
-            ):
-                error = LifecycleError(ErrorCodes.MODULE_RELOAD_CONFLICT, "draining")
-                operation._update_module(
-                    index, phase="done", outcome="failed", error=error, compensation="not_required"
-                )
-                return
-            ready = self._mark_draining(module_id)
-            deadline = time.monotonic() + timeout_ms / 1000
-            operation._update_module(index, phase="draining")
-        abort, error, timed_out = self._run_managed_drain(
-            operation,
-            index,
-            module_id,
-            generation,
-            registration,
-            ready,
-            deadline,
-            timeout_ms,
-            "reload",
-            reload_policy=policy,
+        return start_managed_reload(
+            self, module_ids, drain_timeout_ms, policy, on_reloaded, exact=exact, prepared=prepared
         )
-        if abort is not None:
-            self._recover_managed_reload(operation, index, module_id, registration, abort, error)
-            return
-
-        with self._lifecycle_changed:
-            if self._closed:
-                self._draining.discard(module_id)
-                self._drain_events.pop(module_id, None)
-                self._lifecycle_changed.notify_all()
-                error = LifecycleError(ErrorCodes.MODULE_RELOAD_CONFLICT, "draining")
-                operation._update_module(
-                    index, phase="done", outcome="failed", error=error, compensation="not_required"
-                )
-                return
-            pending = self._detach_registration(module_id)
-            self._in_flight.add(module_id)
-        assert pending is not None
-        pending.drain_timed_out = timed_out
-        self._replace_managed_generation(operation, index, module_id, pending, on_reloaded, prepared)
-
-    def _recover_managed_reload(
-        self,
-        operation: LifecycleOperation,
-        index: int,
-        module_id: str,
-        registration: _RegistrationSnapshot,
-        abort: _AbortReason,
-        error: LifecycleError | None,
-    ) -> None:
-        operation._update_module(index, phase="recovering", abort_reason=abort)
-        context = DrainAbortedContext(operation._id, module_id, abort, CancelToken())
-        recovery_error = None
-        for module in registration.instances():
-            try:
-                hook = getattr(module, "on_drain_aborted", None)
-                if callable(getattr(module, "on_drain", None)) and callable(hook):
-                    operation._update_module(index, active_hook="on_drain_aborted")
-                    with _lifecycle_callback(self, operation._id):
-                        _call_lifecycle_hook(
-                            hook, (context,), registration.hook_loop(module), module_id, "on_drain_aborted"
-                        )
-            except BaseException as failure:
-                recovery_error = recovery_error or LifecycleError._from_exception(failure, "recovering")
-        with self._lifecycle_changed:
-            ready = recovery_error is None and not self._closed
-            if not ready:
-                self._unavailable.add(module_id)
-            self._draining.discard(module_id)
-            self._drain_events.pop(module_id, None)
-            self._lifecycle_changed.notify_all()
-        outcome = "retained_ready" if ready else "retained_unavailable"
-        operation._update_module(
-            index,
-            phase="done",
-            active_hook=None,
-            outcome=outcome,
-            error=recovery_error or error,
-            compensation="not_required",
-        )
-        self._emit_lifecycle(
-            "module_drain_recovered",
-            operation,
-            module_id,
-            {
-                "abort_reason": abort,
-                "outcome": outcome,
-            },
-            severity="info" if ready else "error",
-        )
-
-    def _replace_managed_generation(
-        self,
-        operation: LifecycleOperation,
-        index: int,
-        module_id: str,
-        pending: _PendingUnload,
-        on_reloaded: Callable[[str, str, str, str], None],
-        prepared: _WatchedReplacement | None,
-    ) -> None:
-        old = pending.registration
-        state = None
-        phase = "unloading"
-        try:
-            operation._update_module(index, phase="unloading")
-            try:
-                if callable(getattr(old.module, "on_suspend", None)):
-                    operation._update_module(index, active_hook="on_suspend")
-                    with _lifecycle_callback(self, operation._id):
-                        state = self._call_on_suspend(module_id, old.module, old.hook_loop(old.module))
-            finally:
-                operation._update_module(index, active_hook=None)
-                unload_error = self._finish_unload(pending, operation, index)
-            if unload_error is not None:
-                raise ModuleError(unload_error.code, "Module unload failed")
-            phase = "loading"
-            operation._update_module(index, phase="loading")
-            if prepared is None:
-                replacement = self._replacement_snapshot(module_id, old)
-            else:
-                with self._lock:
-                    self._require_current_watched_source(module_id, prepared)
-                replacement = prepared.registration
-            self._activate_managed_snapshot(operation, index, module_id, replacement, state, watched=prepared)
-        except BaseException as failure:
-            error = (
-                LifecycleError(ErrorCodes.MODULE_LOAD_ERROR, "loading")
-                if phase == "loading" and not isinstance(failure, ModuleError)
-                else LifecycleError._from_exception(failure, phase)
-            )
-            if prepared is not None and not prepared.source.is_file():
-                # Deletion is terminal for this source. Never republish its old registration.
-                compensation = "not_required"
-            else:
-                restored = self._compensate_managed_reload(operation, index, module_id, old, state, watched=prepared)
-                compensation = "restored" if restored else "failed"
-            operation._update_module(
-                index, phase="done", active_hook=None, outcome="failed", error=error, compensation=compensation
-            )
-            self._emit_lifecycle(
-                "module_reload_failed",
-                operation,
-                module_id,
-                {
-                    "phase": error.phase,
-                    "error_code": error.code,
-                    "compensation": compensation,
-                },
-                severity="error",
-            )
-            return
-        finally:
-            with self._lock:
-                self._clear_loading(module_id)
-
-        previous_version = str(old.metadata.get("version") or DEFAULT_MODULE_VERSION)
-        new_version = str(replacement.metadata.get("version") or DEFAULT_MODULE_VERSION)
-        operation._update_module(index, phase="done", outcome="reloaded", compensation="not_required")
-        try:
-            on_reloaded(module_id, previous_version, new_version, operation._id)
-        except Exception as failure:
-            logger.warning("Could not record successful reload of %s: %s", module_id, type(failure).__name__)
-
-    def _compensate_managed_reload(
-        self,
-        operation: LifecycleOperation,
-        index: int,
-        module_id: str,
-        registration: _RegistrationSnapshot,
-        state: dict[str, Any] | None,
-        *,
-        watched: _WatchedReplacement | None = None,
-    ) -> bool:
-        try:
-            with self._lock:
-                self._require_open()
-            self._activate_managed_snapshot(operation, index, module_id, registration, state, watched=watched)
-            return True
-        except BaseException as failure:
-            logger.error("Managed reload compensation failed for %s: %s", module_id, type(failure).__name__)
-            return False
-
-    def _activate_managed_snapshot(
-        self,
-        operation: LifecycleOperation,
-        index: int,
-        module_id: str,
-        registration: _RegistrationSnapshot,
-        state: dict[str, Any] | None,
-        *,
-        watched: _WatchedReplacement | None = None,
-    ) -> None:
-        initialized = []
-        try:
-            with _lifecycle_callback(self, operation._id):
-                for module in registration.instances():
-                    loop = registration.hook_loop(module)
-                    self._validate_hook_adapter(module_id, module, loop)
-                    hook = getattr(module, "on_load", None)
-                    if callable(hook):
-                        operation._update_module(index, phase="loading", active_hook="on_load")
-                        _call_lifecycle_hook(hook, (), loop, module_id, "on_load")
-                    initialized.append(module)
-                    if (
-                        module is registration.module
-                        and state is not None
-                        and callable(getattr(module, "on_resume", None))
-                    ):
-                        operation._update_module(index, phase="resuming", active_hook="on_resume")
-                        self._call_on_resume(module_id, module, state, loop)
-                operation._update_module(index, active_hook=None)
-                with self._lock:
-                    self._require_open()
-                    if watched is not None and registration is watched.registration:
-                        self._require_current_watched_source(module_id, watched)
-                    elif watched is not None and not watched.source.is_file():
-                        raise ModuleLoadError(module_id, "Watched module source was deleted before restoration")
-                    self._publish_snapshot(module_id, registration)
-                self._trigger_event("register", module_id, registration.module)
-        except BaseException:
-            with _lifecycle_callback(self, operation._id):
-                for module in reversed(initialized):
-                    self._call_on_unload(module_id, module, hook_loop=registration.hook_loop(module))
-            raise
-
-    def _replacement_snapshot(self, module_id: str, old: _RegistrationSnapshot) -> _RegistrationSnapshot:
-        loop = old.hook_loop(old.module)
-        source = None
-        metadata: dict[str, Any] = {}
-        if self._custom_discoverer is not None:
-            roots = [str(root["root"]) for root in self._extension_roots]
-            modules = self._custom_discoverer.discover(roots)
-            match = next(
-                (entry for entry in modules if isinstance(entry, dict) and entry.get("module_id") == module_id), None
-            )
-            if match is None or "module" not in match:
-                raise ModuleLoadError(module_id, "The replacement was not discovered")
-            module = match["module"]
-            errors = validate_module(module, programmatic=True)
-            if not errors and self._custom_validator is not None:
-                errors = self._custom_validator.validate(module)
-            if errors:
-                raise ModuleLoadError(module_id, "The replacement is not a valid module")
-            _ensure_schema_adapter(module, normalize_legacy_none=True)
-        else:
-            candidates = (
-                [self._watched_candidate(old.source_path)]
-                if old.source_path is not None
-                else self._reload_source_candidates(module_id)
-            )
-            target = next((item for item in candidates if item is not None and item.canonical_id == module_id), None)
-            if target is None:
-                raise ModuleLoadError(module_id, "The replacement source was not discovered")
-            selected = self._validate_all(self._resolve_all_entry_points(self._load_all_metadata([target])))
-            if not selected:
-                raise ModuleLoadError(module_id, "The replacement source was invalid")
-            source = target.file_path
-            metadata = selected[0].metadata
-            module = selected[0].entry_point()
-        merged = _prepare_discovered_module(module_id, module, metadata)
-        version = self._effective_version(module, metadata)
-        deps = parse_dependencies(metadata.get("dependencies"))
-        with self._lock:
-            failure = self._discovery_dependency_error(module_id, deps)
-        if failure is not None:
-            raise failure
-        registration = _ModuleRegistration(module, merged, metadata, loop)
-        return _RegistrationSnapshot(module, merged, {version: registration}, source)
-
-    def _reload_source_candidates(self, module_id: str) -> list[DiscoveredModule]:
-        candidates = self._scan_roots(*self._scan_params())
-        self._apply_id_map_overrides(candidates)
-        return [item for item in self._filter_invalid_discovery_ids(candidates) if item.canonical_id == module_id]
 
     def _stop_admission(self) -> None:
         with self._lock:
@@ -3284,7 +2559,7 @@ class Registry:
             return operation
 
     def _track_shutdown_registrations(
-        self, operation: LifecycleOperation, registrations: list[tuple[str, object | None]]
+        self, operation: LifecycleOperation, registrations: Sequence[tuple[str, object | None]]
     ) -> None:
         for module_id, generation in registrations:
             if generation is not None and generation not in self._shutdown_rows:
@@ -3392,43 +2667,15 @@ class Registry:
         Requires the optional ``watchdog`` dependency.
         Raises ImportError if watchdog is not installed.
         """
-        hook_loop = None
-        if lifecycle is not None:
-            if not isinstance(lifecycle, ReloadOptions):
-                raise InvalidInputError(message="Expected ReloadOptions for watch lifecycle")
-            _validate_duration("drain_timeout_ms", lifecycle.drain_timeout_ms)
-            if lifecycle.drain_timeout_ms is None or lifecycle.on_drain_timeout not in (
-                "continue_waiting",
-                "abort_reload",
-            ):
-                raise InvalidInputError(message="Invalid watch lifecycle policy")
-            if _has_running_loop():
-                hook_loop = asyncio.get_running_loop()
-        from apcore.registry.watcher import load_observer_factory
+        from apcore.registry.hot_reload_drain import watch
 
-        create_observer = load_observer_factory()
-
-        with self._lock:
-            self._require_open()
-            if hasattr(self, "_observer") and self._observer is not None:
-                return
-            observer = create_observer(self, self._extension_roots)
-            self._watch_lifecycle = lifecycle
-            self._watch_hook_loop = hook_loop
-            observer.start()
-            self._observer = observer
+        watch(self, lifecycle=lifecycle)
 
     def unwatch(self) -> None:
         """Stop watching extension directories for file changes."""
-        with self._lock:
-            observer = getattr(self, "_observer", None)
-            self._observer = None
-            self._watch_lifecycle = None
-            self._watch_hook_loop = None
-            self._watched_replacements.clear()
-        if observer is not None:
-            observer.stop()
-            observer.join()
+        from apcore.registry.hot_reload_drain import unwatch
+
+        unwatch(self)
 
     def _detach_registration(
         self, mid: str, *, context: Any = None, remaining_leases: int = 0
@@ -3516,270 +2763,17 @@ class Registry:
         for version, entry in registration.versions.items():
             self._versioned_modules.add(module_id, version, entry)
 
-    def _watched_candidate(self, path: Path) -> DiscoveredModule | None:
-        max_depth, follow_symlinks, ignore_patterns = self._scan_params()
-        candidate = scan_watched_source(path, self._extension_roots, max_depth, follow_symlinks, ignore_patterns)
-        if candidate is not None:
-            self._reject_ephemeral_discoveries([candidate])
-            self._apply_id_map_overrides([candidate])
-            _validate_module_id(candidate.canonical_id)
-        return candidate
-
     def _handle_file_change(self, path: str) -> None:
-        """Handle a file modification or creation event.
+        """Apply an extension file modification or creation event."""
+        from apcore.registry.hot_reload_drain import handle_file_change
 
-        Performs arbitrary-Python import (``resolve_entry_point``) and user
-        hooks (``on_suspend``/``on_unload``/``on_resume``) OUTSIDE
-        ``self._lock`` so a slow or re-entrant module cannot block unrelated
-        registry queries or deadlock a callback that calls back into the
-        registry. Lock is acquired only for the two short atomic sections:
-        capturing the old module's snapshot + state maps, and inserting the
-        new instance into all internal maps (``_modules``, ``_module_meta``,
-        ``_lowercase_map``, ``_versioned_modules``).
-        """
-        if self._defer_watched_change(path):
-            return
-        # Phase 1 (outside lock): compile + instantiate + validate new module.
-        try:
-            candidate = self._watched_candidate(Path(path))
-            if candidate is None:
-                return
-            new_id = candidate.canonical_id
-            source = candidate.file_path
-            with self._lock:
-                if new_id in self._modules and self._module_sources.get(new_id) != source:
-                    logger.warning("Hot reload skipped '%s' because it is registered from another source", new_id)
-                    return
-                managed = self._watch_lifecycle is not None
-            revision = self._source_revision(source) if managed else None
-            metadata = load_metadata(candidate.meta_path) if candidate.meta_path is not None else {}
-            cls = resolve_entry_point(source, meta=metadata, pre_approval_hook=self._pre_approval_hook)
-        except Exception as e:
-            logger.warning("Hot reload failed to resolve entry point for %s: %s", path, e)
-            return
-
-        try:
-            instance = cls()
-        except Exception as e:
-            logger.warning("Hot reload failed to instantiate class from %s: %s", path, e)
-            return
-
-        validation_errors = validate_module(instance)
-        if validation_errors:
-            logger.warning(
-                "Hot reload rejected module from %s: validation failed (%s)",
-                path,
-                "; ".join(validation_errors),
-            )
-            return
-
-        try:
-            effective_version = self._effective_version(instance, metadata)
-            merged_meta = _prepare_discovered_module(new_id, instance, metadata)
-        except Exception as error:
-            logger.warning("Hot reload rejected module from %s: %s", path, error)
-            return
-
-        if self._custom_validator is not None:
-            try:
-                errors = self._custom_validator.validate(instance)
-            except Exception as e:
-                logger.warning(
-                    "Hot reload rejected module from %s: custom validator raised: %s",
-                    path,
-                    e,
-                )
-                return
-            if errors:
-                logger.warning("Hot reload rejected module from %s: %s", path, "; ".join(errors))
-                return
-
-        # Reuse the registration's adapter on the watcher thread. An opted-in
-        # watcher can also introduce async-capable registrations on its loop.
-        with self._lock:
-            if self._closed or new_id in self._in_flight or new_id in self._draining:
-                return
-            exists = new_id in self._modules
-            current = self._snapshot_registration(new_id)
-            hook_loop = current.hook_loop(current.module) if current is not None else self._watch_hook_loop
-            options = self._watch_lifecycle
-            if exists and options is not None:
-                watched_generation = self._lease_generations.setdefault(new_id, object())
-            else:
-                watched_generation = None
-            if not exists:
-                self._in_flight.add(new_id)
-        if watched_generation is not None and options is not None:
-            self._start_watched_replacement(
-                new_id,
-                instance,
-                source,
-                effective_version,
-                metadata,
-                merged_meta,
-                hook_loop,
-                watched_generation,
-                options,
-                revision,
-            )
-            return
-        old_registration: _RegistrationSnapshot | None = None
-        suspended_state: dict[str, Any] | None = None
-        if exists:
-            detached = self._detach_after_drain(new_id, reserve_replacement=True, source_path=source)
-            if detached is None:
-                return
-            pending, clean = detached
-            old_registration = pending.registration
-            # Phase 3: run hooks on the old module outside the registry lock.
-            suspended_state = self._capture_state_and_unload(pending, clean)
-
-        with self._resume_on_load(new_id, suspended_state):
-            if not self._invoke_on_load(new_id, instance, hook_loop=hook_loop):
-                self._restore_after_failed_hot_reload(new_id, old_registration, suspended_state)
-                return
-            with self._ready_to_publish(new_id, instance, hook_loop=hook_loop) as admitted:
-                if not admitted:
-                    return
-                registration = _ModuleRegistration(instance, merged_meta, metadata, hook_loop)
-                self._publish_snapshot(
-                    new_id, _RegistrationSnapshot(instance, merged_meta, {effective_version: registration}, source)
-                )
-
-        # Phase 5 (outside lock): notify observers of the initialized module.
-        self._trigger_event("register", new_id, instance)
-
-    def _start_watched_replacement(
-        self,
-        module_id: str,
-        module: Any,
-        source: Path,
-        version: str,
-        metadata: dict[str, Any],
-        merged_meta: dict[str, Any],
-        loop: asyncio.AbstractEventLoop | None,
-        generation: object,
-        options: ReloadOptions,
-        revision: tuple[int, int, int, int] | None,
-    ) -> None:
-        try:
-            self._validate_hook_adapter(module_id, module, loop)
-            if inspect.iscoroutinefunction(getattr(module, "on_load", None)) and (
-                loop is None or not loop.is_running()
-            ):
-                raise ModuleLoadError(module_id, "Async on_load requires an available lifecycle event loop")
-            registration = _ModuleRegistration(module, merged_meta, metadata, loop)
-            replacement = _RegistrationSnapshot(module, merged_meta, {version: registration}, source)
-            watched = _WatchedReplacement(generation, replacement, source, revision)
-            with self._lock:
-                if self._closed or self._watch_lifecycle is not options or source in self._watched_replacements:
-                    return
-                self._watched_replacements[source] = watched
-            try:
-                self._start_managed_reload(
-                    [module_id],
-                    options.drain_timeout_ms,
-                    options.on_drain_timeout,
-                    lambda *_: None,
-                    exact=True,
-                    prepared=watched,
-                )
-            except BaseException:
-                with self._lock:
-                    if self._watched_replacements.get(source) is watched:
-                        self._watched_replacements.pop(source)
-                raise
-        except Exception as error:
-            logger.warning("Watcher could not start reload for '%s': %s", module_id, type(error).__name__)
-
-    @staticmethod
-    def _source_revision(source: Path) -> tuple[int, int, int, int] | None:
-        try:
-            details = source.stat()
-        except OSError:
-            return None
-        return (details.st_dev, details.st_ino, details.st_mtime_ns, details.st_size)
+        handle_file_change(self, path)
 
     def _defer_watched_change(self, path: str) -> bool:
         """Keep one pending refresh per source while its replacement owns admission."""
-        with self._lock:
-            if not self._watched_replacements:
-                return False
-        try:
-            source = Path(path).resolve()
-        except (OSError, RuntimeError):
-            return False
-        with self._lock:
-            watched = self._watched_replacements.get(source)
-            if watched is None:
-                return False
-            watched.refresh |= self._source_revision(source) != watched.revision
-            return True
+        from apcore.registry.hot_reload_drain import defer_watched_change
 
-    def _require_current_watched_source(self, module_id: str, watched: _WatchedReplacement) -> None:
-        """Check the candidate revision and watcher ownership under the Registry lock."""
-        if self._watched_replacements.get(watched.source) is not watched:
-            raise ModuleLoadError(module_id, "Watcher stopped before module replacement")
-        watched.refresh |= self._source_revision(watched.source) != watched.revision
-        if watched.refresh or watched.revision is None:
-            raise ModuleLoadError(module_id, "Watched module source changed during replacement")
-
-    def _finish_watched_replacement(self, watched: _WatchedReplacement) -> None:
-        with self._lock:
-            if self._watched_replacements.get(watched.source) is not watched:
-                return
-            self._watched_replacements.pop(watched.source)
-            if self._closed or self._watch_lifecycle is None:
-                return
-            revision = self._source_revision(watched.source)
-            if not watched.refresh and revision == watched.revision:
-                return
-        if revision is None:
-            self._handle_file_deletion(str(watched.source))
-        else:
-            self._handle_file_change(str(watched.source))
-
-    def _restore_after_failed_hot_reload(
-        self,
-        module_id: str,
-        registration: _RegistrationSnapshot | None,
-        suspended_state: dict[str, Any] | None,
-    ) -> None:
-        """Republish the previous instance after a hot reload failed to load.
-
-        D-123, applying D-112 rules 2-4 to the watch-driven path. Phase 2 has
-        already unregistered the old instance and Phase 3 has already run its
-        ``on_unload``, so restoring it means re-running ``on_load`` — a module
-        republished without it would be visible but torn down, which D-112 rule
-        2 names as the state this whole decision exists to avoid.
-
-        When the restoring load ALSO fails the module stays unavailable
-        (D-112 rule 3): there is no good state left to return to, and publishing
-        a module whose load hook failed is the defect the deferred-publish rule
-        exists to prevent. Nothing is restored when the reload created a module
-        that did not previously exist — there is no previous instance to return
-        to, and the file simply failed to load.
-        """
-        if registration is None:
-            logger.error(
-                "Hot reload of '%s' failed its on_load() and there was no previous "
-                "instance to restore; the module is not registered.",
-                module_id,
-            )
-            return
-
-        if not self._restore_registration(module_id, registration, suspended_state):
-            logger.error(
-                "Hot reload of '%s' failed its on_load(), and re-loading the previous "
-                "instance failed as well; the module stays unavailable (D-112 rule 3).",
-                module_id,
-            )
-            return
-
-        logger.warning(
-            "Hot reload of '%s' failed its on_load(); the previous instance was restored.",
-            module_id,
-        )
+        return defer_watched_change(self, path)
 
     def _call_on_suspend(
         self, module_id: str, module: Any, hook_loop: asyncio.AbstractEventLoop | None = None
@@ -3845,21 +2839,9 @@ class Registry:
 
     def _handle_file_deletion(self, path: str) -> None:
         """Drain the module, then unload it when its source file is deleted."""
-        if self._defer_watched_change(path):
-            return
-        try:
-            source = Path(path).resolve()
-        except (OSError, RuntimeError):
-            logger.warning("Hot reload could not resolve deleted path %s", path)
-            return
-        if source.exists():
-            return
-        with self._lock:
-            module_ids = [module_id for module_id, file_path in self._module_sources.items() if file_path == source]
-        for module_id in module_ids:
-            detached = self._detach_after_drain(module_id, source_path=source)
-            if detached is not None:
-                self._finish_unload(detached[0])
+        from apcore.registry.hot_reload_drain import handle_file_deletion
+
+        handle_file_deletion(self, path)
 
     # ----- Public accessors for internal state -----
 

@@ -117,7 +117,7 @@ impl OTLPExporter {
 }
 
 /// Convert a Span to OTLP JSON format.
-#[cfg(feature = "events")]
+#[cfg(feature = "observability")]
 fn span_to_otlp(span: &Span) -> serde_json::Value {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     // intentional: nanosecond timestamps fit in u64 for dates post-1970
@@ -152,7 +152,7 @@ fn span_to_otlp(span: &Span) -> serde_json::Value {
 }
 
 /// Returns whether the endpoint uses a loopback host.
-#[cfg(feature = "events")]
+#[cfg(feature = "observability")]
 fn is_loopback_endpoint(endpoint: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(endpoint) else {
         return false;
@@ -169,7 +169,7 @@ fn is_loopback_endpoint(endpoint: &str) -> bool {
             .is_ok_and(|address| address.to_canonical().is_loopback())
 }
 
-#[cfg(feature = "events")]
+#[cfg(feature = "observability")]
 #[async_trait]
 impl SpanExporter for OTLPExporter {
     async fn export(&self, span: &Span) -> Result<(), ModuleError> {
@@ -212,14 +212,14 @@ impl SpanExporter for OTLPExporter {
     }
 }
 
-#[cfg(not(feature = "events"))]
+#[cfg(not(feature = "observability"))]
 #[async_trait]
 impl SpanExporter for OTLPExporter {
     async fn export(&self, _span: &Span) -> Result<(), ModuleError> {
-        // Without the `events` feature, export is a silent no-op.
+        // Without the `observability` feature, export is a silent no-op.
         // No network call is made; spans are discarded.
         tracing::warn!(
-            "OTLPExporter::export called but the `events` feature is not enabled; span discarded"
+            "OTLPExporter::export called but the `observability` feature is not enabled; span discarded"
         );
         Ok(())
     }
@@ -308,7 +308,7 @@ impl SpanExporter for CompositeExporter {
     }
 }
 
-#[cfg(all(test, feature = "events"))]
+#[cfg(all(test, feature = "observability"))]
 mod tests {
     use super::is_loopback_endpoint;
 

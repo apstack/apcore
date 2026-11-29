@@ -50,7 +50,12 @@ modules from files. The full assembly provides those capabilities together.
 
 === "Rust"
     Use the crate with its default features for in-memory execution.
-    Enable the `full` feature for the configured assembly.
+    Enable `observability` for OTLP span export, or `full` for the configured
+    assembly. In-memory observability is available in the default profile.
+
+    On `wasm32-wasip1`, run the in-memory profile inside a current-thread Tokio
+    runtime with timers enabled. Keep synchronous stream factories and lifecycle
+    hooks short. They run on the same runtime thread as the call.
 
     ```rust
     use apcore::APCore;

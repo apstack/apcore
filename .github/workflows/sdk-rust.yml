@@ -73,6 +73,20 @@ jobs:
         env:
           CONFORMANCE_SPEC_REPO: ${{ github.workspace }}
 
+      - uses: actions/setup-node@v4
+        if: matrix.rust == 'stable'
+        with:
+          node-version: '22'
+
+      - name: Test the in-memory Core Profile on WASI
+        if: matrix.rust == 'stable'
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: node tests/run-wasi.mjs
+        run: |
+          rustup target add wasm32-wasip1
+          cargo test --locked --target wasm32-wasip1 --no-default-features \
+            --test core_profile in_memory_assembly_invokes_streams_and_shuts_down -- --test-threads=1
+
       - name: Run tests
         run: cargo test --locked --workspace --all-features
         env:

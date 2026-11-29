@@ -153,11 +153,11 @@ required-features = ["config", "discovery", "sys-modules"]
 [[test]]
 name = "test_otlp_proxy_routing"
 path = "tests/test_otlp_proxy_routing.rs"
-required-features = ["events"]
+required-features = ["observability"]
 
 [dependencies]
 apcore-macros = { version = "=1.0.0-beta.1", path = "apcore-macros", optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = { version = "0.10", optional = true }
@@ -183,12 +183,17 @@ schemars = "0.8"
 dashmap = "6"
 notify = { version = "8", optional = true, default-features = false, features = ["macos_fsevent"] }
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
 [features]
 # Retain the existing default API while consumers opt into named extensions.
 default = []
 config = ["dep:serde_yaml_ng"]
 discovery = ["config", "dep:notify"]
-events = ["reqwest", "dep:h2", "dep:url"]
+# Existing event builds also provide the OTLP transport.
+events = ["observability"]
+observability = ["reqwest", "dep:h2", "dep:url"]
 events-file = ["tokio/fs", "tokio/io-util"]
 macros = ["dep:apcore-macros"]
 sys-modules = ["config"]

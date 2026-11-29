@@ -186,9 +186,9 @@ pub use policy::{
     PolicyRule, PolicyVerdict,
 };
 pub use registry::registry::{
-    is_ephemeral_module_id, module_id_pattern, registry_events, Registry, RegistryEvents,
-    DEFAULT_MODULE_VERSION, EPHEMERAL_NAMESPACE_PREFIX, MAX_MODULE_ID_LENGTH, MODULE_ID_PATTERN,
-    REGISTRY_EVENTS, RESERVED_WORDS,
+    is_ephemeral_module_id, module_id_pattern, registry_events, OutputDeclaration, Registry,
+    RegistryEvents, DEFAULT_MODULE_VERSION, EPHEMERAL_NAMESPACE_PREFIX, MAX_MODULE_ID_LENGTH,
+    MODULE_ID_PATTERN, REGISTRY_EVENTS, RESERVED_WORDS,
 };
 pub use registry::{
     class_name_to_segment, compute_base_id, derive_module_ids, detect_id_conflicts, ConflictResult,

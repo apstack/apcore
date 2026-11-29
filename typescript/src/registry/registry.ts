@@ -2,6 +2,7 @@
  * Central module registry for discovering, registering, and querying modules.
  */
 
+import { Kind } from '@sinclair/typebox';
 import type { Config } from '../config.js';
 import { getDefault } from '../config-defaults.js';
 import type { Context } from '../context.js';
@@ -38,13 +39,34 @@ import { resolveDependencies } from './dependencies.js';
 import { resolveEntryPoint } from './entry-point.js';
 import { mergeModuleMetadata, parseDependencies, snapshotRegistryData } from './metadata-pure.js';
 import { governanceUnion } from '../schema/annotations.js';
+import { jsonSchemaToTypeBox, sortedKeysStringify, sourceSchemaFor } from '../schema/loader-pure.js';
 import { _discoverMultiClass } from './multi-class.js';
 import { getSchema } from './schema-query.js';
 import { toStrictSchema } from '../schema/strict.js';
-import type { DependencyInfo, DiscoveredModule, ModuleDescriptor } from './types.js';
+import type { DependencyInfo, DiscoveredModule, ModuleDescriptor, OutputDeclaration } from './types.js';
 import { validateModule } from './validation.js';
 import { matchesVersionHint } from './version.js';
 import { type ManagedDrainPolicy, runManagedDrain } from './managed-drain.js';
+
+/** Include only JSON data in a declaration and reject hidden or computed annotations. */
+function outputSchemaJSON(schema: Record<string, unknown>): string {
+  return JSON.stringify(schema, (_key, value: unknown) => {
+    if (value !== null && typeof value === 'object' && !Array.isArray(value) &&
+        Object.values(Object.getOwnPropertyDescriptors(value)).some(property =>
+          !property.enumerable || !Object.hasOwn(property, 'value'))) {
+      throw new TypeError('Expected output schema data properties');
+    }
+    if (typeof value === 'undefined' || typeof value === 'function' || typeof value === 'symbol' ||
+        (typeof value === 'number' && !Number.isFinite(value))) {
+      throw new TypeError('Expected an output schema JSON value');
+    }
+    return value;
+  });
+}
+
+function outputSchemaDigest(schema: Record<string, unknown>): string {
+  return sortedKeysStringify(JSON.parse(outputSchemaJSON(schema)));
+}
 
 /** @internal Registration state used to compensate for a failed reload. */
 export interface RegistrationSnapshot {
@@ -1534,6 +1556,54 @@ export class Registry {
     if (this._shutdown || this._inFlight.has(moduleId) || this._draining.has(moduleId) ||
         !this._isDiscoverable(moduleId)) return null;
     return this._executionGenerations.get(moduleId)?.discoveryToken ?? null;
+  }
+
+  /** Capture an output schema bound to its current published registration. */
+  captureOutputDeclaration(moduleId: string): OutputDeclaration | null {
+    const generation = this.publicGeneration(moduleId);
+    const module = this._modules.get(moduleId) as Record<string, unknown> | undefined;
+    if (generation === null || !module) return null;
+
+    const read = () => {
+      if (this.publicGeneration(moduleId) !== generation) return null;
+      const schema = module['outputSchema'] as Record<string, unknown> | undefined;
+      if (schema == null || typeof schema !== 'object' || Array.isArray(schema)) return null;
+      const annotations = module['annotations'] as ModuleAnnotations | null | undefined;
+      return {
+        schema,
+        source: sourceSchemaFor(schema),
+        streaming: typeof module['stream'] === 'function' || annotations?.streaming === true ||
+          this.getDeclaredAnnotations(moduleId)?.streaming === true,
+      };
+    };
+    try {
+      const captured = read();
+      if (captured === null || this.publicGeneration(moduleId) !== generation) return null;
+      const schema = JSON.parse(outputSchemaJSON(captured.source)) as Record<string, unknown>;
+      const sourceDigest = sortedKeysStringify(schema);
+      // Core may lazily compile a JSON declaration during its first call.
+      // Accept that exact representation, including its preserved annotations.
+      const expectedCompiled = outputSchemaDigest(Kind in captured.source
+        ? captured.source : jsonSchemaToTypeBox(captured.source));
+      if (Kind in captured.schema && outputSchemaDigest(captured.schema) !== expectedCompiled) return null;
+      return {
+        schema,
+        streaming: captured.streaming,
+        isCurrent: () => {
+          try {
+            const current = read();
+            return current !== null && current.streaming === captured.streaming &&
+              outputSchemaDigest(current.source) === sourceDigest &&
+              (!(Kind in current.schema) || outputSchemaDigest(current.schema) === expectedCompiled) &&
+              this.publicGeneration(moduleId) === generation;
+          } catch {
+            return false;
+          }
+        },
+      };
+    } catch {
+      return null;
+    }
   }
 
   /** Return the module descriptor with detached schemas and metadata records. */

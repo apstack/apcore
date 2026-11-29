@@ -315,7 +315,7 @@ export {
 export type { AssertOpenAiStrictOptions } from './schema/openai-strict.js';
 
 // Registry types
-export type { ModuleDescriptor, DiscoveredModule, DependencyInfo } from './registry/types.js';
+export type { ModuleDescriptor, DiscoveredModule, DependencyInfo, OutputDeclaration } from './registry/types.js';
 
 // Registry conflicts
 export { detectIdConflicts } from './registry/conflicts.js';
