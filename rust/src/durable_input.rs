@@ -2,13 +2,13 @@
 
 use std::fmt;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
 
 use crate::policy::{final_arguments_digest, PolicyEvaluationRequest, APPROVAL_TOKEN_KEY};
+use crate::utils::helpers::{safe_json_u64, MAX_SAFE_JSON_INTEGER};
 use crate::{Identity, ModuleError};
 
-const MAX_TIME_MS: u64 = (1 << 53) - 1;
 const REQUEST_ID_KEY: &str = "input_request_id";
 const ANSWER_KEY: &str = "answer";
 const INPUT_REQUIRED_CODE: &str = "INPUT_REQUIRED";
@@ -92,6 +92,7 @@ impl DirectOwner {
 #[serde(deny_unknown_fields)]
 struct InputRecord {
     request_id: String,
+    #[serde(deserialize_with = "deserialize_expiry")]
     expires_at_ms: u64,
     module_id: String,
     module_version: String,
@@ -129,8 +130,13 @@ fn valid_request_id(id: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn deserialize_expiry<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    safe_json_u64(&value).ok_or_else(|| serde::de::Error::custom("Invalid durable input expiry"))
+}
+
 fn valid_expiry(expires_at_ms: u64) -> bool {
-    (1..=MAX_TIME_MS).contains(&expires_at_ms)
+    (1..=MAX_SAFE_JSON_INTEGER).contains(&expires_at_ms)
 }
 
 fn unavailable() -> ModuleError {
@@ -208,7 +214,7 @@ pub fn prepare_input_resume(
 ) -> Result<InputResume, ModuleError> {
     let now_ms = u64::try_from(now_ms)
         .ok()
-        .filter(|now| *now <= MAX_TIME_MS)
+        .filter(|now| *now <= MAX_SAFE_JSON_INTEGER)
         .ok_or_else(|| ModuleError::invalid_input("Invalid input request clock"))?;
     final_arguments_digest(answer)
         .map_err(|_| ModuleError::invalid_input("Input answer is not canonical JSON"))?;

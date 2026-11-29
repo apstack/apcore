@@ -11,7 +11,7 @@ A host uses `prepare_input_resume` (`prepareInputResume` in TypeScript) on a per
 | Record field | Rule |
 | --- | --- |
 | `request_id` | Exactly 32 lowercase ASCII hexadecimal characters. The host supplies an unpredictable ID and inserts it uniquely. IDs are correlators, not credentials. |
-| `expires_at_ms` | Positive JSON safe integer, UTC Unix milliseconds. At `now_ms >= expires_at_ms`, an expired request is unavailable, including retry after completion. |
+| `expires_at_ms` | Positive JSON safe integer, UTC Unix milliseconds. Integral decimal and exponent forms such as `2000.0` and `2e3` are valid. At `now_ms >= expires_at_ms`, an expired request is unavailable, including retry after completion. |
 | `module_id`, `module_version` | Nonempty strings. The version is a specific, immutable effect contract, never a default or a range. The host changes the version when effect or approval-relevant behavior changes. |
 | `caller_id` | Nonempty string or JSON null. Freeze this alongside the effective actor. |
 | `owner` | Exactly `issuer`, `type`, and `id`, each a nonempty string identifying a direct authenticated principal. Delegated identities are outside this initial profile. Roles, scopes, and attributes come from current authentication. |

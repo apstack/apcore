@@ -50,7 +50,9 @@ describe('durable_input.json', () => {
         const resume = prepare();
         expect(resume.moduleId).toBe(moduleId);
         expect(resume.arguments).toEqual(trial.arguments);
-        expect(resume.matches({ ...policyRequest(resume.arguments), identity, callerId: trial.caller_id }, trial.now_ms)).toBe(true);
+        const request = { ...policyRequest(resume.arguments), identity, callerId: trial.caller_id };
+        expect(resume.matches(request, trial.now_ms)).toBe(true);
+        expect(resume.matches(request, (trial.record as { expires_at_ms: number }).expires_at_ms)).toBe(false);
       } else {
         expect(prepare).toThrow(expect.objectContaining({
           code: trial.expected === 'unavailable' ? 'INPUT_RESUME_UNAVAILABLE' : 'GENERAL_INVALID_INPUT',

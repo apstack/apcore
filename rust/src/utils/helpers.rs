@@ -1,8 +1,28 @@
 // APCore Protocol — Helper utilities
 // Spec reference: Pattern matching, call chain guards, error propagation
 
+use serde_json::Value;
+
 use crate::context::Context;
 use crate::errors::{ErrorCode, ModuleError};
+
+pub(crate) const MAX_SAFE_JSON_INTEGER: u64 = (1 << 53) - 1;
+
+/// Read a nonnegative integral JSON number within the portable safe range.
+pub(crate) fn safe_json_u64(value: &Value) -> Option<u64> {
+    if let Some(number) = value.as_u64() {
+        return (number <= MAX_SAFE_JSON_INTEGER).then_some(number);
+    }
+    let number = value.as_f64()?;
+    // JSON Schema treats integral JSON numbers as integers even with a decimal
+    // point or exponent. Within the safe-number range the conversion is exact.
+    if (0.0..=9_007_199_254_740_991.0).contains(&number) && number.fract() == 0.0 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Some(number as u64)
+    } else {
+        None
+    }
+}
 
 /// Default maximum call chain depth before `CallDepthExceeded` is returned.
 pub const DEFAULT_MAX_CALL_DEPTH: usize = 32;

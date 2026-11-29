@@ -95,10 +95,11 @@ fn shared_cases_prepare_and_compare_detached_arguments() {
                 ] {
                     assert!(!resume.matches(&mismatch, now), "{name}");
                 }
-                assert!(
-                    !resume.matches(&request, record["expires_at_ms"].as_i64().unwrap()),
-                    "{name}"
-                );
+                // Ready fixture deadlines are safe integers, even when the JSON
+                // decoder stores the exponent representation as a float.
+                #[allow(clippy::cast_possible_truncation)]
+                let deadline_ms = record["expires_at_ms"].as_f64().unwrap() as i64;
+                assert!(!resume.matches(&request, deadline_ms), "{name}");
                 assert!(!resume.matches(&request, -1), "{name}");
             }
             "unavailable" => {

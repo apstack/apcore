@@ -3,7 +3,8 @@
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 
-use crate::artifacts::{is_media_type, safe_byte_count, MAX_ARTIFACT_BYTES};
+use crate::artifacts::{is_media_type, MAX_ARTIFACT_BYTES};
+use crate::utils::helpers::safe_json_u64;
 
 const MEDIA_PATTERN: &str =
     r"^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}(?![\s\S])";
@@ -151,7 +152,7 @@ fn artifact_assertion(fields: &Map<String, Value>) -> Result<Value, String> {
     let max_bytes = fields
         .get(MAX_BYTES)
         .map_or(Ok(MAX_ARTIFACT_BYTES), |value| {
-            safe_byte_count(value)
+            safe_json_u64(value)
                 .ok_or_else(|| "x-max-bytes must be a nonnegative safe integer".to_owned())
         })?;
     let mut media = json!({"type": "string", "pattern": MEDIA_PATTERN});

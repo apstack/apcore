@@ -105,6 +105,9 @@ def prepare_input_resume(
     if type(record) is not dict or record.keys() != _RECORD_FIELDS:
         raise _unavailable()
     request_id, expires_at_ms = record["request_id"], record["expires_at_ms"]
+    # JSON numbers such as 2e3 are decoded as floats even when integral.
+    if type(expires_at_ms) is float and expires_at_ms.is_integer():
+        expires_at_ms = int(expires_at_ms)
     module_id, module_version = record["module_id"], record["module_version"]
     owner, arguments, stored_caller = record["owner"], record["arguments"], record["caller_id"]
     principal = _direct_principal(identity)

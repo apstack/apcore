@@ -80,7 +80,7 @@ def test_shared_durable_input_fixture(case: dict[str, Any]) -> None:
             (),
         )
         assert resume.matches(policy, case["now_ms"])
-        assert not resume.matches(policy, record["expires_at_ms"])
+        assert not resume.matches(policy, int(record["expires_at_ms"]))
     else:
         with pytest.raises(ModuleError) as error:
             prepare_input_resume(*args)

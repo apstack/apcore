@@ -4,10 +4,11 @@ use async_trait::async_trait;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::utils::helpers::{safe_json_u64, MAX_SAFE_JSON_INTEGER};
 use crate::{Identity, ModuleError};
 
 /// Largest artifact size that round-trips in all SDKs' JSON number APIs.
-pub const MAX_ARTIFACT_BYTES: u64 = 9_007_199_254_740_991;
+pub const MAX_ARTIFACT_BYTES: u64 = MAX_SAFE_JSON_INTEGER;
 /// Default per-read budget in bytes.
 pub const DEFAULT_ARTIFACT_READ_LIMIT: u64 = 8 * 1024 * 1024;
 
@@ -65,28 +66,13 @@ impl<'de> Deserialize<'de> for ArtifactRef {
             Some((
                 fields.get("id")?.as_str()?,
                 fields.get("media_type")?.as_str()?,
-                safe_byte_count(fields.get("size_bytes")?)?,
+                safe_json_u64(fields.get("size_bytes")?)?,
             ))
         };
         let (id, media_type, size_bytes) =
             parts().ok_or_else(|| serde::de::Error::custom("Invalid artifact reference"))?;
         Self::new(id, media_type, size_bytes)
             .map_err(|_| serde::de::Error::custom("Invalid artifact reference"))
-    }
-}
-
-pub(crate) fn safe_byte_count(value: &Value) -> Option<u64> {
-    if let Some(bytes) = value.as_u64() {
-        return (bytes <= MAX_ARTIFACT_BYTES).then_some(bytes);
-    }
-    let bytes = value.as_f64()?;
-    // JSON Schema treats integral JSON numbers as integers even with a decimal
-    // point. Within the safe-number range the conversion is exact.
-    if (0.0..=9_007_199_254_740_991.0).contains(&bytes) && bytes.fract() == 0.0 {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        Some(bytes as u64)
-    } else {
-        None
     }
 }
 

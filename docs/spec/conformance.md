@@ -326,7 +326,7 @@ The following requirements are not met by the SDK implementations in this reposi
 
 ## 8. Conformance Test Fixtures
 
-The repository ships **104 cross-language fixture files** under `conformance/fixtures/` covering **1329 test cases**. `conformance-integrity` checks these two numbers, §8.1's per-fixture counts and its Total row against the fixtures themselves. Each fixture is consumed by all three SDK test runners (§5.2). An SDK declaring a conformance level **MUST** pass every fixture whose tested feature is required at that level (§5.3).
+The repository ships **104 cross-language fixture files** under `conformance/fixtures/` covering **1334 test cases**. `conformance-integrity` checks these two numbers, §8.1's per-fixture counts and its Total row against the fixtures themselves. Each fixture is consumed by all three SDK test runners (§5.2). An SDK declaring a conformance level **MUST** pass every fixture whose tested feature is required at that level (§5.3).
 
 ### 8.1 Fixture Inventory
 
@@ -435,8 +435,8 @@ The repository ships **104 cross-language fixture files** under `conformance/fix
 | [`usage_exporter`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/usage_exporter.json) | 3 | `UsageExporter` push interface (D-55) |
 | [`version_negotiation`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/version_negotiation.json) | 12 | Version negotiation (Algorithm A14) |
 | [`artifact_reference`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/artifact_reference.json) | 34 | Opt-in artifact reference wire shape, media and byte assertions, and schema validation |
-| [`durable_input`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/durable_input.json) | 23 | Durable input request shape and resume binding to identity, caller, deadline, and answer |
-| **Total** | **1329** | **104 fixtures** |
+| [`durable_input`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/durable_input.json) | 28 | Durable input request shape and resume binding to identity, caller, deadline, and answer |
+| **Total** | **1334** | **104 fixtures** |
 
 ### 8.2 Loading Fixtures from a Test Runner
 
