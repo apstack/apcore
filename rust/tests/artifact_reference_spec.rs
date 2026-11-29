@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 #[test]
 fn shared_wire_cases_validate_through_both_entry_points() {
     let path = crate::conformance_env::find_fixtures_root().join("artifact_reference.json");
-    let fixture: Value = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let validator = SchemaValidator::new();
     for test in fixture["test_cases"].as_array().unwrap() {
         let name = test["id"].as_str().unwrap();

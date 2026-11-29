@@ -384,10 +384,12 @@ def _make_schema_assertion(
             # Passing it through as the error type keeps the reported `constraint`
             # specific instead of collapsing every combinator to "value".
             keyword = str(error.validator or "value")
+            if artifact:
+                raise PydanticCustomError(
+                    cast(Any, keyword), "{message}", {"message": _validation_failure_message(keyword)}
+                )
             raise PydanticCustomError(
-                cast(Any, keyword),
-                _validation_failure_message(keyword) if artifact else error.message,
-                None if artifact else {"expected": error.validator_value},
+                cast(Any, keyword), "{message}", {"expected": error.validator_value, "message": error.message}
             )
         return value
 

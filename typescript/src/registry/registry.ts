@@ -48,24 +48,37 @@ import { validateModule } from './validation.js';
 import { matchesVersionHint } from './version.js';
 import { type ManagedDrainPolicy, runManagedDrain } from './managed-drain.js';
 
-/** Include only JSON data in a declaration and reject hidden or computed annotations. */
-function outputSchemaJSON(schema: Record<string, unknown>): string {
-  return JSON.stringify(schema, (_key, value: unknown) => {
-    if (value !== null && typeof value === 'object' && !Array.isArray(value) &&
-        Object.values(Object.getOwnPropertyDescriptors(value)).some(property =>
-          !property.enumerable || !Object.hasOwn(property, 'value'))) {
+/** Capture data properties without invoking getters or serialization hooks. */
+function snapshotOutputSchema(value: unknown, visiting = new Set<object>()): unknown {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean' ||
+      (typeof value === 'number' && Number.isFinite(value))) return value;
+  if (typeof value !== 'object' || visiting.has(value)) {
+    throw new TypeError('Expected an acyclic output schema JSON value');
+  }
+  visiting.add(value);
+  const prototype: unknown = Object.getPrototypeOf(value);
+  const array = Array.isArray(value);
+  if (array ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null) {
+    throw new TypeError('Expected plain output schema data');
+  }
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  const entries = Object.entries(descriptors).filter(([name]) => !array || name !== 'length');
+  if (array && (entries.length !== descriptors['length']?.value ||
+      entries.some(([name], index) => name !== String(index)))) {
+    throw new TypeError('Expected a dense output schema array');
+  }
+  const fields = entries.map(([key, descriptor]) => {
+    if (!descriptor.enumerable || !Object.hasOwn(descriptor, 'value')) {
       throw new TypeError('Expected output schema data properties');
     }
-    if (typeof value === 'undefined' || typeof value === 'function' || typeof value === 'symbol' ||
-        (typeof value === 'number' && !Number.isFinite(value))) {
-      throw new TypeError('Expected an output schema JSON value');
-    }
-    return value;
+    return [key, snapshotOutputSchema(descriptor.value, visiting)] as const;
   });
+  visiting.delete(value);
+  return array ? fields.map(([, item]) => item) : Object.fromEntries(fields);
 }
 
 function outputSchemaDigest(schema: Record<string, unknown>): string {
-  return sortedKeysStringify(JSON.parse(outputSchemaJSON(schema)));
+  return sortedKeysStringify(snapshotOutputSchema(schema));
 }
 
 /** @internal Registration state used to compensate for a failed reload. */
@@ -1579,7 +1592,7 @@ export class Registry {
     try {
       const captured = read();
       if (captured === null || this.publicGeneration(moduleId) !== generation) return null;
-      const schema = JSON.parse(outputSchemaJSON(captured.source)) as Record<string, unknown>;
+      const schema = snapshotOutputSchema(captured.source) as Record<string, unknown>;
       const sourceDigest = sortedKeysStringify(schema);
       // Core may lazily compile a JSON declaration during its first call.
       // Accept that exact representation, including its preserved annotations.

@@ -1,5 +1,5 @@
 import { Executor, Registry, STREAMING_MARKER } from '../../src/index.js';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 const skill = 'reports.download';
 
@@ -66,6 +66,17 @@ describe('Registry.captureOutputDeclaration', () => {
     Object.defineProperty(module.outputSchema.properties.report, 'x-sensitive', { value: true });
     await registry.register(skill, module);
     expect(registry.captureOutputDeclaration(skill)).toBeNull();
+  });
+
+  it('rejects serialization hooks without invoking them', async () => {
+    const registry = new Registry();
+    const module = download();
+    const report = module.outputSchema.properties.report;
+    const toJSON = vi.fn(() => ({ type: 'string', 'x-a2a-artifact': true }));
+    Object.defineProperty(report, 'toJSON', { value: toJSON });
+    await registry.register(skill, module);
+    expect(registry.captureOutputDeclaration(skill)).toBeNull();
+    expect(toJSON).not.toHaveBeenCalled();
   });
 
   it('identifies native streaming modules', async () => {

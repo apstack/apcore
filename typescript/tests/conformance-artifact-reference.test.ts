@@ -92,6 +92,15 @@ describe('artifact reference invocation', () => {
     })).toThrow(expect.objectContaining({ code: 'SCHEMA_PARSE_ERROR' }));
   });
 
+  it('requires artifact subdocuments to be composed before conversion', () => {
+    const child = jsonSchemaToTypeBox({ $ref: '#/$defs/payload', $defs: { payload: artifact } });
+    const validator = new SchemaValidator();
+    expect(validator.validate(ref, child).valid).toBe(true);
+    expect(() => validator.validate({ payload: { ...ref, media_type: '*/*' } }, Type.Object({
+      payload: Type.Optional(child),
+    }))).toThrow(expect.objectContaining({ code: 'SCHEMA_PARSE_ERROR' }));
+  });
+
   it('keeps native TypeBox refinements when adding artifact assertions', () => {
     const name = 'TestArtifactRefinement';
     TypeRegistry.Set(name, (_schema, value) => value === 'approved');

@@ -124,7 +124,7 @@ class DurableInput:
         if row is None:
             raise PermissionError("The request is unavailable for this principal")
         job_id, expires_at, destination = row
-        if destination is None and self._clock() >= expires_at:
+        if self._clock() >= expires_at:
             raise ModuleError("INPUT_REQUEST_EXPIRED", "The input request expired before an answer was recorded")
         return job_id, destination
 

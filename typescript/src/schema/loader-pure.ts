@@ -21,7 +21,7 @@ import {
   type RedactionReferenceContext,
 } from '../utils/redaction-references.js';
 import { KEYWORD_MARKER } from './constants.js';
-import { lowerArtifactReferences } from './artifact-reference.js';
+import { CONVERTED_ARTIFACT_DOCUMENT, lowerArtifactReferences } from './artifact-reference.js';
 
 const sourceSchemas = new WeakMap<TSchema, Record<string, unknown>>();
 const artifactValidationSchemas = new WeakMap<TSchema, TSchema>();
@@ -79,6 +79,7 @@ export function jsonSchemaToTypeBox(
   const converted = _convert(schema, document);
   sourceSchemas.set(converted, schema);
   if (lowered.schema !== schema || lowered.root !== document) {
+    Object.defineProperty(converted, CONVERTED_ARTIFACT_DOCUMENT, { value: true, enumerable: true });
     artifactValidationSchemas.set(converted, _compileArtifactValidation(lowered));
   }
   return converted;

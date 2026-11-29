@@ -12,6 +12,8 @@ const schemaValues = [
   'propertyNames', 'then', 'unevaluatedItems', 'unevaluatedProperties',
 ];
 const draft202012 = 'https://json-schema.org/draft/2020-12/schema';
+// TypeBox preserves the symbol through its native copies and optional wrappers.
+export const CONVERTED_ARTIFACT_DOCUMENT = Symbol('apcore:ArtifactDocument');
 const keywords = ['x-artifact-ref', 'x-media-types', 'x-max-bytes'];
 
 function isSchema(value: unknown): value is Schema {
@@ -51,6 +53,9 @@ export function lowerArtifactReferences(schema: Schema, root = schema): { schema
   function walk(input: unknown): unknown {
     if (!isSchema(input)) return input;
     const value = input;
+    if (Object.hasOwn(value, CONVERTED_ARTIFACT_DOCUMENT)) {
+      throw new SchemaParseError('Compose artifact schema documents before converting them to TypeBox');
+    }
     const known = visited.get(value);
     if (known !== undefined) return known;
     visited.set(value, value);

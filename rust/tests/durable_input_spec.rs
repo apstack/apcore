@@ -38,7 +38,7 @@ fn public_required_error_exposes_only_request_metadata() {
 #[test]
 fn shared_cases_prepare_and_compare_detached_arguments() {
     let path = crate::conformance_env::find_fixtures_root().join("durable_input.json");
-    let fixture: Value = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     for test in fixture["test_cases"].as_array().unwrap() {
         let name = test["id"].as_str().unwrap();
         let record = &test["record"];

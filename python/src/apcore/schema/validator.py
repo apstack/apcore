@@ -10,7 +10,8 @@ from typing import Any, NamedTuple, cast
 from pydantic import BaseModel, PydanticUserError, ValidationError as PydanticValidationError
 from pydantic_core import SchemaValidator as CoreSchemaValidator, core_schema
 
-from apcore.schema._artifact_assertions import lower_artifact_assertions
+from apcore.errors import SchemaParseError
+from apcore.schema._artifact_assertions import _KEYWORDS as _ARTIFACT_KEYWORDS, lower_artifact_assertions
 from apcore.schema.types import SchemaValidationErrorDetail, SchemaValidationResult, _validation_failure_message
 
 __all__ = ["SchemaValidator", "coerce_value"]
@@ -169,6 +170,28 @@ def _native_integer_validator(model: type[BaseModel], _revision: object) -> _Nat
     return _NativeIntegerValidator(CoreSchemaValidator(adapted, **options), has_union)
 
 
+def _native_artifact_metadata(model: type[BaseModel]) -> bool:
+    """Find explicit Pydantic extension metadata when JSON Schema export fails."""
+    pending: list[Any] = [model.__pydantic_core_schema__]
+    visited: set[int] = set()
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, (dict, list, tuple)) or id(node) in visited:
+            continue
+        visited.add(id(node))
+        if isinstance(node, dict):
+            metadata = node.get("metadata")
+            extra = metadata.get("pydantic_js_extra") if isinstance(metadata, dict) else None
+            declared = node.get("cls") if node.get("type") == "model" else None
+            config_extra = declared.model_config.get("json_schema_extra") if isinstance(declared, type) and issubclass(declared, BaseModel) else None
+            if any(isinstance(item, dict) and not _ARTIFACT_KEYWORDS.isdisjoint(item) for item in (extra, config_extra)):
+                return True
+            pending.extend(child for key, child in node.items() if key not in _CORE_SCHEMA_PAYLOAD_KEYS)
+        else:
+            pending.extend(node)
+    return False
+
+
 @lru_cache(maxsize=128)
 def _native_artifact_schema(model: type[BaseModel], _revision: object) -> dict[str, Any] | None:
     if isinstance(getattr(model, "__apcore_source_schema__", None), dict):
@@ -176,6 +199,8 @@ def _native_artifact_schema(model: type[BaseModel], _revision: object) -> dict[s
     try:
         schema = model.model_json_schema()
     except PydanticUserError:
+        if _native_artifact_metadata(model):
+            raise SchemaParseError("Unable to generate the artifact-enabled model schema") from None
         # Native-only models can support calls without having a JSON contract.
         return None
     return lower_artifact_assertions(schema)

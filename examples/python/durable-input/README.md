@@ -27,10 +27,9 @@ and independently requires approval for the answer, including retries.
 The prompt exposes a request ID, allowed choices and a UTC Unix expiry in
 seconds. A repeated request with the same principal and job key returns the
 original prompt and expiry. Use a new job key to start a new attempt after
-expiry. A pending request expires at `now >= expires_at`, including when the
-approval check finishes after the deadline. After completion, the same answer
-can recover the existing result past the prompt expiry while its row is retained,
-subject to the current ACL and approval. A different answer conflicts with the
+expiry. A request expires at `now >= expires_at`, including when the
+approval check finishes after the deadline. Before expiry, the same
+answer can recover the existing result subject to the current ACL and approval. A different answer conflicts with the
 recorded choice.
 
 The delivery row is both the business effect and the durable completion record.
@@ -46,9 +45,8 @@ A separate pending approval flow would use APCore's approval token contract
 and a durable approval handler in addition to this input store.
 
 This prompt-and-answer flow uses existing APCore ACL and approval interfaces.
-Its request and error names are local to the example. See the
-[Durability Boundary](../../../docs/spec/design-durability-boundary.md) for
-the invocation contract.
+Its request and error names are local to the example. Hosts implementing the
+SDK contract can use [InputRequiredError and prepare_input_resume](../../../planning/atlas-durable-input/contract.md).
 
 ## Verify
 

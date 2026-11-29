@@ -111,7 +111,7 @@ def check(db: Path) -> None:
         completed = {"request_id": request_id, "job_id": "job-1", "destination": "north"}
         assert [reply.result() for reply in replies] == [completed, completed]
     assert effects() == [(request_id, "north")]
-    assert run("alice", "approve", 200, "answer", request_id, "north") == completed
+    assert run("alice", "approve", 200, "answer", request_id, "north") == {"error": "INPUT_REQUEST_EXPIRED"}
     assert run("alice", "approve", 102, "answer", request_id, "south") == {"error": "INPUT_ANSWER_CONFLICT"}
     assert run("revoked", "approve", 103, "answer", request_id, "north") == {"error": "ACL_DENIED"}
     assert run("alice", "deny", 103, "answer", request_id, "north") == {"error": "APPROVAL_DENIED"}

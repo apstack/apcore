@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Annotated
 
 import pytest
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from apcore import APCore, ArtifactContent, ArtifactRef, Identity, read_artifact
 from apcore.config import Config
@@ -89,6 +89,23 @@ def test_public_validator_checks_native_annotations() -> None:
     assert not validator.validate({"ref": _BAD}, _NativeInput).valid
     with pytest.raises(SchemaValidationError):
         validator.validate_input({"ref": _BAD}, _NativeInput)
+
+
+def test_unexportable_model_rejects_explicit_artifact_annotations() -> None:
+    class NativeObject:
+        pass
+
+    class NativeOnly(BaseModel):
+        model_config = ConfigDict(arbitrary_types_allowed=True)
+        native: NativeObject = Field(default_factory=NativeObject)
+
+    class ArtifactModel(NativeOnly):
+        ref: _NATIVE_FIELD
+
+    validator = SchemaValidator()
+    assert validator.validate({}, NativeOnly).valid
+    with pytest.raises(SchemaParseError, match="Unable to generate the artifact-enabled model schema"):
+        validator.validate({"ref": _BAD}, ArtifactModel)
 
 
 async def test_pipeline_checks_annotated_inputs_and_outputs() -> None:
