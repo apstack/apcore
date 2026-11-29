@@ -8,8 +8,8 @@ description: "The canonical apcore protocol specification (RFC 2119): module, sc
 
 > Version: 2.0.0
 > Status: Draft
-> Draft Revision: 4
-> Last Updated: 2026-11-28
+> Draft Revision: 5
+> Last Updated: 2026-11-29
 
 ---
 
@@ -2559,6 +2559,22 @@ context_serialization:
     - "services: MUST NOT serialize (runtime injected)"
     - "redacted_inputs: MAY serialize as JSON object"
 ```
+
+#### 5.7.1 In-process invocation attachments
+
+SDKs **MUST** provide derivation methods to attach a call budget, progress
+reporter, or elicitation handler to a Context without changing the D-24
+constructor. Child calls **MUST** inherit the attachments unless the host
+explicitly replaces them. The attachments **MUST NOT** be serialized.
+
+A progress report carries a finite progress value and optional finite total
+and message. Reporting without a reporter completes without sending a report.
+An elicitation request carries a message and an optional JSON Schema object.
+Without a handler, elicitation returns an empty optional result. A reply
+indicates `accept` with object content, `decline`, or `cancel`.
+The invocation's cancellation and deadline **MUST** bound the wait for
+either callback. The adapter owns transport authorization, capability
+negotiation, and the association with the active caller.
 
 ### 5.8 Async Module Specification
 
@@ -5347,6 +5363,31 @@ Preflight evaluates policy on the same validated input its dry traversal obtains
 
 An evaluator has a finite timeout, defaulting to 1,000 milliseconds and bounded by the invocation deadline. Its timeout, malformed verdict, unsupported input representation, or exception is reported as `POLICY_EVALUATION_ERROR` with `retryable: true` and `user_fixable: false`. A denied verdict is `POLICY_DENIED` with `retryable: false`, `user_fixable: true`, and safe user guidance. External cancellation retains the invocation's cancellation outcome. Policy errors and `apcore.policy.decision` telemetry **MUST NOT** carry raw arguments, argument digests, credentials, or evaluator exceptions. A pending credential uses the caller-only approval delivery in §7.4. The policy event **MAY** include the decision, a safe static rule ID, and sensitive schema field paths.
 
+#### 7.4.2 Optional call-tree budgets
+
+A host **MAY** attach a budget with optional call and cost limits and
+per-module cost estimates. The limits, estimates, and actual costs are
+nonnegative integers no greater than 9007199254740991. A missing module
+estimate is zero. Child calls share the same ledger.
+
+For a budgeted invocation, the stock call-chain guard **MUST** reserve one
+slot before dispatch. A budgeted strategy without the guard **MUST** fail
+before business execution. Pending approval, rejection, or cancellation
+before dispatch **MUST** release the slot. The dispatcher **MUST** atomically
+check the estimate against the cost limit and commit the slot and its initial
+charge before calling the handler or starting a stream producer. Each retry
+that starts business execution **MUST** consume a slot and charge. Preflight
+**MUST NOT** check, reserve, or commit budget.
+
+The module **MAY** record an actual total once per active attempt. This
+replacement is atomic. On an actual overrun, the cost report **MUST** raise
+an error and the charge **MUST** remain in the ledger. If the module handles
+that error, normal output validation and completion apply to its result.
+Recording cost without a budget has no effect. Exceeding a limit raises
+nonretryable `CALL_BUDGET_EXCEEDED` with `details.dimension` set to `calls`
+or `cost`. Snapshots report used calls, reserved calls, and total charged
+cost, capping the reported numbers at the largest portable integer.
+
 ### 7.5 Error Types
 
 Implementations **MUST** define the following error types under `ModuleError`:
@@ -5870,6 +5911,10 @@ error_codes:
     description: "Same module call frequency exceeded limit"
     http_status: 508
 
+  CALL_BUDGET_EXCEEDED:
+    description: "Call-tree count or cost limit exceeded (§7.4.2)"
+    http_status: 429
+
   # Approval-related (APPROVAL_*)
   APPROVAL_DENIED:
     description: "Approval was explicitly rejected"
@@ -6050,6 +6095,7 @@ Implementations **MUST NOT** default retry failed module invocations. Retry beha
 | `CALL_DEPTH_EXCEEDED` | **No** | Call chain structure issue, retry won't change |
 | `CIRCULAR_CALL` | **No** | Call chain structure issue, retry won't change |
 | `CALL_FREQUENCY_EXCEEDED` | **No** | Call chain structure issue, retry won't change |
+| `CALL_BUDGET_EXCEEDED` | **No** | The shared call or cost limit has been reached |
 | `GENERAL_INVALID_INPUT` | **No** | Invalid input, caller_id must fix before retry |
 | `FUNC_MISSING_TYPE_HINT` | **No** | Code-level issue, needs developer fix |
 | `FUNC_MISSING_RETURN_TYPE` | **No** | Code-level issue, needs developer fix |
@@ -8702,6 +8748,10 @@ Each entry is interpreted per-entry, by its own spelling:
    Rationale: a process-wide "already reported" set silences the *second* configuration that
    loads the same broken pattern — the reload case and the multi-tenant case, exactly the two
    where an operator most needs to be told.
+6. The scan limit `obs.redaction.max_regex_scan_length` defaults to 65536
+   UTF-8 bytes per string value and accepts nonnegative safe integers.
+   If at least one value regex is active and the encoded string exceeds
+   the limit, SDKs **MUST** replace the entire value before any regex scan.
 
 ##### Protected fields
 
@@ -10410,6 +10460,7 @@ The specification and the SDK have independent version numbers. `CHANGELOG.md` r
 
 | Version | Date | Summary | Records |
 |---|---|---|---|
+| 2.0.0 (draft revision 5) | Unreleased | Define in-process call budgets, progress and elicitation, and limit configured regex scans (§5.7.1, §7.4.2, §8.2, §10.6.1). | [#244](https://github.com/aiperceivable/apcore/issues/244), [Changelog](https://github.com/aiperceivable/apcore/blob/main/CHANGELOG.md) |
 | 2.0.0 (draft revision 4) | Unreleased | Define trusted identity delegation, ACL scope enforcement, and authority binding for discovery and approvals (§6.11, §7.4.1). | D-155, [Changelog](https://github.com/aiperceivable/apcore/blob/main/CHANGELOG.md) |
 | 2.0.0 (draft revision 3) | Unreleased | Add silent ACL visibility, caller-scoped summaries and schema lookup, and `system.manifest.search` (§6.10, §11.3). | D-154, [Changelog](https://github.com/aiperceivable/apcore/blob/main/CHANGELOG.md) |
 | 2.0.0 (draft revision 2) | Unreleased | Add the opt-in post-validation policy evaluator, final-input approval binding, and preflight semantics (§7.2–§7.4.1, §11.3, §12.8). | [Changelog](https://github.com/aiperceivable/apcore/blob/main/CHANGELOG.md) |
