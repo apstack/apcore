@@ -14,6 +14,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-beta.1]
+
+### Added
+
+- Provide governed typed module declarations and packs through the optional `macros` feature. The SDK depends on the same-version `apcore-macros` crate, which is published first.
+- Share a call budget, progress reporting, and elicitation callbacks across a call tree.
+- Bind approval resumption, scoped discovery and schema lookup to the caller's authority.
+
+### Changed
+
+- The default features support the in-memory Core profile. Enable `full` for the host assembly or choose the individual extensions the application uses. Enable `macros` separately for typed declarations.
+- The built-in approval gate rejects approval-required calls without a handler and gates destructive calls by default. Review the policy and persisted approvals before upgrading.
+
 ## [1.0.0-alpha.1]
 
 ### Added

@@ -24,7 +24,7 @@ A schema makes a capability contract machine-readable and validatable. It does n
 
 | Component | Package | Stable | In development |
 |---|---|---|---|
-| Protocol specification | [protocol-spec.md](spec/protocol-spec.md) | `1.66.0` | `2.0.0` (draft revision 4) |
+| Protocol specification | [protocol-spec.md](spec/protocol-spec.md) | `1.66.0` | `2.0.0` (draft revision 5) |
 | Python SDK | `apcore` | `0.33.0` | `1.0.0b1` |
 | TypeScript SDK | `apcore-js` | `0.33.0` | `1.0.0-beta.1` |
 | Rust SDK | `apcore` | `0.33.0` | `1.0.0-beta.1` |

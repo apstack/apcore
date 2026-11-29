@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-beta.1]
+
+This prerelease pairs the Core SDKs with the Protocol 2.0.0 draft revision 5.
+Install `apcore==1.0.0b1` for Python, `apcore-js@1.0.0-beta.1` for TypeScript,
+or `apcore = "=1.0.0-beta.1"` for Rust. Surface adapters continue on their
+own version lines.
+
+Applications that use YAML configuration, filesystem discovery, or managed
+system modules should select the appropriate extension profile. The new
+approval defaults can reject formerly ungated calls. Configure a compatible
+approval handler and review destructive module policy before upgrading.
+The [approval cutover guide](docs/guides/cookbook-approval-flow.md) covers
+pending records and scoped handlers.
+
 ### Added
 
 - Add governed typed Python module handles, TypeScript Standard Schema declarations, and optional Rust module macros and packs.
