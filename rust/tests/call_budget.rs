@@ -140,6 +140,24 @@ async fn call_budget_matches_the_shared_conformance_fixture() {
 }
 
 #[tokio::test]
+async fn preflight_ignores_call_and_cost_limits() {
+    let client = APCore::new();
+    register(&client, false, false);
+
+    for (max_calls, max_cost) in [(Some(0), None), (None, Some(0))] {
+        let budget = budget(max_calls, max_cost);
+        let context = Context::<Value>::anonymous().with_budget(Some(Arc::clone(&budget)));
+        let initial = budget.snapshot();
+        let preflight = client
+            .validate("test.cost", &json!({}), Some(&context))
+            .await
+            .unwrap();
+        assert!(preflight.valid);
+        assert_eq!(budget.snapshot(), initial);
+    }
+}
+
+#[tokio::test]
 async fn charges_only_started_calls_and_replaces_the_estimate_with_actual() {
     let client = APCore::new();
     register(&client, false, false);

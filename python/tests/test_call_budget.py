@@ -93,6 +93,60 @@ async def test_budget_preflight_is_free_and_actual_cost_replaces_the_estimate() 
     assert (spent.calls_used, spent.calls_reserved, spent.cost_used) == (2, 0, 6)
 
 
+@pytest.mark.parametrize("max_calls, max_cost", [(0, None), (None, 0)])
+async def test_preflight_ignores_budget_limits(max_calls: int | None, max_cost: int | None) -> None:
+    client = APCore()
+
+    @client.module("budget.preflight")
+    def target() -> bool:
+        raise AssertionError("Preflight must not execute the module")
+
+    budget = CallBudget(max_calls=max_calls, max_cost=max_cost, estimated_costs={"budget.preflight": 1})
+    context = Context.create().with_budget(budget)
+    initial = budget.snapshot()
+    assert (await client.validate_async("budget.preflight", {}, context)).valid
+    assert budget.snapshot() == initial
+
+
+async def test_handler_can_preserve_its_result_after_a_reported_cost_overrun() -> None:
+    client = APCore()
+    budget = CallBudget(max_cost=1)
+    context = Context.create().with_budget(budget)
+
+    @client.module("budget.report")
+    def report(ctx: Context[Any]) -> bool:
+        with pytest.raises(CallBudgetExceededError, match="cost"):
+            ctx.record_cost(2)
+        return True
+
+    assert await client.call_async("budget.report", {}, context) == {"result": True}
+    with pytest.raises(CallBudgetExceededError, match="cost"):
+        await client.call_async("budget.report", {}, context)
+    snapshot = budget.snapshot()
+    assert (snapshot.calls_used, snapshot.calls_reserved, snapshot.cost_used) == (1, 0, 2)
+
+
+async def test_pending_approval_precedes_the_dispatch_cost_check() -> None:
+    executor = Executor(Registry())
+    client = APCore(executor=executor)
+
+    async def approve(request: ApprovalRequest) -> ApprovalResult:
+        return ApprovalResult("pending", approval_id="cost-review")
+
+    executor.set_approval_handler(CallbackApprovalHandler(approve))
+
+    @client.module("budget.review", requires_approval=True)
+    def review() -> bool:
+        raise AssertionError("Pending approval must not execute the module")
+
+    budget = CallBudget(max_calls=1, max_cost=0, estimated_costs={"budget.review": 1})
+    context = Context.create().with_budget(budget)
+    initial = budget.snapshot()
+    with pytest.raises(ApprovalPendingError):
+        await client.call_async("budget.review", {}, context)
+    assert budget.snapshot() == initial
+
+
 async def test_budget_holds_a_concurrent_slot_then_releases_on_pending() -> None:
     executor = Executor(Registry())
     client = APCore(executor=executor)

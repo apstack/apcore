@@ -390,14 +390,11 @@ class BuiltinCallChainGuard(BaseStep):
             max_call_depth=self._max_call_depth,
             max_module_repeat=self._max_module_repeat,
         )
-        if ctx._call_budget is not None:
-            if ctx.dry_run:
-                ctx._call_budget._check(ctx.module_id)
-            else:
-                if ctx.execution_scope is None:
-                    raise ConfigurationError("CallBudget requires an execution scope")
-                reservation = ctx._budget_reservation = ctx._call_budget._reserve(ctx.module_id)
-                ctx.execution_scope.callback(reservation.release)
+        if ctx._call_budget is not None and not ctx.dry_run:
+            if ctx.execution_scope is None:
+                raise ConfigurationError("CallBudget requires an execution scope")
+            reservation = ctx._budget_reservation = ctx._call_budget._reserve(ctx.module_id)
+            ctx.execution_scope.callback(reservation.release)
         return StepResult(action="continue")
 
 

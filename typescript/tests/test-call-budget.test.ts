@@ -112,6 +112,55 @@ describe('CallBudget', () => {
     expect(high.snapshot()).toEqual({ callsUsed: 1, callsReserved: 0, costUsed: 7 });
   });
 
+  it.each([{ maxCalls: 0 }, { maxCost: 0 }])('does not apply budget limits during preflight (%o)', async (limits) => {
+    const client = new APCore();
+    const execute = vi.fn(() => ({}));
+    await client.register(id, definition(execute));
+    const budget = new CallBudget({ ...limits, estimatedCosts: { [id]: 1 } });
+    const context = Context.create().withBudget(budget);
+    const initial = budget.snapshot();
+    expect((await client.validate(id, {}, context)).valid).toBe(true);
+    expect(budget.snapshot()).toEqual(initial);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('preserves the handler result after a handled cost overrun and retains the charge', async () => {
+    const client = new APCore();
+    const execute = vi.fn((_inputs: unknown, context: Context) => {
+      expect(() => context.recordCost(2)).toThrow(expect.objectContaining({
+        code: 'CALL_BUDGET_EXCEEDED', details: { dimension: 'cost' },
+      }));
+      return {};
+    });
+    await client.register(id, definition(execute));
+    const budget = new CallBudget({ maxCost: 1 });
+    const context = Context.create().withBudget(budget);
+    await expect(client.call(id, {}, context)).resolves.toEqual({});
+    await expect(client.call(id, {}, context)).rejects.toMatchObject({
+      code: 'CALL_BUDGET_EXCEEDED', details: { dimension: 'cost' },
+    });
+    expect(budget.snapshot()).toEqual({ callsUsed: 1, callsReserved: 0, costUsed: 2 });
+    expect(execute).toHaveBeenCalledOnce();
+  });
+
+  it('continues a stream after its producer handles a reported cost overrun', async () => {
+    const client = new APCore();
+    const stream = vi.fn(async function* (_inputs: unknown, context: Context) {
+      expect(() => context.recordCost(2)).toThrow(expect.objectContaining({ code: 'CALL_BUDGET_EXCEEDED' }));
+      yield { done: true };
+    });
+    await client.register(id, { ...definition(() => ({})), stream, [STREAMING_MARKER]: true,
+      annotations: createAnnotations({ streaming: true }) });
+    const budget = new CallBudget({ maxCost: 1 });
+    const context = Context.create().withBudget(budget);
+    const running = client.streamWithCompletion(id, {}, context);
+    await expect(running.chunks.next()).resolves.toMatchObject({ value: { done: true }, done: false });
+    await expect(running.chunks.next()).resolves.toMatchObject({ done: true });
+    await expect(running.completion).resolves.toMatchObject({ reason: 'completed' });
+    expect(budget.snapshot()).toEqual({ callsUsed: 1, callsReserved: 0, costUsed: 2 });
+    expect(stream).toHaveBeenCalledOnce();
+  });
+
   it('charges a stream only when its registered producer starts and supports actual settlement', async () => {
     const client = new APCore();
     const stream = vi.fn(async function* (_inputs: unknown, context: Context) {

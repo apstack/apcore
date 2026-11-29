@@ -167,9 +167,9 @@ A budget counts invocations that start business execution. Pending approval,
 input rejection, and cancellation before dispatch release their reservations.
 Each dispatched retry consumes a call. A host can assign a cost estimate in
 integer units to each module. During execution, `record_cost` or `recordCost`
-replaces the estimate once with the actual total for that attempt. A reported
-overrun remains charged and returns `CALL_BUDGET_EXCEEDED`. Preflight leaves
-the budget unchanged.
+replaces the estimate once with the actual total for that attempt. On an
+overrun, the method raises `CALL_BUDGET_EXCEEDED` and the actual charge stays
+in the budget. Preflight runs independently of the budget.
 
 === "Python"
 

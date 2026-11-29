@@ -17,7 +17,7 @@ import { createApprovalRequest, createApprovalResult, takeApprovalToken } from '
 import type { Config } from './config.js';
 import { getDefault } from './config-defaults.js';
 import { CancelToken, awaitExecution } from './cancel.js';
-import { assertBudgetDispatch, bindBudgetContext, commitBudgetCall, recordBudgetProducer, reserveBudgetCall } from './call-budget.js';
+import { bindBudgetContext, commitBudgetCall, recordBudgetProducer, reserveBudgetCall } from './call-budget.js';
 import { Context } from './context.js';
 import { assertDeclarationInvocation, recordDeclarationDispatch } from './declaration-invocation.js';
 import { authorityKeyOf, hasScopeCeiling } from './identity.js';
@@ -1078,7 +1078,6 @@ export class BuiltinExecute implements Step {
       timeoutMs,
       isModuleIdempotent(mod),
     );
-    assertBudgetDispatch(ctx);
     if (output == null) {
       throw new ModuleExecuteError(ctx.moduleId, 'Return value cannot be None');
     }
@@ -1102,16 +1101,7 @@ export class BuiltinExecute implements Step {
     let settleBudget: (() => void) | undefined;
     try {
       settleBudget = commitBudgetCall(ctx);
-      const stream = createStream();
-      if (!settleBudget) {
-        yield* stream;
-        return;
-      }
-      for await (const chunk of stream) {
-        assertBudgetDispatch(ctx);
-        yield chunk;
-      }
-      assertBudgetDispatch(ctx);
+      yield* createStream();
     } finally {
       settleBudget?.();
       release?.();

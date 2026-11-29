@@ -62,23 +62,15 @@ class CallBudget:
                 min(self._cost_used, _MAX_SAFE_INTEGER),
             )
 
-    def _check_allowance(self, estimate: int) -> None:
-        if self._max_calls is not None and self._calls_used + self._calls_reserved >= self._max_calls:
-            raise CallBudgetExceededError("calls")
-        self._check_cost(self._cost_used + estimate)
-
     def _check_cost(self, cost: int) -> None:
         if self._max_cost is not None and cost > self._max_cost:
             raise CallBudgetExceededError("cost")
 
-    def _check(self, module_id: str) -> None:
-        with self._lock:
-            self._check_allowance(self._estimated_costs.get(module_id, 0))
-
     def _reserve(self, module_id: str) -> _CallReservation:
         estimate = self._estimated_costs.get(module_id, 0)
         with self._lock:
-            self._check_allowance(estimate)
+            if self._max_calls is not None and self._calls_used + self._calls_reserved >= self._max_calls:
+                raise CallBudgetExceededError("calls")
             self._calls_reserved += 1
             return _CallReservation(self, estimate)
 

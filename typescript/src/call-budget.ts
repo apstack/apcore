@@ -69,7 +69,6 @@ interface Attempt {
   state: 'initial' | 'reserved' | 'running' | 'settled' | 'released';
   removeCancelListener?: () => void;
   actualRecorded?: boolean;
-  overrun?: CallBudgetExceededError;
   producer?: AsyncGenerator<Record<string, unknown>>;
 }
 
@@ -171,8 +170,7 @@ export function recordBudgetCost(context: Context<unknown>, actual: number): voi
   const { ledger } = attempt;
   ledger.costUsed += settled - attempt.estimate;
   if (ledger.maxCost !== null && ledger.costUsed > ledger.maxCost) {
-    attempt.overrun = new CallBudgetExceededError('cost');
-    throw attempt.overrun;
+    throw new CallBudgetExceededError('cost');
   }
 }
 
@@ -196,7 +194,6 @@ export function assertBudgetDispatch(ctx: PipelineContext, allowProducer: boolea
   if (attempt && attempt.state !== 'running' && attempt.state !== 'settled' && !(allowProducer && attempt.producer)) {
     throw new BudgetPipelineError();
   }
-  if (attempt?.overrun) throw attempt.overrun;
 }
 
 /** @internal Release a count that could not reach business dispatch. */

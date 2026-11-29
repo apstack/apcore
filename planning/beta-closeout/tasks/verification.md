@@ -15,6 +15,8 @@ SDK and documentation workflows passed for the same Surfaces commit.
 - Core runtime commit `7573f0de32634e00ba0585d42094613c0add9a76`. [Distribution verification](https://github.com/aiperceivable/apcore/actions/runs/46143380753)
 - Surfaces commit `33e4d6d864d163ae3f297e04454fcba28da1a584`. [Paired compatibility](https://github.com/aiperceivable/apcore-surfaces/actions/runs/46143692117)
 
-The proposed protocol revision awaits maintainer approval before the final PRs.
-Released packages and external pilot evidence are tracked separately in
-the blueprint's GA criteria.
+The maintainer approved draft revision 5 during candidate preparation.
+[Specification discussion](https://github.com/aiperceivable/apcore/issues/244)
+
+Released packages and external pilot evidence are tracked in the blueprint's
+GA criteria.
