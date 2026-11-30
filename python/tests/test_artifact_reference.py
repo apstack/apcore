@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Annotated
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, ValidationError
 
 from apcore import APCore, ArtifactContent, ArtifactRef, Identity, read_artifact
 from apcore.config import Config
@@ -89,6 +89,60 @@ def test_public_validator_checks_native_annotations() -> None:
     assert not validator.validate({"ref": _BAD}, _NativeInput).valid
     with pytest.raises(SchemaValidationError):
         validator.validate_input({"ref": _BAD}, _NativeInput)
+
+
+async def test_native_artifact_assertions_follow_pydantic_field_resolution() -> None:
+    class Payload(BaseModel):
+        model_config = ConfigDict(populate_by_name=True)
+        reference: _NATIVE_FIELD | None = Field(
+            default=None,
+            validation_alias=AliasChoices("wireRef", AliasPath("files", 0)),
+            serialization_alias="savedRef",
+        )
+
+    class Request(BaseModel):
+        payloads: list[Payload]
+
+    class Module:
+        input_schema = Request
+        output_schema = _NativeInput
+        description = "Accept a nested artifact reference"
+
+        def execute(self, inputs, context):
+            return {"ref": _GOOD}
+
+    core = APCore()
+    core.register("artifact.aliases", Module())
+    validator = SchemaValidator()
+    try:
+        for key in ("reference", "wireRef", "files"):
+            good = {"payloads": [{key: [_GOOD] if key == "files" else _GOOD}]}
+            bad = {"payloads": [{key: [_BAD] if key == "files" else _BAD}]}
+            assert validator.validate(good, Request).valid
+            assert not validator.validate(bad, Request).valid
+            with pytest.raises(SchemaValidationError):
+                validator.validate_input(bad, Request)
+            with pytest.raises(SchemaValidationError, match="Input validation failed"):
+                await core.call_async("artifact.aliases", bad)
+            assert await core.call_async("artifact.aliases", good) == {"ref": _GOOD}
+        # Pydantic gives the selected alias precedence over the field name.
+        assert validator.validate({"payloads": [{"wireRef": _GOOD, "reference": _BAD}]}, Request).valid
+        # Native Pydantic validation may fail first. Instance keys must remain private.
+        bad = {"payloads": [{"reference": {"sensitive-location": object()}}]}
+        assert "sensitive-location" not in repr(validator.validate(bad, Request))
+    finally:
+        await core.shutdown()
+
+
+def test_artifact_field_name_ignored_when_only_the_alias_is_enabled() -> None:
+    class Payload(BaseModel):
+        model_config = ConfigDict(extra="allow")
+        reference: _NATIVE_FIELD | None = Field(default=None, alias="wireRef")
+
+    validator = SchemaValidator()
+    assert validator.validate({"reference": _BAD}, Payload).valid
+    assert validator.validate({"reference": _BAD, "wireRef": _GOOD}, Payload).valid
+    assert not validator.validate({"reference": _GOOD, "wireRef": _BAD}, Payload).valid
 
 
 def test_unexportable_model_rejects_explicit_artifact_annotations() -> None:

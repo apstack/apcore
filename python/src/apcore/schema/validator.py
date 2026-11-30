@@ -7,7 +7,9 @@ from functools import lru_cache
 from inspect import signature
 from typing import Any, NamedTuple, cast
 
-from pydantic import BaseModel, PydanticUserError, ValidationError as PydanticValidationError
+from pydantic import AliasChoices, AliasPath, BaseModel, PydanticUserError, RootModel
+from pydantic import ValidationError as PydanticValidationError
+from pydantic_core import PydanticUndefined
 from pydantic_core import SchemaValidator as CoreSchemaValidator, core_schema
 
 from apcore.errors import SchemaParseError
@@ -197,7 +199,7 @@ def _native_artifact_schema(model: type[BaseModel], _revision: object) -> dict[s
     if isinstance(getattr(model, "__apcore_source_schema__", None), dict):
         return None  # Generated models already compile their artifact assertions.
     try:
-        schema = model.model_json_schema()
+        schema = model.model_json_schema(by_alias=False)
     except PydanticUserError:
         if _native_artifact_metadata(model):
             raise SchemaParseError("Unable to generate the artifact-enabled model schema") from None
@@ -206,29 +208,101 @@ def _native_artifact_schema(model: type[BaseModel], _revision: object) -> dict[s
     return lower_artifact_assertions(schema)
 
 
-def _check_native_artifacts(
-    model: type[BaseModel], data: Any, *, json_mode: bool = False
-) -> SchemaValidationResult | None:
-    lowered = _native_artifact_schema(model, model.__pydantic_validator__)
-    if lowered is None:
-        return None
+def _raw_alias_value(data: Any, path: list[str | int]) -> Any:
+    for key in path:
+        if isinstance(data, str):
+            return PydanticUndefined
+        try:
+            data = data[key]
+        except (KeyError, IndexError, TypeError):
+            return PydanticUndefined
+    return data
+
+
+def _artifact_payload(data: Any, instance: Any) -> Any:
+    """Project accepted input keys to field names without coercing the raw artifact values."""
+    if isinstance(instance, RootModel):
+        return _artifact_payload(data.root if isinstance(data, RootModel) else data, instance.root)
+    if isinstance(instance, BaseModel):
+        model = type(instance)
+        if not isinstance(data, dict):
+            data = {**(instance.model_extra or {}), **vars(instance)}
+            use_aliases = False
+        else:
+            use_aliases = model.model_config.get("validate_by_alias", True)
+        use_names = not use_aliases or model.model_config.get(
+            "validate_by_name", model.model_config.get("populate_by_name", False)
+        )
+        fields = {}
+        consumed = set()
+        for name, field in model.model_fields.items():
+            if name not in instance.model_fields_set:
+                continue
+            alias = field.validation_alias if use_aliases else None
+            choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
+            if alias is None or use_names:
+                choices = [*choices, name]
+            for choice in choices:
+                if choice is None:
+                    continue
+                path = choice.path if isinstance(choice, AliasPath) else [choice]
+                raw = _raw_alias_value(data, path)
+                if raw is not PydanticUndefined:
+                    consumed.add(path[0])
+                    fields[name] = _artifact_payload(raw, getattr(instance, name))
+                    break
+        extras = {key: value for key, value in data.items() if key not in consumed and key not in model.model_fields}
+        return {**extras, **fields}
+    if isinstance(data, dict) and isinstance(instance, dict):
+        return {key: _artifact_payload(value, instance.get(key)) for key, value in data.items()}
+    if isinstance(data, (list, tuple)) and isinstance(instance, (list, tuple)) and len(data) == len(instance):
+        return [_artifact_payload(raw, item) for raw, item in zip(data, instance, strict=True)]
+    return data
+
+
+def _check_native_artifacts(lowered: dict[str, Any], data: Any, instance: BaseModel) -> SchemaValidationResult:
     from apcore.schema.hardening import _validate_schema
     from apcore.schema.loader import _to_jsonable
 
-    payload = json.loads(data) if json_mode else _to_jsonable(data, by_alias=True)
-    return _validate_schema(payload, lowered, artifact=True, warn_formats=False)
+    return _validate_schema(_to_jsonable(_artifact_payload(data, instance)), lowered, artifact=True, warn_formats=False)
+
+
+def _native_artifact_failure() -> SchemaValidationResult:
+    return SchemaValidationResult(
+        valid=False,
+        errors=[
+            SchemaValidationErrorDetail(
+                path="",
+                keyword="x-artifact-ref",
+                message="Value does not satisfy the artifact-enabled schema",
+            )
+        ],
+        error_code="SCHEMA_VALIDATION_ERROR",
+    )
 
 
 def _validate_strict_model(model: type[BaseModel], data: Any, *, json_mode: bool) -> Any:
     """Validate in the caller's mode without general type coercion."""
-    original = model.model_validate_json if json_mode else model.model_validate
     if not isinstance(model, type) or not issubclass(model, BaseModel):
+        original = model.model_validate_json if json_mode else model.model_validate
         return original(data, strict=True)
 
-    artifact_result = _check_native_artifacts(model, data, json_mode=json_mode)
-    if artifact_result is not None and not artifact_result.valid:
-        raise artifact_result.to_error()
+    lowered = _native_artifact_schema(model, model.__pydantic_validator__)
+    try:
+        instance = _validate_native_model(model, data, json_mode=json_mode)
+    except PydanticValidationError:
+        if lowered is not None:
+            raise _native_artifact_failure().to_error() from None
+        raise
+    if lowered is not None:
+        result = _check_native_artifacts(lowered, json.loads(data) if json_mode else data, instance)
+        if not result.valid:
+            raise result.to_error()
+    return instance
 
+
+def _validate_native_model(model: type[BaseModel], data: Any, *, json_mode: bool) -> BaseModel:
+    original = model.model_validate_json if json_mode else model.model_validate
     default = BaseModel.model_validate_json if json_mode else BaseModel.model_validate
     revision = model.__pydantic_validator__
     if getattr(original, "__func__", None) is not getattr(default, "__func__", None) or not isinstance(
@@ -315,9 +389,7 @@ class SchemaValidator:
             from apcore.schema.hardening import _validate_schema
 
             return _validate_schema(data, lowered, artifact=True)
-        artifact_result = _check_native_artifacts(model, data)
-        if artifact_result is not None and not artifact_result.valid:
-            return artifact_result
+        native_artifacts = _native_artifact_schema(model, model.__pydantic_validator__)
 
         union_result = self._validate_top_level_union(data, model)
         if union_result is not None:
@@ -328,21 +400,29 @@ class SchemaValidator:
         # combinator (`{"allOf": [...]}`), applicator or property-count keyword
         # declares no `properties` either, and `generate_model` expresses those as
         # model-level validators. Taking the shortcut there accepted every input.
-        if not model.model_fields and not getattr(model, "__apcore_has_assertions__", False):
+        if (
+            native_artifacts is None
+            and not model.model_fields
+            and not getattr(model, "__apcore_has_assertions__", False)
+        ):
             extra_cfg = model.model_config.get("extra", "ignore")
             if extra_cfg != "forbid":
                 return SchemaValidationResult(valid=True, errors=[])
 
         try:
-            model.model_validate(data, strict=not self._coerce_types)
+            instance = model.model_validate(data, strict=not self._coerce_types)
+            if native_artifacts is not None:
+                return _check_native_artifacts(native_artifacts, data, instance)
             return SchemaValidationResult(valid=True, errors=[])
         except PydanticValidationError as e:
+            if native_artifacts is not None:
+                return _native_artifact_failure()
             # A-D-036 / A-D-034: populate the canonical error_code on the public
             # validation path so consumers (and cross-SDK parity) see
             # SCHEMA_VALIDATION_ERROR (spec §8.2) rather than None.
             return SchemaValidationResult(
                 valid=False,
-                errors=self._pydantic_error_to_details(e, hide_instance=artifact_result is not None),
+                errors=self._pydantic_error_to_details(e),
                 error_code="SCHEMA_VALIDATION_ERROR",
             )
 
@@ -395,23 +475,27 @@ class SchemaValidator:
     def _validate_and_dump(self, data: dict[str, Any], model: type[BaseModel]) -> dict[str, Any]:
         """Validate data and return model_dump(). Raises SchemaValidationError on failure."""
         data = self._coerce(data, model)
-        artifact_result = _check_native_artifacts(model, data)
-        if artifact_result is not None and not artifact_result.valid:
-            raise artifact_result.to_error()
+        native_artifacts = _native_artifact_schema(model, model.__pydantic_validator__)
         try:
             instance = model.model_validate(data, strict=not self._coerce_types)
+            if native_artifacts is not None:
+                result = _check_native_artifacts(native_artifacts, data, instance)
+                if not result.valid:
+                    raise result.to_error()
             generated = isinstance(getattr(model, "__apcore_source_schema__", None), dict)
             return instance.model_dump(exclude_unset=generated)
         except PydanticValidationError as e:
-            result = SchemaValidationResult(valid=False, errors=self._pydantic_error_to_details(e))
+            result = (
+                _native_artifact_failure()
+                if native_artifacts is not None
+                else SchemaValidationResult(valid=False, errors=self._pydantic_error_to_details(e))
+            )
         raise result.to_error()
 
-    def _pydantic_error_to_details(
-        self, error: PydanticValidationError, *, hide_instance: bool = False
-    ) -> list[SchemaValidationErrorDetail]:
+    def _pydantic_error_to_details(self, error: PydanticValidationError) -> list[SchemaValidationErrorDetail]:
         """Convert Pydantic v2 ValidationError to apcore error details."""
         details: list[SchemaValidationErrorDetail] = []
-        for err in error.errors(include_input=not hide_instance, include_context=not hide_instance):
+        for err in error.errors():
             loc = err.get("loc", ())
             pydantic_type = err.get("type", "")
             if pydantic_type in {"missing", "extra_forbidden"}:

@@ -9,7 +9,7 @@
  * audited by `tests/browser-entry.test.ts`.
  */
 
-import { Kind, TransformKind, Type, TypeRegistry, type TSchema } from '@sinclair/typebox';
+import { Kind, OptionalKind, ReadonlyKind, TransformKind, Type, TypeRegistry, type TSchema } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 import { applicatorFailure, containsNeedsEvaluator, hasApplicatorKeyword } from './applicators.js';
 import { SchemaCircularRefError, SchemaNotFoundError } from '../errors.js';
@@ -26,6 +26,7 @@ import { CONVERTED_ARTIFACT_DOCUMENT, lowerArtifactReferences } from './artifact
 const sourceSchemas = new WeakMap<TSchema, Record<string, unknown>>();
 const artifactValidationSchemas = new WeakMap<TSchema, TSchema>();
 const artifactValidation = new WeakSet<TSchema>();
+const nativeArtifactRoots = new WeakMap<Record<string, unknown>, TSchema>();
 const referenceContexts = new WeakMap<Record<string, unknown>, RedactionReferenceContext>();
 
 /** @internal Return the original schema document for schema-aware capture. */
@@ -101,7 +102,9 @@ export function isArtifactValidationSchema(schema: TSchema): boolean {
 }
 
 function _compileArtifactValidation(lowered: ReturnType<typeof lowerArtifactReferences>): TSchema {
+  if (Kind in lowered.root) nativeArtifactRoots.set(lowered.root, lowered.root as TSchema);
   const compiled = _convert(lowered.schema, lowered.root);
+  if (nativeArtifactRoots.has(lowered.root)) nativeArtifactRoots.set(lowered.root, compiled);
   sourceSchemas.set(compiled, lowered.schema);
   artifactValidation.add(compiled);
   return compiled;
@@ -109,6 +112,9 @@ function _compileArtifactValidation(lowered: ReturnType<typeof lowerArtifactRefe
 
 function _convert(schema: Record<string, unknown> | boolean, root: Record<string, unknown>): TSchema {
   if (typeof schema === 'boolean') return schema ? Type.Unknown() : Type.Never();
+  if (nativeArtifactRoots.has(root) && Kind in schema) {
+    return _convertNativeArtifactNode(schema as TSchema, root);
+  }
   const ref = typeof schema['$ref'] === 'string' ? _convertRef(schema['$ref'], schema, root) : null;
 
   const rawType = schema['type'];
@@ -558,7 +564,8 @@ function _checkRef(
     converted = _convert(target, root);
     byRoot.set(root, converted);
   }
-  return Value.Check(converted, value);
+  const nativeRoot = nativeArtifactRoots.get(root);
+  return nativeRoot?.$id === undefined ? Value.Check(converted, value) : Value.Check(converted, [nativeRoot], value);
 }
 
 if (!TypeRegistry.Has(REF_KIND)) {
@@ -723,6 +730,44 @@ const NATIVE_SCHEMA_CHILDREN: ReadonlyMap<string, readonly string[]> = new Map([
 
 const NATIVE_SCHEMA_MAPS = new Set(['$defs', 'properties', 'patternProperties']);
 
+const NATIVE_COMBINATORS: ReadonlyMap<string, string> = new Map([
+  ['Intersect', 'allOf'], ['Union', 'anyOf'], ['Not', 'not'], ['Literal', 'const'],
+]);
+
+/** Apply JSON assertions at the native node that owns them, before selecting any branch. */
+function _convertNativeArtifactNode(schema: TSchema, root: Record<string, unknown>): TSchema {
+  const kind = schema[Kind];
+  const node = { ...schema };
+  for (const keyword of NATIVE_SCHEMA_CHILDREN.get(kind) ?? []) {
+    node[keyword] = _mapNativeChildren(keyword, schema[keyword], (child) =>
+      _convert(child, root), true);
+  }
+
+  const extra = Object.fromEntries(COMBINATOR_KEYWORDS
+    .filter((keyword) => keyword in schema && keyword !== NATIVE_COMBINATORS.get(kind))
+    .map((keyword) => [keyword, schema[keyword]]));
+  const assertions = _combinatorMembers(extra, root);
+  if (hasApplicatorKeyword(schema)) {
+    // The exact JSON numeric/contains predicates supersede TypeBox's approximation.
+    if (kind === 'Integer' || kind === 'Number') delete node['multipleOf'];
+    if (kind === 'Array' && containsNeedsEvaluator(schema)) delete node['contains'];
+    assertions.push(_applicatorNode(schema, root));
+  }
+  if (assertions.length === 0) return node;
+
+  // Refs and property modifiers must apply to the complete, combined schema.
+  delete node.$id;
+  Reflect.deleteProperty(node, TransformKind);
+  const wrapped = Type.Intersect([node, ...assertions], {
+    $id: schema.$id,
+    ...(typeof schema['type'] === 'string' ? { type: schema['type'] } : {}),
+  });
+  for (const symbol of [OptionalKind, ReadonlyKind, TransformKind]) {
+    if (symbol in schema) Reflect.set(wrapped, symbol, Reflect.get(schema, symbol));
+  }
+  return _annotate(wrapped, schema);
+}
+
 /** @internal Apply our decimal predicate to native TypeBox numeric schemas. */
 export function withExactTypeBoxMultipleOf(schema: TSchema): TSchema {
   return _normalizeNativeMultipleOf(schema, new WeakMap());
@@ -764,11 +809,21 @@ function _normalizeNativeMultipleOf(schema: TSchema, seen: WeakMap<TSchema, TSch
 }
 
 function _normalizeNativeChildren(keyword: string, value: unknown, seen: WeakMap<TSchema, TSchema>): unknown {
-  const walk = (child: unknown): unknown => (
-    child !== null && typeof child === 'object' && Kind in child
-      ? _normalizeNativeMultipleOf(child as TSchema, seen)
-      : child
-  );
+  return _mapNativeChildren(keyword, value, (child) => _normalizeNativeMultipleOf(child as TSchema, seen));
+}
+
+function _mapNativeChildren(
+  keyword: string,
+  value: unknown,
+  convert: (child: Record<string, unknown> | boolean) => TSchema,
+  includeRaw = false,
+): unknown {
+  const walk = (child: unknown): unknown => {
+    if (child !== null && typeof child === 'object' && (Kind in child || includeRaw)) {
+      return convert(child as Record<string, unknown>);
+    }
+    return child;
+  };
   if (Array.isArray(value)) {
     const children = value.map(walk);
     return children.some((child, index) => child !== value[index]) ? children : value;

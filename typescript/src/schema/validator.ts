@@ -10,7 +10,7 @@ import { validationResultToError } from './types.js';
 import { KEYWORD_MARKER } from './constants.js';
 import { FORMAT_VALIDATORS, withFormatsAsAnnotations } from './formats.js';
 import {
-  convertedApplicatorFailure, isArtifactValidationSchema, sourceSchemaFor, withArtifactReferences, withExactTypeBoxMultipleOf,
+  convertedApplicatorFailure, isArtifactValidationSchema, withArtifactReferences, withExactTypeBoxMultipleOf,
 } from './loader-pure.js';
 
 function artifactValidationFailure(errorCode = 'SCHEMA_VALIDATION_ERROR'): SchemaValidationResult {
@@ -19,14 +19,6 @@ function artifactValidationFailure(errorCode = 'SCHEMA_VALIDATION_ERROR'): Schem
     errorCode,
     errors: [{ path: '', keyword: 'x-artifact-ref', message: 'Value does not satisfy the artifact-enabled schema' }],
   };
-}
-
-function nativeArtifactContract(schema: TSchema, lowered: TSchema): TSchema | undefined {
-  // Keep TypeBox's host-defined refinements alongside the JSON Schema assertions.
-  if (schema !== lowered && Kind in schema && sourceSchemaFor(schema) === schema) {
-    return withExactTypeBoxMultipleOf(schema);
-  }
-  return undefined;
 }
 
 /**
@@ -227,9 +219,8 @@ export class SchemaValidator {
   validate(data: Record<string, unknown>, schema: TSchema): SchemaValidationResult {
     const declaredSchema = withArtifactReferences(schema);
     const validationSchema = withExactTypeBoxMultipleOf(declaredSchema);
-    const nativeSchema = nativeArtifactContract(schema, declaredSchema);
     return withFormatsAsAnnotations(declaredSchema, () =>
-      this._validate(this._coerce(data, validationSchema), validationSchema, nativeSchema));
+      this._validate(this._coerce(data, validationSchema), validationSchema));
   }
 
   /**
@@ -245,10 +236,7 @@ export class SchemaValidator {
     return coerceValue(data, schema) as Record<string, unknown>;
   }
 
-  private _validate(data: Record<string, unknown>, schema: TSchema, nativeSchema?: TSchema): SchemaValidationResult {
-    if (nativeSchema && !withFormatsAsAnnotations(nativeSchema, () => this._passesStructural(data, nativeSchema))) {
-      return artifactValidationFailure();
-    }
+  private _validate(data: Record<string, unknown>, schema: TSchema): SchemaValidationResult {
     const result = this._validateSchema(data, schema);
     return result.valid || !isArtifactValidationSchema(schema)
       ? result
@@ -389,7 +377,7 @@ export class SchemaValidator {
       }
       return null;
     }
-    if (!branches.some((b) => Value.Check(b, data))) {
+    if (!Value.Check(schema, data)) {
       return {
         valid: false,
         errors: [{ path: '', message: 'anyOf: no branches matched', keyword: 'anyOf' }],
@@ -410,20 +398,18 @@ export class SchemaValidator {
   private _validateAndReturn(data: Record<string, unknown>, schema: TSchema): Record<string, unknown> {
     const declaredSchema = withArtifactReferences(schema);
     const validationSchema = withExactTypeBoxMultipleOf(declaredSchema);
-    const nativeSchema = nativeArtifactContract(schema, declaredSchema);
     return withFormatsAsAnnotations(declaredSchema, () => {
       // Route through _validate() so union schemas surface their specific error
       // code (SCHEMA_UNION_NO_MATCH / SCHEMA_UNION_AMBIGUOUS) and plain failures
       // surface SCHEMA_VALIDATION_ERROR — all preserved through the thrown error.
       const value = this._coerce(data, validationSchema);
-      const result = this._validate(value, validationSchema, nativeSchema);
+      const result = this._validate(value, validationSchema);
       if (!result.valid) {
         throw validationResultToError(result);
       }
 
       if (this._coerceTypes) {
-        return withFormatsAsAnnotations(nativeSchema ?? declaredSchema, () =>
-          Value.Decode(nativeSchema ?? validationSchema, value) as Record<string, unknown>);
+        return Value.Decode(validationSchema, value) as Record<string, unknown>;
       }
       return value;
     });

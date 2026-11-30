@@ -117,6 +117,50 @@ describe('artifact reference invocation', () => {
     }
   });
 
+  it('matches native refinements and artifact assertions in the same union branch', async () => {
+    const kind = 'TestArtifactUnion';
+    TypeRegistry.Set(kind, (_schema, value) => value === 'local');
+    try {
+      const payload = Type.Union([
+        Type.Unsafe({ [Kind]: kind }),
+        Type.Object({}, artifact),
+      ]);
+      const schema = Type.Object({ items: Type.Array(payload) });
+      const correct = { items: ['local', ref] };
+      const oversized = { items: [{ ...ref, size_bytes: 3 }] };
+      const validator = new SchemaValidator();
+      expect(validator.validate(correct, schema).valid).toBe(true);
+      expect(validator.validate(oversized, schema).valid).toBe(false);
+      const registry = new Registry();
+      const execute = vi.fn(() => ({ accepted: true }));
+      await registry.register('test.union', {
+        description: 'Accept local or stored input',
+        inputSchema: schema,
+        outputSchema: Type.Object({ accepted: Type.Boolean() }),
+        execute,
+      });
+      const executor = new Executor({ registry });
+      await expect(executor.call('test.union', oversized)).rejects.toMatchObject({ code: 'SCHEMA_VALIDATION_ERROR' });
+      expect(execute).not.toHaveBeenCalled();
+      await expect(executor.call('test.union', correct)).resolves.toEqual({ accepted: true });
+    } finally {
+      TypeRegistry.Delete(kind);
+    }
+  });
+
+  it('keeps artifact assertions on recursive native references and in conditional branches', () => {
+    const schema = Type.Recursive((self) => Type.Object({
+      reference: Type.Optional(Type.Object({}, artifact)),
+      next: Type.Optional(self),
+    }, {
+      if: { required: ['next'] },
+      then: { properties: { reference: artifact } },
+    }), { $id: 'ArtifactChain' });
+    const validator = new SchemaValidator();
+    expect(validator.validate({ reference: ref, next: { reference: ref, next: {} } }, schema).valid).toBe(true);
+    expect(validator.validate({ reference: ref, next: { reference: { ...ref, size_bytes: 3 } } }, schema).valid).toBe(false);
+  });
+
   it('applies the extension in native TypeBox and public validation methods', () => {
     const schema = Type.Object({ payload: Type.Object({}, { 'x-artifact-ref': true }) });
     const validator = new SchemaValidator();
