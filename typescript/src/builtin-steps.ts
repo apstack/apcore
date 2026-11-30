@@ -20,7 +20,7 @@ import { CancelToken, awaitExecution } from './cancel.js';
 import { bindBudgetContext, commitBudgetCall, recordBudgetProducer, reserveBudgetCall } from './call-budget.js';
 import { Context } from './context.js';
 import { assertDeclarationInvocation, recordDeclarationDispatch } from './declaration-invocation.js';
-import { authorityKeyOf, hasScopeCeiling } from './identity.js';
+import { authorityKeyOf, delegationDepthOf, hasScopeCeiling, isTrustedIdentity, rootSubjectOf } from './identity.js';
 import { assertScopedInvocation, isStockScopeAcl, recordScopedGrant, recordScopedLookup } from './scoped-invocation.js';
 import {
   ACLDeniedError,
@@ -892,12 +892,21 @@ class BuiltinPostValidationPolicy implements Step {
     assertPolicyBinding(ctx, invocation);
     const verdict = await evaluatePolicy(this.evaluator, ctx, invocation, invocation.validated);
     assertPolicyBinding(ctx, invocation);
-    if (!invocation.preflight && this.emitter) {
-      this.emitter.emit(createEvent('apcore.policy.decision', ctx.moduleId, verdict.decision === 'deny' ? 'warn' : 'info', {
+    if (!invocation.preflight) {
+      const identity = ctx.context.identity;
+      const data = {
         decision: verdict.decision,
         ...(verdict.ruleId === undefined ? {} : { rule_id: verdict.ruleId }),
         sensitive_fields: [...invocation.validated.sensitiveFields],
-      }));
+        ...(isTrustedIdentity(identity) && identity.scopes !== undefined ? {
+          actor_id: identity.id,
+          subject_id: rootSubjectOf(identity).id,
+          delegation_depth: delegationDepthOf(identity),
+        } : {}),
+      };
+      const eventType = 'apcore.policy.decision';
+      auditSpan(ctx.context)?.events.push({ name: eventType, ...data });
+      this.emitter?.emit(createEvent(eventType, ctx.moduleId, verdict.decision === 'deny' ? 'warn' : 'info', data));
     }
     if (verdict.decision === 'deny') throw new PolicyDeniedError(ctx.moduleId);
 

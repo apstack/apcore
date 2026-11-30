@@ -174,11 +174,9 @@ class TestTaskCancellation:
     @pytest.mark.asyncio
     async def test_cancel_completed_task(self, manager: AsyncTaskManager) -> None:
         task_id = await manager.submit("test.simple", {"x": 1})
-        await asyncio.sleep(0.1)
-
-        info = manager.get_status(task_id)
-        assert info is not None
-        assert info.status == TaskStatus.COMPLETED
+        async with asyncio.timeout(3):
+            while (info := manager.get_status(task_id)) is None or info.status is not TaskStatus.COMPLETED:
+                await asyncio.sleep(0.01)
 
         result = await manager.cancel(task_id)
         assert result is False
@@ -638,6 +636,22 @@ class TestRetryLifecycle:
         assert info.status == TaskStatus.FAILED
         assert info.attempt_number == 2
         assert info.max_retries == 2
+
+    async def test_exhausted_call_budget_does_not_retry(self, executor: Executor) -> None:
+        from apcore import CallBudget, Context
+        from apcore.async_task import RetryConfig
+
+        policy = RetryConfig(max_retries=2, retry_delay_ms=0)
+        context = Context.create().with_budget(CallBudget(max_calls=0))
+        spy = _SpyStore()
+        manager = AsyncTaskManager(executor, store=spy)
+        task_id = await manager.submit("test.simple", {"x": 1}, context=context, retry_policy=policy)
+        async with asyncio.timeout(3):
+            while (info := await manager.get_status_async(task_id)) is None or info.status is not TaskStatus.FAILED:
+                await asyncio.sleep(0.01)
+        assert "CALL_BUDGET_EXCEEDED" in (info.error or "")
+        assert info.retry_count == 0
+        assert spy.put_statuses == [TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.FAILED]
 
     @pytest.mark.asyncio
     async def test_status_sequence_includes_pending_during_backoff(self, failing_executor: Executor) -> None:

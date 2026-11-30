@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
@@ -348,6 +349,15 @@ class ElicitationResult:
             raise InvalidInputError("Declined or cancelled elicitation must have no content")
 
 
+def _finite_progress_value(value: object) -> bool:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 ProgressReporter = Callable[[float, float | None, str | None], Awaitable[None]]
 ElicitationHandler = Callable[[str, dict[str, Any] | None], Awaitable[ElicitationResult]]
 
@@ -495,14 +505,21 @@ class Context(Generic[T]):
     async def report_progress(self, progress: float, total: float | None = None, message: str | None = None) -> None:
         """Report progress to the attached host callback when one is available."""
         callback = self._progress_reporter
-        if callback is not None:
-            await self._wait_for_interaction(lambda: callback(progress, total, message))
+        if callback is None:
+            return
+        if not _finite_progress_value(progress) or (total is not None and not _finite_progress_value(total)):
+            raise InvalidInputError("Progress and total must be finite numbers")
+        await self._wait_for_interaction(lambda: callback(progress, total, message))
 
     async def elicit(self, message: str, requested_schema: dict[str, Any] | None = None) -> ElicitationResult | None:
         """Ask the host for optional structured input."""
         callback = self._elicitation_handler
         if callback is None:
             return None
+        if requested_schema is not None and (
+            not isinstance(requested_schema, dict) or not all(isinstance(key, str) for key in requested_schema)
+        ):
+            raise InvalidInputError("Requested elicitation schema must be an object")
         result = await self._wait_for_interaction(lambda: callback(message, requested_schema))
         if not isinstance(result, ElicitationResult):
             raise InvalidInputError("Expected an ElicitationResult from the handler")

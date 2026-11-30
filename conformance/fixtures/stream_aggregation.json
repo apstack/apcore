@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Stream chunk aggregation conformance \u2014 all SDKs MUST use recursive deep merge with max depth 32. Objects merge recursively; non-objects use last-value-wins.",
   "test_cases": [
     {

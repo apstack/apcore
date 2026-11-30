@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Cross-language schema validation edge cases (spec S4.15)",
   "test_cases": [
     {

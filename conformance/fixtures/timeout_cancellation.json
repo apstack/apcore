@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "A timeout cancels the timed-out call's own cancel token and raises MODULE_TIMEOUT at once; every call receives a child token of its caller's (PROTOCOL_SPEC 12.7.5, Algorithm A22, decision D-133). Before D-133 no SDK cancelled any token on a timeout, and each nested call SHARED its caller's token object, so the two obvious fixes are both wrong: cancelling the shared token on a nested timeout also cancels the caller, which is then unable to catch the error and continue. The cases below pin both directions: a timeout MUST cancel the timed-out call's token (fails the status quo), and MUST NOT reach the caller's token or the token the application supplied (fails the shared-token fix). There is no grace period and no forced termination.",
   "spec_sections": [
     "PROTOCOL_SPEC 12.7.5",

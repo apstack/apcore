@@ -1,4 +1,5 @@
 {
+  "profile": "config",
   "description": "Config default values conformance — all SDKs MUST return identical defaults when no explicit configuration is provided. Values sourced from schemas/defaults.schema.json.",
   "test_cases": [
     {

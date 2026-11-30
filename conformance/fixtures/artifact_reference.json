@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Opt-in 2020-12 artifact references and media/size assertions",
   "test_cases": [
     {

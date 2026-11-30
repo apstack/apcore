@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Executor.validate() reports every check (PROTOCOL_SPEC 12.8.1 principle 2, decision D-134) and reports module-level preflight/preview as 12.8.3 / 12.8.5.1 say (decision D-141). Before D-134 all three SDKs ran the dry run fail-fast: the first failing check ended it, and apcore-python and apcore-typescript also discarded every check that had passed before it. The one exception stays: after a failed `acl` check, module-level preflight() and preview() are withheld (12.8.5.1, pinned by preflight_disclosure.json). D-141: a module without preflight() MAY still yield a passed `module_preflight` check; preview() returning null adds no `module_preview` check; `predicted_changes` is always present, empty when nothing is predicted.",
   "spec_sections": [
     "PROTOCOL_SPEC 12.8.1",

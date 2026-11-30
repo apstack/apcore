@@ -1,4 +1,5 @@
 {
+  "profile": "system-modules",
   "description": "Contextual auditing for control-plane modules (Issue #45.2). Verifies that system.control.* modules include caller_id and a redacted identity snapshot in their emitted audit events, defaulting caller_id to '@external' when the caller is unauthenticated. The bare-substring case added for D-93 (spec v1.50.0) is the one that discriminates: the pre-existing bearer_token case is caught by every spelling of the list, which is why a credential leak in one SDK passed this fixture for as long as it did.",
   "test_cases": [
     {

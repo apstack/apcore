@@ -53,7 +53,7 @@ class _SyncBridge:
         try:
             with self._lock:
                 owner: _ThreadLoop | None = getattr(self._local, "owner", None)
-                if owner is None or owner.retired:
+                if owner is None or owner.retired or owner.loop.is_closed():
                     owner = _ThreadLoop()
                     self._local.owner = owner
                     self._loops.add(owner)
@@ -69,6 +69,15 @@ class _SyncBridge:
                 owner.active = False
                 if owner.retired:
                     owner.close()
+
+    @staticmethod
+    def retain_invocation(task: asyncio.Future[Any] | None) -> None:
+        """Let a timed-out pipeline invocation drain on its bridge worker."""
+        if task is not None and not task.done():
+            invocations = getattr(_worker_thread, "invocations", None)
+            if invocations is not None:
+                invocations.add(task)
+                task.add_done_callback(invocations.discard)
 
     def _run_on_worker(self, coro: Coroutine[Any, Any, Any], module_id: str, wait: float | None) -> Any:
         deadline = None if wait is None else time.monotonic() + wait
@@ -94,6 +103,8 @@ class _SyncBridge:
         def run() -> None:
             nonlocal worker
             _worker_thread.active = True
+            invocations: set[asyncio.Future[Any]] = set()
+            _worker_thread.invocations = invocations
             try:
                 if expired.is_set() or (deadline is not None and time.monotonic() >= deadline):
                     coro.close()
@@ -110,8 +121,15 @@ class _SyncBridge:
                 finally:
                     # Publish before draining so D-133 timeout/cancellation
                     # never waits for cooperative cleanup on the caller.
-                    pending = asyncio.all_tasks(loop)
                     try:
+                        # Late dispatches may still need tasks they spawned.
+                        # Let the invocation drain before cancelling leftovers.
+                        while invocations:
+                            loop.run_until_complete(asyncio.gather(*invocations, return_exceptions=True))
+                        pending = asyncio.all_tasks(loop)
+                        for remaining_task in pending:
+                            if not remaining_task.cancelling():
+                                remaining_task.cancel()
                         if pending:
                             loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
                     finally:
@@ -124,6 +142,7 @@ class _SyncBridge:
                     _logger.warning("Sync bridge cleanup failed", exc_info=True)
             finally:
                 _worker_thread.active = False
+                del _worker_thread.invocations
                 self._slots.release()
 
         try:

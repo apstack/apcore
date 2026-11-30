@@ -8,7 +8,7 @@ import pytest
 
 from apcore import APCore, CancelToken, Context, ElicitationResult
 from apcore.cancel import ExecutionCancelledError
-from apcore.errors import ModuleTimeoutError
+from apcore.errors import InvalidInputError, ModuleTimeoutError
 
 
 async def test_callbacks_are_inherited_and_excluded_from_wire_context() -> None:
@@ -40,6 +40,32 @@ async def test_callbacks_are_inherited_and_excluded_from_wire_context() -> None:
     assert await context.with_elicitation_handler(None).elicit("Optional") is None
     await context.with_progress_reporter(None).report_progress(9)
     assert observed == [(1, 2, "Preparing")]
+
+
+async def test_optional_interaction_without_callbacks_does_not_dispatch() -> None:
+    context: Context[Any] = Context.create()
+    await context.report_progress(float("nan"))
+    assert await context.elicit("Optional", []) is None  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("progress,total", [(float("nan"), None), (1, float("inf")), (True, None), (10**400, None)])
+async def test_report_progress_rejects_invalid_numbers(progress: float, total: float | None) -> None:
+    async def reporter(*_: Any) -> None:
+        pytest.fail("Invalid progress reached the host callback")
+
+    context: Context[Any] = Context.create()
+    with pytest.raises(InvalidInputError):
+        await context.with_progress_reporter(reporter).report_progress(progress, total)
+
+
+@pytest.mark.parametrize("schema", [[], True, {1: "not a JSON object key"}])
+async def test_elicit_rejects_non_object_requested_schema(schema: Any) -> None:
+    async def handler(*_: Any) -> ElicitationResult:
+        pytest.fail("Invalid schema reached the host callback")
+
+    context: Context[Any] = Context.create()
+    with pytest.raises(InvalidInputError):
+        await context.with_elicitation_handler(handler).elicit("Enter a value", schema)
 
 
 async def test_realtime_wait_stops_on_parent_cancellation_and_expired_deadline() -> None:

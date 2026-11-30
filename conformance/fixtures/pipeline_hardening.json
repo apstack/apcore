@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Pipeline execution hardening: fail-fast, replace-step, run_until termination",
   "test_cases": [
     {

@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Cross-language parity for `Registry.export_schema(module_id, strict)` — the exact envelope pinned by schemas/module-schema-export.schema.json. Four keys, no more. This fixture exists because the three SDKs each emitted a different shape: apcore-python added an always-empty `definitions` (a SchemaDefinition field a descriptor does not have, so `$defs` was already inside input_schema where JSON Schema puts it), apcore-typescript added `name`, `version`, `tags`, `annotations` and `examples` — making its export a partial, non-conforming duplicate of system.manifest.module — and apcore-rust emitted the four correct keys. A polyglot caller reading result['input_schema'] got a value on two SDKs and the right answer by accident on the third.",
   "driver_contract": {
     "path": "Drive the registry method directly — apcore-python `Registry.export_schema(module_id, strict)`, apcore-typescript `registry.exportSchema(moduleId, strict)`, apcore-rust `Registry::export_schema(name, strict)`. Not the serializing helper, not a profile export: this pins the in-memory envelope.",

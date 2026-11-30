@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Error details have one wire shape (PROTOCOL_SPEC 8.1, decision D-149). A SCHEMA_VALIDATION_ERROR carries `details.errors`, a list of items with exactly the keys `path`, `keyword` and `message`: `path` is an RFC 6901 JSON Pointer into the validated instance (`/count`, `/tags/1`, and `\"\"` for the root), `keyword` is the JSON Schema keyword that failed at that location. Measured before D-149 no two SDKs agreed and no SDK was self-consistent: apcore-python emitted `{field, code, message}` with a dotted path on the executor path and `{path, message, constraint, expected, actual}` with root `/` from its validator; apcore-typescript emitted a numeric TypeBox error type as `constraint` and root `/`; apcore-rust emitted `{field, message}` on the executor path and a dotted, bracketed path from its validator. `details` keys are snake_case in every serialized error.",
   "spec_sections": [
     "PROTOCOL_SPEC 8.1"

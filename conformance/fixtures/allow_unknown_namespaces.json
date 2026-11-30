@@ -1,4 +1,5 @@
 {
+  "profile": "config",
   "description": "PROTOCOL_SPEC §9.6.3 `_config.allow_unknown` — the behaviour matrix for an unregistered top-level namespace (spec v1.46.0, apcore#118 decision D-69). BOTH halves of the `strict: false` row were inert in all three SDKs, and the fixture pins both: `allow_unknown: false` is documented as \"silently ignored (not stored)\" and the namespace was stored anyway, so `get()` answered for it; `allow_unknown: true` is documented as \"stored, accessible, **WARN logged**\" and no implementation logged anything. Fixing one without the other leaves the row half true. **Namespace mode only, by construction**: §9.6.3 is about namespaces, and a legacy document has none — its root IS the `apcore` namespace, so an unrecognised top-level key there is a framework key governed by §9.14's walk under `strict`. `strict`'s own clause (b) says it \"applies in legacy mode too\", which is the specification saying clause (a) does not; the last case pins that boundary so the scoping is a decision rather than an omission.",
   "test_cases": [
     {

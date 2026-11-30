@@ -1,4 +1,5 @@
 {
+  "profile": "observability",
   "description": "Observability hardening cross-language conformance: pluggable storage, BatchSpanProcessor, O(log N) ErrorHistory eviction, error fingerprinting, configurable redaction, and K8s/Prometheus integration hooks (Issue #43).",
   "test_cases": [
     {

@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Host-level durable input prepare and strict owner/deadline binding",
   "test_cases": [
     {

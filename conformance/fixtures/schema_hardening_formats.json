@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Semantic format mapping: format keyword validation for date-time, date, email, uri, uuid, ipv4, ipv6. `format` is an ANNOTATION, not an assertion — a non-conforming value MUST still validate; warning on it is SHOULD-level, which is what the warn_logged signal records. Authority: type-mapping §11.1. PROTOCOL_SPEC §4.15 carries the same rule as two edge-case rows.",
   "driver_contract": {
     "valid": "The `valid` expectation is normative and MUST be driven on the module-invocation path (the SDK's schema conversion + validator). `format` is an annotation, not an assertion (JSON Schema 2020-12 §7.2.1, type-mapping §11.1): a non-conforming value MUST NOT fail validation, and an unrecognised format MUST pass silently.",

@@ -1,4 +1,5 @@
 {
+  "profile": "discovery",
   "description": "PROTOCOL_SPEC §9.1.1 `extensions.roots` — multi-root discovery WITH namespace isolation (spec v1.46.0, apcore#118 decision D-70). `$defs/ExtensionsConfig`'s own description leads with it: \"Supports single root (backward compatible) or multiple roots with namespace isolation.\" Every entry carries a namespace — auto-derived from the last path segment for a bare string, explicit in the object form — and every SDK already had the scanner that applies it (`scan_multi_root` / `scanMultiRoot`). What was missing differed by SDK, which is why this fixture pins both halves: apcore-python and apcore-typescript read the key at all (a multi-root project worked on one SDK of three, silently), and apcore-rust read the paths and DROPPED the namespaces, so module IDs were unprefixed there and prefixed in the other two. `roots` and `root` are exclusive `oneOf` branches, so a document carrying `roots` is in multi-root mode. Drivers MUST discover from a real directory tree and read the registered module IDs.",
   "test_cases": [
     {

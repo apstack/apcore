@@ -82,6 +82,29 @@ class TestConfiguredIsNotEnforced:
         # `acl is not None` would report this as protected. It is not.
         assert state.unprotected_control_surface is True
 
+    def test_mixed_builtin_gates_report_incomplete_configuration(self) -> None:
+        from apcore.builtin_steps import BuiltinACLCheck, BuiltinApprovalGate
+
+        client = _client(SYS_ON)
+        acl = BuiltinACLCheck(acl=ACL(default_effect="deny"))
+        secondary_acl = BuiltinACLCheck()
+        secondary_acl.name = "secondary_acl"
+        approval = BuiltinApprovalGate(handler=_AlwaysApprove())
+        secondary_approval = BuiltinApprovalGate(policy=ExecutionPolicy(strict=False))
+        secondary_approval.name = "secondary_approval"
+        strategy = ExecutionStrategy(
+            "mixed", [acl, secondary_acl, approval, secondary_approval], validate_dependencies=False
+        )
+
+        state = _executor(client, strategy).governance_state()
+
+        assert state.builtin_acl_gate_wired
+        assert state.builtin_approval_gate_wired
+        assert not state.acl_configured
+        assert not state.approval_handler_configured
+        assert not state.policy_strict
+        assert state.unprotected_control_surface
+
 
 class TestGateDetectionIsByType:
     def test_custom_step_named_acl_check_is_not_the_builtin(self) -> None:

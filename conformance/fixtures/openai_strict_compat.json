@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Cross-language parity for OpenAI structured-outputs strict-mode compatibility detection (protocol-spec §5.12.5). Drives the detector that backs BindingStrictSchemaIncompatibleError on the `auto_schema: strict` binding path.",
   "keyword_set_source": {
     "url": "https://developers.openai.com/api/docs/guides/structured-outputs",

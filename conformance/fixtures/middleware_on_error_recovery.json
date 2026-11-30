@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Middleware after-chain error recovery. Verifies that when module execution raises an error, after-middleware still runs and that the first dict returned by any after-middleware replaces the error result (first-dict-wins).",
   "algorithm": "A11",
   "test_cases": [

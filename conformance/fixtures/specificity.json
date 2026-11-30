@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "ACL pattern specificity scoring (Algorithm A10)",
   "test_cases": [
     {

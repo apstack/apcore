@@ -5,13 +5,13 @@ from __future__ import annotations
 import inspect
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ParamSpec, Protocol, Self, TypeVar, get_origin, get_type_hints, overload
+from typing import TYPE_CHECKING, Any, ParamSpec, Protocol, Self, TypeVar, get_type_hints, overload
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import TypeAdapter
 from pydantic_core import PydanticSerializationError, to_json
 
 from apcore.context import Context, _APPROVAL_TOKEN_KEY
-from apcore.decorator import FunctionModule, _context_param_name, _forward_function
+from apcore.decorator import FunctionModule, _context_param_name, _forward_function, _has_object_output
 from apcore.module import PreflightResult, PreviewResult
 
 if TYPE_CHECKING:
@@ -150,9 +150,7 @@ class _Invocation:
     def result(self, output: dict[str, Any]) -> Any:
         if self.return_type is type(None):
             return None
-        object_result = self.return_type is dict or get_origin(self.return_type) is dict
-        model_result = isinstance(self.return_type, type) and issubclass(self.return_type, BaseModel)
-        payload = output if object_result or model_result else output["result"]
+        payload = output if _has_object_output(self.return_type) else output["result"]
         try:
             encoded = to_json(payload)
         except PydanticSerializationError:

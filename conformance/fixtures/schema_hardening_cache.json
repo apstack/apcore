@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Content-addressable schema cache: deduplication by SHA-256 of canonical JSON. Implementations must return the same cached model for schemas with identical content regardless of load path or key order. PROTOCOL_SPEC §4.15.",
   "test_cases": [
     {

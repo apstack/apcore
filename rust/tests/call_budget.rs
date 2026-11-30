@@ -393,3 +393,35 @@ async fn custom_strategy_without_a_stock_call_chain_guard_cannot_spend_budget() 
         .unwrap();
     assert_eq!(approved["started"], 1);
 }
+
+#[tokio::test]
+async fn atlas_audit_exhausted_background_budget_is_terminal_without_retry() {
+    use apcore::{AsyncRetryConfig, AsyncTaskManager, TaskStatus};
+    use std::time::Duration;
+
+    let client = APCore::new();
+    register(&client, false, false);
+    let manager = AsyncTaskManager::new(client.executor_arc(), 1, 10);
+    let context = Context::<Value>::anonymous().with_budget(Some(budget(Some(0), None)));
+    let mut retry = AsyncRetryConfig::default();
+    retry.max_retries = 1;
+    retry.retry_delay_ms = 5;
+    let task = manager
+        .submit_with_retry("test.cost", json!({}), Some(context), Some(retry))
+        .await
+        .unwrap();
+    let info = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let info = manager.get_status_async(&task).await.unwrap().unwrap();
+            if info.status == TaskStatus::Failed {
+                break info;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(info.retry_count, 0);
+    assert!(info.error.unwrap().starts_with("[CallBudgetExceeded]"));
+    manager.shutdown().await.unwrap();
+}

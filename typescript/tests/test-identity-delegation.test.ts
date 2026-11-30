@@ -59,10 +59,14 @@ describe('scoped identity delegation', () => {
     expect(Object.isFrozen(leaf.scopes)).toBe(true);
     expect(Context.fromJSON(Context.create(leaf).toJSON()).identity?.authorityKey()).toBe(leaf.authorityKey());
     expect(Context.create(legacy).toJSON().identity).not.toHaveProperty('scopes');
-    expect(() => root.delegate(actor, ['admin'])).toThrow();
+    expect(() => root.delegate(actor, ['admin'])).toThrow(
+      expect.objectContaining({ code: 'GENERAL_INVALID_INPUT' }),
+    );
     expect(() => root.delegate(leaf, ['read'])).toThrow();
     const restricted = createIdentity('worker', 'agent', [], {}, { scopes: [] });
-    expect(() => root.delegate(restricted, ['read'])).toThrow();
+    expect(() => root.delegate(restricted, ['read'])).toThrow(
+      expect.objectContaining({ code: 'GENERAL_INVALID_INPUT' }),
+    );
     expect(() => root.delegate(actor, ['not\u00a0a.scope'])).toThrow();
     expect(() => legacy.delegate(actor, [])).toThrow();
 

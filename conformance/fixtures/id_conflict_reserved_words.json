@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Reserved-word detection in `detect_id_conflicts` (PROTOCOL_SPEC §2.6 step 2, Algorithm A02 family). A reserved word claims a NAMESPACE, not a token, so step 2 tests the FIRST SEGMENT ONLY and segments after the first are unrestricted even when they equal a reserved word. Narrowed in spec v1.26.0 (#99): the algorithm previously read \"for each segment\", which no SDK implemented and which would make ordinary IDs such as `executor.schema.validate` illegal. Driver contract: for each case, run the SDK's public `register()` path — NOT `register_internal()`, which skips the reserved check by design — with `new_id`, having first registered every id in `existing_ids` (absent means none). `expected` is null when registration succeeds, otherwise the conflict `type`. Assert the outcome and, on a conflict, the reported type. `reserved_words` is the canonical set below; a driver MUST read it from the fixture rather than from its own SDK, so a divergent local list fails the case instead of silently agreeing with itself.",
   "reserved_words": [
     "system",

@@ -89,15 +89,16 @@ export function prepareInputResume(
   nowMs: number,
 ): InputResume {
   if (!validClock(nowMs)) throw new InvalidInputError('Invalid input resume clock');
-  const { requestId, expiresAtMs, moduleId, moduleVersion, callerId: expectedCaller, owner, businessArgs } = parseRecord(record);
-  if (nowMs >= expiresAtMs || callerId !== expectedCaller || !matchesOwner(identity, owner)) throw unavailable();
-
-  let snapshot: ReturnType<typeof snapshotJsonObject>;
+  let submittedAnswer: unknown;
   try {
-    snapshot = snapshotJsonObject({ ...businessArgs, input_request_id: requestId, answer });
+    submittedAnswer = snapshotJsonObject({ answer }).arguments['answer'];
   } catch {
     throw new InvalidInputError('The submitted answer is not a canonical JSON value');
   }
+  const { requestId, expiresAtMs, moduleId, moduleVersion, callerId: expectedCaller, owner, businessArgs } = parseRecord(record);
+  if (nowMs >= expiresAtMs || callerId !== expectedCaller || !matchesOwner(identity, owner)) throw unavailable();
+
+  const snapshot = snapshotJsonObject({ ...businessArgs, input_request_id: requestId, answer: submittedAnswer });
   const canonical = snapshot.canonical.join('');
   const argumentsSnapshot = snapshot.arguments;
   const resume: InputResume = {

@@ -7,7 +7,8 @@ from typing import Annotated, Any, Literal, assert_type
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, RootModel
+from typing_extensions import TypedDict
 
 from apcore import (
     ACL,
@@ -78,6 +79,42 @@ def test_bound_module_preserves_native_results_and_callable_metadata() -> None:
         bound.invoke(order=order)  # type: ignore[call-arg]
     with pytest.raises(SchemaValidationError):
         bound.invoke(order, quantity="2")  # type: ignore[arg-type]
+
+
+class Coordinates(TypedDict):
+    x: int
+    y: int
+
+
+async def test_bound_module_typed_dict_has_direct_validated_wire_shape() -> None:
+    client = APCore()
+
+    @client.module("shape.coordinates")
+    async def coordinates() -> Coordinates:
+        return {"x": 2, "y": 3}
+
+    assert await coordinates.invoke_async() == {"x": 2, "y": 3}
+    assert await client.call_async("shape.coordinates", {}) == {"x": 2, "y": 3}
+    schema = coordinates.apcore_module.output_schema.model_json_schema()
+    assert schema["type"] == "object"
+    assert schema["required"] == ["x", "y"]
+
+
+def test_bound_module_root_models_preserve_native_and_wire_shapes() -> None:
+    client = APCore()
+
+    @client.module("shape.list")
+    def list_root() -> RootModel[list[int]]:
+        return RootModel[list[int]]([2, 3])
+
+    @client.module("shape.mapping")
+    def object_root() -> RootModel[dict[str, int]]:
+        return RootModel[dict[str, int]]({"count": 2})
+
+    assert list_root.invoke().root == [2, 3]
+    assert client.call("shape.list", {}) == {"result": [2, 3]}
+    assert object_root.invoke().root == {"count": 2}
+    assert client.call("shape.mapping", {}) == {"count": 2}
 
 
 def test_bound_module_keeps_the_native_union_branch() -> None:

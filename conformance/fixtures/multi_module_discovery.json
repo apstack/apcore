@@ -1,4 +1,5 @@
 {
+  "profile": "discovery",
   "description": "Multi-class discovery: ID derivation, snake_case conversion, conflict detection, and backward compatibility (PROTOCOL_SPEC §2.1.1). Opt-in is the per-class `multi_class` marker (D-107, spec v1.50.0); the file-level `multi_class_enabled` input these cases used to carry was the toggle decision-log D-06 withdrew, and pinning it kept all three SDKs passing against a model the spec says does not exist.",
   "test_cases": [
     {

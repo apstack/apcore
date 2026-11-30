@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Guard call chain safety (Algorithm A20)",
   "test_cases": [
     {

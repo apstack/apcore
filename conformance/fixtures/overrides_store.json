@@ -1,4 +1,5 @@
 {
+  "profile": "system-modules",
   "description": "OverridesStore cross-SDK conformance: pluggable persistence for system.control.update_config and system.control.toggle_feature. The interface is the whole-map form all three SDKs ship (decision D-47): `load() -> mapping` and `save(mapping)`. An earlier revision of this fixture and of features/system-modules.md described a per-key surface — set(key,value) / get(key) / get_all() / delete(key) — that NO SDK implements; three independent implementations agreeing against a spec sentence is the spec being wrong, not three bugs.",
   "test_cases": [
     {

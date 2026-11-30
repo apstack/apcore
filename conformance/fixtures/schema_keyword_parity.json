@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Cross-language parity for JSON Schema keyword handling at the validation boundary (spec §4.15, JSON Schema 2020-12 §6 validation keywords, §10.2/§10.3 applicators and §11 unevaluated locations).",
   "driver_contract": {
     "path": "MUST drive the module validation path. Exercise schema-to-native conversion and validation with apcore-python generate_model() + model_validate(strict=True), apcore-typescript jsonSchemaToTypeBox() + SchemaValidator.validate(), and apcore-rust validate_against_schema(). Cases marked exercise_module_boundary also drive public module calls in both directions with a directly declared JSON Schema. Assert payload preservation on success, error code and any expected_keyword on failure, and that rejected input prevents module execution.",

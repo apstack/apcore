@@ -258,15 +258,24 @@ export class Context<T = null> {
   /** Report progress if the invocation has a reporter. */
   async reportProgress(progress: number, total?: number, message?: string): Promise<void> {
     const reporter = this._progressReporter;
-    if (reporter !== null) await this._runInteraction(async () => reporter(progress, total, message));
+    if (reporter === null) return;
+    if (!Number.isFinite(progress) || (total !== undefined && !Number.isFinite(total))) {
+      throw new InvalidInputError('Progress and total must be finite');
+    }
+    await this._runInteraction(async () => reporter(progress, total, message));
   }
 
   /** Request structured input if the invocation has an elicitation handler. */
   async elicit(message: string, requestedSchema?: Record<string, unknown>): Promise<ElicitationResult | null> {
     const handler = this._elicitationHandler;
     if (handler === null) return null;
+    if (requestedSchema !== undefined && !isRecord(requestedSchema)) {
+      throw new InvalidInputError('Elicitation requires a schema object');
+    }
     const result = await this._runInteraction(async () => handler(message, requestedSchema));
-    if (result?.action === 'decline' || result?.action === 'cancel') return { action: result.action };
+    if ((result?.action === 'decline' || result?.action === 'cancel') && !('content' in result)) {
+      return { action: result.action };
+    }
     if (result?.action === 'accept' && isRecord(result.content)) return { action: 'accept', content: result.content };
     throw new InvalidInputError('Elicitation handler returned an invalid result');
   }

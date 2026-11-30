@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Public bare-name canonicalization: one ASCII name becomes a segment or a structured diagnostic, without changing Algorithm A02.",
   "spec_sections": [
     "PROTOCOL_SPEC 2.2.1",

@@ -1,4 +1,5 @@
 {
+  "profile": "config",
   "description": "PROTOCOL_SPEC §9.2.2 — discovery fixes one project root per Config for all relative path-typed configuration values. Exercises all discovery tiers, direct loading, a symlinked configuration, defaults, file, environment and mapping values, both extension list forms, absolute paths, and a working-directory change after load.",
   "spec_sections": [
     "PROTOCOL_SPEC §9.2.2",

@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Rust validator parity: numerical constraints (minimum, maximum, exclusiveMinimum), string constraints (minLength, maxLength, pattern), and not keyword. All three SDKs must reject inputs that violate these constraints. PROTOCOL_SPEC §4.15.",
   "test_cases": [
     {

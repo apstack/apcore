@@ -9,6 +9,7 @@ import {
   Context,
   createAnnotations,
   createApprovalResult,
+  createIdentity,
   Executor,
   ModuleError,
   Registry,
@@ -18,6 +19,8 @@ import {
   type PolicyEvaluationRequest,
 } from '../src/index.js';
 import { ExtensionManager } from '../src/full.js';
+import { EventEmitter } from '../src/events/emitter.js';
+import { InMemoryExporter, TracingMiddleware } from '../src/observability/tracing.js';
 import { Middleware } from '../src/middleware/index.js';
 import { findFixturesRoot } from './spec-repo.js';
 
@@ -156,6 +159,44 @@ describe('post_validation_policy.json', () => {
 });
 
 describe('post-validation policy executor integration', () => {
+  it.each([true, false])('records scoped policy audit data with event emitter enabled: %s', async (enableEvents) => {
+    const { registry } = await makeRegistry();
+    const exporter = new InMemoryExporter();
+    const emitter = enableEvents ? new EventEmitter() : null;
+    const onEvent = vi.fn();
+    emitter?.subscribe({ onEvent, eventPattern: 'apcore.policy.decision' });
+    const acl = new ACL([{
+      callers: ['@external'], targets: [moduleId], effect: 'allow', description: '', conditions: { scopes: ['execute'] },
+    }]);
+    const executor = new Executor({
+      registry, acl, eventEmitter: emitter, middlewares: [new TracingMiddleware(exporter)],
+      policyEvaluator: { async evaluate() { return { decision: 'allow', ruleId: 'orders.rule-1' }; } },
+    });
+    const subject = createIdentity('subject', 'user', [], { hidden: 'subject-attribute' }, { scopes: ['execute'] });
+    const actor = createIdentity('actor', 'agent', [], { hidden: 'actor-attribute' });
+    const context = Context.create(subject.delegate(actor, ['execute']));
+    const expected = {
+      decision: 'allow', rule_id: 'orders.rule-1', sensitive_fields: ['/secret'],
+      actor_id: 'actor', subject_id: 'subject', delegation_depth: 1,
+    };
+
+    await executor.validate(moduleId, input, context);
+    expect(onEvent).not.toHaveBeenCalled();
+    expect(exporter.getSpans().flatMap(span => span.events)).not.toContainEqual(
+      expect.objectContaining({ name: 'apcore.policy.decision' }),
+    );
+
+    await executor.call(moduleId, input, context);
+    await emitter?.flush();
+    if (enableEvents) {
+      expect(onEvent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        eventType: 'apcore.policy.decision', data: expected,
+      }));
+    }
+    expect(exporter.getSpans().flatMap(span => span.events))
+      .toContainEqual({ name: 'apcore.policy.decision', ...expected });
+  });
+
   it('does not expose an ACL-rejected preflight to the evaluator or preview', async () => {
     const { registry, preview } = await makeRegistry();
     const evaluate = vi.fn(async () => ({ decision: 'allow' as const }));

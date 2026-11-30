@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Cross-language ID normalization (Algorithm A02)",
   "test_cases": [
     {

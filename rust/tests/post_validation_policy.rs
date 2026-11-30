@@ -72,6 +72,7 @@ impl Probe {
 
 struct Evaluator {
     decision: String,
+    rule_id: String,
     observed: Mutex<Vec<PolicyEvaluationRequest>>,
 }
 
@@ -96,7 +97,7 @@ impl PolicyEvaluator for Evaluator {
         };
         Ok(PolicyVerdict {
             decision,
-            rule_id: Some("fixture-rule".to_string()),
+            rule_id: Some(self.rule_id.clone()),
         })
     }
 }
@@ -413,6 +414,7 @@ fn register_probe(registry: &Registry, version: &str, probe: Probe) {
 fn spy_evaluator(verdict: &str) -> Arc<Evaluator> {
     Arc::new(Evaluator {
         decision: verdict.to_string(),
+        rule_id: "fixture-rule".into(),
         observed: Mutex::new(Vec::new()),
     })
 }
@@ -719,11 +721,75 @@ async fn scoped_approval_cannot_resume_under_a_different_subject_or_ceiling() {
         );
         assert!(handler.scope.lock().unwrap().is_some());
     }
+    executor
+        .set_policy_evaluator(Some(spy_evaluator("allow")))
+        .unwrap();
     assert!(executor
-        .call(target, credential, Some(&original), None)
+        .call(target, credential.clone(), Some(&original), None)
         .await
         .is_ok());
     assert!(handler.scope.lock().unwrap().is_none());
+    assert_eq!(
+        executor
+            .call(target, credential, Some(&original), None)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::ApprovalDenied
+    );
+    assert_eq!(handler.checks.load(Ordering::Relaxed), 4);
+    assert_eq!(handler.requested.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn atlas_audit_policy_event_only_includes_safe_rule_ids() {
+    use apcore::events::{ApCoreEvent, EventEmitter, EventSubscriber};
+
+    #[derive(Debug, Default)]
+    struct Events(Arc<Mutex<Vec<Value>>>);
+
+    #[async_trait]
+    impl EventSubscriber for Events {
+        async fn on_event(&self, event: &ApCoreEvent) -> Result<(), ModuleError> {
+            if event.event_type == "apcore.policy.decision" {
+                self.0.lock().unwrap().push(event.data["rule_id"].clone());
+            }
+            Ok(())
+        }
+    }
+
+    let events = Events::default();
+    let captured = Arc::clone(&events.0);
+    let emitter = EventEmitter::new();
+    emitter.subscribe(Box::new(events));
+    let mut executor = Executor::new(probe_registry("1.0.0"), Config::in_memory());
+    executor.set_event_emitter(Some(Arc::new(emitter)));
+    for label in [
+        "fixture.rule-1",
+        "invalid label",
+        "_prefixed",
+        &"x".repeat(65),
+    ] {
+        let evaluator = Arc::new(Evaluator {
+            decision: "allow".into(),
+            rule_id: label.into(),
+            observed: Mutex::new(Vec::new()),
+        });
+        executor.set_policy_evaluator(Some(evaluator)).unwrap();
+        executor
+            .call("demo.policy", json!({}), None, None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        *captured.lock().unwrap(),
+        vec![
+            json!("fixture.rule-1"),
+            Value::Null,
+            Value::Null,
+            Value::Null
+        ]
+    );
 }
 
 #[tokio::test]

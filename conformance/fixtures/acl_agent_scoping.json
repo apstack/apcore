@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "AI-agent tool-governance ACL scenario (issue #72). One canonical default-deny ruleset (mirrors examples/acl/agent-tool-governance.yaml) scopes tool access by caller pattern + identity roles + call-chain depth. The shared `rules` / `default_effect` apply to every case; each case is a (caller_id, caller_identity, call_depth, target_id) -> expected access decision (true = allow, false = deny). Locks the agent-governance scenario as a cross-language contract: all SDKs and framework integrations MUST produce identical decisions. Exercises ACL first-match-wins (spec §6) with conditions {roles, max_call_depth} and the @external special caller. Privilege gradient: @external < reader < data_admin.",
   "default_effect": "deny",
   "rules": [

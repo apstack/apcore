@@ -1038,9 +1038,6 @@ impl BuiltinPostValidationPolicy {
             .take()
             .ok_or_else(|| missing_pipeline_input("policy_approval_annotations"))?;
         let required = annotations.requires_approval || effect == PolicyEffect::RequireApproval;
-        if !required {
-            ctx.reject_unconsumed_scoped_approval()?;
-        }
         if required || ctx.has_approval_credential() {
             let Some(handler) = ctx.approval_handler.clone() else {
                 return Err(BuiltinApprovalGate::reject_unavailable_handler(
@@ -1077,8 +1074,18 @@ impl BuiltinPostValidationPolicy {
         let Some(emitter) = ctx.event_emitter.as_ref() else {
             return;
         };
+        let rule_id = verdict.rule_id.as_deref().filter(|id| {
+            let Some((first, tail)) = id.as_bytes().split_first() else {
+                return false;
+            };
+            id.len() <= 64
+                && first.is_ascii_alphanumeric()
+                && tail
+                    .iter()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+        });
         let mut data = serde_json::json!({
-            "rule_id": verdict.rule_id,
+            "rule_id": rule_id,
             "decision": verdict.decision,
             "sensitive_fields": request.sensitive_fields,
         });

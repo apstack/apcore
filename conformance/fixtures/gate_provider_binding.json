@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Governance providers reach the gate they configure (PROTOCOL_SPEC 6.6.5.4, decision D-129). An ACL, ApprovalHandler or ExecutionPolicy given to an Executor MUST be bound into the built-in gate step of the RUNNING strategy, however that strategy was supplied -- by preset name, by default, or as a pre-built strategy instance -- and governance_state() MUST report the provider the running gate step actually holds. Before D-129 an explicit strategy instance received none of the executor's providers: a deny-all ACL let every call through while governance_state() reported acl_configured and builtin_acl_gate_wired as true.",
   "driver_contract": {
     "path": "Construct a real Executor through the public constructor, register the module `demo.target` (a trivial module returning {\"ok\": true}), make one real call as caller `@external` (no caller_id), then read governance_state(). Asserting only governance_state() is not enough: the defect this fixture pins is a call that RAN while the accessor said a gate stood in front of it.",

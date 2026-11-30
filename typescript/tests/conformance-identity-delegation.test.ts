@@ -27,7 +27,7 @@ describe('identity_delegation.json', () => {
   it.each(fixture.test_cases)('$id', async ({ input, expected }) => {
     const restore = (): Context => Context.fromJSON({ identity: input.identity });
     if (!expected.valid) {
-      expect(restore).toThrow(TypeError);
+      expect(restore).toThrow(expect.objectContaining({ code: 'GENERAL_INVALID_INPUT' }));
       return;
     }
     const context = restore();

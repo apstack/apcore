@@ -1,4 +1,5 @@
 {
+  "profile": "system-modules",
   "description": "System modules hardening: config persistence, contextual audit trail, Prometheus UsageCollector metrics, path-filter reload, and startup failure handling. Closes Issue #45.",
   "test_cases": [
     {

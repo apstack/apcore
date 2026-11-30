@@ -73,6 +73,15 @@ describe('durable input bindings', () => {
     expect(() => new InputRequiredError(requestId, 0)).toThrow(expect.objectContaining({ code: 'GENERAL_INVALID_INPUT' }));
   });
 
+  it('rejects an invalid answer before inspecting an unavailable record', () => {
+    const unread = vi.fn(() => undefined);
+    const record = Object.defineProperty({}, 'request_id', { get: unread, enumerable: true });
+    expect(() => prepareInputResume(record, BigInt(10), principal(), null, now)).toThrow(
+      expect.objectContaining({ code: 'GENERAL_INVALID_INPUT', details: {} }),
+    );
+    expect(unread).not.toHaveBeenCalled();
+  });
+
   it('keeps detached arguments bound by exact canonical equality', () => {
     const record = durableRecord();
     const answer = { values: ['north', false] };

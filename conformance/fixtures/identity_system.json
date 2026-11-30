@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Identity construction, field access, and context propagation (AC-014, AC-015)",
   "test_cases": [
     {
