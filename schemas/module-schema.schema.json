@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://apcore.aiperceivable.com/schemas/module-schema.schema.json",
+  "$id": "https://apcore.apstack.org/schemas/module-schema.schema.json",
   "title": "apcore Module Schema Meta-Schema",
   "description": "Meta-schema for validating *.schema.yaml module schema definition files. Ensures module schemas conform to JSON Schema Draft 2020-12 with apcore extensions (x-* properties). Based on PROTOCOL_SPEC Section 4.",
   "type": "object",
@@ -10,7 +10,7 @@
     "$schema": {
       "type": "string",
       "description": "URI of the APCore module document Schema.",
-      "examples": ["https://apcore.aiperceivable.com/schemas/module-schema.schema.json"]
+      "examples": ["https://apcore.apstack.org/schemas/module-schema.schema.json"]
     },
     "version": {
       "type": "string",

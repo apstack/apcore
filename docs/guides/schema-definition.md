@@ -168,7 +168,7 @@ A `*.schema.yaml` file under `schema.root` holds a module's schemas so that ever
 
 ```yaml
 # schemas/executor/order/create_order.schema.yaml
-$schema: "https://apcore.aiperceivable.com/schemas/module-schema.schema.json"
+$schema: "https://apcore.apstack.org/schemas/module-schema.schema.json"
 version: "1.0.0"
 module_id: "executor.order.create_order"
 description: "Create an order for one product and ship it to an address"

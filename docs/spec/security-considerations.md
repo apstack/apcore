@@ -166,7 +166,7 @@ At a transport boundary, project output onto the fields the caller may see. Vali
 
 Only the third row is an exposure, and there the symlink window is the lesser problem: the same writer can drop a module that passes every check and does anything inside `execute()`. Confinement is not the control that protects that deployment.
 
-**Current position.** apcore assumes the extensions root is at least as trusted as the host process, and a root writable by a less-trusted party is outside the threat model (see [SECURITY.md](https://github.com/aiperceivable/apcore/blob/main/SECURITY.md) § *Trust boundary: the extensions root*). The SDKs do not add a re-check before load: it would cost a syscall, move the window, and suggest the case is handled.
+**Current position.** apcore assumes the extensions root is at least as trusted as the host process, and a root writable by a less-trusted party is outside the threat model (see [SECURITY.md](https://github.com/apstack/apcore/blob/main/SECURITY.md) § *Trust boundary: the extensions root*). The SDKs do not add a re-check before load: it would cost a syscall, move the window, and suggest the case is handled.
 
 **Options if that assumption changes:**
 
@@ -446,7 +446,7 @@ The executor's per-step timing is observable through tracing spans. Rules of thu
 
 ## 4. Reporting Vulnerabilities
 
-Do **not** open public GitHub issues for security bugs. See [SECURITY.md](https://github.com/aiperceivable/apcore/blob/main/SECURITY.md) at the repository root for the disclosure process.
+Do **not** open public GitHub issues for security bugs. See [SECURITY.md](https://github.com/apstack/apcore/blob/main/SECURITY.md) at the repository root for the disclosure process.
 
 ---
 
@@ -461,4 +461,4 @@ Do **not** open public GitHub issues for security bugs. See [SECURITY.md](https:
 - [features/acl-system.md](../features/acl-system.md) — ACL implementation guide
 - [features/approval-system.md](../features/approval-system.md) — approval state machine
 - [guides/troubleshooting.md](../guides/troubleshooting.md) — error code reference
-- [Conformance fixtures](https://github.com/aiperceivable/apcore/tree/main/conformance/fixtures) — behavioural cross-reference
+- [Conformance fixtures](https://github.com/apstack/apcore/tree/main/conformance/fixtures) — behavioural cross-reference

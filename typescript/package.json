@@ -72,12 +72,12 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/aiperceivable/apcore.git",
+    "url": "https://github.com/apstack/apcore.git",
     "directory": "typescript"
   },
-  "homepage": "https://aiperceivable.com",
+  "homepage": "https://apstack.org",
   "bugs": {
-    "url": "https://github.com/aiperceivable/apcore/issues"
+    "url": "https://github.com/apstack/apcore/issues"
   },
   "keywords": [
     "apcore",

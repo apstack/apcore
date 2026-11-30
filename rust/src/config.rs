@@ -1776,7 +1776,7 @@ impl Config {
              reach no consumer in any apcore SDK and have no effect. They keep parsing and \
              validating for the whole 1.x line and are removed no earlier than v2.0 \
              (§13.2 / §13.4). Nothing has changed in this release — the keys did nothing \
-             before this warning existed. See aiperceivable/apcore#118"
+             before this warning existed. See apstack/apcore#118"
         );
     }
 

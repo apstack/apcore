@@ -2,7 +2,7 @@
 
 ## Project Context
 
-This repository contains the language-agnostic protocol specification, docs, JSON Schemas, shared conformance fixtures, and independently published Python, TypeScript, and Rust SDKs. Toolkit, MCP, A2A, and CLI live in [apcore-surfaces](https://github.com/aiperceivable/apcore-surfaces).
+This repository contains the language-agnostic protocol specification, docs, JSON Schemas, shared conformance fixtures, and independently published Python, TypeScript, and Rust SDKs. Toolkit, MCP, A2A, and CLI live in [apcore-surfaces](https://github.com/apstack/apcore-surfaces).
 
 Tech stack: **MkDocs Material** + GitHub Pages + JSON Schema Draft 2020-12.
 
@@ -11,7 +11,7 @@ Tech stack: **MkDocs Material** + GitHub Pages + JSON Schema Draft 2020-12.
 ### Project Boundaries
 
 - Use [SCOPE.md](SCOPE.md) to determine ownership before designing a feature or fix. APCore owns the module standard, canonical schemas, shared conformance fixtures, and the protocol-neutral runtime that discovers, validates, governs, and executes modules.
-- [apcore-surfaces](https://github.com/aiperceivable/apcore-surfaces) owns Toolkit and the MCP, A2A, and CLI adapters. Workflow orchestration, agent logic, and framework integrations belong to their ecosystem projects. For a request that spans repositories, trace the ownership of the behavior and keep the APCore change at the core contract or extension point it owns.
+- [apcore-surfaces](https://github.com/apstack/apcore-surfaces) owns Toolkit and the MCP, A2A, and CLI adapters. Workflow orchestration, agent logic, and framework integrations belong to their ecosystem projects. For a request that spans repositories, trace the ownership of the behavior and keep the APCore change at the core contract or extension point it owns.
 - Follow this file for repository-wide scope and shared behavior. Also read the local `CLAUDE.md` for each affected SDK ([Python](python/CLAUDE.md), [TypeScript](typescript/CLAUDE.md), [Rust](rust/CLAUDE.md)) for language-specific implementation and checks.
 
 ### Before Implementing Any Change

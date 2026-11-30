@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.86"
 description = "Typed module declarations for the APCore Rust SDK"
 license = "Apache-2.0"
-repository = "https://github.com/aiperceivable/apcore"
+repository = "https://github.com/apstack/apcore"
 
 [lib]
 proc-macro = true

@@ -11,7 +11,7 @@ Please use GitHub's private vulnerability reporting feature:
 2. Click **Report a vulnerability**
 3. Fill in the details
 
-Alternatively, email: **team@aiperceivable.org**
+Alternatively, email: **team@apstack.org**
 
 ## Response Timeline
 
@@ -37,7 +37,7 @@ Older versions receive security fixes on a best-effort basis.
 ## Scope
 
 This policy covers all repositories under the
-[aiperceivable](https://github.com/aiperceivable) GitHub organization
+[apstack](https://github.com/apstack) GitHub organization
 that are part of the apcore standard.
 
 ### Trust boundary: the extensions root

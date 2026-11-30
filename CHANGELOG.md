@@ -40,6 +40,7 @@ pending records and scoped handlers.
 
 - **Protocol 2.0.0 draft for SDK 0.34.0.** The default Core Profile supports in-memory execution, with file-backed capabilities and host integrations supplied by explicit extension profiles. The built-in approval gate rejects calls that require approval when no handler is configured and requires approval for destructive modules by default. An explicit policy with `strict = false` and `gate_destructive = false` retains the earlier behavior during migration.
 - Report the configured project version in the health summary and use the configured usage retention period.
+- Move the canonical documentation and module document Schema site URL to `https://apcore.apstack.org/`, SDK homepage links to `https://apstack.org`, and the GitHub repository to `https://github.com/apstack/apcore`.
 
 ### Fixed
 

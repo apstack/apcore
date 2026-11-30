@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="https://raw.githubusercontent.com/aiperceivable/apcore/main/apcore-logo.svg" alt="apcore logo" width="200"/>
+  <img src="https://raw.githubusercontent.com/apstack/apcore/main/apcore-logo.svg" alt="apcore logo" width="200"/>
 </div>
 
 # apcore
@@ -120,7 +120,7 @@ tests at `tests/test_async_task.rs` and `tests/test_extensions.rs`.
 ## Documentation
 
 For full documentation, including Quick Start guides for Python and Rust, visit:
-**[https://apcore.aiperceivable.com/getting-started/](https://apcore.aiperceivable.com/getting-started/)**
+**[https://apcore.apstack.org/getting-started/](https://apcore.apstack.org/getting-started/)**
 
 ## Requirements
 
@@ -166,7 +166,7 @@ Enable `macros` when declaring modules with `#[apcore::module]`. Use
 serialize both types. The input type's serialized representation must include
 the values the handler relies on. The registered module uses the normal
 executor, including ACL and approval. See the
-[typed module declarations](https://apcore.aiperceivable.com/features/module-interface/#typed-module-declarations).
+[typed module declarations](https://apcore.apstack.org/features/module-interface/#typed-module-declarations).
 
 Configured health summaries expose `project.version` when supplied. Explicit
 `sys_modules.usage.retention_hours` sets the cutoff for hourly usage buckets
@@ -818,7 +818,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ### Clone and build
 
 ```bash
-git clone https://github.com/aiperceivable/apcore.git
+git clone https://github.com/apstack/apcore.git
 cd apcore/rust
 cargo build
 ```
@@ -866,9 +866,9 @@ Apache-2.0
 
 ## Links
 
-- **Documentation**: [https://apcore.aiperceivable.com/](https://apcore.aiperceivable.com/)
-- **Website**: [aiperceivable.com](https://aiperceivable.com)
-- **GitHub**: [Rust SDK source](https://github.com/aiperceivable/apcore/tree/main/rust)
+- **Documentation**: [https://apcore.apstack.org/](https://apcore.apstack.org/)
+- **Website**: [apstack.org](https://apstack.org)
+- **GitHub**: [Rust SDK source](https://github.com/apstack/apcore/tree/main/rust)
 - **crates.io**: [apcore](https://crates.io/crates/apcore)
-- **Issues**: [GitHub Issues](https://github.com/aiperceivable/apcore/issues)
-- **Discussions**: [GitHub Discussions](https://github.com/aiperceivable/apcore/discussions)
+- **Issues**: [GitHub Issues](https://github.com/apstack/apcore/issues)
+- **Discussions**: [GitHub Discussions](https://github.com/apstack/apcore/discussions)

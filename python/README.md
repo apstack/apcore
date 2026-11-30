@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="https://raw.githubusercontent.com/aiperceivable/apcore/main/apcore-logo.svg" alt="apcore logo" width="200"/>
+  <img src="https://raw.githubusercontent.com/apstack/apcore/main/apcore-logo.svg" alt="apcore logo" width="200"/>
 </div>
 
 # apcore
@@ -150,7 +150,7 @@ Intentional cross-language differences (e.g. Python's synchronous `call()` ergon
 the legacy/deprecated `RetryPolicy`/`BackoffStrategy` aliases that exist only in Python,
 and the module-level convenience functions) are documented inline in the relevant feature
 specs as "Cross-language note" admonitions in the canonical protocol repo
-([apcore/docs/features](https://github.com/aiperceivable/apcore/tree/main/docs/features)).
+([apcore/docs/features](https://github.com/apstack/apcore/tree/main/docs/features)).
 Anything that differs across SDKs without such a note is drift, not a feature.
 
 ## Configuration
@@ -236,7 +236,7 @@ Canonical event type names use dot-namespaced identifiers. `apcore.*` is reserve
 ## Documentation
 
 For full documentation, including Quick Start guides and runtime profiles, visit:
-**[https://apcore.aiperceivable.com/getting-started/](https://apcore.aiperceivable.com/getting-started/)**
+**[https://apcore.apstack.org/getting-started/](https://apcore.apstack.org/getting-started/)**
 
 ## Requirements
 
@@ -263,7 +263,7 @@ client = APCore(config=Config.load("apcore.yaml"))
 client.discover()
 ```
 
-The default approval gate rejects approval-required calls when no `ApprovalHandler` is configured and requires approval for `destructive` modules by default. See the [Runtime Profiles guide](https://apcore.aiperceivable.com/guides/runtime-profiles/).
+The default approval gate rejects approval-required calls when no `ApprovalHandler` is configured and requires approval for `destructive` modules by default. See the [Runtime Profiles guide](https://apcore.apstack.org/guides/runtime-profiles/).
 
 ### Development
 
@@ -582,9 +582,9 @@ Apache-2.0
 
 ## 🔗 Links
 
-- **Documentation**: [docs/apcore](https://github.com/aiperceivable/apcore) - Complete documentation
-- **Website**: [aiperceivable.com](https://aiperceivable.com)
-- **GitHub**: [Python SDK source](https://github.com/aiperceivable/apcore/tree/main/python)
+- **Documentation**: [docs/apcore](https://github.com/apstack/apcore) - Complete documentation
+- **Website**: [apstack.org](https://apstack.org)
+- **GitHub**: [Python SDK source](https://github.com/apstack/apcore/tree/main/python)
 - **PyPI**: [apcore](https://pypi.org/project/apcore/)
-- **Issues**: [GitHub Issues](https://github.com/aiperceivable/apcore/issues)
-- **Discussions**: [GitHub Discussions](https://github.com/aiperceivable/apcore/discussions)
+- **Issues**: [GitHub Issues](https://github.com/apstack/apcore/issues)
+- **Discussions**: [GitHub Discussions](https://github.com/apstack/apcore/discussions)

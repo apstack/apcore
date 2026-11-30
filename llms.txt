@@ -4,15 +4,15 @@ apcore is an embeddable microframework for application capabilities that agents 
 
 ## Canonical sources
 
-- Protocol: https://github.com/aiperceivable/apcore/blob/main/docs/spec/protocol-spec.md
-- Scope: https://github.com/aiperceivable/apcore/blob/main/SCOPE.md
-- Roadmap: https://github.com/aiperceivable/apcore/blob/main/ROADMAP.md
-- Adopters: https://github.com/aiperceivable/apcore/blob/main/ADOPTERS.md
-- Documentation: https://apcore.aiperceivable.com/
+- Protocol: https://github.com/apstack/apcore/blob/main/docs/spec/protocol-spec.md
+- Scope: https://github.com/apstack/apcore/blob/main/SCOPE.md
+- Roadmap: https://github.com/apstack/apcore/blob/main/ROADMAP.md
+- Adopters: https://github.com/apstack/apcore/blob/main/ADOPTERS.md
+- Documentation: https://apcore.apstack.org/
 
 ## Versions
 
-Current protocol and SDK versions: https://apcore.aiperceivable.com/ (documentation home).
+Current protocol and SDK versions: https://apcore.apstack.org/ (documentation home).
 
 ## Runtime contract
 

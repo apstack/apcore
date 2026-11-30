@@ -214,7 +214,7 @@ rules:                  # required; evaluated top to bottom, first match wins
     description: "Optional rule description"
 ```
 
-The file is validated against [`schemas/acl-config.schema.json`](https://github.com/aiperceivable/apcore/blob/main/schemas/acl-config.schema.json). An invalid file — including an unknown rule key or an `effect` other than `allow`/`deny` — fails to load with `ACL_RULE_ERROR`.
+The file is validated against [`schemas/acl-config.schema.json`](https://github.com/apstack/apcore/blob/main/schemas/acl-config.schema.json). An invalid file — including an unknown rule key or an `effect` other than `allow`/`deny` — fails to load with `ACL_RULE_ERROR`.
 
 ### 3.2 Rule Fields
 
@@ -880,7 +880,7 @@ rules:
 
 ### 9.4 AI Agent Tool Governance
 
-Scoping **which tools an AI agent may invoke**, by the agent's identity roles and the depth of its call chain. The rules are the reference policy in [`examples/acl/agent-tool-governance.yaml`](https://github.com/aiperceivable/apcore/blob/main/examples/acl/agent-tool-governance.yaml), which the conformance fixture `conformance/fixtures/acl_agent_scoping.json` pins so every SDK makes the same decisions. Add the `audit:` block when you vendor it:
+Scoping **which tools an AI agent may invoke**, by the agent's identity roles and the depth of its call chain. The rules are the reference policy in [`examples/acl/agent-tool-governance.yaml`](https://github.com/apstack/apcore/blob/main/examples/acl/agent-tool-governance.yaml), which the conformance fixture `conformance/fixtures/acl_agent_scoping.json` pins so every SDK makes the same decisions. Add the `audit:` block when you vendor it:
 
 ```yaml
 # acl/global_acl.yaml — rules from examples/acl/agent-tool-governance.yaml

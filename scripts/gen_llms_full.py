@@ -10,9 +10,9 @@ also works standalone for local preview):
 The concise index lives at the repo-root llms.txt (hand-curated). This file is the
 full-content companion and is GENERATED — never hand-edit it.
 
-The canonical site is derived as https://<repo-dir-name>.aiperceivable.com, which
-matches the apcore ecosystem subdomain scheme. Override with the LLMS_BASE_URL
-environment variable if the checkout dir name differs from the public subdomain.
+The canonical site is read from mkdocs.yml's site_url (falling back to
+https://<repo-dir-name>.apstack.org). Override with the LLMS_BASE_URL
+environment variable if needed.
 """
 
 from __future__ import annotations
@@ -25,18 +25,25 @@ import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs"
-CANONICAL = os.environ.get(
-    "LLMS_BASE_URL", f"https://{ROOT.name}.aiperceivable.com"
-).rstrip("/")
 
 
-def page_url(rel: str) -> str:
+def resolve_canonical_url(mkdocs: dict) -> str:
+    """Resolve the canonical base URL from LLMS_BASE_URL, mkdocs.yml, or repo name."""
+    base = (
+        os.environ.get("LLMS_BASE_URL")
+        or mkdocs.get("site_url")
+        or f"https://{ROOT.name}.apstack.org"
+    )
+    return str(base).rstrip("/")
+
+
+def page_url(canonical: str, rel: str) -> str:
     """Map a docs-relative .md path to its MkDocs directory-style URL."""
     p = rel[:-3] if rel.endswith(".md") else rel
     if p.endswith("index"):
         p = p[: -len("index")]
     p = p.strip("/")
-    return f"{CANONICAL}/{p}/" if p else f"{CANONICAL}/"
+    return f"{canonical}/{p}/" if p else f"{canonical}/"
 
 
 def walk(nav: list, out: list[tuple[str | None, str]]) -> None:
@@ -64,6 +71,7 @@ def strip_frontmatter(text: str) -> str:
 
 def main() -> int:
     mkdocs = yaml.safe_load((ROOT / "mkdocs.yml").read_text(encoding="utf-8"))
+    canonical = resolve_canonical_url(mkdocs)
     pages: list[tuple[str | None, str]] = []
     walk(mkdocs.get("nav", []) or [], pages)
 
@@ -90,14 +98,14 @@ def main() -> int:
         body = strip_frontmatter(fp.read_text(encoding="utf-8")).strip()
         heading = title or fp.stem
         parts.append(
-            f"\n\n---\n\n# {heading}\n\nSource: {page_url(rel)}\n\n{body}\n"
+            f"\n\n---\n\n# {heading}\n\nSource: {page_url(canonical, rel)}\n\n{body}\n"
         )
 
     out = DOCS / "llms-full.txt"
     out.write_text("".join(parts), encoding="utf-8")
     print(
         f"wrote {out.relative_to(ROOT)} "
-        f"({len(seen) - missing} pages, {out.stat().st_size} bytes, base {CANONICAL})"
+        f"({len(seen) - missing} pages, {out.stat().st_size} bytes, base {canonical})"
     )
     return 0
 

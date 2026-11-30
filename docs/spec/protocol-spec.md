@@ -9,7 +9,7 @@ description: "The canonical apcore protocol specification (RFC 2119): module, sc
 > Version: 2.0.0
 > Status: Draft
 > Draft Revision: 5
-> Last Updated: 2026-11-29
+> Last Updated: 2026-11-30
 
 ---
 
@@ -763,7 +763,7 @@ All modules **MUST** define `input_schema` and `output_schema` to support:
 
 ### 4.2 Schema Format
 
-The `input_schema` and `output_schema` **MUST** use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core). The `*.schema.yaml` file is a module document containing those Schemas. Its top-level `$schema` identifies the [APCore module document Schema](https://apcore.aiperceivable.com/schemas/module-schema.schema.json). A `$schema` inside an input or output Schema identifies that Schema's dialect, `https://json-schema.org/draft/2020-12/schema`.
+The `input_schema` and `output_schema` **MUST** use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core). The `*.schema.yaml` file is a module document containing those Schemas. Its top-level `$schema` identifies the [APCore module document Schema](https://apcore.apstack.org/schemas/module-schema.schema.json). A `$schema` inside an input or output Schema identifies that Schema's dialect, `https://json-schema.org/draft/2020-12/schema`.
 
 **Compliance Requirements:**
 
@@ -781,7 +781,7 @@ See [Type Mapping §17.2](type-mapping.md#172-requirement-table) for the keyword
 ```yaml
 # schemas/executor/validator/db_params.schema.yaml
 
-$schema: "https://apcore.aiperceivable.com/schemas/module-schema.schema.json"
+$schema: "https://apcore.apstack.org/schemas/module-schema.schema.json"
 version: "1.0.0"
 module_id: "executor.validator.db_params"
 
@@ -10299,7 +10299,7 @@ See `.schema.json` files in `schemas/` directory.
 
 ### C. Implementations
 
-- **SDKs**: [Python](https://github.com/aiperceivable/apcore/tree/main/python), [TypeScript](https://github.com/aiperceivable/apcore/tree/main/typescript), [Rust](https://github.com/aiperceivable/apcore/tree/main/rust). This specification and the conformance fixtures define the shared contract.
+- **SDKs**: [Python](https://github.com/apstack/apcore/tree/main/python), [TypeScript](https://github.com/apstack/apcore/tree/main/typescript), [Rust](https://github.com/apstack/apcore/tree/main/rust). This specification and the conformance fixtures define the shared contract.
 - **Surface adapters** (independently versioned): `apcore-mcp`, `apcore-a2a`, `apcore-cli`; framework integrations bind HTTP endpoints to modules.
 
 ### D. Module Exposure Methods Reference (Non-core, Reference Only)

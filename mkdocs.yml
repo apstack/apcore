@@ -1,8 +1,8 @@
 site_name: apcore — AI-Perceivable Core
 site_description: An embeddable microframework for application capabilities that agents and code can call.
-site_url: https://apcore.aiperceivable.com/
-repo_url: https://github.com/aiperceivable/apcore
-repo_name: aiperceivable/apcore
+site_url: https://apcore.apstack.org/
+repo_url: https://github.com/apstack/apcore
+repo_name: apstack/apcore
 
 theme:
   name: material
@@ -157,4 +157,4 @@ nav:
 extra:
   social:
     - icon: fontawesome/brands/github
-      link: https://github.com/aiperceivable/apcore
+      link: https://github.com/apstack/apcore

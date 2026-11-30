@@ -354,7 +354,7 @@ Modules sorted by `call_count` descending.
 
 **Trend values:** `stable`, `rising`, `declining`, `new`, `inactive` — decided by the normative threshold table in [PROTOCOL_SPEC §6.7.1.5](../spec/protocol-spec.md#6715-trend), comparing the requested window against the preceding window of equal length.
 
-> **`period` is a filter, not an echo.** `total_calls`, `total_errors` and every field of every `modules[]` entry MUST be computed over `[now − period, now]`. Echoing `period` back while computing over the full retained history is a conformance failure — and a silent one, because the response names the window it did not apply. See [PROTOCOL_SPEC §6.7.1.1](../spec/protocol-spec.md#6711-period-is-a-filter-not-an-echo); canonical shape in [`schemas/sys-usage-summary.schema.json`](https://github.com/aiperceivable/apcore/blob/main/schemas/sys-usage-summary.schema.json).
+> **`period` is a filter, not an echo.** `total_calls`, `total_errors` and every field of every `modules[]` entry MUST be computed over `[now − period, now]`. Echoing `period` back while computing over the full retained history is a conformance failure — and a silent one, because the response names the window it did not apply. See [PROTOCOL_SPEC §6.7.1.1](../spec/protocol-spec.md#6711-period-is-a-filter-not-an-echo); canonical shape in [`schemas/sys-usage-summary.schema.json`](https://github.com/apstack/apcore/blob/main/schemas/sys-usage-summary.schema.json).
 
 ## Contract: system.usage.summary
 
@@ -429,7 +429,7 @@ Detailed usage for a single module with caller breakdown.
 
 **`callers[].caller_id`** is the literal `"unknown"` for a call recorded with no caller identity — never `null`, never omitted, never `@external`.
 
-Canonical shape: [`schemas/sys-usage-module.schema.json`](https://github.com/aiperceivable/apcore/blob/main/schemas/sys-usage-module.schema.json).
+Canonical shape: [`schemas/sys-usage-module.schema.json`](https://github.com/apstack/apcore/blob/main/schemas/sys-usage-module.schema.json).
 
 ## Contract: system.usage.module
 

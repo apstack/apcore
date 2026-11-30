@@ -342,7 +342,7 @@ Resolved schemas are cached in two levels: module ID → content hash, and conte
     ```
 
 The Registry exports schema and description data independently of the
-publication protocol. Use [Surfaces MCP converters](https://github.com/aiperceivable/apcore-surfaces/tree/main/mcp)
+publication protocol. Use [Surfaces MCP converters](https://github.com/apstack/apcore-surfaces/tree/main/mcp)
 for MCP, OpenAI, and Anthropic tool definitions.
 
 ## Dependencies

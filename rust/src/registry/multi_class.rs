@@ -43,7 +43,7 @@ pub const MAX_MODULE_ID_LEN: usize = MAX_MODULE_ID_LENGTH;
 /// **This no longer gates multi-class discovery (D-107, spec v1.50.0).** The
 /// `multi_class` flag was a FILE-LEVEL toggle whose doc comment cited
 /// `extensions.multi_class_discovery` — a config key
-/// [decision-log D-06](https://apcore.aiperceivable.com/spec/2026-05-decision-log/)
+/// [decision-log D-06](https://apcore.apstack.org/spec/2026-05-decision-log/)
 /// removed, and which no SDK ever implemented. Per-class markers are the only
 /// opt-in path: see [`DiscoveredClass::with_multi_class`]. The type and its
 /// field are retained so existing call sites keep compiling; nothing reads the

@@ -199,7 +199,7 @@ Load `apcore.yaml` and print the effective configuration (loading validates it a
 
 ## 4. When to file an issue
 
-Open a GitHub issue at `aiperceivable/apcore` if:
+Open a GitHub issue at `apstack/apcore` if:
 
 - Your SDK's behaviour contradicts the linked conformance fixture and the fix is not obvious.
 - A normative requirement in PROTOCOL_SPEC is unclear or appears self-contradictory.

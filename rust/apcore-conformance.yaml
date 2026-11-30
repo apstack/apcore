@@ -3,8 +3,8 @@ implementation:
   version: 0.34.0
   language: rust
   spec_version: 1.65.0
-  maintainer: AI Perceivable
-  repository: https://github.com/aiperceivable/apcore-rust
+  maintainer: APStack
+  repository: https://github.com/apstack/apcore/tree/main/rust
 conformance:
   level: 0
   date: '2026-10-08'

@@ -217,7 +217,7 @@ The conformance suite is the fixture set in `conformance/fixtures/`, inventoried
 
 ### 5.1 Fixture format
 
-Each fixture is a JSON document `{ "description": "...", "test_cases": [...] }`. Every case carries a stable `id`, its input fields, and the expected outcome — `expected`, or `expected_error` naming a wire error code. Some fixtures use extended patterns (`expected_valid`, `expected_features`, `sub_cases`, a shared root-level `schema`), and many carry a root-level `driver_contract` stating which SDK entry point the driver must call and how to compare results. These are listed in [`conformance/README.md` § Non-Standard Test Patterns](https://github.com/aiperceivable/apcore/blob/main/conformance/README.md#non-standard-test-patterns). `binding_yaml_canonical.yaml` is a binding document read by binding-loader tests, not a case container.
+Each fixture is a JSON document `{ "description": "...", "test_cases": [...] }`. Every case carries a stable `id`, its input fields, and the expected outcome — `expected`, or `expected_error` naming a wire error code. Some fixtures use extended patterns (`expected_valid`, `expected_features`, `sub_cases`, a shared root-level `schema`), and many carry a root-level `driver_contract` stating which SDK entry point the driver must call and how to compare results. These are listed in [`conformance/README.md` § Non-Standard Test Patterns](https://github.com/apstack/apcore/blob/main/conformance/README.md#non-standard-test-patterns). `binding_yaml_canonical.yaml` is a binding document read by binding-loader tests, not a case container.
 
 ### 5.2 How SDKs run the suite
 
@@ -231,7 +231,7 @@ Each SDK keeps its fixture drivers in its own test suite and runs them in CI aga
 
 A driver loads a fixture, drives each case through the SDK's public API (or the entry point its `driver_contract` names), and asserts the expected outcome — the wire error code, never an SDK-local class name.
 
-This repository's CI guards the seam between fixtures and drivers: every fixture is driven by all three SDKs, every `expected` key is read by some driver, and a clause one SDK skips while another exercises it is recorded. A scheduled mutation sweep checks that each case can actually fail. See [`conformance/README.md` § Guards](https://github.com/aiperceivable/apcore/blob/main/conformance/README.md#guards).
+This repository's CI guards the seam between fixtures and drivers: every fixture is driven by all three SDKs, every `expected` key is read by some driver, and a clause one SDK skips while another exercises it is recorded. A scheduled mutation sweep checks that each case can actually fail. See [`conformance/README.md` § Guards](https://github.com/apstack/apcore/blob/main/conformance/README.md#guards).
 
 ### 5.3 Passing standard
 
@@ -259,8 +259,8 @@ implementation:
   version: "0.31.0"                  # Implementation version
   language: "python"                 # Implementation language
   spec_version: "1.60.0"             # Corresponding protocol-spec version
-  maintainer: "AI Perceivable"       # Maintainer
-  repository: "https://github.com/aiperceivable/apcore-python"  # Repository address
+  maintainer: "APStack"              # Maintainer
+  repository: "https://github.com/apstack/apcore/tree/main/python"  # Repository address
 
 # Conformance declaration
 conformance:
@@ -274,7 +274,7 @@ conformance:
     passed: 982
     failed: 0
     skipped: 0
-    report: "https://github.com/aiperceivable/apcore-python/actions"  # Reproducible CI run
+    report: "https://github.com/apstack/apcore/actions"  # Reproducible CI run
 
   # Known deviations (if any)
   # Format: - { feature: "...", spec: "§x.y", reason: "...", severity: "minor|major" }
@@ -332,110 +332,110 @@ The repository ships **104 cross-language fixture files** under `conformance/fix
 
 | Fixture | Cases | Tested feature |
 |---------|------:|----------------|
-| [`canonicalize_name`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/canonicalize_name.json) | 32 | Public bare-name normalization: ASCII punctuation repair, underscore preservation, non-throwing diagnostics and length limits (§2.2.1) |
-| [`acl_agent_scoping`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/acl_agent_scoping.json) | 19 | Agent-scoped ACL governance: per-agent caller patterns and scoping rules (spec §6) |
-| [`allow_unknown_namespaces`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/allow_unknown_namespaces.json) | 8 | `_config.allow_unknown`: drop or store an unregistered namespace (§9.6.3, D-69) |
-| [`acl_audit_delivery`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/acl_audit_delivery.json) | 17 | ACL audit delivery: one effective sink, containment, the wire record (§6.3.2, D-66) |
-| [`acl_evaluation`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/acl_evaluation.json) | 19 | ACL rule evaluation, first-match-wins (spec §6) |
-| [`acl_handler_error`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/acl_handler_error.json) | 15 | An unevaluable ACL condition resolves toward refusing access; `handler_error` names the condition path (spec §6.1.1 / §6.1.4 / §6.1.4.1) |
-| [`acl_argument_scoped_approval`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/acl_argument_scoped_approval.json) | 25 | Authorization and approval requirement are two orthogonal results; the built-in `arguments` condition scopes a rule to this call; an unevaluable rule's requirement is pending, not discarded (spec §6.1.1/§6.1.6/§6.1.7/§6.1.8/§6.9) |
-| [`acl_rule_key_closure`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/acl_rule_key_closure.json) | 10 | ACL rule keys are a closed set; an unknown or reserved key fails the load (spec §6.1) |
-| [`acl_effect_value_closure`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/acl_effect_value_closure.json) | 10 | A rule's `effect` value is a closed set at every entry point — file loading, direct construction and runtime insertion; `default_effect` on the same terms (spec §6.1.5) |
-| [`acl_pattern_arity`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/acl_pattern_arity.json) | 51 | A `callers` / `targets` pattern array's shape is a closed set at every entry point, plus a validator-only tier for well-formed arrays that match nothing (spec §6.2.1) |
-| [`acl_root_discovery`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/acl_root_discovery.json) | 10 | `ACL.discover()` config-driven `acl.root` resolution; missing path MUST attach nothing (spec §6.6.3.1, D-64) |
-| [`annotations_extra_round_trip`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/annotations_extra_round_trip.json) | 12 | `ModuleAnnotations.extra` wire-format round-trip (spec §4.4.1) |
-| [`approval_gate`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/approval_gate.json) | 11 | Approval gate enforcement at Executor Step 5 (spec §7.4) |
-| [`approval_request_fields`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/approval_request_fields.json) | 2 | `ApprovalRequest` carries `caller_id` (read straight off `Context.caller_id` — null on a top-level call, never the `@external` ACL sentinel) and `action` (= `module_id`), populated by the approval gate at Executor Step 5 (spec §7.3.1, D-03) |
-| [`approval_startup_report`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/approval_startup_report.json) | 6 | Startup reporting for modules that declare approval requirements |
-| [`async_task_cancellation`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/async_task_cancellation.json) | 2 | `AsyncTaskManager.cancel()` real abort via CancelToken (D-18) |
-| [`async_task_evolution`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/async_task_evolution.json) | 10 | Pluggable `TaskStore`, retry with backoff |
-| [`bindings_dir_resolution`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/bindings_dir_resolution.json) | 13 | Binding-directory resolution: a loader invoked without an explicit directory resolves `bindings.dir` / `bindings.pattern` under §9.2 precedence, an explicit argument wins, and no scan happens at client initialisation (spec §5.12.6) |
-| [`binding_errors`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/binding_errors.json) | 6 | Binding error message conformance (protocol-spec §5.12.8) |
-| [`binding_file_validation`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/binding_file_validation.json) | 9 | Binding files fail loudly: unknown keys, a one-sided schema pair and an invalid `auto_schema` are `BINDING_FILE_INVALID`; an uninferable schema is `BINDING_SCHEMA_INFERENCE_FAILED` in every mode (spec §5.12.2, §5.12.5, D-139) |
-| [`binding_schema_ref_scope`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/binding_schema_ref_scope.json) | 6 | Binding-relative Schema references and typed failures for invalid references and documents (spec §5.12.4) |
-| [`call_budget`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/call_budget.json) | 3 | Call-tree reservations, actual-cost settlement, and count and cost exhaustion |
-| [`call_chain`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/call_chain.json) | 11 | Call-chain safety guard (Algorithm A20) |
-| [`config_defaults`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/config_defaults.json) | 18 | Config default values cross-SDK identity (spec §9.1.1) |
-| [`config_env`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/config_env.json) | 13 | Env-var → Config path mapping (Algorithm A12-NS, spec §9.8) |
-| [`env_prefix_dispatch`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/env_prefix_dispatch.json) | 4 | Namespace-mode env dispatch: `APCORE` reserved for `apcore`, one namespace per variable by longest prefix, unmatched `APCORE_` variables belong to `apcore` (spec §9.8.2, D-146) |
-| [`config_key_governance`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/config_key_governance.json) | 8 | Configuration key surface governance (§9.1 / §9.3 / §9.15.3) |
-| [`config_path_typed_keys`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/config_path_typed_keys.json) | 8 | Closed set of path-typed configuration keys (§9.2.1) |
-| [`config_project_root`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/config_project_root.json) | 15 | Project-root path resolution across discovery tiers and explicit loads, including symlinked entries, working-directory changes, numeric environment paths, and directory qualifiers (§9.2.2) |
-| [`context_create`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/context_create.json) | 15 | `Context.create()` canonical 6-parameter factory and executor binding |
-| [`context_serialization`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/context_serialization.json) | 8 | Context JSON round-trip (spec §5.7) |
-| [`context_trace_parent`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/context_trace_parent.json) | 10 | `Context.create` trace_parent input handling (spec §10.5) |
-| [`contextual_audit`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/contextual_audit.json) | 10 | Contextual audit trail for control-plane modules (D-35) |
-| [`dependency_version_constraints`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/dependency_version_constraints.json) | 18 | Dependency version constraint enforcement (spec §5.3, §5.15.2) |
-| [`document_version_negotiation`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/document_version_negotiation.json) | 9 | Configuration and module-schema file compatibility (A14, spec §13.3) |
-| [`error_codes`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/error_codes.json) | 19 | Error code collision detection (Algorithm A17, spec §8.4) |
-| [`error_details_shape`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/error_details_shape.json) | 5 | `SCHEMA_VALIDATION_ERROR` details items are `{path, keyword, message}` with a JSON Pointer path; `details` keys are snake_case (spec §8.1, D-149) |
-| [`core_profile_governance`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/core_profile_governance.json) | 8 | Core Profile governance defaults and explicit overrides through public preflight and execution, including an injected Executor (spec §7.4 and §7.9) |
-| [`post_validation_policy`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/post_validation_policy.json) | 9 | Final argument policy, combined approval requirements, scoped resumption and stream producer gating (spec §7.4.1) |
-| [`capability_discovery`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/capability_discovery.json) | 14 | Caller-scoped visibility, conditional approval hints and schema lookup (spec §6.10) |
-| [`ephemeral_modules`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/ephemeral_modules.json) | 7 | `ephemeral.*`: one audit event per register / unregister under the standard bootstrap, the bare ID `ephemeral`, `INVALID_MODULE_ID` rejections (spec §2.5.1, D-148) |
-| [`error_fingerprinting`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/error_fingerprinting.json) | 6 | Error fingerprint = SHA-256 of `code:module_id:normalized_message` for ErrorHistory dedup |
-| [`error_recovery_metadata`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/error_recovery_metadata.json) | 22 | `retryable` / `ai_guidance` / `user_fixable` / `suggestion` recovery metadata (spec §8) |
-| [`error_serialization`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/error_serialization.json) | 2 | `ModuleError.to_dict()` snake_case wire form (spec §8) |
-| [`event_delivery_semantics`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/event_delivery_semantics.json) | 6 | Event retry, DLQ and `apcore.event.delivery_failed` (spec §9.16) |
-| [`event_management_hardening`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/event_management_hardening.json) | 17 | SubscriberFactory parity, built-in subscribers |
-| [`event_naming`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/event_naming.json) | 7 | Event-name canonicalization (spec §9.16, D-34) |
-| [`executor_trace_cancellation`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/executor_trace_cancellation.json) | 1 | `call_with_trace()` cancellation short-circuit (D-19 / D-20) |
-| [`gate_provider_binding`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/gate_provider_binding.json) | 9 | Governance providers reach the gate they configure: an ACL, handler or policy given to the executor is enforced by the running built-in gate however the strategy was supplied, and `governance_state()` reports what the gate holds (spec §6.6.5.5, D-129) |
-| [`json_input_native_types`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/json_input_native_types.json) | 4 | A natively typed contract accepts the JSON strings its schema accepts — date-time, UUID, enum — and still rejects what the schema rejects (type-mapping §17.3, D-136) |
-| [`gate_step_configure`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/gate_step_configure.json) | 8 | `configure` cannot weaken `acl_check` / `approval_gate`: `ignore_errors: true`, `match_modules` and `pure: true` are rejected at load (spec §5.16.1, D-130) |
-| [`governance_state`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/governance_state.json) | 13 | `Executor.governance_state()` — configured vs. actually wired (spec §6.6.5) |
-| [`identity_delegation`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/identity_delegation.json) | 17 | Trusted scope attenuation and delegated ACL authorization (spec §6.11) |
-| [`identity_system`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/identity_system.json) | 8 | Identity construction and propagation (spec §5.7) |
-| [`multi_root_discovery`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/multi_root_discovery.json) | 6 | `extensions.roots` multi-root discovery with namespace isolation (§9.1.1, D-70) |
-| [`middleware_hardening`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/middleware_hardening.json) | 11 | Context namespacing, CircuitBreaker |
-| [`middleware_on_error_recovery`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/middleware_on_error_recovery.json) | 4 | Middleware after-chain error recovery |
-| [`module_output_normalization`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/module_output_normalization.json) | 1 | Typed module results through calls, streaming fallback, and native streaming |
-| [`multi_module_discovery`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/multi_module_discovery.json) | 10 | Multi-class discovery, snake_case conversion, conflict detection; only marked classes receive IDs (spec §2.1.1, D-147) |
-| [`normalize_id`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/normalize_id.json) | 23 | ID normalization (Algorithm A02): ASCII case conversion preserves existing underscores and rejects invalid source identifiers without repair (#122) |
-| [`id_map_from_config`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/id_map_from_config.json) | 7 | `id_map.overrides` reaches the ID-map mechanism (§9.1.1, D-71); `file` is relative to the extension root, an empty env value falls through (§2.2, D-138) |
-| [`id_conflict_reserved_words`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/id_conflict_reserved_words.json) | 9 | Reserved-word ID conflicts on the first segment only; later segments unrestricted (spec §2.6 step 2) |
-| [`observability_hardening`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/observability_hardening.json) | 10 | Pluggable storage, BatchSpan, OTel parity |
-| [`openai_strict_compat`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/openai_strict_compat.json) | 30 | OpenAI structured-outputs strict-mode incompatibility detection (protocol-spec §5.12.5) |
-| [`overrides_store`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/overrides_store.json) | 5 | OverridesStore pluggable persistence |
-| [`pattern_matching`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/pattern_matching.json) | 12 | ACL / `match_modules` module-ID pattern matching (Algorithm A08) |
-| [`extension_point_lookup`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/extension_point_lookup.json) | 12 | An unknown extension point is an error, an empty one is not (D-108) |
-| [`glob_matching`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/glob_matching.json) | 32 | Portable glob matching for pattern-valued values (Algorithm A25, §9.2.3) |
-| [`pipeline_failfast_config`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/pipeline_failfast_config.json) | 7 | Pipeline configuration fail-fast (spec §5.16) |
-| [`pipeline_hardening`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/pipeline_hardening.json) | 7 | Pipeline execution hardening: fail-fast, replace-step, run_until, a step timeout raises `MODULE_TIMEOUT` (spec §5.16, D-142) |
-| [`pipeline_section_wiring`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/pipeline_section_wiring.json) | 6 | A configured `pipeline:` section reaches the running strategy (§5.16 requirements 6 and 7, D-72) |
-| [`pipeline_step_middleware`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/pipeline_step_middleware.json) | 9 | Pipeline StepMiddleware lifecycle (spec §5.16 requirement 5) |
-| [`preflight_disclosure`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/preflight_disclosure.json) | 4 | `validate()` withholds `preflight()` / `preview()` from an ACL-denied caller (spec §12.8.5.1) |
-| [`preflight_check_reporting`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/preflight_check_reporting.json) | 7 | `validate()` reports every check, passed and failed; preview() returning null adds no check; `predicted_changes` is always present (spec §12.8, D-134, D-141) |
-| [`redaction_config`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/redaction_config.json) | 19 | Redaction config via `obs.redaction.regex_patterns` / `sensitive_keys` (spec §10.6.1); `x-sensitive` inside `anyOf` / `oneOf` / `allOf` (spec §10.6, D-152) |
-| [`registry_load_ordering`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/registry_load_ordering.json) | 5 | Discovery load order and dependency topological sort (Algorithm A07) |
-| [`reload_path_filter`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/reload_path_filter.json) | 10 | Granular reload via `path_filter` glob (`system.control.reload_module`) |
-| [`module_lifecycle`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/module_lifecycle.json) | 23 | Generation-scoped shutdown and removal, isolated wait budgets, stream drain and reload state transfer, approval denial, readiness recovery, compensation, invocation-scoped cancellation, and shutdown events |
-| [`schema_content_hash`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/schema_content_hash.json) | 5 | Schema content-hash cache key — key-order invariant (spec §4) |
-| [`schema_export_envelope`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/schema_export_envelope.json) | 5 | `Registry.export_schema` envelope parity (§4.16) |
-| [`schema_hardening_cache`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/schema_hardening_cache.json) | 5 | Content-addressable schema cache (SHA-256 of canonical JSON) |
-| [`schema_hardening_constraints`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/schema_hardening_constraints.json) | 12 | Numerical constraints (minimum/maximum/exclusive*, multipleOf) |
-| [`schema_hardening_formats`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/schema_hardening_formats.json) | 9 | `format` values (date-time, date, email, uri, uuid, ipv4, ipv6) are annotations and never fail validation ([type-mapping §11](./type-mapping.md#11-format-constraint-mappings)) |
-| [`schema_hardening_recursive`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/schema_hardening_recursive.json) | 6 | Recursive schema support (`$ref` self-reference, depth 1–5) |
-| [`schema_hardening_union`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/schema_hardening_union.json) | 8 | Union type evaluation (anyOf / oneOf / allOf) |
-| [`schema_keyword_parity`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/schema_keyword_parity.json) | 142 | JSON Schema 2020-12 keyword conformance at the validation boundary ([type-mapping §17](./type-mapping.md#17-validation-keyword-conformance)) |
-| [`schema_strict_conversion`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/schema_strict_conversion.json) | 30 | `to_strict_schema()` output parity (Algorithm A23 / spec §4.16) |
-| [`schema_validation`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/schema_validation.json) | 22 | Schema validation edge cases (spec §4.15) |
-| [`sensitive_keys_default`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/sensitive_keys_default.json) | 4 | Canonical default `obs.redaction.sensitive_keys` list (D-54) |
-| [`specificity`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/specificity.json) | 10 | ACL pattern specificity scoring (Algorithm A10) |
-| [`storage_backend`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/storage_backend.json) | 7 | StorageBackend pluggable persistence (shared by ErrorHistory) |
-| [`stream_aggregation`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/stream_aggregation.json) | 10 | Stream chunk aggregation (recursive deep merge, Algorithm A24) |
-| [`stream_completion`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/stream_completion.json) | 22 | Stream completion snapshots, step outcomes, and terminal reasons |
-| [`stream_post_processing`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/stream_post_processing.json) | 2 | Cancellation propagation and diagnostics during stream post-processing |
-| [`system_modules_hardening`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/system_modules_hardening.json) | 22 | System modules hardening: runtime configuration, persistence, audit, and Prometheus (spec §6.7) |
-| [`toggle_state_isolation`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/toggle_state_isolation.json) | 4 | Per-instance `ToggleState` isolation |
-| [`timeout_cancellation`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/timeout_cancellation.json) | 6 | A timeout cancels the timed-out call's own token and returns at once; every call gets a child token of its caller's (spec §12.7.5, A22, D-133) |
-| [`tracing_from_config`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/tracing_from_config.json) | 12 | `observability.tracing.*` reaches the running middleware (§10.1.1, D-68) |
-| [`trace_context`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/trace_context.json) | 9 | W3C header propagation and exported remote-parent linkage (spec §10.1, §10.5) |
-| [`usage_contract`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/usage_contract.json) | 11 | `system.usage.*` value semantics no schema can assert (spec §6.7.1) |
-| [`usage_exporter`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/usage_exporter.json) | 3 | `UsageExporter` push interface (D-55) |
-| [`version_negotiation`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/version_negotiation.json) | 12 | Version negotiation (Algorithm A14) |
-| [`artifact_reference`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/artifact_reference.json) | 34 | Opt-in artifact reference wire shape, media and byte assertions, and schema validation |
-| [`durable_input`](https://github.com/aiperceivable/apcore/blob/main/conformance/fixtures/durable_input.json) | 28 | Durable input request shape and resume binding to identity, caller, deadline, and answer |
+| [`canonicalize_name`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/canonicalize_name.json) | 32 | Public bare-name normalization: ASCII punctuation repair, underscore preservation, non-throwing diagnostics and length limits (§2.2.1) |
+| [`acl_agent_scoping`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/acl_agent_scoping.json) | 19 | Agent-scoped ACL governance: per-agent caller patterns and scoping rules (spec §6) |
+| [`allow_unknown_namespaces`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/allow_unknown_namespaces.json) | 8 | `_config.allow_unknown`: drop or store an unregistered namespace (§9.6.3, D-69) |
+| [`acl_audit_delivery`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/acl_audit_delivery.json) | 17 | ACL audit delivery: one effective sink, containment, the wire record (§6.3.2, D-66) |
+| [`acl_evaluation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/acl_evaluation.json) | 19 | ACL rule evaluation, first-match-wins (spec §6) |
+| [`acl_handler_error`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/acl_handler_error.json) | 15 | An unevaluable ACL condition resolves toward refusing access; `handler_error` names the condition path (spec §6.1.1 / §6.1.4 / §6.1.4.1) |
+| [`acl_argument_scoped_approval`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/acl_argument_scoped_approval.json) | 25 | Authorization and approval requirement are two orthogonal results; the built-in `arguments` condition scopes a rule to this call; an unevaluable rule's requirement is pending, not discarded (spec §6.1.1/§6.1.6/§6.1.7/§6.1.8/§6.9) |
+| [`acl_rule_key_closure`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/acl_rule_key_closure.json) | 10 | ACL rule keys are a closed set; an unknown or reserved key fails the load (spec §6.1) |
+| [`acl_effect_value_closure`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/acl_effect_value_closure.json) | 10 | A rule's `effect` value is a closed set at every entry point — file loading, direct construction and runtime insertion; `default_effect` on the same terms (spec §6.1.5) |
+| [`acl_pattern_arity`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/acl_pattern_arity.json) | 51 | A `callers` / `targets` pattern array's shape is a closed set at every entry point, plus a validator-only tier for well-formed arrays that match nothing (spec §6.2.1) |
+| [`acl_root_discovery`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/acl_root_discovery.json) | 10 | `ACL.discover()` config-driven `acl.root` resolution; missing path MUST attach nothing (spec §6.6.3.1, D-64) |
+| [`annotations_extra_round_trip`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/annotations_extra_round_trip.json) | 12 | `ModuleAnnotations.extra` wire-format round-trip (spec §4.4.1) |
+| [`approval_gate`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/approval_gate.json) | 11 | Approval gate enforcement at Executor Step 5 (spec §7.4) |
+| [`approval_request_fields`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/approval_request_fields.json) | 2 | `ApprovalRequest` carries `caller_id` (read straight off `Context.caller_id` — null on a top-level call, never the `@external` ACL sentinel) and `action` (= `module_id`), populated by the approval gate at Executor Step 5 (spec §7.3.1, D-03) |
+| [`approval_startup_report`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/approval_startup_report.json) | 6 | Startup reporting for modules that declare approval requirements |
+| [`async_task_cancellation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/async_task_cancellation.json) | 2 | `AsyncTaskManager.cancel()` real abort via CancelToken (D-18) |
+| [`async_task_evolution`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/async_task_evolution.json) | 10 | Pluggable `TaskStore`, retry with backoff |
+| [`bindings_dir_resolution`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/bindings_dir_resolution.json) | 13 | Binding-directory resolution: a loader invoked without an explicit directory resolves `bindings.dir` / `bindings.pattern` under §9.2 precedence, an explicit argument wins, and no scan happens at client initialisation (spec §5.12.6) |
+| [`binding_errors`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/binding_errors.json) | 6 | Binding error message conformance (protocol-spec §5.12.8) |
+| [`binding_file_validation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/binding_file_validation.json) | 9 | Binding files fail loudly: unknown keys, a one-sided schema pair and an invalid `auto_schema` are `BINDING_FILE_INVALID`; an uninferable schema is `BINDING_SCHEMA_INFERENCE_FAILED` in every mode (spec §5.12.2, §5.12.5, D-139) |
+| [`binding_schema_ref_scope`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/binding_schema_ref_scope.json) | 6 | Binding-relative Schema references and typed failures for invalid references and documents (spec §5.12.4) |
+| [`call_budget`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/call_budget.json) | 3 | Call-tree reservations, actual-cost settlement, and count and cost exhaustion |
+| [`call_chain`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/call_chain.json) | 11 | Call-chain safety guard (Algorithm A20) |
+| [`config_defaults`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/config_defaults.json) | 18 | Config default values cross-SDK identity (spec §9.1.1) |
+| [`config_env`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/config_env.json) | 13 | Env-var → Config path mapping (Algorithm A12-NS, spec §9.8) |
+| [`env_prefix_dispatch`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/env_prefix_dispatch.json) | 4 | Namespace-mode env dispatch: `APCORE` reserved for `apcore`, one namespace per variable by longest prefix, unmatched `APCORE_` variables belong to `apcore` (spec §9.8.2, D-146) |
+| [`config_key_governance`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/config_key_governance.json) | 8 | Configuration key surface governance (§9.1 / §9.3 / §9.15.3) |
+| [`config_path_typed_keys`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/config_path_typed_keys.json) | 8 | Closed set of path-typed configuration keys (§9.2.1) |
+| [`config_project_root`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/config_project_root.json) | 15 | Project-root path resolution across discovery tiers and explicit loads, including symlinked entries, working-directory changes, numeric environment paths, and directory qualifiers (§9.2.2) |
+| [`context_create`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/context_create.json) | 15 | `Context.create()` canonical 6-parameter factory and executor binding |
+| [`context_serialization`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/context_serialization.json) | 8 | Context JSON round-trip (spec §5.7) |
+| [`context_trace_parent`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/context_trace_parent.json) | 10 | `Context.create` trace_parent input handling (spec §10.5) |
+| [`contextual_audit`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/contextual_audit.json) | 10 | Contextual audit trail for control-plane modules (D-35) |
+| [`dependency_version_constraints`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/dependency_version_constraints.json) | 18 | Dependency version constraint enforcement (spec §5.3, §5.15.2) |
+| [`document_version_negotiation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/document_version_negotiation.json) | 9 | Configuration and module-schema file compatibility (A14, spec §13.3) |
+| [`error_codes`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/error_codes.json) | 19 | Error code collision detection (Algorithm A17, spec §8.4) |
+| [`error_details_shape`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/error_details_shape.json) | 5 | `SCHEMA_VALIDATION_ERROR` details items are `{path, keyword, message}` with a JSON Pointer path; `details` keys are snake_case (spec §8.1, D-149) |
+| [`core_profile_governance`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/core_profile_governance.json) | 8 | Core Profile governance defaults and explicit overrides through public preflight and execution, including an injected Executor (spec §7.4 and §7.9) |
+| [`post_validation_policy`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/post_validation_policy.json) | 9 | Final argument policy, combined approval requirements, scoped resumption and stream producer gating (spec §7.4.1) |
+| [`capability_discovery`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/capability_discovery.json) | 14 | Caller-scoped visibility, conditional approval hints and schema lookup (spec §6.10) |
+| [`ephemeral_modules`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/ephemeral_modules.json) | 7 | `ephemeral.*`: one audit event per register / unregister under the standard bootstrap, the bare ID `ephemeral`, `INVALID_MODULE_ID` rejections (spec §2.5.1, D-148) |
+| [`error_fingerprinting`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/error_fingerprinting.json) | 6 | Error fingerprint = SHA-256 of `code:module_id:normalized_message` for ErrorHistory dedup |
+| [`error_recovery_metadata`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/error_recovery_metadata.json) | 22 | `retryable` / `ai_guidance` / `user_fixable` / `suggestion` recovery metadata (spec §8) |
+| [`error_serialization`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/error_serialization.json) | 2 | `ModuleError.to_dict()` snake_case wire form (spec §8) |
+| [`event_delivery_semantics`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/event_delivery_semantics.json) | 6 | Event retry, DLQ and `apcore.event.delivery_failed` (spec §9.16) |
+| [`event_management_hardening`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/event_management_hardening.json) | 17 | SubscriberFactory parity, built-in subscribers |
+| [`event_naming`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/event_naming.json) | 7 | Event-name canonicalization (spec §9.16, D-34) |
+| [`executor_trace_cancellation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/executor_trace_cancellation.json) | 1 | `call_with_trace()` cancellation short-circuit (D-19 / D-20) |
+| [`gate_provider_binding`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/gate_provider_binding.json) | 9 | Governance providers reach the gate they configure: an ACL, handler or policy given to the executor is enforced by the running built-in gate however the strategy was supplied, and `governance_state()` reports what the gate holds (spec §6.6.5.5, D-129) |
+| [`json_input_native_types`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/json_input_native_types.json) | 4 | A natively typed contract accepts the JSON strings its schema accepts — date-time, UUID, enum — and still rejects what the schema rejects (type-mapping §17.3, D-136) |
+| [`gate_step_configure`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/gate_step_configure.json) | 8 | `configure` cannot weaken `acl_check` / `approval_gate`: `ignore_errors: true`, `match_modules` and `pure: true` are rejected at load (spec §5.16.1, D-130) |
+| [`governance_state`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/governance_state.json) | 13 | `Executor.governance_state()` — configured vs. actually wired (spec §6.6.5) |
+| [`identity_delegation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/identity_delegation.json) | 17 | Trusted scope attenuation and delegated ACL authorization (spec §6.11) |
+| [`identity_system`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/identity_system.json) | 8 | Identity construction and propagation (spec §5.7) |
+| [`multi_root_discovery`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/multi_root_discovery.json) | 6 | `extensions.roots` multi-root discovery with namespace isolation (§9.1.1, D-70) |
+| [`middleware_hardening`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/middleware_hardening.json) | 11 | Context namespacing, CircuitBreaker |
+| [`middleware_on_error_recovery`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/middleware_on_error_recovery.json) | 4 | Middleware after-chain error recovery |
+| [`module_output_normalization`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/module_output_normalization.json) | 1 | Typed module results through calls, streaming fallback, and native streaming |
+| [`multi_module_discovery`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/multi_module_discovery.json) | 10 | Multi-class discovery, snake_case conversion, conflict detection; only marked classes receive IDs (spec §2.1.1, D-147) |
+| [`normalize_id`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/normalize_id.json) | 23 | ID normalization (Algorithm A02): ASCII case conversion preserves existing underscores and rejects invalid source identifiers without repair (#122) |
+| [`id_map_from_config`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/id_map_from_config.json) | 7 | `id_map.overrides` reaches the ID-map mechanism (§9.1.1, D-71); `file` is relative to the extension root, an empty env value falls through (§2.2, D-138) |
+| [`id_conflict_reserved_words`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/id_conflict_reserved_words.json) | 9 | Reserved-word ID conflicts on the first segment only; later segments unrestricted (spec §2.6 step 2) |
+| [`observability_hardening`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/observability_hardening.json) | 10 | Pluggable storage, BatchSpan, OTel parity |
+| [`openai_strict_compat`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/openai_strict_compat.json) | 30 | OpenAI structured-outputs strict-mode incompatibility detection (protocol-spec §5.12.5) |
+| [`overrides_store`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/overrides_store.json) | 5 | OverridesStore pluggable persistence |
+| [`pattern_matching`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/pattern_matching.json) | 12 | ACL / `match_modules` module-ID pattern matching (Algorithm A08) |
+| [`extension_point_lookup`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/extension_point_lookup.json) | 12 | An unknown extension point is an error, an empty one is not (D-108) |
+| [`glob_matching`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/glob_matching.json) | 32 | Portable glob matching for pattern-valued values (Algorithm A25, §9.2.3) |
+| [`pipeline_failfast_config`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/pipeline_failfast_config.json) | 7 | Pipeline configuration fail-fast (spec §5.16) |
+| [`pipeline_hardening`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/pipeline_hardening.json) | 7 | Pipeline execution hardening: fail-fast, replace-step, run_until, a step timeout raises `MODULE_TIMEOUT` (spec §5.16, D-142) |
+| [`pipeline_section_wiring`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/pipeline_section_wiring.json) | 6 | A configured `pipeline:` section reaches the running strategy (§5.16 requirements 6 and 7, D-72) |
+| [`pipeline_step_middleware`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/pipeline_step_middleware.json) | 9 | Pipeline StepMiddleware lifecycle (spec §5.16 requirement 5) |
+| [`preflight_disclosure`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/preflight_disclosure.json) | 4 | `validate()` withholds `preflight()` / `preview()` from an ACL-denied caller (spec §12.8.5.1) |
+| [`preflight_check_reporting`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/preflight_check_reporting.json) | 7 | `validate()` reports every check, passed and failed; preview() returning null adds no check; `predicted_changes` is always present (spec §12.8, D-134, D-141) |
+| [`redaction_config`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/redaction_config.json) | 19 | Redaction config via `obs.redaction.regex_patterns` / `sensitive_keys` (spec §10.6.1); `x-sensitive` inside `anyOf` / `oneOf` / `allOf` (spec §10.6, D-152) |
+| [`registry_load_ordering`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/registry_load_ordering.json) | 5 | Discovery load order and dependency topological sort (Algorithm A07) |
+| [`reload_path_filter`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/reload_path_filter.json) | 10 | Granular reload via `path_filter` glob (`system.control.reload_module`) |
+| [`module_lifecycle`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/module_lifecycle.json) | 23 | Generation-scoped shutdown and removal, isolated wait budgets, stream drain and reload state transfer, approval denial, readiness recovery, compensation, invocation-scoped cancellation, and shutdown events |
+| [`schema_content_hash`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_content_hash.json) | 5 | Schema content-hash cache key — key-order invariant (spec §4) |
+| [`schema_export_envelope`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_export_envelope.json) | 5 | `Registry.export_schema` envelope parity (§4.16) |
+| [`schema_hardening_cache`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_hardening_cache.json) | 5 | Content-addressable schema cache (SHA-256 of canonical JSON) |
+| [`schema_hardening_constraints`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_hardening_constraints.json) | 12 | Numerical constraints (minimum/maximum/exclusive*, multipleOf) |
+| [`schema_hardening_formats`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_hardening_formats.json) | 9 | `format` values (date-time, date, email, uri, uuid, ipv4, ipv6) are annotations and never fail validation ([type-mapping §11](./type-mapping.md#11-format-constraint-mappings)) |
+| [`schema_hardening_recursive`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_hardening_recursive.json) | 6 | Recursive schema support (`$ref` self-reference, depth 1–5) |
+| [`schema_hardening_union`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_hardening_union.json) | 8 | Union type evaluation (anyOf / oneOf / allOf) |
+| [`schema_keyword_parity`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_keyword_parity.json) | 142 | JSON Schema 2020-12 keyword conformance at the validation boundary ([type-mapping §17](./type-mapping.md#17-validation-keyword-conformance)) |
+| [`schema_strict_conversion`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_strict_conversion.json) | 30 | `to_strict_schema()` output parity (Algorithm A23 / spec §4.16) |
+| [`schema_validation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_validation.json) | 22 | Schema validation edge cases (spec §4.15) |
+| [`sensitive_keys_default`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/sensitive_keys_default.json) | 4 | Canonical default `obs.redaction.sensitive_keys` list (D-54) |
+| [`specificity`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/specificity.json) | 10 | ACL pattern specificity scoring (Algorithm A10) |
+| [`storage_backend`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/storage_backend.json) | 7 | StorageBackend pluggable persistence (shared by ErrorHistory) |
+| [`stream_aggregation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/stream_aggregation.json) | 10 | Stream chunk aggregation (recursive deep merge, Algorithm A24) |
+| [`stream_completion`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/stream_completion.json) | 22 | Stream completion snapshots, step outcomes, and terminal reasons |
+| [`stream_post_processing`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/stream_post_processing.json) | 2 | Cancellation propagation and diagnostics during stream post-processing |
+| [`system_modules_hardening`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/system_modules_hardening.json) | 22 | System modules hardening: runtime configuration, persistence, audit, and Prometheus (spec §6.7) |
+| [`toggle_state_isolation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/toggle_state_isolation.json) | 4 | Per-instance `ToggleState` isolation |
+| [`timeout_cancellation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/timeout_cancellation.json) | 6 | A timeout cancels the timed-out call's own token and returns at once; every call gets a child token of its caller's (spec §12.7.5, A22, D-133) |
+| [`tracing_from_config`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/tracing_from_config.json) | 12 | `observability.tracing.*` reaches the running middleware (§10.1.1, D-68) |
+| [`trace_context`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/trace_context.json) | 9 | W3C header propagation and exported remote-parent linkage (spec §10.1, §10.5) |
+| [`usage_contract`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/usage_contract.json) | 11 | `system.usage.*` value semantics no schema can assert (spec §6.7.1) |
+| [`usage_exporter`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/usage_exporter.json) | 3 | `UsageExporter` push interface (D-55) |
+| [`version_negotiation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/version_negotiation.json) | 12 | Version negotiation (Algorithm A14) |
+| [`artifact_reference`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/artifact_reference.json) | 34 | Opt-in artifact reference wire shape, media and byte assertions, and schema validation |
+| [`durable_input`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/durable_input.json) | 28 | Durable input request shape and resume binding to identity, caller, deadline, and answer |
 | **Total** | **1334** | **104 fixtures** |
 
 ### 8.2 Loading Fixtures from a Test Runner
@@ -557,5 +557,5 @@ An SDK's conformance runner **MUST** resolve `conformance/fixtures/` in this ord
 - [protocol-spec §12 — SDK Implementation Guide](./protocol-spec.md#12-sdk-implementation-guide)
 - [protocol-spec §12.4 — Consistency Testing Requirements](./protocol-spec.md#124-consistency-testing-requirements)
 - [protocol-spec §1.5 — Specification Keywords](./protocol-spec.md#15-specification-keywords)
-- [conformance/README.md](https://github.com/aiperceivable/apcore/blob/main/conformance/README.md) — fixture catalogue, non-standard patterns, guards
+- [conformance/README.md](https://github.com/apstack/apcore/blob/main/conformance/README.md) — fixture catalogue, non-standard patterns, guards
 - [RFC 2119 — Key words for use in RFCs to Indicate Requirement Levels](https://www.rfc-editor.org/rfc/rfc2119)

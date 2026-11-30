@@ -114,5 +114,5 @@ requirements from annotations, ACL decisions, and policy rules. See the
 
 Run preflight and a harmless invocation through each adapter with the same
 Core distribution used by the application. The
-[Golden Path](https://github.com/aiperceivable/apcore/tree/main/examples/python/golden-path)
+[Golden Path](https://github.com/apstack/apcore/tree/main/examples/python/golden-path)
 checks direct and MCP calls on the same governance pipeline.

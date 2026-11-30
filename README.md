@@ -8,7 +8,7 @@
 >
 > An embeddable microframework for application capabilities that agents and code can call.
 
-**[📖 Documentation](https://apcore.aiperceivable.com/)** · [Getting Started](https://apcore.aiperceivable.com/getting-started/) · [Protocol Specification](./docs/spec/protocol-spec.md)
+**[📖 Documentation](https://apcore.apstack.org/)** · [Getting Started](https://apcore.apstack.org/getting-started/) · [Protocol Specification](./docs/spec/protocol-spec.md)
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/12294/badge)](https://www.bestpractices.dev/projects/12294)
@@ -108,7 +108,7 @@ async fn main() -> Result<(), ModuleError> {
 }
 ```
 
-The [Getting Started guide](https://apcore.aiperceivable.com/getting-started/) continues with preflight validation, streaming, directory-based discovery, middleware and system modules.
+The [Getting Started guide](https://apcore.apstack.org/getting-started/) continues with preflight validation, streaming, directory-based discovery, middleware and system modules.
 
 ---
 
@@ -154,10 +154,10 @@ Adapters are independently versioned and available for Python, TypeScript and Ru
 
 | Adapter | Projects modules as | Repository |
 |---|---|---|
-| `apcore-mcp` | MCP tools (with a Tool Explorer UI) | [apcore-mcp](https://github.com/aiperceivable/apcore-surfaces/tree/main/mcp) |
-| `apcore-a2a` | A2A skills and Agent Card metadata | [apcore-a2a](https://github.com/aiperceivable/apcore-surfaces/tree/main/a2a) |
-| `apcore-cli` | CLI commands and arguments | [apcore-cli](https://github.com/aiperceivable/apcore-surfaces/tree/main/cli) |
-| `apcore-toolkit` | Shared scanners, schema extraction and output writers for adapter authors | [apcore-toolkit](https://github.com/aiperceivable/apcore-surfaces/tree/main/toolkit) |
+| `apcore-mcp` | MCP tools (with a Tool Explorer UI) | [apcore-mcp](https://github.com/apstack/apcore-surfaces/tree/main/mcp) |
+| `apcore-a2a` | A2A skills and Agent Card metadata | [apcore-a2a](https://github.com/apstack/apcore-surfaces/tree/main/a2a) |
+| `apcore-cli` | CLI commands and arguments | [apcore-cli](https://github.com/apstack/apcore-surfaces/tree/main/cli) |
+| `apcore-toolkit` | Shared scanners, schema extraction and output writers for adapter authors | [apcore-toolkit](https://github.com/apstack/apcore-surfaces/tree/main/toolkit) |
 
 Framework integrations bind HTTP endpoints to modules: `fastapi-apcore`, `django-apcore`, `flask-apcore`, `nestjs-apcore`, `express-apcore`, `hono-apcore`, `axum-apcore`. To write your own, see the [Adapter Development guide](./docs/guides/adapter-development.md).
 
@@ -180,7 +180,7 @@ Project documents: [Scope](./SCOPE.md) · [Roadmap](./ROADMAP.md) · [Adopters](
 
 ## Contributing
 
-Questions and ideas go to [GitHub Discussions](https://github.com/aiperceivable/apcore/discussions). Specification feedback, new SDKs, adapters and documentation fixes are welcome — read [CONTRIBUTING.md](./CONTRIBUTING.md) first. Never report a vulnerability in a public issue; follow [SECURITY.md](./SECURITY.md).
+Questions and ideas go to [GitHub Discussions](https://github.com/apstack/apcore/discussions). Specification feedback, new SDKs, adapters and documentation fixes are welcome — read [CONTRIBUTING.md](./CONTRIBUTING.md) first. Never report a vulnerability in a public issue; follow [SECURITY.md](./SECURITY.md).
 
 ## License
 

@@ -1,10 +1,10 @@
 <div align="center">
-  <img src="https://raw.githubusercontent.com/aiperceivable/apcore/main/apcore-logo.svg" alt="apcore logo" width="200"/>
+  <img src="https://raw.githubusercontent.com/apstack/apcore/main/apcore-logo.svg" alt="apcore logo" width="200"/>
 </div>
 
 # apcore
 
-[![TypeScript](https://img.shields.io/badge/TypeScript-Node_20+-blue.svg)](https://github.com/aiperceivable/apcore/tree/main/typescript)
+[![TypeScript](https://img.shields.io/badge/TypeScript-Node_20+-blue.svg)](https://github.com/apstack/apcore/tree/main/typescript)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](https://opensource.org/licenses/Apache-2.0)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/12294/badge)](https://www.bestpractices.dev/projects/12294)
 
@@ -38,7 +38,7 @@ See the [TypeScript changelog](./CHANGELOG.md) for release history.
 ## Documentation
 
 For full documentation, including Quick Start guides and API reference, visit:
-**[https://apcore.aiperceivable.com/getting-started/](https://apcore.aiperceivable.com/getting-started/)**
+**[https://apcore.apstack.org/getting-started/](https://apcore.apstack.org/getting-started/)**
 
 ## Requirements
 
@@ -362,7 +362,7 @@ acl:
     log_level: "info"        # inert in apcore.yaml
 ```
 
-Tracing (`observability.tracing.*` — `enabled`, `strategy`, `sampling_rate`, `exporter`, `otlp_endpoint`) **is** live from `apcore.yaml` (PROTOCOL_SPEC §10.1.1), and ACL audit configuration **is** live in the `audit:` block of the ACL YAML file (PROTOCOL_SPEC §6.3.2). See [PROTOCOL_SPEC §9.2.4](https://apcore.aiperceivable.com/spec/protocol-spec/#924-deprecated-configuration-keys).
+Tracing (`observability.tracing.*` — `enabled`, `strategy`, `sampling_rate`, `exporter`, `otlp_endpoint`) **is** live from `apcore.yaml` (PROTOCOL_SPEC §10.1.1), and ACL audit configuration **is** live in the `audit:` block of the ACL YAML file (PROTOCOL_SPEC §6.3.2). See [PROTOCOL_SPEC §9.2.4](https://apcore.apstack.org/spec/protocol-spec/#924-deprecated-configuration-keys).
 
 There is a second, opposite trap. These keys are **not declared anywhere and read by nothing**,
 so a configuration carrying them is *rejected* under `_config.strict: true` rather than merely
@@ -783,11 +783,11 @@ npm run build
 
 ## Links
 
-- **Documentation:** [https://apcore.aiperceivable.com/getting-started/](https://apcore.aiperceivable.com/getting-started/)
-- **Specification:** [https://github.com/aiperceivable/apcore](https://github.com/aiperceivable/apcore)
-- **GitHub:** [TypeScript SDK source](https://github.com/aiperceivable/apcore/tree/main/typescript)
+- **Documentation:** [https://apcore.apstack.org/getting-started/](https://apcore.apstack.org/getting-started/)
+- **Specification:** [https://github.com/apstack/apcore](https://github.com/apstack/apcore)
+- **GitHub:** [TypeScript SDK source](https://github.com/apstack/apcore/tree/main/typescript)
 - **npm:** [https://www.npmjs.com/package/apcore-js](https://www.npmjs.com/package/apcore-js)
-- **Issues:** [GitHub Issues](https://github.com/aiperceivable/apcore/issues)
+- **Issues:** [GitHub Issues](https://github.com/apstack/apcore/issues)
 
 ## License
 

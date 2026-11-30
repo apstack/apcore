@@ -109,7 +109,7 @@ Do not use maturity claims such as “enterprise-grade” or “production ready
 ## Source of Truth
 
 - [Protocol specification](spec/protocol-spec.md) — normative behavior
-- [Scope](https://github.com/aiperceivable/apcore/blob/main/SCOPE.md) — project boundaries
-- [Roadmap](https://github.com/aiperceivable/apcore/blob/main/ROADMAP.md) — current priorities and gates
-- [Adopters](https://github.com/aiperceivable/apcore/blob/main/ADOPTERS.md) — public adoption evidence
+- [Scope](https://github.com/apstack/apcore/blob/main/SCOPE.md) — project boundaries
+- [Roadmap](https://github.com/apstack/apcore/blob/main/ROADMAP.md) — current priorities and gates
+- [Adopters](https://github.com/apstack/apcore/blob/main/ADOPTERS.md) — public adoption evidence
 - Language repository package metadata — released SDK versions

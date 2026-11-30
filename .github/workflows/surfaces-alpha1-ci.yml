@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   verify:
-    uses: aiperceivable/apcore-surfaces/.github/workflows/core-candidate.yml@fa3ab784dc5f69afa75c0a8e969fb8d985b187ed
+    uses: apstack/apcore-surfaces/.github/workflows/core-candidate.yml@fa3ab784dc5f69afa75c0a8e969fb8d985b187ed
     with:
       core_run_id: '45933698251'
       core_sha: b28e1bfd01b804c8662e9e418d8487d0e08cc0ce

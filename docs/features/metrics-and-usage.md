@@ -44,7 +44,7 @@ The [Observability quick start](./observability.md#quick-start) and the [Prometh
 ## Prometheus export
 
 Render the current collectors to Prometheus text and pass the render callback to
-the [Toolkit HTTP listener](https://github.com/aiperceivable/apcore-surfaces/tree/main/toolkit).
+the [Toolkit HTTP listener](https://github.com/apstack/apcore-surfaces/tree/main/toolkit).
 It serves `GET /metrics`, `GET /healthz`, and `GET /readyz`. Mark the listener
 ready after the application finishes startup.
 

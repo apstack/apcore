@@ -222,5 +222,5 @@ class TestReadmeDocumentationLink:
 
     def test_documentation_link_uses_the_directory_url(self) -> None:
         readme = (PROJECT_ROOT / "README.md").read_text()
-        assert "apcore/getting-started.html" not in readme
-        assert "https://aiperceivable.github.io/apcore/getting-started/" in readme
+        assert "getting-started.html" not in readme
+        assert "https://apcore.apstack.org/getting-started/" in readme
