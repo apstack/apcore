@@ -7,6 +7,7 @@ import logging
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -15,6 +16,7 @@ import pytest
 from apcore.approval import AutoApproveHandler
 from apcore.client import APCore
 from apcore.config import Config
+from apcore.context import Identity
 from apcore.errors import InvalidInputError, ModuleDisabledError, ModuleError, ModuleNotFoundError, ReloadFailedError
 from apcore.events.emitter import ApCoreEvent, EventEmitter
 from apcore.module import ModuleAnnotations
@@ -26,7 +28,24 @@ from apcore.sys_modules.control import (
     _default_toggle_state,
     check_module_disabled,
 )
+from apcore.sys_modules.identity import _extract_identity_dict
 from apcore.sys_modules.overrides import InMemoryOverridesStore
+
+
+def test_audit_identity_filters_reserved_attributes():
+    identity = Identity(
+        id="sample",
+        type="user",
+        attrs=dict.fromkeys(
+            ("id", "type", "roles", "actor_id", "subject_id", "delegation_depth", "issuer", "scopes", "on_behalf_of"),
+            "attribute",
+        ) | {"display_name": "Sample"},
+    )
+    assert _extract_identity_dict(SimpleNamespace(identity=identity)) == {
+        "id": "sample",
+        "type": "user",
+        "display_name": "Sample",
+    }
 
 
 # ---------------------------------------------------------------------------
