@@ -14,11 +14,7 @@ from typing import Any, Callable
 from pydantic import BaseModel
 
 from apcore.config import Config
-from apcore.decorator import (
-    FunctionModule,
-    generate_input_model,
-    generate_output_model,
-)
+from apcore.decorator import FunctionModule
 from apcore.errors import (
     BindingCallableNotFoundError,
     BindingFileInvalidError,
@@ -517,15 +513,14 @@ class BindingLoader:
     def _resolve_schema(
         self,
         binding: dict[str, Any],
-        func: Callable,
         binding_file_dir: pathlib.Path,
         schema_loader: SchemaLoader,
         config: Config | None,
         *,
         file_path: str,
         module_id: str,
-    ) -> tuple[type[BaseModel], type[BaseModel]]:
-        """Resolve input/output schema per protocol-spec §5.12.2."""
+    ) -> tuple[type[BaseModel] | None, type[BaseModel] | None, bool]:
+        """Resolve supplied schemas and indicate whether inference requires strict schemas."""
         modes = _detect_schema_modes(binding)
         if len(modes) > 1:
             raise BindingSchemaModeConflictError(
@@ -543,7 +538,7 @@ class BindingLoader:
                         f"binding '{module_id}': explicit schema mode requires both 'input_schema' and 'output_schema'"
                     ),
                 )
-            return _binding_models(schema_loader, binding, file_path)
+            return (*_binding_models(schema_loader, binding, file_path), False)
 
         # Mode 2: external reference
         if "schema_ref" in binding:
@@ -567,7 +562,7 @@ class BindingLoader:
                 raise BindingFileInvalidError(
                     file_path=str(ref_path), reason="Schema reference and its input/output schemas must be mappings"
                 )
-            return _binding_models(schema_loader, ref_data, str(ref_path))
+            return (*_binding_models(schema_loader, ref_data, str(ref_path)), False)
 
         # Mode 3: explicit auto_schema OR mode 4: implicit auto (default)
         try:
@@ -585,25 +580,7 @@ class BindingLoader:
                 file_path=file_path,
                 remediation="auto_schema is explicitly false; provide input_schema/output_schema or schema_ref instead",
             )
-        # Implicit default: auto_schema true (permissive)
-        if auto_mode is None:
-            auto_mode = "permissive"
-
-        try:
-            input_schema = generate_input_model(func)
-            output_schema = generate_output_model(func)
-        except (FuncMissingTypeHintError, FuncMissingReturnTypeError) as exc:
-            raise BindingSchemaInferenceFailedError(
-                target=binding["target"],
-                module_id=module_id,
-                file_path=file_path,
-            ) from exc
-
-        if auto_mode == "strict":
-            self._enforce_strict_or_raise(input_schema, "input", module_id=module_id, file_path=file_path)
-            self._enforce_strict_or_raise(output_schema, "output", module_id=module_id, file_path=file_path)
-
-        return input_schema, output_schema
+        return None, None, auto_mode == "strict"
 
     def _enforce_strict_or_raise(
         self,
@@ -642,9 +619,8 @@ class BindingLoader:
             metadata = {**(metadata or {}), "display": display}
         func = self.resolve_target(binding["target"])
 
-        input_schema, output_schema = self._resolve_schema(
+        input_schema, output_schema, strict = self._resolve_schema(
             binding,
-            func,
             binding_file_dir,
             schema_loader,
             config,
@@ -652,17 +628,28 @@ class BindingLoader:
             module_id=module_id,
         )
 
-        return FunctionModule(
-            func=func,
-            module_id=module_id,
-            description=binding.get("description"),
-            documentation=binding.get("documentation"),
-            tags=binding.get("tags"),
-            version=binding.get("version", "1.0.0"),
-            annotations=binding.get("annotations"),
-            metadata=metadata,
-            display=display,
-            input_schema=input_schema,
-            output_schema=output_schema,
-            resources=binding.get("resources"),
-        )
+        try:
+            module = FunctionModule(
+                func=func,
+                module_id=module_id,
+                description=binding.get("description"),
+                documentation=binding.get("documentation"),
+                tags=binding.get("tags"),
+                version=binding.get("version", "1.0.0"),
+                annotations=binding.get("annotations"),
+                metadata=metadata,
+                display=display,
+                input_schema=input_schema,
+                output_schema=output_schema,
+                resources=binding.get("resources"),
+            )
+        except (FuncMissingTypeHintError, FuncMissingReturnTypeError) as exc:
+            raise BindingSchemaInferenceFailedError(
+                target=binding["target"],
+                module_id=module_id,
+                file_path=file_path,
+            ) from exc
+        if strict:
+            self._enforce_strict_or_raise(module.input_schema, "input", module_id=module_id, file_path=file_path)
+            self._enforce_strict_or_raise(module.output_schema, "output", module_id=module_id, file_path=file_path)
+        return module

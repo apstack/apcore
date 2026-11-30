@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from apcore.pipeline import PipelineContext
 
 _SAFE_INT = (1 << 53) - 1
-_RULE_ID = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
+_RULE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 _EVALUATOR_TIMEOUT_SECONDS = 1.0
 
 

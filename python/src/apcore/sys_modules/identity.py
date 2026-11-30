@@ -31,6 +31,9 @@ _IDENTITY_SENSITIVE_SUBSTRINGS: tuple[str, ...] = (
 )
 
 _IDENTITY_REDACTED_TOKEN: str = "<redacted>"
+_IDENTITY_RESERVED_KEYS = frozenset(
+    {"id", "type", "roles", "actor_id", "subject_id", "delegation_depth", "issuer", "scopes", "on_behalf_of"}
+)
 
 
 def _extract_caller_id(context: Any) -> str:
@@ -98,8 +101,7 @@ def _identity_snapshot(identity: Any) -> dict[str, Any]:
     attrs = getattr(identity, "attrs", None) or {}
     if isinstance(attrs, dict):
         for key, value in attrs.items():
-            # Don't shadow the canonical id/type/roles keys.
-            if key in snapshot:
+            if key in _IDENTITY_RESERVED_KEYS:
                 continue
             snapshot[key] = _redact_nested(_redact_identity_attr(str(key), value), frozenset())
     return snapshot

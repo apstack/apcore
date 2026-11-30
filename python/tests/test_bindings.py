@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-import sys
 import json
+import sys
+from typing import Annotated
 
 import pytest
+from pydantic import BaseModel, RootModel
+from typing_extensions import TypedDict
 
 from apcore.bindings import BindingLoader
 from apcore.decorator import FunctionModule
@@ -20,6 +23,41 @@ from apcore.errors import (
 )
 from apcore.executor import Executor
 from apcore.registry import Registry
+
+
+class _Response(BaseModel):
+    name: str
+
+
+class _ResponseDict(TypedDict):
+    name: str
+
+
+_MixedRoot = RootModel[dict[str, str] | list[str]]
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value", "expected"),
+    [
+        (_Response | None, _Response(name="sample"), {"result": {"name": "sample"}}),
+        (_ResponseDict | None, {"name": "sample"}, {"result": {"name": "sample"}}),
+        (_Response | None, None, {"result": None}),
+        (Annotated[_Response, "metadata"], _Response(name="sample"), {"name": "sample"}),
+        (Annotated[_ResponseDict, "metadata"], {"name": "sample"}, {"name": "sample"}),
+        (_MixedRoot, _MixedRoot({"name": "sample"}), {"result": {"name": "sample"}}),
+    ],
+)
+def test_binding_infers_result_envelope(loader, registry, tmp_path, monkeypatch, annotation, value, expected):
+    def respond():
+        return value
+
+    respond.__annotations__["return"] = annotation
+    monkeypatch.setattr(loader, "resolve_target", lambda _: respond)
+    source = tmp_path / "example.binding.yaml"
+    source.write_text("bindings:\n  - module_id: test.response\n    target: binding_helpers:respond\n")
+    loader.load_bindings(str(source), registry)
+
+    assert Executor(registry=registry).call("test.response", {}) == expected
 
 
 @pytest.fixture
