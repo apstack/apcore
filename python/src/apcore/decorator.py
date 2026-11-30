@@ -132,27 +132,32 @@ def _has_object_output(annotation: Any, *, root: bool = False) -> bool:
     return issubclass(cls, BaseModel) or (issubclass(cls, Mapping) if root else cls is dict)
 
 
-class _TypedDictOutput(RootModel):
+class _ObjectRootOutput(RootModel):
     @classmethod
     def __get_pydantic_json_schema__(cls, schema: CoreSchema, handler: GetJsonSchemaHandler) -> dict[str, Any]:
         # Protocol adapters consume an explicit object-shaped root schema.
         return handler.resolve_ref_schema(super().__get_pydantic_json_schema__(schema, handler))
 
 
-def _output_model(return_type: Any) -> type[BaseModel]:
+def _infer_output(return_type: Any) -> tuple[type[BaseModel], bool]:
+    """Infer the output schema and whether its wire shape needs a result envelope."""
     origin = get_origin(return_type) or return_type
     if return_type is type(None) or origin is dict:
-        return create_model("OutputModel", __config__=ConfigDict(extra="allow"))
-    if is_typeddict(origin):
-        return typing.cast(type[BaseModel], _TypedDictOutput.__class_getitem__(return_type))
-    if isinstance(return_type, type) and issubclass(return_type, BaseModel) and _has_object_output(return_type):
-        return return_type
-    return create_model("OutputModel", result=(return_type, ...))
+        return create_model("OutputModel", __config__=ConfigDict(extra="allow")), False
+    base_type = get_args(return_type)[0] if origin is Annotated else return_type
+    if is_typeddict(base_type):
+        return typing.cast(type[BaseModel], _ObjectRootOutput.__class_getitem__(return_type)), False
+    if isinstance(base_type, type) and issubclass(base_type, BaseModel) and _has_object_output(base_type):
+        if origin is Annotated:
+            return typing.cast(type[BaseModel], _ObjectRootOutput.__class_getitem__(return_type)), False
+        return base_type, False
+    return create_model("OutputModel", result=(return_type, ...)), True
 
 
 def generate_output_model(func: Callable) -> type[BaseModel]:
     """Generate an object schema for a function's declared return type."""
-    return _output_model(_output_annotation(func))
+    schema, _ = _infer_output(_output_annotation(func))
+    return schema
 
 
 def _context_param_name(func: Any) -> str | None:
@@ -221,9 +226,7 @@ class FunctionModule:
         self.input_schema = input_schema if input_schema is not None else generate_input_model(func, param_descs)
         wrap_result = False
         if output_schema is None:
-            return_type = _output_annotation(func)
-            output_schema = _output_model(return_type)
-            wrap_result = return_type is not type(None) and not _has_object_output(return_type)
+            output_schema, wrap_result = _infer_output(_output_annotation(func))
         self.output_schema = output_schema
 
         context_param_name = _context_param_name(func)

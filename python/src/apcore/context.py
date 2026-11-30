@@ -470,12 +470,16 @@ class Context(Generic[T]):
 
     def with_progress_reporter(self, callback: ProgressReporter | None) -> Context[T]:
         """Return a context with its own progress callback binding."""
+        if callback is not None and not callable(callback):
+            raise InvalidInputError("Progress reporter must be a function")
         context = self._with_local_binding()
         context._progress_reporter = callback
         return context
 
     def with_elicitation_handler(self, callback: ElicitationHandler | None) -> Context[T]:
         """Return a context with its own request-for-input callback binding."""
+        if callback is not None and not callable(callback):
+            raise InvalidInputError("Elicitation handler must be a function")
         context = self._with_local_binding()
         context._elicitation_handler = callback
         return context
