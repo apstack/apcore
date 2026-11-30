@@ -1114,7 +1114,8 @@ fn read_executor_config(path: &std::path::Path, timeout_ms: u64) -> Config {
     Config::from_yaml_file(path).unwrap()
 }
 
-#[tokio::test]
+// Paused time lets blocking config I/O finish without consuming the probe's timeout.
+#[tokio::test(start_paused = true)]
 async fn test_control_reload_refreshes_the_supplied_executor_and_rolls_back_on_failure() {
     let dir = tempfile::tempdir().unwrap();
     let executor_source = dir.path().join("executor.yaml");
@@ -1172,7 +1173,7 @@ async fn test_control_reload_refreshes_the_supplied_executor_and_rolls_back_on_f
     assert_eq!(result["old_value"], "./extensions");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_control_reload_reapplies_persisted_config_overrides() {
     let dir = tempfile::tempdir().unwrap();
     let config = sys_config(
@@ -1219,7 +1220,7 @@ async fn test_control_reload_reapplies_persisted_config_overrides() {
     expect_runtime_timeout(&client, 18).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_control_reload_removes_a_persisted_override_from_the_source_less_executor() {
     let dir = tempfile::tempdir().unwrap();
     let config = sys_config(

@@ -201,6 +201,7 @@ full = ["config", "discovery", "events", "events-file", "sys-modules"]
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 trybuild = "1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 
