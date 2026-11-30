@@ -2,14 +2,32 @@
  * SchemaValidator — validates runtime data against TypeBox schemas.
  */
 
-import type { TSchema } from '@sinclair/typebox';
+import { Kind, type TSchema } from '@sinclair/typebox';
 import { Value, type ValueError } from '@sinclair/typebox/value';
 import { ValueErrorType } from '@sinclair/typebox/errors';
 import type { SchemaValidationErrorDetail, SchemaValidationResult } from './types.js';
 import { validationResultToError } from './types.js';
 import { KEYWORD_MARKER } from './constants.js';
 import { FORMAT_VALIDATORS, withFormatsAsAnnotations } from './formats.js';
-import { convertedApplicatorFailure, withExactTypeBoxMultipleOf } from './loader-pure.js';
+import {
+  convertedApplicatorFailure, isArtifactValidationSchema, sourceSchemaFor, withArtifactReferences, withExactTypeBoxMultipleOf,
+} from './loader-pure.js';
+
+function artifactValidationFailure(errorCode = 'SCHEMA_VALIDATION_ERROR'): SchemaValidationResult {
+  return {
+    valid: false,
+    errorCode,
+    errors: [{ path: '', keyword: 'x-artifact-ref', message: 'Value does not satisfy the artifact-enabled schema' }],
+  };
+}
+
+function nativeArtifactContract(schema: TSchema, lowered: TSchema): TSchema | undefined {
+  // Keep TypeBox's host-defined refinements alongside the JSON Schema assertions.
+  if (schema !== lowered && Kind in schema && sourceSchemaFor(schema) === schema) {
+    return withExactTypeBoxMultipleOf(schema);
+  }
+  return undefined;
+}
 
 /**
  * The branch list of a union node, or `null` when the schema is not one.
@@ -207,9 +225,11 @@ export class SchemaValidator {
    * formats are enforced at SHOULD level by `_checkFormats`, never here.
    */
   validate(data: Record<string, unknown>, schema: TSchema): SchemaValidationResult {
-    const validationSchema = withExactTypeBoxMultipleOf(schema);
-    return withFormatsAsAnnotations(schema, () =>
-      this._validate(this._coerce(data, validationSchema), validationSchema));
+    const declaredSchema = withArtifactReferences(schema);
+    const validationSchema = withExactTypeBoxMultipleOf(declaredSchema);
+    const nativeSchema = nativeArtifactContract(schema, declaredSchema);
+    return withFormatsAsAnnotations(declaredSchema, () =>
+      this._validate(this._coerce(data, validationSchema), validationSchema, nativeSchema));
   }
 
   /**
@@ -225,7 +245,17 @@ export class SchemaValidator {
     return coerceValue(data, schema) as Record<string, unknown>;
   }
 
-  private _validate(data: Record<string, unknown>, schema: TSchema): SchemaValidationResult {
+  private _validate(data: Record<string, unknown>, schema: TSchema, nativeSchema?: TSchema): SchemaValidationResult {
+    if (nativeSchema && !withFormatsAsAnnotations(nativeSchema, () => this._passesStructural(data, nativeSchema))) {
+      return artifactValidationFailure();
+    }
+    const result = this._validateSchema(data, schema);
+    return result.valid || !isArtifactValidationSchema(schema)
+      ? result
+      : artifactValidationFailure(result.errorCode ?? undefined);
+  }
+
+  private _validateSchema(data: Record<string, unknown>, schema: TSchema): SchemaValidationResult {
     const s = schema as Record<string, unknown>;
 
     // oneOf: exhaustive counting — exactly one branch must match
@@ -256,21 +286,19 @@ export class SchemaValidator {
     return this._validateStructural(data, schema);
   }
 
+  private _passesStructural(data: unknown, schema: TSchema): boolean {
+    if (!this._coerceTypes) return Value.Check(schema, data);
+    try {
+      Value.Decode(schema, data);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** The plain TypeBox check, decoding first when type coercion is enabled. */
   private _validateStructural(data: unknown, schema: TSchema): SchemaValidationResult {
-    let passed: boolean;
-    if (this._coerceTypes) {
-      try {
-        Value.Decode(schema, data);
-        passed = true;
-      } catch {
-        passed = false;
-      }
-    } else {
-      passed = Value.Check(schema, data);
-    }
-
-    if (!passed) {
+    if (!this._passesStructural(data, schema)) {
       // Errors are collected only on the failing path — `Value.Errors` walks
       // the whole schema.
       return {
@@ -380,19 +408,22 @@ export class SchemaValidator {
   }
 
   private _validateAndReturn(data: Record<string, unknown>, schema: TSchema): Record<string, unknown> {
-    const validationSchema = withExactTypeBoxMultipleOf(schema);
-    return withFormatsAsAnnotations(schema, () => {
+    const declaredSchema = withArtifactReferences(schema);
+    const validationSchema = withExactTypeBoxMultipleOf(declaredSchema);
+    const nativeSchema = nativeArtifactContract(schema, declaredSchema);
+    return withFormatsAsAnnotations(declaredSchema, () => {
       // Route through _validate() so union schemas surface their specific error
       // code (SCHEMA_UNION_NO_MATCH / SCHEMA_UNION_AMBIGUOUS) and plain failures
       // surface SCHEMA_VALIDATION_ERROR — all preserved through the thrown error.
       const value = this._coerce(data, validationSchema);
-      const result = this._validate(value, validationSchema);
+      const result = this._validate(value, validationSchema, nativeSchema);
       if (!result.valid) {
         throw validationResultToError(result);
       }
 
       if (this._coerceTypes) {
-        return Value.Decode(validationSchema, value) as Record<string, unknown>;
+        return withFormatsAsAnnotations(nativeSchema ?? declaredSchema, () =>
+          Value.Decode(nativeSchema ?? validationSchema, value) as Record<string, unknown>);
       }
       return value;
     });
@@ -408,6 +439,10 @@ export class SchemaValidator {
     this._walkFormats(data, schema as Record<string, unknown>, '/', warnings);
     // The same annotation can be reached through more than one union branch.
     const unique = [...new Set(warnings)];
+    if (unique.length > 0 && isArtifactValidationSchema(schema)) {
+      console.warn('[apcore:schema] Format validation failed in an artifact-enabled schema');
+      return true;
+    }
     for (const w of unique) {
       console.warn(`[apcore:schema] ${w}`);
     }

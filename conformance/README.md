@@ -48,6 +48,8 @@ declared extension. Adapter wire projections are verified in Surfaces.
 | `extension_point_lookup.json` | D-108 | `get`/`get_all`/`unregister` reject an UNREGISTERED extension point with `GENERAL_INVALID_INPUT`, and do not raise for a registered point holding nothing (spec v1.51.0) |
 | `config_env.json` | — | Configuration environment variable override |
 | `context_serialization.json` | — | Cross-language Context serialize/deserialize round-trip |
+| `durable_input.json` | [Opt-in durable input contract](../planning/atlas-durable-input/contract.md) | Cross-process request shape and owner, caller, deadline, and answer validation. |
+| `artifact_reference.json` | [Opt-in artifact reference contract](../planning/atlas-artifact-reference/contract.md) | Closed wire shape, media and byte assertions, local references and schema dialect checks. |
 | `schema_validation.json` | §4.15 | Schema validation edge cases, plus the **opt-in library-level** coercing mode. Cases carrying `expected_valid_strict` / `expected_valid_coerce` document BOTH modes and SHOULD be asserted against both, naming the mode explicitly rather than relying on a constructor default. The coercing mode is a knob on the standalone validator API only — it never reaches the module-invocation boundary, which is covered by `schema_keyword_parity.json` (TYPE_MAPPING §17.3). |
 | `schema_hardening_union.json` | §4.15 Hardening | anyOf/oneOf union evaluation: all-branches, exactly-one, ambiguous-error |
 | `schema_hardening_recursive.json` | §4.15 Hardening | Recursive schema support: TreeNode pattern, depth 1-5 |

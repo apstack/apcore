@@ -86,7 +86,7 @@ pub struct FormatWarning {
     pub path: String,
     /// The declared format, e.g. `date-time`.
     pub format: String,
-    /// The string value that did not parse as the declared format.
+    /// The string that did not parse, redacted for artifact-reference schemas.
     pub value: String,
 }
 
@@ -105,6 +105,14 @@ pub fn format_warnings(data: &Value, schema: &Value) -> Vec<FormatWarning> {
     let mut warnings = Vec::new();
     let mut cache = WalkCache::default();
     walk_format(data, schema, "", &mut warnings, &mut cache);
+    // An opted-in document can apply the shape through a local reference or
+    // combinator. Preserve the warning locations and formats without carrying
+    // any artifact instance values in diagnostics.
+    if !warnings.is_empty() && super::artifact_reference::has_artifact_declaration(schema) {
+        for warning in &mut warnings {
+            "[REDACTED]".clone_into(&mut warning.value);
+        }
+    }
     // Order-preserving de-duplication. An array of N offending elements yields
     // N warnings, so the membership test has to be O(1), not a linear rescan.
     let mut seen: HashSet<FormatWarning> = HashSet::with_capacity(warnings.len());

@@ -363,7 +363,7 @@ impl CancelToken {
         let registration = self.register_execution();
         let id = registration.id;
         let scopes = registration.scopes.clone();
-        let invocation = tokio::task::spawn_blocking(move || {
+        let invocation = crate::runtime::spawn_blocking(move || {
             let _registration = registration;
             task()
         });

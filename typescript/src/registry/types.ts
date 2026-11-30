@@ -4,6 +4,14 @@
 
 import type { ModuleAnnotations, ModuleExample } from '../module.js';
 
+/** Detached output metadata that can be checked against its published registration. */
+export interface OutputDeclaration {
+  readonly schema: Record<string, unknown>;
+  readonly streaming: boolean;
+  /** True while the registration, output schema, and streaming status match. */
+  isCurrent(): boolean;
+}
+
 export interface ModuleDescriptor {
   moduleId: string;
   name: string | null;

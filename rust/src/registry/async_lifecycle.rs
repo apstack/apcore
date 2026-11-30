@@ -57,7 +57,7 @@ impl HookScope {
         hook: impl FnOnce() -> Result<T, ModuleError> + Send + 'static,
     ) -> Result<T, ModuleError> {
         let scope = self.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::runtime::spawn_blocking(move || {
             let hook = || REGISTRY_CALLBACK.sync_scope(scope.registry, hook);
             match scope.operation {
                 Some(id) => LIFECYCLE_CALLBACK.sync_scope(id, hook),
@@ -433,8 +433,7 @@ impl Registry {
         );
         core.lowercase_map
             .insert(name.to_lowercase(), name.to_owned());
-        core.modules.insert(name.to_owned(), Arc::clone(module));
-        core.descriptors.insert(name.to_owned(), descriptor);
+        core.publish_active_module(name, Arc::clone(module), descriptor);
         if let Some(runtime) = async_runtime {
             core.ref_counts.insert(
                 name.to_owned(),

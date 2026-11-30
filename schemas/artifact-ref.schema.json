@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://apcore.dev/schemas/artifact-ref.schema.json",
+  "title": "APCore artifact reference",
+  "description": "Opaque metadata for an immutable artifact in a trusted host store.",
+  "type": "object",
+  "required": ["id", "media_type", "size_bytes"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "description": "Opaque identifier scoped to the selected host store.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "not": {"pattern": "[^A-Za-z0-9_-]"}
+    },
+    "media_type": {
+      "description": "Canonical lowercase media type without parameters.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}(?![\\s\\S])"
+    },
+    "size_bytes": {
+      "description": "Exact byte count within the interoperable JSON safe-integer range.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    }
+  }
+}

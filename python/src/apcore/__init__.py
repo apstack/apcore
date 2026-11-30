@@ -21,6 +21,7 @@ from apcore.approval import (
     CallbackApprovalHandler,
     ScopedApprovalHandler,
 )
+from apcore.artifacts import ArtifactContent, ArtifactRef, ArtifactStore, read_artifact
 from apcore.cancel import CancelToken, ExecutionCancelledError
 from apcore.call_budget import CallBudget, CallBudgetSnapshot
 from apcore.capabilities import AccessHint, CallableDefinition, CapabilityPage, CapabilitySearchProvider, ModuleSummary
@@ -76,6 +77,7 @@ from apcore.lifecycle import (
 from apcore.registry.types import DependencyInfo, DiscoveredModule, ModuleDescriptor
 from apcore.events.emitter import EventSubscriber
 from apcore.executor import Executor
+from apcore.durable_input import InputResume, prepare_input_resume
 from apcore.utils.redaction import REDACTED_VALUE, redact_sensitive
 
 # Module types
@@ -147,6 +149,7 @@ from apcore.errors import (
     IdTooLongError,
     InternalError,
     InvalidInputError,
+    InputRequiredError,
     InvalidParentIdError,
     InvalidSegmentError,
     ModuleDisabledError,
@@ -601,8 +604,12 @@ __all__ = [
     "ApprovalPendingError",
     "ApprovalRequest",
     "ApprovalResult",
+    "ArtifactContent",
+    "ArtifactRef",
+    "ArtifactStore",
     "AutoApproveHandler",
     "BoundModule",
+    "read_artifact",
     "CallBudget",
     "CallBudgetExceededError",
     "CallBudgetSnapshot",
@@ -626,6 +633,8 @@ __all__ = [
     "ExecutionStrategy",
     "Executor",
     "Identity",
+    "InputRequiredError",
+    "InputResume",
     "Middleware",
     "Module",
     "ModuleAnnotations",
@@ -650,6 +659,7 @@ __all__ = [
     "close",
     "module",
     "redact_sensitive",
+    "prepare_input_resume",
     "register",
     "stream",
     "to_strict_schema",

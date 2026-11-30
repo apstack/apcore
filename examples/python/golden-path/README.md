@@ -26,9 +26,31 @@ Set `APCORE_WHEEL` and `APCORE_MCP_WHEEL` to the absolute paths of the Core and 
 
 The in-memory stores are for this local example. A deployed application can use an authenticated review service and a persistent scoped approval store.
 
-## In-process agent tool
+## Agent tools
 
 Install `openai-agents` to use `archive_tool(archive)` from `agent_tool.py`.
 Pass the returned tool to `Agent(..., tools=[...])`. The tool calls the same
 governed handle as the direct example. The host's approval handler still decides
 whether an archive may run. [OpenAI Agents SDK function tools](https://openai.github.io/openai-agents-python/tools/#function-tools)
+
+Install `pydantic-ai-slim` to use `archive_tool(archive)` from
+`pydantic_ai_tool.py` in a PydanticAI agent's `tools` list. The SDK derives the
+tool's argument schema from the Python signature. [PydanticAI function tools](https://pydantic.dev/docs/ai/tools-toolsets/tools/)
+
+Install `anthropic` to pass `anthropic_tool.archive_tool` in the Messages
+API's `tools` list. For a returned `tool_use` block, call
+`dispatch_archive(archive, block)` and send the returned `tool_result` in a
+user message after the assistant's tool-use message. The result carries the
+original tool-use ID. [Anthropic client tool use](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools)
+
+Run the PydanticAI and Anthropic examples using a local model substitute and
+mocked Messages API, respectively. No provider account or credentials are required.
+
+```bash
+python -m pip install pydantic-ai-slim==2.77.0 anthropic==2.14.0
+python verify_agent_tools.py
+```
+
+The verifier checks that both tool handlers wait for Core approval. The host
+resolves approval in the store, keeps the resume token private, and passes a
+scoped handle to the bridge so the tool can complete the approved operation.

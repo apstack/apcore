@@ -290,6 +290,12 @@ export {
 // Version
 export { negotiateVersion, VersionIncompatibleError } from './version.js';
 
+export { InputRequiredError, prepareInputResume } from './durable-input.js';
+export type { InputResume } from './durable-input.js';
+
+export { parseArtifactRef, readArtifact } from './artifact.js';
+export type { ArtifactRef, ArtifactContent, ArtifactStore } from './artifact.js';
+
 // Schema
 export {
   SchemaLoader,
@@ -315,7 +321,7 @@ export {
 export type { AssertOpenAiStrictOptions } from './schema/openai-strict.js';
 
 // Registry types
-export type { ModuleDescriptor, DiscoveredModule, DependencyInfo } from './registry/types.js';
+export type { ModuleDescriptor, DiscoveredModule, DependencyInfo, OutputDeclaration } from './registry/types.js';
 
 // Registry conflicts
 export { detectIdConflicts } from './registry/conflicts.js';

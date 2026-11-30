@@ -21,7 +21,6 @@ use crate::module::{
 use crate::registry::conflicts::{detect_id_conflicts, ConflictSeverity, ConflictType};
 use crate::registry::metadata::parse_dependencies;
 use crate::registry::types::DepInfo;
-use crate::registry::version::try_matches_version_hint;
 
 #[path = "async_lifecycle.rs"]
 mod async_lifecycle;
@@ -30,6 +29,8 @@ mod async_lifecycle;
 mod filesystem_watch;
 #[path = "managed_lifecycle.rs"]
 mod managed_lifecycle;
+#[path = "registry_discovery.rs"]
+mod registry_discovery;
 
 /// Join the `message` field of each validation error detail into a single
 /// comma-separated string for human-readable error reporting.
@@ -462,6 +463,7 @@ fn validate_module_id(name: &str, allow_reserved: bool) -> Result<(), ModuleErro
 struct RegistryCore {
     modules: HashMap<String, Arc<dyn Module>>,
     descriptors: HashMap<String, ModuleDescriptor>,
+    output_generations: HashMap<String, Arc<()>>,
     /// Reference counts for safe hot-reload — prevents unloading while in use.
     ref_counts: HashMap<String, Arc<ModuleReferences>>,
     // The explicit acquire/release API identifies leases by name only. Retain
@@ -597,7 +599,7 @@ impl ModuleReferences {
                 return;
             }
             let references = Arc::clone(self);
-            let _ = tokio::task::spawn_blocking(move || references.finish_removal(true)).await;
+            let _ = crate::runtime::spawn_blocking(move || references.finish_removal(true)).await;
             // An already-running cleanup hook must settle under its owner.
             if self.state.lock().completed {
                 return;
@@ -851,6 +853,7 @@ impl RegistryCore {
         Self {
             modules: HashMap::new(),
             descriptors: HashMap::new(),
+            output_generations: HashMap::new(),
             ref_counts: HashMap::new(),
             manual_leases: HashMap::new(),
             pending_removals: HashMap::new(),
@@ -881,8 +884,21 @@ impl RegistryCore {
         }
     }
 
+    fn publish_active_module(
+        &mut self,
+        name: &str,
+        module: Arc<dyn Module>,
+        descriptor: ModuleDescriptor,
+    ) {
+        self.modules.insert(name.to_owned(), module);
+        self.descriptors.insert(name.to_owned(), descriptor);
+        self.output_generations
+            .insert(name.to_owned(), Arc::new(()));
+    }
+
     fn remove_module(&mut self, name: &str) -> Option<RemovedRegistration> {
         let primary = self.modules.remove(name)?;
+        self.output_generations.remove(name);
         // INVARIANT: publication installs the module and its descriptor under the same lock.
         let descriptor = self
             .descriptors
@@ -908,6 +924,73 @@ impl RegistryCore {
             #[cfg(any(feature = "discovery", feature = "sys-modules"))]
             source,
         })
+    }
+}
+
+/// Published output schema bound to one active module registration.
+///
+/// A detached declaration lets a host verify that a projection still belongs
+/// to the registration it observed before execution. Core still decides call
+/// access and validates outputs in the execution pipeline.
+pub struct OutputDeclaration {
+    registry: Weak<RwLock<RegistryCore>>,
+    name: String,
+    generation: Arc<()>,
+    schema: serde_json::Value,
+    streaming: bool,
+}
+
+impl OutputDeclaration {
+    /// The registered output schema.
+    #[must_use]
+    pub fn schema(&self) -> &serde_json::Value {
+        &self.schema
+    }
+
+    /// Whether the registration declares native streaming.
+    #[must_use]
+    pub fn is_streaming(&self) -> bool {
+        self.streaming
+            || self.registry.upgrade().is_some_and(|registry| {
+                let module = self.current_module(&registry);
+                module.is_some_and(|module| {
+                    module.as_streaming().is_some() || module.annotations().streaming
+                })
+            })
+    }
+
+    /// Whether the declaration still belongs to the active, available module.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        let Some(registry) = self.registry.upgrade() else {
+            return false;
+        };
+        self.current_module(&registry).is_some_and(|module| {
+            // The executor validates Module::output_schema, including when an
+            // explicitly registered descriptor supplies different metadata.
+            // Host methods run outside the lock and may change the registry.
+            module.output_schema() == self.schema && self.matches(&registry.read())
+        })
+    }
+
+    fn current_module(&self, registry: &RwLock<RegistryCore>) -> Option<Arc<dyn Module>> {
+        let core = registry.read();
+        self.matches(&core)
+            .then(|| Arc::clone(&core.modules[&self.name]))
+    }
+
+    fn matches(&self, core: &RegistryCore) -> bool {
+        !core.closed
+            && !core.draining.contains(&self.name)
+            && !core.unavailable.contains(&self.name)
+            && core
+                .descriptors
+                .get(&self.name)
+                .is_some_and(|descriptor| descriptor.enabled)
+            && core
+                .output_generations
+                .get(&self.name)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.generation))
     }
 }
 
@@ -966,32 +1049,6 @@ pub struct Registry {
     /// failure, mirroring apcore-python `_event_emitter` /
     /// apcore-typescript `_eventEmitter`.
     event_emitter: Arc<RwLock<Option<Arc<EventEmitter>>>>,
-}
-
-/// RAII guard that restores a taken-out `Discoverer` back into the registry's
-/// slot when dropped — including during panic unwind from `discover().await`.
-///
-/// Without this, a panic inside a custom `Discoverer::discover` future would
-/// permanently lose the discoverer because the manual "put it back" block
-/// below the `.await` would be unreachable.
-///
-/// If a concurrent `set_discoverer` swapped in a new instance during the
-/// `.await`, that new one wins — the guard only restores when the slot is
-/// still `None`.
-struct DiscovererRestoreGuard<'a> {
-    slot: &'a RwLock<Option<Arc<dyn Discoverer>>>,
-    discoverer: Option<Arc<dyn Discoverer>>,
-}
-
-impl Drop for DiscovererRestoreGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(d) = self.discoverer.take() {
-            let mut slot = self.slot.write();
-            if slot.is_none() {
-                *slot = Some(d);
-            }
-        }
-    }
 }
 
 impl std::fmt::Debug for Registry {
@@ -1461,8 +1518,7 @@ impl Registry {
                         "output": latest_descriptor.output_schema,
                     }),
                 );
-                core.modules.insert(name.to_string(), latest_module);
-                core.descriptors.insert(name.to_string(), latest_descriptor);
+                core.publish_active_module(name, latest_module, latest_descriptor);
             }
         }
 
@@ -1564,6 +1620,28 @@ impl Registry {
             ));
         }
         Ok(self.core.read().modules.get(name).cloned())
+    }
+
+    /// Read the output schema and registration identity in one snapshot.
+    ///
+    /// Returns `None` for an unavailable module. This metadata accessor does
+    /// not perform authorization or invoke host code. Verify the runtime
+    /// schema with [`OutputDeclaration::is_current`] before use.
+    #[must_use]
+    pub fn capture_output_declaration(&self, name: &str) -> Option<OutputDeclaration> {
+        let core = self.core.read();
+        let descriptor = core.descriptors.get(name)?;
+        let declaration = OutputDeclaration {
+            registry: Arc::downgrade(&self.core),
+            name: name.to_owned(),
+            generation: Arc::clone(core.output_generations.get(name)?),
+            schema: descriptor.output_schema.clone(),
+            streaming: descriptor
+                .annotations
+                .as_ref()
+                .is_some_and(|ann| ann.streaming),
+        };
+        declaration.matches(&core).then_some(declaration)
     }
 
     /// Read the governance annotation union without triggering descriptor access warnings.
@@ -1722,30 +1800,6 @@ impl Registry {
     /// Check if a module is registered.
     pub fn has(&self, name: &str) -> bool {
         self.core.read().modules.contains_key(name)
-    }
-
-    /// Discover and register modules from a discoverer.
-    ///
-    /// Returns the count of entries that were actually registered —
-    /// entries whose `name` fails `PROTOCOL_SPEC` §2.7 validation, whose
-    /// `name` duplicates an already-discovered descriptor, or whose
-    /// instance is rejected by the custom validator are skipped with a
-    /// `tracing::warn!` and excluded from the count.
-    ///
-    /// Aligned with `apcore-python.Registry._discover_custom` and
-    /// `apcore-typescript.Registry._discoverCustom` — same skip-and-warn
-    /// semantics for malformed entries, and the same roots: the registry's
-    /// [`extension_roots`](Self::extension_roots), which a filesystem
-    /// discoverer such as [`DefaultDiscoverer`](crate::DefaultDiscoverer)
-    /// scans and nothing else.
-    #[allow(clippy::similar_names)] // `discoverer` (param) and `discovered` (result) are semantically distinct
-    pub async fn discover(&self, discoverer: &dyn Discoverer) -> Result<usize, ModuleError> {
-        if self.core.read().closed {
-            return Err(Self::closed_error());
-        }
-        let roots = self.extension_roots.read().clone();
-        let discovered = discoverer.discover(&roots).await?;
-        Ok(self.register_discovered(discovered).await)
     }
 
     /// Register a sys/internal module that bypasses **only** the reserved
@@ -2088,9 +2142,7 @@ impl Registry {
                         core.schema_cache.insert(name.to_string(), schema);
                         core.lowercase_map
                             .insert(name.to_lowercase(), name.to_string());
-                        core.modules
-                            .insert(name.to_string(), Arc::clone(&module_arc));
-                        core.descriptors.insert(name.to_string(), descriptor);
+                        core.publish_active_module(name, Arc::clone(&module_arc), descriptor);
                         true
                     }
                 };
@@ -2651,428 +2703,6 @@ impl Registry {
         false
     }
 
-    /// Re-run module discovery and update the registry.
-    ///
-    /// Equivalent to calling [`discover_internal`](Self::discover_internal).
-    /// Returns the number of newly registered modules.
-    pub async fn reload(&self) -> Result<usize, ModuleError> {
-        self.discover_internal().await
-    }
-
-    /// Discover modules using the internally-set discoverer.
-    ///
-    /// Returns the number of newly registered modules.
-    pub async fn discover_internal(&self) -> Result<usize, ModuleError> {
-        if self.core.read().closed {
-            return Err(Self::closed_error());
-        }
-        let discovered = self.run_discoverer().await?;
-        Ok(self.register_discovered(discovered).await)
-    }
-
-    pub(crate) async fn discover_with_resume(
-        self: &Arc<Self>,
-        states: &HashMap<String, serde_json::Value>,
-    ) -> Result<usize, ModuleError> {
-        if self.core.read().closed {
-            return Err(Self::closed_error());
-        }
-        let discovered = self.run_discoverer().await?;
-        self.register_discovered_owned(discovered, states.clone())
-            .await
-    }
-
-    /// Run the internally-set discoverer over the extension roots, without
-    /// registering what it returns.
-    async fn run_discoverer(&self) -> Result<Vec<DiscoveredModule>, ModuleError> {
-        // Run discovery outside of any lock, but we need to briefly check
-        // that a discoverer is set. We can't hold the discoverer lock across
-        // `.await`, so we invoke it through a short-lived critical section
-        // instead — we need the discoverer to survive across the await, so
-        // the call itself happens while we still hold a read lock but that
-        // is a `parking_lot::RwLockReadGuard` which is `Send`. However, we
-        // must NOT hold it across `.await`. Workaround: require the
-        // discoverer's `discover()` future to be pollable independently.
-        //
-        // We achieve this by extracting nothing from the discoverer guard —
-        // instead we do discovery on a separate dedicated path: the
-        // discoverer must provide its own internal sync. In practice we
-        // simply call discoverer.discover().await inside the block, but we
-        // cannot hold a parking_lot guard across await.
-        //
-        // Since Box<dyn Discoverer> can't be moved out of the Option under
-        // a read lock, we accept a subtle limitation: discovery and
-        // set_discoverer are mutually exclusive in time. We hold the
-        // discoverer write lock briefly, replace it with None, perform the
-        // discovery, then put it back via an RAII guard so the discoverer
-        // is restored even if `discover().await` panics during unwind.
-        let discoverer_opt = self.discoverer.write().take();
-        let guard = DiscovererRestoreGuard {
-            slot: &self.discoverer,
-            discoverer: discoverer_opt,
-        };
-        let Some(active_discoverer) = guard.discoverer.as_ref() else {
-            return Err(ModuleError::new(
-                crate::errors::ErrorCode::NoDiscovererConfigured,
-                "No discoverer configured".to_string(),
-            ));
-        };
-
-        let roots = self.extension_roots.read().clone();
-        let discover_result = active_discoverer.discover(&roots).await;
-        // Explicit drop restores the discoverer via Drop impl (also runs on
-        // panic unwind from the .await above). `active_discoverer` borrow
-        // ends here, so the drop is reachable.
-        drop(guard);
-
-        discover_result
-    }
-
-    /// Return true if a descriptor's schema fields have an acceptable shape (object or null).
-    ///
-    /// Custom discoverers may return non-object JSON for `input_schema` / `output_schema`
-    /// (e.g., a string or number). Calling this before insertion prevents invalid values from
-    /// flowing into `schema_cache` and later breaking `export_schema()`.
-    fn descriptor_schema_shape_is_valid(descriptor: &ModuleDescriptor) -> bool {
-        let input_ok = descriptor.input_schema.is_object() || descriptor.input_schema.is_null();
-        let output_ok = descriptor.output_schema.is_object() || descriptor.output_schema.is_null();
-        input_ok && output_ok
-    }
-
-    fn check_discovered_dependencies(
-        core: &RegistryCore,
-        module: &DiscoveredModule,
-    ) -> Result<(), ModuleError> {
-        for dependency in module
-            .descriptor
-            .dependencies
-            .iter()
-            .filter(|dep| !dep.optional)
-        {
-            let Some(provider) = core.descriptors.get(&dependency.module_id) else {
-                return Err(ModuleError::new(
-                    crate::errors::ErrorCode::ModuleLoadError,
-                    format!(
-                        "Required dependency '{}' did not load for '{}'",
-                        dependency.module_id, module.name
-                    ),
-                ));
-            };
-            let constraint = &dependency.version_constraint;
-            if !constraint.is_empty() && !try_matches_version_hint(&provider.version, constraint)? {
-                return Err(ModuleError::dependency_version_mismatch(
-                    &module.name,
-                    &dependency.module_id,
-                    constraint,
-                    &provider.version,
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn notify_discovered_load_failed(&self, name: &str, error: &ModuleError) {
-        let callbacks = self.load_failed_callbacks.read().clone();
-        for callback in callbacks {
-            callback(name, error);
-        }
-        self.emit_module_load_failed(name, error);
-    }
-
-    /// Shared discovery post-processing for `discover()` and `discover_internal()`.
-    ///
-    /// For each entry: validate the name per `PROTOCOL_SPEC` §2.7, reject
-    /// duplicates, run the custom validator, invoke `on_load`, then register
-    /// the instance. Returns the count of entries that successfully registered.
-    /// Failed entries are logged at `warn`/`error` and skipped; one bad entry
-    /// never aborts the batch.
-    ///
-    /// Uses the same **deferred-publish** pattern as `register_core` (Issue #65):
-    /// a module is NOT visible in `core.modules` until its `on_load` succeeds.
-    async fn register_discovered(&self, discovered: Vec<DiscoveredModule>) -> usize {
-        let batch_ids = discovered.iter().map(|entry| entry.name.clone()).collect();
-        self.register_discovered_batch(discovered, &batch_ids, &HashMap::new(), false)
-            .await
-    }
-
-    #[allow(clippy::too_many_lines)] // sequential per-entry validation gates in a batch loop; splitting further requires passing state and reduces clarity
-    async fn register_discovered_batch(
-        &self,
-        discovered: impl IntoIterator<Item = DiscoveredModule>,
-        batch_ids: &HashSet<String>,
-        states: &HashMap<String, serde_json::Value>,
-        async_hooks: bool,
-    ) -> usize {
-        let mut registered_count = 0usize;
-        for dm in discovered {
-            // 1. Validate module_id.
-            if let Err(e) = validate_module_id(&dm.name, false) {
-                tracing::warn!(
-                    module_id = %dm.name,
-                    error = %e.message,
-                    "Discovered module rejected: invalid module_id"
-                );
-                continue;
-            }
-
-            // 1b. Reject the reserved `ephemeral.*` namespace.
-            //
-            // PROTOCOL_SPEC:424 names "Standard Registry.register() only" as
-            // the registration mechanism for `ephemeral.*`. A Discoverer
-            // reaching this sink would bypass `warn_if_missing_approval` and
-            // the namespace's audit-provenance contract entirely. apcore-python
-            // (`registry.py` `_register_discovered`) and apcore-typescript
-            // (`registry.ts`) both reject here.
-            if is_ephemeral_module_id(&dm.name) {
-                tracing::warn!(
-                    module_id = %dm.name,
-                    "Discovered module rejected: the reserved ephemeral.* namespace \
-                     may only be populated via Registry::register()"
-                );
-                continue;
-            }
-
-            // 2. Run custom validator (outside any lock).
-            let validator_snapshot = self.validator.read().as_ref().map(Arc::clone);
-            if let Some(validator) = validator_snapshot {
-                let result = validator.validate(dm.module.as_ref(), Some(&dm.descriptor));
-                if !result.valid {
-                    tracing::warn!(
-                        module_id = %dm.name,
-                        errors = ?result.errors,
-                        "Custom validator rejected discovered module"
-                    );
-                    continue;
-                }
-            }
-
-            // 3. Validate descriptor schema shapes before insertion.
-            if !Self::descriptor_schema_shape_is_valid(&dm.descriptor) {
-                tracing::warn!(
-                    module_id = %dm.name,
-                    "Discovered module descriptor has non-object schema shape — skipping"
-                );
-                continue;
-            }
-
-            if dm.module.as_async_lifecycle().is_some() {
-                let name = dm.name.clone();
-                let result = if async_hooks {
-                    self.load_discovered_with_hooks(dm, states.get(&name).cloned(), None)
-                        .await
-                } else {
-                    Err(async_lifecycle::requires_async_registration(&name))
-                };
-                match result {
-                    Ok(()) => registered_count += 1,
-                    Err(error) => {
-                        tracing::warn!(module_id = name, code = %error.wire_code(), "Discovered module could not load with async hooks");
-                    }
-                }
-                continue;
-            }
-
-            // Reserve the ID against the same published state used for
-            // conflict and dependency checks. Lock order is core before in_flight.
-            let reservation = {
-                let core = self.core.read();
-                if core.closed {
-                    break;
-                }
-                if core.check_reload_owner(&dm.name, None).is_err() {
-                    continue;
-                }
-                let existing_ids: HashSet<String> = core.modules.keys().cloned().collect();
-                match detect_id_conflicts(
-                    &dm.name,
-                    &existing_ids,
-                    RESERVED_WORDS,
-                    Some(&core.lowercase_map),
-                ) {
-                    Some(c) if c.severity == ConflictSeverity::Error => {
-                        tracing::warn!(
-                            module_id = %dm.name,
-                            conflict = %c.message,
-                            "Discovered module rejected: id conflict"
-                        );
-                        continue;
-                    }
-                    Some(c) => {
-                        tracing::warn!(
-                            module_id = %dm.name,
-                            conflict = %c.message,
-                            "Discovered module registered despite warning-level ID conflict"
-                        );
-                    }
-                    None => {}
-                }
-                if let Err(error) = Self::check_discovered_dependencies(&core, &dm) {
-                    drop(core);
-                    self.notify_discovered_load_failed(&dm.name, &error);
-                    continue;
-                }
-                let Some(reservation) = self.in_flight.reserve(&dm.name) else {
-                    tracing::warn!(
-                        module_id = %dm.name,
-                        "Discovered module rejected: concurrent registration in progress"
-                    );
-                    continue;
-                };
-                for dep in &dm.descriptor.dependencies {
-                    if dep.optional
-                        && batch_ids.contains(&dep.module_id)
-                        && !core.modules.contains_key(&dep.module_id)
-                    {
-                        tracing::warn!(module_id = %dm.name, dependency_id = %dep.module_id, "Optional dependency did not load");
-                    }
-                }
-                reservation
-            };
-
-            // 6. Run on_load WITHOUT any lock held (module NOT yet in core.modules).
-            match self.with_callback_scope(|| dm.module.on_load()) {
-                Ok(()) => {
-                    if let Some(state) = states.get(&dm.name) {
-                        self.with_callback_scope(|| {
-                            resume_reloaded_module(&dm.name, dm.module.as_ref(), state.clone());
-                        });
-                    }
-                    // Commit: insert into visible maps, remove from in_flight.
-                    let published = {
-                        let mut core = self.core.write();
-                        let published = if core.closed {
-                            Err(Self::closed_error())
-                        } else {
-                            Self::check_discovered_dependencies(&core, &dm)
-                        };
-                        if published.is_ok() {
-                            let schema = serde_json::json!({
-                                "input": dm.descriptor.input_schema.clone(),
-                                "output": dm.descriptor.output_schema.clone(),
-                            });
-                            core.schema_cache.insert(dm.name.clone(), schema);
-                            core.lowercase_map
-                                .insert(dm.name.to_lowercase(), dm.name.clone());
-                            core.modules.insert(dm.name.clone(), Arc::clone(&dm.module));
-                            core.descriptors
-                                .insert(dm.name.clone(), dm.descriptor.clone());
-                            core.sources.insert(dm.name.clone(), dm.source.clone());
-                        }
-                        published
-                    };
-                    if let Err(error) = published {
-                        self.with_callback_scope(|| run_on_unload(&dm.name, dm.module.as_ref()));
-                        drop(reservation);
-                        self.notify_discovered_load_failed(&dm.name, &error);
-                        continue;
-                    }
-
-                    drop(reservation);
-                    self.notify_callbacks("register", &dm.name, dm.module.as_ref());
-                    registered_count += 1;
-                }
-                Err(e) => {
-                    tracing::error!(
-                        module_id = %dm.name,
-                        error = %e.message,
-                        "Discovered module on_load failed; skipping registration"
-                    );
-                    drop(reservation);
-                    // The same two signals `register_core` fires on this branch.
-                    // Only the tracing line and the in_flight release were here,
-                    // so an on_load failure on the DISCOVERY path was invisible
-                    // to both `on_load_failed` callbacks and to subscribers of
-                    // `apcore.registry.module_load_failed` — while the identical
-                    // failure through the manual `register()` path notified both.
-                    // registry-system.md names "discovery-driven paths
-                    // (discover(), register_discovered, hot-reload, etc.)"
-                    // explicitly (sync finding A-D-005).
-                    self.notify_discovered_load_failed(&dm.name, &e);
-                }
-            }
-        }
-
-        registered_count
-    }
-
-    /// Set the discoverer.
-    pub fn set_discoverer(&self, discoverer: Box<dyn Discoverer>) {
-        self.set_discoverer_shared(Arc::from(discoverer));
-    }
-
-    /// Install an already-shared discoverer handle.
-    ///
-    /// The counterpart to [`Self::set_discoverer`] for callers that keep their
-    /// own reference — [`ExtensionManager::apply`](crate::extensions::ExtensionManager::apply)
-    /// retains its registrations (D-78), so it wires a clone rather than the
-    /// only copy.
-    pub fn set_discoverer_shared(&self, discoverer: Arc<dyn Discoverer>) {
-        *self.discoverer.write() = Some(discoverer);
-    }
-
-    /// Set the extension roots passed to `Discoverer::discover()`.
-    ///
-    /// Aligned with `apcore-python.Registry` (`_extension_roots`) and
-    /// `apcore-typescript.Registry` (`_extensionRoots`). Each string is a
-    /// filesystem path (or logical namespace) the discoverer should search.
-    pub fn set_extension_roots(&self, roots: Vec<String>) {
-        *self.extension_roots.write() = roots;
-    }
-
-    /// Return a snapshot of the configured extension roots.
-    pub fn extension_roots(&self) -> Vec<String> {
-        self.extension_roots.read().clone()
-    }
-
-    /// Populate the extension roots from a [`Config`], unless they are already set.
-    ///
-    /// This is the config tier of the precedence apcore-python and
-    /// apcore-typescript implement in their `Registry` constructors —
-    /// **explicit > config > default**:
-    ///
-    /// 1. Roots already set by [`Self::set_extension_roots`] win and are left
-    ///    alone. That is the explicit tier; an embedder who wired roots by hand
-    ///    must never have them overwritten by a config file.
-    /// 2. Otherwise `extensions.roots` (multi-root mode) is read, accepting both
-    ///    element forms — a bare path string and a `{ root, namespace }` object.
-    /// 3. Otherwise `extensions.root` is read, with `./extensions` as default.
-    ///
-    /// Configured paths are resolved against the project root (§9.2.2).
-    ///
-    /// Before this existed, `extension_roots` initialised empty and was written
-    /// only by `set_extension_roots`, so a client built from a `Config` that set
-    /// `extensions.root` handed an empty slice to the discoverer and
-    /// `APCore::discover()` returned `Ok(0)` — a silent no-op indistinguishable
-    /// from an empty directory.
-    pub fn set_extension_roots_from_config(&self, config: &crate::config::Config) {
-        if !self.extension_roots.read().is_empty() {
-            return;
-        }
-
-        if let Some(serde_json::Value::Array(items)) = config.get("extensions.roots") {
-            let roots: Vec<String> = items
-                .iter()
-                .filter_map(|item| match item {
-                    serde_json::Value::String(s) => Some(s.as_str()),
-                    serde_json::Value::Object(o) => {
-                        o.get("root").and_then(serde_json::Value::as_str)
-                    }
-                    _ => None,
-                })
-                .filter(|root| !root.is_empty())
-                .map(|root| config.resolve_path(root).to_string_lossy().into_owned())
-                .collect();
-            if !roots.is_empty() {
-                *self.extension_roots.write() = roots;
-                return;
-            }
-        }
-
-        if let Some(root) = config.get_path("extensions.root") {
-            *self.extension_roots.write() = vec![root.to_string_lossy().into_owned()];
-        }
-    }
-
     /// Set the validator.
     pub fn set_validator(&self, validator: Box<dyn ModuleValidator>) {
         self.set_validator_shared(validator.into());
@@ -3224,323 +2854,5 @@ impl Default for Registry {
 }
 
 #[cfg(test)]
-mod extension_roots_from_config_tests {
-    use super::Registry;
-    use crate::config::Config;
-
-    fn config_from(json: serde_json::Value) -> Config {
-        serde_json::from_value(json).expect("config fixture must deserialize")
-    }
-
-    fn resolved_roots(config: &Config, names: &[&str]) -> Vec<String> {
-        let root = config.project_root();
-        names
-            .iter()
-            .map(|name| root.join(name).to_string_lossy().into_owned())
-            .collect()
-    }
-
-    #[test]
-    fn config_extensions_root_reaches_the_registry() {
-        // The #39 case. Before `set_extension_roots_from_config` existed this
-        // registry kept an empty root list and `discover()` returned Ok(0).
-        let registry = Registry::new();
-        assert_eq!(registry.extension_roots(), Vec::<String>::new());
-
-        let config = config_from(serde_json::json!({
-            "version": "1.0.0",
-            "project": { "name": "demo" },
-            "extensions": { "root": "./my-modules" }
-        }));
-        registry.set_extension_roots_from_config(&config);
-
-        assert_eq!(
-            registry.extension_roots(),
-            resolved_roots(&config, &["./my-modules"])
-        );
-    }
-
-    #[test]
-    fn default_applies_when_config_declares_nothing() {
-        // Consequence 2 of #39: the canonical `./extensions` default never
-        // reached Rust, because an empty vec has no fallback. `Config::get`
-        // resolves the default tier, so reading through it is enough.
-        let registry = Registry::new();
-        let config = config_from(serde_json::json!({
-            "version": "1.0.0",
-            "project": { "name": "demo" }
-        }));
-        registry.set_extension_roots_from_config(&config);
-
-        assert_eq!(
-            registry.extension_roots(),
-            resolved_roots(&config, &["./extensions"])
-        );
-    }
-
-    #[test]
-    fn explicit_roots_are_never_overwritten_by_config() {
-        // The explicit tier. An embedder who wired roots by hand must keep them.
-        let registry = Registry::new();
-        registry.set_extension_roots(vec!["./hand-wired".to_string()]);
-
-        let config = config_from(serde_json::json!({
-            "version": "1.0.0",
-            "project": { "name": "demo" },
-            "extensions": { "root": "./from-config" }
-        }));
-        registry.set_extension_roots_from_config(&config);
-
-        assert_eq!(registry.extension_roots(), vec!["./hand-wired".to_string()]);
-    }
-
-    #[test]
-    fn multi_root_mode_accepts_both_element_forms() {
-        // `extensions.roots` elements are a bare string OR a {root, namespace}
-        // object; an implementation that models only one form drops roots.
-        let registry = Registry::new();
-        let config = config_from(serde_json::json!({
-            "version": "1.0.0",
-            "project": { "name": "demo" },
-            "extensions": { "roots": [
-                "./extensions",
-                { "root": "./plugins", "namespace": "plugins" }
-            ]}
-        }));
-        registry.set_extension_roots_from_config(&config);
-
-        assert_eq!(
-            registry.extension_roots(),
-            resolved_roots(&config, &["./extensions", "./plugins"])
-        );
-    }
-
-    #[test]
-    fn multi_root_takes_precedence_over_single_root() {
-        let registry = Registry::new();
-        let config = config_from(serde_json::json!({
-            "version": "1.0.0",
-            "project": { "name": "demo" },
-            "extensions": { "roots": ["./a", "./b"] }
-        }));
-        registry.set_extension_roots_from_config(&config);
-
-        assert_eq!(
-            registry.extension_roots(),
-            resolved_roots(&config, &["./a", "./b"])
-        );
-    }
-}
-
-#[cfg(test)]
-mod deprecation_metadata_tests {
-    use super::Registry;
-    use crate::context::Context;
-    use crate::errors::ModuleError;
-    use crate::module::Module;
-    use async_trait::async_trait;
-    use serde_json::{json, Value};
-    use std::collections::HashMap;
-
-    struct Noop;
-
-    #[async_trait]
-    impl Module for Noop {
-        fn input_schema(&self) -> Value {
-            json!({})
-        }
-        fn output_schema(&self) -> Value {
-            json!({})
-        }
-        fn description(&self) -> &'static str {
-            "noop"
-        }
-        async fn execute(
-            &self,
-            _inputs: Value,
-            _ctx: &Context<Value>,
-        ) -> Result<Value, ModuleError> {
-            Ok(json!({}))
-        }
-    }
-
-    fn deprecation_metadata() -> HashMap<String, Value> {
-        let mut metadata = HashMap::new();
-        metadata.insert(
-            "x-deprecation".to_string(),
-            json!({
-                "deprecated_since": "0.9.0",
-                "sunset_version": "1.0.0",
-                "sunset_date": "2027-01-31",
-                "migration_guide": "Use executor.email.send_email_v2",
-            }),
-        );
-        metadata
-    }
-
-    #[test]
-    fn sunset_date_is_derived_from_x_deprecation() {
-        // apcore-python reads `sunset_date` out of the `x-deprecation` block;
-        // every Rust descriptor builder used to hard-code `None`, so a
-        // deprecated module reported no sunset date at all.
-        let registry = Registry::new();
-        registry
-            .register_versioned(
-                "executor.email.send_email",
-                Box::new(Noop),
-                Some("0.9.0"),
-                Some(deprecation_metadata()),
-            )
-            .expect("register");
-
-        let desc = registry
-            .get_definition("executor.email.send_email")
-            .expect("get_definition")
-            .expect("descriptor");
-        assert_eq!(desc.sunset_date.as_deref(), Some("2027-01-31"));
-    }
-
-    #[test]
-    fn sunset_date_stays_none_without_x_deprecation() {
-        let registry = Registry::new();
-        registry
-            .register_versioned("executor.email.send", Box::new(Noop), None, None)
-            .expect("register");
-
-        let desc = registry
-            .get_definition("executor.email.send")
-            .expect("get_definition")
-            .expect("descriptor");
-        assert!(desc.sunset_date.is_none());
-    }
-
-    #[test]
-    fn an_explicit_sunset_date_is_not_overwritten() {
-        let registry = Registry::new();
-        let descriptor = crate::registry::registry::ModuleDescriptor {
-            module_id: "executor.email.legacy".to_string(),
-            name: None,
-            description: "noop".to_string(),
-            documentation: None,
-            input_schema: json!({}),
-            output_schema: json!({}),
-            version: "0.9.0".to_string(),
-            tags: vec![],
-            annotations: None,
-            examples: vec![],
-            metadata: deprecation_metadata(),
-            display: None,
-            sunset_date: Some("2026-12-01".to_string()),
-            dependencies: vec![],
-            enabled: true,
-        };
-        registry
-            .register("executor.email.legacy", Box::new(Noop), descriptor)
-            .expect("register");
-
-        let desc = registry
-            .get_definition("executor.email.legacy")
-            .expect("get_definition")
-            .expect("descriptor");
-        assert_eq!(desc.sunset_date.as_deref(), Some("2026-12-01"));
-    }
-
-    #[test]
-    fn deprecation_warning_fires_on_the_read_not_on_registration() {
-        // D-89 / spec v1.59.0. This crate used to record the marker (and emit)
-        // from the shared REGISTRATION core, and its reads never warned at all
-        // — which loses the notice outright for a host that registers before
-        // installing a `tracing` subscriber, because the marker is written
-        // whether or not anything was listening and no later read can re-emit.
-        //
-        // This test reads the private marker set, so it proves WHERE the entry
-        // is recorded, not that a subscriber received anything. The emitted
-        // warning is counted in tests/test_deprecation_warning_cadence.rs,
-        // which is the assertion that survives deleting the `tracing::warn!`.
-        let registry = Registry::new();
-
-        registry
-            .register_versioned(
-                "executor.email.send_email",
-                Box::new(Noop),
-                Some("0.9.0"),
-                Some(deprecation_metadata()),
-            )
-            .expect("register");
-        assert!(
-            registry.deprecation_warned.lock().is_empty(),
-            "registration must not consume the once-per-notice budget"
-        );
-
-        // The first read records it; further reads do not.
-        for _ in 0..5 {
-            let _ = registry.get_definition("executor.email.send_email");
-        }
-        assert_eq!(registry.deprecation_warned.lock().len(), 1);
-    }
-
-    #[test]
-    fn the_deprecation_dedupe_key_carries_the_notice_and_survives_unregister() {
-        // D-89 / spec v1.59.0. A re-registration carrying the SAME notice is
-        // silent — `watch()` re-runs discovery as an unregister + re-register,
-        // so clearing the key there re-warns for every deprecated module on
-        // every hot reload. A re-registration carrying a CHANGED notice warns,
-        // which is what keying on the block buys and what this crate used to
-        // swallow.
-        let registry = Registry::new();
-
-        let register = |version: &str, metadata: HashMap<String, Value>| {
-            registry
-                .register_versioned(
-                    "executor.email.send_email",
-                    Box::new(Noop),
-                    Some(version),
-                    Some(metadata),
-                )
-                .expect("register");
-            let _ = registry.get_definition("executor.email.send_email");
-        };
-
-        register("0.9.0", deprecation_metadata());
-        assert_eq!(registry.deprecation_warned.lock().len(), 1);
-
-        // Same notice, same version: no new entry.
-        registry
-            .unregister("executor.email.send_email")
-            .expect("unregister");
-        register("0.9.0", deprecation_metadata());
-        assert_eq!(
-            registry.deprecation_warned.lock().len(),
-            1,
-            "an unchanged notice must not be recorded twice"
-        );
-
-        // Changed notice, same version: a new entry.
-        registry
-            .unregister("executor.email.send_email")
-            .expect("unregister");
-        let mut changed = HashMap::new();
-        changed.insert(
-            "x-deprecation".to_string(),
-            json!({
-                "deprecated_since": "0.9.0",
-                "sunset_version": "0.10.0",
-                "sunset_date": "2026-06-30",
-                "migration_guide": "Use executor.email.send_email_v2",
-            }),
-        );
-        register("0.9.0", changed);
-        assert_eq!(
-            registry.deprecation_warned.lock().len(),
-            2,
-            "a CHANGED notice on a re-registered module must warn"
-        );
-
-        // A different VERSION is still a different notice.
-        registry
-            .unregister("executor.email.send_email")
-            .expect("unregister");
-        register("0.10.0", deprecation_metadata());
-        assert_eq!(registry.deprecation_warned.lock().len(), 3);
-    }
-}
+#[path = "registry_tests.rs"]
+mod tests;

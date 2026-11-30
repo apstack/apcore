@@ -523,7 +523,7 @@ pub(crate) async fn open_stream(
     };
     let opening = match token.as_ref() {
         Some(token) => token.spawn_blocking_tracked(open),
-        None => tokio::task::spawn_blocking(open),
+        None => crate::runtime::spawn_blocking(open),
     };
     tokio::select! {
         biased;

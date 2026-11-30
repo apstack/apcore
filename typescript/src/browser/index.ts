@@ -170,6 +170,12 @@ export {
   jsonSchemaToTypeBox,
   contentHashAsync,
 } from '../schema/loader-pure.js';
+export { InputRequiredError, prepareInputResume } from '../durable-input.js';
+export type { InputResume } from '../durable-input.js';
+
+export { parseArtifactRef, readArtifact } from '../artifact.js';
+export type { ArtifactRef, ArtifactContent, ArtifactStore } from '../artifact.js';
+
 export { SchemaValidator } from '../schema/validator.js';
 export { SchemaStrategy, ExportProfile } from '../schema/types.js';
 export type {
@@ -198,7 +204,7 @@ export {
 // ---- Registry helpers (pure) ---------------------------------------------
 export { detectIdConflicts } from '../registry/conflicts.js';
 export type { ConflictResult, ConflictType, ConflictSeverity } from '../registry/conflicts.js';
-export type { ModuleDescriptor, DiscoveredModule, DependencyInfo } from '../registry/types.js';
+export type { ModuleDescriptor, DiscoveredModule, DependencyInfo, OutputDeclaration } from '../registry/types.js';
 export { classNameToSegment, discoverMultiClass } from '../registry/multi-class.js';
 export type { ClassDescriptor, MultiClassEntry } from '../registry/multi-class.js';
 

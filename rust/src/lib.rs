@@ -14,6 +14,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod acl;
 pub mod acl_handlers;
 pub mod approval;
+pub mod artifacts;
 pub mod async_task;
 pub mod bindings;
 pub mod builtin_steps;
@@ -26,6 +27,7 @@ pub mod context;
 pub mod context_key;
 pub mod context_keys;
 pub mod decorator;
+pub mod durable_input;
 pub mod error_formatter;
 pub mod errors;
 pub mod events;
@@ -61,6 +63,10 @@ pub use apcore_macros::module;
 pub use approval::{
     AlwaysDenyHandler, ApprovalHandler, ApprovalRequest, ApprovalResult, AutoApproveHandler,
     CallbackApprovalHandler,
+};
+pub use artifacts::{
+    read_artifact, ArtifactContent, ArtifactRef, ArtifactStore, DEFAULT_ARTIFACT_READ_LIMIT,
+    MAX_ARTIFACT_BYTES,
 };
 pub use capability::{
     AccessHint, CallableDefinition, CapabilityPage, CapabilityQuery, CapabilitySearchProvider,
@@ -104,6 +110,7 @@ pub use context_keys::{
     TRACING_SPANS,
 };
 pub use decorator::FunctionModule;
+pub use durable_input::{prepare_input_resume, InputRequiredError, InputResume};
 pub use error_formatter::{ErrorFormatter, ErrorFormatterRegistry};
 pub use errors::{
     ErrorCode, ErrorCodeRegistry, ModuleError, VersionIncompatibleError,
@@ -186,9 +193,9 @@ pub use policy::{
     PolicyRule, PolicyVerdict,
 };
 pub use registry::registry::{
-    is_ephemeral_module_id, module_id_pattern, registry_events, Registry, RegistryEvents,
-    DEFAULT_MODULE_VERSION, EPHEMERAL_NAMESPACE_PREFIX, MAX_MODULE_ID_LENGTH, MODULE_ID_PATTERN,
-    REGISTRY_EVENTS, RESERVED_WORDS,
+    is_ephemeral_module_id, module_id_pattern, registry_events, OutputDeclaration, Registry,
+    RegistryEvents, DEFAULT_MODULE_VERSION, EPHEMERAL_NAMESPACE_PREFIX, MAX_MODULE_ID_LENGTH,
+    MODULE_ID_PATTERN, REGISTRY_EVENTS, RESERVED_WORDS,
 };
 pub use registry::{
     class_name_to_segment, compute_base_id, derive_module_ids, detect_id_conflicts, ConflictResult,

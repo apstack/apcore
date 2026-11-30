@@ -105,15 +105,15 @@ fn build_exporter(name: &str, endpoint: Option<&str>) -> Option<Box<dyn SpanExpo
     match name {
         "stdout" => Some(Box::new(StdoutExporter)),
         "otlp" => {
-            // Without the `events` feature this crate's OTLPExporter is a
+            // Without the `observability` feature this crate's OTLPExporter is a
             // silent no-op that discards every span, so installing a middleware
             // around it is exactly the "enabled and no traces" state
             // requirement 4 refuses.
-            if cfg!(not(feature = "events")) {
+            if cfg!(not(feature = "observability")) {
                 tracing::warn!(
                     "observability.tracing.exporter is 'otlp' but this build of apcore does not \
-                     have the `events` feature, so the OTLP exporter would discard every span. \
-                     No tracing middleware was installed. Rebuild with `--features events`, or \
+                     have the `observability` feature, so the OTLP exporter would discard every span. \
+                     No tracing middleware was installed. Rebuild with `--features observability`, or \
                      set exporter to 'stdout'."
                 );
                 return None;

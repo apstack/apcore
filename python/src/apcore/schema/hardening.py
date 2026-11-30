@@ -33,6 +33,8 @@ from referencing import Registry
 from referencing.exceptions import Unresolvable
 from referencing.jsonschema import DRAFT202012
 
+from apcore.errors import SchemaParseError
+from apcore.schema._artifact_assertions import lower_artifact_assertions
 from apcore.schema.types import SchemaValidationErrorDetail, SchemaValidationResult, _validation_failure_message
 
 __all__ = ["content_hash", "validate_schema_dict", "warn_format_violations"]
@@ -185,16 +187,29 @@ def validate_schema_dict(data: Any, schema: dict[str, Any]) -> SchemaValidationR
     Format violations (date-time, email, uri, …) emit a logger.warning but do NOT
     fail validation (SHOULD-level enforcement per PROTOCOL_SPEC §4.15.4).
     """
+    lowered = lower_artifact_assertions(schema)
+    return _validate_schema(data, schema if lowered is None else lowered, artifact=lowered is not None)
+
+
+def _validate_schema(
+    data: Any, schema: dict[str, Any], *, artifact: bool = False, warn_formats: bool = True
+) -> SchemaValidationResult:
     validation_schema = _inherit_decimal_dialect(schema)
     validator = _Draft202012DecimalValidator(validation_schema, registry=Registry())
-    raw_errors = list(validator.iter_errors(data))
+    try:
+        raw_errors = list(validator.iter_errors(data))
+    except Unresolvable:
+        if not artifact:
+            raise
+        raise SchemaParseError("Unable to resolve a schema reference in the artifact declaration") from None
 
     if raw_errors:
         error_code = _map_error_code(raw_errors)
-        details = [_error_to_detail(e) for e in raw_errors]
+        details = [_error_to_detail(e, hide_instance=artifact) for e in raw_errors]
         return SchemaValidationResult(valid=False, errors=details, error_code=error_code)
 
-    _check_formats_and_warn(data, validation_schema)
+    if warn_formats:
+        _check_formats_and_warn(data, validation_schema)
     return SchemaValidationResult(valid=True, errors=[])
 
 
@@ -228,7 +243,9 @@ def warn_format_violations(data: Any, model: Any) -> None:
 
     if isinstance(data, BaseModel):
         data = data.model_dump(mode="json")
-    _check_formats_and_warn(data, _inherit_decimal_dialect(source_schema))
+    lowered = getattr(model, "__apcore_artifact_validation_schema__", None)
+    validation_schema = lowered if isinstance(lowered, dict) else source_schema
+    _check_formats_and_warn(data, _inherit_decimal_dialect(validation_schema))
 
 
 # Sub-schema keywords whose value is itself a schema (or a collection of them).
@@ -272,7 +289,7 @@ def _map_error_code(errors: list[JsonschemaError]) -> str:
     return "SCHEMA_VALIDATION_ERROR"
 
 
-def _error_to_detail(error: JsonschemaError) -> SchemaValidationErrorDetail:
+def _error_to_detail(error: JsonschemaError, *, hide_instance: bool = False) -> SchemaValidationErrorDetail:
     path_parts = list(error.absolute_path)
     path = "".join("/" + str(part).replace("~", "~0").replace("/", "~1") for part in path_parts)
     raw_validator = error.validator
@@ -282,7 +299,7 @@ def _error_to_detail(error: JsonschemaError) -> SchemaValidationErrorDetail:
         message=_validation_failure_message(constraint or "type"),
         constraint=constraint,
         expected=None,
-        actual=error.instance,
+        actual=None if hide_instance else error.instance,
     )
 
 

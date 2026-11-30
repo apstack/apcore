@@ -26,6 +26,8 @@ mod acl_system_spec;
 mod apcore_client_spec;
 #[path = "approval_system_spec.rs"]
 mod approval_system_spec;
+#[path = "artifact_reference_spec.rs"]
+mod artifact_reference_spec;
 #[path = "async_tasks_spec.rs"]
 mod async_tasks_spec;
 #[path = "call_chain_guard_spec.rs"]
@@ -46,6 +48,8 @@ mod core_executor_spec;
 mod decorator_bindings_spec;
 #[path = "deep_chain_v150_spec.rs"]
 mod deep_chain_v150_spec;
+#[path = "durable_input_spec.rs"]
+mod durable_input_spec;
 #[path = "error_formatter_registry.rs"]
 mod error_formatter_registry;
 #[path = "error_system_spec.rs"]
