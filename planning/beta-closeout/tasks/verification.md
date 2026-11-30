@@ -21,10 +21,10 @@ documentation workflows also passed for that Surface revision.
 the approved candidate contract.
 [Specification discussion](https://github.com/aiperceivable/apcore/issues/244)
 
-## Final Beta.1 candidates
+## Historical Beta.1 candidates
 
-Pre-release verification is complete. The package versions below are the
-approval set.
+The Beta.1 group passed candidate verification. Core `0.34.0` and the
+coordinated Surface releases supersede these artifacts for publication.
 
 | Package | PyPI | npm | crates.io |
 | --- | --- | --- | --- |
@@ -68,12 +68,8 @@ from the bundle root.
 
 ## Public release and follow-up
 
-Approval to create tags and publish the packages is pending. Publish in the
-order Core, Toolkit, then MCP, A2A, and CLI. On crates.io, publish the Core macro
-crate before the Core SDK. Use the npm `beta` dist-tag.
-
-After publication, verify exact-version installations and compare downloaded
-artifacts with the archived checksum manifest. Verify APEXE with the released
+Validate exact-version installations against the checksum manifest for the
+release that is published. Verify APEXE with the released
 Rust A2A package in [Surfaces issue #119](https://github.com/aiperceivable/apcore-surfaces/issues/119).
 External adoption and maintenance evidence remain part of the
 [GA criteria](../../../ROADMAP.md).

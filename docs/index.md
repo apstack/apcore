@@ -25,11 +25,11 @@ A schema makes a capability contract machine-readable and validatable. It does n
 | Component | Package | Stable | In development |
 |---|---|---|---|
 | Protocol specification | [protocol-spec.md](spec/protocol-spec.md) | `1.66.0` | `2.0.0` (draft revision 5) |
-| Python SDK | `apcore` | `0.33.0` | `1.0.0b1` |
-| TypeScript SDK | `apcore-js` | `0.33.0` | `1.0.0-beta.1` |
-| Rust SDK | `apcore` | `0.33.0` | `1.0.0-beta.1` |
+| Python SDK | `apcore` | `0.33.0` | `0.34.0` |
+| TypeScript SDK | `apcore-js` | `0.33.0` | `0.34.0` |
+| Rust SDK | `apcore` | `0.33.0` | `0.34.0` |
 
-The protocol `2.0.0` draft defines the contract for the SDK `1.0.0` release line. The three core SDKs share that release line. Surface adapters (`apcore-mcp`, `apcore-a2a`, `apcore-cli`, `apcore-toolkit`) are versioned independently and declare the core range they support in their package metadata.
+The protocol `2.0.0` draft defines the contract for the SDK `0.34.0` release. Surface adapters (`apcore-mcp`, `apcore-a2a`, `apcore-cli`, `apcore-toolkit`) are versioned independently and declare the core range they support in their package metadata.
 
 ## Documentation
 

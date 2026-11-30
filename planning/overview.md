@@ -16,7 +16,7 @@ Record lasting specifications, changes, and decisions in the spec, CHANGELOG, an
 | Alpha.4 | ACL-aware capability discovery | [Plan](capability-discovery/overview.md), [task state](capability-discovery/state.json) |
 | Alpha.5 | Trusted identity delegation and scope attenuation | [Plan](identity-delegation/overview.md), [task state](identity-delegation/state.json) |
 | Alpha.6 | Governed typed declarations and installed Golden Paths | [Plan](typed-module-declarations/overview.md), [task state](typed-module-declarations/state.json) |
-| Beta.1 | Call budgets, live interactions, and the Surface media pilot | [Plan](beta-closeout/overview.md), [final candidate verification](beta-closeout/tasks/verification.md), [task state](beta-closeout/state.json) |
+| Beta.1 | Call budgets, live interactions, and the Surface media pilot | [Plan](beta-closeout/overview.md), [historical candidate verification](beta-closeout/tasks/verification.md), [task state](beta-closeout/state.json) |
 
 The [module lifecycle plan](module-lifecycle/overview.md) and its
 [task state](module-lifecycle/state.json) record owned shutdown, detailed removal,
@@ -24,5 +24,5 @@ and managed reload used by the Alpha.1 baseline. The Alpha.1 and Alpha.2 deliver
 records are the versioned entry points for the initial cross-repository work.
 
 The Alpha.1 through Alpha.6 labels identify merged engineering milestones.
-See the Beta.1 verification record for the release candidate and the status of
-public package verification.
+See the Beta.1 verification record for the archived candidate checks. The Core
+`0.34.0` release and coordinated Surface releases supersede the Beta.1 packages.
