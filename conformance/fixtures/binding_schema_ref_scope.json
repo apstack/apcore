@@ -1,4 +1,5 @@
 {
+  "profile": "discovery",
   "description": "Binding schema references resolve from their declaring file and accept schema files in authorized roots.",
   "test_cases": [
     {

@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Exercise the opted-in post-validation policy through the public Executor call, preflight, stream and scoped resumption paths.",
   "driver_contract": {
     "module_id": "demo.policy",

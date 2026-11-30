@@ -8,11 +8,14 @@ import inspect
 import logging
 import re
 import typing
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Mapping
+from types import UnionType
 from typing import Annotated, Any, Callable, get_args, get_origin
 
-from pydantic import BaseModel, ConfigDict, Field, create_model
+from pydantic import BaseModel, ConfigDict, Field, GetJsonSchemaHandler, RootModel, create_model
 from pydantic.fields import FieldInfo
+from pydantic_core import CoreSchema
+from typing_extensions import is_typeddict
 
 from apcore._docstrings import parse_docstring
 from apcore.context import Context
@@ -101,37 +104,55 @@ def generate_input_model(
     return create_model("InputModel", **field_dict)
 
 
-def generate_output_model(func: Any) -> type[BaseModel]:
-    """Convert a function's return type annotation into a Pydantic BaseModel.
-
-    - dict / dict[str, T] -> permissive model (extra="allow")
-    - BaseModel subclass -> returned directly
-    - None -> empty permissive model
-    - Other types -> model with single "result" field
-    """
+def _output_annotation(func: Callable) -> Any:
     try:
         hints = typing.get_type_hints(func, include_extras=True)
     except NameError:
         hints = {}
-
-    return_type = hints.get("return")
-    if return_type is None and "return" not in hints:
+    if "return" not in hints:
         raise FuncMissingReturnTypeError(function_name=func.__name__)
+    return hints["return"]
 
-    # Handle None return type
-    if return_type is None or return_type is type(None):
+
+def _has_object_output(annotation: Any, *, root: bool = False) -> bool:
+    """Determine whether a return type has an object-shaped wire payload."""
+    origin = get_origin(annotation)
+    if root and origin is Annotated:
+        return _has_object_output(get_args(annotation)[0], root=True)
+    if root and origin in (UnionType, typing.Union):
+        return all(_has_object_output(item, root=True) for item in get_args(annotation))
+
+    cls = origin or annotation
+    if is_typeddict(cls):
+        return True
+    if not isinstance(cls, type):
+        return False
+    if issubclass(cls, RootModel):
+        return _has_object_output(cls.model_fields["root"].annotation, root=True)
+    return issubclass(cls, BaseModel) or (issubclass(cls, Mapping) if root else cls is dict)
+
+
+class _TypedDictOutput(RootModel):
+    @classmethod
+    def __get_pydantic_json_schema__(cls, schema: CoreSchema, handler: GetJsonSchemaHandler) -> dict[str, Any]:
+        # Protocol adapters consume an explicit object-shaped root schema.
+        return handler.resolve_ref_schema(super().__get_pydantic_json_schema__(schema, handler))
+
+
+def _output_model(return_type: Any) -> type[BaseModel]:
+    origin = get_origin(return_type) or return_type
+    if return_type is type(None) or origin is dict:
         return create_model("OutputModel", __config__=ConfigDict(extra="allow"))
-
-    # Handle BaseModel subclass
-    if isinstance(return_type, type) and issubclass(return_type, BaseModel):
+    if is_typeddict(origin):
+        return typing.cast(type[BaseModel], _TypedDictOutput.__class_getitem__(return_type))
+    if isinstance(return_type, type) and issubclass(return_type, BaseModel) and _has_object_output(return_type):
         return return_type
-
-    # Handle dict (bare or parameterized)
-    if return_type is dict or get_origin(return_type) is dict:
-        return create_model("OutputModel", __config__=ConfigDict(extra="allow"))
-
-    # All other types: wrap in a model with a "result" field
     return create_model("OutputModel", result=(return_type, ...))
+
+
+def generate_output_model(func: Callable) -> type[BaseModel]:
+    """Generate an object schema for a function's declared return type."""
+    return _output_model(_output_annotation(func))
 
 
 def _context_param_name(func: Any) -> str | None:
@@ -155,12 +176,12 @@ def _context_param_name(func: Any) -> str | None:
     return None
 
 
-def _normalize_result(result: Any) -> dict[str, Any]:
-    """Normalize a function's return value to a dict for the executor pipeline."""
-    if result is None:
+def _normalize_result(result: Any, *, wrap_result: bool) -> dict[str, Any]:
+    """Normalize a function's return value to the declared wire shape."""
+    if result is None and not wrap_result:
         return {}
     result = normalize_module_output(result)
-    if isinstance(result, dict):
+    if isinstance(result, dict) and not wrap_result:
         return result
     return {"result": result}
 
@@ -198,7 +219,12 @@ class FunctionModule:
         doc_desc, doc_body, param_descs = parse_docstring(func)
 
         self.input_schema = input_schema if input_schema is not None else generate_input_model(func, param_descs)
-        self.output_schema = output_schema if output_schema is not None else generate_output_model(func)
+        wrap_result = False
+        if output_schema is None:
+            return_type = _output_annotation(func)
+            output_schema = _output_model(return_type)
+            wrap_result = return_type is not type(None) and not _has_object_output(return_type)
+        self.output_schema = output_schema
 
         context_param_name = _context_param_name(func)
         positional_only = [
@@ -261,7 +287,7 @@ class FunctionModule:
             async def _async_execute(inputs: dict[str, Any], context: Context) -> dict[str, Any]:
                 args, kwargs = call_arguments(inputs, context)
                 result = await func(*args, **kwargs)
-                return _normalize_result(result)
+                return _normalize_result(result, wrap_result=wrap_result)
 
             self.execute = _async_execute
         else:
@@ -269,7 +295,7 @@ class FunctionModule:
             def _sync_execute(inputs: dict[str, Any], context: Context) -> dict[str, Any]:
                 args, kwargs = call_arguments(inputs, context)
                 result = func(*args, **kwargs)
-                return _normalize_result(result)
+                return _normalize_result(result, wrap_result=wrap_result)
 
             self.execute = _sync_execute
 

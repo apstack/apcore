@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Version negotiation (Algorithm A14)",
   "test_cases": [
     {

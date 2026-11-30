@@ -1,4 +1,5 @@
 {
+  "profile": "config",
   "description": "Configuration and module-schema file loaders negotiate declared protocol versions (spec §13.3).",
   "test_cases": [
     {"id": "legacy_config", "format": "config", "version": "1.0", "expected": {"error_code": null}},

@@ -1130,7 +1130,7 @@ async fn run_task(
             }
             Err(err) => {
                 if let Some(cfg) = retry.as_ref() {
-                    if info.retry_count < max_retries {
+                    if info.retry_count < max_retries && err.code != ErrorCode::CallBudgetExceeded {
                         let delay_ms = cfg.compute_delay_ms(info.retry_count);
                         match queue_retry(store.as_ref(), &info, &transition).await {
                             Ok(true) => {

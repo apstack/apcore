@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Executor.governance_state() -- configured vs. actually wired (PROTOCOL_SPEC 6.6.5). `acl != null` means an ACL object is attached, NOT that ACL evaluation runs: the gates are pipeline steps, and the `internal` / `testing` / `minimal` presets remove them. Every field, the derived flag included, MUST be identical across the three SDKs for every case. The accessor is a pure read -- a case that changes executor state has been driven wrong. v1.16.0: the approval half of the derived flag requires all_control_modules_require_approval, because approval_gate is per-module conditional while acl_check is not (6.6.5.1.1).",
   "driver_contract": {
     "path": "MUST call the real accessor on a real Executor whose strategy, ACL, handler and policy were set through the public API. Reconstructing the nine booleans in the driver asserts the driver's arithmetic, not the SDK's.",

@@ -12,10 +12,10 @@ All fixture files use **JSON** format (`.json`), with one intentional exception:
 
 SDK conformance runners **must** load `.json` files with a JSON parser. The `.yaml` file is consumed directly by binding-loader tests, not by the generic conformance runner.
 
-The `profile` field identifies the runtime profile exercised by a fixture.
-`core` fixtures can run against a default in-memory SDK installation.
-Configuration, Discovery, Events, and System Modules fixtures use their
-declared extension. Adapter wire projections are verified in Surfaces.
+Each JSON fixture declares its primary runtime `profile`. Use `core` for
+in-memory SDK behavior and `config`, `discovery`, `system-modules`, `events`,
+or `observability` for extension behavior. Some fixtures exercise cooperating
+profiles during setup. Adapter wire projections are verified in Surfaces.
 
 > **Note for tooling authors:** Some ecosystem skill docs describe conformance fixtures as YAML; this is incorrect. The canonical format for all conformance test cases is JSON. The README is the authoritative format reference.
 

@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Cancellation from stream post-processing reaches the consumer after the last data chunk (D-20). Ordinary post-processing failures still end the iterator and emit a diagnostic.",
   "test_cases": [
     {

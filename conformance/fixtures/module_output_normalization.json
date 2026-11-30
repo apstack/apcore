@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Typed module results are delivered as JSON objects through calls, fallback streaming, and native streaming.",
   "test_cases": [
     {

@@ -1,4 +1,5 @@
 {
+  "profile": "discovery",
   "description": "PROTOCOL_SPEC §9.1.1 `id_map.overrides` reaches the ID-map mechanism (spec v1.46.0, apcore#118 decision D-71). The MECHANISM was implemented in all three SDKs and the three agreed closely — stage 2 of discovery rewrites a discovered `canonical_id`, and each SDK had a loader for the map file. What none of them had was the CONFIG PATH: the map arrived only through a constructor argument (`Registry(id_map_path=…)` / `idMapPath` / `DefaultDiscoverer::with_id_map`). Measured before the fix: with `id_map.overrides` pointing at a valid map that renames `executor/orig/mod.py`, discovery still registered `executor.orig.mod`. The fourth instance of the shape apcore#118 keeps finding — the mechanism is implemented, the configuration key does not reach it — and the one where a driver calling the loader directly would prove the loader works, which was never the question. Drivers MUST discover from a real directory with a real `apcore.yaml`, and read the registered module IDs.",
   "test_cases": [
     {

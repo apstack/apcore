@@ -1,4 +1,5 @@
 {
+  "profile": "config",
   "description": "Environment-variable dispatch in namespace mode (PROTOCOL_SPEC 9.8.2 rules 3 and 4, decision D-146). Only the `apcore` namespace may use the exact prefix `APCORE` (CONFIG_NAMESPACE_RESERVED); a prefix that merely begins with `APCORE_` is legal. A variable is dispatched to ONE namespace, the longest matching prefix, and an `APCORE_` variable that matches no registered prefix belongs to `apcore`. Measured before D-146: all three SDKs accepted `APCORE` for any namespace; apcore-python and apcore-typescript applied every `APCORE_*` variable to the `apcore` namespace AND dispatched it by prefix, so `APCORE_MCP_TRANSPORT` landed in both `apcore-mcp.transport` and `apcore.mcp.transport`; apcore-rust wrote an unmatched `APCORE_` variable to a top-level path outside every namespace.",
   "spec_sections": [
     "PROTOCOL_SPEC 9.8.2",

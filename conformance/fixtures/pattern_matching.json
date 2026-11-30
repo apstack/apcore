@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "ACL pattern matching (Algorithm A09)",
   "test_cases": [
     {

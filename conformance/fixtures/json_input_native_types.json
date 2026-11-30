@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Input validation accepts the JSON the contract describes (type-mapping 17.3 R6, decision D-136). Inputs arrive as JSON, so a date-time, UUID or enum field receives a string, and the module-invocation boundary MUST accept every string the contract's schema accepts — also when the module's contract comes from native types (a date-time class, a UUID class, an enum class) rather than from a JSON Schema document. R5 (no coercion) still holds for what the schema rejects. Measured before D-136: apcore-python validated a natively typed model in pydantic's strict PYTHON mode, which rejects an ISO string for a datetime field, a string for a UUID field and a plain string for an Enum field, so a contract-valid JSON call failed with SCHEMA_VALIDATION_ERROR. Modules declared with a JSON Schema document were unaffected, in all three SDKs.",
   "spec_sections": [
     "type-mapping 17.3",

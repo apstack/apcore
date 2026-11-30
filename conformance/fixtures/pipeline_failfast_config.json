@@ -1,4 +1,5 @@
 {
+  "profile": "config",
   "description": "Pipeline YAML fail-fast conformance (issue #33 §1.2): a `pipeline:` section that names a step which does not exist in the active strategy MUST raise at parse time, not warn and continue. `configure` is an OBJECT MAP keyed by step name — that is what schemas/apcore-config.schema.json $defs/PipelineConfig declares and what all three SDKs parse (apcore-python pipeline_config.py:187, apcore-typescript pipeline-config.ts:244, apcore-rust pipeline_config.rs:320). An earlier revision of this fixture used an array of {name, ...} objects, which no SDK accepts.",
   "test_cases": [
     {

@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Pipeline StepMiddleware lifecycle (Issue #33): before_step / after_step / on_step_error invocation order, recovery semantics, error propagation, and async support. The callbacks are before_step(step_name, state), after_step(step_name, state, result), on_step_error(step_name, state, error) — all three SDKs agree, and `state` is the PipelineState view. There is NO step-inputs parameter: a Step is execute(ctx), so nothing exists for a middleware to replace. References features/middleware-system.md 'Pipeline Step Middleware'.",
   "test_cases": [
     {

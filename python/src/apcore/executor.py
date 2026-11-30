@@ -1156,6 +1156,8 @@ class Executor:
                         continue
                     output = recovery
                     trace = pipe_ctx.trace or PipelineTrace(module_id=module_id, strategy_name=effective_strategy.name)
+                finally:
+                    self._sync_bridge.retain_invocation(pipe_ctx.module_task)
             if attempted_steps:
                 trace.steps[:0] = attempted_steps
                 trace.total_duration_ms = (time.monotonic() - started) * 1000
@@ -1907,13 +1909,14 @@ class Executor:
         # only when no built-in gate is wired ("configured and not wired").
         acl_gates = [step for step in steps if isinstance(step, BuiltinACLCheck)]
         approval_gates = [step for step in steps if isinstance(step, BuiltinApprovalGate)]
+        # Mixed providers are not reported as a fully configured stage.
         if acl_gates:
-            acl_configured = any(gate.acl is not None for gate in acl_gates)
+            acl_configured = all(gate.acl is not None for gate in acl_gates)
         else:
             acl_configured = self._acl is not None
         if approval_gates:
-            handler_configured = any(gate.handler is not None for gate in approval_gates)
-            policy_strict = any(gate.policy.strict for gate in approval_gates)
+            handler_configured = all(gate.handler is not None for gate in approval_gates)
+            policy_strict = all(gate.policy.strict for gate in approval_gates)
         else:
             handler_configured = self._approval_handler is not None
             policy_strict = self._policy is not None and bool(getattr(self._policy, "strict", False))

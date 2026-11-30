@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Report which conformance fixtures are not driven by all three SDKs.
+"""Check conformance fixture profiles and report gaps in SDK driver coverage.
 
 A conformance fixture exists to prove three implementations agree. One that only
 two SDKs load is not doing that job — it is proving two implementations agree,
@@ -13,7 +13,8 @@ cannot notice when the canonical fixture gains a case.
 
     python3 conformance/check_driver_coverage.py [--sdk-root DIR] [--strict]
 
-Without --strict this reports and exits 0, so the existing backlog does not
+Missing or unknown fixture profiles always fail. Without --strict, driver gaps
+are reported without failing, so the existing backlog does not
 block unrelated work. With --strict it exits 1 on any gap — the setting to
 switch on once the backlog is closed, so new fixtures cannot land undriven.
 `--baseline` accepts the current gap set and fails only on NEW gaps, which is the
@@ -36,6 +37,7 @@ else:
 REPO = Path(__file__).resolve().parent.parent
 FIXTURES = REPO / "conformance" / "fixtures"
 BASELINE = REPO / "conformance" / "driver_coverage_baseline.json"
+PROFILES = {"core", "config", "discovery", "system-modules", "events", "observability"}
 
 SDKS = {
     "python": ("apcore-python", ("tests",), (".py",)),
@@ -158,6 +160,17 @@ def main() -> int:
     ap.add_argument("--write-baseline", action="store_true")
     args = ap.parse_args()
 
+    fixtures = sorted(FIXTURES.glob("*.json"))
+    invalid_profiles = []
+    for path in fixtures:
+        profile = json.loads(path.read_text(encoding="utf-8")).get("profile")
+        if not isinstance(profile, str) or profile not in PROFILES:
+            invalid_profiles.append(path.name)
+    if invalid_profiles:
+        for name in invalid_profiles:
+            print(f"{name}: invalid or missing runtime profile", file=sys.stderr)
+        return 1
+
     present = [s for s, (repo, *_) in SDKS.items() if sdk_dir(args.sdk_root, repo).is_dir()]
     if len(present) < 3:
         print(f"Need all three SDK checkouts under {args.sdk_root} "
@@ -166,7 +179,7 @@ def main() -> int:
 
     gaps: dict[str, list[str]] = {}
     full = 0
-    for path in sorted(FIXTURES.glob("*.json")):
+    for path in fixtures:
         stem = path.stem
         missing = [s for s in SDKS if not drivers_for(args.sdk_root, s, stem)]
         if missing:
@@ -174,11 +187,11 @@ def main() -> int:
         else:
             full += 1
 
-    total = len(list(FIXTURES.glob("*.json")))
+    total = len(fixtures)
     print(f"{total} fixtures — {full} driven by all three SDKs, {len(gaps)} with gaps")
 
     vacuous: list[str] = []
-    for path in sorted(FIXTURES.glob("*.json")):
+    for path in fixtures:
         for sdk, (repo, *_rest) in SDKS.items():
             for rel in drivers_for(args.sdk_root, sdk, path.stem):
                 q, d = quarantine_ratio(sdk_dir(args.sdk_root, repo) / rel)

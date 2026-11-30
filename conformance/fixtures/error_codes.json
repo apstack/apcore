@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Error code collision detection (Algorithm A17, spec \u00a78.4). Locks the canonical reserved-prefix set of 14 (sync findings A-D-006) and the exact-framework-code rejection that protects one-off codes outside those prefixes (A-D-007). A custom code under a dropped/non-reserved prefix registers OK unless it exactly equals a framework code.",
   "test_cases": [
     {

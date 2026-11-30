@@ -1,4 +1,5 @@
 {
+  "profile": "observability",
   "description": "StorageBackend cross-SDK conformance: pluggable storage primitive shared by ErrorHistory, UsageCollector, and MetricsCollector. Verifies the four-method contract (save, get, list, delete), namespace isolation, and idempotent delete (Issue #43, D-39).",
   "test_cases": [
     {

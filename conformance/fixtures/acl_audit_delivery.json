@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "PROTOCOL_SPEC §6.3.2 (spec v1.45.0, apcore#118 decision D-66): ACL audit DELIVERY. §6.3.1 has always specified the record — thirteen fields, `handler_error` and `approval_required` with precise semantics — and nothing specified how it is delivered. `ACL(audit_logger=…)` was the entire surface: no default sink, no statement of what happens when delivery fails, and no meaning for the `audit:` block's `enabled` / `include_denied` / `log_level`, which were declared in TWO places and read in neither. The sharpest consequence was measured, not inferred: a failing audit callback propagated out of `check()` and turned an ALLOWED call into an error, in all three SDKs. Drivers MUST load a real ACL FILE and drive real `check()` calls: reading the parsed block back off a config object proves the parser works, which was never the question. `input.callback` selects what the driver installs programmatically — `none`, `collecting` (records every entry it receives), or `failing` (raises/throws/panics on every entry).",
   "test_cases": [
     {

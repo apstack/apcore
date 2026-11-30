@@ -25,6 +25,28 @@ describe('Context interaction callbacks', () => {
     await expect(Context.fromJSON(derived.toJSON()).elicit('Name?')).resolves.toBeNull();
   });
 
+  it('rejects non-finite progress before invoking the reporter', async () => {
+    const progress = vi.fn();
+    const context = Context.create().withProgressReporter(progress);
+    await expect(context.reportProgress(NaN)).rejects.toMatchObject({ code: 'GENERAL_INVALID_INPUT' });
+    await expect(context.reportProgress(1, Infinity)).rejects.toMatchObject({ code: 'GENERAL_INVALID_INPUT' });
+    expect(progress).not.toHaveBeenCalled();
+  });
+
+  it('rejects a non-object elicitation schema before invoking the handler', async () => {
+    const elicit = vi.fn(() => ({ action: 'cancel' as const }));
+    const context = Context.create().withElicitationHandler(elicit);
+    for (const schema of [null, 'answer', [], new Date()] as unknown as Record<string, unknown>[]) {
+      await expect(context.elicit('Answer?', schema)).rejects.toMatchObject({ code: 'GENERAL_INVALID_INPUT' });
+    }
+    expect(elicit).not.toHaveBeenCalled();
+  });
+
+  it.each(['decline', 'cancel'] as const)('rejects content on a %s reply', async (action) => {
+    const context = Context.create().withElicitationHandler(() => ({ action, content: { answer: 'unexpected' } }));
+    await expect(context.elicit('Answer?')).rejects.toMatchObject({ code: 'GENERAL_INVALID_INPUT' });
+  });
+
   it('carries callbacks through unary and stream execution contexts', async () => {
     const client = new APCore();
     const progress = vi.fn(async () => {});

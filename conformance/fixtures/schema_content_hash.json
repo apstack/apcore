@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Cross-language schema content-hash canonicalization parity. Each test case provides a schema whose canonical serialization is sensitive to a known divergence source: float rendering (1.0 vs 1), non-ASCII Unicode in strings/keys, large-integer precision, key ordering, and a plain baseline. SDKs MUST canonicalize each schema and compute its content hash; the hashes are compared CROSS-REPO for byte-for-byte agreement. No `expected` hash is recorded here \u2014 each SDK computes it and the harness asserts all three implementations agree. Supports finding A-D-037. See `docs/features/schema-system.md` content-addressable cache and \u00a74.15.",
   "test_cases": [
     {

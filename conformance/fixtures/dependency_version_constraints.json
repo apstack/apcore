@@ -1,4 +1,5 @@
 {
+  "profile": "discovery",
   "description": "Dependency version constraint enforcement during load-order resolution (spec \u00a75.3, \u00a75.15.2)",
   "test_cases": [
     {

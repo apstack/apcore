@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Recursive schema support: TreeNode self-referencing pattern via $ref, depth 1-5 validation, invalid child types, empty and absent children. PROTOCOL_SPEC §4.15.",
   "schema": {
     "$id": "TreeNode",

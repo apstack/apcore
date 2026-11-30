@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Public lifecycle operations coordinate admission, state transfer, recovery, teardown, cancellation, and event reporting across the three SDKs.",
   "test_cases": [
     {

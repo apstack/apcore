@@ -1,4 +1,5 @@
 {
+  "profile": "observability",
   "description": "PROTOCOL_SPEC §10.1.1 (spec v1.44.0, apcore#118 decision D-68 C'): `observability.tracing.*` in the LOADED CONFIGURATION reaches the middleware the client runs. Five keys, one unit — and treating them as five independent keys is what kept all five inert. Two of them, `strategy` and `otlp_endpoint`, were declared by §9.15.2's namespace registration and by NO schema, so `_config.strict` rejected them as unknown while the specification documented their defaults; the other three were deprecated in v1.39.0 on the finding that nothing read them. Every case here MUST be driven through the SDK's own client construction from `input.config`: a driver that calls the SDK's tracing-middleware builder directly proves the builder works, which was never in doubt, and passes on the implementation this fixture exists to rule out. `expected.tracing_middleware_count` is the observable the whole section turns on — before v1.44.0 it was 0 for every configuration in this file.",
   "test_cases": [
     {

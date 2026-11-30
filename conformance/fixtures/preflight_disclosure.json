@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Executor.validate() MUST NOT disclose module-level introspection to a caller the ACL denied (PROTOCOL_SPEC §12.8.5.1). preflight() and preview() are module-authored code whose output names what a call would do — the resolved binary and argv of a command-wrapping module, the target of a write. Module lookup (Step 3) precedes the ACL check (Step 4), so guarding these hooks on 'lookup succeeded' alone runs them for a denied caller and returns what they say. All three SDKs did exactly that until spec v1.13.0. The rule is about AUTHORIZATION, not validity: a failed schema check does not suppress introspection, because a caller the ACL permits is entitled to hear what the module would do even when its inputs are malformed.",
   "driver_contract": {
     "path": "MUST drive the real Executor.validate() against a real Registry and a real ACL — not a hand-assembled PreflightResult. The defect this fixture pins lives in validate()'s own gating, so a driver that constructs the result itself asserts nothing.",

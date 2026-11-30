@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Shared call-tree accounting through the public governed call entry point.",
   "test_cases": [
     {

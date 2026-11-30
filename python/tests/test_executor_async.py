@@ -370,6 +370,63 @@ class TestCallSyncWithAsyncModule:
                 ex.call("test.module", {})
             assert raised.value.details["timeout_ms"] == 10
 
+    @pytest.mark.parametrize("times_out", [False, True])
+    async def test_bridge_cancels_background_tasks_after_draining_invocation(self, times_out: bool) -> None:
+        from threading import Event
+
+        started = Event()
+        stopped = Event()
+        completed = Event()
+        loops: list[asyncio.AbstractEventLoop] = []
+        tasks: list[asyncio.Task[None]] = []
+
+        async def background() -> None:
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.set()
+
+        class BackgroundModule(AsyncModule):
+            resources = {"timeout": 20} if times_out else {}
+
+            async def execute(self, inputs: dict[str, Any], context: Context) -> dict[str, Any]:
+                loops.append(asyncio.get_running_loop())
+                tasks.append(asyncio.create_task(background()))
+                await asyncio.sleep(0.05 if times_out else 0)
+                completed.set()
+                return await super().execute(inputs, context)
+
+        with _make_executor(module=BackgroundModule()) as executor:
+            if times_out:
+                with pytest.raises(ModuleTimeoutError):
+                    executor.call("test.module", {})
+            else:
+                assert executor.call("test.module", {}) == {"greeting": "Hello, World"}
+            assert started.is_set()
+            try:
+                assert stopped.wait(2)
+                assert completed.is_set()
+            finally:
+                if not stopped.is_set():
+                    loops[0].call_soon_threadsafe(tasks[0].cancel)
+                    stopped.wait(1)
+
+    def test_bridge_replaces_closed_thread_loop(self) -> None:
+        loops: list[asyncio.AbstractEventLoop] = []
+
+        class LoopModule(AsyncModule):
+            async def execute(self, inputs: dict[str, Any], context: Context) -> dict[str, Any]:
+                loops.append(asyncio.get_running_loop())
+                return await super().execute(inputs, context)
+
+        with _make_executor(module=LoopModule()) as executor:
+            assert executor.call("test.module", {}) == {"greeting": "Hello, World"}
+            loops[0].close()
+
+            assert executor.call("test.module", {}) == {"greeting": "Hello, World"}
+            assert loops[1] is not loops[0]
+
 
 # === Async middleware ===
 

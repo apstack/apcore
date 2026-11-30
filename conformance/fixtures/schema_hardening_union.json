@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Union type evaluation (anyOf/oneOf/allOf): all-branches exhaustive evaluation, ambiguous-oneOf rejection, no-match errors. PROTOCOL_SPEC §4.15.",
   "test_cases": [
     {

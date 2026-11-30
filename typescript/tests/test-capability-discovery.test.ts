@@ -6,6 +6,7 @@ import {
   type ACLRule, type CapabilitySearchOptions,
 } from '../src/index.js';
 import { Config, ExtensionManager, registerSysModules } from '../src/full.js';
+import { ToggleState } from '../src/sys-modules/toggle.js';
 import { findFixturesRoot } from './spec-repo.js';
 
 interface DiscoveryCase {
@@ -264,6 +265,21 @@ describe('capability discovery lifecycle and identity', () => {
     executor.toggleState.disable('demo.review');
     expect(executor.listCallable(requester(), { limit: 1, cursor: first.nextCursor! }).items).toEqual([]);
     expect(executor.getCallableDefinition('demo.review', requester())).toBeNull();
+  });
+
+  it.each([
+    { prefix: 'demo.echo' },
+    { tags: ['review'] },
+    { readonly: true },
+    { includeApprovalRequired: false },
+  ] as CapabilitySearchOptions[])('applies structured filters before ranking: %j', async (options) => {
+    const { registry } = await fixtureRegistry();
+    const search = vi.fn(() => ['demo.echo', 'demo.review']);
+    const executor = new Executor({ registry, toggleState: new ToggleState(), capabilitySearchProvider: { search } });
+    const expected = options.tags ? 'demo.review' : 'demo.echo';
+    const page = executor.listCallable(requester(), { ...options, query: ' Semantic Query ' });
+    expect(search).toHaveBeenCalledExactlyOnceWith('semantic query', [expected]);
+    expect(page.items.map(({ moduleId }) => moduleId)).toEqual([expected]);
   });
 
   it('does not invoke custom conditions or disclose a candidate after the provider revokes ACL access', async () => {

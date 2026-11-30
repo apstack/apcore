@@ -1,4 +1,5 @@
 {
+  "profile": "discovery",
   "description": "Binding files fail loudly (PROTOCOL_SPEC 5.12.2, 5.12.5, decision D-139). An unknown top-level key or an unknown entry key, an explicit schema pair with one side missing, and an invalid `auto_schema` value fail with BINDING_FILE_INVALID; a target from which no schema can be inferred fails with BINDING_SCHEMA_INFERENCE_FAILED in every mode, implicit included. A permissive fallback turns a typo into a module whose inputs are never validated. Measured before D-139: all three SDKs ignored unknown keys; apcore-typescript defaulted the missing side of a schema pair to `{}` and accepted any `auto_schema` value; apcore-typescript and apcore-rust gave an implicit-mode entry that yielded no schema a permissive object schema.",
   "spec_sections": [
     "PROTOCOL_SPEC 5.12.2",

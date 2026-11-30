@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Async task evolution conformance: pluggable TaskStore, retry with configurable backoff, and Reaper TTL-based cleanup (Issue #34).",
   "test_cases": [
     {

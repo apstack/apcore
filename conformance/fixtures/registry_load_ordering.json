@@ -1,4 +1,5 @@
 {
+  "profile": "discovery",
   "description": "Registry on_load ordering invariants (Issue #65). Verifies the strong-guarantee: a module MUST NOT become visible to discovery APIs until all on_load callbacks have completed successfully. On callback failure the module MUST NOT become visible and the registry MUST emit apcore.registry.module_load_failed.",
   "test_cases": [
     {

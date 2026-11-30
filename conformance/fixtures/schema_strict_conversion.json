@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Cross-language parity for Algorithm A23 `to_strict_schema()` (PROTOCOL_SPEC §4.16 / ALGORITHMS A23). Pins the exact strict-mode schema all three SDKs must emit for the same input, byte-for-byte after JSON parsing.",
   "driver_contract": {
     "path": "MUST drive the SDK's A23 entry point directly — apcore-python `apcore.schema.to_strict_schema()`, apcore-typescript `toStrictSchema()`, apcore-rust `apcore::to_strict_schema()`. Not the exporter, not the binding wrapper: A23 is the shared deterministic surface.",

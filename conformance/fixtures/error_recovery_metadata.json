@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Default AI error-recovery metadata per framework error code. When a framework error is constructed without an explicit override, every language SDK MUST produce these defaults: user_fixable is resolved from the error code (caller can fix by changing input/config = true; governance/system/structural/transient = false); retryable is the error class default. Codes whose user_fixable is null are intentionally left unset for the module author to supply (business errors). ai_guidance text is intentionally NOT pinned here (it is human-readable and may carry runtime context) — only retryable and user_fixable are part of the cross-language contract.",
   "driver_contract": {
     "construction": "Construct each error the way the SDK constructs it for that code when no override is given: the typed error class in Python and TypeScript (for example ExecutionCancelledError, CircuitBreakerOpenError, the pipeline ConfigurationError), `ModuleError::new(code)` in Rust. Assert BOTH `retryable` and `user_fixable`: `null` means the field is unset.",

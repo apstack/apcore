@@ -804,7 +804,7 @@ export class Executor {
     const parent = (context ?? Context.create()).withExecutor(this);
     const provider = this._capabilitySearchProvider;
     const position = options.cursor == null
-      ? { candidates: this._capabilityCandidates(parent, provider, filters.query), offset: 0 }
+      ? { candidates: this._capabilityCandidates(parent, provider, filters), offset: 0 }
       : this._capabilityCursors.read(options.cursor, context, filters);
     const items: ModuleSummary[] = [];
     let nextCursor: string | null = null;
@@ -855,12 +855,15 @@ export class Executor {
   }
 
   private _capabilityCandidates(
-    parent: Context, provider: CapabilitySearchProvider | null, query: string,
+    parent: Context, provider: CapabilitySearchProvider | null, filters: ReturnType<typeof normalizeCapabilitySearch>,
   ): string[] {
     const ids = this._registry.list();
     if (provider === null) return ids;
-    const eligible = new Set(ids.filter(id => this._discoverCapability(id, parent) !== null));
-    const ranked = provider.search(query || undefined, [...eligible]);
+    const eligible = new Set(ids.filter(id => {
+      const summary = this._capabilitySummary(id, parent);
+      return summary !== null && matchesCapability(summary, filters, false);
+    }));
+    const ranked = provider.search(filters.query || undefined, [...eligible]);
     if (!Array.isArray(ranked)) throw new InvalidInputError('Capability search must return a list of module IDs');
     return [...new Set(ranked)].filter(id => eligible.has(id));
   }

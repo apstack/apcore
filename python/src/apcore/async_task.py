@@ -964,7 +964,13 @@ class AsyncTaskManager:
 
                 if await self._store_reached_terminal(task_id):
                     return
-                if retry_policy is None or info.retry_count >= max_retries:
+                if (
+                    retry_policy is None
+                    or info.retry_count >= max_retries
+                    or (
+                        isinstance(attempt_error, ModuleError) and attempt_error.code == ErrorCodes.CALL_BUDGET_EXCEEDED
+                    )
+                ):
                     await self._persist_terminal(
                         dataclasses.replace(
                             info, status=TaskStatus.FAILED, completed_at=time.time(), error=str(attempt_error)

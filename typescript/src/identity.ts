@@ -1,5 +1,6 @@
 /** Trusted caller identity and its active local delegation chain. */
 
+import { InvalidInputError } from './errors.js';
 import { compareCodePoints } from './utils/compare-code-points.js';
 
 export const MAX_DELEGATION_DEPTH = 8;
@@ -26,23 +27,23 @@ export class Identity {
   ) {
     const { scopes, onBehalfOf, issuer } = options;
     if (scopes !== undefined && (!Array.isArray(scopes) || ![...scopes].every(isScopeLiteral))) {
-      throw new TypeError('Identity scopes must be a list of nonempty strings without whitespace');
+      throw new InvalidInputError('Identity scopes must be a list of nonempty strings without whitespace');
     }
     if (issuer !== undefined && !isNonemptyString(issuer)) {
-      throw new TypeError('Identity issuer must be a nonempty string');
+      throw new InvalidInputError('Identity issuer must be a nonempty string');
     }
     if ((scopes !== undefined || issuer !== undefined || onBehalfOf !== undefined) &&
         (!isNonemptyString(id) || !isNonemptyString(type) ||
           !Array.isArray(roles) || ![...roles].every(role => typeof role === 'string') || !isRecord(attrs))) {
-      throw new TypeError('Invalid scoped identity');
+      throw new InvalidInputError('Invalid scoped identity');
     }
     if (onBehalfOf !== undefined) {
       if (!isTrustedIdentity(onBehalfOf) || delegationDepthOf(onBehalfOf) >= MAX_DELEGATION_DEPTH) {
-        throw new TypeError('Invalid identity delegation chain');
+        throw new InvalidInputError('Invalid identity delegation chain');
       }
       const ceiling = onBehalfOf.scopes;
       if (scopes === undefined || ceiling === undefined || !scopes.every(scope => ceiling.includes(scope))) {
-        throw new TypeError('Delegated scopes must be a subset of the parent scopes');
+        throw new InvalidInputError('Delegated scopes must be a subset of the parent scopes');
       }
     }
     this.id = id;
@@ -72,11 +73,11 @@ export class Identity {
   /** Issue explicitly attenuated authority to the supplied actor. */
   delegate(actor: Identity, scopes: readonly string[]): Identity {
     if (!isTrustedIdentity(actor) || actor.onBehalfOf !== undefined) {
-      throw new TypeError('A trusted direct actor is required');
+      throw new InvalidInputError('A trusted direct actor is required');
     }
     const ceiling = actor.scopes;
     if (ceiling !== undefined && (!Array.isArray(scopes) || !scopes.every(scope => ceiling.includes(scope)))) {
-      throw new TypeError('Delegated scopes must be a subset of the actor scopes');
+      throw new InvalidInputError('Delegated scopes must be a subset of the actor scopes');
     }
     return new Identity(actor.id, actor.type, actor.roles, actor.attrs, { scopes, onBehalfOf: this, issuer: actor.issuer });
   }
@@ -142,7 +143,7 @@ export function authorityKeyOf(identity: Identity | null | undefined): string | 
 }
 
 function requireTrustedIdentity(identity: Identity): Identity {
-  if (!isTrustedIdentity(identity)) throw new TypeError('A trusted identity is required');
+  if (!isTrustedIdentity(identity)) throw new InvalidInputError('A trusted identity is required');
   return identity;
 }
 
@@ -183,7 +184,7 @@ export function identityFromWire(data: Record<string, unknown>, depth: number = 
       (Object.hasOwn(data, 'scopes') && !Array.isArray(scopes)) ||
       (Object.hasOwn(data, 'issuer') && !isNonemptyString(issuer)) ||
       (Object.hasOwn(data, 'on_behalf_of') && !isRecord(parent))) {
-    throw new TypeError('Invalid wire identity');
+    throw new InvalidInputError('Invalid wire identity');
   }
   return new Identity(
     typeof id === 'string' ? id : String(id ?? ''),

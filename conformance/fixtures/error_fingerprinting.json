@@ -1,4 +1,5 @@
 {
+  "profile": "observability",
   "description": "Error fingerprinting and deduplication for ErrorHistory (docs/features/error-history.md#error-fingerprinting). Fingerprint = lowercase hex SHA-256(error_code + ':' + module_id + ':' + normalize_message(message)), UTF-8. normalize_message replaces, in this order, UUIDs with <UUID>, ISO 8601 dates and timestamps with <TIMESTAMP> and integers of four or more digits with <ID>, then trims and lowercases. The call site is not an input: stack frames differ between Python, V8 and Rust, so including one would give the same error a different fingerprint in each SDK. Two errors with the same fingerprint MUST collapse into a single ErrorEntry (count incremented, last_seen_at updated). Different error_code values, or different module_id values, MUST produce distinct fingerprints.",
   "driver_contract": {
     "module_id": "Each error's `caller_id` is the `module_id` argument of ErrorHistory.record — the module whose call failed, which is what the error-history middleware passes. No other value (a stack frame, a caller) is part of the fingerprint."

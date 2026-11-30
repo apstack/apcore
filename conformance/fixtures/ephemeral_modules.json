@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "The ephemeral.* namespace contract (PROTOCOL_SPEC 2.5.1, decision D-148). Each registration and unregistration of an ephemeral module produces EXACTLY ONE apcore.registry.module_registered / module_unregistered event on the client's event emitter under the standard bootstrap, whose payload carries `caller_id`, `identity` (a redacted snapshot, or null) and `namespace_class: \"ephemeral\"`; the bare ID `ephemeral` is in the namespace; the privileged registration path and filesystem discovery reject an ephemeral ID with INVALID_MODULE_ID. Measured before D-148: apcore-python delivered no event under the standard bootstrap (nothing wired the registry's emitter) and omitted `namespace_class`; apcore-typescript emitted two events for the bare ID; apcore-rust had no context on register(), so `caller_id` was always \"@external\" and `identity` was missing, and it rejected with GENERAL_INVALID_INPUT.",
   "spec_sections": [
     "PROTOCOL_SPEC 2.5.1",

@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "Trusted delegation attenuates explicit scope and binds ACL access to the current actor and root subject.",
   "driver_contract": "Restore input.identity inside a native Context, then check the root subject and active depth. Where rules are supplied, evaluate an external caller targeting delegation.target using those rules and the supplied or default deny effect.",
   "test_cases": [

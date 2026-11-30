@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "TraceContext W3C alignment (Issue #35): tracestate ordered propagation with 32-entry cap and malformed-entry tolerance, case-insensitive header lookup, dynamic trace_flags honoring on extract→inject roundtrip, and optional `parent_id` override on inject() validated against ^[0-9a-f]{16}$. See docs/features/observability.md §W3C Alignment Rules.",
   "test_cases": [
     {

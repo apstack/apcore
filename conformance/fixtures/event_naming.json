@@ -1,4 +1,5 @@
 {
+  "profile": "events",
   "description": "Event-name canonicalization (Issue #36 / D-34). Verifies framework events are emitted with the canonical apcore.<subsystem>.<event> form, that legacy names are dual-emitted with deprecated:true during the v0.21.x cycle, that glob subscriptions match canonical names, and that health-threshold events use the apcore.health.* subsystem.",
   "test_cases": [
     {

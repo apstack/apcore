@@ -345,7 +345,17 @@ fn audit_identity(identity: &crate::Identity) -> serde_json::Value {
     }
     if let Some(fields) = snapshot.as_object_mut() {
         for (key, value) in identity.attrs() {
-            if !matches!(key.as_str(), "id" | "type" | "roles") {
+            if !matches!(
+                key.as_str(),
+                "id" | "type"
+                    | "roles"
+                    | "actor_id"
+                    | "subject_id"
+                    | "delegation_depth"
+                    | "issuer"
+                    | "scopes"
+                    | "on_behalf_of"
+            ) {
                 fields.insert(key.clone(), redact_identity_attr(key, value));
             }
         }
@@ -416,6 +426,44 @@ mod identity_audit_tests {
     use super::augment_with_context_identity;
     use crate::context::{Context, Identity};
     use serde_json::{json, Value};
+    use std::collections::HashMap;
+
+    #[test]
+    fn atlas_audit_identity_attrs_cannot_supply_authority_fields() {
+        let root = Identity::new(
+            "subject".into(),
+            "user".into(),
+            vec![],
+            [
+                ("issuer".into(), json!("untrusted-issuer")),
+                ("scopes".into(), json!(["untrusted-scope"])),
+                ("on_behalf_of".into(), json!({"id": "untrusted-parent"})),
+                ("actor_id".into(), json!("untrusted-actor")),
+                ("subject_id".into(), json!("untrusted-subject")),
+                ("delegation_depth".into(), json!(7)),
+                ("department".into(), json!("support")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let event = augment_with_context_identity(json!({}), &Context::<Value>::new(root.clone()));
+        assert_eq!(
+            event["identity"],
+            json!({"id":"subject", "type":"user", "department":"support"})
+        );
+
+        let actor = Identity::new("agent".into(), "agent".into(), vec![], HashMap::new());
+        let delegated = root
+            .with_authority(Some(vec!["read".into()]), None)
+            .unwrap()
+            .delegate(actor, vec!["read".into()])
+            .unwrap();
+        let event = augment_with_context_identity(json!({}), &Context::<Value>::new(delegated));
+        assert_eq!(
+            event["identity"]["on_behalf_of"],
+            json!({"id":"subject", "type":"user", "department":"support", "scopes":["read"]})
+        );
+    }
 
     #[test]
     fn scoped_audit_redacts_nested_attributes_at_every_hop() {

@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "ACL-aware discovery uses the normal trusted caller frame, proves visibility without call arguments, and withholds non-public or unauthorized definitions without audit or execution effects.",
   "driver_contract": {
     "modules": [

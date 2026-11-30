@@ -1,4 +1,5 @@
 {
+  "profile": "core",
   "description": "ACL rule evaluation (first-match-wins, spec §6)",
   "test_cases": [
     {
