@@ -127,9 +127,20 @@ async def test_native_artifact_assertions_follow_pydantic_field_resolution() -> 
             assert await core.call_async("artifact.aliases", good) == {"ref": _GOOD}
         # Pydantic gives the selected alias precedence over the field name.
         assert validator.validate({"payloads": [{"wireRef": _GOOD, "reference": _BAD}]}, Request).valid
-        # Native Pydantic validation may fail first. Instance keys must remain private.
-        bad = {"payloads": [{"reference": {"sensitive-location": object()}}]}
-        assert "sensitive-location" not in repr(validator.validate(bad, Request))
+        # Native Pydantic validation may fail first. Instance data must remain private.
+        bad = {"payloads": [{"reference": ["private-native-value"]}]}
+        result = validator.validate(bad, Request)
+        assert not result.valid
+        assert [error.constraint for error in result.errors] == ["x-artifact-ref"]
+        for validate in (validator.validate_input, validator.validate_output):
+            with pytest.raises(SchemaValidationError) as error:
+                validate(bad, Request)
+            assert error.value.details["errors"][0]["keyword"] == "x-artifact-ref"
+            assert "private-native-value" not in repr(error.value.details)
+        with pytest.raises(SchemaValidationError, match="Input validation failed") as error:
+            await core.call_async("artifact.aliases", bad)
+        assert error.value.details["errors"][0]["keyword"] == "x-artifact-ref"
+        assert "private-native-value" not in repr(error.value.details)
     finally:
         await core.shutdown()
 

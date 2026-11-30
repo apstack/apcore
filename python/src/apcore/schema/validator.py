@@ -273,7 +273,7 @@ def _native_artifact_failure() -> SchemaValidationResult:
         errors=[
             SchemaValidationErrorDetail(
                 path="",
-                keyword="x-artifact-ref",
+                constraint="x-artifact-ref",
                 message="Value does not satisfy the artifact-enabled schema",
             )
         ],
