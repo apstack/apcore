@@ -51,7 +51,7 @@ With the defaults this gives three states (§6.6.3):
 
 A registry holding only the read modules has no write surface.
 
-The control modules declare `requires_approval: true`, so the approval gate applies to them. Approval, like ACL, is inactive by absence ([§6.6.3.1](../spec/protocol-spec.md#6631-layers-2-and-3-are-inactive-by-absence)): with no `ApprovalHandler` the gate is skipped with a warning unless `ExecutionPolicy(strict=true)` is set, and a missing ACL file attaches no ACL. To see what actually gates a registry, read [`executor.governance_state()`](./core-executor.md#governance-state-api) (§6.6.5).
+The control modules declare `requires_approval: true`, so the approval gate applies to them. A missing ACL file attaches no ACL, whereas the default approval gate fails closed ([§6.6.3.1](../spec/protocol-spec.md#6631-layers-2-and-3-are-inactive-by-absence)): with no `ApprovalHandler`, approval-required calls are rejected with `APPROVAL_DENIED` unless an explicit `ExecutionPolicy(strict=false)` opts out. To see what actually gates a registry, read [`executor.governance_state()`](./core-executor.md#governance-state-api) (§6.6.5).
 
 ## system.health.summary
 
@@ -70,7 +70,7 @@ Aggregated health overview of all registered modules.
 
 ```json
 {
-  "project": { "name": "my-project" },
+  "project": { "name": "my-project", "version": "1.0.0" },
   "summary": {
     "total_modules": 12,
     "healthy": 10,

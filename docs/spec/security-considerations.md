@@ -93,7 +93,7 @@ apcore is a governed runtime, not a sandbox. The host process trusts every loade
 3. Verify the scope and consume the credential in one atomic operation on success.
 4. Use an independent `audit_id` to correlate decisions. Record `approved_by` when the approver is known.
 
-**No handler, no gate.** With no `ApprovalHandler` configured, Step 5 is skipped with a warning and a module that requires approval executes anyway. `ExecutionPolicy(strict = true)` makes the gate fail closed instead ([§7.9.4](./protocol-spec.md#794-fail-loud-not-silent-security-principle)).
+**Fail-closed by default when no handler is configured.** With no `ApprovalHandler` configured, the default strict policy (`strict = true`) rejects any approval-required call with `APPROVAL_DENIED`, and `gate_destructive = true` gates destructive modules by default ([§7.9.4](./protocol-spec.md#794-fail-loud-not-silent-security-principle)). Only an explicit `ExecutionPolicy(strict = false)` skips Step 5 with a warning.
 
 **Residual risk.** The handler's backing store must enforce the scope and single-use transition across the processes that share it.
 

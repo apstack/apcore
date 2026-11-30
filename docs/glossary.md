@@ -18,7 +18,7 @@ A single-page reference for terminology used across the apcore protocol, the thr
 
 **APCore Client** — The user-facing client SDK class (`APCore` in all three SDKs) that wires together a `Registry`, `Executor`, optional `ACL`, optional `ApprovalHandler`, middleware, and config. Decorator binding (`@client.module`) and `client.call()` / `client.stream()` / `client.validate()` are exposed here.
 
-**Approval Gate** — Pipeline Step 5. Invokes the configured `ApprovalHandler` when approval is required — by the module's `requires_approval` annotation, its registry metadata, a matching ACL rule with `approval: required`, or an `ExecutionPolicy` that gates destructive modules. With no handler configured the gate is skipped with a warning, unless `ExecutionPolicy(strict=true)` makes it fail closed. See [protocol-spec §7](./spec/protocol-spec.md#7-approval-system).
+**Approval Gate** — Pipeline Step 5. Invokes the configured `ApprovalHandler` when approval is required — by the module's `requires_approval` annotation, its registry metadata, a matching ACL rule with `approval: required`, or the default `ExecutionPolicy` that gates destructive modules. With no handler configured the gate fails closed (`APPROVAL_DENIED`) by default, unless an explicit `ExecutionPolicy(strict=false)` opts out. See [protocol-spec §7](./spec/protocol-spec.md#7-approval-system).
 
 **ApprovalHandler** — Pluggable interface that the executor calls to obtain an `ApprovalResult` (`approved` / `rejected` / `timeout` / `pending`). A handler either decides immediately (block until decided) or returns `pending`; the caller then resumes by retrying with `_approval_token` in the inputs. See [Approval System](./features/approval-system.md).
 

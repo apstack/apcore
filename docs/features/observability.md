@@ -32,7 +32,7 @@ Only the keys below touch observability. The authoritative per-key status is `co
 | `sys_modules.events.thresholds.error_rate` · `latency_p99_ms` | live | Alert thresholds of `PlatformNotifyMiddleware` ([Metrics and Usage](./metrics-and-usage.md#threshold-alerts)) |
 | `observability.metrics.enabled` · `observability.metrics.exporter` | **inert** | Read by nothing; deprecated ([§9.2.4](../spec/protocol-spec.md#924-deprecated-configuration-keys)). Metrics come from a `MetricsCollector` you construct. |
 | `logging.level` · `logging.format` | **inert** | Withdrawn ([§9.2.4](../spec/protocol-spec.md#924-deprecated-configuration-keys)). Pass level and format to `ContextLogger` directly. |
-| `sys_modules.usage.retention_hours` · `sys_modules.usage.bucketing_strategy` | **inert** | Read by nothing. Retention is a `UsageCollector` constructor argument. |
+| `sys_modules.usage.retention_hours` · `sys_modules.usage.bucketing_strategy` | live | Configures retention hours and hourly bucketing on the system-modules `UsageCollector` ([Metrics and Usage](./metrics-and-usage.md#usage-collector)). |
 
 Keys that do not exist and are often guessed: a top-level `tracing:` block, `observability.prometheus.*`, `observability.health.*`, `observability.redaction.*`, `obs.otel.*`.
 

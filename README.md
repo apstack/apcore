@@ -114,7 +114,7 @@ The [Getting Started guide](https://apcore.aiperceivable.com/getting-started/) c
 
 ## What the Runtime Enforces
 
-ACL checks require an attached ACL and an active `acl_check` step. The default client attaches no ACL when the ACL file is absent. Without an `ApprovalHandler`, the active approval gate warns and allows an approval-required call to continue by default. A strict execution policy makes that gate reject the call. See the [security setup guide](./docs/spec/security-considerations.md#2-detailed-threats-and-mitigations).
+ACL checks require an attached ACL and an active `acl_check` step. The default client attaches no ACL when the ACL file is absent. The active approval gate fails closed by default: it rejects an approval-required call with `APPROVAL_DENIED` when no `ApprovalHandler` is configured, and requires approval for `destructive` modules unless an explicit `ExecutionPolicy` disables `strict` or `gate_destructive`. See the [security setup guide](./docs/spec/security-considerations.md#2-detailed-threats-and-mitigations).
 
 | Concern | Mechanism | Reference |
 |---|---|---|

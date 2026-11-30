@@ -120,7 +120,7 @@ tests at `tests/test_async_task.rs` and `tests/test_extensions.rs`.
 ## Documentation
 
 For full documentation, including Quick Start guides for Python and Rust, visit:
-**[https://aiperceivable.github.io/apcore/getting-started/](https://aiperceivable.github.io/apcore/getting-started/)**
+**[https://apcore.aiperceivable.com/getting-started/](https://apcore.aiperceivable.com/getting-started/)**
 
 ## Requirements
 
@@ -158,7 +158,6 @@ cargo add tokio --features macros,rt-multi-thread
 cargo add serde_json async-trait
 ```
 
-For a prerelease, select its exact version on [crates.io](https://crates.io/crates/apcore).
 Enable `full` on the `apcore` dependency when the application uses all of the
 optional integrations.
 
@@ -414,10 +413,10 @@ fn configure(registry: Arc<Registry>) -> Result<Executor, apcore::errors::Module
             .with_requires_approval(false)
             .with_reason("read-only balance lookup"),
     ])
-    // Also gate anything annotated `destructive: true`, even without a rule.
+    // Defaults to true: gates anything annotated `destructive: true`.
     .with_gate_destructive(true)
-    // Fail CLOSED when approval is required but no ApprovalHandler is
-    // configured, instead of warning and proceeding.
+    // Defaults to true: fails CLOSED when approval is required and no
+    // ApprovalHandler is configured. Set `false` to opt out during migration.
     .with_strict(true);
 
     executor.set_policy(Some(policy));
@@ -727,8 +726,6 @@ handles. A deadline continues to return `MODULE_TIMEOUT` immediately, while
 successful active-task cancellation joins its owned background work, and
 `AsyncTaskManager::shutdown` drains remaining local work. Cancelling an already
 terminal task still returns `false` without interrupting its late cleanup.
-These execution-draining APIs are unreleased additions
-after version 0.32.2.
 
 `CancelToken` is a cloneable, shared cancellation signal. Modules poll `token.is_cancelled()` between steps to stop early.
 
@@ -869,7 +866,7 @@ Apache-2.0
 
 ## Links
 
-- **Documentation**: [https://aiperceivable.github.io/apcore/](https://aiperceivable.github.io/apcore/)
+- **Documentation**: [https://apcore.aiperceivable.com/](https://apcore.aiperceivable.com/)
 - **Website**: [aiperceivable.com](https://aiperceivable.com)
 - **GitHub**: [Rust SDK source](https://github.com/aiperceivable/apcore/tree/main/rust)
 - **crates.io**: [apcore](https://crates.io/crates/apcore)

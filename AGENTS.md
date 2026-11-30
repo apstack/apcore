@@ -140,7 +140,7 @@ Use standardized terms consistently:
 ### ACL & Security
 - Do NOT change `default_effect` from `deny` to `allow` without a prominent warning
 - Do NOT show ACL file examples that skip the `audit:` block — the ACL file is the one audit configuration home (spec §6.3.2); `acl.audit.*` and `acl.default_effect` in `apcore.yaml` are deprecated and do nothing
-- Do NOT show a config key as working without checking `conformance/config_key_consumers.json` — 16 declared keys are inert
+- Do NOT show a config key as working without checking `conformance/config_key_consumers.json` — 13 declared keys are inert
 - Do NOT bypass `requires_approval` enforcement at the Executor level
 
 ### Architecture

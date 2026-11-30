@@ -25,7 +25,7 @@ apcore is an AI-Perceivable module standard that makes every interface naturally
 - **Access control (ACL)** — Pattern-based rules with identity types, roles, and call-depth conditions
 - **Approval system** — Pluggable approval gate in the executor pipeline with sync and async (polling) flows, built-in handlers, and tracing integration
 - **Middleware** — Onion-model middleware with before/after/onError hooks and error recovery; built-in `CircuitBreakerMiddleware` (CLOSED/OPEN/HALF_OPEN); tracing is provided by the observability `TracingMiddleware`
-- **Observability** — Tracing (spans + `BatchSpanProcessor` + exporters), metrics (counters + histograms + Prometheus export with `/metrics`/`/healthz`/`/readyz`), structured logging with `RedactionConfig`
+- **Observability** — Tracing (spans + `BatchSpanProcessor` + exporters), metrics (counters + histograms + Prometheus text rendering via `renderPrometheusMetrics`; HTTP `/metrics`/`/healthz`/`/readyz` serving lives in `apcore-toolkit`), structured logging with `RedactionConfig`
 - **System modules** — Built-in `system.*` modules for AI bidirectional introspection: health, manifest, usage, and runtime control (`update_config`, `reload_module`, `toggle_feature`). Audit trail via `AuditStore`, config persistence via `overridesPath`, usage metrics in Prometheus, bulk reload via `path_filter` glob
 - **Event system** — `EventEmitter` with subscriber-level `CircuitBreakerWrapper`, built-in `FileSubscriber`, `StdoutSubscriber`, `FilterSubscriber`, and pluggable custom types
 - **Async tasks** — `AsyncTaskManager` with injectable `TaskStore` (bring your own Redis/Postgres backend), `RetryConfig` with exponential backoff, and opt-in background reaper
@@ -38,7 +38,7 @@ See the [TypeScript changelog](./CHANGELOG.md) for release history.
 ## Documentation
 
 For full documentation, including Quick Start guides and API reference, visit:
-**[https://aiperceivable.github.io/apcore/getting-started/](https://aiperceivable.github.io/apcore/getting-started/)**
+**[https://apcore.aiperceivable.com/getting-started/](https://apcore.aiperceivable.com/getting-started/)**
 
 ## Requirements
 
@@ -341,47 +341,28 @@ myPlugin:
 
 ### Configuration keys that do nothing
 
-Ten declared keys reach no consumer in any SDK. They parse, they validate, they pass strict
-mode — and setting them has **no effect**. They are deprecated as of spec v1.39.0 and are
-removed no earlier than v2.0; loading a configuration that declares one of them now warns and
-names it.
+Several deprecated keys remain accepted in `apcore.yaml` for compatibility (see `conformance/config_key_consumers.json` for the authoritative list) and emit deprecation warnings without taking effect:
 
 ```yaml
-# None of the following does anything today. Shown so you can recognise it.
+# None of the following keys in apcore.yaml has any effect.
 logging:
   level: "info"              # inert — configure your host application's logger
   format: "json"             # inert
 
 observability:
-  tracing:
-    enabled: true            # inert — construct and install TracingMiddleware yourself
-    sampling_rate: 0.1       # inert, and the sharpest case: sampling is decided by
-                             # `new TracingMiddleware(exporter, samplingRate,
-                             # samplingStrategy)`, constructor arguments no configuration
-                             # key feeds, defaulting to 1.0 / 'full'. Ask for 10% here
-                             # and you still get 100%.
-    exporter: "stdout"       # inert — an exporter is an object, not a name
   metrics:
-    enabled: true            # inert
-    exporter: "prometheus"   # inert
+    enabled: true            # inert — construct MetricsCollector / MetricsMiddleware directly
+    exporter: "prometheus"   # inert — use renderPrometheusMetrics + apcore-toolkit createPrometheusServer
 
 acl:
+  default_effect: "deny"     # inert in apcore.yaml — declare default_effect in the ACL YAML file
   audit:
-    enabled: true            # inert — pass an audit logger to the ACL constructor
-    include_denied: true     # inert
-    log_level: "info"        # inert
+    enabled: true            # inert in apcore.yaml — configure audit in the ACL YAML file (spec §6.3.2)
+    include_denied: true     # inert in apcore.yaml
+    log_level: "info"        # inert in apcore.yaml
 ```
 
-The same three audit settings are *also* accepted as an `audit:` block at the root of an ACL
-YAML file, and are equally inert there — no SDK has ever read it. Loading such a file now warns
-too. Only the `audit:` block is called out: every other unrecognised root key in an ACL file is
-still ignored in silence, exactly as before.
-
-Observability and audit logging **do** work — they are wired programmatically, with
-`TracingMiddleware` and the
-`ACL` constructor's audit logger. Tracking:
-[apcore#118](https://github.com/aiperceivable/apcore/issues/118), PROTOCOL_SPEC
-§9.2.4 / §9.2.4.1.
+Tracing (`observability.tracing.*` — `enabled`, `strategy`, `sampling_rate`, `exporter`, `otlp_endpoint`) **is** live from `apcore.yaml` (PROTOCOL_SPEC §10.1.1), and ACL audit configuration **is** live in the `audit:` block of the ACL YAML file (PROTOCOL_SPEC §6.3.2). See [PROTOCOL_SPEC §9.2.4](https://apcore.aiperceivable.com/spec/protocol-spec/#924-deprecated-configuration-keys).
 
 There is a second, opposite trap. These keys are **not declared anywhere and read by nothing**,
 so a configuration carrying them is *rejected* under `_config.strict: true` rather than merely
@@ -500,10 +481,10 @@ const policy = new ExecutionPolicy(
     new PolicyRule('orders.read_*', { requiresApproval: false }),
   ],
   {
-    // Any module annotated destructive: true also needs approval.
+    // Defaults to true: any module annotated destructive: true needs approval.
     gateDestructive: true,
-    // A module that needs approval but has no ApprovalHandler fails CLOSED
-    // (ApprovalDeniedError) instead of silently executing.
+    // Defaults to true: fails CLOSED (ApprovalDeniedError) when approval is
+    // required and no ApprovalHandler is configured. Set false to opt out.
     strict: true,
   },
 );
@@ -802,7 +783,7 @@ npm run build
 
 ## Links
 
-- **Documentation:** [https://aiperceivable.github.io/apcore/getting-started/](https://aiperceivable.github.io/apcore/getting-started/)
+- **Documentation:** [https://apcore.aiperceivable.com/getting-started/](https://apcore.aiperceivable.com/getting-started/)
 - **Specification:** [https://github.com/aiperceivable/apcore](https://github.com/aiperceivable/apcore)
 - **GitHub:** [TypeScript SDK source](https://github.com/aiperceivable/apcore/tree/main/typescript)
 - **npm:** [https://www.npmjs.com/package/apcore-js](https://www.npmjs.com/package/apcore-js)

@@ -25,15 +25,15 @@
 - **Observability** -- Tracing (spans), metrics collection, and structured context logging
 - **Async support** -- Seamless sync and async module execution
 - **Safety guards** -- Call depth limits, circular call detection, frequency throttling
-- **Approval system** -- Pluggable approval gate (Step 5) with sync/async handlers, Phase B resume, and audit events; execution-time `ExecutionPolicy` overrides (#76) can force/exempt approval on already-registered modules, gate `destructive` ops, and fail closed under `strict`
-- **Extension points** -- Unified extension management for discoverers, middleware, ACL, approval handlers, span exporters, and module validators
+- **Approval system** -- Pluggable approval gate (Step 5) with sync/async handlers, scoped Phase B resume, and audit events; fails closed by default (`strict=True`, `gate_destructive=True`) with execution-time `ExecutionPolicy` overrides (#76)
+- **Extension points** -- Unified extension management for discoverers, middleware, ACL, approval handlers, policy evaluators, capability search providers, span exporters, and module validators
 - **Async task management** -- Background module execution with status tracking, cancellation, and concurrency limiting
 - **Behavioral annotations** -- Declare module traits (readonly, destructive, idempotent, cacheable, paginated, streaming) for AI-aware orchestration
 - **W3C Trace Context** -- traceparent header injection/extraction for distributed tracing interop
 - **Circuit breakers** -- `CircuitBreakerMiddleware` for per-`(module_id, caller_id)` OPEN/CLOSED/HALF_OPEN protection; `CircuitBreakerWrapper` (`from apcore.events.circuit_breaker import CircuitBreakerWrapper`) for per-subscriber event delivery resilience
 - **Multi-class module discovery** -- Opt-in `@multi_class` decorator (`from apcore.registry.multi_class import multi_class`) for multiple Module classes per file with snake_case ID derivation (PROTOCOL_SPEC §2.1.1)
-- **Pluggable stores** -- `TaskStore` for async task persistence; `ObservabilityStore` for error/metric backends; `AuditStore` for control-module audit trails
-- **Prometheus / K8s integration** -- `PrometheusExporter` (`from apcore.observability import PrometheusExporter`) with `/metrics`, `/healthz`, `/readyz` endpoints; `UsageCollector` and `MetricsCollector` emit standard Prometheus gauge/counter metrics
+- **Pluggable stores** -- `TaskStore` for async task persistence; `ObservabilityStore` for error/metric backends; `AuditStore` for control-module audit trails; `ArtifactStore` for bounded host-owned artifact reads
+- **Prometheus text rendering** -- `render_prometheus_metrics` (`from apcore.observability import render_prometheus_metrics`) renders `MetricsCollector` and `UsageCollector` data in Prometheus exposition format (HTTP serving lives in `apcore-toolkit`)
 
 ## API Overview
 
@@ -77,7 +77,7 @@
 |-------|-------------|
 | `SchemaLoader` | Load schemas from YAML or native types |
 | `SchemaValidator` | Validate data against schemas |
-| `SchemaExporter` | Export schemas for MCP, OpenAI, Anthropic, generic |
+| `SchemaExporter` | Generic JSON Schema export and strict conversion (`export_generic`, `to_strict_schema`); provider-specific projections (MCP, OpenAI, Anthropic) live in Surfaces |
 | `RefResolver` | Resolve `$ref` references in JSON Schema |
 
 **Observability**
@@ -95,14 +95,14 @@
 | `InMemoryExporter` | Span exporter that stores spans in memory |
 | `StdoutExporter` | Span exporter that writes spans to stdout |
 | `OTLPExporter` | Span exporter using OpenTelemetry Protocol |
-| `PrometheusExporter` | HTTP server for `/metrics`, `/healthz`, `/readyz` endpoints (`from apcore.observability import PrometheusExporter`) |
+| `render_prometheus_metrics` | Renders Prometheus exposition text from `MetricsCollector` and optional `UsageCollector` (`from apcore.observability import render_prometheus_metrics`); use `apcore-toolkit` `create_prometheus_server` for HTTP serving |
 
 **Events & Extensions**
 
 | Class | Description |
 |-------|-------------|
 | `EventEmitter` | Event system -- subscribe, emit, flush |
-| `WebhookSubscriber` / `A2ASubscriber` | Built-in event subscribers |
+| `WebhookSubscriber` | Built-in webhook event subscriber (A2A event delivery lives in `apcore-a2a`) |
 | `ExtensionManager` | Unified extension point management |
 | `AsyncTaskManager` | Background module execution with pluggable `TaskStore`, retry, and reaper |
 | `TaskStore` / `InMemoryTaskStore` | Pluggable async task persistence backend |
@@ -235,18 +235,35 @@ Canonical event type names use dot-namespaced identifiers. `apcore.*` is reserve
 
 ## Documentation
 
-For full documentation, including Quick Start guides for both Python and TypeScript, visit:
-**[https://aiperceivable.github.io/apcore/getting-started/](https://aiperceivable.github.io/apcore/getting-started/)**
+For full documentation, including Quick Start guides and runtime profiles, visit:
+**[https://apcore.aiperceivable.com/getting-started/](https://apcore.aiperceivable.com/getting-started/)**
 
 ## Requirements
 
 - Python >= 3.11
 
-## Installation
+## Installation and Runtime Profiles
+
+Install the base package for the in-memory Core profile:
 
 ```bash
 pip install apcore
 ```
+
+Install `apcore[all]` for the full host assembly (`apcore.full`), or select individual extras (`config`, `discovery`, `observability`, `events`):
+
+```bash
+pip install "apcore[all]"
+```
+
+```python
+from apcore.full import APCore, Config
+
+client = APCore(config=Config.load("apcore.yaml"))
+client.discover()
+```
+
+The default approval gate rejects approval-required calls when no `ApprovalHandler` is configured and requires approval for `destructive` modules by default. See the [Runtime Profiles guide](https://apcore.aiperceivable.com/guides/runtime-profiles/).
 
 ### Development
 
@@ -339,7 +356,7 @@ result = client.call("weather", {"city": "Tokyo"})
 # {"temp": 22.5}
 ```
 
-> **Note:** Dict schemas skip Pydantic input validation. Use Pydantic models when you need automatic type coercion and validation, or validate inside `execute()`.
+> **Note:** Dict schemas are strictly validated against JSON Schema Draft 2020-12 at the module boundary with the same `SCHEMA_VALIDATION_ERROR` wire contract as Pydantic models. Use Pydantic models when you want typed Python model ergonomics.
 
 ### Add middleware
 

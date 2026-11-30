@@ -128,6 +128,7 @@ nav:
       - Framework Internals:
           - Registry System: features/registry-system.md
           - Schema System: features/schema-system.md
+          - Artifact References: features/artifact-references.md
           - Config Bus: features/config-bus.md
           - Extension Points: features/extension-system.md
           - Middleware System: features/middleware-system.md

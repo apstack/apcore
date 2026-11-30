@@ -357,12 +357,13 @@ For full control, you can manage Registry and Executor separately:
 === "Rust"
 
     ```rust
-    use apcore::{Registry, Executor};
+    use apcore::{Config, Executor, Registry};
+    use serde_json::json;
 
-    let mut registry = Registry::new("./extensions");
-    registry.discover().await?;
-
-    let executor = Executor::new(registry);
+    // Enable the `discovery` Cargo feature to scan an extensions directory,
+    // or register modules directly on `Registry::new()`.
+    let registry = Registry::new();
+    let executor = Executor::new(registry, Config::default());
     let result = executor.call("math.add", json!({"a": 10, "b": 5}), None, None).await?;
     ```
 

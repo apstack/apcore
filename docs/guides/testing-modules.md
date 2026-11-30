@@ -868,7 +868,7 @@ A middleware `on_error()` that returns a value turns the failure into a result i
 
 ## 8. Testing approval-gated modules
 
-A module that declares `requires_approval` stops at the approval gate (pipeline step 5) until an `ApprovalHandler` approves it. Test both outcomes with the built-in handlers: `AlwaysDenyHandler` and `AutoApproveHandler`. Set a handler in every such test — with none configured, the gate is skipped with a warning and the module runs.
+A module that declares `requires_approval` stops at the approval gate (pipeline step 5) until an `ApprovalHandler` approves it. Test both outcomes with the built-in handlers: `AlwaysDenyHandler` and `AutoApproveHandler`. Set a handler in every such test — with none configured, the default strict gate rejects the call with `APPROVAL_DENIED`.
 
 The gate also fires when an ACL rule says `approval: required` or an `ExecutionPolicy` gates the module; see [Approval System](../features/approval-system.md).
 

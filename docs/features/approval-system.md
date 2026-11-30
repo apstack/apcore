@@ -21,7 +21,7 @@ The Approval System is architecturally separate from the ACL System. ACL answers
 - Provide a pluggable `ApprovalHandler` protocol that SDK implementations can satisfy with custom logic.
 - Enforce the approval gate at Executor Step 5, after ACL (Step 4) and before Middleware Before Chain (Step 6).
 - Fire the gate when approval is required under the execution policy and ACL rules below.
-- When approval is needed but no `ApprovalHandler` is configured, skip the gate with a warning (once per module), or fail closed with `ApprovalDeniedError` when `ExecutionPolicy(strict=true)`.
+- When approval is needed but no `ApprovalHandler` is configured, fail closed by default with `ApprovalDeniedError`; an explicit `ExecutionPolicy(strict=false)` skips the gate with a warning (once per module).
 - Support synchronous approval flows (Phase A) where `request_approval()` resolves to a decision.
 - Optionally support asynchronous approval flows (Phase B) where a `pending` status is returned with an `approval_id`, and execution resumes when the client retries with an `_approval_token`.
 - Translate the handler's status into structured errors (`APPROVAL_DENIED`, `APPROVAL_TIMEOUT`, `APPROVAL_PENDING`).
@@ -35,7 +35,7 @@ The Approval System is architecturally separate from the ACL System. ACL answers
 1. Remove `_approval_token` from the inputs, on every path, so it never reaches input validation or the module. A non-string token raises `InvalidInputError` (`GENERAL_INVALID_INPUT`).
 2. Compute whether approval is needed from the module's declarations, the execution policy, and the ACL decision for the call. An `ExecutionPolicy` emits `apcore.policy.override` if it changed the effective `requires_approval` or `destructive` annotation. See [Execution Policy](#execution-policy) for the order of evaluation.
 3. If approval is not needed, continue to Step 6. (A module whose effective `destructive` is true but that nothing gates is logged as a warning, once per module.)
-4. If no `ApprovalHandler` is configured: with `ExecutionPolicy(strict=true)` raise `ApprovalDeniedError` (and emit `apcore.approval.decision` with status `rejected`); otherwise log a warning once per module and continue to Step 6.
+4. If no `ApprovalHandler` is configured: under the default strict policy (`strict=true`), raise `ApprovalDeniedError` (and emit `apcore.approval.decision` with status `rejected`); only an explicit `ExecutionPolicy(strict=false)` logs a warning once per module and continues to Step 6.
 5. Build an `ApprovalRequest` from the current call. For a fresh call, use `request_approval(request)`. For Phase B, use `check_approval_for_call(token, request)` or its TypeScript equivalent, `checkApprovalForCall`. The gate rejects a resume when this method is unavailable.
 6. Emit `apcore.approval.decision`, then act on `ApprovalResult.status`:
     - `approved` → continue to Step 6;

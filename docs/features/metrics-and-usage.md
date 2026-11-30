@@ -11,7 +11,7 @@ apcore has two collectors for call statistics:
 - **`MetricsCollector`** tracks Prometheus-style counters and histograms fed by `MetricsMiddleware`. The health modules and the Prometheus renderer read these metrics.
 - **`UsageCollector`** groups per-module call records in hourly buckets. The usage modules, the Prometheus renderer, and `PeriodicUsageExporter` read these records.
 
-Neither is configured from `apcore.yaml`: `observability.metrics.enabled` and `observability.metrics.exporter` are inert, and so are `sys_modules.usage.retention_hours` and `sys_modules.usage.bucketing_strategy` (see [Which config keys work](./observability.md#which-config-keys-work)). You construct the collectors and middlewares yourself, or let [system modules](./system-modules.md) create `UsageCollector`, `ErrorHistory` and their middlewares. `MetricsMiddleware` is never installed for you — add it when you want metrics.
+`observability.metrics.enabled` and `observability.metrics.exporter` are inert (see [Which config keys work](./observability.md#which-config-keys-work)), so `MetricsMiddleware` is never installed automatically — construct `MetricsCollector` and add `MetricsMiddleware` yourself. When [system modules](./system-modules.md) are enabled, they create `UsageCollector`, `ErrorHistory`, and their middlewares, and honor `sys_modules.usage.retention_hours` and `sys_modules.usage.bucketing_strategy` (`hourly`).
 
 ## MetricsCollector
 

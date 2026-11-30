@@ -48,6 +48,7 @@ One page per apcore subsystem: what it does, the contract the SDKs implement, an
 *Deep-level infrastructure, primarily for SDK implementers.*
 - [Registry System](./registry-system.md) — Discovery and module management.
 - [Schema System](./schema-system.md) — JSON Schema processing and validation.
+- [Artifact References](./artifact-references.md) — Opt-in opaque artifact metadata, schema assertions, and bounded host reads.
 - [Extension Points](./extension-system.md) — The pluggable architecture.
 - [Middleware System](./middleware-system.md) — The onion execution model.
 - [Multi-Module Discovery](./multi-module-discovery.md) — Multi-class file scanning.

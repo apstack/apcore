@@ -64,9 +64,9 @@ Every SDK ships an `InMemoryTaskStore` reference implementation. **Production ba
 
 A workflow runtime that wants persistent task tracking implements the five methods and passes the store to the manager — `AsyncTaskManager(executor, store=MyTaskStore())` in Python, `new AsyncTaskManager({ executor, store })` in TypeScript — without touching apcore internals.
 
-### 2.4 The six extension points
+### 2.4 Built-in extension points
 
-Via `ExtensionManager` ([protocol-spec §11.3](./protocol-spec.md#113-custom-extension-points)), apcore exposes six pluggable slots:
+Via `ExtensionManager` ([protocol-spec §11.3](./protocol-spec.md#113-custom-extension-points)), apcore exposes eight pluggable slots:
 
 | Extension point | Multi | Typical use by retry/replay layers |
 |---|---|---|
@@ -76,8 +76,10 @@ Via `ExtensionManager` ([protocol-spec §11.3](./protocol-spec.md#113-custom-ext
 | `span_exporter` | multi | Persist trace data for replay reconstruction |
 | `module_validator` | single | Custom module validation |
 | `approval_handler` | single | **Primary suspension point.** Persist approval state externally, gate on durable decisions |
+| `policy_evaluator` | single | Evaluate validated arguments at final policy (used by durable input recovery) |
+| `capability_search_provider` | single | Custom caller-scoped capability search over registered modules |
 
-A retry/replay layer typically integrates as a custom **middleware** plus a custom **approval_handler**, plus a custom **TaskStore** when persistent task state is needed. No spec change is required for any of this.
+A retry/replay layer typically integrates as a custom **middleware** plus a custom **approval_handler** (and optionally a `policy_evaluator` or custom **TaskStore** when persistent task state is needed). No spec change is required for any of this.
 
 ### 2.5 Module annotations relevant to retry safety
 
@@ -101,6 +103,16 @@ Annotations are **declarative metadata**. apcore does not make retry decisions f
 | no prefix | The application's own modules and entry point; `x-correlation-id` is the well-known key for an external correlation ID ([protocol-spec §5.7](./protocol-spec.md#57-context-parameter-specification)) |
 
 Strings, numbers, booleans, lists and JSON-serializable objects in `context.data` round-trip through `Context.serialize()` / `Context.deserialize()`. This makes it the place to carry idempotency keys, replay flags, attempt counters, deadlines, runtime correlation IDs and other non-normative per-call state. A downstream runtime keeps its own keys under `ext.<vendor>.`; apcore defines no dedup behaviour of its own.
+
+### 2.7 Opt-in durable input recovery
+
+When a host needs to pause before an effectful call to collect additional user input across process restarts — without checkpointing a running pipeline — the Core SDKs provide an opt-in helper surface (`InputRequiredError`, `InputResume`, `prepare_input_resume` / `prepareInputResume`, wire codes `INPUT_REQUIRED` and `INPUT_RESUME_UNAVAILABLE`):
+
+1. **Persist before signaling.** The host persists a closed JSON input record (`request_id`, `expires_at_ms`, `module_id`, `module_version`, `caller_id`, direct `owner` `{issuer, type, id}`, and canonical `arguments`) and returns `InputRequiredError(request_id, expires_at_ms)` (`INPUT_REQUIRED`, non-retryable). Business arguments, identities, and approval tokens are never exposed in this error.
+2. **Prepare a fresh call.** When the answer arrives, the host calls `prepare_input_resume(record, answer, identity, caller_id, now_ms)` (`prepareInputResume` in TypeScript) with a newly authenticated direct `Identity` and trusted UTC clock. Unknown, malformed, expired (`now_ms >= expires_at_ms`), or unauthorized records fail closed with `INPUT_RESUME_UNAVAILABLE`.
+3. **Bind at final policy.** The host starts a fresh ordinary Core call using `resume.arguments` and composes `resume.matches(policy_request, now_ms)` into its `PolicyEvaluator`. ACL, current approval policy, schema validation, and the host's own transactional expiry/dedup check all run on the live call.
+
+See the runnable multi-process SQLite example in `examples/python/durable-input/` and the shared conformance fixture `conformance/fixtures/durable_input.json`.
 
 ---
 

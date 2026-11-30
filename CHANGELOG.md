@@ -9,9 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.34.0]
+## [0.34.0] - 2026-11-30
 
-This release pairs the Core SDKs with the Protocol 2.0.0 draft revision 5.
+This release pairs the Core SDKs with the Protocol 2.0.0 draft revision 5
+and supersedes the `1.0.0-alpha.1` prerelease line.
 Install `apcore==0.34.0` for Python, `apcore-js@0.34.0` for TypeScript,
 or `apcore = "=0.34.0"` for Rust. Surface adapters continue on their
 own version lines.
@@ -25,6 +26,8 @@ pending records and scoped handlers.
 
 ### Added
 
+- Add the opt-in artifact reference contract (`ArtifactRef`, `ArtifactContent`, `ArtifactStore`, `read_artifact` / `readArtifact`, and `schemas/artifact-ref.schema.json`) with `x-artifact-ref`, `x-media-types`, and `x-max-bytes` JSON Schema Draft 2020-12 assertions across Python, TypeScript, and Rust.
+- Add opt-in host-owned durable input recovery (`InputRequiredError`, `InputResume`, `prepare_input_resume` / `prepareInputResume`, and wire codes `INPUT_REQUIRED` / `INPUT_RESUME_UNAVAILABLE`) binding persisted requests to current authentication, caller, module version, expiry, and canonical arguments.
 - Add governed typed Python module handles, TypeScript Standard Schema declarations, and optional Rust module macros and packs.
 - Provide explicit configuration, discovery, and full runtime assemblies. The default profile supports in-memory execution from installed Python, TypeScript, and Rust packages.
 - Add the pure TypeScript Prometheus text renderer and host-owned subscriber factories for configured event delivery.
@@ -41,13 +44,14 @@ pending records and scoped handlers.
 ### Fixed
 
 - Reuse one Python synchronous event loop per calling thread. Bound nested workers and retain in-flight execution until its worker completes after timeouts.
+- Harden native artifact schema validation across Python and TypeScript and align integral decimal/exponent expiry validation in durable input recovery across all three SDKs.
 
 ### Removed
 
 - Move Prometheus HTTP listening, A2A delivery, and provider-specific tool projections to Surfaces. Core retains text rendering, generic schema export, and strict schema conversion.
 - Remove the deprecated `reload_dependents` input. Use `path_filter` to select dependent modules.
 
-## [1.0.0-alpha.1]
+## [1.0.0-alpha.1] - Historical Prerelease (superseded by 0.34.0)
 
 This prerelease delivers the cross-repository governance and streaming fixes ahead of the microkernel package split. SDK installations use `1.0.0a1` for Python and `1.0.0-alpha.1` for TypeScript and Rust. The full package and configuration entry points remain available for adapter migration.
 

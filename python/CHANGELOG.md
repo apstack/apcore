@@ -7,10 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.34.0]
+## [0.34.0] - 2026-11-30
 
 ### Added
 
+- Add the opt-in artifact reference API (`ArtifactRef`, `ArtifactContent`, `ArtifactStore`, `read_artifact`) and Draft 2020-12 schema assertions (`x-artifact-ref`, `x-media-types`, `x-max-bytes`).
+- Add opt-in durable input recovery (`InputRequiredError`, `InputResume`, `prepare_input_resume`) with `INPUT_REQUIRED` and `INPUT_RESUME_UNAVAILABLE` wire codes.
 - Expose governed typed module handles and normalize typed inputs and results across calls and streams.
 - Share a `CallBudget` across a call tree. A running module can report progress and request input through callbacks on its `Context`.
 - Bind approval resumption, scoped discovery and schema lookup to the caller's authority.
@@ -21,7 +23,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The built-in approval gate rejects approval-required calls without a handler and gates destructive calls by default. Review the policy and persisted approvals before upgrading.
 - Reuse an event loop per synchronous calling thread and bound nested execution workers.
 
-## [1.0.0a1]
+### Fixed
+
+- Harden native artifact validation for Pydantic models and JSON Schema dicts, and align durable input expiry validation with integral JSON numbers.
+
+### Removed
+
+- Move the Prometheus HTTP listener, A2A event subscriber, and provider-specific schema projections to Surfaces. Core retains Prometheus text rendering (`render_prometheus_metrics`), generic schema export, and strict schema conversion.
+
+## [1.0.0a1] - Historical Prerelease (superseded by 0.34.0)
 
 ### Added
 

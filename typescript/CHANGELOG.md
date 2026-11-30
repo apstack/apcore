@@ -7,10 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.34.0]
+## [0.34.0] - 2026-11-30
 
 ### Added
 
+- Add the opt-in artifact reference API (`ArtifactRef`, `ArtifactContent`, `ArtifactStore`, `parseArtifactRef`, `readArtifact`) and Draft 2020-12 schema assertions (`x-artifact-ref`, `x-media-types`, `x-max-bytes`).
+- Add opt-in durable input recovery (`InputRequiredError`, `InputResume`, `prepareInputResume`) with `INPUT_REQUIRED` and `INPUT_RESUME_UNAVAILABLE` wire codes.
 - Add portable observability, explicit runtime profiles, and instance-owned Node discovery, lifecycle, and system module assembly.
 - Define typed governed modules from Standard Schema and share a `CallBudget` across a call tree. Running modules can report progress and request input through callbacks on their `Context`.
 - Bind approval resumption, scoped discovery and schema lookup to the caller's authority.
@@ -20,11 +22,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Use in-memory Core at the package root. Import `apcore-js/full` for the Node profile and `apcore-js/config` for YAML configuration.
 - Default approval and destructive execution policy to fail closed. Use explicit policy settings for opt-outs.
 
+### Fixed
+
+- Harden native TypeBox and JSON Schema artifact validation and align durable input expiry validation across SDKs.
+
 ### Removed
 
 - Move the Prometheus network listener to Toolkit, A2A event delivery to Surfaces, and provider schema projections to MCP. Core retains Prometheus text rendering and generic schema transformations.
 
-## [1.0.0-alpha.1]
+## [1.0.0-alpha.1] - Historical Prerelease (superseded by 0.34.0)
 
 ### Added
 
