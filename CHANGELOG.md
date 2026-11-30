@@ -9,11 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.0.0-beta.1]
+## [0.34.0]
 
-This prerelease pairs the Core SDKs with the Protocol 2.0.0 draft revision 5.
-Install `apcore==1.0.0b1` for Python, `apcore-js@1.0.0-beta.1` for TypeScript,
-or `apcore = "=1.0.0-beta.1"` for Rust. Surface adapters continue on their
+This release pairs the Core SDKs with the Protocol 2.0.0 draft revision 5.
+Install `apcore==0.34.0` for Python, `apcore-js@0.34.0` for TypeScript,
+or `apcore = "=0.34.0"` for Rust. Surface adapters continue on their
 own version lines.
 
 Applications that use YAML configuration, filesystem discovery, or managed
@@ -35,7 +35,7 @@ pending records and scoped handlers.
 
 ### Changed
 
-- **Protocol 2.0.0 draft for SDK 1.0.0.** The default Core Profile supports in-memory execution, with file-backed capabilities and host integrations supplied by explicit extension profiles. The built-in approval gate rejects calls that require approval when no handler is configured and requires approval for destructive modules by default. An explicit policy with `strict = false` and `gate_destructive = false` retains the earlier behavior during migration.
+- **Protocol 2.0.0 draft for SDK 0.34.0.** The default Core Profile supports in-memory execution, with file-backed capabilities and host integrations supplied by explicit extension profiles. The built-in approval gate rejects calls that require approval when no handler is configured and requires approval for destructive modules by default. An explicit policy with `strict = false` and `gate_destructive = false` retains the earlier behavior during migration.
 - Report the configured project version in the health summary and use the configured usage retention period.
 
 ### Fixed
