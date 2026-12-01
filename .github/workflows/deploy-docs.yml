@@ -4,9 +4,19 @@ on:
   push:
     branches:
       - main
+    paths: &docs-paths
+      - 'docs/**'
+      - 'llms.txt'
+      - 'mkdocs.yml'
+      - 'schemas/module-schema.schema.json'
+      - 'scripts/gen_llms_full.py'
+      - 'scripts/mkdocs_schemas.py'
+      - '.github/workflows/deploy-docs.yml'
   pull_request:
     branches:
       - main
+    paths: *docs-paths
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -37,12 +47,12 @@ jobs:
       - run: mkdocs build --strict
 
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
-        if: github.event_name == 'push'
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:
           path: site
 
   deploy:
-    if: github.event_name == 'push'
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
     permissions:

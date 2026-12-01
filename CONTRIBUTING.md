@@ -28,7 +28,9 @@ Clone this repository once. Each SDK has its own setup and test commands.
 
 Run the commands from the corresponding SDK directory. The test suites read the shared fixtures in `conformance/` at the repository root.
 
-The SDK workflows run the Python and Rust suites on their declared minimum versions as well as the primary versions. The TypeScript source suite uses the development Node toolchain, and the [distribution workflow](.github/workflows/packages.yml) installs the packed package on the minimum Node version. The distribution workflow extracts the marked Quick Start and governed-stream code blocks from the docs and runs them against all three installed SDKs. Update the code blocks directly when their public API calls change.
+Each SDK workflow runs for changes to its language directory or workflow file. Changes under `conformance/` or `schemas/` run all three SDK test suites. Python and Rust are tested on their declared minimum versions as well as the primary versions. The TypeScript suite uses the development Node toolchain.
+
+Each SDK has a distribution workflow that builds its package and runs the marked documentation examples against the installed package. The TypeScript distribution workflow uses the minimum supported Node version for the installed-package checks. Changes to the executable example pages or their extractor run all three distribution checks. You can also run all three manually via [Core distribution verification](.github/workflows/packages.yml). Update the marked examples directly when their public API calls change.
 
 ## Pull Request Process
 

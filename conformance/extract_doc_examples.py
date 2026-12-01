@@ -31,6 +31,7 @@ def main() -> None:
     parser.add_argument("destination", type=Path)
     args = parser.parse_args()
     ext = EXTENSIONS[args.language]
+    # Keep these source paths in sync with the three package-*.yml workflow filters.
     sources = (
         ("docs/getting-started.md", "quick-start", args.language, f"quick-start/example.{ext}"),
         (STREAM_GUIDE, "governed-stream", args.language, f"governed-stream/example.{ext}"),

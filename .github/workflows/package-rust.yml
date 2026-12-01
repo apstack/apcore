@@ -1,0 +1,112 @@
+name: Core distribution verification (rust)
+
+on:
+  pull_request:
+    paths: &package-paths
+      - 'rust/**'
+      - 'docs/getting-started.md'
+      - 'docs/features/streaming.md'
+      - 'docs/features/module-interface.md'
+      - 'docs/features/context-object.md'
+      - 'conformance/extract_doc_examples.py'
+      - '.github/workflows/package-rust.yml'
+  push:
+    branches: [main]
+    paths: *package-paths
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.86.0
+      - name: Package the macro and its SDK
+        shell: bash
+        run: |
+          # Package both workspace crates together to stage the macro in
+          # Cargo's temporary registry. Keep the published dependency and its
+          # checksum in the SDK archive's lockfile.
+          rustup toolchain install 1.100.0 --profile minimal
+          cargo +1.100.0 package --locked --all-features -p apcore -p apcore-macros
+          python3 - <<'PYTHON'
+          import hashlib
+          from pathlib import Path
+          import tarfile
+          import tomllib
+
+          sdk, = Path("target/package").glob("apcore-[0-9]*.crate")
+          macros, = Path("target/package").glob("apcore-macros-[0-9]*.crate")
+          with tarfile.open(sdk) as archive:
+              lockfile = archive.extractfile(f"{sdk.stem}/Cargo.lock")
+              assert lockfile is not None
+              lock = tomllib.loads(lockfile.read().decode("utf-8"))
+          macro, = (package for package in lock["package"] if package["name"] == "apcore-macros")
+          assert macro["source"] == "registry+https://github.com/rust-lang/crates.io-index"
+          assert macro["checksum"] == hashlib.sha256(macros.read_bytes()).hexdigest()
+          PYTHON
+      - name: Run downstream examples against the packaged crate
+        shell: bash
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+        run: |
+          sdk=( "$PWD"/target/package/apcore-[0-9]*.crate )
+          macro=( "$PWD"/target/package/apcore-macros-[0-9]*.crate )
+          temporary=$(mktemp -d)
+          cd "$temporary"
+          mkdir sdk macros
+          tar -xzf "${sdk[0]}" --strip-components=1 -C sdk
+          tar -xzf "${macro[0]}" --strip-components=1 -C macros
+          cp sdk/Cargo.lock Cargo.lock
+          python3 "$GITHUB_WORKSPACE/conformance/extract_doc_examples.py" rust "$temporary"
+          cat > Cargo.toml <<'EOF'
+          [package]
+          name = "apcore-doc-examples"
+          version = "0.0.0"
+          edition = "2021"
+          rust-version = "1.86"
+
+          [dependencies]
+          apcore = { path = "sdk", features = ["config", "events", "macros"] }
+          async-trait = "0.1.92"
+          futures-util = "0.3"
+          schemars = "0.8"
+          serde = { version = "1", features = ["derive"] }
+          serde_json = "1"
+          tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+          [patch.crates-io]
+          apcore-macros = { path = "macros" }
+
+          [[bin]]
+          name = "quick-start"
+          path = "quick-start/example.rs"
+
+          [[bin]]
+          name = "governed-stream"
+          path = "governed-stream/example.rs"
+
+          [[bin]]
+          name = "typed-module"
+          path = "typed-module/example.rs"
+
+          [[bin]]
+          name = "invocation-budget"
+          path = "invocation-budget/example.rs"
+          EOF
+          (cd quick-start && cargo run --quiet --manifest-path ../Cargo.toml --bin quick-start)
+          (cd governed-stream && cargo run --locked --quiet --manifest-path ../Cargo.toml --bin governed-stream)
+          (cd typed-module && cargo run --locked --quiet --manifest-path ../Cargo.toml --bin typed-module)
+          (cd invocation-budget && cargo run --locked --quiet --manifest-path ../Cargo.toml --bin invocation-budget)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: core-rust-distribution
+          path: rust/target/package/*.crate

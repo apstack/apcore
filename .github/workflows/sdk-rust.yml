@@ -5,9 +5,15 @@ permissions:
 
 on:
   push:
-    branches: ["main"]
+    branches: [main]
+    paths: &sdk-paths
+      - 'rust/**'
+      - 'conformance/**'
+      - 'schemas/**'
+      - '.github/workflows/sdk-rust.yml'
   pull_request:
-    branches: ["main"]
+    branches: [main]
+    paths: *sdk-paths
 
 jobs:
   test:

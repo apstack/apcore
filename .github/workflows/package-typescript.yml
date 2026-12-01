@@ -1,0 +1,73 @@
+name: Core distribution verification (typescript)
+
+on:
+  pull_request:
+    paths: &package-paths
+      - 'typescript/**'
+      - 'docs/getting-started.md'
+      - 'docs/features/streaming.md'
+      - 'docs/features/module-interface.md'
+      - 'docs/features/context-object.md'
+      - 'conformance/extract_doc_examples.py'
+      - '.github/workflows/package-typescript.yml'
+  push:
+    branches: [main]
+    paths: *package-paths
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  typescript:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: typescript
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: '10.30.1'
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Pack the distribution
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/dist-archives"
+          pnpm pack --pack-destination "$GITHUB_WORKSPACE/dist-archives"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20.0.0'
+      - name: Run installed package checks on the Node floor
+        shell: bash
+        run: |
+          temporary=$(mktemp -d)
+          archive=( "$GITHUB_WORKSPACE"/dist-archives/*.tgz )
+          cd "$temporary"
+          npm init -y
+          npm pkg set type=module
+          npm install --ignore-scripts "${archive[0]}" typescript@5.5.4 @types/node@20 zod@4
+          node --input-type=module -e 'import {APCore} from "apcore-js"; import "apcore-js/context-keys"; if (!APCore) throw new Error("APCore is missing");'
+          cat > verify-browser.mjs <<'EOF'
+          const url = await import.meta.resolve("apcore-js");
+          if (!url.endsWith("/dist/index.js")) throw new Error("browser entry did not resolve to the portable root");
+          const core = await import("apcore-js");
+          if (!core.APCore || "Config" in core) throw new Error("invalid Core Profile exports");
+          EOF
+          node --conditions=browser --experimental-import-meta-resolve verify-browser.mjs
+          node --input-type=module -e 'import {accessSync} from "node:fs"; for (const entry of ["index", "core", "full", "config-entry", "discovery", "events/entry", "context-keys"]) accessSync(`node_modules/apcore-js/dist/${entry}.d.ts`);'
+          node --input-type=module -e 'import {APCore} from "apcore-js/full"; import {Config} from "apcore-js/config"; import {createFilesystemDiscoveryPlugin} from "apcore-js/discovery"; if (!new APCore({config: new Config(), plugins: [createFilesystemDiscoveryPlugin()]}).registry) throw new Error("invalid full assembly");'
+          python3 "$GITHUB_WORKSPACE/conformance/extract_doc_examples.py" typescript "$temporary"
+          ./node_modules/.bin/tsc --strict --module NodeNext --target ES2022 --rootDir . --outDir compiled \
+            quick-start/example.ts governed-stream/example.ts typed-module/example.ts invocation-budget/example.ts
+          (cd quick-start && node ../compiled/quick-start/example.js)
+          (cd governed-stream && node ../compiled/governed-stream/example.js)
+          (cd typed-module && node ../compiled/typed-module/example.js)
+          (cd invocation-budget && node ../compiled/invocation-budget/example.js)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: core-npm-distribution
+          path: dist-archives/*.tgz
