@@ -31,8 +31,8 @@ importers:
         specifier: ^5.1.0
         version: 5.1.0(vitest@5.1.0)
       apdev-js:
-        specifier: 0.2.4
-        version: 0.2.4(typescript@5.9.3)
+        specifier: 0.2.6
+        version: 0.2.6(typescript@5.9.3)
       typescript:
         specifier: ^5.5.0
         version: 5.9.3
@@ -484,8 +484,8 @@ packages:
   '@vitest/spy@5.1.0':
     resolution: {integrity: sha512-2DPO5OMHWKrBngC+fCmTQqemNF0gidRhp3lxbBmRhW+M1XJrfgPpqNqWVevXtn2f2ufD5ZaR1B6B641aAlcX5A==}
 
-  apdev-js@0.2.4:
-    resolution: {integrity: sha512-3ntgqrMOnRqR/orgy4gzF1gp6DBe9I9xWi+EmsSYWVnNZzylESKQCtkedmeP6GOCYtck3prnUo7MQI8ITU6Xuw==}
+  apdev-js@0.2.6:
+    resolution: {integrity: sha512-Dz6UGfqmVZsEHpKtS8D5iYRHprsDb1fIzw4MtZSnk6+bcXYBSFxX/+1jk8+dUXVJxux2DfdA2Z9ECQWpkCc+3A==}
     hasBin: true
     peerDependencies:
       typescript: ^5.0.0
@@ -966,7 +966,7 @@ snapshots:
 
   '@vitest/spy@5.1.0': {}
 
-  apdev-js@0.2.4(typescript@5.9.3):
+  apdev-js@0.2.6(typescript@5.9.3):
     dependencies:
       commander: 13.1.0
     optionalDependencies:

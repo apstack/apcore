@@ -246,7 +246,7 @@ requires-dist = [
     { name = "aiohttp", marker = "extra == 'events'", specifier = ">=3.9" },
     { name = "apcore", extras = ["config", "discovery"], marker = "extra == 'dev'" },
     { name = "apcore", extras = ["config", "discovery", "events", "observability"], marker = "extra == 'all'" },
-    { name = "apdev", extras = ["dev"], marker = "extra == 'dev'", specifier = ">=0.2.3" },
+    { name = "apdev", extras = ["dev"], marker = "extra == 'dev'", specifier = ">=0.2.9" },
     { name = "jsonschema", specifier = ">=4.21,<5" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0" },
     { name = "opentelemetry-exporter-otlp-proto-http", marker = "extra == 'observability'", specifier = ">=1.34,<2" },
@@ -266,18 +266,16 @@ provides-extras = ["config", "discovery", "events", "observability", "all", "dev
 
 [[package]]
 name = "apdev"
-version = "0.2.3"
+version = "0.2.9"
 source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "build" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/3d/9d/217c4a4b853d0e760caf0f67cb3b591ca40e8266db1319a0d07009b33890/apdev-0.2.3.tar.gz", hash = "sha256:56f7e57dbfe729960a2e98b789eadaf77780fad6996b3694ad99f6d946bbdeb1", size = 25341, upload-time = "2026-03-09T13:53:25.621Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/1a/e9/b56f947950ed834293005728bf45c825eb5b31077f188146b4ecbddf0942/apdev-0.2.9.tar.gz", hash = "sha256:a9e9c71c970637eb3f5833f11adf1521ba887d8f5a8631b60130183458b2c02e", size = 39315, upload-time = "2026-12-01T02:27:04.89Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0b/72/0d4f8d13a8a7a5c878f71d31286037ba5e543b798f509835e512ec51fed8/apdev-0.2.3-py3-none-any.whl", hash = "sha256:5062eac2ce4eb291ab98e6470fd01334d4c4e62aee530e55c93bb725a22b7600", size = 21047, upload-time = "2026-03-09T13:53:23.976Z" },
+    { url = "https://files.pythonhosted.org/packages/9a/4e/117e61387589939bf86dfc12d4c32082ee8896a288b2218bb305648b1a9d/apdev-0.2.9-py3-none-any.whl", hash = "sha256:b05ebfd456f7436b6df2bae7e435fcb6985c16f4d1d6f8c9c80b9a8a560a56fb", size = 29219, upload-time = "2026-12-01T02:27:03.831Z" },
 ]
 
 [package.optional-dependencies]
 dev = [
+    { name = "build" },
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "ruff" },

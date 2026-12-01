@@ -84,7 +84,7 @@ dev = [
     # change lint defaults and formatter output. Raise deliberately.
     "ruff>=0.15.0,<0.17",
     "mypy>=1.0",
-    "apdev[dev]>=0.2.3",
+    "apdev[dev]>=0.2.9",
 ]
 
 [tool.setuptools.packages.find]

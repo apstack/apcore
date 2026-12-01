@@ -1,3 +1,5 @@
 allowBuilds:
   '@biomejs/biome': false
   esbuild: false
+minimumReleaseAgeExclude:
+  - apdev-js@0.2.6
