@@ -6,6 +6,9 @@ description: "Defining apcore module input/output schemas with Pydantic, TypeBox
 
 > Every apcore module declares an input schema and an output schema. This guide shows how to write them well in each SDK.
 
+!!! tip "First time writing schemas?"
+    You only need **[§1–§4](#1-why-schemas-are-required)** (defining fields and constraints in code) to build your first modules. Read **[§5](#5-llm-extension-fields)** when preparing modules for AI agents (`x-sensitive`, `x-llm-description`), and treat **§6–§12** as reference material when you need `$ref` reuse, custom validators, or cross-language YAML loading.
+
 ## 1. Why Schemas Are Required
 
 ```text

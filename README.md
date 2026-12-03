@@ -8,171 +8,83 @@
 >
 > An embeddable microframework for application capabilities that agents and code can call.
 
-**[📖 Documentation](https://apcore.apstack.org/)** · [Getting Started](https://apcore.apstack.org/getting-started/) · [Protocol Specification](./docs/spec/protocol-spec.md)
+**[Documentation](https://apcore.apstack.org/)** · [Why apcore?](./docs/POSITIONING.md) · [Getting Started](./docs/getting-started.md) · [Protocol Specification](./docs/spec/protocol-spec.md)
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/12294/badge)](https://www.bestpractices.dev/projects/12294)
 
-Define a capability with a description, input and output schemas, and behavioral annotations. The protocol-neutral runtime applies identity, access control, approval, validation, middleware, execution, structured errors, and trace context when a call goes through apcore. Call the same capability directly from code or expose it through MCP, A2A, CLI, or HTTP adapters.
+**MCP tells an agent what it *can* call. apcore decides whether *this* call — with these arguments, by this identity — should run at all, and leaves evidence that it did.**
 
-MCP tells an agent what it *can* call. apcore decides whether *this* call — with these arguments, by this identity — should run at all, and leaves evidence that it did.
+---
 
-This repository holds the **protocol specification**, JSON Schemas, cross-language conformance fixtures and three independently published runtime SDKs.
+## Where apcore Fits (Use Cases)
+
+Use apcore when agents, APIs, and CLIs need to invoke the same application operations with shared validation and governance. Explore the [use cases](./docs/index.md#where-apcore-fits-use-cases).
+
+```text
+Application code and framework endpoints
+                    │
+                    ▼
+┌───────────────────────────────────────────────┐
+│ apcore capability definition and runtime      │
+│                                               │
+│ schema · annotations · identity · ACL         │
+│ approval · middleware · execution · audit     │
+└───────────────────────────────────────────────┘
+                    │
+                    ▼
+┌──────────┬──────────┬──────────┬──────────────┐
+│ MCP      │ A2A      │ CLI      │ HTTP / code  │
+│ adapter  │ adapter  │ adapter  │ integrations │
+└──────────┴──────────┴──────────┴──────────────┘
+```
+
+---
+
+## What It Looks Like
+
+Run the [governed module walkthrough](./docs/getting-started.md#2-your-first-governed-module) in Python, TypeScript, or Rust.
+
+---
+
+## Install
+
+This repository contains the protocol specification, JSON Schemas, cross-language conformance fixtures, and three independently published SDKs (current versions live on the [documentation home](./docs/index.md)):
 
 | Language | Install | Source |
-|----------|---------|--------|
+|---|---|---|
 | Python | `pip install apcore` | [Python SDK](./python/) |
 | TypeScript | `npm install apcore-js` | [TypeScript SDK](./typescript/) |
 | Rust | `cargo add apcore` | [Rust SDK](./rust/) |
 
-Current versions are listed on the [documentation home](./docs/index.md).
-
 ---
 
-## Quick Start
+## What apcore Enforces
 
-### Python
-
-```python
-from apcore import APCore
-
-client = APCore()
-
-@client.module(id="math.add", description="Add two numbers")
-def add(a: int, b: int) -> dict:
-    return {"sum": a + b}
-
-print(client.call("math.add", {"a": 10, "b": 5}))  # {'sum': 15}
-```
-
-### TypeScript
-
-```typescript
-import { Type } from '@sinclair/typebox';
-import { APCore } from 'apcore-js';
-
-const client = new APCore();
-
-const addition = client.module({
-  id: 'math.add',
-  description: 'Add two numbers',
-  inputSchema: Type.Object({ a: Type.Number(), b: Type.Number() }),
-  outputSchema: Type.Object({ sum: Type.Number() }),
-  execute: (inputs) => ({ sum: (inputs.a as number) + (inputs.b as number) }),
-});
-
-await addition.registration;
-console.log(await client.call('math.add', { a: 10, b: 5 })); // { sum: 15 }
-```
-
-### Rust
-
-```rust
-use apcore::errors::ModuleError;
-use apcore::{APCore, Context, Module};
-use async_trait::async_trait;
-use serde_json::{json, Value};
-
-struct AddModule;
-
-#[async_trait]
-impl Module for AddModule {
-    fn description(&self) -> &str { "Add two numbers" }
-
-    fn input_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
-            "required": ["a", "b"]
-        })
-    }
-
-    fn output_schema(&self) -> Value {
-        json!({"type": "object", "properties": {"sum": {"type": "integer"}}})
-    }
-
-    async fn execute(&self, inputs: Value, _ctx: &Context<Value>) -> Result<Value, ModuleError> {
-        let a = inputs["a"].as_i64().unwrap_or(0);
-        let b = inputs["b"].as_i64().unwrap_or(0);
-        Ok(json!({"sum": a + b}))
-    }
-}
-
-#[tokio::main]
-async fn main() -> Result<(), ModuleError> {
-    let client = APCore::new();
-    client.register("math.add", Box::new(AddModule))?;
-    let result = client.call("math.add", json!({"a": 10, "b": 5}), None, None).await?;
-    println!("{result}"); // {"sum":15}
-    Ok(())
-}
-```
-
-The [Getting Started guide](https://apcore.apstack.org/getting-started/) continues with preflight validation, streaming, directory-based discovery, middleware and system modules.
-
----
-
-## What the Runtime Enforces
-
-ACL checks require an attached ACL and an active `acl_check` step. The default client attaches no ACL when the ACL file is absent. The active approval gate fails closed by default: it rejects an approval-required call with `APPROVAL_DENIED` when no `ApprovalHandler` is configured, and requires approval for `destructive` modules unless an explicit `ExecutionPolicy` disables `strict` or `gate_destructive`. See the [security setup guide](./docs/spec/security-considerations.md#2-detailed-threats-and-mitigations).
-
-| Concern | Mechanism | Reference |
+| Pillar | What it does | Learn more |
 |---|---|---|
-| **Contract** | Every module declares `description`, `input_schema` and `output_schema` (JSON Schema Draft 2020-12). The standard pipeline validates inputs and module output. | [Schema System](./docs/features/schema-system.md) |
-| **Behavior** | Annotations such as `readonly`, `destructive`, `idempotent`, `requires_approval`, `open_world`, `streaming`, `cacheable`, `paginated` | [Module Interface](./docs/features/module-interface.md) |
-| **Access** | Pattern-based ACL rules evaluated first-match-wins, with identity, role and call-depth conditions; `default_effect: deny` | [ACL System](./docs/features/acl-system.md) |
-| **Approval** | A human-in-the-loop gate for modules that require approval, through a pluggable `ApprovalHandler` | [Approval System](./docs/features/approval-system.md) |
-| **Safety** | Call-depth limits and circular-call detection across nested calls | [Call Chain Guard](./docs/features/call-chain-guard.md) |
-| **Extension** | Onion-model middleware and a configurable step pipeline | [Middleware](./docs/features/middleware-system.md) · [Execution Pipeline](./docs/features/execution-pipeline.md) |
-| **Evidence** | W3C trace context, tracing, metrics, usage, redaction of `x-sensitive` fields, events and audit | [Observability](./docs/features/observability.md) |
-| **Recovery** | Structured errors with `retryable`, `ai_guidance`, `user_fixable` and `suggestion` | [Error System](./docs/features/error-system.md) |
+| **Machine-readable contracts** | Every module declares a `description`, `input_schema`, and `output_schema` (JSON Schema Draft 2020-12), checked by the standard strategy before execution and before after-middleware runs. | [Schema System](./docs/features/schema-system.md) · [Module Interface](./docs/features/module-interface.md) |
+| **Runtime governance** | Behavioral flags, configured ACL rules, approval gates, and call-depth and cycle guards. | [ACL System](./docs/features/acl-system.md) · [Approval System](./docs/features/approval-system.md) · [Security Setup](./docs/spec/security-considerations.md#2-detailed-threats-and-mitigations) |
+| **Reuse across surfaces** | Call modules directly from code or project them via independently versioned adapters (`apcore-mcp`, `apcore-a2a`, `apcore-cli`) and HTTP framework integrations (`fastapi-apcore`, `django-apcore`, `flask-apcore`, `nestjs-apcore`, `express-apcore`, `hono-apcore`, `axum-apcore`). | [apcore-surfaces](https://github.com/apstack/apcore-surfaces) · [Adapter Development](./docs/guides/adapter-development.md) |
+| **Evidence & recovery** | W3C trace propagation, metrics, `x-sensitive` redaction, audit trails, onion middleware, and structured errors with `retryable` and `ai_guidance`. | [Observability](./docs/features/observability.md) · [Error System](./docs/features/error-system.md) · [Execution Pipeline](./docs/features/execution-pipeline.md) |
 
-The standard call uses this eleven-step pipeline:
+### When to use apcore — and when not to
 
-```text
- 1. context_creation    trace_id, caller_id, call_chain, identity
- 2. call_chain_guard    depth limit and circular-call detection
- 3. module_lookup       resolve the module in the registry
- 4. acl_check           caller → target permission
- 5. approval_gate       human approval when required
- 6. middleware_before   before() hooks, in order
- 7. input_validation    validate inputs against input_schema
- 8. execute             module.execute() (or stream())
- 9. output_validation   validate output against output_schema
-10. middleware_after    after() hooks, in reverse order
-11. return_result
-    on error: on_error() hooks in reverse order
-```
+- **Skip apcore** if you only need a single standalone MCP server or script with no shared permission, approval, or audit rules — use the protocol SDK directly.
+- **Use apcore** when the same application capability is called from multiple places (code, HTTP, CLI, MCP, A2A) and validation, ACL, approval, and audit behavior must stay identical everywhere.
 
-Module IDs derive from the file path under the extensions root — `extensions/executor/email/send_email.py` becomes `executor.email.send_email` — so the same directory layout yields the same IDs in every language.
-
----
-
-## Surface Adapters
-
-Adapters are independently versioned and available for Python, TypeScript and Rust under the same package name.
-
-| Adapter | Projects modules as | Repository |
-|---|---|---|
-| `apcore-mcp` | MCP tools (with a Tool Explorer UI) | [apcore-mcp](https://github.com/apstack/apcore-surfaces/tree/main/mcp) |
-| `apcore-a2a` | A2A skills and Agent Card metadata | [apcore-a2a](https://github.com/apstack/apcore-surfaces/tree/main/a2a) |
-| `apcore-cli` | CLI commands and arguments | [apcore-cli](https://github.com/apstack/apcore-surfaces/tree/main/cli) |
-| `apcore-toolkit` | Shared scanners, schema extraction and output writers for adapter authors | [apcore-toolkit](https://github.com/apstack/apcore-surfaces/tree/main/toolkit) |
-
-Framework integrations bind HTTP endpoints to modules: `fastapi-apcore`, `django-apcore`, `flask-apcore`, `nestjs-apcore`, `express-apcore`, `hono-apcore`, `axum-apcore`. To write your own, see the [Adapter Development guide](./docs/guides/adapter-development.md).
-
-Use a protocol SDK directly when a single protocol server is all you need. Use apcore when validation, access, approval and audit rules must stay the same across more than one caller or surface — see [Positioning](./docs/POSITIONING.md).
+See [Positioning](./docs/POSITIONING.md) for a detailed comparison with MCP/A2A and an incremental adoption path.
 
 ---
 
 ## Documentation
 
-| Start here | Build | Reference |
+| New to apcore? | Building with apcore | Reference & specification |
 |---|---|---|
-| [Getting Started](./docs/getting-started.md) | [Guides](./docs/guides/index.md) — creating modules, schemas, ACL, middleware, testing, cookbooks | [Feature reference](./docs/features/index.md) — one page per subsystem |
-| [Core Concepts](./docs/concepts.md) | [Troubleshooting](./docs/guides/troubleshooting.md) | [Specification](./docs/spec/index.md) — normative protocol, conformance, type mapping |
-| [Architecture](./docs/architecture.md) | [Multi-language development](./docs/guides/multi-language.md) | [Decision register](./docs/spec/decision-register.md) — why the spec says what it says |
-| [Glossary](./docs/glossary.md) | | [CHANGELOG](./CHANGELOG.md) |
+| [Why apcore?](./docs/POSITIONING.md) — problem, diagram, vs MCP/A2A | [Guides & Cookbooks](./docs/guides/index.md) — modules, schemas, ACL, approval flows, existing projects | [Feature Reference](./docs/features/index.md) — one page per runtime subsystem |
+| [Getting Started](./docs/getting-started.md) — 5-minute governed walkthrough | [Troubleshooting](./docs/guides/troubleshooting.md) — FAQ and error-code fixes | [Architecture](./docs/architecture.md) — layers, invariants, and the 11-step pipeline |
+| [Core Concepts](./docs/concepts.md) — mental model of the framework | | [Protocol Specification](./docs/spec/index.md) — normative spec, conformance, decisions |
+| [Glossary](./docs/glossary.md) — key terms on one page | | [CHANGELOG](./CHANGELOG.md) |
 
 Project documents: [Scope](./SCOPE.md) · [Roadmap](./ROADMAP.md) · [Adopters](./ADOPTERS.md) · [Governance](./GOVERNANCE.md) · [Maintainers](./MAINTAINERS.md) · [Security](./SECURITY.md) · [Code of Conduct](./CODE_OF_CONDUCT.md)
 
@@ -180,7 +92,7 @@ Project documents: [Scope](./SCOPE.md) · [Roadmap](./ROADMAP.md) · [Adopters](
 
 ## Contributing
 
-Questions and ideas go to [GitHub Discussions](https://github.com/apstack/apcore/discussions). Specification feedback, new SDKs, adapters and documentation fixes are welcome — read [CONTRIBUTING.md](./CONTRIBUTING.md) first. Never report a vulnerability in a public issue; follow [SECURITY.md](./SECURITY.md).
+Questions and ideas go to [GitHub Discussions](https://github.com/apstack/apcore/discussions). Specification feedback, new SDKs, adapters, and documentation fixes are welcome — read [CONTRIBUTING.md](./CONTRIBUTING.md) first. Never report a vulnerability in a public issue; follow [SECURITY.md](./SECURITY.md).
 
 ## License
 

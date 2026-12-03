@@ -1,16 +1,19 @@
 ---
-description: "How to build an apcore adapter for a web framework (FastAPI, Express, Axum): scan routes, register them as modules or emit binding files, and build the request Context."
+description: "Build a FastAPI, Express or Axum adapter that selects capabilities, preserves module IDs, and carries request context."
 ---
 
 # Adapter Development Guide
 
 > Build an apcore adapter for a third-party web framework.
 
-An adapter turns a framework's routes into apcore modules. This guide walks through writing **your own** adapter for FastAPI (Python), Express (TypeScript) and Axum (Rust). The code is illustrative: the published adapter packages (for example `fastapi-apcore`, `express-apcore`, `axum-apcore`) have their own APIs — consult their documentation rather than this page when you use them.
+An adapter turns selected framework operations into apcore modules. This guide uses illustrative
+FastAPI (Python), Express (TypeScript) and Axum (Rust) adapters. Consult each published adapter's
+documentation for its API.
 
 ## 1. Adapter Positioning
 
-The apcore core stays framework-agnostic and contains no web-framework code. Each adapter lives in its own repository and maps the routes/endpoints of one framework onto apcore modules.
+The apcore core stays framework-agnostic. Framework adapters map selected routes to modules and
+provide the request context when calls enter through HTTP.
 
 ```text
 ┌─────────────────────────────────────────────────────────────┐
@@ -28,12 +31,13 @@ The apcore core stays framework-agnostic and contains no web-framework code. Eac
 
 An adapter:
 
-1. **Scans** the framework's route/endpoint definitions.
-2. **Extracts** route information (path, methods, parameters, return types).
-3. **Registers** each route as a module at runtime, or **generates** binding YAML files.
-4. **Maps** framework types to JSON Schema.
-5. **Builds the request `Context`** — trace parent, correlation ID and caller identity (section 6).
-6. **Publishes an approved output representation.** Project results to the fields the caller may see, validate that representation, and redact sensitive values before forwarding responses or streaming chunks. See [Publishing module output](../spec/security-considerations.md#publishing-module-output).
+1. **Selects** the capabilities to register at runtime or export to binding YAML. An explicit
+   list works for a host that serves both domain capabilities and page-specific routes. A scanning
+   adapter can collect route information first, then select from those results.
+2. **Maps** framework types to JSON Schema.
+3. **Builds the request `Context`** with the trace parent, correlation ID, and caller identity
+   (section 6).
+4. **Publishes an approved output representation.** Project results to the fields the caller may see, validate that representation, and redact sensitive values before forwarding responses or streaming chunks. See [Publishing module output](../spec/security-considerations.md#publishing-module-output).
 
 An adapter does not:
 
@@ -51,11 +55,35 @@ npm install {framework}-apcore
 cargo add {framework}-apcore
 ```
 
-Module IDs generated from routes must be valid Canonical IDs: lowercase `snake_case` segments separated by dots (for example `api.get_user`). Normalise route or handler names before using them as ID segments.
+Keep the HTTP method and path template, the OpenAPI `operationId`, and the apcore `module_id`
+as separate fields. The method and path identify an HTTP route. The Canonical ID, such as
+`api.get_user`, is the registry key used by execution and governance. Each segment starts with a
+lowercase ASCII letter. The registry also checks the reserved first segments and the total length.
+CLI, MCP and A2A can set a [surface alias](../spec/protocol-spec.md#5133-display-section-schema)
+without rekeying the module. See the [Canonical ID grammar](../spec/protocol-spec.md#27-id-formal-grammar).
+
+### Explicit mapping with Core
+
+Map selected routes by method and path template and register their modules explicitly with the Core
+SDK. Keep the route's existing OpenAPI `operationId` in the HTTP contract. For example,
+`GET /users/{user_id}` can retain `getUser` and map to `api.get_user` using only the Core SDK.
+When multiple routes represent the same capability, register one module and let
+each route invoke it through the Executor. `id_map.overrides` applies to filesystem discovery.
+
+### Optional OpenAPI import with Toolkit
+
+Use Toolkit when the adapter should read an OpenAPI document and automate operation selection,
+ID derivation, and [HTTP proxy registration or binding export](./integrating-existing-projects.md#when-to-use-toolkit).
+For imported operations, supply a `derive_module_id` hook (`deriveModuleId` in TypeScript) to pin
+IDs used by callers or policy. Include an API or service namespace when scanning several APIs.
+Scanner filters match normalized module IDs. For example, `getUser` and `get-user` can both derive
+`get_user`. The scanner reports the collision and adds a numeric suffix. Assign stable IDs
+explicitly before exposing modules referenced by callers or policy. Configure access and approval
+according to the capability's behavior.
 
 ## 4. Adapter Interface
 
-The core workflow is scan → register (or generate bindings). A suggested interface:
+A scanning adapter can use the following interface to select operations and register modules or generate bindings.
 
 === "Python"
 
@@ -78,7 +106,7 @@ The core workflow is scan → register (or generate bindings). A suggested inter
             ...
 
         def register(self, app: Any, client: APCore) -> None:
-            """Register every endpoint as an apcore module."""
+            """Register selected endpoints as apcore modules."""
             ...
 
         def generate_bindings(self, app: Any) -> dict[str, Any]:
@@ -102,7 +130,7 @@ The core workflow is scan → register (or generate bindings). A suggested inter
       /** Extract endpoint information from a framework application. */
       scan(app: App): EndpointInfo[];
 
-      /** Register every endpoint as an apcore module. */
+      /** Register selected endpoints as apcore modules. */
       register(app: App, client: APCore): void;
     }
     ```
@@ -126,7 +154,7 @@ The core workflow is scan → register (or generate bindings). A suggested inter
         /// Extract endpoint information from a framework application.
         fn scan(&self, app: &App) -> Vec<EndpointInfo>;
 
-        /// Register every endpoint as an apcore module.
+        /// Register selected endpoints as apcore modules.
         fn register(&self, app: &App, client: &mut APCore) -> Result<(), ModuleError>;
 
         /// Return the content of a .binding.yaml file for the endpoints.
@@ -136,7 +164,10 @@ The core workflow is scan → register (or generate bindings). A suggested inter
 
 ## 5. Example: A Minimal Adapter
 
-One minimal adapter per language: **FastAPI** (Python), **Express** (TypeScript) and **Axum** (Rust). Each registers routes at runtime; the Python and Rust ones also emit binding files.
+Each example selects the routes to register and assigns their Canonical IDs explicitly. The
+Python and Rust examples demonstrate registration and binding export. The [Express HTTP example](#express-http-usage)
+also routes requests through the Executor. Use standalone business callables for modules invoked
+outside HTTP, where application middleware, dependency injection, and router hooks are unavailable.
 
 A binding `target` has the form `module_path:callable` ([protocol-spec §5.12.3](../spec/protocol-spec.md#5123-target-resolution-algorithm)):
 
@@ -148,7 +179,7 @@ A binding `target` has the form `module_path:callable` ([protocol-spec §5.12.3]
 
     ```python
     # my_fastapi_adapter.py — your adapter
-    import re
+    from collections.abc import Iterator, Mapping
     from typing import Any
 
     from fastapi import FastAPI
@@ -157,41 +188,43 @@ A binding `target` has the form `module_path:callable` ([protocol-spec §5.12.3]
     from apcore import APCore
 
 
-    def to_segment(name: str) -> str:
-        """Turn a route name into a Canonical ID segment (lowercase snake_case)."""
-        name = re.sub(r"(?<=[a-z0-9])([A-Z])", r"_\1", name).lower()
-        name = re.sub(r"[^a-z0-9_]+", "_", name).strip("_")
-        return name if name[:1].isalpha() else f"r_{name}"
-
-
-    def register_fastapi(app: FastAPI, client: APCore, prefix: str = "api") -> None:
-        """Register every FastAPI route as an apcore module, e.g. "api.get_user"."""
+    def selected_routes(
+        app: FastAPI, module_ids: Mapping[tuple[str, str], str]
+    ) -> Iterator[tuple[APIRoute, str, str]]:
         for route in app.routes:
-            if not isinstance(route, APIRoute):
-                continue
-            # client.module derives the input/output schemas from the endpoint's type hints.
+            if isinstance(route, APIRoute):
+                for method in sorted(route.methods or ()):
+                    module_id = module_ids.get((method, route.path))
+                    if module_id is not None:
+                        yield route, method, module_id
+
+
+    def register_fastapi(
+        app: FastAPI, client: APCore, module_ids: Mapping[tuple[str, str], str]
+    ) -> None:
+        for route, _, module_id in selected_routes(app, module_ids):
             client.module(
-                id=f"{prefix}.{to_segment(route.name)}",
+                id=module_id,
                 description=route.summary or f"API endpoint: {route.path}",
                 tags=[str(tag) for tag in route.tags] or None,
             )(route.endpoint)
 
 
-    def generate_bindings(app: FastAPI, prefix: str = "api") -> dict[str, Any]:
+    def generate_bindings(
+        app: FastAPI, module_ids: Mapping[tuple[str, str], str]
+    ) -> dict[str, Any]:
         """Content for a .binding.yaml file. Endpoints must be module-level functions of an importable module."""
         bindings = []
-        for route in app.routes:
-            if not isinstance(route, APIRoute):
-                continue
+        for route, method, module_id in selected_routes(app, module_ids):
             endpoint = route.endpoint
             bindings.append(
                 {
-                    "module_id": f"{prefix}.{to_segment(route.name)}",
+                    "module_id": module_id,
                     "target": f"{endpoint.__module__}:{endpoint.__qualname__}",
                     "description": route.summary or f"API endpoint: {route.path}",
                     "auto_schema": True,
                     "tags": [str(tag) for tag in route.tags],
-                    "metadata": {"http_path": route.path, "http_methods": sorted(route.methods or [])},
+                    "metadata": {"http_path": route.path, "http_methods": [method]},
                 }
             )
         return {"bindings": bindings}
@@ -201,25 +234,19 @@ A binding `target` has the form `module_path:callable` ([protocol-spec §5.12.3]
 
     ```typescript
     // express-adapter.ts — your adapter
-    import { Type } from '@sinclair/typebox';
     import type { APCore } from 'apcore-js';
-    import type { Express, Request, RequestHandler, Response } from 'express';
+    import type { Express } from 'express';
 
     interface ExpressEndpoint {
       path: string;
-      methods: string[];
-      name: string;
-      handler: RequestHandler;
+      method: string;
     }
 
-    /** Turn a handler name or path into a Canonical ID segment (lowercase snake_case). */
-    export function toSegment(name: string): string {
-      const snake = name
-        .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
-        .toLowerCase()
-        .replace(/[^a-z0-9_]+/g, '_')
-        .replace(/^_+|_+$/g, '');
-      return /^[a-z]/.test(snake) ? snake : `r_${snake}`;
+    interface Capability {
+      moduleId: string;
+      inputSchema: Record<string, unknown>;
+      outputSchema: Record<string, unknown>;
+      execute: (inputs: Record<string, unknown>) => Record<string, unknown>;
     }
 
     /** Read routes from the router stack (an Express internal: app.router in v5, app._router in v4). */
@@ -227,60 +254,29 @@ A binding `target` has the form `module_path:callable` ([protocol-spec §5.12.3]
       const internal = app as unknown as { _router?: { stack: unknown[] }; router?: { stack: unknown[] } };
       const stack = (internal._router ?? internal.router)?.stack ?? [];
       const endpoints: ExpressEndpoint[] = [];
-      for (const layer of stack as Array<{ route?: { path: string; methods: Record<string, boolean>; stack: Array<{ handle: RequestHandler }> } }>) {
-        if (!layer.route) continue;
-        const handler = layer.route.stack[layer.route.stack.length - 1].handle;
-        endpoints.push({
-          path: layer.route.path,
-          methods: Object.keys(layer.route.methods).map((m) => m.toUpperCase()),
-          name: toSegment(handler.name || layer.route.path),
-          handler,
-        });
+      for (const layer of stack as Array<{ route?: { path: unknown; methods: Record<string, boolean> } }>) {
+        if (typeof layer.route?.path !== 'string') continue;
+        for (const [method, enabled] of Object.entries(layer.route.methods)) {
+          if (enabled) endpoints.push({ path: layer.route.path, method: method.toUpperCase() });
+        }
       }
       return endpoints;
     }
 
-    /** Register every Express route as an apcore module, e.g. "api.get_user". */
-    export function registerExpress(app: Express, client: APCore, prefix = 'api'): void {
+    export async function registerExpress(
+      app: Express,
+      client: APCore,
+      capabilities: ReadonlyMap<string, Capability>,
+    ): Promise<void> {
       for (const ep of scanExpress(app)) {
-        client.module({
-          id: `${prefix}.${ep.name}`,
-          description: `${ep.methods.join(',')} ${ep.path}`,
-          tags: ['http', ...ep.methods.map((m) => m.toLowerCase())],
-          inputSchema: Type.Object({
-            params: Type.Optional(Type.Record(Type.String(), Type.String())),
-            query: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
-            body: Type.Optional(Type.Unknown()),
-          }),
-          outputSchema: Type.Record(Type.String(), Type.Unknown()),
-          execute: async (inputs) => {
-            // Run the existing handler against a minimal req/res pair and capture what it sends.
-            let captured: unknown = {};
-            const req = {
-              params: inputs.params ?? {},
-              query: inputs.query ?? {},
-              body: inputs.body,
-              method: ep.methods[0],
-              path: ep.path,
-            } as unknown as Request;
-            const res = {
-              status() {
-                return this;
-              },
-              json(payload: unknown) {
-                captured = payload;
-                return this;
-              },
-              send(payload: unknown) {
-                captured = payload;
-                return this;
-              },
-            } as unknown as Response;
-            await Promise.resolve(ep.handler(req, res, () => {}));
-            return typeof captured === 'object' && captured !== null
-              ? (captured as Record<string, unknown>)
-              : { result: captured };
-          },
+        const key = `${ep.method} ${ep.path}`;
+        const capability = capabilities.get(key);
+        if (capability === undefined) continue;
+        const { moduleId, ...contract } = capability;
+        await client.register(moduleId, {
+          description: key,
+          tags: ['http', ep.method.toLowerCase()],
+          ...contract,
         });
       }
     }
@@ -299,19 +295,12 @@ A binding `target` has the form `module_path:callable` ([protocol-spec §5.12.3]
     pub struct AxumEndpoint {
         pub path: String,
         pub methods: Vec<String>,
-        pub name: String, // already a Canonical ID segment, e.g. "get_user"
+        pub module_id: String,
+        pub name: String, // handler-map key suffix
         pub summary: String,
-    }
-
-    fn input_schema() -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "params": {"type": "object"},
-                "query":  {"type": "object"},
-                "body":   {}
-            }
-        })
+        pub input_schema: Value,
+        pub output_schema: Value,
+        pub handler: fn(Value) -> Result<Value, ModuleError>,
     }
 
     fn tags(ep: &AxumEndpoint) -> Vec<String> {
@@ -320,28 +309,22 @@ A binding `target` has the form `module_path:callable` ([protocol-spec §5.12.3]
         tags
     }
 
-    /// Register every endpoint as an apcore module, e.g. "api.get_user".
-    pub fn register_axum(endpoints: &[AxumEndpoint], client: &mut APCore, prefix: &str) -> Result<(), ModuleError> {
+    /// Register the explicitly selected endpoints.
+    pub fn register_axum(endpoints: &[AxumEndpoint], client: &mut APCore) -> Result<(), ModuleError> {
         for ep in endpoints {
-            let path = ep.path.clone();
+            let handler = ep.handler;
             client.module(
-                &format!("{prefix}.{}", ep.name),
+                &ep.module_id,
                 &ep.summary,
-                input_schema(),
-                json!({"type": "object"}),
+                ep.input_schema.clone(),
+                ep.output_schema.clone(),
                 None,     // documentation
                 tags(ep), // tags
                 None,     // version
                 None,     // metadata
                 vec![],   // examples
                 None,     // display
-                move |inputs: Value, _ctx: &Context<Value>| {
-                    let path = path.clone();
-                    Box::pin(async move {
-                        // A real adapter dispatches into the matched Axum handler here.
-                        Ok(json!({"path": path, "received": inputs}))
-                    })
-                },
+                move |inputs: Value, _ctx: &Context<Value>| Box::pin(async move { handler(inputs) }),
             )?;
         }
         Ok(())
@@ -349,16 +332,16 @@ A binding `target` has the form `module_path:callable` ([protocol-spec §5.12.3]
 
     /// Content for a .binding.yaml file. Each `target` is a handler-map key
     /// ("routes:<name>"); load the file with a handler map that uses the same keys.
-    pub fn generate_bindings(endpoints: &[AxumEndpoint], prefix: &str) -> Value {
+    pub fn generate_bindings(endpoints: &[AxumEndpoint]) -> Value {
         let bindings: Vec<Value> = endpoints
             .iter()
             .map(|ep| {
                 json!({
-                    "module_id": format!("{prefix}.{}", ep.name),
+                    "module_id": ep.module_id,
                     "target": format!("routes:{}", ep.name),
                     "description": ep.summary,
-                    "input_schema": input_schema(),
-                    "output_schema": {"type": "object"},
+                    "input_schema": ep.input_schema,
+                    "output_schema": ep.output_schema,
                     "tags": tags(ep),
                     "metadata": {"http_path": ep.path, "http_methods": ep.methods}
                 })
@@ -368,7 +351,9 @@ A binding `target` has the form `module_path:callable` ([protocol-spec §5.12.3]
     }
     ```
 
-**Usage:**
+### Usage { #express-http-usage }
+
+Select TypeScript for the complete Express HTTP example.
 
 === "Python"
 
@@ -387,46 +372,101 @@ A binding `target` has the form `module_path:callable` ([protocol-spec §5.12.3]
         return {"id": user_id, "name": "Alice"}
 
 
-    @app.post("/emails/send", summary="Send an email")
-    def send_email(to: str, subject: str, body: str) -> dict:
-        return {"success": True}
+    @app.get("/ui/summary")
+    def workbench_summary() -> dict:
+        return {"heading": "Users"}
 
 
-    register_fastapi(app, client)
+    register_fastapi(app, client, {("GET", "/users/{user_id}"): "api.get_user"})
 
-    # Any apcore caller can now invoke "api.get_user" / "api.send_email".
     print(client.call("api.get_user", {"user_id": 42}))  # {'id': 42, 'name': 'Alice'}
     ```
 
 === "TypeScript"
 
+    Save the Express adapter above as `express-adapter.ts`. The following server routes a public
+    lookup through the Executor and keeps its workbench route in Express. Install `express` and
+    `@types/express` in the [TypeScript quick-start project](../getting-started.md#1-installation).
+
     ```typescript
     import express from 'express';
-    import type { Request, Response } from 'express';
-    import { APCore } from 'apcore-js';
+    import type { NextFunction, Request, Response } from 'express';
+    import { Type } from '@sinclair/typebox';
+    import { ACL, ACLDeniedError, APCore, Context, TraceContext } from 'apcore-js';
     import { registerExpress } from './express-adapter.js';
 
     const app = express();
-    app.use(express.json());
     const client = new APCore();
+    client.executor.setAcl(new ACL([
+      {
+        callers: ['@external'],
+        targets: ['api.get_user'],
+        effect: 'allow',
+        description: 'Allow the public demo lookup',
+      },
+    ], 'deny'));
 
-    // Named handlers give readable module IDs: getUser -> api.get_user.
-    function getUser(req: Request, res: Response): void {
-      res.json({ id: Number(req.params.user_id), name: 'Alice' });
+    function findUser(id: number) {
+      return { id, name: 'Alice' };
     }
 
-    function sendEmail(_req: Request, res: Response): void {
-      res.json({ success: true });
+    async function getUser(req: Request, res: Response, next: NextFunction): Promise<void> {
+      const id = Number(req.params.user_id);
+      if (!Number.isSafeInteger(id) || id < 0) {
+        res.status(400).json({ error: 'Invalid user ID' });
+        return;
+      }
+
+      const requestId = req.get('X-Request-ID');
+      const context = Context.create(
+        null,
+        TraceContext.extract(req.headers),
+        null,
+        requestId ? { 'x-correlation-id': requestId } : undefined,
+      );
+
+      try {
+        const result = await client.call('api.get_user', { user_id: id }, context);
+        res.json(result);
+      } catch (error) {
+        if (error instanceof ACLDeniedError) {
+          res.status(403).json({ error: 'Access denied' });
+          return;
+        }
+        next(error);
+      }
+    }
+
+    function workbenchSummary(_req: Request, res: Response): void {
+      res.json({ heading: 'Users' });
     }
 
     app.get('/users/:user_id', getUser);
-    app.post('/emails/send', sendEmail);
+    app.get('/ui/summary', workbenchSummary);
 
-    registerExpress(app, client);
+    await registerExpress(app, client, new Map([
+      ['GET /users/:user_id', {
+        moduleId: 'api.get_user',
+        inputSchema: Type.Object({ user_id: Type.Integer({ minimum: 0 }) }, { additionalProperties: false }),
+        outputSchema: Type.Object({ id: Type.Integer(), name: Type.String() }),
+        execute: (inputs: Record<string, unknown>) => findUser(inputs.user_id as number),
+      }],
+    ]));
 
-    // Any apcore caller can now invoke "api.get_user" / "api.send_email".
-    console.log(await client.call('api.get_user', { params: { user_id: '42' } })); // { id: 42, name: 'Alice' }
+    app.listen(3000, '127.0.0.1');
     ```
+
+    Save this server as `example.ts`, then compile and run it.
+
+    ```bash
+    npx tsc --strict --module NodeNext --target ES2022 --outDir dist example.ts
+    node dist/example.js
+    ```
+
+    Request `http://127.0.0.1:3000/users/42` to invoke the module or
+    `http://127.0.0.1:3000/ui/summary` to call the workbench route directly. For a protected
+    route, supply the identity verified by the application's authentication middleware and
+    configure the ACL for that identity. See [Express request context](./integrating-existing-projects.md#framework-examples).
 
 === "Rust"
 
@@ -435,16 +475,27 @@ A binding `target` has the form `module_path:callable` ([protocol-spec §5.12.3]
     mod adapter; // the adapter code above, in src/adapter.rs
 
     use adapter::{register_axum, AxumEndpoint};
-    use apcore::APCore;
-    use axum::{routing::get, routing::post, Router};
-    use serde_json::json;
+    use apcore::{APCore, ModuleError};
+    use axum::{extract::Path, routing::get, Json, Router};
+    use serde_json::{json, Value};
 
-    async fn get_user() -> &'static str {
-        "Alice"
+    fn find_user(id: u64) -> Value {
+        json!({"id": id, "name": "Alice"})
     }
 
-    async fn send_email() -> &'static str {
-        "ok"
+    async fn get_user(Path(id): Path<u64>) -> Json<Value> {
+        Json(find_user(id))
+    }
+
+    fn get_user_module(inputs: Value) -> Result<Value, ModuleError> {
+        let id = inputs["user_id"]
+            .as_u64()
+            .ok_or_else(|| ModuleError::invalid_input("Invalid user ID"))?;
+        Ok(find_user(id))
+    }
+
+    async fn workbench_summary() -> &'static str {
+        "Users"
     }
 
     #[tokio::main]
@@ -452,31 +503,38 @@ A binding `target` has the form `module_path:callable` ([protocol-spec §5.12.3]
         // 1. Build the Axum router as usual.
         let _router: Router = Router::new()
             .route("/users/{user_id}", get(get_user))
-            .route("/emails/send", post(send_email));
+            .route("/ui/summary", get(workbench_summary));
 
-        // 2. Describe the same endpoints for the adapter.
+        // 2. Describe the endpoint selected for module registration.
         let endpoints = vec![
             AxumEndpoint {
                 path: "/users/{user_id}".into(),
                 methods: vec!["GET".into()],
+                module_id: "api.get_user".into(),
                 name: "get_user".into(),
                 summary: "Get user information".into(),
-            },
-            AxumEndpoint {
-                path: "/emails/send".into(),
-                methods: vec!["POST".into()],
-                name: "send_email".into(),
-                summary: "Send an email".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {"user_id": {"type": "integer", "minimum": 0}},
+                    "required": ["user_id"],
+                    "additionalProperties": false
+                }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {"id": {"type": "integer"}, "name": {"type": "string"}},
+                    "required": ["id", "name"]
+                }),
+                handler: get_user_module,
             },
         ];
 
-        // 3. Register every endpoint as an apcore module.
+        // 3. Register the selected endpoint as a module.
         let mut client = APCore::new();
-        register_axum(&endpoints, &mut client, "api")?;
+        register_axum(&endpoints, &mut client)?;
 
-        // 4. Any apcore caller can now invoke "api.get_user" / "api.send_email".
+        // 4. Invoke the registered capability.
         let out = client
-            .call("api.get_user", json!({"params": {"user_id": 42}}), None, None)
+            .call("api.get_user", json!({"user_id": 42}), None, None)
             .await?;
         println!("{out}");
         Ok(())
@@ -504,11 +562,13 @@ Adapters do not reach into apcore internals such as the schema loader or the exe
 
 Test at least:
 
-- Route scanning is complete (no endpoint missed).
+- The selected routes produce the expected module IDs. HTTP-only routes stay out of the registry.
 - Framework types map to the expected JSON Schema.
-- Generated module IDs are valid Canonical IDs.
+- Generated module IDs are valid Canonical IDs. Renaming a route or changing scan order preserves
+  IDs fixed by the adapter mapping. Ambiguous mappings are caught before exposure.
 - Generated binding files validate against `schemas/binding.schema.json` and load with the SDK's binding loader.
-- An end-to-end call through apcore reaches the framework handler.
+- Each configured surface exposes the intended modules. Allowed, denied and approval-required
+  calls exercise the expected executor controls.
 
 ## Next Steps
 

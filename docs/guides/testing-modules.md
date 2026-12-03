@@ -6,6 +6,9 @@ description: "Test apcore modules in Python, TypeScript and Rust: unit tests wit
 
 apcore modules are easy to test because everything around them is a real, cheap object: a `Context` is a plain value, a client with an in-memory registry costs almost nothing to create, and schemas are data you can validate directly. This guide builds a small module and tests it at each level, in pytest, Vitest and Rust's built-in test harness.
 
+!!! tip "Start small"
+    For most modules, **[§3 Unit-testing a module](#3-unit-testing-a-module)** and **[§4 Testing through the client](#4-testing-through-the-client)** give you 80% of the confidence you need. Jump to **§5–§10** only when you add middleware, custom errors, approval gates, or ACL files.
+
 ## 1. What to test where
 
 | What you want to know | How to test it | Section |

@@ -16,16 +16,21 @@ The gate considers the module's own flags, the registry's declared annotations, 
 
 The Approval System is architecturally separate from the ACL System. ACL answers "who is allowed to call this module?" while Approval answers "does this particular invocation need sign-off before proceeding?"
 
-## Requirements
+!!! tip "Looking for a step-by-step recipe?"
+    See the [Cookbook — Approval Flow](../guides/cookbook-approval-flow.md) for runnable Python, TypeScript, and Rust examples covering both immediate decisions (Phase A) and async `pending` / `_approval_token` resume (Phase B).
 
-- Provide a pluggable `ApprovalHandler` protocol that SDK implementations can satisfy with custom logic.
-- Enforce the approval gate at Executor Step 5, after ACL (Step 4) and before Middleware Before Chain (Step 6).
-- Fire the gate when approval is required under the execution policy and ACL rules below.
-- When approval is needed but no `ApprovalHandler` is configured, fail closed by default with `ApprovalDeniedError`; an explicit `ExecutionPolicy(strict=false)` skips the gate with a warning (once per module).
-- Support synchronous approval flows (Phase A) where `request_approval()` resolves to a decision.
-- Optionally support asynchronous approval flows (Phase B) where a `pending` status is returned with an `approval_id`, and execution resumes when the client retries with an `_approval_token`.
-- Translate the handler's status into structured errors (`APPROVAL_DENIED`, `APPROVAL_TIMEOUT`, `APPROVAL_PENDING`).
-- Ship built-in handlers for common cases: `AlwaysDenyHandler` (safe default), `AutoApproveHandler` (testing), and `CallbackApprovalHandler` (custom function).
+<span id="requirements"></span>
+
+??? note "SDK Implementation Requirements (for SDK implementers)"
+
+    - Provide a pluggable `ApprovalHandler` protocol that SDK implementations can satisfy with custom logic.
+    - Enforce the approval gate at Executor Step 5, after ACL (Step 4) and before Middleware Before Chain (Step 6).
+    - Fire the gate when approval is required under the execution policy and ACL rules below.
+    - When approval is needed but no `ApprovalHandler` is configured, fail closed by default with `ApprovalDeniedError`; an explicit `ExecutionPolicy(strict=false)` skips the gate with a warning (once per module).
+    - Support synchronous approval flows (Phase A) where `request_approval()` resolves to a decision.
+    - Optionally support asynchronous approval flows (Phase B) where a `pending` status is returned with an `approval_id`, and execution resumes when the client retries with an `_approval_token`.
+    - Translate the handler's status into structured errors (`APPROVAL_DENIED`, `APPROVAL_TIMEOUT`, `APPROVAL_PENDING`).
+    - Ship built-in handlers for common cases: `AlwaysDenyHandler` (safe default), `AutoApproveHandler` (testing), and `CallbackApprovalHandler` (custom function).
 
 ## Technical Design
 

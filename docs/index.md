@@ -8,52 +8,73 @@ description: "apcore is an embeddable microframework for application capabilitie
 >
 > An embeddable microframework for application capabilities that agents and code can call.
 
-Define a capability with a description, input and output schemas, and behavioral annotations. The protocol-neutral runtime applies identity, ACL, approval, validation, middleware, execution, structured errors, and trace context when a call goes through apcore. Call the same capability directly from code or expose it through independently versioned MCP, A2A, CLI, or HTTP adapters.
+**MCP tells an agent what it *can* call. apcore decides whether *this* call — with these arguments, by this identity — should run at all, and leaves evidence that it did.**
 
-A schema makes a capability contract machine-readable and validatable. It does not guarantee that a model will choose the right tool or recover from an error on its own.
+<span id="start-here"></span> <span id="documentation"></span> <span id="adoption-path"></span>
 
-## Start Here
+## Choose Your Path
 
-- [Getting Started](getting-started.md) — install an SDK and define your first module
-- [Core Concepts](concepts.md) — modules, registry, executor, context, schemas, ACL
-- [Architecture](architecture.md) — how the runtime components fit together
-- [Positioning](POSITIONING.md) — the problem boundary and the relationship to MCP and A2A
-- [Glossary](glossary.md) — terminology in one page
+### New to apcore? Start here
+
+If you are evaluating apcore or integrating your first capability, follow these pages in order:
+
+1. **[Why apcore? (Positioning)](POSITIONING.md)** — the problem apcore solves, where it sits in your stack, and when to use it vs. a protocol SDK directly.
+2. **[Getting Started](getting-started.md)** — install an SDK and run your first governed module with schema validation and destructive-action approval in 5 minutes.
+3. **[Core Concepts](concepts.md)** — modules, schemas, annotations, context, ACL, and the execution pipeline.
+4. **[Glossary](glossary.md)** — every apcore term defined on a single page.
+
+### Experienced developers & SDK implementers
+
+Jump directly to task guides, subsystem references, or the normative specification:
+
+- **[Guides & Cookbooks](guides/index.md)** — creating modules, schema design, ACL setup, approval flows, streaming, testing, and [integrating existing projects](guides/integrating-existing-projects.md).
+- **[Architecture](architecture.md)** — technical layers, system invariants, and the 11-step execution pipeline.
+- **[Feature Reference](features/index.md)** — API and behavior reference for each runtime subsystem.
+- **[Protocol Specification](spec/index.md)** — normative RFC 2119 spec, conformance fixtures, type mapping, algorithms, and decision records.
+- **[Troubleshooting](guides/troubleshooting.md)** — common pitfalls and error-code lookup.
+
+---
+
+## Where apcore Fits (Use Cases)
+
+- **Customer support copilots** can look up orders and request approval for refunds.
+- **Existing backends** can expose selected operations to agents while sharing validation and approval policy with HTTP and CLI callers that use the same Executor.
+- **Internal automation** can apply access rules and trace nested calls across modules.
+- **Multi-language services** can share module IDs, JSON Schema contracts, and structured errors across Python, TypeScript, and Rust.
+
+ACL checks run when the Executor has an attached ACL and its strategy includes `acl_check`. Use `default_effect: deny` as the fallback for unmatched calls in the [ACL ruleset](guides/acl-configuration.md).
+
+## What It Looks Like
+
+In the [three-language Getting Started walkthrough](getting-started.md#2-your-first-governed-module), a refund is blocked until an approval handler is configured. The example then runs a valid call and shows how schema validation rejects a zero-cent refund.
+
+---
+
+## Surface Adapters
+
+apcore defines and governs the capability; independently versioned adapters project registered modules onto external surfaces:
+
+- `apcore-mcp` — expose modules as MCP tools
+- `apcore-a2a` — expose modules as A2A skills and Agent Card metadata
+- `apcore-cli` — map modules to CLI commands and arguments
+- Framework integrations (`fastapi-apcore`, `django-apcore`, `flask-apcore`, `nestjs-apcore`, `express-apcore`, `hono-apcore`, `axum-apcore`) — bind HTTP endpoints to modules
+
+Use a protocol SDK directly when a single protocol surface is all you need. Use apcore when validation, access, approval, and audit semantics must stay consistent across callers or surfaces.
+
+---
 
 ## Current Versions
 
 | Component | Package | Stable | In development |
 |---|---|---|---|
-| Protocol specification | [protocol-spec.md](spec/protocol-spec.md) | `1.66.0` | `2.0.0` (draft revision 5) |
-| Python SDK | `apcore` | `0.33.0` | `0.34.0` |
-| TypeScript SDK | `apcore-js` | `0.33.0` | `0.34.0` |
-| Rust SDK | `apcore` | `0.33.0` | `0.34.0` |
+| Protocol specification | — | [`1.66.0`](https://github.com/apstack/apcore/blob/v0.33.0/docs/spec/protocol-spec.md) | [`2.0.0` draft revision 5](spec/protocol-spec.md) |
+| Python SDK | `apcore` | `0.34.0` | `0.34.1` |
+| TypeScript SDK | `apcore-js` | `0.34.0` | `0.34.1` |
+| Rust SDK | `apcore` | `0.34.0` | `0.34.1` |
 
-The protocol `2.0.0` draft defines the contract for the SDK `0.34.0` release. Surface adapters (`apcore-mcp`, `apcore-a2a`, `apcore-cli`, `apcore-toolkit`) are versioned independently and declare the core range they support in their package metadata.
+The Core SDKs in the `0.34.x` line implement the protocol `2.0.0` draft. Surface adapters (`apcore-mcp`, `apcore-a2a`, `apcore-cli`, `apcore-toolkit`) are versioned independently and declare the core range they support in their package metadata.
 
-## Documentation
-
-- [Guides](guides/index.md) — task-oriented tutorials and cookbooks
-- [Features](features/index.md) — one reference page per runtime subsystem
-- [Specification](spec/index.md) — the normative protocol, conformance, type mapping, and decision records
-- [Troubleshooting](guides/troubleshooting.md) — common failures and their fixes
-
-## Adoption Path
-
-1. Choose one existing application operation.
-2. Define its schemas and behavioral annotations.
-3. Verify the allowed, denied, approval-required, invalid-input, failed, and successful paths.
-4. Add the one surface adapter your caller needs.
-5. Inspect the structured execution evidence (traces, errors, events).
-
-## Surface Adapters
-
-- `apcore-mcp` projects modules as MCP tools
-- `apcore-a2a` projects modules as A2A skills and Agent Card metadata
-- `apcore-cli` maps modules to commands and arguments
-- framework integrations (`fastapi-apcore`, `django-apcore`, `flask-apcore`, `nestjs-apcore`, `express-apcore`, `hono-apcore`, `axum-apcore`) bind HTTP endpoints to modules
-
-Use a protocol SDK directly when a protocol server is all you need. Use apcore when validation, access, approval, and audit semantics must stay consistent across callers or surfaces.
+---
 
 ## Project
 

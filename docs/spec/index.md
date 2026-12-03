@@ -4,7 +4,10 @@ description: "Index of the apcore specification set for SDK implementers: normat
 
 # Framework Specification
 
-> The technical specification of apcore, written for SDK implementers.
+> The technical specification of apcore, written for SDK implementers and protocol reviewers.
+
+!!! tip "Building an application with apcore?"
+    You do not need to read the formal specification to use an SDK. Start with [Why apcore?](../POSITIONING.md), [Getting Started](../getting-started.md), and the [User Guides](../guides/index.md).
 
 [protocol-spec.md](./protocol-spec.md) is the single source of truth. It uses RFC 2119 keywords (MUST, SHOULD, MAY) to mark the level of obligation for each requirement; every other page here either supports it or records how it came to say what it says.
 

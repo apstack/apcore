@@ -45,7 +45,8 @@ Higher-level projects build on this execution boundary. [apexe](https://github.c
 
 ### Required capability contract
 
-Every module has a description plus input and output schemas. The runtime validates calls against those schemas. This makes the contract machine-readable and testable; it does not guarantee that a model will choose the right tool or interpret its purpose correctly.
+Every module has a description plus input and output schemas. The standard strategy validates
+calls against those schemas. This gives callers a machine-readable contract they can test.
 
 ### Runtime governance
 
@@ -53,7 +54,10 @@ Behavioral annotations describe properties such as `readonly`, `destructive`, `i
 
 ### Consistent execution
 
-Every call runs one fixed pipeline: call-chain safety checks, module lookup, access control, approval, `before` middleware, input validation, execution, output validation, `after` middleware, and result handling.
+The standard strategy defines the order for module lookup, governance, validation, middleware
+and execution. Steps such as approval and middleware act when the call requires them.
+The [pipeline strategy](features/execution-pipeline.md#preset-strategies) determines which
+steps are available to an executor.
 
 ### Operational evidence
 
@@ -72,10 +76,16 @@ The official adapters are independently versioned projects:
 | MCP | `apcore-mcp` | Project registered modules as MCP tools |
 | A2A | `apcore-a2a` | Project modules as A2A skills and Agent Card metadata |
 | CLI | `apcore-cli` | Map module schemas to commands and arguments |
+| OpenAPI import | `apcore-toolkit` | Register selected HTTP operations as proxy modules or export bindings for review |
 | HTTP frameworks | `fastapi-apcore`, `django-apcore`, `flask-apcore`, `nestjs-apcore`, `axum-apcore` | Bind framework endpoints and apcore modules |
 | Direct code | Core SDK | Register and invoke modules without a transport adapter |
 
-Use a protocol SDK directly when a protocol surface is the only requirement. Use apcore when validation, access, approval, and audit semantics must stay consistent across more than one caller or surface.
+### When to use apcore — and when not to
+
+| If you need… | Recommended choice |
+|---|---|
+| A single standalone MCP server or script with no shared ACL, approval, or audit policy | Use the MCP / protocol SDK directly — apcore adds a layer you do not need yet. |
+| The same capability called from code, HTTP, CLI, MCP, or A2A with consistent validation, ACL, approval, and trace evidence | Use **apcore** to own the execution boundary, and attach only the surface adapters you need. |
 
 ## Supported Implementations
 
@@ -93,18 +103,26 @@ The primary adoption path is deliberately narrow:
 4. expose it through `apcore-mcp` or another required surface; and
 5. verify that denied, approved, failed, and successful calls produce the expected evidence.
 
-Only add orchestration, discovery services, or additional surfaces after this path creates measurable value.
+An existing application can serve workbench views, file previews, and downloads through its
+HTTP stack. Register operations whose stable contracts benefit from shared governance or reuse.
+Stable domain queries qualify alongside mutations. Select registered capabilities first, then
+configure what each surface publishes. See
+[Integrating apcore into Existing Projects](guides/integrating-existing-projects.md#choose-the-capabilities-to-register).
 
-## Claims Discipline
+<span id="claims-discipline"></span>
 
-Project documentation and websites must distinguish among:
+??? note "Documentation claims discipline (for contributors)"
 
-- **implemented**: present in released code and covered by the repository's tests;
-- **supported**: documented with a maintained compatibility contract;
-- **experimental**: available for evaluation without a stability promise; and
-- **planned**: a roadmap item, not a current capability.
+    Project documentation and websites must distinguish among:
 
-Do not use maturity claims such as “enterprise-grade” or “production ready” without published adoption evidence and an explicit support policy. Do not describe research documents or adjacent projects as part of the normative apcore contract.
+    - **implemented**: present in released code and covered by the repository's tests;
+    - **supported**: documented with a maintained compatibility contract;
+    - **experimental**: available for evaluation without a stability promise; and
+    - **planned**: a roadmap item, not a current capability.
+
+    Do not use maturity claims such as “enterprise-grade” or “production ready” without published adoption evidence and an explicit support policy. Do not describe research documents or adjacent projects as part of the normative apcore contract.
+
+    A schema makes a capability contract machine-readable and validatable; it does not guarantee that a model will choose the right tool or recover from an error on its own.
 
 ## Source of Truth
 

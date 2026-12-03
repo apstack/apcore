@@ -1,12 +1,46 @@
 ---
-description: "Incrementally adopt apcore in apps with existing request/correlation IDs using the dual-ID model: W3C trace_id plus preserved x-correlation-id, built into the Context at the HTTP boundary."
+description: "Adopt apcore alongside existing HTTP routes and correlate calls using W3C trace IDs and your application's request IDs."
 ---
 
 # Integrating apcore into Existing Projects
 
-> **Audience:** Teams adopting apcore incrementally in an application that already has its own request-ID, correlation-ID, or tracing system.
+> **Audience:** Teams adopting apcore incrementally in an application with an existing HTTP API.
 
-Existing web applications almost always emit some request identifier already — an `X-Request-ID` header, a Sentry transaction ID, an AWS X-Ray trace segment, or a custom `req_*` string logged on every line. Adopting apcore does **not** mean throwing those away. apcore uses a dual-ID model:
+## Choose the capabilities to register
+
+| Application operation | Integration |
+|---|---|
+| Stable domain query or action used by several callers, or governed by a shared access or approval policy | Register a module. Let HTTP, direct code or an agent surface invoke it through the Executor. |
+| Workbench view with page-specific fields, filters or aggregation | Keep the HTTP route and its response contract. It can use an application's query service or call a shared module when the capability requires apcore governance. |
+| Binary preview or CSV download | Let HTTP handle headers, byte ranges and response encoding. A separately reusable JSON capability can supply the underlying data. |
+
+### Map existing routes with Core
+
+Keep the HTTP method, path template, and OpenAPI `operationId` as they are. For each capability
+you choose to register, assign a stable Canonical `module_id`. For example, map
+`GET /users/{user_id}` with `operationId: getUser` to `api.get_user`. Register the module with that
+explicit ID and have the HTTP handler invoke it through the Executor with the request's
+`Context`. ACL, approval, and audit use the Canonical ID. The mapping lives in your application
+or framework adapter. The Core SDK is the only apcore dependency for this mapping. The
+[Express HTTP example](./adapter-development.md#express-http-usage) shows the context and call path.
+
+The same approach works for a selected operation on a remote API. Register an explicit module
+whose implementation calls that API through your HTTP client. The remote API continues to enforce
+its own access controls. See [Adapter Development](./adapter-development.md#3-naming-conventions)
+for the naming rules and examples.
+
+### When to use Toolkit
+
+Use [apcore-toolkit's OpenAPI Scanner](https://surfaces.apstack.org/toolkit/features/openapi-scanner/)
+when you want to import operations from an OpenAPI document automatically. The scanner extracts
+operation metadata, derives Canonical IDs, and lets you select operations. The HTTP proxy writer
+can register the selected operations as modules, or the YAML writer can export bindings for
+review. Configure each surface's exposure and access policy for the resulting modules.
+
+## Correlate HTTP requests and module calls
+
+Existing web applications often emit a request ID. Keep it alongside the apcore trace ID so the
+same request can be found in application logs and apcore traces.
 
 | Field | Owner | Format | Role |
 |---|---|---|---|
@@ -24,6 +58,12 @@ Every integration does the same three things at the HTTP boundary:
 3. Attach the caller's identity from the auth system already in place.
 
 apcore's `ContextFactory` interface (Python, TypeScript) names this step; in Rust the equivalent is a plain function in your web layer.
+
+Ordinary HTTP handlers can log the same request and trace IDs from the request context. When an
+HTTP handler invokes a registered capability, pass the parent `Context` to the Executor. The
+Executor derives the invocation context with the same `trace_id`. Keep request authentication,
+resource authorization and response handling at the HTTP boundary for routes that invoke the
+application directly. See [Context propagation](../features/context-object.md#auto-propagation-across-calls).
 
 ## Framework examples
 

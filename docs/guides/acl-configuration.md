@@ -6,6 +6,9 @@ description: "How to write and wire apcore ACL files: callers, targets, allow/de
 
 > Configure access control rules between modules.
 
+!!! tip "First time setting up ACL?"
+    Copy the minimal `global_acl.yaml` in **[§2 Quick Start](#2-quick-start)** (always keep `default_effect: deny` and the `audit:` block) and verify your rules using **[§10.2 Testing ACL](#102-testing-acl)**. Come back to **§4–§9** when you need role conditions, call-depth limits, or dynamic runtime rules.
+
 !!! note "Cross-language applicability"
     The ACL file format (YAML) is identical in every SDK. SDK code is shown side by side for Python, TypeScript and Rust. Evaluation semantics — pattern matching, conditions, unevaluable conditions, audit records — are defined in the [ACL System feature spec](../features/acl-system.md) and [PROTOCOL_SPEC §6](../spec/protocol-spec.md#6-acl-specification); this guide shows how to use them.
 

@@ -71,11 +71,10 @@ markdown_extensions:
 nav:
   - Start Here:
       - Overview: index.md
+      - Why apcore?: POSITIONING.md
       - Getting Started: getting-started.md
       - Core Concepts: concepts.md
       - Architecture: architecture.md
-      - Positioning: POSITIONING.md
-      - Scope: SCOPE.md
       - Glossary: glossary.md
   - Guides:
       - guides/index.md
@@ -141,6 +140,7 @@ nav:
           - Type Mapping: spec/type-mapping.md
           - API Surface & Naming: spec/api-surface-conventions.md
       - Reference:
+          - Project Scope: SCOPE.md
           - Algorithm Reference: spec/algorithms.md
           - Security Considerations: spec/security-considerations.md
           - Durability Boundary: spec/design-durability-boundary.md

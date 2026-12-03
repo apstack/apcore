@@ -1,57 +1,80 @@
 ---
-description: "Index of apcore feature specs by category: foundational protocols, execution and workflow, security and governance, reliability and ops, and framework internals; links each subsystem."
+description: "Reference index for apcore subsystems: everyday application developer references (client, modules, governance, observability) and deep framework internals for SDK implementers."
 ---
 
-# Feature Specifications
+<span id="feature-specifications"></span>
 
-> Implementation-ready feature specifications for apcore subsystems.
+# Feature Reference
 
-One page per apcore subsystem: what it does, the contract the SDKs implement, and Python / TypeScript / Rust usage. These pages are the reference for SDK users and implementers; the normative text is the [Protocol Specification](../spec/protocol-spec.md).
+> Complete contract and 3-language (Python, TypeScript, Rust) reference for every apcore subsystem.
 
-## Specification Categories
+!!! tip "New to apcore?"
+    This section is a **reference manual** — you do not need to read it cover to cover. Start with [Getting Started](../getting-started.md) and the task-oriented [User Guides](../guides/index.md), then come back here when you need exact API signatures, config keys, or edge-case behavior. For normative RFC 2119 rules, see the [Protocol Specification](../spec/protocol-spec.md).
 
-### Foundational Protocols
-*Primary interfaces for defining and interacting with modules.*
-- [Module Interface](./module-interface.md) — The fundamental contract of an apcore module.
-- [Context Object](./context-object.md) — Per-invocation state and shared data.
-- [APCore Client](./apcore-client.md) — The unified entry point for all SDK features.
-- [Bindings (Decorator/YAML)](./decorator-bindings.md) — How code is mapped to the standard.
-- [ID Normalization](./id-normalization.md) — Bare-name canonicalization and non-repairing module-ID conversion.
+<span id="specification-categories"></span>
 
-### Execution & Workflow
-*The runtime behavior of the execution engine.*
-- [Core Executor](./core-executor.md) — The 11-step pipeline mechanics.
-- [Execution Pipeline](./execution-pipeline.md) — The Step protocol, strategy presets, and the pipeline engine.
-- [Streaming Pipeline](./streaming.md) — Incremental output and chunk merging.
-- [Async Task Management](./async-tasks.md) — Background execution and concurrency.
-- [Cancellation Mechanism](./cancellation.md) — Cooperative cancellation via cancel tokens (no forced termination).
+## Part 1 — Everyday Reference (Application Developers)
+
+The subsystems most application teams use directly.
+
+<span id="foundational-protocols"></span>
+
+### Core API & Modules
+*Primary interfaces for defining, binding, and calling modules.*
+
+- [APCore Client](./apcore-client.md) — The recommended unified entry point (`call`, `validate`, `stream`, `use`, `discover`).
+- [Module Interface](./module-interface.md) — The module contract, behavioral annotations, lifecycle hooks, `preflight()`, and `preview()`.
+- [Context Object](./context-object.md) — Per-invocation `trace_id`, `identity`, `call_chain`, `cancel_token`, and shared `data`.
+- [Bindings (Decorator/YAML)](./decorator-bindings.md) — Function decorators and zero-code YAML bindings.
+- [ID Normalization](./id-normalization.md) — Bare-name canonicalization and module-ID validation rules.
 
 ### Security & Governance
-*Guardrails, identity, and access control.*
-- [ACL System](./acl-system.md) — Pattern-based permission rules.
-- [ACL-aware Capability Discovery](./capability-discovery.md) — Caller-scoped summaries and full-schema lookup.
-- [Identity System](./identity-system.md) — Caller representation and roles.
-- [Approval System](./approval-system.md) — Human-in-the-loop gates.
-- [Call Chain Guard](./call-chain-guard.md) — Recursion and depth protection.
+*Guardrails, caller identity, permissions, and human-in-the-loop approval.*
 
-### Reliability & Ops
-*Observability, errors, and system-level introspection.*
-- [Observability](./observability.md) — Tracing, spans, and exporters.
-- [Metrics & Usage](./metrics-and-usage.md) — Call counters, latency histograms, and usage tracking.
+- [ACL System](./acl-system.md) — Default-deny pattern rules (`caller_id → target_id`), conditions, and audit logging.
+- [Approval System](./approval-system.md) — Human-in-the-loop approval gate, sync/async resume, and `ExecutionPolicy`.
+- [Identity System](./identity-system.md) — Caller representation (`id`, `type`, `roles`, `attrs`).
+- [Call Chain Guard](./call-chain-guard.md) — Depth limits, circular-call detection, and repeat-frequency protection.
+- [ACL-aware Capability Discovery](./capability-discovery.md) — Caller-scoped module summaries and schema lookup.
+
+### Execution & Workflow
+*How calls run, stream, execute in the background, or cancel.*
+
+- [Core Executor](./core-executor.md) — The 11-step execution pipeline mechanics.
+- [Execution Pipeline](./execution-pipeline.md) — The Step protocol, preset strategies, and custom pipeline steps.
+- [Streaming Pipeline](./streaming.md) — Incremental output chunks and deep-merge completion.
+- [Async Task Management](./async-tasks.md) — Background execution, concurrency limits, and pluggable `TaskStore`.
+- [Cancellation Mechanism](./cancellation.md) — Cooperative cancellation via cancel tokens.
+
+<span id="reliability-ops"></span>
+
+### Reliability & Observability
+*Tracing, metrics, redaction, structured errors, events, and runtime introspection.*
+
+- [Observability](./observability.md) — W3C tracing, spans, sampling, exporters, and `ContextLogger`.
+- [Redaction](./redaction.md) — Automatic redaction of `x-sensitive` fields and configured secret patterns.
+- [Error & AI Guidance](./error-system.md) — Error codes and recovery fields (`retryable`, `user_fixable`, `ai_guidance`).
+- [Metrics & Usage](./metrics-and-usage.md) — Call counters, latency histograms, Prometheus rendering, and usage tracking.
 - [Error History](./error-history.md) — Recent-error aggregation for introspection.
-- [Redaction](./redaction.md) — Sensitive-key redaction in logs, traces, and events.
-- [Error & AI Guidance](./error-system.md) — Self-healing error protocols.
-- [Event System](./event-system.md) — Framework-wide async event bus.
-- [System Modules (system.*)](./system-modules.md) — Built-in control plane modules.
+- [Event System](./event-system.md) — Framework-wide async event bus and subscribers.
+- [System Modules (system.*)](./system-modules.md) — Built-in health, manifest, usage, and runtime control modules.
 
-### Framework Internals
-*Deep-level infrastructure, primarily for SDK implementers.*
-- [Registry System](./registry-system.md) — Discovery and module management.
-- [Schema System](./schema-system.md) — JSON Schema processing and validation.
-- [Artifact References](./artifact-references.md) — Opt-in opaque artifact metadata, schema assertions, and bounded host reads.
-- [Extension Points](./extension-system.md) — The pluggable architecture.
-- [Middleware System](./middleware-system.md) — The onion execution model.
-- [Multi-Module Discovery](./multi-module-discovery.md) — Multi-class file scanning.
-- [Config Bus](./config-bus.md) — Unified multi-package configuration.
+---
 
-For a high-level overview of how these features fit together, see the [Architecture Design](../architecture.md) or the [Core Concepts](../concepts.md).
+<span id="framework-internals"></span>
+
+## Part 2 — Framework Internals (Advanced & SDK Implementers)
+
+*Lower-level infrastructure for custom extensions, multi-package hosting, and SDK authors.*
+
+- [Registry System](./registry-system.md) — Discovery, registration, dependency ordering, and hot-reload draining.
+- [Schema System](./schema-system.md) — JSON Schema Draft 2020-12 loading, `$ref` resolution, and validation.
+- [Middleware System](./middleware-system.md) — Onion execution model, built-in middleware, and step middleware.
+- [Extension Points](./extension-system.md) — Replacing discoverers, validators, ACL, and approval handlers.
+- [Config Bus](./config-bus.md) — Unified multi-package YAML configuration and env-var binding.
+- [Multi-Module Discovery](./multi-module-discovery.md) — Opt-in multi-class file scanning.
+- [Artifact References](./artifact-references.md) — Opaque artifact metadata and bounded host reads.
+
+---
+
+For the high-level mental model, see [Core Concepts](../concepts.md) or [Architecture Design](../architecture.md).

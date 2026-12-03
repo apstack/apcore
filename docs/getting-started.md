@@ -1,12 +1,17 @@
 ---
-description: "Quick-start for apcore: install the Python, TypeScript, or Rust SDK and build your first AI-perceivable module via the APCore client and module registration."
+description: "Quick-start for apcore: install the Python, TypeScript, or Rust SDK and run your first governed module with schema validation and destructive-action approval."
 ---
 
 # Getting Started
 
-apcore defines a governed, agent-readable capability boundary for your application. It combines enforced schemas, behavioral metadata, access rules, approval gates, and structured error guidance without promising that a model will select or repair a call automatically.
+In 5 minutes, you will install an apcore SDK, define a governed business capability (`billing.refund`), and see three core guarantees in action:
 
-Whether you are building from scratch or upgrading a legacy system, apcore provides a path for you. See [Choose Your Integration Path](./guides/creating-modules.md#choose-your-integration-path) for details.
+1. **Fail-closed safety** — a module marked `destructive` refuses to execute until an approval handler is wired.
+2. **Enforced contracts** — invalid inputs are rejected before your business function ever runs.
+3. **One definition, any surface** — the same registered module can be called from code or projected to MCP, A2A, CLI, or HTTP.
+
+!!! tip "Upgrading an existing codebase?"
+    You do not need to rewrite existing services. See [Choose Your Integration Path](./guides/creating-modules.md#choose-your-integration-path) or [Integrating Existing Projects](./guides/integrating-existing-projects.md) for zero-intrusion registration and YAML bindings.
 
 ## 1. Installation
 
@@ -20,7 +25,7 @@ Whether you are building from scratch or upgrading a legacy system, apcore provi
 
 === "TypeScript"
 
-    In a new project, set up ESM and install the SDK and the dependencies used in the example.
+    In a new project, enable ESM and install the SDK along with TypeBox for schemas.
 
     ```bash
     npm init -y
@@ -34,46 +39,68 @@ Whether you are building from scratch or upgrading a legacy system, apcore provi
 === "Rust"
 
     ```bash
+    cargo new --bin apcore-quickstart
+    cd apcore-quickstart
     cargo add apcore async-trait serde_json
     cargo add tokio --features macros,rt-multi-thread
     ```
 
     Requires Rust 1.86+.
 
-## 2. Your First Module
+<span id="2-your-first-module"></span>
 
-The `APCore` client is the recommended entry point. It manages Registry and Executor for you.
+## 2. Your First Governed Module
+
+The `APCore` client is the recommended entry point. It manages the `Registry` and `Executor` for you.
+
+This example defines `billing.refund` as a `destructive` module, verifies that it fails closed without an approval handler, attaches a handler, executes a valid call, and confirms that a zero-cent refund is rejected before the function runs.
 
 === "Python"
 
     <!-- executable-example: quick-start -->
 
     ```python
-    from apcore import APCore
+    from typing import Annotated
+
+    from apcore import APCore, ApprovalDeniedError, AutoApproveHandler, SchemaValidationError
+    from pydantic import Field
 
     client = APCore()
 
-    @client.module(id="math.add", description="Add two numbers", tags=["math"])
-    def add(a: int, b: int) -> dict:
-        return {"sum": a + b}
 
-    # Call the module
-    result = client.call("math.add", {"a": 10, "b": 5})
-    assert result == {"sum": 15}
-    print(result)  # {'sum': 15}
+    @client.module(
+        id="billing.refund",
+        description="Issue a refund for an order",
+        destructive=True,
+    )
+    def refund(order_id: str, amount_cents: Annotated[int, Field(ge=1)]) -> dict:
+        return {"refunded": order_id, "amount_cents": amount_cents}
+
+
+    # 1. Destructive modules fail closed until an approval handler is attached.
+    try:
+        client.call("billing.refund", {"order_id": "ord-1", "amount_cents": 2500})
+        raise AssertionError("expected ApprovalDeniedError")
+    except ApprovalDeniedError as err:
+        print(f"Blocked without handler: {err.code}")
+
+    # 2. Attach an approval handler (use a real review policy in production).
+    client.executor.set_approval_handler(AutoApproveHandler())
+
+    # 3. Valid calls run and return validated output.
+    result = client.call("billing.refund", {"order_id": "ord-1", "amount_cents": 2500})
+    assert result == {"refunded": "ord-1", "amount_cents": 2500}
+    print(result)
+
+    # 4. Invalid inputs are rejected before your function ever executes.
+    try:
+        client.call("billing.refund", {"order_id": "ord-1", "amount_cents": 0})
+        raise AssertionError("expected SchemaValidationError")
+    except SchemaValidationError as err:
+        print(f"Rejected invalid input: {err.code}")
     ```
 
-    For simple scripts, you can also use the global `apcore.*` functions directly:
-
-    ```python
-    import apcore
-
-    @apcore.module(id="math.add", description="Add two numbers")
-    def add(a: int, b: int) -> dict:
-        return {"sum": a + b}
-
-    result = apcore.call("math.add", {"a": 10, "b": 5})
-    ```
+    Save the example as `example.py` and run `python example.py`.
 
 === "TypeScript"
 
@@ -82,26 +109,58 @@ The `APCore` client is the recommended entry point. It manages Registry and Exec
     ```typescript
     import assert from 'node:assert/strict';
     import { Type } from '@sinclair/typebox';
-    import { APCore } from 'apcore-js';
+    import {
+      APCore,
+      ApprovalDeniedError,
+      AutoApproveHandler,
+      SchemaValidationError,
+      createAnnotations,
+    } from 'apcore-js';
 
     const client = new APCore();
 
-    const addition = client.module({
-      id: 'math.add',
-      description: 'Add two numbers',
-      tags: ['math'],
-      inputSchema: Type.Object({ a: Type.Number(), b: Type.Number() }),
-      outputSchema: Type.Object({ sum: Type.Number() }),
-      execute: (inputs) => ({ sum: (inputs.a as number) + (inputs.b as number) }),
+    const refund = client.module({
+      id: 'billing.refund',
+      description: 'Issue a refund for an order',
+      annotations: createAnnotations({ destructive: true }),
+      inputSchema: Type.Object({
+        order_id: Type.String(),
+        amount_cents: Type.Integer({ minimum: 1 }),
+      }),
+      outputSchema: Type.Object({
+        refunded: Type.String(),
+        amount_cents: Type.Integer(),
+      }),
+      execute: (inputs) => ({
+        refunded: inputs.order_id as string,
+        amount_cents: inputs.amount_cents as number,
+      }),
     });
 
-    await addition.registration;
-    const result = await client.call('math.add', { a: 10, b: 5 });
-    assert.deepEqual(result, { sum: 15 });
-    console.log(result); // { sum: 15 }
+    await refund.registration;
+
+    // 1. Destructive modules fail closed until an approval handler is attached.
+    await assert.rejects(
+      () => client.call('billing.refund', { order_id: 'ord-1', amount_cents: 2500 }),
+      ApprovalDeniedError,
+    );
+
+    // 2. Attach an approval handler (use a real review policy in production).
+    client.executor.setApprovalHandler(new AutoApproveHandler());
+
+    // 3. Valid calls run and return validated output.
+    const result = await client.call('billing.refund', { order_id: 'ord-1', amount_cents: 2500 });
+    assert.deepEqual(result, { refunded: 'ord-1', amount_cents: 2500 });
+    console.log(result);
+
+    // 4. Invalid inputs are rejected before your function ever executes.
+    await assert.rejects(
+      () => client.call('billing.refund', { order_id: 'ord-1', amount_cents: 0 }),
+      SchemaValidationError,
+    );
     ```
 
-    Save the example as `example.ts`, then compile and run it.
+    Save the example as `example.ts`, then compile and run it:
 
     ```bash
     npx tsc --strict --module NodeNext --target ES2022 --outDir dist example.ts
@@ -114,431 +173,165 @@ The `APCore` client is the recommended entry point. It manages Registry and Exec
 
     ```rust
     use apcore::errors::ModuleError;
-    use apcore::{APCore, Context, Module};
+    use apcore::{
+        APCore, APCoreOptions, AutoApproveHandler, Context, ErrorCode, Module, ModuleAnnotations,
+    };
     use async_trait::async_trait;
     use serde_json::{json, Value};
 
-    struct AddModule;
+    struct RefundModule;
 
     // The module ID is supplied at registration, not by the trait.
     #[async_trait]
-    impl Module for AddModule {
-        fn description(&self) -> &str { "Add two numbers" }
+    impl Module for RefundModule {
+        fn description(&self) -> &str {
+            "Issue a refund for an order"
+        }
+
+        fn annotations(&self) -> ModuleAnnotations {
+            ModuleAnnotations {
+                destructive: true,
+                ..Default::default()
+            }
+        }
 
         fn input_schema(&self) -> Value {
             json!({
                 "type": "object",
-                "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
-                "required": ["a", "b"]
+                "properties": {
+                    "order_id": {"type": "string"},
+                    "amount_cents": {"type": "integer", "minimum": 1}
+                },
+                "required": ["order_id", "amount_cents"]
             })
         }
 
         fn output_schema(&self) -> Value {
-            json!({"type": "object", "properties": {"sum": {"type": "integer"}}})
+            json!({
+                "type": "object",
+                "properties": {
+                    "refunded": {"type": "string"},
+                    "amount_cents": {"type": "integer"}
+                },
+                "required": ["refunded", "amount_cents"]
+            })
         }
 
-        async fn execute(
-            &self,
-            inputs: Value,
-            _ctx: &Context<Value>,
-        ) -> Result<Value, ModuleError> {
-            let a = inputs["a"].as_i64().unwrap_or(0);
-            let b = inputs["b"].as_i64().unwrap_or(0);
-            Ok(json!({"sum": a + b}))
+        async fn execute(&self, inputs: Value, _ctx: &Context<Value>) -> Result<Value, ModuleError> {
+            let order_id = inputs["order_id"].as_str().unwrap_or_default();
+            let amount_cents = inputs["amount_cents"].as_i64().unwrap_or(0);
+            Ok(json!({"refunded": order_id, "amount_cents": amount_cents}))
         }
     }
 
     #[tokio::main]
-    async fn main() -> Result<(), ModuleError> {
-        let client = APCore::new();
-        client.register("math.add", Box::new(AddModule))?;
+    async fn main() -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Destructive modules fail closed until an approval handler is configured.
+        let ungated = APCore::new();
+        ungated.register("billing.refund", Box::new(RefundModule))?;
+        let denied = ungated
+            .call(
+                "billing.refund",
+                json!({"order_id": "ord-1", "amount_cents": 2500}),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code, ErrorCode::ApprovalDenied);
 
+        // 2. Configure an approval handler (use a real review policy in production).
+        let client = APCore::try_start(APCoreOptions {
+            approval_handler: Some(Box::new(AutoApproveHandler)),
+            ..Default::default()
+        })?;
+        client.register("billing.refund", Box::new(RefundModule))?;
+
+        // 3. Valid calls run and return validated output.
         let result = client
-            .call("math.add", json!({"a": 10, "b": 5}), None, None)
+            .call(
+                "billing.refund",
+                json!({"order_id": "ord-1", "amount_cents": 2500}),
+                None,
+                None,
+            )
             .await?;
-        assert_eq!(result, json!({"sum": 15}));
-        println!("{result}"); // {"sum":15}
+        assert_eq!(result, json!({"refunded": "ord-1", "amount_cents": 2500}));
+        println!("{result}");
+
+        // 4. Invalid inputs are rejected before your module ever executes.
+        let invalid = client
+            .call(
+                "billing.refund",
+                json!({"order_id": "ord-1", "amount_cents": 0}),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(invalid.code, ErrorCode::SchemaValidationError);
         Ok(())
     }
     ```
 
     Save the example as `src/main.rs` in your Cargo project and run `cargo run`.
 
-## 3. Preflight Validation
+!!! note "Replace `AutoApproveHandler` before production"
+    `AutoApproveHandler` is useful for local tests and demos. In production, wire a `CallbackApprovalHandler` or human review workflow — see the [Approval Flow cookbook](./guides/cookbook-approval-flow.md).
 
-Before executing, you can validate inputs without running the module:
+<span id="3-preflight-validation"></span>
+
+## 3. Dry-Run Checks with Preflight
+
+Before running a side-effecting call, callers (or an agent UI) can dry-run the pipeline checks — call-chain guard, module lookup, ACL, approval requirement, and input validation — without executing the module:
 
 === "Python"
 
     ```python
-    preflight = client.validate("math.add", {"a": 10, "b": 5})
-    if preflight.valid:
-        print("All checks passed")
-    else:
-        print(f"Errors: {preflight.errors}")
+    preflight = client.validate("billing.refund", {"order_id": "ord-1", "amount_cents": 2500})
+    print(f"valid={preflight.valid}, requires_approval={preflight.requires_approval}")
     ```
 
 === "TypeScript"
 
     ```typescript
-    const preflight = await client.validate('math.add', { a: 10, b: 5 });
-    if (preflight.valid) {
-      console.log('All checks passed');
-    } else {
-      console.log('Errors:', preflight.errors);
-    }
+    const preflight = await client.validate('billing.refund', { order_id: 'ord-1', amount_cents: 2500 });
+    console.log({ valid: preflight.valid, requiresApproval: preflight.requiresApproval });
     ```
 
 === "Rust"
 
     ```rust
-    let inputs = json!({"a": 10, "b": 5});
-    let preflight = client.validate("math.add", &inputs, None).await?;
-    if preflight.valid {
-        println!("All checks passed");
-    } else {
-        println!("Errors: {:?}", preflight.errors);
-    }
+    let inputs = json!({"order_id": "ord-1", "amount_cents": 2500});
+    let preflight = client.validate("billing.refund", &inputs, None).await?;
+    println!("valid={}, requires_approval={}", preflight.valid, preflight.requires_approval);
     ```
 
-## 4. Streaming
+## 4. Expose the Same Module to Agents
 
-Modules that implement `stream()` can yield output chunks incrementally:
+Once a capability is registered with apcore, you do not have to re-implement schemas, ACL rules, or approval checks for each caller surface:
 
-=== "Python"
-
-    ```python
-    async for chunk in client.stream("my.streaming_module", {"query": "hello"}):
-        print(chunk)
-    ```
-
-=== "TypeScript"
-
-    ```typescript
-    for await (const chunk of client.stream('my.streaming_module', { query: 'hello' })) {
-      console.log(chunk);
-    }
-    ```
-
-=== "Rust"
-
-    ```rust
-    use futures_util::StreamExt;
-
-    // `stream()` returns a Stream, not a Future — poll it, do not await it.
-    let mut chunks = client.stream("my.streaming_module", json!({"query": "hello"}), None, None);
-    while let Some(chunk) = chunks.next().await {
-        println!("{}", chunk?);
-    }
-    ```
-
-## 5. Auto-Discovery (Directory as ID)
-
-Instead of manual registration, apcore can automatically discover modules in a directory.
-
-=== "Python"
-
-    Project structure:
-    ```text
-    my-project/
-    └── extensions/
-        └── math/
-            └── add.py  # Contains the module
-    ```
-
-    ```python
-    from apcore import APCore
-
-    client = APCore()
-    client.discover()
-    # Module ID is automatically "math.add"
-    result = client.call("math.add", {"a": 10, "b": 5})
-    ```
-
-=== "TypeScript"
-
-    Project structure:
-    ```text
-    my-project/
-    └── extensions/
-        └── math/
-            └── add.ts  # Export default or named module
-    ```
-
-    ```typescript
-    import { APCore } from 'apcore-js';
-
-    const client = new APCore();
-    await client.discover();
-    // Module ID is automatically "math.add"
-    const result = await client.call('math.add', { a: 10, b: 5 });
-    ```
-
-=== "Rust"
-
-    Project structure:
-    ```text
-    my-project/
-    └── extensions/
-        └── math/
-            └── add.rs  # Rust module file
-    ```
-
-    ```rust
-    let mut client = APCore::new();
-    client.discover().await?;
-    // Module ID is automatically "math.add"
-    let result = client.call("math.add", json!({"a": 10, "b": 5}), None, None).await?;
-    ```
-
-## 6. Adding Middleware
-
-Middleware can intercept calls for logging, tracing, or security.
-
-=== "Python"
-
-    ```python
-    from apcore import LoggingMiddleware, StdoutExporter, TracingMiddleware
-
-    client.use(LoggingMiddleware())
-    # TracingMiddleware requires an exporter (or a processor) — it raises otherwise.
-    client.use(TracingMiddleware(exporter=StdoutExporter()))
-    ```
-
-=== "TypeScript"
-
-    ```typescript
-    import { ObsLoggingMiddleware } from 'apcore-js/full';
-
-    client.use(new ObsLoggingMiddleware());
-    ```
-
-=== "Rust"
-
-    ```rust
-    use apcore::middleware::LoggingMiddleware;
-    use apcore::observability::TracingMiddleware;
-
-    client.use_middleware(Box::new(LoggingMiddleware::with_defaults()))?;
-    // There is one TracingMiddleware. The `OtelTracingMiddleware` alias existed
-    // only to dodge a name collision with a second, withdrawn one; see
-    // features/middleware-system.md §1.3.
-    client.use_middleware(Box::new(TracingMiddleware::new(exporter)))?;
-    ```
-
-## 7. Advanced: Manual Registry + Executor
-
-For full control, you can manage Registry and Executor separately:
-
-=== "Python"
-
-    ```python
-    from apcore import Registry, Executor, module
-
-    registry = Registry(extensions_dir="./extensions")
-    registry.discover()
-
-    executor = Executor(registry=registry)
-    result = executor.call("math.add", {"a": 10, "b": 5})
-    ```
-
-=== "TypeScript"
-
-    ```typescript
-    import { Registry, Executor } from 'apcore-js';
-
-    const registry = new Registry({ extensionsDir: './extensions' });
-    await registry.discover();
-
-    const executor = new Executor({ registry });
-    const result = await executor.call('math.add', { a: 10, b: 5 });
-    ```
-
-=== "Rust"
-
-    ```rust
-    use apcore::{Config, Executor, Registry};
-    use serde_json::json;
-
-    // Enable the `discovery` Cargo feature to scan an extensions directory,
-    // or register modules directly on `Registry::new()`.
-    let registry = Registry::new();
-    let executor = Executor::new(registry, Config::default());
-    let result = executor.call("math.add", json!({"a": 10, "b": 5}), None, None).await?;
-    ```
-
-## 8. Global Entry Points
-
-All `APCore` client methods are also available as module-level functions via a default client instance:
-
-=== "Python"
-
-    ```python
-    import apcore
-
-    # Registration
-    @apcore.module(id="math.add", description="Add two numbers")
-    def add(a: int, b: int) -> dict:
-        return {"sum": a + b}
-
-    apcore.register("math.add", my_module)   # Direct registration
-    apcore.discover()                         # Auto-discover from extensions dir
-
-    # Execution
-    result = apcore.call("math.add", {"a": 1, "b": 2})
-    preflight = apcore.validate("math.add", {"a": 1})
-    # apcore.stream(), apcore.call_async() also available
-
-    # Discovery & Inspection
-    modules = apcore.list_modules(prefix="math.")
-    desc = apcore.describe("math.add")
-
-    # Middleware
-    apcore.use(LoggingMiddleware())
-    apcore.use_before(lambda mid, inp, ctx: print(f"→ {mid}"))
-    apcore.use_after(lambda mid, inp, out, ctx: print(f"← {mid}"))
-    apcore.remove(mw)
-
-    # Events & Control (requires config with sys_modules enabled)
-    sub = apcore.on("apcore.module.toggled", handler)
-    apcore.off(sub)
-    apcore.disable("some.module", reason="maintenance")
-    apcore.enable("some.module", reason="done")
-    ```
-
-=== "TypeScript"
-
-    TypeScript does not have module-level functions. Use an `APCore` instance directly:
-
-    ```typescript
-    import { APCore, LoggingMiddleware } from "apcore-js";
-
-    const client = new APCore();
-
-    // Registration
-    await client.register("math.add", myModule);
-    await client.discover();
-
-    // Execution
-    const result = await client.call("math.add", { a: 1, b: 2 });
-    const preflight = await client.validate("math.add", { a: 1 });
-
-    // Discovery & Inspection
-    const modules = client.listModules({ prefix: "math." });
-    const desc = client.describe("math.add");
-
-    // Middleware
-    client.use(new LoggingMiddleware());
-    client.useBefore((mid, inp, ctx) => console.log(`→ ${mid}`));
-    client.useAfter((mid, inp, out, ctx) => console.log(`← ${mid}`));
-
-    // Events & Control
-    const sub = client.on("apcore.module.toggled", handler);
-    client.off(sub);
-    await client.disable("some.module", "maintenance");
-    await client.enable("some.module");
-    ```
-
-=== "Rust"
-
-    Rust does not provide a global singleton. Use an explicit `APCore` instance:
-
-    ```rust
-    use apcore::APCore;
-    use serde_json::json;
-
-    let client = APCore::new();
-    client.discover().await?;
-
-    let result = client.call("math.add", json!({"a": 1, "b": 2}), None, None).await?;
-    let modules = client.list_modules(None, Some("math."));
-    let desc = client.describe("math.add");
-    ```
-
-See [APCore Client](features/apcore-client.md) for the full reference.
-
-## 9. System Modules
-
-When configured with `sys_modules.enabled: true`, APCore auto-registers built-in `system.*` modules for health monitoring, usage analytics, manifest inspection, and runtime control.
-
-=== "Python"
-
-    ```python
-    from apcore import APCore
-    from apcore.config import Config
-
-    config = Config.load("apcore.yaml")
-    client = APCore(config=config)
-
-    # Health overview
-    health = client.call("system.health.summary", {})
-    print(health["summary"])  # {"total_modules": 12, "healthy": 10, ...}
-
-    # Usage statistics
-    usage = client.call("system.usage.summary", {"period": "24h"})
-
-    # Module manifest
-    manifest = client.call("system.manifest.full", {"prefix": "math."})
-
-    # Runtime control (requires approval handler + events enabled)
-    client.disable("risky.module", reason="investigating issue")
-    client.enable("risky.module", reason="issue resolved")
-    ```
-
-=== "TypeScript"
-
-    ```typescript
-    import { APCore, Config } from 'apcore-js/full';
-
-    const config = Config.load('apcore.yaml');
-    const client = new APCore({ config });
-
-    // Health overview
-    const health = await client.call('system.health.summary', {});
-    console.log(health.summary); // { total_modules: 12, healthy: 10, ... }
-
-    // Usage statistics
-    const usage = await client.call('system.usage.summary', { period: '24h' });
-
-    // Module manifest
-    const manifest = await client.call('system.manifest.full', { prefix: 'math.' });
-
-    // Runtime control (requires approval handler + events enabled)
-    await client.disable('risky.module', 'investigating issue');
-    await client.enable('risky.module', 'issue resolved');
-    ```
-
-=== "Rust"
-
-    ```rust
-    use apcore::APCore;
-    use serde_json::json;
-
-    let client = APCore::from_path("apcore.yaml")?;
-
-    // Health overview
-    let health = client.call("system.health.summary", json!({}), None, None).await?;
-
-    // Usage statistics
-    let usage = client.call("system.usage.summary", json!({"period": "24h"}), None, None).await?;
-
-    // Module manifest
-    let manifest = client.call("system.manifest.full", json!({"prefix": "math."}), None, None).await?;
-    ```
-
-See [System Modules](features/system-modules.md) for the full module reference.
+- **MCP tools**: project registered modules with [apcore-mcp](https://github.com/apstack/apcore-surfaces/tree/main/mcp).
+- **A2A skills**: publish Agent Card metadata and skills with [apcore-a2a](https://github.com/apstack/apcore-surfaces/tree/main/a2a).
+- **CLI commands**: map module schemas to flags and subcommands with [apcore-cli](https://github.com/apstack/apcore-surfaces/tree/main/cli).
+- **End-to-end walkthrough**: see the runnable [Python Golden Path example](https://github.com/apstack/apcore/tree/main/examples/python/golden-path), which calls the exact same governed module from both Python code and MCP.
 
 ## Next Steps
 
-Before exposing modules to external callers, attach an ACL and configure approval enforcement for sensitive operations. Review the [security setup](spec/security-considerations.md#3-operational-guidance) and the [output publication boundary](spec/security-considerations.md#publishing-module-output).
+Before exposing modules to external callers, attach an ACL file and review the [security setup](./spec/security-considerations.md#3-operational-guidance) and [output publication boundary](./spec/security-considerations.md#publishing-module-output).
 
-- [APCore Client](features/apcore-client.md) - Complete unified client reference.
-- [Creating Modules Guide](guides/creating-modules.md) - Deep dive into module definition.
-- [Schema Definition Guide](guides/schema-definition.md) - Learn about advanced validation.
-- [ACL Configuration](guides/acl-configuration.md) - Secure your modules.
-- [Event System](features/event-system.md) - Framework event bus and subscribers.
-- [System Modules](features/system-modules.md) - Built-in health, usage, and control modules.
-- [apcore-toolkit](https://github.com/apstack/apcore-surfaces/tree/main/toolkit) - Shared scanner, schema extraction, and output toolkit.
-- [apcore-mcp](https://github.com/apstack/apcore-surfaces/tree/main/mcp) - Expose these modules as an MCP Server.
-- [apcore-a2a](https://github.com/apstack/apcore-surfaces/tree/main/a2a) - Expose these modules as an A2A Agent.
-- [apcore-cli](https://github.com/apstack/apcore-surfaces/tree/main/cli) - Expose these modules as CLI commands.
+| Goal | Go to |
+|---|---|
+| Understand the 5 core building blocks | [Core Concepts](./concepts.md) |
+| Wrap existing functions, classes, or YAML bindings | [Creating Modules Guide](./guides/creating-modules.md) |
+| Add real human-in-the-loop approval (sync or async resume) | [Cookbook — Approval Flow](./guides/cookbook-approval-flow.md) |
+| Enforce caller → target permissions (`default_effect: deny`) | [ACL Configuration Guide](./guides/acl-configuration.md) |
+| Add logging, tracing, and `x-sensitive` redaction | [Cookbook — Observability](./guides/cookbook-observability.md) |
+| Adopt apcore in an existing HTTP service | [Integrating Existing Projects](./guides/integrating-existing-projects.md) |
+| Choose in-memory vs. full config-driven runtime | [Runtime Profiles](./guides/runtime-profiles.md) |
+| Stream results | [Streaming Cookbook](./guides/cookbook-streaming.md){ #4-streaming } |
+| Discover modules from a directory | [Class-Based Modules and Auto-Discovery](./guides/creating-modules.md#4-class-based-modules-auto-discovery){ #5-auto-discovery-directory-as-id } |
+| Add middleware | [Writing Middleware](./guides/middleware.md){ #6-adding-middleware } |
+| Assemble a Registry and Executor | [Core Executor](./features/core-executor.md#usage){ #7-advanced-manual-registry-executor } |
+| Use Python’s module-level shortcuts | [Function Registration](./guides/creating-modules.md#1-register-a-function-module){ #8-global-entry-points } |
+| Use built-in health, usage, or control modules | [System Modules](./features/system-modules.md){ #9-system-modules } |

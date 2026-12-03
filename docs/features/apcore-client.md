@@ -10,40 +10,40 @@ description: "APCore facade over Registry, Executor, Config: zero- or full-confi
 
 ## Overview
 
-`APCore` is the recommended entry point for application code. It owns a Registry and an Executor, optionally a Config, and — when configuration asks for them — the system modules, the event bus and config-driven tracing, so callers do not wire these components together by hand. It supports zero-config construction for prototypes and tests, and config-driven construction for production.
+`APCore` is the recommended entry point for application code. It owns a `Registry` and an `Executor`, optionally a `Config`, and — when configuration asks for them — the system modules, the event bus, and config-driven tracing, so callers do not wire these components together by hand. It supports zero-config construction for prototypes and tests, and config-driven construction for production.
 
-## Requirements
+!!! tip "New to `APCore`?"
+    See [Getting Started](../getting-started.md) for a 5-minute walkthrough or [Runtime Profiles](../guides/runtime-profiles.md) to choose between the default in-memory client and the full config-driven assembly.
 
-### Unified Facade
-- Provide a single `APCore` class that wraps a Registry and an Executor, and optionally a Config and a MetricsCollector.
-- Accept configuration as a `Config` object (`Config.load(path)` loads one from a file). Rust additionally offers `APCore::from_path(path)`.
-- If no Registry or Executor is supplied, the client **MUST** create them. When an Executor is supplied, its Registry is used and a separately supplied `registry` is ignored.
-- If a Config with `sys_modules.enabled: true` is supplied, the client **MUST** register the system modules and their middleware (see [Construction with a Config](#construction-with-a-config)).
+<span id="requirements"></span> <span id="unified-facade"></span>
 
-### Module Lifecycle
-- Support function registration (`client.module()`), direct registration (`client.register()`), and discovery (`client.discover()`).
-- Support module listing with optional tag and prefix filtering.
-- Support module description generation (`client.describe()`) for AI/LLM tool discovery.
-- The client is ready after construction. Use `shutdown()` at the end of the host lifecycle to drain and unload the Registry. Python's reusable `close()` releases its cached synchronous event loop and event delivery resources.
+??? note "SDK Implementation Requirements (for SDK implementers)"
 
-### Execution
-- Provide synchronous (`call()`, Python only), asynchronous (`call_async()` / `call()`), and streaming (`stream()`) execution that delegates to the Executor.
-- Provide a non-destructive preflight, `validate()`, that evaluates pure pipeline steps, reports the approval requirement, and runs permitted module preflight hooks ([PROTOCOL_SPEC §12.8](../spec/protocol-spec.md#128-executorvalidate-cross-language-implementation-guide)).
+    **Unified Facade**
 
-### Middleware
-- Support middleware registration: `use()` (Rust: `use_middleware()`), `use_before()`, `use_after()`.
-- Support removal of exactly one registration (by identity in Python/TypeScript, by handle in Rust).
+    - Provide a single `APCore` class that wraps a Registry and an Executor, and optionally a Config and a MetricsCollector.
+    - Accept configuration as a `Config` object (`Config.load(path)` loads one from a file). Rust additionally offers `APCore::from_path(path)`.
+    - If no Registry or Executor is supplied, the client **MUST** create them. When an Executor is supplied, its Registry is used and a separately supplied `registry` is ignored.
+    - If a Config with `sys_modules.enabled: true` is supplied, the client **MUST** register the system modules and their middleware (see [Construction with a Config](#construction-with-a-config)).
 
-### Event System
-- When system-module events are enabled, expose `on()` / `off()` for subscribing to framework events.
-- The `events` property **MUST** expose the underlying `EventEmitter`, or `None`/`null` when events are not configured.
+    **Module Lifecycle**
 
-### Module Control
-- When system modules are enabled, expose `disable()` / `enable()` for runtime module toggling.
-- These methods **MUST** delegate to the `system.control.toggle_feature` module, so they run through the full pipeline (ACL, approval, middleware, events).
+    - Support function registration (`client.module()`), direct registration (`client.register()`), and discovery (`client.discover()`).
+    - Support module listing with optional tag and prefix filtering.
+    - Support module description generation (`client.describe()`) for AI/LLM tool discovery.
+    - The client is ready after construction. Use `shutdown()` at the end of the host lifecycle to drain and unload the Registry. Python's reusable `close()` releases its cached synchronous event loop and event delivery resources.
 
-### Global Singleton
-- Python provides module-level functions (`apcore.call()`, `apcore.module()`, …) backed by a default client. TypeScript and Rust have no global singleton — explicit instances only.
+    **Execution**
+
+    - Provide synchronous (`call()`, Python only), asynchronous (`call_async()` / `call()`), and streaming (`stream()`) execution that delegates to the Executor.
+    - Provide a non-destructive preflight, `validate()`, that evaluates pure pipeline steps, reports the approval requirement, and runs permitted module preflight hooks ([PROTOCOL_SPEC §12.8](../spec/protocol-spec.md#128-executorvalidate-cross-language-implementation-guide)).
+
+    **Middleware, Events & Control**
+
+    - Support middleware registration (`use()` / `use_middleware()`, `use_before()`, `use_after()`) and single-registration removal.
+    - When system-module events are enabled, expose `on()` / `off()` and the `events` property (`EventEmitter` or `None`/`null`).
+    - When system modules are enabled, expose `disable()` / `enable()` delegating to `system.control.toggle_feature` through the full pipeline.
+    - <span id="global-singleton"></span>Python provides module-level convenience functions (`apcore.call()`, `apcore.module()`, …) backed by a default client; TypeScript and Rust use explicit instances only.
 
 ## Technical Design
 
@@ -478,6 +478,8 @@ Assumes an `apcore.yaml` with `sys_modules.enabled: true` and `sys_modules.event
 - **Event tests** verify `on()` / `off()` and the `SYS_MODULES_DISABLED` error when events are off.
 - **Control tests** verify that `disable()` / `enable()` route through `system.control.toggle_feature` and raise `SYS_MODULES_DISABLED` without system modules.
 
+<span id="execution"></span>
+
 ## Contract: APCore.call
 
 ### Inputs
@@ -519,6 +521,8 @@ Assumes an `apcore.yaml` with `sys_modules.enabled: true` and `sys_modules.event
 - idempotent: false
 
 Python `call_async()` is a coroutine distinct from the blocking `call()`. TypeScript `callAsync()` is an alias of `call()`. Rust has no `call_async` because `APCore::call` is already `async`. Implementations **MUST NOT** give `call_async` behaviour that differs from `call` beyond the calling convention.
+
+<span id="event-system"></span>
 
 ## Contract: APCore.on
 
@@ -621,6 +625,8 @@ In Python, `await client.validate_async(...)` runs the same preflight on the cal
 - pure: false (runs module-authored `preflight()` / `preview()` hooks)
 - idempotent: true (no state mutation)
 
+<span id="module-control"></span>
+
 ## Contract: APCore.disable
 
 ### Inputs
@@ -722,6 +728,8 @@ Python and Rust offer `register_async` and `register_many_async` for asynchronou
 - thread_safe: true
 - pure: false (mutates the registry, fires `register` callbacks)
 - idempotent: false
+
+<span id="module-lifecycle"></span>
 
 ## Contract: APCore.register_many
 
@@ -880,6 +888,8 @@ Use `snapshot()` inside a lifecycle callback to inspect its operation, and await
 - thread_safe: true
 - pure: true
 - idempotent: true
+
+<span id="middleware"></span>
 
 ## Contract: APCore.use / APCore.use_middleware
 

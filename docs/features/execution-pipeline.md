@@ -156,6 +156,12 @@ describes the supported strategy boundary and preflight behavior.
 The four **core** steps cannot be removed; every strategy contains them. The other seven are
 optional.
 
+The step count describes the strategy order. The built-in ACL step consults a provider when
+one is attached. The approval step determines whether the call requires approval before invoking
+the application's `ApprovalHandler`. The middleware steps dispatch callbacks when module
+middleware is installed. The application supplies the module's `execute` implementation and
+the implementation of any custom steps.
+
 - `middleware_before` runs **before** `input_validation`: middleware transforms first, then the
   transformed inputs are validated.
 - The two middleware steps are removable but not replaceable: they run the executor's middleware
@@ -213,6 +219,13 @@ All three SDKs ship the same five presets, each a factory (`build_*_strategy` in
 | `testing` | 8 | `acl_check`, `approval_gate`, `call_chain_guard` | **removed** | **removed** |
 | `performance` | 9 | `middleware_before`, `middleware_after` | present | present |
 | `minimal` | 4 | all seven optional steps | **removed** | **removed** |
+
+Use `standard` for capabilities shared by HTTP, CLI, MCP, or A2A. Choose `performance` when the
+executor can omit its module middleware chain, including the auditing, tracing, or input
+transforms that chain provides. Use `match_modules` with Canonical IDs to scope a custom step.
+Use [`validate()`](#validate-and-dry-runs) to check a call before executing it.
+Use `call_with_trace()` / `callWithTrace()` to see executed and skipped steps and elapsed time.
+A CPU profiler can measure CPU time.
 
 `internal`, `testing` and `minimal` run no ACL and no approval gate **even when an ACL or
 `ApprovalHandler` is attached to the executor**. Check what is actually gating a registry with
@@ -513,16 +526,14 @@ order:
 
 ```yaml
 pipeline:
-  remove: [approval_gate]          # 1. remove built-in steps
-  configure:                       # 2. override fields of existing steps
+  configure:
     call_chain_guard:
       timeout_ms: 2000
-  steps:                           # 3. insert custom steps
+  steps:
     - name: rate_limit
       type: rate_limit             # a registered step type
       after: acl_check             # or before: <step>
       match_modules: ["api.*"]
-      pure: true
       config:
         max_per_minute: 100        # constructor arguments for the factory
 ```
@@ -540,11 +551,10 @@ pipeline:
   `validation.pipeline.timeout_ms_max` (unset by default) bound the names and timeouts the section
   declares ([§9.1.2](../spec/protocol-spec.md#912-declarative-validation-limits-validation)).
 
-!!! danger "`configure` can switch a security gate off without a warning"
-    `configure: {acl_check: {ignore_errors: true}}` turns an ACL denial into a logged warning and
-    the call executes; `match_modules` on `acl_check` or `approval_gate` exempts every module it
-    does not match. Only `remove` triggers the security-step warning. Treat `configure` entries for
-    those two steps with the same care as removing them.
+!!! note "Built-in governance gates"
+    `acl_check` and `approval_gate` reject `match_modules` and `ignore_errors: true`.
+    `approval_gate` also rejects `pure: true`. Configure ACL or approval policy to vary
+    access by module. See [protocol-spec §5.16.1](../spec/protocol-spec.md#5161-declarative-pipeline-configuration-pipeline).
 
 ### Resolving custom steps
 

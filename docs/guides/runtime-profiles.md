@@ -4,10 +4,16 @@ description: "Choose the in-memory or full APCore runtime and migrate approval, 
 
 # Runtime Profiles
 
-The default Core Profile registers and runs modules in memory. It includes
-preflight, approval, cancellation, managed lifecycle, and streaming completion.
-Choose explicit extensions when an application reads configuration or discovers
-modules from files. The full assembly provides those capabilities together.
+> Start with the lightweight **in-memory** client; switch to the **full** assembly only when you need `apcore.yaml`, directory discovery, OTLP tracing, or built-in `system.*` modules.
+
+## Which profile should I pick?
+
+| Your situation | Use this profile | What you install / import |
+|---|---|---|
+| Learning apcore, writing unit tests, registering modules in code, or running in a browser / edge / WASM runtime | **In-memory (default)** | `apcore` / `apcore-js` / default Rust features |
+| Running a service that loads `apcore.yaml`, scans `extensions/` or `acl/` files, exports OTLP traces, or enables `system.*` control modules | **Full assembly** | `apcore[all]` (`from apcore.full import APCore`) · `apcore-js/full` · Rust `features = ["full"]` |
+
+The default Core Profile registers and runs modules in memory — including preflight, approval, cancellation, managed lifecycle, and streaming completion. Choose explicit extras or the full assembly when your application reads configuration or discovers modules from disk.
 
 ## Assemble the application
 

@@ -1,734 +1,262 @@
 ---
-description: Explore apcore's technical architecture, including the 11-step execution pipeline, core components, and system invariants.
+description: "apcore architecture from big picture to runtime internals: layers, system invariants, the 11-step execution pipeline, project layout, concurrency, and memory model."
 ---
 
 # Architecture Design
 
-> apcore internal architecture and component interactions.
+> How apcore is structured — starting with the high-level picture, followed by concurrency, memory, and extension details for production and SDK developers.
 
-## 1. Overall Architecture
+<span id="1-overall-architecture"></span>
 
-apcore's architecture comprises two orthogonal dimensions: **framework technical layers** (vertical) and **suggested business layers** (horizontal).
+## 1. Big Picture: Two Ways to Look at the Stack
+
+apcore separates **how the framework runs calls** (vertical technical layers) from **how you organize your own modules** (horizontal business layers).
 
 ### 1.1 Framework Technical Layers (Vertical)
 
-The framework's own technical layering, defining the complete flow from module registration to execution:
+HTTP endpoints, CLI commands, agent surfaces, and direct code can invoke modules through the Executor. The figure shows the main layers and selected steps of the standard strategy.
 
 ```text
 ┌─────────────────────────────────────────────────────────────────┐
-│                    Application Layer                              │
+│                    Application / Surface Layer                  │
 │   ┌─────────────────┐  ┌─────────────────┐  ┌────────────────┐  │
-│   │   HTTP API      │  │   CLI           │  │   MCP Server   │  │
+│   │   HTTP API      │  │   CLI           │  │   MCP / A2A    │  │
 │   └────────┬────────┘  └────────┬────────┘  └───────┬────────┘  │
 │            │                    │                    │           │
 │            └────────────────────┼────────────────────┘           │
 │                                 ▼                                │
 ├─────────────────────────────────────────────────────────────────┤
-│                    Execution Layer                                │
-│   ┌─────────────────────────────────────────────────────────┐   │
-│   │                       Executor                           │   │
-│   │  ┌────────┐ ┌────────┐ ┌────────┐ ┌────────┐ ┌─────────┐│   │
-│   │  │  ACL   │ │Approval│ │Middlew.│ │Validate│ │ Execute ││   │
-│   │  │  Check │→│  Gate  │→│ Before │→│  Input │→│ Module  ││   │
-│   │  └────────┘ └────────┘ └────────┘ └────────┘ └─────────┘│   │
-│   └─────────────────────────────────────────────────────────┘   │
+│                    Execution Layer (Executor)                    │
+│   ┌────────┐ ┌────────┐ ┌────────┐ ┌────────┐ ┌─────────────┐   │
+│   │  ACL   │→│Approval│→│Middlew.│→│Validate│→│   Execute   │   │
+│   │ Check  │ │  Gate  │ │ Before │ │ Input  │ │   Module    │   │
+│   └────────┘ └────────┘ └────────┘ └────────┘ └─────────────┘   │
 │                                 ▲                                │
 │                                 │ Look up module                 │
 ├─────────────────────────────────┼───────────────────────────────┤
-│                    Registry Layer                                │
-│   ┌─────────────────────────────┴─────────────────────────────┐ │
-│   │                       Registry                             │ │
-│   │  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐  │ │
-│   │  │ Discover │  │ ID Map   │  │ Validate │  │ Modules  │  │ │
-│   │  │          │→ │          │→ │          │→ │ Store    │  │ │
-│   │  └──────────┘  └──────────┘  └──────────┘  └──────────┘  │ │
-│   └───────────────────────────────────────────────────────────┘ │
+│                    Registry Layer (Registry)                     │
+│   ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────────┐    │
+│   │ Discover │→ │  ID Map  │→ │ Validate │→ │ Module Store │    │
+│   └──────────┘  └──────────┘  └──────────┘  └──────────────┘    │
 │                                 ▲                                │
-│                                 │ Read                           │
+│                                 │ Register / scan                │
 ├─────────────────────────────────┼───────────────────────────────┤
-│                    Module Layer                                  │
-│   ┌─────────────────────────────┴─────────────────────────────┐ │
-│   │         User-written business modules (Module interface)   │ │
-│   │                      (extensions/)                         │ │
-│   └───────────────────────────────────────────────────────────┘ │
+│                    Module Layer (Your Code)                      │
+│          Registered functions, YAML bindings, or extensions/     │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
+- [Registry and module discovery](./features/registry-system.md#discovery-pipeline){ #23-registry } <span id="31-module-discovery-flow"></span>
+- [Executor](./features/core-executor.md){ #24-executor } · [Context](./features/context-object.md){ #25-context } · [ACL](./features/acl-system.md){ #26-acl-access-control } · [Middleware](./features/middleware-system.md){ #27-middleware }
+
 ### 1.2 Suggested Business Layers (Horizontal)
 
-In the `extensions/` directory, it is recommended to divide modules by responsibility (enforced by ACL):
+For larger projects using directory discovery under `extensions/`, apcore recommends grouping modules into four layers enforced by ACL rules (downward calls only — e.g., `api.*` calls `orchestrator.*`, never `executor.*` directly):
 
 ```text
 extensions/
-│
-├── api/                    # API Layer: handles external requests
-│   ├── handler/
-│   └── ACL: can only call orchestrator.*
-│
-├── orchestrator/           # Orchestration Layer: composes business workflows
-│   ├── workflow/
-│   └── ACL: can only call executor.* and common.*
-│
-├── executor/               # Execution Layer: concrete business operations
-│   ├── email/
-│   ├── sms/
-│   ├── database/
-│   └── ACL: can call common.*, can connect to external systems
-│
-└── common/                 # Common Layer: utility and helper functions
-    ├── util/
-    └── ACL: read-only operations, called by all layers
+├── api/            # External entry-point modules (ACL: calls orchestrator.* only)
+├── orchestrator/   # Workflow coordination (ACL: calls executor.* and common.*)
+├── executor/       # Concrete operations: email, billing, database (ACL: calls common.*)
+└── common/         # Shared read-only utilities (callable by all layers)
 ```
 
-**Key Points:**
-- **Framework technical layers** (Application → Execution → Registry → Module) are apcore's **implementation mechanism**
-- **Business layers** (api → orchestrator → executor → common) are **best practice recommendations**, enforced by ACL configuration
-- Both are orthogonal: modules in any business layer go through the same framework layers
+Small projects do not need this four-folder structure — you can start with flat IDs like `billing.refund` registered in memory and introduce layered directories later as the codebase grows.
 
 ---
 
-## 2. Core Components & Invariants
+<span id="2-core-components-invariants"></span>
 
-apcore is built on a set of **System Invariants** that provide the "deterministic floor" for non-deterministic AI agents. Regardless of the language implementation, these rules MUST hold.
+## 2. System Invariants & the 11-Step Pipeline
 
-### 2.1 The apcore Invariants
+<span id="21-the-apcore-invariants"></span> <span id="61-schema-driven"></span>
 
-| Invariant | Description | Guarantee |
-|-----------|-------------|-----------|
-| **ID Persistence** | `Module ID = Relative Path` | The same directory structure yields the same ID across Python, TS, and Rust. |
-| **Schema Mandate** | `No Schema, No Module` | Every execution has an enforced input/output contract. AI never "guesses" parameters. |
-| **Trace Continuity** | `Unified trace_id` | A single `trace_id` flows through the entire recursive call chain, no matter how deep. |
-| **ACL-by-Default** | `Default Deny` | If no explicit rule allows a call, it is blocked. Security is not an afterthought. |
-| **Context Sharing** | `data` Reference | Pipeline state is shared via the `context.data` map, enabling cooperative orchestration. |
+### 2.1 The Five Invariants
 
----
+Regardless of language (Python, TypeScript, or Rust), apcore preserves five guarantees:
+
+| Invariant | Rule | Why it matters |
+|---|---|---|
+| **ID Persistence** | `Module ID = Relative Path` (when discovered) | The same folder layout produces identical IDs across Python, TypeScript, and Rust. |
+| **Schema Mandate** | Every module declares `input_schema`, `output_schema`, and `description` | The standard strategy validates inputs and module outputs against JSON Schema Draft 2020-12. |
+| **Trace Continuity** | One `trace_id` propagates through nested calls | Every parent and child invocation correlates in traces and audit logs. |
+| **ACL Default-Deny** | Attach an ACL with `default_effect: deny` and use a strategy with `acl_check`. | The ruleset denies unmatched calls. |
+| **Context Sharing** | `context.data` is shared by reference down a call chain | Parent and child modules can coordinate request-scoped state without globals. |
 
 ### 2.2 The 11-Step Execution Pipeline
 
-The heart of apcore is the **Execution Pipeline**. Every call, whether from a REST API, an MCP server, or another module, must pass through these 11 gates:
-
-1.  **Context Creation**: Initialize `trace_id`, `caller_id`, and `call_chain`.
-2.  **Call Chain Guard**: Detect circular calls and enforce maximum depth (default 32).
-3.  **Module Lookup**: Retrieve the module from the Registry.
-4.  **ACL Enforcement**: Verify that the caller is authorized to invoke the target.
-5.  **Approval Gate**: If `requires_approval` is set, pause for human-in-the-loop consent.
-6.  **Middleware (Before)**: Execute `before()` hooks, which may replace the inputs.
-7.  **Input Validation**: Strict validation of the (possibly replaced) inputs against `input_schema`.
-8.  **Execution**: The actual business logic (Module code).
-9.  **Output Validation**: Strict validation against the `output_schema`.
-10. **Middleware (After)**: Execute post-hooks (observability, cleanup, etc.).
-11. **Result Return**: Return the validated output to the caller.
-
----
-
-### 2.3 Registry
-
-Registry is responsible for module discovery, registration, and management.
+The standard strategy defines 11 ordered steps. The work done at each step depends on the call and the Executor configuration.
 
 ```text
-┌─────────────────────────────────────────────────────────────┐
-│                         Registry                             │
-├─────────────────────────────────────────────────────────────┤
-│                                                              │
-│  ┌──────────────┐     ┌──────────────┐     ┌─────────────┐ │
-│  │  Discoverer  │────▶│   ID Map     │────▶│  Validator  │ │
-│  └──────────────┘     └──────────────┘     └─────────────┘ │
-│         │                                         │         │
-│         ▼                                         ▼         │
-│  ┌──────────────────────────────────────────────────────┐  │
-│  │                   Module Store                        │  │
-│  │                                                       │  │
-│  │   module_id        │  module_class  │  instance       │  │
-│  │   ─────────────────┼────────────────┼──────────────   │  │
-│  │   executor.email   │  SendEmail...  │  <instance>     │  │
-│  │   executor.sms     │  SendSMS...    │  <instance>     │  │
-│  │   ...              │  ...           │  ...            │  │
-│  └──────────────────────────────────────────────────────┘  │
-│                                                              │
-└─────────────────────────────────────────────────────────────┘
+ 1. context_creation    Build Context (trace_id, caller_id, call_chain, identity)
+ 2. call_chain_guard    Block circular calls, depth overflow, and repeat spikes
+ 3. module_lookup       Resolve target_id in Registry (and check toggle state)
+ 4. acl_check           Evaluate the attached ACL for caller_id → target_id
+ 5. approval_gate       Require approval if annotated, gated by policy, or required by ACL
+ 6. middleware_before   Run before() hooks in priority order (may transform inputs)
+ 7. input_validation    Validate inputs against input_schema
+ 8. execute             Invoke module.execute() (or stream())
+ 9. output_validation   Validate the module output against output_schema
+10. middleware_after    Run after() hooks in reverse order (may replace output)
+11. return_result       Return the resulting output
+    on error:           Run on_error() hooks in reverse order, then surface ModuleError
 ```
 
-**Component Description:**
-
-| Component | Responsibility |
-|------|------|
-| Discoverer | Scan extensions directory, find classes conforming to the Module interface |
-| ID Map | Handle cross-language ID conversion |
-| Validator | Verify modules correctly implement interface |
-| Module Store | Store module classes and instances |
+!!! tip "Customizing the pipeline"
+    The standard strategy covers most apps. For step protocols, preset strategies (`standard`, `minimal`, `performance`, `testing`, `internal`), and custom step insertion, see [Core Executor](./features/core-executor.md) and [Execution Pipeline](./features/execution-pipeline.md).
 
 ---
 
-### 2.4 Executor
+<span id="3-data-flow"></span>
 
-Executor is responsible for module invocation and execution.
+## 3. Core Flows
+
+<span id="32-module-call-flow"></span> <span id="33-error-handling-flow"></span>
+
+### 3.1 Call & Error Flow
 
 ```text
-┌─────────────────────────────────────────────────────────────┐
-│                         Executor                             │
-├─────────────────────────────────────────────────────────────┤
-│                                                              │
-│  call(module_id, inputs, context)                           │
-│                    │                                         │
-│                    ▼                                         │
-│  ┌──────────────────────────────────────────────────────┐  │
-│  │  1. Context Creation                                   │  │
-│  │     - Create/validate Context                          │  │
-│  │     - Update caller_id, call_chain                     │  │
-│  └───────────────────────┬──────────────────────────────┘  │
-│                          ▼                                   │
-│  ┌──────────────────────────────────────────────────────┐  │
-│  │  2. Call Chain Guard                                  │  │
-│  │     - Call depth, circular call, frequency limits     │  │
-│  └───────────────────────┬──────────────────────────────┘  │
-│                          ▼                                   │
-│  ┌──────────────────────────────────────────────────────┐  │
-│  │  3. Module Lookup                                     │  │
-│  │     - registry.get(module_id)                         │  │
-│  │     - Throw ModuleNotFoundError if not found          │  │
-│  └───────────────────────┬──────────────────────────────┘  │
-│                          ▼                                   │
-│  ┌──────────────────────────────────────────────────────┐  │
-│  │  4. ACL Enforcement                                   │  │
-│  │     - Check caller → target permission                 │  │
-│  │     - Throw ACLDeniedError if rejected                 │  │
-│  └───────────────────────┬──────────────────────────────┘  │
-│                          ▼                                   │
-│  ┌──────────────────────────────────────────────────────┐  │
-│  │  5. Approval Gate                                     │  │
-│  │     - Check requires_approval annotation              │  │
-│  │     - Request approval if needed                       │  │
-│  └───────────────────────┬──────────────────────────────┘  │
-│                          ▼                                   │
-│  ┌──────────────────────────────────────────────────────┐  │
-│  │  6. Middleware Before                                 │  │
-│  │     - Execute middleware.before() in order            │  │
-│  │     - Can modify inputs                               │  │
-│  └───────────────────────┬──────────────────────────────┘  │
-│                          ▼                                   │
-│  ┌──────────────────────────────────────────────────────┐  │
-│  │  7. Input Validation                                  │  │
-│  │     - Validate against input_schema                   │  │
-│  │     - Throw SchemaValidationError on failure           │  │
-│  └───────────────────────┬──────────────────────────────┘  │
-│                          ▼                                   │
-│  ┌──────────────────────────────────────────────────────┐  │
-│  │  8. Module Execution                                  │  │
-│  │     - module.execute(inputs, context)                 │  │
-│  │     - Dual timeout (per-module + global)              │  │
-│  │     - Call middleware.on_error() on exception         │  │
-│  └───────────────────────┬──────────────────────────────┘  │
-│                          ▼                                   │
-│  ┌──────────────────────────────────────────────────────┐  │
-│  │  9. Output Validation                                 │  │
-│  │     - Validate against output_schema                  │  │
-│  └───────────────────────┬──────────────────────────────┘  │
-│                          ▼                                   │
-│  ┌──────────────────────────────────────────────────────┐  │
-│  │ 10. Middleware After                                  │  │
-│  │     - Execute middleware.after() in reverse order     │  │
-│  │     - Can modify output                               │  │
-│  └───────────────────────┬──────────────────────────────┘  │
-│                          ▼                                   │
-│  ┌──────────────────────────────────────────────────────┐  │
-│  │ 11. Result Return                                     │  │
-│  │     - Return final output                              │  │
-│  └──────────────────────────────────────────────────────┘  │
-│                                                              │
-└─────────────────────────────────────────────────────────────┘
+Client.call(target_id, inputs, context)
+   │
+   ├─ Guard / Lookup / ACL / Approval fail ─► ModuleError (middleware NOT run)
+   │
+   ├─ Middleware before() runs
+   ├─ Input validation fails ───────────────► Middleware on_error() ─► SchemaValidationError
+   ├─ Module.execute() raises ──────────────► Middleware on_error() ─► ModuleError
+   ├─ Output validation fails ──────────────► Middleware on_error() ─► SchemaValidationError
+   │
+   └─ Middleware after() runs ──────────────► Result returned
+```
+
+Output validation checks the module’s return value. An `after()` hook that replaces it is responsible for conforming to the output schema. An `on_error()` recovery can also supply the final result. See [Middleware System](./features/middleware-system.md#onion-execution).
+
+Non-apcore exceptions raised inside `execute()` are wrapped into `MODULE_EXECUTE_ERROR` with the original exception preserved as the cause. To help callers or AI agents recover, raise `ModuleError` with `retryable`, `user_fixable`, `suggestion`, and `ai_guidance` (see [Error System](./features/error-system.md)).
+
+### 3.2 Preflight (`validate()`) Flow
+
+`client.validate(target_id, inputs)` runs the applicable pure steps, computes whether approval is required without requesting it, and can run permitted `module.preflight()` and `module.preview()` hooks. Callers and UIs use it to check permissions, approval requirements, and input validity before invoking the module. See [Validate and dry-runs](./features/execution-pipeline.md#validate-and-dry-runs).
+
+---
+
+<span id="4-project-layout"></span> <span id="41-application-project-structure"></span> <span id="62-zero-configuration-priority"></span>
+
+## 4. Recommended Project Layout
+
+For a full, config-driven service (see [Runtime Profiles](./guides/runtime-profiles.md) for in-memory vs. full setup):
+
+```text
+my-service/
+├── apcore.yaml          # Framework & ecosystem configuration (Config Bus)
+├── acl/
+│   └── global_acl.yaml  # ACL rules (default_effect: deny) and audit config
+├── bindings/            # Optional zero-code YAML bindings for existing callables
+├── schemas/             # Optional shared cross-language YAML schemas
+└── extensions/          # Auto-discovered modules (path = canonical module ID)
+    ├── api/
+    ├── orchestrator/
+    ├── executor/
+    └── common/
 ```
 
 ---
 
-### 2.5 Context
-
-Context flows through the entire call chain, carrying tracing and user information.
-
-```text
-┌─────────────────────────────────────────────────────────────┐
-│                         Context                              │
-├─────────────────────────────────────────────────────────────┤
-│                                                              │
-│  trace_id: "abc-123"          # Unique call chain ID         │
-│  caller_id: "orchestrator.x"  # Calling module ID            │
-│  call_chain: ["a", "b", "c"]  # Complete call path           │
-│  executor: <Executor>         # Executor reference           │
-│  identity: Identity(...)      # Caller identity (ACL uses)   │
-│  data: {...}                  # Shared pipeline state        │
-│                                                              │
-└─────────────────────────────────────────────────────────────┘
-```
-
-**Context Propagation:**
-
-```text
-Top-level call (trace_id: "abc", caller_id: None, call_chain: [])
-    │
-    ▼
-Module A (trace_id: "abc", caller_id: None, call_chain: ["A"])
-    │
-    ├── context.executor.call("B", inputs, context)
-    │         │
-    │         ▼
-    │   Module B (trace_id: "abc", caller_id: "A", call_chain: ["A", "B"])
-    │         │
-    │         ├── context.executor.call("C", inputs, context)
-    │         │         │
-    │         │         ▼
-    │         │   Module C (trace_id: "abc", caller_id: "B", call_chain: ["A", "B", "C"])
-    │         │
-    │         └── Return
-    │
-    └── Return
-```
-
----
-
-### 2.6 ACL (Access Control)
-
-ACL controls call permissions between modules.
-
-```text
-┌─────────────────────────────────────────────────────────────┐
-│                           ACL                                │
-├─────────────────────────────────────────────────────────────┤
-│                                                              │
-│  Rules (match in order):                                     │
-│  ┌────────────────────────────────────────────────────────┐ │
-│  │  1. callers: ["admin.*"]  targets: ["*"]          effect: allow│ │
-│  │  2. callers: ["api.*"]   targets: ["executor.*"] effect: deny │ │
-│  │  3. callers: ["orch.*"]  targets: ["executor.*"] effect: allow│ │
-│  │  4. callers: ["*"]       targets: ["common.*"]   effect: allow│ │
-│  │  5. callers: ["*"]       targets: ["*"]          effect: deny │ │
-│  └────────────────────────────────────────────────────────┘ │
-│                                                              │
-│  check(caller_id, target_id) -> bool                        │
-│                                                              │
-└─────────────────────────────────────────────────────────────┘
-```
-
-**Matching Process:**
-
-```text
-check("api.handler", "executor.email")
-
-Rule 1: "admin.*" vs "api.handler" → No match
-Rule 2: "api.*" vs "api.handler" → Match!
-         "executor.*" vs "executor.email" → Match!
-         effect: deny → Return False
-```
-
----
-
-### 2.7 Middleware
-
-Middleware executes in an onion model.
-
-```text
-┌─────────────────────────────────────────────────────────────┐
-│                       Middleware Chain                       │
-├─────────────────────────────────────────────────────────────┤
-│                                                              │
-│  Request ──┐                                                 │
-│            ▼                                                 │
-│  ┌─────────────────────────────────────────────────────────┐│
-│  │ MW1.before ──────────────────────────────────┐          ││
-│  │  ┌─────────────────────────────────────────┐ │          ││
-│  │  │ MW2.before ───────────────────┐         │ │          ││
-│  │  │  ┌──────────────────────────┐ │         │ │          ││
-│  │  │  │ MW3.before ────┐         │ │         │ │          ││
-│  │  │  │  ┌────────────┐│         │ │         │ │          ││
-│  │  │  │  │  Module    ││         │ │         │ │          ││
-│  │  │  │  │  execute() ││         │ │         │ │          ││
-│  │  │  │  └────────────┘│         │ │         │ │          ││
-│  │  │  │ MW3.after ─────┘         │ │         │ │          ││
-│  │  │  └──────────────────────────┘ │         │ │          ││
-│  │  │ MW2.after ────────────────────┘         │ │          ││
-│  │  └─────────────────────────────────────────┘ │          ││
-│  │ MW1.after ───────────────────────────────────┘          ││
-│  └─────────────────────────────────────────────────────────┘│
-│            │                                                 │
-│            ▼                                                 │
-│  Response ──                                                 │
-│                                                              │
-└─────────────────────────────────────────────────────────────┘
-```
-
----
-
-## 3. Data Flow
-
-### 3.1 Module Discovery Flow
-
-```text
-┌─────────────┐     ┌─────────────┐     ┌─────────────┐
-│ extensions/ │────▶│  Discoverer │────▶│  ID Map     │
-│  structure  │     │  scan files │     │  convert ID │
-└─────────────┘     └─────────────┘     └─────────────┘
-                                               │
-                                               ▼
-┌─────────────┐     ┌─────────────┐     ┌─────────────┐
-│  Module     │◀────│  on_load()  │◀────│  Validator  │
-│  Store      │     │  initialize │     │  verify     │
-└─────────────┘     └─────────────┘     └─────────────┘
-```
-
-### 3.2 Module Call Flow
-
-```text
-┌─────────┐     ┌─────────┐     ┌─────────┐     ┌──────────┐
-│ Client  │────▶│Executor │────▶│  ACL    │────▶│Middleware│
-│         │     │ .call() │     │ .check()│     │  .before │
-└─────────┘     └─────────┘     └─────────┘     └──────────┘
-                                                      │
-                                                      ▼
-                                                 ┌──────────┐
-                                                 │ Validate │
-                                                 │  inputs  │
-                                                 └──────────┘
-                                                      │
-                                                      ▼
-┌─────────┐     ┌──────────┐     ┌─────────┐     ┌──────────┐
-│ Return  │◀────│Middleware │◀────│Validate │◀────│  Module  │
-│ result  │     │  .after  │     │ output  │     │ .execute │
-└─────────┘     └──────────┘     └─────────┘     └──────────┘
-```
-
-### 3.3 Error Handling Flow
-
-```text
-Module.execute() throws exception
-        │
-        ▼
-MW3.on_error() ────── Has return? ─── Yes ──▶ Use as result
-        │
-        │ No
-        ▼
-MW2.on_error() ────── Has return? ─── Yes ──▶ Use as result
-        │
-        │ No
-        ▼
-MW1.on_error() ────── Has return? ─── Yes ──▶ Use as result
-        │
-        │ No
-        ▼
-Throw ModuleError
-```
-
-> **Note:** `on_error()` only iterates middlewares whose `before()` was successfully called before the failure occurred (the "executed middlewares" list). If a middleware's `before()` throws, only middlewares executed *before* it participate in `on_error()` unwinding. The diagram above shows the case where all three middlewares' `before()` completed and the error originated from `Module.execute()`.
-
----
-
-## 4. Project Layout
-
-### 4.1 Application Project Structure
-
-```text
-my-project/
-├── apcore.yaml           # Framework config
-├── extensions/           # Extensions directory
-│   ├── api/              # API entry layer
-│   │   └── handler/
-│   ├── orchestrator/     # Orchestration layer
-│   │   └── workflow/
-│   ├── executor/         # Execution layer
-│   │   ├── email/
-│   │   ├── sms/
-│   │   └── database/
-│   └── common/           # Common components
-│       └── util/
-├── acl/                  # Permission config
-│   └── global_acl.yaml   # ACL config
-├── schemas/              # External schemas (optional)
-│   └── email.yaml
-└── config/               # Other config (optional)
-    └── id_map.yaml       # ID Map (optional)
-```
-
----
+<span id="63-pluggable"></span>
 
 ## 5. Extension Points
 
-apcore provides `ExtensionManager` for pluggable extension points. The built-in points are `discoverer`, `middleware`, `acl`, `span_exporter`, `module_validator`, `approval_handler`, and `policy_evaluator`.
+Use the [ExtensionManager API](./features/extension-system.md#contract-extensionmanagerregister){ #51-extensionmanager-api } to register extensions.
 
-### 5.1 ExtensionManager API
-
-The `ExtensionManager` provides a unified interface for registering, retrieving, and applying extensions:
-
-| Method | Signature | Description |
-|--------|-----------|-------------|
-| `register` | `register(point_name, extension)` | Register an extension for a named extension point |
-| `get` | `get(point_name)` | Retrieve the single registered extension, or `None` |
-| `get_all` | `get_all(point_name)` | Retrieve all registered extensions for a point as a list |
-| `unregister` | `unregister(point_name, extension)` | Remove a registered extension; returns `bool` |
-| `apply` | `apply(registry, executor)` | Apply all registered extensions to the given registry and executor |
-| `list_points` | `list_points()` | List all registered extension points as a list of `ExtensionPoint` |
-
-```python
-from apcore import ExtensionManager
-
-manager = ExtensionManager()
-
-# Register a custom discoverer
-manager.register("discoverer", remote_discoverer)
-
-# Register a custom module validator
-manager.register("module_validator", strict_validator)
-
-# Retrieve all discoverers
-discoverers = manager.get_all("discoverer")
-
-# Retrieve single extension (or None)
-acl_ext = manager.get("acl")
-
-# Remove an extension
-removed = manager.unregister("discoverer", remote_discoverer)  # True
-
-# Apply all extensions to registry and executor
-manager.apply(registry, executor)
-
-# List registered points
-points = manager.list_points()  # [ExtensionPoint(...), ...]
-```
-
-### 5.2 Custom Discoverer
-
-```python
-import requests
-from apcore import Registry
-from apcore.registry.registry import Discoverer
-
-
-class RemoteDiscoverer(Discoverer):
-    """Discover modules from a remote service."""
-
-    def __init__(self, remote_url: str) -> None:
-        self._remote_url = remote_url
-
-    def discover(self, roots: list[str]) -> list[dict]:
-        response = requests.get(self._remote_url)
-        return [
-            {"module_id": item["id"], "module": self._build_module(item)}
-            for item in response.json()
-        ]
-```
-
-See [`extension-system.md` Custom Discoverer](./features/extension-system.md#custom-discoverer) for
-cross-language examples (Python / TypeScript / Rust) and a description of the
-Rust-specific descriptor-only discovery path.
-
-### 5.3 Custom Validator
-
-```python
-from typing import Any
-
-from apcore.registry.validation import validate_module
-
-
-class StrictValidator:
-    """Require every module to carry at least one tag."""
-
-    def validate(self, module: Any) -> list[str]:
-        errors = validate_module(module)
-        if not getattr(module, "tags", None):
-            errors.append("Module must have at least one tag")
-        return errors
-```
-
-### 5.4 Custom ACL
-
-```python
-from apcore import ACL, Context
-
-
-class RBACAuthorizer(ACL):
-    """Role-based access control"""
-
-    def check(self, caller_id: str | None, target_id: str, context: Context | None = None, **kwargs) -> bool:
-        if context is None or context.identity is None:
-            return False
-
-        required_roles = self._get_required_roles(target_id)
-
-        return bool(set(context.identity.roles) & set(required_roles))
-```
+| Extension point | Purpose | Reference |
+|---|---|---|
+| **Discoverer** | Load modules from custom sources (databases, packages, remote manifests) | [Custom discoverer](./features/extension-system.md#custom-discoverer){ #52-custom-discoverer } · [Registry System](./features/registry-system.md) |
+| **Module validator** | Enforce deployment-specific module constraints | [Custom module validator](./features/extension-system.md#custom-module-validator){ #53-custom-validator } |
+| **ApprovalHandler** | Connect approvals to Slack, tickets, UI prompts, or policy engines | [Approval System](./features/approval-system.md) · [Approval Cookbook](./guides/cookbook-approval-flow.md) |
+| **ACL / Condition Handlers** | Enforce static YAML rules, dynamic rules, or custom condition evaluators | [ACL System](./features/acl-system.md){ #54-custom-acl } |
+| **Middleware** | Wrap calls with logging, tracing, metrics, retries, or input normalization | [Middleware System](./features/middleware-system.md) · [Middleware Guide](./guides/middleware.md) |
+| **Pipeline Steps & Strategies** | Insert, replace, or reorder execution pipeline stages | [Execution Pipeline](./features/execution-pipeline.md) |
+| **Exporters & Subscribers** | Send traces, metrics, and framework events to OTLP, Prometheus, or webhooks | [Observability](./features/observability.md){ #64-observable } · [Event System](./features/event-system.md) |
 
 ---
 
-## 6. Design Principles
+<span id="7-concurrency-model"></span>
 
-### 6.1 Schema-Driven
+## 6. Concurrency Model
 
-All modules must define explicit schemas, ensuring:
-- Callers (agents or code) can read what a module accepts and returns
-- Inputs and outputs are validated on every call
-- Adapters can generate tool definitions, CLI arguments and API docs from the same schemas
+> Method names below follow the Python SDK; TypeScript and Rust provide equivalent APIs with the same guarantees.
 
-### 6.2 Zero-Configuration Priority
+<span id="71-thread-safety-guarantees"></span>
 
-- Directory as ID: file paths automatically become module IDs
-- Discovery: `discover()` scans the extensions roots and registers every module it finds
-- Convention over configuration: reasonable defaults
+### 6.1 Thread Safety Guarantees
 
-### 6.3 Pluggable
+| Component | Thread Safety | Notes |
+|---|---|---|
+| **Registry (read)** | Safe | `get()`, `has()`, `list()` can run concurrently |
+| **Registry (write)** | Synchronized | `register()`, `unregister()` use internal synchronization |
+| **Executor** | Safe | `call()` / `call_async()` execute concurrently with isolated per-call contexts |
+| **Context** | Partially safe | Immutable metadata is safe; concurrent mutation of `context.data` requires caller sync |
+| **ACL** | Safe | Reads are lock-free/safe; runtime mutations (`add_rule`, `remove_rule`, `reload`) are internally locked |
+| **Middleware & Modules** | Caller responsibility | Instances are shared singletons — keep per-call state in `context.data`, not instance fields |
 
-- Middleware system: flexibly extend execution flow
-- Custom discoverers: support multiple module sources
-- Custom ACL: support complex permission models
+<span id="72-concurrent-execution-model"></span>
 
-### 6.4 Observable
+### 6.2 Module Reentrancy & Hot Reload
 
-- trace_id flows through call chain
-- Built-in metrics collection
-- Structured logging support
+- **Singleton model**: Each registered `module_id` maps to one module instance (`on_load()` runs once). `execute()` must be safe for concurrent calls.
+- **Hot reload draining**: When unregistering or reloading a module, the runtime tracks in-flight invocations and waits for them to complete before unloading (up to the drain timeout, default 5 s). See [protocol-spec §12.7.4](./spec/protocol-spec.md#1274-hot-reload-race-conditions).
+
+<span id="73-syncasync-mixing"></span>
+
+### 6.3 Sync/Async Bridging (Python)
+
+TypeScript and Rust execute asynchronously by default. Python supports both sync and async modules and bridges them automatically:
+
+| Caller | Target Module | Bridging Behavior |
+|---|---|---|
+| Sync (`call`) | Sync | Direct call |
+| Sync (`call`) | Async | Runs on cached loop / worker thread and waits |
+| Async (`call_async`) | Sync | Offloaded to thread pool |
+| Async (`call_async`) | Async | Direct `await` |
+
+<span id="74-timeout-and-cancellation"></span>
+
+### 6.4 Timeouts & Cooperative Cancellation
+
+- `executor.default_timeout` (default `30000` ms) bounds a single module call; `executor.global_timeout` (default `60000` ms) bounds the entire call tree.
+- Cancellation is **cooperative** across all three SDKs: long-running modules check `context.cancel_token` between units of work. See [Cancellation](./features/cancellation.md) and the [Cancellation Cookbook](./guides/cookbook-cancellation.md).
 
 ---
 
-## 7. Concurrency Model
+<span id="8-memory-model"></span>
 
-### 7.1 Thread Safety Guarantees
+## 7. Memory & `Context.data` Lifecycle
 
-> Method names below (`get()`, `register()`, `add_rule()`, etc.) follow the Python SDK's API surface; equivalent methods exist in other SDKs with the same thread-safety guarantees.
+<span id="81-object-lifecycle"></span>
 
-| Component | Thread Safety Level | Description |
-|------|-------------|------|
-| Registry (read) | Fully safe | `get()`, `has()`, `list()` can be called concurrently |
-| Registry (write) | Needs sync | `register()`, `unregister()` need locks |
-| Executor | Fully safe | `call()` and `call_async()` can be called concurrently |
-| Context | Partially safe | Immutable fields safe, `data` needs caller sync |
-| ACL | Fully safe | Read-only checks are thread-safe. Runtime mutation (`add_rule`, `remove_rule`, `reload`) is protected by an internal lock |
-| Middleware | Must ensure | Instance methods must be thread-safe |
+### 7.1 Object Lifetimes
 
-### 7.2 Concurrent Execution Model
+| Object | Created | Destroyed | Scope |
+|---|---|---|---|
+| `Registry`, `Executor`, `Middleware` | App startup | App shutdown | Application-level |
+| Module instance | `register()` / `discover()` | `unregister()` / shutdown | Application-level (singleton) |
+| `Context` | Each `call()` | When `call()` returns | Invocation-level |
 
-```text
-Single call: serial execution
-  Executor.call() → guard → lookup → ACL → approval → before MW → validate → execute → validate → after MW → return
+<span id="82-contextdata-sharing-semantics"></span> <span id="83-memory-considerations"></span>
 
-Concurrent calls: independent contexts per call
-  Thread 1: Executor.call(A) → [independent ACL/Validate/MW chain]
-  Thread 2: Executor.call(B) → [independent ACL/Validate/MW chain]
-  Thread 3: Executor.call(C) → [independent ACL/Validate/MW chain]
+### 7.2 `context.data` Sharing Rules
 
-Shared resources:
-  - Registry (read-only, safe)
-  - ACL rules (read-only, safe)
-  - Middleware instances (must be thread-safe)
-  - Module instances (execute() must be thread-safe)
-```
+- **Shared within one call chain**: When a parent module creates a child context (`context.child(...)`), `data` is shared by reference — updates made by a parent are visible to child modules and vice versa.
+- **Isolated across separate calls**: Concurrent top-level `call()` invocations never share `context.data`.
+- **Memory hygiene**: Keep `context.data` lightweight (avoid storing multi-megabyte payloads; use [Artifact References](./features/artifact-references.md) or external storage instead). Schemas are cached after loading rather than reparsed on each call.
 
-**Module Instance Lifecycle:**
+See [protocol-spec §12.7.2](./spec/protocol-spec.md#1272-contextdata-sharing-semantics) for normative details.
 
-- **Singleton model**: Each `module_id` corresponds to unique instance, `on_load()` called only once
-- **Reentrancy**: `execute()` must support multi-threaded concurrent calls
-- Internal module state should use locks or atomic variables for protection
+---
 
-**Hot Reload Safety:**
-
-- During `unregister()`, module may be executing in other threads
-- Implementation must maintain reference count, wait for execution completion before unload
-- After timeout (default 5 seconds), force unload and log error
-- See [PROTOCOL_SPEC §12.7.4 Hot Reload Race Conditions](./spec/protocol-spec.md#1274-hot-reload-race-conditions)
-
-**Middleware Chain Atomicity:**
-
-- Each `call()`'s middleware chain (before → execute → after) doesn't interleave with other calls
-- Middleware instances shared at application level, must be thread-safe
-- Call-level state should be stored in `context.data`, not instance variables
-
-### 7.3 Sync/Async Mixing
-
-apcore supports mixed sync/async module calls, with automatic bridging:
-
-| Caller | Called Module | Bridging Strategy |
-|--------|-----------|---------|
-| Sync | Sync | Direct call |
-| Sync | Async | Block wait (await) |
-| Async | Sync | Thread pool offload |
-| Async | Async | Direct await |
-
-**Python Example:**
-
-```python
-# Async calling sync module (thread pool offload)
-async def async_caller(executor: Executor):
-    result = await executor.call_async("sync_module", {})  # Auto offload to thread pool
-
-# Sync calling async module (blocking wait)
-def sync_caller(executor: Executor):
-    result = executor.call("async_module", {})  # Auto await
-```
-
-**Note**: Sync→async bridging blocks caller thread, should avoid frequent use in async contexts.
-
-### 7.4 Timeout and Cancellation
-
-**Timeouts** (configured in `apcore.yaml`):
-
-- `executor.default_timeout` — per-module execution timeout, default 30 000 ms
-- `executor.global_timeout` — budget for the whole call tree, default 60 000 ms
-
-**Cancellation** is cooperative in all three SDKs: a module checks `context.cancel_token` between units of work and exits when it is cancelled, and a timeout cancels the token. See [Cancellation](./features/cancellation.md).
-
-## 8. Memory Model
-
-### 8.1 Object Lifecycle
-
-| Object | Creation Time | Destruction Time | Lifecycle |
-|------|---------|---------|---------|
-| Registry | App startup | App shutdown | App-level |
-| Executor | App startup | App shutdown | App-level |
-| Module instance | `discover()` or `register()` | `unregister()` or app shutdown | App-level |
-| Context | Each call() | After call() returns | Request-level |
-| Middleware | App startup | App shutdown | App-level |
-
-### 8.2 Context.data Sharing Semantics
-
-**Reference Sharing Rules:**
-
-- `context.data` across entire call chain is **the same** dict object (reference sharing)
-- Parent module modifications to `context.data` visible to child modules, and vice versa
-- When `child()` creates new Context, `data` field copies reference (not deep copy)
-
-**Isolation:**
-
-- Different top-level `call()` invocations use independent `context.data` instances
-- Concurrently executing call chains must not share `context.data` (avoid race conditions)
-
-**Example:**
-
-```python
-# Top-level call 1
-context1 = Context(data={})
-executor.call("module_a", {}, context1)
-# module_a internally:
-context.data["key"] = "value_a"
-sub_context = context.child("module_b")
-executor.call("module_b", {}, sub_context)
-# module_b reads "value_a" (reference sharing)
-
-# Top-level call 2 (concurrent)
-context2 = Context(data={})
-executor.call("module_c", {}, context2)
-# module_c's context.data is independent, doesn't contain "key"
-```
-
-**Concurrency Safety:**
-
-- If `context.data` may be accessed by multiple threads, use thread-safe Map implementation
-- Python's `dict` is partially thread-safe in CPython (GIL), but shouldn't rely on it
-
-See [PROTOCOL_SPEC §12.7.2 Context.data Sharing Semantics](./spec/protocol-spec.md#1272-contextdata-sharing-semantics)
-
-### 8.3 Memory Considerations
-
-- `context.data` accumulates along call chain, reclaimed by GC after call completes
-- Avoid storing large objects (> 1MB) in `context.data`, use external cache
-- Module instances are singleton (one instance per ID), resident in memory
-- Schema objects cached after loading, not reparsed
+<span id="6-design-principles"></span>
 
 ## Next Steps
 
-- [Module Interface](./features/module-interface.md) - Module Protocol contract
-- [Registry System](./features/registry-system.md) - Registry feature spec
-- [Core Executor](./features/core-executor.md) - Executor feature spec
+- [Core Concepts](./concepts.md#4-core-design-principles) — Design principles and core building blocks
+- [Execution Pipeline](./features/execution-pipeline.md) — Step protocol, strategies, and custom steps
+- [Extension Points](./features/extension-system.md) — Plugging in custom discoverers, validators, and handlers
+- [Security Considerations](./spec/security-considerations.md) — Threat model and production hardening

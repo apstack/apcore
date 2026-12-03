@@ -6,6 +6,9 @@ description: "Write apcore middleware: the before/after/on_error hooks, registra
 
 Middleware wraps every module call the Executor runs. Use it for cross-cutting behaviour — auditing, timing, input defaults, output shaping, fallbacks — without touching module code.
 
+!!! tip "Just need quick logging, tracing, or a one-liner hook?"
+    Start with the built-in middleware in **[§8 Built-in middleware](#8-built-in-middleware)** or inline `client.use_before()` / `client.use_after()` callbacks in **[§3 Registering middleware](#3-registering-middleware)** before writing a custom middleware class.
+
 This guide shows how to write and register your own middleware. The normative contract (hook semantics, context namespacing, duplicate detection, step middleware) and the reference for the built-in middleware live in [Middleware System](../features/middleware-system.md).
 
 ## 1. Where middleware runs

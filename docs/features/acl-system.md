@@ -14,19 +14,24 @@ Pattern-based Access Control List (ACL) with first-match-wins evaluation for mod
 
 An ACL is enforced only when one is attached to the Executor. If no ACL file is found at `acl.root` and none is set programmatically, **no ACL is attached and no access check runs** — a missing file does not produce a default-deny ACL (D-64). `default_effect` comes from the ACL file itself; the `acl.default_effect` key in `apcore.yaml` has no effect.
 
-## Requirements
+!!! tip "Looking for a hands-on setup guide?"
+    See the [ACL Configuration Guide](../guides/acl-configuration.md) for copy-paste YAML examples, common patterns, and unit-testing recipes.
 
-- Implement first-match-wins rule evaluation: rules are evaluated in order, and the first rule whose patterns match the caller and target determines the access decision (allow or deny).
-- Support wildcard patterns for caller and target matching (e.g., `admin.*`, `*`), delegating to a shared pattern-matching utility.
-- Handle special patterns: `@external` matches calls with no caller (external entry points), and `@system` matches calls where the execution context has a system-type identity.
-- Support conditional rules with `identity_types` (identity type must be in list), `roles` (at least one role must overlap), `max_call_depth` (call chain length must not exceed threshold), and `arguments` (which argument keys the call carries).
-- Support an `approval` field on `allow` rules (`required` / `not_required`) so a rule can grant access and require human approval for the same call.
-- Provide `default_effect` fallback (allow or deny) when no rule matches.
-- Deliver audit records per the ACL file's `audit:` block or a programmatic callback.
-- Load ACL configuration from YAML files via `ACL.load()`, with strict validation of structure and rule fields.
-- Support runtime rule management: `add_rule()` inserts at highest priority (position 0), `remove_rule()` removes by caller/target pattern match.
-- Support hot reload from the original YAML file via `reload()`.
-- All public methods must be thread-safe.
+<span id="requirements"></span>
+
+??? note "SDK Implementation Requirements (for SDK implementers)"
+
+    - Implement first-match-wins rule evaluation: rules are evaluated in order, and the first rule whose patterns match the caller and target determines the access decision (allow or deny).
+    - Support wildcard patterns for caller and target matching (e.g., `admin.*`, `*`), delegating to a shared pattern-matching utility.
+    - Handle special patterns: `@external` matches calls with no caller (external entry points), and `@system` matches calls where the execution context has a system-type identity.
+    - Support conditional rules with `identity_types` (identity type must be in list), `roles` (at least one role must overlap), `max_call_depth` (call chain length must not exceed threshold), and `arguments` (which argument keys the call carries).
+    - Support an `approval` field on `allow` rules (`required` / `not_required`) so a rule can grant access and require human approval for the same call.
+    - Provide `default_effect` fallback (allow or deny) when no rule matches.
+    - Deliver audit records per the ACL file's `audit:` block or a programmatic callback.
+    - Load ACL configuration from YAML files via `ACL.load()`, with strict validation of structure and rule fields.
+    - Support runtime rule management: `add_rule()` inserts at highest priority (position 0), `remove_rule()` removes by caller/target pattern match.
+    - Support hot reload from the original YAML file via `reload()`.
+    - All public methods must be thread-safe.
 
 ## Technical Design
 
