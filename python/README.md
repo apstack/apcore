@@ -12,28 +12,41 @@
 >
 > An embeddable microframework for application capabilities that agents and code can call.
 
-**apcore** is an AI-Perceivable module standard that makes every interface naturally perceivable and understandable by AI through enforced Schema definitions and behavioral annotations. It provides strict type safety, access control, middleware pipelines, and built-in observability — enabling you to define modules with structured input/output schemas that are easily consumed by both code and AI.
+**MCP tells an agent what it *can* call. apcore decides whether *this* call — with these arguments, by this identity — should run at all, and leaves evidence that it did.**
 
-## Features
+Think of `apcore` as a shared safety and validation checkpoint between callers (AI agents, FastAPI/Django endpoints, CLIs, internal code) and the real actions inside your Python app:
 
-- **Schema-driven modules** -- Define input/output contracts using Pydantic models (with automatic validation) or plain JSON Schema dicts
-- **Execution Pipeline** -- Context creation, call chain guard, ACL enforcement, approval gate, middleware before, validation, execution, output validation, middleware after, and return -- with step metadata (`match_modules`, `ignore_errors`, `pure`, `timeout_ms`) and YAML pipeline configuration
-- **`@module` decorator** -- Turn plain functions into fully schema-aware modules with zero boilerplate
-- **YAML bindings** -- Register modules declaratively without modifying source code
-- **Access control (ACL)** -- Pattern-based, first-match-wins rules with wildcard support
-- **Middleware system** -- Composable before/after hooks with error recovery
-- **Observability** -- Tracing (spans), metrics collection, and structured context logging
-- **Async support** -- Seamless sync and async module execution
-- **Safety guards** -- Call depth limits, circular call detection, frequency throttling
-- **Approval system** -- Pluggable approval gate (Step 5) with sync/async handlers, scoped Phase B resume, and audit events; fails closed by default (`strict=True`, `gate_destructive=True`) with execution-time `ExecutionPolicy` overrides (#76)
-- **Extension points** -- Unified extension management for discoverers, middleware, ACL, approval handlers, policy evaluators, capability search providers, span exporters, and module validators
-- **Async task management** -- Background module execution with status tracking, cancellation, and concurrency limiting
-- **Behavioral annotations** -- Declare module traits (readonly, destructive, idempotent, cacheable, paginated, streaming) for AI-aware orchestration
-- **W3C Trace Context** -- traceparent header injection/extraction for distributed tracing interop
-- **Circuit breakers** -- `CircuitBreakerMiddleware` for per-`(module_id, caller_id)` OPEN/CLOSED/HALF_OPEN protection; `CircuitBreakerWrapper` (`from apcore.events.circuit_breaker import CircuitBreakerWrapper`) for per-subscriber event delivery resilience
-- **Multi-class module discovery** -- Opt-in `@multi_class` decorator (`from apcore.registry.multi_class import multi_class`) for multiple Module classes per file with snake_case ID derivation (PROTOCOL_SPEC §2.1.1)
-- **Pluggable stores** -- `TaskStore` for async task persistence; `ObservabilityStore` for error/metric backends; `AuditStore` for control-module audit trails; `ArtifactStore` for bounded host-owned artifact reads
-- **Prometheus text rendering** -- `render_prometheus_metrics` (`from apcore.observability import render_prometheus_metrics`) renders `MetricsCollector` and `UsageCollector` data in Prometheus exposition format (HTTP serving lives in `apcore-toolkit`)
+- **SaaS & support copilots** — Validate arguments automatically and block `destructive` / `requires_approval` actions until approved.
+- **Existing Python backends → MCP / CLI / A2A** — Wrap existing functions with `@client.module` or zero-code YAML bindings so every entry point shares the exact same ACL, approval, and audit rules.
+- **Safe multi-step automation** — Default-deny `caller_id → target_id` ACLs, call-depth / cycle guards, `x-sensitive` log redaction, and W3C `trace_id` propagation.
+
+```bash
+pip install apcore
+```
+
+```python
+from apcore import APCore
+
+client = APCore()
+
+@client.module(id="billing.refund", description="Issue a refund for an order", destructive=True)
+def refund(order_id: str, amount_cents: int) -> dict:
+    return {"refunded": order_id, "amount_cents": amount_cents}
+
+# Every call passes through schema validation, ACL, approval, middleware, and tracing:
+# - No approval handler configured -> blocked with APPROVAL_DENIED
+# - Invalid arguments              -> rejected with SCHEMA_VALIDATION_ERROR
+client.call("billing.refund", {"order_id": "ord-1", "amount_cents": 2500})
+```
+
+New to apcore? Follow the **[5-Minute Getting Started Guide](https://apcore.apstack.org/getting-started/)** or read **[Why apcore?](https://apcore.apstack.org/POSITIONING/)**.
+
+## Highlights
+
+- **Enforced contracts** — Pydantic models or JSON Schema Draft 2020-12 validated automatically on inputs and outputs; `@client.module` decorators and zero-code YAML bindings.
+- **Runtime governance** — Behavioral annotations (`readonly`, `destructive`, `requires_approval`, `idempotent`, `open_world`), default-deny pattern ACLs, fail-closed sync/async approval gates with `ExecutionPolicy`, and call-depth / circular-call guards.
+- **Middleware & observability** — Onion-model middleware (including `CircuitBreakerMiddleware`), W3C Trace Context spans, Prometheus-ready metrics (`render_prometheus_metrics`), `x-sensitive` redaction, event bus, and `system.*` introspection modules.
+- **Async & extensibility** — Seamless sync/async bridging, streaming, background `AsyncTaskManager`, multi-class discovery, and pluggable stores (`TaskStore`, `ObservabilityStore`, `AuditStore`, `ArtifactStore`).
 
 ## API Overview
 

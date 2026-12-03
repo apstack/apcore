@@ -4,11 +4,13 @@ import {
   CallbackApprovalHandler,
   Executor,
   Registry,
+  StandardValidationError,
   createApprovalResult,
   type BoundModule,
   type StandardSchemaV1,
 } from '../src/index.js';
 import { Type } from '@sinclair/typebox';
+import { inspect } from 'node:util';
 
 const id = 'orders.quote';
 const draft = 'https://json-schema.org/draft/2020-12/schema';
@@ -77,6 +79,50 @@ function schemas() {
 }
 
 describe('APCore.define', () => {
+  it.each(['input', 'output'] as const)('retains a thrown %s validator cause for local diagnostics', async (direction) => {
+    const client = new APCore();
+    const { input, output } = schemas();
+    const sensitiveValue = 'private-validator-payload';
+    const cause = new TypeError(sensitiveValue);
+    if (direction === 'input') vi.spyOn(input['~standard'], 'validate').mockImplementation(() => { throw cause; });
+    else vi.spyOn(output['~standard'], 'validate').mockRejectedValue(cause);
+    const observed = vi.fn();
+    client.addStepMiddleware({ onStepError(step, _state, error) { observed(step, error); } });
+    const module = await client.define({ id, description: 'Quote an order', input, output,
+      execute: ({ units }) => ({ total: String(units) }) });
+
+    await expect(module.invoke({ units: '2' })).rejects.toMatchObject({
+      code: 'SCHEMA_VALIDATION_ERROR',
+      userFixable: false,
+      validatorCause: cause,
+    });
+    expect(observed).toHaveBeenCalledExactlyOnceWith(
+      direction === 'input' ? 'input_validation' : 'execute',
+      expect.objectContaining({ userFixable: false, validatorCause: cause }),
+    );
+    const error = observed.mock.calls[0]![1];
+    const json = JSON.parse(JSON.stringify(error));
+    expect(json.cause).toBeUndefined();
+    expect(json.user_fixable).toBe(false);
+    expect(json.ai_guidance).toContain('validator failed with an internal error');
+    expect(json.ai_guidance).not.toContain('ask the user for valid input');
+    expect(json.details.errors).toEqual([{ path: '', message: 'Standard Schema validator failed', keyword: 'standardSchema' }]);
+    expect(JSON.stringify(error)).not.toContain(sensitiveValue);
+    expect(inspect(error)).not.toContain(sensitiveValue);
+    if (direction === 'input') {
+      const report = await module.validate({ units: '2' });
+      expect(report).toMatchObject({
+        valid: false,
+        errors: [expect.objectContaining({
+          code: 'SCHEMA_VALIDATION_ERROR',
+          user_fixable: false,
+          ai_guidance: expect.stringContaining('inspect the module'),
+        })],
+      });
+      expect(JSON.stringify(report)).not.toContain(sensitiveValue);
+    }
+  });
+
   it('infers the types on both sides of validation and registers canonical schemas for both entry points', async () => {
     const client = new APCore();
     const { input, output, nativeInput, nativeOutput } = schemas();
@@ -219,23 +265,39 @@ describe('APCore.define', () => {
     expect(client.registry.get(id)).toBeNull();
   });
 
-  it('preserves detailed Standard Schema issues in preflight and runtime failures', async () => {
+  it('exposes safe Standard Schema issues and retains vendor diagnostics locally', async () => {
     const client = new APCore();
     const { input, output } = schemas();
     const execute = vi.fn(() => ({ total: '-1' }));
-    const module = await client.define({ id, description: 'Quote an order', input, output, execute });
+    const module = await client.define({
+      id, description: 'Quote an order', input, output, execute,
+      inputSchema: { ...wireInput, allOf: [{ properties: { units: { minLength: 1 } } }] },
+      outputSchema: { ...wireOutput, allOf: [{ properties: { total: { minimum: 0 } } }] },
+    });
     const errors = [
-      { path: '/units', message: 'Units must be positive', keyword: 'standardSchema' },
-      { path: '/options~1~0names/0', message: 'Invalid allocation', keyword: 'standardSchema' },
+      { path: '/units', message: 'Value does not satisfy the Standard Schema validator', keyword: 'standardSchema' },
+      { path: '', message: 'Value does not satisfy the Standard Schema validator', keyword: 'standardSchema' },
     ];
     const preflight = await module.validate({ units: '0' });
     expect(preflight.valid).toBe(false);
     expect(preflight.errors).toContainEqual(expect.objectContaining({ code: 'SCHEMA_VALIDATION_ERROR', details: { errors } }));
-    await expect(module.invoke({ units: '0' })).rejects.toMatchObject({ code: 'SCHEMA_VALIDATION_ERROR', details: { errors } });
+    const failure = await module.invoke({ units: '0' }).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(StandardValidationError);
+    if (!(failure instanceof StandardValidationError)) throw new Error('Expected Standard Schema error');
+    expect(failure.name).toBe('StandardValidationError');
+    expect(failure.userFixable).toBe(true);
+    expect(failure.validatorIssues?.[1]).toEqual({ path: ['options/~names', 0], message: 'Invalid allocation' });
+    expect(failure.toJSON()).toMatchObject({ code: 'SCHEMA_VALIDATION_ERROR', details: { errors } });
+    for (const diagnostic of [preflight, failure.toJSON(), inspect(failure)]) {
+      expect(JSON.stringify(diagnostic)).not.toMatch(/Units must be positive|options|Invalid allocation/);
+    }
     await expect(client.call(id, { units: 1 })).rejects.toMatchObject({ code: 'SCHEMA_VALIDATION_ERROR' });
     expect(execute).not.toHaveBeenCalled();
     await expect(module.invoke({ units: '1' })).rejects.toMatchObject({
-      code: 'SCHEMA_VALIDATION_ERROR', details: { errors: [{ path: '/total', message: 'Total must be nonnegative' }] },
+      code: 'SCHEMA_VALIDATION_ERROR',
+      userFixable: false,
+      aiGuidance: expect.stringContaining('module output'),
+      details: { errors: [{ path: '/total', message: 'Value does not satisfy the Standard Schema validator' }] },
     });
   });
 
@@ -314,6 +376,10 @@ describe('APCore.define', () => {
     const nonWire = await normalClient.define({
       id, description: 'Quote an order', input, output: invalidOutput, outputSchema: wireOutput, execute,
     });
-    await expect(nonWire.invoke({ units: '1' })).rejects.toMatchObject({ code: 'SCHEMA_VALIDATION_ERROR' });
+    await expect(nonWire.invoke({ units: '1' })).rejects.toMatchObject({
+      code: 'SCHEMA_VALIDATION_ERROR',
+      userFixable: false,
+      aiGuidance: expect.stringContaining('module output'),
+    });
   });
 });

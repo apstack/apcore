@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.1] - 2026-12-02
+
+### Fixed
+
+- Export `StandardValidationError` from the portable and full runtime entry points. The process-local `validatorCause` and `validatorIssues` fields retain the validator's diagnostics.
+- Use safe wire messages and schema-declared property paths for Standard Schema issues, including TypeBox combinator schemas.
+- Treat unexpected validator exceptions and non-JSON normalized module outputs as host-side failures. Preflight reports operator guidance and user-fixability for validator exceptions.
+
 ## [0.34.0] - 2026-11-30
 
 ### Added

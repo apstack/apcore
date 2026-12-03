@@ -14,24 +14,44 @@
 >
 > An embeddable microframework for application capabilities that agents and code can call.
 
-apcore is an AI-Perceivable module standard that makes every interface naturally perceivable and understandable by AI through enforced Schema definitions and behavioral annotations. It provides schema validation, access control, middleware pipelines, and observability built in.
+**MCP tells an agent what it *can* call. apcore decides whether *this* call — with these arguments, by this identity — should run at all, and leaves evidence that it did.**
 
-## Features
+Think of `apcore-js` as a shared safety and validation checkpoint between callers (AI agents, Express/NestJS/Hono routes, CLIs, browser or Node code) and the real actions inside your TypeScript app:
 
-- **Schema-driven modules** — Define input/output schemas with TypeBox for runtime validation
-- **Executor pipeline** — Secured execution lifecycle: context → call chain guard → lookup → ACL → approval gate → middleware before → validation → execute → output validation → middleware after → return
-- **Registry system** — File-based module discovery with metadata, dependencies, and topological ordering; multi-class discovery from a single file
-- **Binding loader** — YAML-based module registration for no-code integration
-- **Access control (ACL)** — Pattern-based rules with identity types, roles, and call-depth conditions
-- **Approval system** — Pluggable approval gate in the executor pipeline with sync and async (polling) flows, built-in handlers, and tracing integration
-- **Middleware** — Onion-model middleware with before/after/onError hooks and error recovery; built-in `CircuitBreakerMiddleware` (CLOSED/OPEN/HALF_OPEN); tracing is provided by the observability `TracingMiddleware`
-- **Observability** — Tracing (spans + `BatchSpanProcessor` + exporters), metrics (counters + histograms + Prometheus text rendering via `renderPrometheusMetrics`; HTTP `/metrics`/`/healthz`/`/readyz` serving lives in `apcore-toolkit`), structured logging with `RedactionConfig`
-- **System modules** — Built-in `system.*` modules for AI bidirectional introspection: health, manifest, usage, and runtime control (`update_config`, `reload_module`, `toggle_feature`). Audit trail via `AuditStore`, config persistence via `overridesPath`, usage metrics in Prometheus, bulk reload via `path_filter` glob
-- **Event system** — `EventEmitter` with subscriber-level `CircuitBreakerWrapper`, built-in `FileSubscriber`, `StdoutSubscriber`, `FilterSubscriber`, and pluggable custom types
-- **Async tasks** — `AsyncTaskManager` with injectable `TaskStore` (bring your own Redis/Postgres backend), `RetryConfig` with exponential backoff, and opt-in background reaper
-- **Schema export** — JSON/YAML schema export with strict and compact modes
-- **Caching & pagination annotations** — `cacheable`, `cacheTtl`, `cacheKeyFields` for result caching; `paginated`, `paginationStyle` for paginated modules
-- **Config Bus** — Namespace-based configuration registry with typed access, env prefix dispatch, hot-reload, and external config mounting (`Config.registerNamespace()`, `config.namespace()`, `config.bind<T>()`, `config.mount()`)
+- **SaaS & support copilots** — Validate inputs/outputs with TypeBox or Standard Schema and block `destructive` / `requiresApproval` actions until approved.
+- **Existing TypeScript backends → MCP / CLI / A2A** — Register existing functions or use zero-code YAML bindings so HTTP, MCP, CLI, and direct code share identical ACL, approval, and trace rules.
+- **Portable core + Node full assembly** — Run the default in-memory runtime anywhere (including browsers and edge runtimes), or import `apcore-js/full` on Node for YAML config, directory discovery, and `system.*` modules.
+
+```bash
+npm install apcore-js @sinclair/typebox
+```
+
+```typescript
+import { Type } from '@sinclair/typebox';
+import { APCore, createAnnotations } from 'apcore-js';
+
+const client = new APCore();
+
+const refund = client.module({
+  id: 'billing.refund',
+  description: 'Issue a refund for an order',
+  annotations: createAnnotations({ destructive: true }),
+  inputSchema: Type.Object({ order_id: Type.String(), amount_cents: Type.Integer({ minimum: 1 }) }),
+  outputSchema: Type.Object({ refunded: Type.String(), amount_cents: Type.Integer() }),
+  execute: (inputs) => ({ refunded: inputs.order_id as string, amount_cents: inputs.amount_cents as number }),
+});
+
+await refund.registration;
+// Fails closed with ApprovalDeniedError until an ApprovalHandler is attached:
+await client.call('billing.refund', { order_id: 'ord-1', amount_cents: 2500 });
+```
+
+## Highlights
+
+- **Enforced contracts** — TypeBox / JSON Schema Draft 2020-12 runtime validation, `client.module()`, directory auto-discovery, and zero-code YAML bindings.
+- **Runtime governance** — Behavioral annotations (`readonly`, `destructive`, `requiresApproval`, `idempotent`, `cacheable`, `paginated`), default-deny pattern ACLs, fail-closed sync/async approval gates, and call-depth / cycle guards.
+- **Middleware & observability** — Onion-model middleware (including `CircuitBreakerMiddleware`), W3C Trace Context spans (`TracingMiddleware`), Prometheus metrics rendering (`renderPrometheusMetrics`), `RedactionConfig`, `EventEmitter`, and `system.*` control modules.
+- **Async tasks & Config Bus** — Background `AsyncTaskManager` with injectable `TaskStore`, streaming, and namespaced `Config` with env overrides.
 
 See the [TypeScript changelog](./CHANGELOG.md) for release history.
 

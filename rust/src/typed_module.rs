@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -8,6 +9,37 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 
 use crate::{APCore, Context, ErrorCode, FunctionModule, Module, ModuleAnnotations, ModuleError};
+
+/// A native Serde failure available to a trusted tracing field visitor.
+///
+/// Its normal display and debug output contain only the error category.
+pub struct TypedModuleSerdeDiagnostic(serde_json::Error);
+
+impl TypedModuleSerdeDiagnostic {
+    /// Return the native error for local diagnostics. It may contain caller data.
+    #[must_use]
+    pub fn serde_error(&self) -> &serde_json::Error {
+        &self.0
+    }
+}
+
+impl fmt::Display for TypedModuleSerdeDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Typed module JSON conversion failed ({:?})",
+            self.0.classify()
+        )
+    }
+}
+
+impl fmt::Debug for TypedModuleSerdeDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for TypedModuleSerdeDiagnostic {}
 
 /// A typed reference to a registered module ID.
 ///
@@ -41,13 +73,15 @@ impl<I: Serialize, O: DeserializeOwned> TypedHandle<I, O> {
         input: I,
         context: Option<&Context<Value>>,
     ) -> Result<O, ModuleError> {
-        let input = encode(&input).map_err(ModuleError::invalid_input)?;
+        let input = encode(&input, "encode_handle_input").map_err(ModuleError::invalid_input)?;
         let output = client.call(self.module_id, input, context, None).await?;
-        serde_json::from_value(output).map_err(|_| {
+        serde_json::from_value(output).map_err(|error| {
+            record_serde_failure::<O>("decode_handle_output", error);
             ModuleError::new(
                 ErrorCode::SchemaValidationError,
                 "Module output cannot be decoded as the handle's output type",
             )
+            .with_user_fixable(false)
         })
     }
 }
@@ -137,7 +171,7 @@ where
                 Ok(handler(input, context))
             });
             Box::pin(async move {
-                encode(&future?.await?)
+                encode(&future?.await?, "encode_module_output")
                     .map_err(|message| ModuleError::new(ErrorCode::GeneralInternalError, message))
             })
         },
@@ -147,17 +181,32 @@ where
 }
 
 fn decode<T: DeserializeOwned>(value: &Value) -> Result<T, ModuleError> {
-    T::deserialize(value).map_err(|_| {
+    T::deserialize(value).map_err(|error| {
+        record_serde_failure::<T>("decode_declared_input", error);
         ModuleError::invalid_input("Arguments cannot be decoded as the declared input")
     })
 }
 
-fn encode<T: Serialize>(value: &T) -> Result<Value, &'static str> {
-    serde_json::to_value(value).map_err(|_| "Declared value cannot be encoded as JSON")
+fn encode<T: Serialize>(value: &T, operation: &'static str) -> Result<Value, &'static str> {
+    serde_json::to_value(value).map_err(|error| {
+        record_serde_failure::<T>(operation, error);
+        "Declared value cannot be encoded as JSON"
+    })
+}
+
+fn record_serde_failure<T>(operation: &'static str, error: serde_json::Error) {
+    let diagnostic = TypedModuleSerdeDiagnostic(error);
+    tracing::debug!(
+        operation,
+        rust_type = std::any::type_name::<T>(),
+        category = ?diagnostic.serde_error().classify(),
+        diagnostic = &diagnostic as &dyn std::error::Error,
+        "Typed module JSON conversion failed"
+    );
 }
 
 fn encode_input<T: Serialize>(value: &T) -> Result<Value, ModuleError> {
-    let inputs = encode(value).map_err(ModuleError::invalid_input)?;
+    let inputs = encode(value, "encode_declared_input").map_err(ModuleError::invalid_input)?;
     if !inputs.is_object() || inputs.get(crate::policy::APPROVAL_TOKEN_KEY).is_some() {
         return Err(ModuleError::invalid_input(
             "Typed module input must encode a JSON object without reserved approval credentials",
@@ -172,7 +221,8 @@ fn draft2020_12<T: JsonSchema>() -> Result<Value, ModuleError> {
         settings.definitions_path = "#/$defs/".into();
     });
     let mut schema = serde_json::to_value(settings.into_generator().into_root_schema_for::<T>())
-        .map_err(|_| {
+        .map_err(|error| {
+            record_serde_failure::<T>("encode_declared_schema", error);
             ModuleError::new(
                 ErrorCode::SchemaParseError,
                 "Could not encode the declared JSON Schema",

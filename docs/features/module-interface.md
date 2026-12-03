@@ -530,6 +530,12 @@ A typed declaration registers an ordinary APCore module. The typed handle
 invokes the registered module through the executor. An MCP adapter can use
 that executor to expose the same module and governance policy.
 
+The executor enforces the module's input and output contract. Python runs native
+Pydantic validation at that boundary. TypeScript and Rust combine the module's
+JSON Schema check with Standard Schema validation or Serde conversion for typed
+declarations. Public errors contain safe fields. Trusted code can inspect
+native diagnostics with the SDK-specific APIs below.
+
 === "Python"
 
     `APCore.module` exposes `invoke`, `invoke_async`, `validate`, and
@@ -542,6 +548,11 @@ that executor to expose the same module and governance policy.
     A governed call passes native arguments to the registered function's
     input validator. With a post-validation evaluator, native values must have
     an unambiguous JSON-shaped representation under the input declaration.
+
+    A native Pydantic validation error or an unexpected validator exception
+    is available to trusted local diagnostics through `ModuleError.validator_cause`.
+    Validator timeouts report `MODULE_TIMEOUT` in both execution and preflight.
+    The original exception may contain caller data.
 
     <!-- executable-example: typed-module -->
     ```python
@@ -579,6 +590,11 @@ that executor to expose the same module and governance policy.
     A handle belongs to its registered declaration. After replacing or
     re-registering the module, use the handle returned for the new declaration.
 
+    Public Standard Schema issue details use safe messages and
+    schema-declared property paths. Trusted local diagnostics can read
+    `StandardValidationError.validatorCause` and `validatorIssues` to inspect
+    the original provider exception or issues.
+
     <!-- executable-example: typed-module -->
     ```typescript
     import assert from 'node:assert/strict';
@@ -606,6 +622,11 @@ that executor to expose the same module and governance policy.
     selects the declarations compiled into the host. Pass
     `client.executor_arc()` to the Rust MCP builder to expose that pack
     with the host's executor configuration.
+
+    Typed Serde conversion failures emit a debug event with the operation,
+    Rust type and error category. A trusted tracing field visitor can
+    downcast the `diagnostic` error field to `TypedModuleSerdeDiagnostic`
+    and explicitly read its native error through `serde_error()`.
 
     <!-- executable-example: typed-module -->
     ```rust

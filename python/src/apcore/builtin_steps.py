@@ -37,6 +37,7 @@ from apcore.errors import (
     ApprovalTimeoutError,
     InvalidInputError,
     ModuleDisabledError,
+    ModuleError,
     ModuleExecuteError,
     ModuleNotFoundError,
     ModuleTimeoutError,
@@ -94,7 +95,9 @@ __all__ = [
 _logger = logging.getLogger(__name__)
 
 
-def _validate_module_payload(schema: type[pydantic.BaseModel], data: dict[str, Any], direction: str) -> Any:
+def _validate_module_payload(
+    schema: type[pydantic.BaseModel], data: dict[str, Any], direction: str, *, module_id: str
+) -> Any:
     """Apply strict validation to a JSON value or an existing native value."""
     try:
         validate_json = getattr(schema, "model_validate_json", None)
@@ -107,12 +110,31 @@ def _validate_module_payload(schema: type[pydantic.BaseModel], data: dict[str, A
             else:
                 return _validate_strict_model(schema, encoded, json_mode=True)
         return _validate_strict_model(schema, data, json_mode=False)
-    except pydantic.ValidationError as error:
-        errors = _convert_validation_errors(error)
-    except SchemaValidationError as error:
-        errors = error.details["errors"]
-    # Native exception strings and tracebacks can render private instance values.
-    raise SchemaValidationError(message=f"{direction} validation failed", errors=errors)
+    except (pydantic.ValidationError, SchemaValidationError) as error:
+        errors = (
+            _convert_validation_errors(error)
+            if isinstance(error, pydantic.ValidationError)
+            else error.details.get("errors", [])
+        )
+        failure: ModuleError = SchemaValidationError(message=f"{direction} validation failed", errors=errors)
+        if isinstance(error, pydantic.ValidationError):
+            failure.validator_cause = error
+    except ModuleError:
+        raise
+    except Exception as error:
+        guidance = "Inspect the module's schema validator and its dependencies."
+        if isinstance(error, TimeoutError):
+            # The callback timed out independently of the framework's configured deadline.
+            failure = ModuleTimeoutError(
+                module_id=module_id, timeout_ms=0, message=f"{direction} validator timed out", ai_guidance=guidance
+            )
+        else:
+            failure = ModuleExecuteError(
+                module_id=module_id, message=f"{direction} validator failed", ai_guidance=guidance, user_fixable=False
+            )
+        failure.validator_cause = error
+    # Raise outside the handler so the original exception is absent from normal tracebacks.
+    raise failure
 
 
 def _convert_validation_errors(error: pydantic.ValidationError) -> list[dict[str, Any]]:
@@ -1383,7 +1405,7 @@ class BuiltinInputValidation(BaseStep):
             return StepResult(action="continue")
 
         # The module-invocation boundary always validates without type coercion.
-        validated = _validate_module_payload(input_schema, ctx.inputs, "Input")
+        validated = _validate_module_payload(input_schema, ctx.inputs, "Input", module_id=ctx.module_id)
         warn_format_violations(ctx.inputs, input_schema)
 
         ctx.validated_inputs = ctx.inputs
@@ -1778,7 +1800,7 @@ class BuiltinOutputValidation(BaseStep):
                 ctx.context.redacted_output = None
             return StepResult(action="continue")
 
-        _validate_module_payload(output_schema, ctx.output, "Output")
+        _validate_module_payload(output_schema, ctx.output, "Output", module_id=ctx.module_id)
         warn_format_violations(ctx.output, output_schema)
 
         ctx.validated_output = ctx.output

@@ -234,7 +234,7 @@ pub use trace_context::{TraceContext, TraceParent};
 #[cfg(feature = "macros")]
 pub use typed_module::__declare_module;
 #[cfg(feature = "macros")]
-pub use typed_module::{ModuleDeclaration, ModulePack, TypedHandle};
+pub use typed_module::{ModuleDeclaration, ModulePack, TypedHandle, TypedModuleSerdeDiagnostic};
 pub use utils::{
     calculate_specificity, canonicalize_name, guard_call_chain, guard_call_chain_for_context,
     guard_call_chain_with_repeat, match_pattern, normalize_to_canonical_id, propagate_error,

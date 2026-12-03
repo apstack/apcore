@@ -1250,7 +1250,10 @@ export class PipelineEngine {
             error: {
               code: cause instanceof ModuleError ? cause.code : 'GENERAL_INTERNAL_ERROR',
               message: cause.message,
-              ...(cause instanceof StandardValidationError ? { details: cause.details } : {}),
+              ...(cause instanceof StandardValidationError ? {
+                details: cause.details,
+                ...(cause.userFixable === false ? { user_fixable: false, ai_guidance: cause.aiGuidance } : {}),
+              } : {}),
             },
           });
           for (const key of step.provides ?? []) failedProvides.add(key);

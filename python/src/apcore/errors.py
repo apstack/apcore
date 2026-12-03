@@ -119,6 +119,8 @@ class ModuleError(Exception):
     """Base error for all apcore errors."""
 
     _default_retryable: bool | None = None
+    # Intended for trusted diagnostics. The serializable cause is a separate field.
+    validator_cause: Exception | None = None
 
     def __init__(
         self,
@@ -496,7 +498,7 @@ class ModuleTimeoutError(ModuleError):
 
     _default_retryable: bool | None = True
 
-    def __init__(self, module_id: str, timeout_ms: int, **kwargs: Any) -> None:
+    def __init__(self, module_id: str, timeout_ms: int, *, message: str | None = None, **kwargs: Any) -> None:
         kwargs.setdefault(
             "ai_guidance",
             f"Module '{module_id}' timed out after {timeout_ms}ms. "
@@ -506,7 +508,7 @@ class ModuleTimeoutError(ModuleError):
         )
         super().__init__(
             code="MODULE_TIMEOUT",
-            message=f"Module {module_id} timed out after {timeout_ms}ms",
+            message=message if message is not None else f"Module {module_id} timed out after {timeout_ms}ms",
             details={"module_id": module_id, "timeout_ms": timeout_ms},
             **kwargs,
         )

@@ -1,10 +1,11 @@
 import type { TSchema } from '@sinclair/typebox';
 import { awaitExecution } from '../cancel.js';
 import type { Context } from '../context.js';
+import type { ErrorOptions } from '../errors.js';
 import { InvalidInputError, ModuleTimeoutError, SchemaValidationError } from '../errors.js';
 import { snapshotJsonObject } from '../policy-evaluation.js';
 import type { PipelineContext } from '../pipeline.js';
-import { jsonSchemaToTypeBox } from './loader-pure.js';
+import { jsonSchemaToTypeBox, sourceSchemaFor } from './loader-pure.js';
 
 type Awaitable<T> = T | Promise<T>;
 type Direction = 'input' | 'output';
@@ -35,8 +36,36 @@ export interface StandardSchemaV1<Input = unknown, Output = Input> {
 export type StandardSchemaInput<S extends StandardSchemaV1> = NonNullable<S['~standard']['types']>['input'];
 export type StandardSchemaOutput<S extends StandardSchemaV1> = NonNullable<S['~standard']['types']>['output'];
 
-/** @internal Preserves Standard Schema issue details in the preflight result. */
-export class StandardValidationError extends SchemaValidationError {}
+interface StandardSchemaDiagnostics {
+  readonly cause?: unknown;
+  readonly issues?: readonly StandardSchemaIssue[];
+}
+
+/** A Standard Schema failure with opt-in, process-local vendor diagnostics. */
+export class StandardValidationError extends SchemaValidationError {
+  readonly #diagnostics?: StandardSchemaDiagnostics;
+
+  constructor(
+    message: string,
+    errors: Array<Record<string, unknown>>,
+    options?: ErrorOptions,
+    diagnostics?: StandardSchemaDiagnostics,
+  ) {
+    super(message, errors, options);
+    this.name = 'StandardValidationError';
+    this.#diagnostics = diagnostics;
+  }
+
+  /** Explicit access for local diagnostics. Vendor exceptions may contain private data. */
+  get validatorCause(): unknown {
+    return this.#diagnostics?.cause;
+  }
+
+  /** Vendor-provided issue text and paths may contain private data. */
+  get validatorIssues(): readonly StandardSchemaIssue[] | undefined {
+    return this.#diagnostics?.issues;
+  }
+}
 
 const DRAFT_2020_12 = 'https://json-schema.org/draft/2020-12/schema';
 
@@ -67,17 +96,36 @@ export function prepareStandardSchema(
   return { document, compiled: jsonSchemaToTypeBox(document) };
 }
 
-function standardIssue(issue: StandardSchemaIssue): Record<string, unknown> {
-  const path = (issue.path ?? []).map(segment => {
-    const key = typeof segment === 'object' ? segment.key : segment;
-    return '/' + String(key).replaceAll('~', '~0').replaceAll('/', '~1');
-  }).join('');
-  return { path, message: issue.message, keyword: 'standardSchema' };
+function standardIssue(issue: StandardSchemaIssue, wireSchema: Record<string, unknown>): Record<string, unknown> {
+  let path = '';
+  let schema: Record<string, unknown> | undefined = wireSchema;
+  for (const segment of issue.path ?? []) {
+    const key = typeof segment === 'object' && segment !== null ? segment.key : segment;
+    const properties: unknown = schema?.properties;
+    // Dynamic keys and vendor prose can both contain caller data.
+    if (typeof key !== 'string' || typeof properties !== 'object' || properties === null ||
+        !Object.hasOwn(properties, key)) break;
+    path += '/' + key.replaceAll('~', '~0').replaceAll('/', '~1');
+    const next: unknown = (properties as Record<string, unknown>)[key];
+    schema = typeof next === 'object' && next !== null ? next as Record<string, unknown> : undefined;
+  }
+  return { path, message: 'Value does not satisfy the Standard Schema validator', keyword: 'standardSchema' };
 }
 
-function validationFailure(direction: Direction, errors: Array<Record<string, unknown>>): StandardValidationError {
+function validationFailure(
+  direction: Direction,
+  errors: Array<Record<string, unknown>>,
+  options?: ErrorOptions,
+  diagnostics?: StandardSchemaDiagnostics,
+): StandardValidationError {
   const label = direction === 'input' ? 'Input' : 'Output';
-  return new StandardValidationError(`${label} validation failed`, errors);
+  if (direction === 'output' && options === undefined) {
+    options = {
+      userFixable: false,
+      aiGuidance: 'Ask the module owner to check the module output and its declared schema.',
+    };
+  }
+  return new StandardValidationError(`${label} validation failed`, errors, options, diagnostics);
 }
 
 /** @internal Validate JSON data passing between a typed module and the runtime. */
@@ -96,15 +144,33 @@ export async function validateStandard(
   schema: StandardSchemaV1,
   value: unknown,
   direction: Direction,
+  wireSchema: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
-  let result: StandardResult<unknown>;
+  let parsed: unknown;
+  let failure: StandardValidationError | undefined;
   try {
-    result = await schema['~standard'].validate(value);
-  } catch {
-    throw validationFailure(direction, [{ path: '', message: 'Standard Schema validator failed', keyword: 'standardSchema' }]);
+    const result = await schema['~standard'].validate(value);
+    const issues = result.issues;
+    if (issues === undefined) {
+      parsed = result.value;
+    } else {
+      const document = sourceSchemaFor(wireSchema);
+      failure = validationFailure(direction, issues.map(issue => standardIssue(issue, document)), undefined, { issues });
+    }
+  } catch (error) {
+    const label = direction === 'input' ? 'Input' : 'Output';
+    throw validationFailure(
+      direction,
+      [{ path: '', message: 'Standard Schema validator failed', keyword: 'standardSchema' }],
+      {
+        userFixable: false,
+        aiGuidance: `${label} validator failed with an internal error. Ask the module owner to inspect the module's schema validator.`,
+      },
+      { cause: error },
+    );
   }
-  if (result.issues !== undefined) throw validationFailure(direction, result.issues.map(standardIssue));
-  return declarationJsonObject(result.value, direction);
+  if (failure !== undefined) throw failure;
+  return declarationJsonObject(parsed, direction);
 }
 
 interface DeclarationValidation {
@@ -137,7 +203,7 @@ export async function validateDeclarationInputs(
   const timeout = context.globalDeadline === null ? 0 : Math.ceil(context.globalDeadline * 1000 - Date.now());
   context.cancelToken?.check();
   if (context.globalDeadline !== null && timeout <= 0) throw new ModuleTimeoutError(ctx.moduleId, 0);
-  const parsed = await awaitExecution(validateStandard(declaration.input, inputs, 'input'),
+  const parsed = await awaitExecution(validateStandard(declaration.input, inputs, 'input', declaration.inputSchema),
     context.cancelToken, ctx.moduleId, timeout, false);
   validated.set(ctx, { module, inputs: parsed });
   return parsed;

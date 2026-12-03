@@ -1,20 +1,163 @@
 #![allow(clippy::result_large_err)]
 
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use apcore::{
     APCore, ApprovalHandler, ApprovalRequest, ApprovalResult, Config, Context, ErrorCode, Executor,
     ModuleError, ModulePack, PolicyEffect, PolicyEvaluationRequest, PolicyEvaluator, PolicyVerdict,
-    Registry, ACL,
+    Registry, TypedHandle, ACL,
 };
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tracing::field::{Field, Visit};
+use tracing_subscriber::{layer::Context as SubscriberContext, prelude::*};
 
 const SCHEMA_DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 static STARTS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Default)]
+struct DiagnosticLog(Arc<Mutex<Vec<u8>>>);
+
+impl Write for DiagnosticLog {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+const PRIVATE_VALUE: &str = "private-serde-payload";
+
+#[derive(Clone, Default)]
+struct NativeDiagnostics(Arc<Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for NativeDiagnostics {
+    fn on_event(&self, event: &tracing::Event<'_>, _: SubscriberContext<'_, S>) {
+        let mut visitor = DiagnosticVisitor(&mut self.0.lock().unwrap());
+        event.record(&mut visitor);
+    }
+}
+
+struct DiagnosticVisitor<'a>(&'a mut Vec<String>);
+
+impl Visit for DiagnosticVisitor<'_> {
+    fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
+
+    fn record_error(&mut self, _: &Field, value: &(dyn std::error::Error + 'static)) {
+        if let Some(diagnostic) = value.downcast_ref::<apcore::TypedModuleSerdeDiagnostic>() {
+            assert!(value.source().is_none());
+            assert!(!format!("{diagnostic:?}").contains(PRIVATE_VALUE));
+            self.0.push(diagnostic.serde_error().to_string());
+        }
+    }
+}
+
+struct RejectInputEncoding;
+
+impl Serialize for RejectInputEncoding {
+    fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom(PRIVATE_VALUE))
+    }
+}
+
+#[derive(Debug)]
+struct RejectOutputDecoding;
+
+impl<'de> Deserialize<'de> for RejectOutputDecoding {
+    fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+        Err(serde::de::Error::custom(PRIVATE_VALUE))
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reports_serde_failures_locally_without_serializing_their_messages() {
+    let log = DiagnosticLog::default();
+    let writer = log.clone();
+    let native = NativeDiagnostics::default();
+    let formatting = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || writer.clone());
+    let subscriber = tracing_subscriber::registry()
+        .with(native.clone())
+        .with(formatting);
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let client = APCore::new();
+    sibling::echo::DECLARATION.register(&client).unwrap();
+    let encode_error = TypedHandle::<RejectInputEncoding, Value>::new("demo.echo")
+        .invoke(&client, RejectInputEncoding, None)
+        .await
+        .unwrap_err();
+    let decode_error = TypedHandle::<TypedOutput, RejectOutputDecoding>::new("demo.echo")
+        .invoke(
+            &client,
+            TypedOutput {
+                label: "hello".into(),
+                limit: 3,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(encode_error.code, ErrorCode::GeneralInvalidInput);
+    assert_eq!(decode_error.code, ErrorCode::SchemaValidationError);
+    assert_eq!(decode_error.user_fixable, Some(false));
+    for error in [encode_error, decode_error] {
+        let wire = serde_json::to_value(error).unwrap();
+        assert!(wire.get("cause").is_none());
+        assert!(!wire.to_string().contains(PRIVATE_VALUE));
+    }
+    let captured = log.0.lock().unwrap();
+    let diagnostics = String::from_utf8_lossy(&captured);
+    assert!(diagnostics.contains("operation=\"encode_handle_input\""));
+    assert!(diagnostics.contains("operation=\"decode_handle_output\""));
+    assert!(diagnostics.contains("(Data)"));
+    assert!(diagnostics.contains("category=Data"));
+    assert!(!diagnostics.contains("line=0"));
+    assert!(!diagnostics.contains("column=0"));
+    assert!(!diagnostics.contains(PRIVATE_VALUE));
+    assert_eq!(*native.0.lock().unwrap(), [PRIVATE_VALUE, PRIVATE_VALUE]);
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct InvalidDefault {
+    #[serde(default)]
+    #[schemars(range(min = 1))]
+    count: u32,
+}
+
+/// Echo the count.
+#[apcore::module(id = "demo.invalid_default", readonly = true)]
+async fn echo_count(input: self::InvalidDefault) -> Result<self::InvalidDefault, ModuleError> {
+    Ok(input)
+}
+
+#[tokio::test]
+async fn revalidates_inputs_changed_by_a_serde_default() {
+    let client = APCore::new();
+    echo_count::DECLARATION.register(&client).unwrap();
+    let invalid = client
+        .call("demo.invalid_default", json!({}), None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.code, ErrorCode::SchemaValidationError);
+    assert_eq!(invalid.details["errors"][0]["keyword"], "minimum");
+    assert_eq!(
+        client
+            .call("demo.invalid_default", json!({"count": 1}), None, None)
+            .await
+            .unwrap(),
+        json!({"count": 1})
+    );
+}
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct TypedInput {

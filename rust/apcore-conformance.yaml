@@ -1,6 +1,6 @@
 implementation:
   name: apcore-rust
-  version: 0.34.0
+  version: 0.34.1
   language: rust
   spec_version: 1.65.0
   maintainer: APStack

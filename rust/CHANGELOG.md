@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.1] - 2026-12-02
+
+### Fixed
+
+- Expose native Serde conversion failures to trusted tracing visitors through `TypedModuleSerdeDiagnostic`. Default tracing fields and public errors use safe diagnostics.
+- Mark typed output conversion failures as host-side errors. Recheck normalized inputs against JSON Schema only when Serde changes the JSON value.
+
 ## [0.34.0] - 2026-11-30
 
 ### Added

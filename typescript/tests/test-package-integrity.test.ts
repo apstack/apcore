@@ -83,6 +83,8 @@ describe('dist entry points exist', () => {
     const full = await import(resolve(ROOT, fullEntry.node));
     expect(core.Context).toBe(full.Context);
     expect(core.Executor).toBe(full.Executor);
+    expect(full.StandardValidationError).toBeTypeOf('function');
+    expect(core.StandardValidationError).toBe(full.StandardValidationError);
     expect(core).not.toHaveProperty('Config');
     expect(full.Config).toBeTypeOf('function');
     expect(full).not.toHaveProperty('PrometheusExporter');

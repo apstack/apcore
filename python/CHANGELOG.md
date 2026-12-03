@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.1] - 2026-12-02
+
+### Fixed
+
+- Preserve native Pydantic errors and unexpected validator exceptions in the process-local `ModuleError.validator_cause` field. Routine tracebacks and wire errors omit the native exception.
+- Report validator timeouts as `MODULE_TIMEOUT` during calls and preflight. Include operator guidance for unexpected validator failures and handle schema errors that lack issue details.
+
+### Changed
+
+- Require setuptools 77 or newer for distribution builds and declare the license with SPDX metadata.
+
 ## [0.34.0] - 2026-11-30
 
 ### Added

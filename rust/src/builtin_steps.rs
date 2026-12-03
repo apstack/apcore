@@ -949,7 +949,9 @@ impl Step for BuiltinInputValidation {
         // and its final-scope approval receive the validated Serde representation.
         #[cfg(feature = "macros")]
         if let Some(inputs) = module.normalize_declared_inputs(&ctx.inputs)? {
-            validate_against_schema(&inputs, &input_schema, "Input")?;
+            if inputs != ctx.inputs {
+                validate_against_schema(&inputs, &input_schema, "Input")?;
+            }
             ctx.inputs = inputs;
         }
 

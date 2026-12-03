@@ -12,23 +12,27 @@
 >
 > An embeddable microframework for application capabilities that agents and code can call.
 
-**apcore** is an AI-Perceivable module standard that makes every interface naturally perceivable and understandable by AI through enforced Schema definitions and behavioral annotations. It provides strict type safety, access control, middleware pipelines, and built-in observability — enabling you to define modules with structured input/output schemas that are easily consumed by both code and AI.
+**MCP tells an agent what it *can* call. apcore decides whether *this* call — with these arguments, by this identity — should run at all, and leaves evidence that it did.**
 
-## Features
+Think of `apcore` as a shared safety and validation checkpoint between callers (AI agents, Axum HTTP routes, CLIs, internal Rust services) and the real actions inside your application:
 
-- **Schema-driven modules** — Define input/output contracts using `schemars`-derived types with automatic validation
-- **Execution Pipeline** — Context creation, call chain guard, ACL enforcement, approval gate, middleware before, validation, execution, output validation, middleware after, and return — with step metadata (`match_modules`, `ignore_errors`, `pure`, `timeout_ms`) and YAML pipeline configuration
-- **`Module` trait** — Implement the `Module` trait to create fully schema-aware modules
-- **YAML bindings** — Register modules declaratively without modifying source code
-- **Access control (ACL)** — Pattern-based, first-match-wins rules with wildcard support
-- **Middleware system** — Composable before/after hooks with error recovery
-- **Observability** — Tracing (spans), metrics collection, and structured context logging
-- **Async support** — Built on `tokio` for seamless async module execution
-- **Safety guards** — Call depth limits, circular call detection, frequency throttling
-- **Approval system** — Pluggable approval gate with async handlers, Phase B resume, and audit events
-- **AI error-recovery metadata** — Framework errors carry structured `retryable` / `user_fixable` / `ai_guidance` recovery hints resolved per error code, so self-healing agents get a consistent recovery contract on every surface
-- **Behavioral annotations** — Declare module traits (readonly, destructive, idempotent, cacheable, paginated, streaming) for AI-aware orchestration
-- **W3C Trace Context** — `traceparent` header injection/extraction for distributed tracing interop
+- **SaaS & support copilots** — Validate inputs/outputs with JSON Schema / `schemars` and block `destructive` / `requires_approval` actions until approved.
+- **Existing Rust backends → MCP / CLI / A2A** — Implement `Module` (or use `#[module]` / YAML bindings) once so HTTP, MCP, CLI, and direct code share identical ACL, approval, and trace rules.
+- **Safe multi-step automation** — Default-deny `caller_id → target_id` ACLs, call-depth / cycle guards, `x-sensitive` redaction, structured `ai_guidance` error recovery, and W3C `trace_id` propagation.
+
+```bash
+cargo add apcore async-trait serde_json
+cargo add tokio --features macros,rt-multi-thread
+```
+
+New to apcore? Follow the **[5-Minute Getting Started Guide](https://apcore.apstack.org/getting-started/)** or jump straight to [Quick Start](#quick-start) below.
+
+## Highlights
+
+- **Enforced contracts** — `Module` trait, `#[module]` macro, `schemars`-derived or explicit JSON Schema Draft 2020-12 validation, and declarative YAML bindings.
+- **Runtime governance** — Behavioral annotations (`readonly`, `destructive`, `requires_approval`, `idempotent`, `open_world`), default-deny pattern ACLs, fail-closed async approval gates with Phase B resume, and call-depth / circular-call guards.
+- **Middleware & observability** — Onion-model middleware, W3C Trace Context spans, metrics, structured logging, `x-sensitive` redaction, and structured `ModuleError` recovery metadata (`retryable`, `user_fixable`, `ai_guidance`).
+- **Async-native & modular** — Built on `tokio` with default lightweight in-memory profile and opt-in Cargo features (`config`, `discovery`, `observability`, `events`, `sys-modules`, `macros`, `full`).
 
 ## Cross-Language Feature Parity
 

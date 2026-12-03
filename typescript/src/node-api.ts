@@ -2,6 +2,7 @@
 export { APCore } from './client.js';
 export type { APCoreOptions, APCorePlugin, BoundModule, DefineModuleOptions, ModuleOptions } from './client.js';
 export type { StandardSchemaInput, StandardSchemaIssue, StandardSchemaOutput, StandardSchemaV1 } from './schema/standard.js';
+export { StandardValidationError } from './schema/standard.js';
 export type { DrainAbortedContext, DrainAbortReason, DrainContext, LifecycleError, LifecycleEventFlush, LifecycleModuleReport, LifecycleOperation, LifecycleReport, LifecycleStatus, ShutdownOptions, UnregisterOptions, WatchOptions } from './lifecycle.js';
 
 // Core

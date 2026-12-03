@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.1] - 2026-12-02
+
+### Fixed
+
+- Keep original typed validator diagnostics available to trusted local code in Python, TypeScript, and Rust. Routine error responses and logs use safe diagnostic fields.
+- Report Python validator timeouts consistently during calls and preflight. Mark TypeScript validator execution failures and Rust typed output conversion failures as host-side errors.
+- Recheck the JSON Schema in Rust when Serde normalization changes the input passed to execution and post-validation policy.
+
+### Changed
+
+- Document capability opt-in for route adapters, stable Canonical IDs and surface aliases, and conditional work in the standard execution pipeline.
+- Require setuptools 77 or newer for Python distribution builds and use SPDX license metadata.
+
 ## [0.34.0] - 2026-11-30
 
 This release pairs the Core SDKs with the Protocol 2.0.0 draft revision 5

@@ -317,7 +317,9 @@ export class APCore {
       outputSchema: preparedOutput.document,
       annotations: createAnnotations({ ...annotations, ...(readonly === undefined ? {} : { readonly }) }),
       async execute(inputs: Record<string, unknown>, context: Context): Promise<Record<string, unknown>> {
-        return validateStandard(output, await execute(inputs as StandardSchemaOutput<Input>, context), 'output');
+        return validateStandard(
+          output, await execute(inputs as StandardSchemaOutput<Input>, context), 'output', preparedOutput.compiled,
+        );
       },
     };
     bindDeclaration(module, { input, inputSchema: preparedInput.compiled, outputSchema: preparedOutput.compiled });

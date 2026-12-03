@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from inspect import iscoroutinefunction, signature
+from traceback import format_exception
 from typing import Annotated, Any, Literal, assert_type
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, RootModel
+from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationError, field_validator
 from typing_extensions import TypedDict
 
 from apcore import (
@@ -30,6 +32,10 @@ from apcore.errors import (
     ACLDeniedError,
     ApprovalDeniedError,
     ApprovalPendingError,
+    InvalidInputError,
+    ModuleError,
+    ModuleExecuteError,
+    ModuleTimeoutError,
     PolicyDeniedError,
     PolicyEvaluationError,
     SchemaValidationError,
@@ -49,6 +55,115 @@ class Receipt(BaseModel):
 
 class NativePayload(BaseModel):
     value: Annotated[str | UUID, Field(union_mode="left_to_right")]
+
+
+_PRIVATE_VALIDATOR_TEXT = "private-validator-payload"
+
+
+class ValidatorProbe(BaseModel):
+    value: str
+
+    @field_validator("value")
+    @classmethod
+    def validate_value(cls, value: str) -> str:
+        if value == "unexpected":
+            raise RuntimeError(_PRIVATE_VALIDATOR_TEXT)
+        if value == "invalid":
+            raise ValueError(_PRIVATE_VALIDATOR_TEXT)
+        if value == "timeout":
+            raise TimeoutError(_PRIVATE_VALIDATOR_TEXT)
+        if value == "domain_error":
+            raise InvalidInputError("Rejected by the validator")
+        if value == "missing_details":
+            error = SchemaValidationError()
+            error.details.clear()
+            raise error
+        return value
+
+
+@pytest.mark.parametrize("direction", ["Input", "Output"])
+@pytest.mark.parametrize(
+    ("probe", "error_type", "native_type", "message"),
+    [
+        ("unexpected", ModuleExecuteError, RuntimeError, "validator failed"),
+        ("invalid", SchemaValidationError, ValidationError, "validation failed"),
+    ],
+)
+def test_validator_exception_is_local_to_the_typed_module_failure(
+    direction: str, probe: str, error_type: type[ModuleError], native_type: type[Exception], message: str
+) -> None:
+    client = APCore()
+
+    @client.module("probe.validate")
+    def validate(payload: ValidatorProbe) -> ValidatorProbe:
+        """Validate the probe and return a payload for output validation."""
+        return ValidatorProbe.model_construct(value=probe)
+
+    value = probe if direction == "Input" else "valid"
+    with pytest.raises(error_type) as caught:
+        client.call("probe.validate", {"payload": {"value": value}})
+
+    error = caught.value
+    wire = error.to_dict()
+    assert wire["message"] == f"{direction} {message}"
+    assert "cause" not in wire
+    assert _PRIVATE_VALIDATOR_TEXT not in repr(wire)
+    assert _PRIVATE_VALIDATOR_TEXT not in "".join(format_exception(error))
+    cause = error.validator_cause
+    assert isinstance(cause, native_type)
+    assert _PRIVATE_VALIDATOR_TEXT in str(cause)
+
+
+@pytest.mark.parametrize(
+    ("value", "code", "message"),
+    [
+        ("unexpected", "MODULE_EXECUTE_ERROR", "Input validator failed"),
+        ("timeout", "MODULE_TIMEOUT", "Input validator timed out"),
+    ],
+)
+def test_preflight_hides_unexpected_validator_text(value: str, code: str, message: str) -> None:
+    client = APCore()
+
+    @client.module("probe.validate")
+    def validate(payload: ValidatorProbe) -> dict[str, str]:
+        """Validate the probe during preflight."""
+        return {"value": payload.value}
+
+    report = client.validate("probe.validate", {"payload": {"value": value}})
+    check = next(check for check in report.checks if check.check == "schema")
+    assert not check.passed
+    assert check.error is not None
+    assert check.error["code"] == code
+    assert check.error["message"] == message
+    assert check.error["user_fixable"] is False
+    assert _PRIVATE_VALIDATOR_TEXT not in repr(asdict(report))
+
+    if value == "timeout":
+        with pytest.raises(ModuleTimeoutError) as caught:
+            client.call("probe.validate", {"payload": {"value": value}})
+        wire = caught.value.to_dict()
+        assert wire["message"] == message
+        assert "cause" not in wire
+        assert _PRIVATE_VALIDATOR_TEXT not in repr(wire)
+        assert _PRIVATE_VALIDATOR_TEXT not in "".join(format_exception(caught.value))
+        timeout_cause = caught.value.validator_cause
+        assert isinstance(timeout_cause, TimeoutError)
+        assert str(timeout_cause) == _PRIVATE_VALIDATOR_TEXT
+
+
+def test_explicit_validator_errors_preserve_schema_and_domain_classification() -> None:
+    client = APCore()
+
+    @client.module("probe.validate")
+    def validate(payload: ValidatorProbe) -> dict[str, str]:
+        """Validate the probe and return its value."""
+        return {"value": payload.value}
+
+    with pytest.raises(InvalidInputError, match="Rejected by the validator"):
+        client.call("probe.validate", {"payload": {"value": "domain_error"}})
+    with pytest.raises(SchemaValidationError) as malformed:
+        client.call("probe.validate", {"payload": {"value": "missing_details"}})
+    assert malformed.value.details["errors"] == []
 
 
 def test_bound_module_preserves_native_results_and_callable_metadata() -> None:
