@@ -7,8 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
-
 ## [0.34.1] - 2026-12-02
 
 ### Fixed
@@ -18,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Recheck the JSON Schema in Rust when Serde normalization changes the input passed to execution and post-validation policy.
 
 ### Changed
-
+- Reorganize the documentation for new users and experienced developers, preserve existing section links, and consolidate runnable approval and validation examples in the [Python, TypeScript, and Rust quickstart](docs/getting-started.md#2-your-first-governed-module).
 - Document capability opt-in for route adapters, stable Canonical IDs and surface aliases, and conditional work in the standard execution pipeline.
 - Require setuptools 77 or newer for Python distribution builds and use SPDX license metadata.
 

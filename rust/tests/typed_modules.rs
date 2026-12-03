@@ -39,7 +39,8 @@ struct NativeDiagnostics(Arc<Mutex<Vec<String>>>);
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for NativeDiagnostics {
     fn on_event(&self, event: &tracing::Event<'_>, _: SubscriberContext<'_, S>) {
-        let mut visitor = DiagnosticVisitor(&mut self.0.lock().unwrap());
+        let mut diagnostics = self.0.lock().unwrap();
+        let mut visitor = DiagnosticVisitor(&mut diagnostics);
         event.record(&mut visitor);
     }
 }
