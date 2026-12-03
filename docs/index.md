@@ -2,13 +2,24 @@
 description: "apcore is an embeddable microframework for application capabilities that agents and code can call."
 ---
 
+<div class="apcore-hero" markdown>
+
+[APStack Ecosystem · Python · TypeScript · Rust](https://www.apstack.org/){ .apcore-hero__eyebrow }
+
 # apcore
 
-> **Define once. Govern every call.**
->
-> An embeddable microframework for application capabilities that agents and code can call.
+**Define once. Govern every call.**
+{: .apcore-hero__tagline }
 
-**MCP tells an agent what it *can* call. apcore decides whether *this* call — with these arguments, by this identity — should run at all, and leaves evidence that it did.**
+An embeddable microframework for application capabilities that agents and code can call. **MCP tells an agent what it *can* call. apcore decides whether *this* call — with these arguments, by this identity — should run at all, and leaves evidence that it did.**
+{: .apcore-hero__lead }
+
+[Get Started](getting-started.md){ .md-button .md-button--primary }
+[Why apcore?](POSITIONING.md){ .md-button }
+[APCore Surfaces ↗](https://surfaces.apstack.org/){ .md-button }
+{: .apcore-hero__actions }
+
+</div>
 
 <span id="start-here"></span> <span id="documentation"></span> <span id="adoption-path"></span>
 
@@ -18,29 +29,121 @@ description: "apcore is an embeddable microframework for application capabilitie
 
 If you are evaluating apcore or integrating your first capability, follow these pages in order:
 
-1. **[Why apcore? (Positioning)](POSITIONING.md)** — the problem apcore solves, where it sits in your stack, and when to use it vs. a protocol SDK directly.
-2. **[Getting Started](getting-started.md)** — install an SDK and run your first governed module with schema validation and destructive-action approval in 5 minutes.
-3. **[Core Concepts](concepts.md)** — modules, schemas, annotations, context, ACL, and the execution pipeline.
-4. **[Glossary](glossary.md)** — every apcore term defined on a single page.
+<div class="grid cards" markdown>
+
+-   :material-compass-outline:{ .lg .middle } **1. Why apcore? (Positioning)**
+
+    ---
+
+    The problem apcore solves, where it sits in your stack, and when to use it vs. a protocol SDK directly.
+
+    [:octicons-arrow-right-24: Read Positioning](POSITIONING.md)
+
+-   :material-rocket-launch-outline:{ .lg .middle } **2. Getting Started**
+
+    ---
+
+    Install an SDK and run your first governed module with schema validation and destructive-action approval in 5 minutes.
+
+    [:octicons-arrow-right-24: Start in 5 minutes](getting-started.md)
+
+-   :material-cube-outline:{ .lg .middle } **3. Core Concepts**
+
+    ---
+
+    Modules, schemas, behavioral annotations, context, ACL, and the 11-step execution pipeline.
+
+    [:octicons-arrow-right-24: Learn Core Concepts](concepts.md)
+
+-   :material-book-alphabet:{ .lg .middle } **4. Glossary**
+
+    ---
+
+    Every apcore term and contract concept defined concisely on a single page.
+
+    [:octicons-arrow-right-24: Browse Glossary](glossary.md)
+
+</div>
 
 ### Experienced developers & SDK implementers
 
 Jump directly to task guides, subsystem references, or the normative specification:
 
-- **[Guides & Cookbooks](guides/index.md)** — creating modules, schema design, ACL setup, approval flows, streaming, testing, and [integrating existing projects](guides/integrating-existing-projects.md).
-- **[Architecture](architecture.md)** — technical layers, system invariants, and the 11-step execution pipeline.
-- **[Feature Reference](features/index.md)** — API and behavior reference for each runtime subsystem.
-- **[Protocol Specification](spec/index.md)** — normative RFC 2119 spec, conformance fixtures, type mapping, algorithms, and decision records.
-- **[Troubleshooting](guides/troubleshooting.md)** — common pitfalls and error-code lookup.
+<div class="grid cards" markdown>
+
+-   :material-book-open-page-variant-outline:{ .lg .middle } **Guides & Cookbooks**
+
+    ---
+
+    Creating modules, schema design, ACL setup, approval flows, streaming, testing, and [integrating existing projects](guides/integrating-existing-projects.md).
+
+    [:octicons-arrow-right-24: Browse Guides](guides/index.md)
+
+-   :material-sitemap-outline:{ .lg .middle } **Architecture**
+
+    ---
+
+    Technical layers, system invariants, and the ordered 11-step execution pipeline.
+
+    [:octicons-arrow-right-24: View Architecture](architecture.md)
+
+-   :material-cogs:{ .lg .middle } **Feature Reference**
+
+    ---
+
+    API and behavior reference for every runtime subsystem across Python, TypeScript, and Rust.
+
+    [:octicons-arrow-right-24: Explore Features](features/index.md)
+
+-   :material-file-document-check-outline:{ .lg .middle } **Protocol Specification**
+
+    ---
+
+    Normative RFC 2119 spec, conformance fixtures, type mapping, algorithms, and decision records.
+
+    [:octicons-arrow-right-24: Read Specification](spec/index.md)
+
+-   :material-wrench-outline:{ .lg .middle } **Troubleshooting**
+
+    ---
+
+    Common integration pitfalls and structured error-code lookup.
+
+    [:octicons-arrow-right-24: Troubleshoot](guides/troubleshooting.md)
+
+</div>
 
 ---
 
 ## Where apcore Fits (Use Cases)
 
-- **Customer support copilots** can look up orders and request approval for refunds.
-- **Existing backends** can expose selected operations to agents while sharing validation and approval policy with HTTP and CLI callers that use the same Executor.
-- **Internal automation** can apply access rules and trace nested calls across modules.
-- **Multi-language services** can share module IDs, JSON Schema contracts, and structured errors across Python, TypeScript, and Rust.
+<div class="grid cards" markdown>
+
+-   :material-headset:{ .lg .middle } **Customer support copilots**
+
+    ---
+
+    Look up orders and require explicit approval before executing destructive actions like refunds.
+
+-   :material-server-security:{ .lg .middle } **Existing backends**
+
+    ---
+
+    Expose selected operations to agents while sharing validation and approval policy with HTTP and CLI callers through the same Executor.
+
+-   :material-graph-outline:{ .lg .middle } **Internal automation**
+
+    ---
+
+    Apply default-deny access rules and trace nested calls across modules with end-to-end context propagation.
+
+-   :material-translate:{ .lg .middle } **Multi-language services**
+
+    ---
+
+    Share module IDs, JSON Schema contracts, and structured errors across Python, TypeScript, and Rust.
+
+</div>
 
 ACL checks run when the Executor has an attached ACL and its strategy includes `acl_check`. Use `default_effect: deny` as the fallback for unmatched calls in the [ACL ruleset](guides/acl-configuration.md).
 
@@ -52,12 +155,43 @@ In the [three-language Getting Started walkthrough](getting-started.md#2-your-fi
 
 ## Surface Adapters
 
-apcore defines and governs the capability; independently versioned adapters project registered modules onto external surfaces:
+apcore defines and governs the capability; independently versioned adapters in [APCore Surfaces](https://surfaces.apstack.org/) project registered modules onto external surfaces:
 
-- `apcore-mcp` — expose modules as MCP tools
-- `apcore-a2a` — expose modules as A2A skills and Agent Card metadata
-- `apcore-cli` — map modules to CLI commands and arguments
-- Framework integrations (`fastapi-apcore`, `django-apcore`, `flask-apcore`, `nestjs-apcore`, `express-apcore`, `hono-apcore`, `axum-apcore`) — bind HTTP endpoints to modules
+<div class="grid cards" markdown>
+
+-   :material-connection:{ .lg .middle } **`apcore-mcp`**
+
+    ---
+
+    Expose registered modules as MCP tools with identical schema and governance semantics.
+
+    [:octicons-arrow-right-24: MCP Docs ↗](https://surfaces.apstack.org/mcp/)
+
+-   :material-robot-outline:{ .lg .middle } **`apcore-a2a`**
+
+    ---
+
+    Project modules as A2A skills and Agent Card metadata for agent-to-agent interoperability.
+
+    [:octicons-arrow-right-24: A2A Docs ↗](https://surfaces.apstack.org/a2a/)
+
+-   :material-console-line:{ .lg .middle } **`apcore-cli`**
+
+    ---
+
+    Map modules directly to command-line commands, options, and structured output.
+
+    [:octicons-arrow-right-24: CLI Docs ↗](https://surfaces.apstack.org/cli/)
+
+-   :material-api:{ .lg .middle } **Framework integrations**
+
+    ---
+
+    Bind HTTP endpoints to modules via `fastapi-apcore`, `django-apcore`, `flask-apcore`, `nestjs-apcore`, `express-apcore`, `hono-apcore`, and `axum-apcore`.
+
+    [:octicons-arrow-right-24: Toolkit Docs ↗](https://surfaces.apstack.org/toolkit/)
+
+</div>
 
 Use a protocol SDK directly when a single protocol surface is all you need. Use apcore when validation, access, approval, and audit semantics must stay consistent across callers or surfaces.
 
@@ -78,4 +212,4 @@ The Core SDKs in the `0.34.x` line implement the protocol `2.0.0` draft. Surface
 
 ## Project
 
-[Scope](SCOPE.md) · [Roadmap](https://github.com/apstack/apcore/blob/main/ROADMAP.md) · [Adopters](https://github.com/apstack/apcore/blob/main/ADOPTERS.md) · [Changelog](https://github.com/apstack/apcore/blob/main/CHANGELOG.md) · [Governance](https://github.com/apstack/apcore/blob/main/GOVERNANCE.md)
+[APStack Website](https://www.apstack.org/) · [APCore Surfaces](https://surfaces.apstack.org/) · [Scope](SCOPE.md) · [Roadmap](https://github.com/apstack/apcore/blob/main/ROADMAP.md) · [Adopters](https://github.com/apstack/apcore/blob/main/ADOPTERS.md) · [Changelog](https://github.com/apstack/apcore/blob/main/CHANGELOG.md) · [Governance](https://github.com/apstack/apcore/blob/main/GOVERNANCE.md)

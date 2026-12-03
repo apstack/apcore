@@ -35,7 +35,7 @@ jobs:
         with:
           python-version: "3.x"
 
-      - run: pip install mkdocs-material mkdocs-redirects  # material brings PyYAML, used by gen_llms_full.py
+      - run: pip install "mkdocs>=1.6,<2" "mkdocs-material>=9.5,<10" "mkdocs-redirects>=1.2,<2"  # material brings PyYAML, used by gen_llms_full.py
 
       - name: Generate LLM discovery files
         run: |

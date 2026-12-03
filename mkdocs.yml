@@ -3,37 +3,56 @@ site_description: An embeddable microframework for application capabilities that
 site_url: https://apcore.apstack.org/
 repo_url: https://github.com/apstack/apcore
 repo_name: apstack/apcore
+edit_uri: edit/main/docs/
+copyright: >-
+  Part of the <a href="https://www.apstack.org/" target="_blank" rel="noopener">APStack</a> ecosystem &middot;
+  <a href="https://surfaces.apstack.org/" target="_blank" rel="noopener">APCore Surfaces</a> &middot;
+  Licensed under <a href="https://github.com/apstack/apcore/blob/main/LICENSE" target="_blank" rel="noopener">Apache-2.0</a>
 
 theme:
   name: material
   logo: assets/apcore-logo.svg
   favicon: assets/apcore-logo.svg
+  font:
+    text: Inter
+    code: JetBrains Mono
+  icon:
+    repo: fontawesome/brands/github
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
-      primary: deep purple
-      accent: amber
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-7
         name: Switch to dark mode
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
-      primary: deep purple
-      accent: amber
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-4
         name: Switch to light mode
   features:
     - navigation.instant
+    - navigation.instant.prefetch
     - navigation.tracking
     - navigation.sections
     - navigation.tabs
+    - navigation.tabs.sticky
     - navigation.indexes
+    - navigation.footer
     - navigation.top
     - search.suggest
     - search.highlight
+    - search.share
     - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
     - toc.follow
+
+extra_css:
+  - stylesheets/extra.css
 
 validation:
   omitted_files: warn
@@ -67,6 +86,9 @@ markdown_extensions:
       permalink: true
   - attr_list
   - md_in_html
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
 
 nav:
   - Start Here:
@@ -153,8 +175,17 @@ nav:
           - "Config Surface Decisions (D-66 – D-73)": spec/2026-09-config-surface-decisions.md
           - "Consistency Audit Decisions (E-01 – E-03)": spec/2026-09-decision-log.md
           - "Decision Log 2026-05 (D-01 – D-65)": spec/2026-05-decision-log.md
+  - Surfaces ↗: https://surfaces.apstack.org/
+  - APStack ↗: https://www.apstack.org/
 
 extra:
   social:
+    - icon: fontawesome/solid/globe
+      link: https://www.apstack.org/
+      name: APStack Website
+    - icon: fontawesome/solid/layer-group
+      link: https://surfaces.apstack.org/
+      name: APCore Surfaces Docs
     - icon: fontawesome/brands/github
       link: https://github.com/apstack/apcore
+      name: apcore on GitHub

@@ -27,6 +27,23 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs"
 
 
+class _MkDocsLoader(yaml.SafeLoader):
+    """SafeLoader that tolerates MkDocs !!python/ tags without executing them."""
+
+
+def _ignore_python_tag(
+    loader: yaml.SafeLoader, tag_suffix: str, node: yaml.Node
+) -> None:
+    return None
+
+
+_MkDocsLoader.add_multi_constructor("tag:yaml.org,2002:python/", _ignore_python_tag)
+
+
+def is_external_url(path: str) -> bool:
+    return path.startswith(("http://", "https://"))
+
+
 def resolve_canonical_url(mkdocs: dict) -> str:
     """Resolve the canonical base URL from LLMS_BASE_URL, mkdocs.yml, or repo name."""
     base = (
@@ -50,11 +67,13 @@ def walk(nav: list, out: list[tuple[str | None, str]]) -> None:
     """Flatten the nested mkdocs nav into ordered (title, docpath) pairs."""
     for item in nav:
         if isinstance(item, str):
-            out.append((None, item))
+            if not is_external_url(item):
+                out.append((None, item))
         elif isinstance(item, dict):
             for title, val in item.items():
                 if isinstance(val, str):
-                    out.append((title, val))
+                    if not is_external_url(val):
+                        out.append((title, val))
                 elif isinstance(val, list):
                     walk(val, out)
 
@@ -70,7 +89,9 @@ def strip_frontmatter(text: str) -> str:
 
 
 def main() -> int:
-    mkdocs = yaml.safe_load((ROOT / "mkdocs.yml").read_text(encoding="utf-8"))
+    mkdocs = yaml.load(
+        (ROOT / "mkdocs.yml").read_text(encoding="utf-8"), Loader=_MkDocsLoader
+    )
     canonical = resolve_canonical_url(mkdocs)
     pages: list[tuple[str | None, str]] = []
     walk(mkdocs.get("nav", []) or [], pages)

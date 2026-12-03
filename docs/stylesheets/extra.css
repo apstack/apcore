@@ -1,0 +1,238 @@
+/* APStack / apcore brand theme overrides for MkDocs Material
+ * Aligned with apcore-logo.svg and surfaces.apstack.org.
+ */
+
+:root,
+[data-md-color-scheme="default"] {
+  --md-primary-fg-color: #4f46e5;
+  --md-primary-fg-color--light: #6366f1;
+  --md-primary-fg-color--dark: #4338ca;
+  --md-primary-bg-color: #ffffff;
+  --md-primary-bg-color--light: rgba(255, 255, 255, 0.78);
+
+  --md-accent-fg-color: #d97706;
+  --md-accent-fg-color--transparent: rgba(217, 119, 6, 0.1);
+  --md-accent-bg-color: #ffffff;
+
+  --md-default-bg-color: #ffffff;
+  --md-code-bg-color: #f8fafc;
+  --md-typeset-a-color: #4f46e5;
+
+  --apcore-border: #e2e8f0;
+  --apcore-border-hover: rgba(79, 70, 229, 0.36);
+  --apcore-surface: #ffffff;
+  --apcore-subtle-bg: #f8fafc;
+  --apcore-hero-glow-1: rgba(79, 70, 229, 0.1);
+  --apcore-hero-glow-2: rgba(245, 158, 11, 0.08);
+  --apcore-badge-bg: rgba(79, 70, 229, 0.08);
+  --apcore-badge-border: rgba(79, 70, 229, 0.22);
+  --apcore-badge-fg: #4338ca;
+  --apcore-card-shadow: 0 8px 24px -8px rgba(15, 23, 42, 0.08), 0 2px 6px -2px rgba(15, 23, 42, 0.04);
+}
+
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #6366f1;
+  --md-primary-fg-color--light: #818cf8;
+  --md-primary-fg-color--dark: #4f46e5;
+  --md-primary-bg-color: #f8fafc;
+  --md-primary-bg-color--light: rgba(248, 250, 252, 0.78);
+
+  --md-accent-fg-color: #fbbf24;
+  --md-accent-fg-color--transparent: rgba(251, 191, 36, 0.12);
+  --md-accent-bg-color: #0b0f19;
+
+  --md-default-bg-color: #0b0f19;
+  --md-default-fg-color: #e2e8f0;
+  --md-default-fg-color--light: #94a3b8;
+  --md-default-fg-color--lighter: #64748b;
+  --md-code-bg-color: #111827;
+  --md-typeset-a-color: #818cf8;
+
+  --apcore-border: rgba(148, 163, 184, 0.16);
+  --apcore-border-hover: rgba(129, 140, 248, 0.42);
+  --apcore-surface: #111827;
+  --apcore-subtle-bg: #111827;
+  --apcore-hero-glow-1: rgba(99, 102, 241, 0.18);
+  --apcore-hero-glow-2: rgba(245, 158, 11, 0.1);
+  --apcore-badge-bg: rgba(129, 140, 248, 0.14);
+  --apcore-badge-border: rgba(129, 140, 248, 0.3);
+  --apcore-badge-fg: #a5b4fc;
+  --apcore-card-shadow: 0 12px 28px -10px rgba(0, 0, 0, 0.55);
+}
+
+/* Dark header & tabs: deep slate surface matching surfaces.apstack.org */
+[data-md-color-scheme="slate"] .md-header,
+[data-md-color-scheme="slate"] .md-tabs {
+  background-color: #0f172a;
+}
+
+[data-md-color-scheme="slate"] .md-tabs {
+  border-bottom: 1px solid var(--apcore-border);
+}
+
+[data-md-color-scheme="slate"] .md-footer {
+  background-color: #0f172a;
+  border-top: 1px solid var(--apcore-border);
+}
+
+/* Header logo polish */
+.md-header__button.md-logo img,
+.md-header__button.md-logo svg {
+  height: 1.55rem;
+  width: auto;
+  transition: transform 0.18s ease;
+}
+
+.md-header__button.md-logo:hover img,
+.md-header__button.md-logo:hover svg {
+  transform: scale(1.06);
+}
+
+/* Push external ecosystem tabs (Surfaces / APStack) to the right on desktop */
+@media screen and (min-width: 76.25em) {
+  .md-tabs__list > .md-tabs__item:has(> a[href^="https://"]):not(.md-tabs__item:has(> a[href^="https://"]) ~ .md-tabs__item) {
+    margin-left: auto;
+  }
+
+  .md-tabs__item > a[href^="https://"] {
+    opacity: 0.82;
+  }
+
+  .md-tabs__item > a[href^="https://"]:hover {
+    opacity: 1;
+  }
+}
+
+/* Typography & code block refinement */
+.md-typeset h1 {
+  font-weight: 750;
+  letter-spacing: -0.025em;
+}
+
+.md-typeset h2 {
+  font-weight: 700;
+  letter-spacing: -0.018em;
+}
+
+.md-typeset pre > code {
+  border-radius: 8px;
+  border: 1px solid var(--apcore-border);
+}
+
+.md-typeset .highlighttable,
+.md-typeset .tabbed-set {
+  border-radius: 8px;
+}
+
+.md-typeset table:not([class]) {
+  border-radius: 8px;
+  border: 1px solid var(--apcore-border);
+  box-shadow: none;
+}
+
+/* Home Hero section */
+.apcore-hero {
+  position: relative;
+  padding: 2rem 2rem 1.75rem;
+  margin-bottom: 1.75rem;
+  border-radius: 16px;
+  border: 1px solid var(--apcore-border);
+  background:
+    radial-gradient(600px 260px at 8% 0%, var(--apcore-hero-glow-1), transparent 70%),
+    radial-gradient(480px 240px at 92% 100%, var(--apcore-hero-glow-2), transparent 70%),
+    var(--apcore-subtle-bg);
+}
+
+.apcore-hero > p:first-child {
+  margin: 0;
+}
+
+.apcore-hero h1 {
+  margin: 0.65rem 0 0.45rem;
+  font-size: 2.25rem;
+  line-height: 1.15;
+}
+
+.apcore-hero__eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.2rem 0.7rem;
+  border-radius: 9999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--apcore-badge-fg);
+  background: var(--apcore-badge-bg);
+  border: 1px solid var(--apcore-badge-border);
+  text-decoration: none;
+}
+
+.apcore-hero__eyebrow:hover {
+  border-color: var(--apcore-border-hover);
+}
+
+.apcore-hero__tagline {
+  font-size: 1.15rem;
+  font-weight: 650;
+  margin: 0 0 0.6rem;
+  color: var(--md-default-fg-color);
+}
+
+.apcore-hero__lead {
+  font-size: 0.92rem;
+  line-height: 1.65;
+  max-width: 44rem;
+  margin: 0 0 1.25rem;
+  color: var(--md-default-fg-color--light);
+}
+
+.apcore-hero__lead strong {
+  color: var(--md-default-fg-color);
+  font-weight: 600;
+}
+
+.apcore-hero__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  margin: 0;
+}
+
+.apcore-hero__actions .md-button {
+  border-radius: 9px;
+  padding: 0.5rem 1.05rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+/* Grid cards polish */
+.md-typeset .grid.cards > ul > li,
+.md-typeset .grid.cards > ol > li {
+  border-radius: 12px;
+  border: 1px solid var(--apcore-border);
+  background-color: var(--apcore-surface);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
+}
+
+.md-typeset .grid.cards > ul > li:hover,
+.md-typeset .grid.cards > ol > li:hover {
+  border-color: var(--apcore-border-hover);
+  box-shadow: var(--apcore-card-shadow);
+  transform: translateY(-1px);
+}
+
+.md-typeset .grid.cards .twemoji,
+.md-typeset .grid.cards .lg {
+  color: var(--md-typeset-a-color);
+}
+
+@media screen and (max-width: 44.9375em) {
+  .apcore-hero {
+    padding: 1.35rem 1.2rem 1.25rem;
+  }
+
+  .apcore-hero h1 {
+    font-size: 1.85rem;
+  }
+}
