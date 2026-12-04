@@ -1,0 +1,167 @@
+name: Publish apcore-js
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full SHA of the release commit on main
+        type: string
+        required: true
+      version:
+        description: Stable package version (X.Y.Z)
+        type: string
+        required: true
+  pull_request:
+    types: [closed]
+    branches: [main]
+    paths: [typescript/package.json]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-apcore-js
+  queue: max
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    if: >-
+      github.repository == 'apstack/apcore' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.pull_request.merged && github.head_ref == 'release/apcore-js' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.plan.outputs.commit }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Resolve the release commit
+        id: plan
+        env:
+          RELEASE_COMMIT: ${{ inputs.commit || github.event.pull_request.merge_commit_sha }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          node --test .github/scripts/apcore-js-release.test.mjs
+          node .github/scripts/apcore-js-release.mjs plan
+
+  build:
+    needs: plan
+    uses: ./.github/workflows/package-typescript.yml
+    with:
+      release_commit: ${{ needs.plan.outputs.commit }}
+
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: ${{ runner.temp }}/npm-dist
+      - name: Publish the tested tarball through npm OIDC
+        env:
+          RELEASE_COMMIT: ${{ needs.plan.outputs.commit }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          EXPECTED_INTEGRITY: ${{ needs.build.outputs.integrity }}
+          TARBALL: ${{ runner.temp }}/npm-dist/apcore-js-${{ needs.plan.outputs.version }}.tgz
+        run: |
+          state=$(node .github/scripts/apcore-js-release.mjs check)
+          if [[ "$state" == published ]]; then
+            echo "apcore-js@$RELEASE_VERSION is already on npm with matching integrity."
+          else
+            # npm's automatic provenance uses the event SHA as the source commit.
+            if [[ "$RELEASE_COMMIT" != "$GITHUB_SHA" ]]; then
+              export NPM_CONFIG_PROVENANCE=false
+            fi
+            npm publish "$TARBALL" --access public --tag latest --ignore-scripts
+          fi
+
+  verify:
+    needs: [plan, build, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Verify npm integrity and the installed package
+        env:
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          EXPECTED_INTEGRITY: ${{ needs.build.outputs.integrity }}
+        run: |
+          node .github/scripts/apcore-js-release.mjs verify
+          npm install --prefix "$RUNNER_TEMP/npm-installed" --ignore-scripts --no-audit --no-fund "apcore-js@$RELEASE_VERSION"
+          cd "$RUNNER_TEMP/npm-installed"
+          node --input-type=module -e 'import { APCore } from "apcore-js"; if (typeof APCore !== "function") throw new Error("Installed export is missing");'
+
+  release:
+    needs: [plan, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record the verified release on GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ needs.plan.outputs.commit }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          tag_ref="refs/tags/$RELEASE_TAG"
+          if git show-ref --verify --quiet "$tag_ref"; then
+            tagged=$(git rev-parse "$tag_ref^{commit}")
+            if [[ "$tagged" != "$RELEASE_COMMIT" ]]; then
+              echo "Tag $RELEASE_TAG points to $tagged, expected $RELEASE_COMMIT" >&2
+              exit 1
+            fi
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="$tag_ref" -f sha="$RELEASE_COMMIT" > /dev/null
+          fi
+
+          if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft); then
+            if [[ "$draft" == true ]]; then
+              echo "A draft release already exists for $RELEASE_TAG" >&2
+              exit 1
+            fi
+            exit 0
+          fi
+          gh release create "$RELEASE_TAG" --verify-tag \
+            --title "apcore-js (TypeScript) v$RELEASE_VERSION" --generate-notes

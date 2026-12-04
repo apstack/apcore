@@ -14,6 +14,15 @@ on:
     branches: [main]
     paths: *package-paths
   workflow_call:
+    inputs:
+      release_commit:
+        type: string
+        default: ''
+    outputs:
+      artifact:
+        value: ${{ jobs.typescript.outputs.artifact }}
+      integrity:
+        value: ${{ jobs.typescript.outputs.integrity }}
 
 permissions:
   contents: read
@@ -21,11 +30,17 @@ permissions:
 jobs:
   typescript:
     runs-on: ubuntu-latest
+    outputs:
+      artifact: ${{ steps.pack.outputs.artifact }}
+      integrity: ${{ steps.pack.outputs.integrity }}
     defaults:
       run:
         working-directory: typescript
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ inputs.release_commit }}
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
@@ -34,10 +49,21 @@ jobs:
           version: '10.30.1'
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
+      - if: inputs.release_commit != ''
+        run: pnpm test
       - name: Pack the distribution
+        id: pack
+        env:
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
         run: |
           mkdir -p "$GITHUB_WORKSPACE/dist-archives"
           pnpm pack --pack-destination "$GITHUB_WORKSPACE/dist-archives"
+          archive=( "$GITHUB_WORKSPACE"/dist-archives/*.tgz )
+          [[ "${#archive[@]}" == 1 && -f "${archive[0]}" ]]
+          integrity=$(openssl dgst -sha512 -binary "${archive[0]}" | openssl base64 -A)
+          artifact=core-npm-distribution
+          if [[ -n "$RELEASE_COMMIT" ]]; then artifact="$artifact-$GITHUB_RUN_ATTEMPT"; fi
+          printf 'artifact=%s\nintegrity=sha512-%s\n' "$artifact" "$integrity" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '20.0.0'
@@ -69,5 +95,6 @@ jobs:
           (cd invocation-budget && node ../compiled/invocation-budget/example.js)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: core-npm-distribution
+          name: ${{ steps.pack.outputs.artifact }}
           path: dist-archives/*.tgz
+          if-no-files-found: error
