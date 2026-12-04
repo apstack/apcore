@@ -1,0 +1,182 @@
+name: Publish apcore (rust)
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full SHA of the release commit on main
+        type: string
+        required: true
+      version:
+        description: Stable package version (X.Y.Z)
+        type: string
+        required: true
+  pull_request:
+    types: [closed]
+    branches: [main]
+    paths: [rust/Cargo.toml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-apcore-rust
+  queue: max
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    if: >-
+      github.repository == 'apstack/apcore' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.pull_request.merged && github.head_ref == 'release/rust' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.plan.outputs.commit }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Resolve the release commit
+        id: plan
+        env:
+          RELEASE_COMMIT: ${{ inputs.commit || github.event.pull_request.merge_commit_sha }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_LANGUAGE: rust
+          RELEASE_PACKAGE: apcore
+          TAG_PREFIX: core/rust
+        run: python .github/scripts/registry-release.py plan
+
+  build:
+    needs: plan
+    uses: ./.github/workflows/package-rust.yml
+    with:
+      release_commit: ${{ needs.plan.outputs.commit }}
+
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: dist
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+      - name: Check out the tested release source
+        env:
+          RELEASE_COMMIT: ${{ needs.plan.outputs.commit }}
+        run: git worktree add --detach "$RUNNER_TEMP/release-source" "$RELEASE_COMMIT"
+      - name: Get a short-lived crates.io token
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish missing crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          for crate in apcore-macros apcore; do
+            missing=$(python .github/scripts/registry-release.py missing crates dist "$crate" "$RELEASE_VERSION")
+            if [[ -n "$missing" ]]; then
+              source="$RUNNER_TEMP/release-source/rust"
+              cargo package --manifest-path "$source/Cargo.toml" --locked --all-features --no-verify --package "$crate"
+              cmp "$source/target/package/$missing" "dist/$missing"
+              cargo publish --manifest-path "$source/Cargo.toml" --locked --all-features --no-verify --package "$crate"
+            fi
+            python .github/scripts/registry-release.py verify crates dist "$crate" "$RELEASE_VERSION"
+          done
+
+  verify:
+    needs: [plan, build, publish]
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: dist
+      - name: Verify the public distribution
+        run: |
+          for crate in apcore-macros apcore; do
+            python .github/scripts/registry-release.py verify crates dist "$crate" "$RELEASE_VERSION"
+          done
+          probe=$(mktemp -d)
+          cd "$probe"
+          cargo init --quiet --bin --name release_probe
+          cargo add "apcore@=$RELEASE_VERSION"
+          cargo check --locked
+
+  release:
+    needs: [plan, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record the verified release on GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ needs.plan.outputs.commit }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          tag_ref="refs/tags/$RELEASE_TAG"
+          if git show-ref --verify --quiet "$tag_ref"; then
+            tagged=$(git rev-parse "$tag_ref^{commit}")
+            if [[ "$tagged" != "$RELEASE_COMMIT" ]]; then
+              echo "Tag $RELEASE_TAG points to $tagged, expected $RELEASE_COMMIT" >&2
+              exit 1
+            fi
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="$tag_ref" -f sha="$RELEASE_COMMIT" > /dev/null
+          fi
+
+          if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft); then
+            if [[ "$draft" == true ]]; then
+              echo "A draft release already exists for $RELEASE_TAG" >&2
+              exit 1
+            fi
+            exit 0
+          fi
+          gh release create "$RELEASE_TAG" --verify-tag \
+            --title "apcore (Rust) v$RELEASE_VERSION" --generate-notes

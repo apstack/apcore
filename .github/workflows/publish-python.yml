@@ -1,0 +1,165 @@
+name: Publish apcore (python)
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full SHA of the release commit on main
+        type: string
+        required: true
+      version:
+        description: Stable package version (X.Y.Z)
+        type: string
+        required: true
+  pull_request:
+    types: [closed]
+    branches: [main]
+    paths: [python/pyproject.toml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-apcore-python
+  queue: max
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    if: >-
+      github.repository == 'apstack/apcore' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.pull_request.merged && github.head_ref == 'release/python' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.plan.outputs.commit }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Resolve the release commit
+        id: plan
+        env:
+          RELEASE_COMMIT: ${{ inputs.commit || github.event.pull_request.merge_commit_sha }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_LANGUAGE: python
+          RELEASE_PACKAGE: apcore
+          TAG_PREFIX: core/python
+        run: python .github/scripts/registry-release.py plan
+
+  build:
+    needs: plan
+    uses: ./.github/workflows/package-python.yml
+    with:
+      release_commit: ${{ needs.plan.outputs.commit }}
+
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: dist
+      - name: Select files still missing from PyPI
+        id: files
+        run: |
+          missing=$(python .github/scripts/registry-release.py missing pypi dist apcore "$RELEASE_VERSION")
+          if [[ -n "$missing" ]]; then
+            mkdir upload
+            while IFS= read -r file; do cp -- "dist/$file" upload/; done <<< "$missing"
+            echo 'upload=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        if: steps.files.outputs.upload == 'true'
+        with:
+          packages-dir: upload/
+
+  verify:
+    needs: [plan, build, publish]
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: dist
+      - name: Verify the public distribution
+        run: |
+          python .github/scripts/registry-release.py verify pypi dist apcore "$RELEASE_VERSION"
+          python -m venv "$RUNNER_TEMP/installed"
+          "$RUNNER_TEMP/installed/bin/python" -m pip install --index-url https://pypi.org/simple "apcore==$RELEASE_VERSION"
+          "$RUNNER_TEMP/installed/bin/python" -m pip check
+          "$RUNNER_TEMP/installed/bin/python" -c 'import apcore; from importlib.metadata import version; import os; assert version("apcore") == os.environ["RELEASE_VERSION"]'
+
+  release:
+    needs: [plan, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record the verified release on GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ needs.plan.outputs.commit }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          tag_ref="refs/tags/$RELEASE_TAG"
+          if git show-ref --verify --quiet "$tag_ref"; then
+            tagged=$(git rev-parse "$tag_ref^{commit}")
+            if [[ "$tagged" != "$RELEASE_COMMIT" ]]; then
+              echo "Tag $RELEASE_TAG points to $tagged, expected $RELEASE_COMMIT" >&2
+              exit 1
+            fi
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="$tag_ref" -f sha="$RELEASE_COMMIT" > /dev/null
+          fi
+
+          if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft); then
+            if [[ "$draft" == true ]]; then
+              echo "A draft release already exists for $RELEASE_TAG" >&2
+              exit 1
+            fi
+            exit 0
+          fi
+          gh release create "$RELEASE_TAG" --verify-tag \
+            --title "apcore (Python) v$RELEASE_VERSION" --generate-notes
