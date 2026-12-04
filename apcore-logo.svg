@@ -1,79 +1,53 @@
-<svg width="512" height="512" viewBox="46 70 420 420" xmlns="http://www.w3.org/2000/svg">
-  <!-- apcore jellyfish logo - cartoon ocean mascot -->
-
+<svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
   <defs>
-    <!-- Bell radial gradient: bright center → deep indigo edge -->
-    <radialGradient id="bellGrad" cx="50%" cy="45%" r="50%">
-      <stop offset="0%" stop-color="#818CF8"/>
-      <stop offset="100%" stop-color="#4338CA"/>
-    </radialGradient>
-
-    <!-- Bioluminescence glow -->
-    <radialGradient id="glowGrad" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#67E8F9" stop-opacity="0.4"/>
-      <stop offset="100%" stop-color="#67E8F9" stop-opacity="0"/>
-    </radialGradient>
-
-    <!-- Tentacle gradients (top solid → bottom fade) -->
-    <linearGradient id="tentGrad1" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#6366F1"/>
-      <stop offset="100%" stop-color="#4F46E5" stop-opacity="0"/>
+    <linearGradient id="bell" x1="139" y1="89" x2="356" y2="281" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#C49BFF"/>
+      <stop offset=".45" stop-color="#8A56E8"/>
+      <stop offset="1" stop-color="#5B2C9E"/>
     </linearGradient>
-    <linearGradient id="tentGrad2" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#818CF8"/>
-      <stop offset="100%" stop-color="#6366F1" stop-opacity="0"/>
+    <linearGradient id="tentacles" x1="162" y1="264" x2="339" y2="438" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#E094D8"/>
+      <stop offset=".5" stop-color="#9A5CE6"/>
+      <stop offset="1" stop-color="#6B42C2"/>
+    </linearGradient>
+    <linearGradient id="light" x1="134" y1="142" x2="326" y2="211" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F6E8FF" stop-opacity=".48"/>
+      <stop offset="1" stop-color="#D4B5FF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="108" y1="258" x2="404" y2="258" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#D3A4FF"/>
+      <stop offset=".46" stop-color="#FFE6FA"/>
+      <stop offset="1" stop-color="#B084F5"/>
     </linearGradient>
   </defs>
 
-  <!-- Tentacles (behind bell) - 6 flowing tentacles -->
-  <!-- Outer left tentacle -->
-  <path d="M 175,300 C 160,350 145,390 155,430 Q 162,455 150,470"
-        stroke="url(#tentGrad1)" stroke-width="8" fill="none" stroke-linecap="round"/>
-  <!-- Inner left tentacle -->
-  <path d="M 210,310 C 200,360 188,400 195,445 Q 200,465 190,480"
-        stroke="url(#tentGrad2)" stroke-width="7" fill="none" stroke-linecap="round"/>
-  <!-- Center left tentacle -->
-  <path d="M 245,310 C 240,365 235,410 242,455 Q 248,475 240,490"
-        stroke="url(#tentGrad1)" stroke-width="6" fill="none" stroke-linecap="round"/>
-  <!-- Center right tentacle -->
-  <path d="M 267,310 C 272,365 277,410 270,455 Q 264,475 272,490"
-        stroke="url(#tentGrad1)" stroke-width="6" fill="none" stroke-linecap="round"/>
-  <!-- Inner right tentacle -->
-  <path d="M 302,310 C 312,360 324,400 317,445 Q 312,465 322,480"
-        stroke="url(#tentGrad2)" stroke-width="7" fill="none" stroke-linecap="round"/>
-  <!-- Outer right tentacle -->
-  <path d="M 337,300 C 352,350 367,390 357,430 Q 350,455 362,470"
-        stroke="url(#tentGrad1)" stroke-width="8" fill="none" stroke-linecap="round"/>
+  <g transform="translate(0 1)">
+    <path fill="url(#tentacles)" d="M128 255
+      C146 275 147 296 134 325 C113 372 128 408 167 429
+      C142 397 145 367 162 333 C177 303 174 276 157 253 Z
+      M192 265
+      C209 290 207 313 193 348 C174 393 191 426 230 448
+      C207 418 205 389 220 356 C234 323 235 292 221 265 Z
+      M257 270
+      C273 301 271 324 259 356 C242 402 261 431 299 443
+      C274 419 274 391 286 361 C300 329 299 301 286 268 Z
+      M322 259
+      C340 287 340 312 328 341 C310 383 327 410 364 424
+      C343 401 340 377 353 348 C367 316 366 285 351 254 Z"/>
 
-  <!-- Bell (dome body) -->
-  <path d="M 130,290 C 130,150 190,80 256,80 C 322,80 382,150 382,290 Q 382,310 256,310 Q 130,310 130,290 Z"
-        fill="url(#bellGrad)"/>
-
-  <!-- Bell rim / ruffle -->
-  <path d="M 130,290 Q 150,318 175,298 Q 200,318 225,298 Q 250,318 268,298 Q 290,318 312,298 Q 335,318 355,298 Q 375,318 382,290"
-        fill="#4338CA" opacity="0.6"/>
-
-  <!-- Bioluminescence glow overlay -->
-  <ellipse cx="256" cy="210" rx="100" ry="90" fill="url(#glowGrad)"/>
-
-  <!-- Bell highlight (specular) -->
-  <ellipse cx="230" cy="160" rx="55" ry="35" fill="#A5B4FC" opacity="0.3"/>
-
-  <!-- Eyes -->
-  <ellipse cx="222" cy="215" rx="22" ry="24" fill="white"/>
-  <ellipse cx="290" cy="215" rx="22" ry="24" fill="white"/>
-  <!-- Pupils -->
-  <circle cx="228" cy="220" r="13" fill="#1E1B4B"/>
-  <circle cx="296" cy="220" r="13" fill="#1E1B4B"/>
-  <!-- Eye highlights -->
-  <circle cx="233" cy="212" r="6" fill="white"/>
-  <circle cx="301" cy="212" r="6" fill="white"/>
-
-  <!-- Smile -->
-  <path d="M 240,252 Q 256,268 272,252"
-        stroke="#312E81" stroke-width="3.5" fill="none" stroke-linecap="round"/>
-
-  <!-- Cheek blush -->
-  <ellipse cx="205" cy="242" rx="14" ry="9" fill="#C4B5FD" opacity="0.45"/>
-  <ellipse cx="307" cy="242" rx="14" ry="9" fill="#C4B5FD" opacity="0.45"/>
+    <path fill="url(#bell)" d="M90 242
+      C90 149 160 76 256 76 C352 76 422 149 422 242
+      C422 264 405 273 380 273 C347 273 329 262 301 272
+      C270 284 242 284 211 272 C183 262 165 273 132 273
+      C107 273 90 264 90 242 Z"/>
+    <path fill="url(#light)" d="M120 221
+      C130 154 184 102 254 100 C207 111 166 148 146 202
+      C140 218 130 224 120 221 Z"/>
+    <path fill="url(#rim)" d="M101 244
+      C119 262 145 258 170 253 C187 249 203 252 220 258
+      C244 267 268 267 292 258 C309 252 325 249 342 253
+      C367 258 393 262 411 244 C401 266 372 267 341 262
+      C323 259 310 262 296 267 C270 277 242 277 216 267
+      C202 262 189 259 171 262 C140 267 111 266 101 244 Z"/>
+  </g>
 </svg>
