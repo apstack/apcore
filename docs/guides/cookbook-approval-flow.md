@@ -493,7 +493,7 @@ For deployments with pending approvals, deploy a handler that supports scoped re
 
 | Pitfall | Symptom | Fix |
 |---------|---------|-----|
-| No handler attached | Warning at call time; the module runs without sign-off | Attach a handler, or use `ExecutionPolicy(strict=True)` to fail closed |
+| No handler attached | The default gate returns `APPROVAL_DENIED` for calls that require approval | Attach an explicit handler in the host and inspect the Executor's governance report |
 | Using `CallbackApprovalHandler` for Phase B | Every resume fails with `APPROVAL_DENIED` ("Phase B not supported") | Implement `check_approval_for_call()` in your handler (section 3) |
 | Handler raises instead of returning `rejected` | The caller gets the raised error (a non-apcore exception arrives as `MODULE_EXECUTE_ERROR`), not `APPROVAL_DENIED` | Return an `ApprovalResult` with `status="rejected"` for a refusal; let only genuine failures raise |
 | Reusable tokens | One sign-off approves many calls | Consume the credential in `check_approval_for_call()` (section 3); see [security-considerations.md §2.3](../spec/security-considerations.md#23-approval-gate-replay-t2) |

@@ -1,0 +1,185 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+/* Re-render: Chrome --headless=new --window-size=1600,900 --force-device-scale-factor=2 --screenshot=out.png file://<abs path> */
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;800&family=JetBrains+Mono:wght@500&display=swap');
+
+* { margin:0; padding:0; box-sizing:border-box; }
+html,body { width:1600px; height:900px; }
+body { font-family:'Inter',-apple-system,sans-serif; background:#0A0813; color:#F6F3FF;
+  position:relative; overflow:hidden; -webkit-font-smoothing:antialiased; }
+
+.bg { position:absolute; inset:0; }
+.bg::before { content:''; position:absolute; inset:0;
+  background:
+    radial-gradient(940px 640px at 6% -8%, rgba(138,86,232,.36), transparent 62%),
+    radial-gradient(780px 520px at 94% 2%, rgba(245,158,11,.13), transparent 62%),
+    radial-gradient(1000px 700px at 58% 116%, rgba(107,66,194,.22), transparent 66%);
+}
+.grid { position:absolute; inset:0;
+  background-image:
+    linear-gradient(to right, rgba(255,255,255,.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255,255,255,.045) 1px, transparent 1px);
+  background-size:80px 80px;
+  mask-image:radial-gradient(1200px 800px at 28% 18%, #000 30%, transparent 78%);
+  -webkit-mask-image:radial-gradient(1200px 800px at 28% 18%, #000 30%, transparent 78%);
+}
+.vignette { position:absolute; inset:0; box-shadow: inset 0 0 260px 60px rgba(4,3,10,.92); }
+
+.wrap { position:absolute; inset:0; padding:82px 100px 0; display:flex; flex-direction:column; }
+
+.kicker { font-family:'JetBrains Mono',monospace; font-size:17px; font-weight:500;
+  letter-spacing:.30em; text-transform:uppercase; color:#9E92C6;
+  display:flex; align-items:center; gap:18px; }
+.kicker .dot { width:9px; height:9px; border-radius:50%; background:#A87BF5;
+  box-shadow:0 0 0 5px rgba(168,123,245,.16), 0 0 22px 6px rgba(168,123,245,.5); }
+.kicker .sep { width:64px; height:1px; background:linear-gradient(90deg,rgba(158,146,198,.55),transparent); }
+
+h1 { margin-top:22px; font-size:170px; font-weight:800; letter-spacing:-0.052em; line-height:.9;
+  background:linear-gradient(180deg,#FFFFFF 14%,#D9C6FF 94%);
+  -webkit-background-clip:text; background-clip:text; color:transparent; }
+
+.tagline { margin-top:18px; font-size:40px; font-weight:500; letter-spacing:-.018em;
+  color:#C9BEE9; }
+.tagline b { font-weight:600; color:#F3EEFF; }
+
+.meta { margin-top:26px; display:flex; align-items:center; gap:20px; }
+.pill { font-family:'JetBrains Mono',monospace; font-size:25px; font-weight:500;
+  padding:11px 22px; border-radius:999px; color:#EADCFF;
+  background:rgba(138,86,232,.18); border:1px solid rgba(196,155,255,.46);
+  box-shadow:0 0 34px rgba(138,86,232,.32); }
+.chips { display:flex; align-items:center; gap:12px; }
+.chip { font-size:25px; font-weight:600; letter-spacing:-.01em; color:#E7E1F8;
+  padding:11px 22px; border-radius:14px;
+  background:rgba(255,255,255,.05); border:1px solid rgba(255,255,255,.12); }
+.chip.amber { color:#FFE9C4;
+  background:linear-gradient(135deg, rgba(245,158,11,.16), rgba(245,158,11,.06));
+  border-color:rgba(245,158,11,.38); }
+
+.lede { margin-top:26px; font-size:28px; font-weight:400; line-height:1.44; color:#A79CC8;
+  letter-spacing:-.004em; }
+.lede b { font-weight:600; color:#EDE7FA; }
+
+/* pipeline band */
+.pipe { margin-top:52px; display:flex; align-items:center; width:1140px; }
+.step { flex:1 1 0; text-align:center; border-radius:15px; padding:20px 6px;
+  font-family:'JetBrains Mono',monospace; font-size:17px; font-weight:500; letter-spacing:.02em;
+  background:rgba(255,255,255,.035); border:1px solid rgba(255,255,255,.11); color:#BFB4DC; }
+.step.gate { color:#FFF3DC; background:linear-gradient(135deg, rgba(245,158,11,.26), rgba(196,155,255,.18));
+  border-color:rgba(245,158,11,.62);
+  box-shadow:0 0 0 1px rgba(245,158,11,.20), 0 14px 50px -18px rgba(245,158,11,.75); }
+.arrow { flex:0 0 34px; display:flex; justify-content:center; color:#5B5178; font-size:18px; }
+.caption { margin-top:11px; font-family:'JetBrains Mono',monospace; font-size:14px;
+  letter-spacing:.1em; text-transform:uppercase; color:#6C6389; }
+
+footer { position:absolute; left:100px; right:100px; bottom:56px; display:flex;
+  align-items:center; justify-content:space-between; font-family:'JetBrains Mono',monospace;
+  font-size:18px; color:#7E7499; padding-top:24px; border-top:1px solid rgba(255,255,255,.09); }
+footer .right { display:flex; gap:34px; }
+footer span.k { color:#B6ACD6; }
+
+.mark { position:absolute; right:52px; top:108px; width:470px; height:470px; opacity:.96; }
+.mark::after { content:''; position:absolute; inset:-76px; border-radius:50%;
+  background:radial-gradient(circle, rgba(154,92,230,.26), transparent 66%); filter:blur(14px); z-index:-1; }
+.ring { position:absolute; border-radius:50%; border:1px solid rgba(255,255,255,.10); }
+</style></head>
+<body>
+<div class="bg"></div><div class="grid"></div>
+
+<div class="mark">
+  <div class="ring" style="inset:24px;"></div>
+  <div class="ring" style="inset:-24px; border-color:rgba(255,255,255,.055);"></div>
+  <div class="ring" style="inset:-72px; border-color:rgba(255,255,255,.035);"></div>
+  <svg width="100%" height="100%" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bell" x1="139" y1="89" x2="356" y2="281" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#C49BFF"/>
+      <stop offset=".45" stop-color="#8A56E8"/>
+      <stop offset="1" stop-color="#5B2C9E"/>
+    </linearGradient>
+    <linearGradient id="tentacles" x1="162" y1="264" x2="339" y2="438" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#E094D8"/>
+      <stop offset=".5" stop-color="#9A5CE6"/>
+      <stop offset="1" stop-color="#6B42C2"/>
+    </linearGradient>
+    <linearGradient id="light" x1="134" y1="142" x2="326" y2="211" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F6E8FF" stop-opacity=".48"/>
+      <stop offset="1" stop-color="#D4B5FF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="108" y1="258" x2="404" y2="258" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#D3A4FF"/>
+      <stop offset=".46" stop-color="#FFE6FA"/>
+      <stop offset="1" stop-color="#B084F5"/>
+    </linearGradient>
+  </defs>
+
+  <g transform="translate(0 1)">
+    <path fill="url(#tentacles)" d="M128 255
+      C146 275 147 296 134 325 C113 372 128 408 167 429
+      C142 397 145 367 162 333 C177 303 174 276 157 253 Z
+      M192 265
+      C209 290 207 313 193 348 C174 393 191 426 230 448
+      C207 418 205 389 220 356 C234 323 235 292 221 265 Z
+      M257 270
+      C273 301 271 324 259 356 C242 402 261 431 299 443
+      C274 419 274 391 286 361 C300 329 299 301 286 268 Z
+      M322 259
+      C340 287 340 312 328 341 C310 383 327 410 364 424
+      C343 401 340 377 353 348 C367 316 366 285 351 254 Z"/>
+
+    <path fill="url(#bell)" d="M90 242
+      C90 149 160 76 256 76 C352 76 422 149 422 242
+      C422 264 405 273 380 273 C347 273 329 262 301 272
+      C270 284 242 284 211 272 C183 262 165 273 132 273
+      C107 273 90 264 90 242 Z"/>
+    <path fill="url(#light)" d="M120 221
+      C130 154 184 102 254 100 C207 111 166 148 146 202
+      C140 218 130 224 120 221 Z"/>
+    <path fill="url(#rim)" d="M101 244
+      C119 262 145 258 170 253 C187 249 203 252 220 258
+      C244 267 268 267 292 258 C309 252 325 249 342 253
+      C367 258 393 262 411 244 C401 266 372 267 341 262
+      C323 259 310 262 296 267 C270 277 242 277 216 267
+      C202 262 189 259 171 262 C140 267 111 266 101 244 Z"/>
+  </g>
+</svg>
+
+</div>
+
+<div class="vignette"></div>
+
+<div class="wrap">
+  <div class="kicker"><span class="dot"></span>APStack<span class="sep"></span>apcore</div>
+
+  <h1>apcore</h1>
+  <div class="tagline">Define once. <b>Govern every call.</b></div>
+
+  <div class="meta">
+    <div class="pill">v0.34.1</div>
+    <div class="chips">
+      <div class="chip">python</div>
+      <div class="chip">typescript</div>
+      <div class="chip">rust</div>
+    </div>
+  </div>
+
+  <p class="lede">
+    One runtime between an agent and your code — <b>the same gate</b><br>
+    whether the call arrives via MCP, A2A, CLI, HTTP, or a function call.
+  </p>
+
+  <div class="pipe">
+    <div class="step">validate</div><div class="arrow">›</div>
+    <div class="step">identity</div><div class="arrow">›</div>
+    <div class="step">acl</div><div class="arrow">›</div>
+    <div class="step gate">approval</div><div class="arrow">›</div>
+    <div class="step">execute</div><div class="arrow">›</div>
+    <div class="step">audit</div>
+  </div>
+  <div class="caption">standard execution strategy — abridged from 11 steps · approval now fails closed</div>
+
+  <footer>
+    <div>Protocol 2.0.0 draft · <span class="k">python</span> · <span class="k">typescript</span> · <span class="k">rust</span></div>
+    <div class="right"><span>apcore.apstack.org</span><span>github.com/apstack/apcore</span></div>
+  </footer>
+</div>
+</body></html>
