@@ -4,7 +4,7 @@ description: "Opt-in artifact references: closed wire metadata (id, media_type, 
 
 # Artifact References
 
-Opt-in artifact references let modules exchange opaque binary or media handles across Core and Surfaces without embedding raw bytes in JSON payloads or letting Core fetch external URLs or local files.
+Opt-in artifact references let modules exchange opaque binary or media handles across Core and APCore Kit without embedding raw bytes in JSON payloads or letting Core fetch external URLs or local files.
 
 ## Wire Shape
 
@@ -48,11 +48,11 @@ Validation rules:
 - Enforcement runs synchronously during input validation, output validation, and public schema validation — Core never queries an `ArtifactStore`, opens a local file, or fetches a URL during validation.
 - Malformed keyword declarations (including inside unused `$defs` of an opted-in schema) fail at schema load time with `SCHEMA_PARSE_ERROR`.
 - Validation errors for opted-in schemas never echo raw instance values.
-- Exported schemas preserve the raw `x-artifact-ref`, `x-media-types`, and `x-max-bytes` keywords so Surfaces (MCP `resource_link` and A2A hosted artifact links) can project them.
+- Exported schemas preserve the raw `x-artifact-ref`, `x-media-types`, and `x-max-bytes` keywords so APCore Kit adapters (MCP `resource_link` and A2A hosted artifact links) can project them.
 
 ## Bounded Host-Owned Reads
 
-Storage, writes, signing, expiry, and transport URL projection belong to the host and Surfaces. Core provides the `ArtifactStore` interface and `read_artifact` (`readArtifact` in TypeScript) helper so modules or adapters can read immutable bytes under the caller's trusted `Identity` and an explicit byte budget (default 8 MiB):
+Storage, writes, signing, expiry, and transport URL projection belong to the host and APCore Kit. Core provides the `ArtifactStore` interface and `read_artifact` (`readArtifact` in TypeScript) helper so modules or adapters can read immutable bytes under the caller's trusted `Identity` and an explicit byte budget (default 8 MiB):
 
 - Rejects invalid references, empty identities, or invalid byte limits before calling the store.
 - Returns absent (`None` / `null`) without opening the store when `reference.size_bytes > max_bytes`.

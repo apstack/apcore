@@ -16,7 +16,7 @@ An embeddable microframework for application capabilities that agents and code c
 
 [Get Started](getting-started.md){ .md-button .md-button--primary }
 [Why apcore?](POSITIONING.md){ .md-button }
-[APCore Surfaces ↗](https://surfaces.apstack.org/){ .md-button }
+[APCore Kit ↗](https://apcore-kit.apstack.org/){ .md-button }
 {: .apcore-hero__actions }
 
 </div>
@@ -155,41 +155,41 @@ In the [three-language Getting Started walkthrough](getting-started.md#2-your-fi
 
 ## Surface Adapters
 
-apcore defines and governs the capability; independently versioned adapters in [APCore Surfaces](https://surfaces.apstack.org/) project registered modules onto external surfaces:
+apcore defines and governs the capability; [APCore Kit](https://apcore-kit.apstack.org/) projects registered modules onto external surfaces. One `apcore-kit` package per language ships the Toolkit and the MCP, A2A, and CLI adapters, and re-exports apcore as `core` (`apcore_kit.core`, `apcore-kit/core`, `apcore_kit::core`), so a single dependency reaches both the runtime and the adapters:
 
 <div class="grid cards" markdown>
 
--   :material-connection:{ .lg .middle } **`apcore-mcp`**
+-   :material-connection:{ .lg .middle } **MCP**
 
     ---
 
-    Expose registered modules as MCP tools with identical schema and governance semantics.
+    Expose registered modules as MCP tools with identical schema and governance semantics. Install `apcore-kit[mcp]`.
 
-    [:octicons-arrow-right-24: MCP Docs ↗](https://surfaces.apstack.org/mcp/)
+    [:octicons-arrow-right-24: MCP Docs ↗](https://apcore-kit.apstack.org/mcp/)
 
--   :material-robot-outline:{ .lg .middle } **`apcore-a2a`**
-
-    ---
-
-    Project modules as A2A skills and Agent Card metadata for agent-to-agent interoperability.
-
-    [:octicons-arrow-right-24: A2A Docs ↗](https://surfaces.apstack.org/a2a/)
-
--   :material-console-line:{ .lg .middle } **`apcore-cli`**
+-   :material-robot-outline:{ .lg .middle } **A2A**
 
     ---
 
-    Map modules directly to command-line commands, options, and structured output.
+    Project modules as A2A skills and Agent Card metadata for agent-to-agent interoperability. Install `apcore-kit[a2a]`.
 
-    [:octicons-arrow-right-24: CLI Docs ↗](https://surfaces.apstack.org/cli/)
+    [:octicons-arrow-right-24: A2A Docs ↗](https://apcore-kit.apstack.org/a2a/)
+
+-   :material-console-line:{ .lg .middle } **CLI**
+
+    ---
+
+    Map modules directly to command-line commands, options, and structured output. Install `apcore-kit[cli]`.
+
+    [:octicons-arrow-right-24: CLI Docs ↗](https://apcore-kit.apstack.org/cli/)
 
 -   :material-api:{ .lg .middle } **Framework integrations**
 
     ---
 
-    Bind HTTP endpoints to modules via `fastapi-apcore`, `django-apcore`, `flask-apcore`, `nestjs-apcore`, `express-apcore`, `hono-apcore`, and `axum-apcore`.
+    Bind HTTP endpoints to modules via `fastapi-apcore`, `django-apcore`, `flask-apcore`, `nestjs-apcore`, `express-apcore`, `hono-apcore`, and `axum-apcore`. The Toolkit they build on ships in `apcore-kit`.
 
-    [:octicons-arrow-right-24: Toolkit Docs ↗](https://surfaces.apstack.org/toolkit/)
+    [:octicons-arrow-right-24: Toolkit Docs ↗](https://apcore-kit.apstack.org/toolkit/)
 
 </div>
 
@@ -206,10 +206,10 @@ Use a protocol SDK directly when a single protocol surface is all you need. Use 
 | TypeScript SDK | `apcore-js` | `0.34.0` | `0.34.1` |
 | Rust SDK | `apcore` | `0.34.0` | `0.34.1` |
 
-The Core SDKs in the `0.34.x` line implement the protocol `2.0.0` draft. Surface adapters (`apcore-mcp`, `apcore-a2a`, `apcore-cli`, `apcore-toolkit`) are versioned independently and declare the core range they support in their package metadata.
+The Core SDKs in the `0.34.x` line implement the protocol `2.0.0` draft. [APCore Kit](https://apcore-kit.apstack.org/) (`apcore-kit` in all three languages) ships the Toolkit and the MCP, A2A, and CLI adapters, re-exports the same Core as `core`, and is versioned independently; it declares the core range it supports (`>=0.34.1,<0.35`) in its package metadata.
 
 ---
 
 ## Project
 
-[APStack Website](https://www.apstack.org/) · [APCore Surfaces](https://surfaces.apstack.org/) · [Scope](SCOPE.md) · [Roadmap](https://github.com/apstack/apcore/blob/main/ROADMAP.md) · [Adopters](https://github.com/apstack/apcore/blob/main/ADOPTERS.md) · [Changelog](https://github.com/apstack/apcore/blob/main/CHANGELOG.md) · [Governance](https://github.com/apstack/apcore/blob/main/GOVERNANCE.md)
+[APStack Website](https://www.apstack.org/) · [APCore Kit](https://apcore-kit.apstack.org/) · [Scope](SCOPE.md) · [Roadmap](https://github.com/apstack/apcore/blob/main/ROADMAP.md) · [Adopters](https://github.com/apstack/apcore/blob/main/ADOPTERS.md) · [Changelog](https://github.com/apstack/apcore/blob/main/CHANGELOG.md) · [Governance](https://github.com/apstack/apcore/blob/main/GOVERNANCE.md)

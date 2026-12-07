@@ -958,7 +958,7 @@ An unregistered `type` also fails the load: Python raises `ValueError`, TypeScri
 
 | Concern | Where it belongs |
 |---|---|
-| Transport authentication, HTTP rate limiting, request routing | The adapter (apcore-mcp, apcore-cli, web frameworks), which builds the `module_id`, `inputs` and `Context` it passes to `call()`, `validate()` or `stream()` |
+| Transport authentication, HTTP rate limiting, request routing | The adapter (the MCP and CLI adapters in APCore Kit, web frameworks), which builds the `module_id`, `inputs` and `Context` it passes to `call()`, `validate()` or `stream()` |
 | Database transactions, external API calls | The module's `execute()` |
 | Retries | `RetryMiddleware` or the module |
 | Distribution of steps across processes | Out of scope; a strategy runs in one process |

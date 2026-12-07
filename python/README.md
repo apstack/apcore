@@ -90,7 +90,7 @@ New to apcore? Follow the **[5-Minute Getting Started Guide](https://apcore.apst
 |-------|-------------|
 | `SchemaLoader` | Load schemas from YAML or native types |
 | `SchemaValidator` | Validate data against schemas |
-| `SchemaExporter` | Generic JSON Schema export and strict conversion (`export_generic`, `to_strict_schema`); provider-specific projections (MCP, OpenAI, Anthropic) live in Surfaces |
+| `SchemaExporter` | Generic JSON Schema export and strict conversion (`export_generic`, `to_strict_schema`); provider-specific projections (MCP, OpenAI, Anthropic) live in the APCore Kit MCP adapter |
 | `RefResolver` | Resolve `$ref` references in JSON Schema |
 
 **Observability**
@@ -108,14 +108,14 @@ New to apcore? Follow the **[5-Minute Getting Started Guide](https://apcore.apst
 | `InMemoryExporter` | Span exporter that stores spans in memory |
 | `StdoutExporter` | Span exporter that writes spans to stdout |
 | `OTLPExporter` | Span exporter using OpenTelemetry Protocol |
-| `render_prometheus_metrics` | Renders Prometheus exposition text from `MetricsCollector` and optional `UsageCollector` (`from apcore.observability import render_prometheus_metrics`); use `apcore-toolkit` `create_prometheus_server` for HTTP serving |
+| `render_prometheus_metrics` | Renders Prometheus exposition text from `MetricsCollector` and optional `UsageCollector` (`from apcore.observability import render_prometheus_metrics`); use `create_prometheus_server` from `apcore_kit.toolkit` (APCore Kit) for HTTP serving |
 
 **Events & Extensions**
 
 | Class | Description |
 |-------|-------------|
 | `EventEmitter` | Event system -- subscribe, emit, flush |
-| `WebhookSubscriber` | Built-in webhook event subscriber (A2A event delivery lives in `apcore-a2a`) |
+| `WebhookSubscriber` | Built-in webhook event subscriber (A2A event delivery lives in `apcore_kit.a2a`, installed with `apcore-kit[a2a]`) |
 | `ExtensionManager` | Unified extension point management |
 | `AsyncTaskManager` | Background module execution with pluggable `TaskStore`, retry, and reaper |
 | `TaskStore` / `InMemoryTaskStore` | Pluggable async task persistence backend |

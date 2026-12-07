@@ -27,10 +27,7 @@ Alternatively, email: **team@apstack.org**
 | apcore-python | Latest release |
 | apcore-typescript | Latest release |
 | apcore-rust | Latest release |
-| apcore-mcp-* | Latest release |
-| apcore-a2a-* | Latest release |
-| apcore-cli-* | Latest release |
-| apcore-toolkit-* | Latest release |
+| apcore-kit | Latest release |
 
 Older versions receive security fixes on a best-effort basis.
 

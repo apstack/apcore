@@ -372,7 +372,7 @@ logging:
 observability:
   metrics:
     enabled: true            # inert — construct MetricsCollector / MetricsMiddleware directly
-    exporter: "prometheus"   # inert — use renderPrometheusMetrics + apcore-toolkit createPrometheusServer
+    exporter: "prometheus"   # inert — use renderPrometheusMetrics + createPrometheusServer from apcore-kit
 
 acl:
   default_effect: "deny"     # inert in apcore.yaml — declare default_effect in the ACL YAML file
@@ -390,7 +390,7 @@ ignored:
 
 | Not a key | Notes |
 |-----------|-------|
-| `observability.prometheus.*` | Configure HTTP listener options with `createPrometheusServer` from `apcore-toolkit`. |
+| `observability.prometheus.*` | Configure HTTP listener options with `createPrometheusServer` from `apcore-kit`. |
 | `observability.health.*` | Toolkit's Prometheus listener serves `/healthz` and `/readyz`. |
 | `observability.redaction.*` | The **legacy** spelling. This SDK still reads `field_patterns` / `value_patterns` / `replacement` under it as a fallback, with a deprecation warning — but the key is undeclared, so strict mode rejects the document before the fallback can run. Write the canonical `obs.redaction.sensitive_keys` / `regex_patterns` / `replacement` instead; apcore-python does not honour the legacy spelling at all. |
 
@@ -423,7 +423,7 @@ const entries = auditStore.query({ moduleId: 'system.control.update_config' });
 // entries[0] = { timestamp, action, targetModuleId, actorId, actorType, traceId, change }
 ```
 
-**Prometheus usage metrics** — use the portable renderer for text output or `createPrometheusServer` from `apcore-toolkit` for HTTP metrics and health endpoints.
+**Prometheus usage metrics** — use the portable renderer for text output or `createPrometheusServer` from `apcore-kit` for HTTP metrics and health endpoints.
 
 ```typescript
 import { MetricsCollector, renderPrometheusMetrics } from 'apcore-js/observability';
@@ -434,7 +434,7 @@ const { usageCollector } = registerSysModules(registry, executor, config, collec
 const prometheusText = renderPrometheusMetrics(collector, usageCollector);
 ```
 
-Use `createSysModulesPlugin({ subscriberFactories })` from `apcore-js/sys-modules` to supply subscriber factories to an individual client. A2A subscribers use `createA2AEventSubscriber` from `apcore-a2a`.
+Use `createSysModulesPlugin({ subscriberFactories })` from `apcore-js/sys-modules` to supply subscriber factories to an individual client. A2A subscribers use `createA2AEventSubscriber` from `apcore-kit/a2a`.
 
 ### Bindings
 

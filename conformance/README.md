@@ -15,7 +15,7 @@ SDK conformance runners **must** load `.json` files with a JSON parser. The `.ya
 Each JSON fixture declares its primary runtime `profile`. Use `core` for
 in-memory SDK behavior and `config`, `discovery`, `system-modules`, `events`,
 or `observability` for extension behavior. Some fixtures exercise cooperating
-profiles during setup. Adapter wire projections are verified in Surfaces.
+profiles during setup. Adapter wire projections are verified in [APCore Kit](https://github.com/apstack/apcore-kit).
 
 > **Note for tooling authors:** Some ecosystem skill docs describe conformance fixtures as YAML; this is incorrect. The canonical format for all conformance test cases is JSON. The README is the authoritative format reference.
 

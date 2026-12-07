@@ -6,7 +6,7 @@ repo_name: apstack/apcore
 edit_uri: edit/main/docs/
 copyright: >-
   Part of the <a href="https://www.apstack.org/" target="_blank" rel="noopener">APStack</a> ecosystem &middot;
-  <a href="https://surfaces.apstack.org/" target="_blank" rel="noopener">APCore Surfaces</a> &middot;
+  <a href="https://apcore-kit.apstack.org/" target="_blank" rel="noopener">APCore Kit</a> &middot;
   Licensed under <a href="https://github.com/apstack/apcore/blob/main/LICENSE" target="_blank" rel="noopener">Apache-2.0</a>
 
 theme:
@@ -175,7 +175,7 @@ nav:
           - "Config Surface Decisions (D-66 – D-73)": spec/2026-09-config-surface-decisions.md
           - "Consistency Audit Decisions (E-01 – E-03)": spec/2026-09-decision-log.md
           - "Decision Log 2026-05 (D-01 – D-65)": spec/2026-05-decision-log.md
-  - Surfaces ↗: https://surfaces.apstack.org/
+  - APCore Kit ↗: https://apcore-kit.apstack.org/
   - APStack ↗: https://www.apstack.org/
 
 extra:
@@ -184,8 +184,8 @@ extra:
       link: https://www.apstack.org/
       name: APStack Website
     - icon: fontawesome/solid/layer-group
-      link: https://surfaces.apstack.org/
-      name: APCore Surfaces Docs
+      link: https://apcore-kit.apstack.org/
+      name: APCore Kit Docs
     - icon: fontawesome/brands/github
       link: https://github.com/apstack/apcore
       name: apcore on GitHub

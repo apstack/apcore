@@ -253,10 +253,10 @@ A callback error propagates out of the gate as-is; it is not treated as a reject
 
 Protocol bridges provide their own `ApprovalHandler` implementations that use protocol-native mechanisms:
 
-- **`ElicitationApprovalHandler`** (apcore-mcp) — Uses the MCP elicitation protocol to present an approval prompt to the AI client, which relays it to the human user.
-- **`CliApprovalHandler`** (apcore-cli) — Uses an interactive terminal prompt to request confirmation from the user.
+- **`ElicitationApprovalHandler`** (APCore Kit MCP adapter) — Uses the MCP elicitation protocol to present an approval prompt to the AI client, which relays it to the human user.
+- **`CliApprovalHandler`** (APCore Kit CLI adapter) — Uses an interactive terminal prompt to request confirmation from the user.
 
-These handlers are provided by the respective bridge packages, not by apcore core.
+These handlers are provided by the respective adapters in [APCore Kit](https://apcore-kit.apstack.org/), not by apcore core.
 
 ### Phased Implementation
 

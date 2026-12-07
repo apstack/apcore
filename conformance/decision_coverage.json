@@ -938,7 +938,7 @@
     "D-140": {
       "title": "export profiles follow 4.17 and Appendix D.1",
       "kind": "adapter",
-      "note": "The apcore-surfaces MCP test suites drive mcp/conformance/fixtures/tool_projection.json through their public provider converters and MCP tool factories in all three languages."
+      "note": "The apcore-kit MCP test suites drive mcp/conformance/fixtures/tool_projection.json through their public provider converters and MCP tool factories in all three languages."
     },
     "D-141": {
       "title": "preflight check reporting",

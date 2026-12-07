@@ -329,7 +329,7 @@ A subscriber whose pattern is `"*"` receives every event **except** `apcore.even
 
 The host's factory registry builds subscribers keyed by `type`, including
 filter delegates. The factory receives the configuration for one subscriber.
-Use the [A2A adapter](https://github.com/apstack/apcore-surfaces/tree/main/a2a)
+Use the [A2A adapter](https://apcore-kit.apstack.org/a2a/) in APCore Kit
 to add delivery to an A2A receiver.
 
 === "Python"

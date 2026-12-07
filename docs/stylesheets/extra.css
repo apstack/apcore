@@ -1,5 +1,5 @@
 /* APStack / apcore brand theme overrides for MkDocs Material
- * Aligned with apcore-logo.svg and surfaces.apstack.org.
+ * Aligned with apcore-logo.svg and apcore-kit.apstack.org.
  */
 
 :root,
@@ -60,7 +60,7 @@
   --apcore-card-shadow: 0 12px 28px -10px rgba(0, 0, 0, 0.55);
 }
 
-/* Dark header & tabs: deep slate surface matching surfaces.apstack.org */
+/* Dark header & tabs: deep slate surface matching apcore-kit.apstack.org */
 [data-md-color-scheme="slate"] .md-header,
 [data-md-color-scheme="slate"] .md-tabs {
   background-color: #0f172a;
@@ -88,7 +88,7 @@
   transform: scale(1.06);
 }
 
-/* Push external ecosystem tabs (Surfaces / APStack) to the right on desktop */
+/* Push external ecosystem tabs (APCore Kit / APStack) to the right on desktop */
 @media screen and (min-width: 76.25em) {
   .md-tabs__list > .md-tabs__item:has(> a[href^="https://"]):not(.md-tabs__item:has(> a[href^="https://"]) ~ .md-tabs__item) {
     margin-left: auto;

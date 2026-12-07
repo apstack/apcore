@@ -12,11 +12,13 @@ A single-page reference for terminology used across the apcore protocol, the thr
 
 **ACL (Access Control List)** — A list of `callers → targets → effect` rules evaluated first-match-wins to determine whether one module is allowed to invoke another. Default effect is **always `deny`** in production. Conditions support identity types, roles, call depth, and the `$or` / `$not` compound operators. See [PROTOCOL_SPEC §6](./spec/protocol-spec.md#6-acl-specification) and [features/acl-system.md](./features/acl-system.md).
 
-**Adapter** — A separate, independently versioned package that projects apcore modules onto a surface. *Surface adapters* (`apcore-mcp`, `apcore-a2a`, `apcore-cli`) expose modules as MCP tools, A2A skills or CLI commands; *framework integrations* (`fastapi-apcore`, `django-apcore`, `flask-apcore`, `nestjs-apcore`, `express-apcore`, `hono-apcore`, `axum-apcore`) bind HTTP endpoints to modules. See [Adapter Development](./guides/adapter-development.md).
+**Adapter** — A separate, independently versioned package that projects apcore modules onto a surface. *Surface adapters* (the MCP, A2A, and CLI adapters shipped in [APCore Kit](https://apcore-kit.apstack.org/)) expose modules as MCP tools, A2A skills or CLI commands; *framework integrations* (`fastapi-apcore`, `django-apcore`, `flask-apcore`, `nestjs-apcore`, `express-apcore`, `hono-apcore`, `axum-apcore`) bind HTTP endpoints to modules. See [Adapter Development](./guides/adapter-development.md).
 
 **Annotations** — `ModuleAnnotations`: optional behavioral hints on a module — `readonly`, `destructive`, `idempotent`, `requires_approval`, `open_world`, `streaming`, `cacheable`, `cache_ttl`, `cache_key_fields`, `paginated`, `pagination_style`, `discoverable`, plus the open `extra` map. Distinct from the input/output schemas and from `tags`/`version`, which are module metadata. See [protocol-spec §4.4](./spec/protocol-spec.md#44-module-behavior-annotations-annotations) and [§4.4.1](./spec/protocol-spec.md#441-annotations-extension-field-extra-wire-format) for the `extra` wire format.
 
 **APCore Client** — The user-facing client SDK class (`APCore` in all three SDKs) that wires together a `Registry`, `Executor`, optional `ACL`, optional `ApprovalHandler`, middleware, and config. Decorator binding (`@client.module`) and `client.call()` / `client.stream()` / `client.validate()` are exposed here.
+
+**APCore Kit** — The `apcore-kit` package in each language (PyPI, npm, crates.io). It ships the Toolkit and the MCP, A2A, and CLI adapters, and re-exports apcore as `core` (`apcore_kit.core` / `apcore-kit/core` / `apcore_kit::core`) so one dependency reaches both the runtime and the adapters. The re-export is the same Core, not a copy. See [APCore Kit documentation](https://apcore-kit.apstack.org/).
 
 **Approval Gate** — Pipeline Step 5. Invokes the configured `ApprovalHandler` when approval is required — by the module's `requires_approval` annotation, its registry metadata, a matching ACL rule with `approval: required`, or the default `ExecutionPolicy` that gates destructive modules. With no handler configured the gate fails closed (`APPROVAL_DENIED`) by default, unless an explicit `ExecutionPolicy(strict=false)` opts out. See [protocol-spec §7](./spec/protocol-spec.md#7-approval-system).
 
@@ -74,7 +76,7 @@ A single-page reference for terminology used across the apcore protocol, the thr
 
 **Manifest** — The runtime catalog of registered modules and their schemas, exposed by the Registry and via `system.manifest.*` system modules. Used by adapters to render UIs, OpenAPI specs, or LLM tool catalogs.
 
-**MCP (Model Context Protocol)** — A separate transport protocol for LLM tool invocation. apcore-mcp bridges expose apcore modules as MCP tools. apcore is the **module standard**; MCP is one of several **transport protocols** apcore can be exposed over — they are not synonyms.
+**MCP (Model Context Protocol)** — A separate transport protocol for LLM tool invocation. The MCP adapter in [APCore Kit](https://apcore-kit.apstack.org/mcp/) exposes apcore modules as MCP tools. apcore is the **module standard**; MCP is one of several **transport protocols** apcore can be exposed over — they are not synonyms.
 
 **Middleware** — A class or function with `before` / `after` / `on_error` hooks invoked by the Executor in onion order (before 1→N around the module body, after N→1). See [features/middleware-system.md](./features/middleware-system.md). Distinguish from **Step Middleware**, which wraps individual pipeline steps rather than the whole module call.
 

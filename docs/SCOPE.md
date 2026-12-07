@@ -28,7 +28,7 @@ But: A protocol-neutral definition and execution boundary for application capabi
 
 **Relationships**:
 - MCP and A2A define communication surfaces; apcore defines and governs the capability behind a surface (see [Positioning](POSITIONING.md))
-- Surface adapters (`apcore-mcp`, `apcore-a2a`, `apcore-cli`) and framework integrations are separate, independently versioned projects
+- Surface adapters and framework integrations are separate, independently versioned projects: APCore Kit (`apcore-kit`) ships the MCP, A2A, and CLI adapters and re-exports apcore as `core`, while framework integrations stay their own projects
 - Applications such as apflow are consumers of apcore, not part of the standard
 
 ---
@@ -92,11 +92,11 @@ Things explicitly **not within the project scope**:
 | Won't Do | Reason | Owned By |
 |------|------|--------|
 | **Workflow Engine** | Application-layer orchestration logic, not framework core | apflow and other upstream projects |
-| **MCP/A2A/CLI Adapters** | Protocol and surface adaptation, not core standard | [apcore-mcp](https://github.com/apstack/apcore-surfaces/tree/main/mcp), [apcore-a2a](https://github.com/apstack/apcore-surfaces/tree/main/a2a), [apcore-cli](https://github.com/apstack/apcore-surfaces/tree/main/cli) |
-| **Rate Limiting** | Runtime resilience middleware, not module definition | apcore-toolkit (middleware implementations) |
-| **Secret Injection / Vault Integration** | Runtime infrastructure, not module standard | apcore-toolkit |
+| **MCP/A2A/CLI Adapters** | Protocol and surface adaptation, not core standard | [apcore-kit](https://github.com/apstack/apcore-kit) ([MCP](https://apcore-kit.apstack.org/mcp/), [A2A](https://apcore-kit.apstack.org/a2a/), [CLI](https://apcore-kit.apstack.org/cli/)) |
+| **Rate Limiting** | Runtime resilience middleware, not module definition | Ecosystem tooling (middleware implementations) |
+| **Secret Injection / Vault Integration** | Runtime infrastructure, not module standard | Ecosystem tooling |
 | **Testing Framework** | Developer tooling, not protocol | [apcore-testing](https://github.com/aiperceivable/apcore-testing) |
-| **SLA Monitoring / Alerting** | Runtime enforcement (SLA _declaration_ is Core metadata) | apcore-toolkit |
+| **SLA Monitoring / Alerting** | Runtime enforcement (SLA _declaration_ is Core metadata) | Ecosystem tooling |
 | **Token Counting / Context Window Mgmt** | LLM-specific; apcore stays AI-neutral | Agent frameworks |
 | **Concrete Business Modules** | We are a standard, not an application | Upstream projects |
 | **LLM Invocation Wrappers** | Stay neutral, don't bind to a specific LLM | LangChain/LlamaIndex/pydantic-ai |
@@ -141,7 +141,7 @@ Use these scenarios to validate whether our boundaries are correct:
 ### Scenario 4: Wanting to Expose Modules to Claude/ChatGPT
 ```text
 ✅ Modules have standard Schema, inherently MCP/OpenAI compatible
-✅ The ecosystem adapter apcore-mcp serves registered modules as MCP tools
+✅ The APCore Kit MCP adapter serves registered modules as MCP tools
 ❌ The core SDK itself does not run an MCP server
 ```
 
@@ -174,16 +174,16 @@ Use these scenarios to validate whether our boundaries are correct:
 | `module()` registration (Decorator / function call) | ✅ Core | Least intrusive integration for existing applications |
 | External Schema Binding | ✅ Core | Zero code modification integration |
 | Type inference Schema generation | ✅ Core | Foundational capability for module() and Binding |
-| **MCP Adapter** | ⚡ Ecosystem ([apcore-mcp](https://github.com/apstack/apcore-surfaces/tree/main/mcp)) | Protocol adaptation |
-| **A2A Adapter** | ⚡ Ecosystem ([apcore-a2a](https://github.com/apstack/apcore-surfaces/tree/main/a2a)) | Protocol adaptation |
-| **CLI Adapter** | ⚡ Ecosystem ([apcore-cli](https://github.com/apstack/apcore-surfaces/tree/main/cli)) | Surface adaptation |
-| **Rate Limiting** | ⚡ Ecosystem (apcore-toolkit) | Runtime resilience; implemented as middleware |
+| **MCP Adapter** | ⚡ Ecosystem ([apcore-kit MCP](https://apcore-kit.apstack.org/mcp/)) | Protocol adaptation |
+| **A2A Adapter** | ⚡ Ecosystem ([apcore-kit A2A](https://apcore-kit.apstack.org/a2a/)) | Protocol adaptation |
+| **CLI Adapter** | ⚡ Ecosystem ([apcore-kit CLI](https://apcore-kit.apstack.org/cli/)) | Surface adaptation |
+| **Rate Limiting** | ⚡ Ecosystem (tooling) | Runtime resilience; implemented as middleware |
 | **Circuit Breaker** | ✅ Core (`CircuitBreakerMiddleware`) | Resilience middleware shipped in all three SDKs |
-| **Secret Injection** | ⚡ Ecosystem (apcore-toolkit) | Runtime infrastructure; `x-sensitive` marking is Core |
+| **Secret Injection** | ⚡ Ecosystem (tooling) | Runtime infrastructure; `x-sensitive` marking is Core |
 | **Testing Framework** | ⚡ Ecosystem ([apcore-testing](https://github.com/aiperceivable/apcore-testing)) | Developer tooling: MockModule, ContractTest, fixtures |
-| **OpenAPI / AsyncAPI Export** | ⚡ Ecosystem (apcore-toolkit) | Additional export formats beyond built-in SchemaExporter |
-| **SLA Monitoring / Alerting** | ⚡ Ecosystem (apcore-toolkit) | Runtime enforcement; `x-sla` declaration is Core metadata |
-| **Dev Server / Hot Reload** | ⚡ Ecosystem (apcore-toolkit) | Developer experience tooling |
+| **OpenAPI / AsyncAPI Export** | ⚡ Ecosystem (APCore Kit Toolkit) | Additional export formats beyond built-in SchemaExporter |
+| **SLA Monitoring / Alerting** | ⚡ Ecosystem (tooling) | Runtime enforcement; `x-sla` declaration is Core metadata |
+| **Dev Server / Hot Reload** | ⚡ Ecosystem (tooling) | Developer experience tooling |
 | **Workflow Engine** | ⚡ Ecosystem (apflow) | Upper-layer orchestration logic |
 | **Distributed Execution** | ⚡ Ecosystem | Advanced runtime feature |
 | **Framework Adapters** | ❌ Won't Do (independent repository) | Keep core pure, belongs to ecosystem projects |
@@ -217,7 +217,7 @@ Use these scenarios to validate whether our boundaries are correct:
 ## 8. Confirmed Decisions
 
 - [x] Workflow: **Won't Do** (application-layer logic, implemented by upstream projects like apflow)
-- [x] MCP/A2A/CLI adaptation: **Ecosystem** (apcore-mcp, apcore-a2a, apcore-cli as independent adapter projects)
+- [x] MCP/A2A/CLI adaptation: **Ecosystem** (the MCP, A2A, and CLI adapters in APCore Kit, versioned independently of the Core SDKs)
 - [x] Distributed execution: **Won't Do** (runtime feature, not protocol core)
 - [x] Schema and meta files: **Separate** (schemas in `schemas/`, per-module metadata in a sibling `*_meta.yaml`)
 - [x] Existing application integration: **Core** (`module()` registration and external Schema binding are core standards)

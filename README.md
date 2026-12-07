@@ -57,6 +57,8 @@ This repository contains the protocol specification, JSON Schemas, cross-languag
 | TypeScript | `npm install apcore-js` | [TypeScript SDK](./typescript/) |
 | Rust | `cargo add apcore` | [Rust SDK](./rust/) |
 
+Need the Toolkit or the MCP, A2A, and CLI adapters? Install [APCore Kit](https://github.com/apstack/apcore-kit) (`apcore-kit` in all three registries). It ships those components and re-exports this SDK as `core` — `apcore_kit.core` in Python, `apcore-kit/core` in TypeScript, `apcore_kit::core` in Rust — so one dependency reaches both the runtime and the adapters. The re-export is the same Core, not a copy, and importing `apcore` directly keeps working.
+
 ---
 
 ## What apcore Enforces
@@ -65,7 +67,7 @@ This repository contains the protocol specification, JSON Schemas, cross-languag
 |---|---|---|
 | **Machine-readable contracts** | Every module declares a `description`, `input_schema`, and `output_schema` (JSON Schema Draft 2020-12), checked by the standard strategy before execution and before after-middleware runs. | [Schema System](./docs/features/schema-system.md) · [Module Interface](./docs/features/module-interface.md) |
 | **Runtime governance** | Behavioral flags, configured ACL rules, approval gates, and call-depth and cycle guards. | [ACL System](./docs/features/acl-system.md) · [Approval System](./docs/features/approval-system.md) · [Security Setup](./docs/spec/security-considerations.md#2-detailed-threats-and-mitigations) |
-| **Reuse across surfaces** | Call modules directly from code or project them via independently versioned adapters (`apcore-mcp`, `apcore-a2a`, `apcore-cli`) and HTTP framework integrations (`fastapi-apcore`, `django-apcore`, `flask-apcore`, `nestjs-apcore`, `express-apcore`, `hono-apcore`, `axum-apcore`). | [apcore-surfaces](https://github.com/apstack/apcore-surfaces) · [Adapter Development](./docs/guides/adapter-development.md) |
+| **Reuse across surfaces** | Call modules directly from code or project them via the independently versioned MCP, A2A, and CLI adapters in APCore Kit (`apcore-kit[mcp]`, `[a2a]`, `[cli]`) and HTTP framework integrations (`fastapi-apcore`, `django-apcore`, `flask-apcore`, `nestjs-apcore`, `express-apcore`, `hono-apcore`, `axum-apcore`). | [APCore Kit](https://github.com/apstack/apcore-kit) · [Adapter Development](./docs/guides/adapter-development.md) |
 | **Evidence & recovery** | W3C trace propagation, metrics, `x-sensitive` redaction, audit trails, onion middleware, and structured errors with `retryable` and `ai_guidance`. | [Observability](./docs/features/observability.md) · [Error System](./docs/features/error-system.md) · [Execution Pipeline](./docs/features/execution-pipeline.md) |
 
 ### When to use apcore — and when not to

@@ -47,6 +47,9 @@ In 5 minutes, you will install an apcore SDK, define a governed business capabil
 
     Requires Rust 1.86+.
 
+!!! tip "Need the Toolkit or an MCP, A2A, or CLI adapter?"
+    Install [APCore Kit](https://apcore-kit.apstack.org/) instead of Core: `apcore-kit` ships the Toolkit, the MCP, A2A, and CLI adapters, and re-exports the same apcore as `core` (`apcore_kit.core` in Python, `apcore-kit/core` in TypeScript, `apcore_kit::core` in Rust). One dependency then reaches both the runtime and the adapters, and code that imports `apcore` directly keeps working.
+
 <span id="2-your-first-module"></span>
 
 ## 2. Your First Governed Module
@@ -311,9 +314,9 @@ Before running a side-effecting call, callers (or an agent UI) can dry-run the p
 
 Once a capability is registered with apcore, you do not have to re-implement schemas, ACL rules, or approval checks for each caller surface:
 
-- **MCP tools**: project registered modules with [apcore-mcp](https://github.com/apstack/apcore-surfaces/tree/main/mcp).
-- **A2A skills**: publish Agent Card metadata and skills with [apcore-a2a](https://github.com/apstack/apcore-surfaces/tree/main/a2a).
-- **CLI commands**: map module schemas to flags and subcommands with [apcore-cli](https://github.com/apstack/apcore-surfaces/tree/main/cli).
+- **MCP tools**: project registered modules with the [MCP adapter](https://apcore-kit.apstack.org/mcp/) in APCore Kit (`apcore-kit[mcp]`).
+- **A2A skills**: publish Agent Card metadata and skills with the [A2A adapter](https://apcore-kit.apstack.org/a2a/) (`apcore-kit[a2a]`).
+- **CLI commands**: map module schemas to flags and subcommands with the [CLI adapter](https://apcore-kit.apstack.org/cli/) (`apcore-kit[cli]`).
 - **End-to-end walkthrough**: see the runnable [Python Golden Path example](https://github.com/apstack/apcore/tree/main/examples/python/golden-path), which calls the exact same governed module from both Python code and MCP.
 
 ## Next Steps

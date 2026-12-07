@@ -31,7 +31,7 @@ for the naming rules and examples.
 
 ### When to use Toolkit
 
-Use [apcore-toolkit's OpenAPI Scanner](https://surfaces.apstack.org/toolkit/features/openapi-scanner/)
+Use [APCore Kit's OpenAPI Scanner](https://apcore-kit.apstack.org/toolkit/features/openapi-scanner/)
 when you want to import operations from an OpenAPI document automatically. The scanner extracts
 operation metadata, derives Canonical IDs, and lets you select operations. The HTTP proxy writer
 can register the selected operations as modules, or the YAML writer can export bindings for

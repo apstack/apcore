@@ -14,7 +14,7 @@ A streaming module produces its output as a sequence of chunks instead of one re
 
 ## Streaming Module Interface
 
-Each SDK exposes a language-idiomatic `StreamingModule` interface so that adapter and bridge code (e.g. `apcore-mcp`, `apcore-a2a`) can detect streaming support without guessing from method names.
+Each SDK exposes a language-idiomatic `StreamingModule` interface so that adapter and bridge code (the MCP and A2A adapters in [APCore Kit](https://apcore-kit.apstack.org/)) can detect streaming support without guessing from method names.
 
 === "Python"
     `apcore.StreamingModule` is a `@runtime_checkable` Protocol: an async-generator `stream(inputs, context)` yielding `dict` chunks.

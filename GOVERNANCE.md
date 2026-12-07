@@ -11,10 +11,7 @@ and its sub-projects.
 This governance covers:
 - **apcore** — Protocol specification (docs/spec/protocol-spec.md)
 - **apcore-python**, **apcore-typescript**, **apcore-rust** — Language SDKs
-- **apcore-toolkit**, **apcore-toolkit-python/typescript/rust** — Schema transformation toolkit
-- **apcore-mcp**, **apcore-mcp-python/typescript/rust** — MCP protocol bridge
-- **apcore-a2a**, **apcore-a2a-python/typescript** — A2A protocol bridge
-- **apcore-cli**, **apcore-cli-python/typescript/rust** — CLI adapter
+- **apcore-kit** — Core re-export plus the Toolkit and the MCP, A2A, and CLI adapters, published once per language (Python, TypeScript, Rust)
 
 ## Maintainers
 

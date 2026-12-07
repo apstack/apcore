@@ -73,10 +73,10 @@ The official adapters are independently versioned projects:
 
 | Surface | Project | Role |
 |---|---|---|
-| MCP | `apcore-mcp` | Project registered modules as MCP tools |
-| A2A | `apcore-a2a` | Project modules as A2A skills and Agent Card metadata |
-| CLI | `apcore-cli` | Map module schemas to commands and arguments |
-| OpenAPI import | `apcore-toolkit` | Register selected HTTP operations as proxy modules or export bindings for review |
+| MCP | APCore Kit MCP adapter | Project registered modules as MCP tools |
+| A2A | APCore Kit A2A adapter | Project modules as A2A skills and Agent Card metadata |
+| CLI | APCore Kit CLI adapter | Map module schemas to commands and arguments |
+| OpenAPI import | APCore Kit Toolkit | Register selected HTTP operations as proxy modules or export bindings for review |
 | HTTP frameworks | `fastapi-apcore`, `django-apcore`, `flask-apcore`, `nestjs-apcore`, `axum-apcore` | Bind framework endpoints and apcore modules |
 | Direct code | Core SDK | Register and invoke modules without a transport adapter |
 
