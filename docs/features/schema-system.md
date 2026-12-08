@@ -4,6 +4,9 @@ description: "Schema loading, validation, reference resolution, schema extension
 
 # Schema System
 
+!!! info "0.35 Architecture Transition"
+    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, pure in-memory Draft 2020-12 validation, hardening, in-memory JSON Pointer `$ref` resolution, protocol-neutral `to_strict_schema()`, `SchemaExporter`, and `x-sensitive` redaction remain in **Core**; file-based `SchemaLoader`, file `$ref` loading, and the shared zero-heavy-dependency `openai_strict` validator (consumed by both `BindingLoader` and `apcore-kit/mcp` converters) migrate to **`apcore-kit/toolkit`**. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §4 Schema Specification.
 

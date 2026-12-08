@@ -11,6 +11,12 @@ description: "The canonical apcore protocol specification (RFC 2119): module, sc
 > Draft Revision: 5
 > Last Updated: 2026-11-30
 
+!!! info "0.35 Refocus Transition Notice"
+    This document remains the normative `0.34.x` baseline specification and preserves all existing section anchors. Under the **`apcore 0.35` architectural refocus**, `apcore` converges to a pure-memory, zero-I/O capability microkernel while host engineering subsystems (Config Bus, ACL rule engine, Filesystem Discovery, External Bindings, Async Tasks, EventEmitter, System Modules, and external metrics/log exporters) migrate to `apcore-kit` or retire.
+
+    - **Target `0.35.0` normative contracts** (P0-1 two-phase authorization & final-snapshot approval binding, P0-2 unified audit & side-effect safety, registry generation leases & atomic `replace`, `CancelReason`/`Clock`/`idempotency_key`, pure-memory `perception/`, and Experimental appendix): see [0.35 Core Contracts Specification](./0.35-core-contracts.md).
+    - **Item-level `0.34.1 -> 0.35.0` disposition ledger** (files, exports, error codes, schemas, conformance fixtures, and `1.0.0` freeze gates): see [0.35 Migration Ledger](./0.35-migration-ledger.md).
+
 ---
 
 ### Table of Contents
@@ -588,6 +594,9 @@ Equivalent regular expression for the production (constraints 1 and 2 are checke
 ---
 
 ## 3. Directory Specification
+
+!!! info "0.35 Transition — Filesystem Discovery"
+    In `apcore 0.35.0`, filesystem directory scanning and metadata loading migrate to **`apcore-kit/toolkit`**, while OS file watchers and directory-reflection multi-class/dependency auto-loaders are retired. Core `Registry` remains strictly pure-memory. See [0.35 Migration Ledger](./0.35-migration-ledger.md).
 
 ### 3.1 Standard Directory Structure
 
@@ -2578,6 +2587,9 @@ negotiation, and the association with the active caller.
 
 ### 5.8 Async Module Specification
 
+!!! info "0.35 Transition — Async Task Management"
+    In `apcore 0.35.0`, `AsyncTaskManager` and `TaskStore` migrate to **`apcore-kit/runtime`**. See [0.35 Migration Ledger](./0.35-migration-ledger.md).
+
 Async module state transitions **MUST** follow this state machine:
 
 ```text
@@ -3001,6 +3013,9 @@ func main() {
 ---
 
 ### 5.12 External Schema Binding (External Schema Binding)
+
+!!! info "0.35 Transition — External Schema Binding"
+    In `apcore 0.35.0`, file-based YAML `BindingLoader` (deduplicated with metadata-only scan and direct registration entry points) and the shared zero-heavy-dependency `openai_strict` validator (consumed by both `BindingLoader` and `apcore-kit/mcp` converters) migrate to **`apcore-kit/toolkit`**. Core retains pure-memory `@module`/`module()` registration and protocol-neutral `to_strict_schema()`. See [0.35 Migration Ledger](./0.35-migration-ledger.md).
 
 #### 5.12.1 Normative Statement
 
@@ -3822,6 +3837,9 @@ The optional `validation.pipeline.*` limits bound the step names and timeouts th
 ---
 
 ## 6. ACL Specification
+
+!!! info "0.35 Transition — PEP/PDP Separation"
+    In `apcore 0.35.0`, Core retains the unbypassable two-phase PEP `Authorizer` contract, minimal stubs, ACL-aware capability discovery (§6.10), and trusted identity delegation (§6.11) — see [0.35 Core Contracts §2](./0.35-core-contracts.md#2-p0-1-two-phase-authorization-pep-pipeline-and-final-snapshot-approval-binding). The official YAML `ACL` rule engine, handlers, and file loader (§6.1–§6.5, §6.8) migrate to **`apcore-kit/config`** implementing `Authorizer`. See [0.35 Migration Ledger](./0.35-migration-ledger.md).
 
 ### 6.1 ACL Files
 
@@ -4912,6 +4930,9 @@ Rationale: `acl_configured && builtin_acl_gate_wired` is read as "this gate stan
 Pinned by `../../conformance/fixtures/gate_provider_binding.json`.
 
 ### 6.7 Canonical System Module Catalogue
+
+!!! info "0.35 Transition — System Modules"
+    In `apcore 0.35.0`, the `system.*` control-plane modules (including in-memory `system.control.update_config`) migrate to **`apcore-kit/ops`**, while disk-writing `overrides` (`OverridesStore` / `overrides_path`) persistence is retired. Core `Registry` owns minimal in-memory `enable()`/`disable()` and conditional `commit_replace()`. See [0.35 Migration Ledger](./0.35-migration-ledger.md).
 
 This section documents the canonical `system.*` module catalogue. Conformant SDKs at the indicated level **MUST** ship modules with these exact Canonical IDs, equivalent semantics, and equivalent input/output schemas (verified by `../../conformance/fixtures/system_modules_hardening.json`). This catalogue is the contract surface. Where this repository ships a canonical schema for a module, **that schema is the source of truth** and the SDK source MUST match it; every module in the catalogue is covered by a file in `../../schemas/` (`sys-health-*`, `sys-manifest-*`, `sys-usage-*`, `sys-control-*`).
 
@@ -6248,6 +6269,9 @@ apcore itself does not ship these formatters. Each adapter package owns its impl
 ---
 
 ## 9. Configuration Specification
+
+!!! info "0.35 Transition — Config Bus & `pipeline_config`"
+    In `apcore 0.35.0`, the YAML/ENV `Config` Bus (§9.1–§9.15) and `pipeline_config` migrate to **`apcore-kit/config`** so Core remains zero-I/O with zero global `APCORE_*` environment reads. See [0.35 Migration Ledger](./0.35-migration-ledger.md).
 
 ### 9.1 Framework Configuration
 
@@ -8339,6 +8363,9 @@ Config.register_namespace(
 
 ### 9.16 Event Type Naming Convention and Canonical Definitions
 
+!!! info "0.35 Transition — Event System"
+    In `apcore 0.35.0`, a minimal in-memory `EventEmitter` migrates to **`apcore-kit/runtime`**, while external subscribers (`SubscriberFactory`, HTTP webhooks, and the event-layer circuit breaker) are retired. Core uses thin observer callbacks. See [0.35 Migration Ledger](./0.35-migration-ledger.md).
+
 This section defines the canonical event type names, their payload contracts, and the naming convention for the ecosystem. Each event type names exactly one event with one payload shape.
 
 #### 9.16.1 Naming Convention
@@ -8419,6 +8446,9 @@ case fold would change no decision and is not applied.
 ---
 
 ## 10. Observability Specification
+
+!!! info "0.35 Transition — Observability & `perception/`"
+    In `apcore 0.35.0`, W3C `trace_id` propagation (§10.5) and `x-sensitive` redaction (§10.6) remain in **Core**, alongside opt-in pure-memory `perception/` (`ErrorHistory`, `UsageCollector`, `ThresholdAlertMiddleware`). `MetricsCollector`, Prometheus export, `ContextLogger`, and `UsageExporter` migrate to **`apcore-kit/ops`**. Self-built OTLP/tracing/span processors and `StorageBackend` (§10.1, §10.7–§10.8) are retired in favor of standard OpenTelemetry SDKs or `AuditSink`. See [0.35 Core Contracts §3 & §6](./0.35-core-contracts.md) and [0.35 Migration Ledger](./0.35-migration-ledger.md).
 
 ### 10.1 Tracing
 
@@ -8902,6 +8932,9 @@ Each SDK's method names and the duplicate-registration rules are in
 [middleware-system.md § Registration and Removal](../features/middleware-system.md#registration-and-removal).
 
 ### 11.3 Custom Extension Points
+
+!!! info "0.35 Transition — `ExtensionManager` Retired"
+    In `apcore 0.35.0`, `ExtensionManager` (§11.3, §11.6–§11.7) is retired in favor of direct typed Core interfaces (`Authorizer`, `ApprovalHandler`, `AuditSink`, `ModuleReloader`, `Clock`, `Middleware`). See [0.35 Migration Ledger](./0.35-migration-ledger.md).
 
 ```yaml
 extension_points:

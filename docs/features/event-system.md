@@ -4,6 +4,9 @@ description: "EventEmitter bus for framework lifecycle events: ApCoreEvent envel
 
 # Event System
 
+!!! info "0.35 Architecture Transition"
+    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, a minimal in-memory `EventEmitter` migrates to **`apcore-kit/runtime`** (Core uses thin observer callbacks instead), while external HTTP/webhook subscribers, `SubscriberFactory`, and the duplicate event-layer circuit breaker are **retired**. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC §9.16](../spec/protocol-spec.md#916-event-type-naming-convention-and-canonical-definitions) Event Type Naming Convention and Canonical Definitions.
 

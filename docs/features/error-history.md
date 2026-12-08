@@ -4,6 +4,9 @@ description: "ErrorHistory keeps a bounded, deduplicated record of recent Module
 
 # Error History
 
+!!! info "0.35 Architecture Transition"
+    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, `ErrorHistory` and `ErrorHistoryMiddleware` remain in **Core under `perception/`** as opt-in, bounded-memory, zero-I/O components (subject to `0.35` field validation before `1.0` freeze), with the `StorageBackend` dependency removed. Persistent storage moves to **`apcore-kit/ops`** or host sinks. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+
 `ErrorHistory` remembers the recent errors of every module — deduplicated, bounded, and queryable per module. It is what the `system.health.summary` and `system.health.module` modules report as recent errors. `ErrorHistoryMiddleware` feeds it from the pipeline's `on_error` hook. When [system modules](./system-modules.md) are enabled, both are created and wired for you.
 
 Related pages: [Observability](./observability.md) · [Metrics and Usage](./metrics-and-usage.md#pluggable-storage-backends) (storage backends) · [Error System](./error-system.md) (`ModuleError`).

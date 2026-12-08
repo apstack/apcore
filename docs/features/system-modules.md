@@ -4,6 +4,9 @@ description: "Built-in system.* control-plane modules for AI introspection: heal
 
 # System Modules
 
+!!! info "0.35 Architecture Transition"
+    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, the `system.*` control-plane modules (`health`, `manifest`, `usage`, `audit`, `identity`, in-memory `update_config`, and in-memory `Toggle`) migrate to **`apcore-kit/ops`**, while disk-writing `overrides` (`OverridesStore` / `overrides_path`) is **retired**. Core `Registry` retains minimal in-memory `enable()` / `disable()` and conditional `commit_replace()`. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §6.6 System Module Permissions and §6.7 (system module output contracts).
 

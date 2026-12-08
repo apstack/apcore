@@ -4,6 +4,9 @@ description: "Opt-in per-class mode letting several module classes share one fil
 
 # Multi-Module Discovery
 
+!!! info "0.35 Architecture Transition"
+    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, directory-reflection multi-class auto-discovery (`multi_class`, `entry_point`, `dependencies`) is **retired**; explicit module registration remains in **Core**, and basic filesystem discovery/scanning migrates to **`apcore-kit/toolkit`**. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §2.1.1 Multi-Class Discovery.
 

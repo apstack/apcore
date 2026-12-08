@@ -4,6 +4,9 @@ description: "ExtensionManager wiring named extension points into Registry and E
 
 # Extension System
 
+!!! info "0.35 Architecture Transition"
+    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, `ExtensionManager` and `ExtensionPoint` are **retired** in favor of direct typed Core interfaces (`Authorizer`, `ApprovalHandler`, `AuditSink`, `ModuleReloader`, `Clock`, `Middleware`). See [0.35 Core Contracts](../spec/0.35-core-contracts.md) and [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §11 Extension Mechanism.
 

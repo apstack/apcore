@@ -4,6 +4,9 @@ description: "APCore facade over Registry, Executor, Config: zero- or full-confi
 
 # APCore Unified Client
 
+!!! info "0.35 Architecture Transition"
+    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, `APCore` slims to a pure in-memory facade configured via explicit typed options; implicit `Config`, `ACL`, `Tracing`, `Metrics`, `sys_modules`, and `EventEmitter` assembly migrates to **`apcore-kit`**. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §12 SDK Implementation Guide.
 

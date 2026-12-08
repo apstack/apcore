@@ -17,7 +17,9 @@ description: "Index of the apcore specification set for SDK implementers: normat
 
 | Document | Status | Description |
 |---|---|---|
-| [Protocol Specification](./protocol-spec.md) | Normative | The canonical protocol: module IDs, schemas, the execution pipeline, ACL, approval, errors, configuration, observability. |
+| [Protocol Specification](./protocol-spec.md) | Normative | The canonical `0.34.x` protocol: module IDs, schemas, the execution pipeline, ACL, approval, errors, configuration, observability. |
+| [0.35 Core Contracts](./0.35-core-contracts.md) | Normative Draft | Target `0.35.0` Core contracts: architectural boundaries, P0-1 two-phase authorization & final-snapshot approval binding, P0-2 unified audit & side-effect safety, registry generation leases & atomic `replace`, `CancelReason`/`Clock`/`idempotency_key`, pure-memory `perception/`, and non-normative Experimental appendix. |
+| [0.35 Migration Ledger](./0.35-migration-ledger.md) | Normative Ledger | Item-level `0.34.1 -> 0.35.0` inventory: 3-language file dispositions, exports & bridges, dependency floor, trusted error-code registration, all 19 JSON Schemas, all 104 JSON conformance fixtures plus 1 YAML binding document, Phase 3 protocol destination map, and named `1.0.0` freeze acceptance gates. |
 | [Conformance](./conformance.md) | Normative | Conformance levels, the fixture-based conformance suite, and how an implementation declares conformance. |
 | [Type Mapping](./type-mapping.md) | Normative | JSON Schema types mapped to Python, TypeScript and Rust native types. |
 | [API Surface Conventions](./api-surface-conventions.md) | Normative | When a symbol is public API, and how each SDK names and scopes what it exports. |

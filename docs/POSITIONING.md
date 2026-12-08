@@ -1,113 +1,129 @@
 ---
-description: "How apcore, an embeddable microframework, governs application capabilities across agent and code entry points."
+description: "How apcore, a pure-memory embeddable capability microkernel, governs application capabilities consistently across code, CLI, HTTP, MCP, and A2A surfaces."
 ---
 
 # apcore Positioning
 
-apcore is an **embeddable microframework** for application capabilities that agents and code can call. It pairs a language-agnostic module standard with a protocol-neutral runtime. Applications can embed an SDK and extend the runtime through interfaces for discovery, middleware, access control, approval, validation, and trace export.
+!!! info "Version Framing (`0.34.1` Current vs. `0.35.0` Target)"
+    - **Shipped (`0.34.1`)**: Enforced Draft 2020-12 input/output schemas, behavioral annotations, ACL, approval gate (including opt-in post-validation policy), `x-sensitive` redaction, W3C `trace_id`, middleware, and execution strategies ([Protocol Specification](spec/protocol-spec.md)).
+    - **Target (`0.35.0`)**: Pure-memory, zero-I/O Core microkernel introducing the unified two-phase `Authorizer`, single-use final-snapshot approval binding, unified `AuditSink` with pre-/post-dispatch side-effect safety, and decoupled pure-memory `perception/`, while host engineering layers (`config`, `runtime`, `ops`, `toolkit`) migrate to `apcore-kit` ([0.35 Core Contracts](spec/0.35-core-contracts.md), [0.35 Migration Ledger](spec/0.35-migration-ledger.md)).
+
+`apcore` is an **embeddable, protocol-neutral capability microkernel** for application capabilities that code and AI agents can call. It pairs a language-agnostic module standard with an in-memory Policy Enforcement Point (PEP) runtime across Python, TypeScript, and Rust.
+
+Applications embed `apcore` directly inside their domain layer and optionally compose [`apcore-kit`](https://apcore-kit.apstack.org/) at the host boundary. Today (`0.34.1` / `0.2.1`), `apcore-kit` ships `core`, `toolkit`, and the **CLI, MCP, and A2A** surface adapters; in the `0.35.0` / `0.3.0` target architecture, `apcore-kit` additionally owns the modular `config`/ACL, `runtime`, `ops`, and `app` host layers.
 
 ## The Problem apcore Owns
 
-Agents can only use application capabilities reliably when four things remain aligned:
+Agents and operators can rely on application capabilities only when four concerns remain aligned at the execution boundary:
 
-1. the input and output contract;
-2. the behavioral meaning of the operation;
-3. the rules that decide whether the call may execute; and
-4. the evidence produced after execution.
+1. the input and output schema contract;
+2. the behavioral meaning of the operation (`readonly`, `destructive`, `idempotent`, `requires_approval`, `open_world`);
+3. the rules deciding whether a specific principal and validated argument set may execute or requires human approval; and
+4. the redacted, traceable evidence produced before and after execution.
 
-Protocol servers can publish tools, but each server still has to implement those runtime rules. Application teams also need the same capability to behave consistently when it is called from direct code, a CLI, an HTTP endpoint, MCP, or A2A.
+Transport servers can publish tools, and client frameworks can prompt for approvals, but each surface still has to enforce or re-implement runtime rules. Application teams need one capability definition to behave identically when called from direct code, a native CLI, an HTTP endpoint, MCP, or A2A.
 
-apcore owns that execution boundary. It defines a capability once, validates the contract, applies ACL and approval policy, runs middleware, executes the implementation, validates the result, and emits traceable outcome data.
+`apcore` owns that **app-inside execution boundary**: define a capability once, validate its contract, enforce authorization and approval, run middleware, execute the implementation, validate and redact the output, and emit traceable evidence.
 
 ## Where apcore Sits
 
+> **Target Architecture (`apcore 0.35.0` / `apcore-kit 0.3.0`):** The diagram below shows the target modular layering. In the shipped `0.34.1` / `0.2.1` release, `config`, `runtime`, and `ops` still live inside `apcore` optional extras/features while `apcore-kit` ships `core`, `toolkit`, `mcp`, `a2a`, and `cli`.
+
 ```text
-Application code and framework endpoints
-                    │
-                    ▼
-┌───────────────────────────────────────────────┐
-│ apcore capability definition and runtime     │
-│                                               │
-│ schema · annotations · identity · ACL         │
-│ approval · middleware · execution · audit     │
-└───────────────────────────────────────────────┘
-                    │
-                    ▼
-┌──────────┬──────────┬──────────┬──────────────┐
-│ MCP      │ A2A      │ CLI      │ HTTP / code  │
-│ adapter  │ adapter  │ adapter  │ integrations │
-└──────────┴──────────┴──────────┴──────────────┘
+Application domain logic, libraries, plugins, and edge application nodes
+                              │
+                              ▼
+┌──────────────────────────────────────────────────────────┐
+│ apcore (pure-memory, zero-I/O governance microkernel)    │
+│                                                          │
+│ schema · annotations · identity · two-phase Authorizer   │
+│ approval · middleware · redaction · unified audit        │
+└─────────────────────────────┬────────────────────────────┘
+                              │
+             ┌────────────────┴────────────────┐
+             ▼                                 ▼
+┌─────────────────────────────────┐  ┌───────────────────────────┐
+│ apcore-kit (0.3.0 target suite) │  │ Direct code & independent │
+│ core · config · runtime · ops   │  │ HTTP / agent framework    │
+│ toolkit · packs · app           │  │ integrations              │
+├──────────┬──────────┬───────────┤  └───────────────────────────┘
+│ MCP      │ A2A      │ CLI       │
+│ adapter  │ adapter  │ adapter   │
+└──────────┴──────────┴───────────┘
 ```
 
-Higher-level projects build on this execution boundary. [apexe](https://github.com/aiperceivable/apexe) uses apcore to govern access to existing CLI tools and HTTP APIs. [apflow](https://github.com/aiperceivable/apflow) coordinates distributed tasks and uses the apcore module standard to make capabilities callable by agents.
+Diverse host archetypes build on this execution boundary: subprocess and CLI governance hosts, multi-surface workflow and task orchestrators, CLI+MCP developer tools, and HTTP-framework web applications — projecting the same governed capabilities without duplicating policy logic.
 
 ## What apcore Enforces
 
 ### Required capability contract
 
-Every module has a description plus input and output schemas. The standard strategy validates
-calls against those schemas. This gives callers a machine-readable contract they can test.
+Every module defines a description plus Draft 2020-12 JSON `input_schema` and `output_schema`. The standard execution strategy validates inputs and outputs against those schemas, giving callers and tests a machine-readable contract.
 
-### Runtime governance
+<span id="runtime-governance"></span>
 
-Behavioral annotations describe properties such as `readonly`, `destructive`, `idempotent`, `requires_approval`, and `open_world`. ACL, identity, approval policy, and call-chain guards turn those properties into enforceable execution decisions.
+### App-inside runtime governance
 
-### Consistent execution
+Behavioral annotations (`readonly`, `destructive`, `idempotent`, `requires_approval`, `open_world`) combine with `Identity`, delegation scope, access control, approval gates, `CallBudget`, and call-chain guards to enforce execution decisions before business logic runs. In `0.35.0`, these checks converge on the two-phase `Authorizer` and single-use final-snapshot approval binding defined in [0.35 Core Contracts §2](spec/0.35-core-contracts.md#2-p0-1-two-phase-authorization-pep-pipeline-and-final-snapshot-approval-binding).
 
-The standard strategy defines the order for module lookup, governance, validation, middleware
-and execution. Steps such as approval and middleware act when the call requires them.
-The [pipeline strategy](features/execution-pipeline.md#preset-strategies) determines which
-steps are available to an executor.
+<span id="consistent-execution"></span>
+
+### Multi-surface consistency
+
+In `0.34.1`, the [execution pipeline strategies](features/execution-pipeline.md#preset-strategies) define the ordered steps across direct code, preflight, preview, streaming, and surface adapters. In `0.35.0`, Governed Assembly makes the two-phase PEP pipeline ([0.35 Core Contracts §2.3](spec/0.35-core-contracts.md#23-normative-pep-execution-sequence)) structurally unbypassable across every surface.
 
 ### Operational evidence
 
-Trace context, structured errors, events, metrics hooks, and usage exporters make calls inspectable. Deployments choose their storage, retention, and compliance policy; apcore supplies the runtime signals rather than claiming compliance on their behalf.
+W3C `trace_id` propagation, structured `ModuleError` codes with recovery metadata, and `x-sensitive` redaction ship in `0.34.1`. In `0.35.0`, Core standardizes the unified `AuditSink` contract ([0.35 Core Contracts §3](spec/0.35-core-contracts.md#3-p0-2-unified-audit-contract-and-real-side-effect-failure-semantics)) and retains the opt-in, pure-memory `perception/` diagnostics trio ([0.35 Core Contracts §6](spec/0.35-core-contracts.md#6-pure-memory-perception-decoupling-contract)) while deployments attach persistence, Prometheus, and external telemetry exporters via `apcore-kit/ops` or host sinks.
 
-## Relationship to MCP and A2A
+<span id="relationship-to-mcp-and-a2a"></span>
 
-MCP and A2A define communication surfaces. apcore defines and governs the capability behind a surface.
+## Relationship to Adjacent Tools and Protocols
 
-MCP already supports tool schemas and annotations. apcore does not claim those features are absent. Its value is that the same schema and governance rules can be enforced before a call reaches business logic and reused outside MCP.
+`apcore` is complementary to transport protocols, network gateways, and agent frameworks — each operates at a different architectural boundary:
 
-The official adapters are independently versioned projects:
-
-| Surface | Project | Role |
+| Category | Boundary & Primary Role | How `apcore` Differs |
 |---|---|---|
-| MCP | APCore Kit MCP adapter | Project registered modules as MCP tools |
-| A2A | APCore Kit A2A adapter | Project modules as A2A skills and Agent Card metadata |
-| CLI | APCore Kit CLI adapter | Map module schemas to commands and arguments |
-| OpenAPI import | APCore Kit Toolkit | Register selected HTTP operations as proxy modules or export bindings for review |
-| HTTP frameworks | `fastapi-apcore`, `django-apcore`, `flask-apcore`, `nestjs-apcore`, `axum-apcore` | Bind framework endpoints and apcore modules |
-| Direct code | Core SDK | Register and invoke modules without a transport adapter |
+| **MCP / A2A protocols & server frameworks** (e.g., `@modelcontextprotocol/sdk`, FastMCP, A2A SDKs) | Protocol-specific servers and clients (some already provide tool-level visibility/permissions or client-side approval prompts) | `apcore` sits **inside the application** beneath all surfaces, sharing one capability contract and governance pipeline across Code, CLI, HTTP, MCP, and A2A across Python, TypeScript, and Rust. |
+| **Network AI gateways / sidecars** | Out-of-process proxy layer placed in front of already-deployed network services | `apcore` embeds in-process with zero network overhead and governs internal domain capabilities before they are exposed over any transport. |
+| **Agent-side guardrails** | Safety checks mounted inside an LLM agent loop | `apcore` enforces rules on the **application capability side**, independent of which LLM, agent framework, or human CLI invokes the capability. |
+| **Type-safe Web RPC frameworks** | Single-language (typically TypeScript) HTTP RPC | `apcore` provides cross-language conformance (Python, TypeScript, Rust) and capability-governance primitives (`Approval`, `Preview`, `x-sensitive`, `ai_guidance`, `CallBudget`). |
+
+### Official Ecosystem Surfaces (`0.35.0` / `0.3.0` Target Architecture)
+
+> In the current shipped release (`apcore 0.34.1` / `apcore-kit 0.2.1`), `config`, `runtime`, and `ops` are installed via `apcore` optional extras/features, while `apcore-kit` ships `core`, `toolkit`, `mcp`, `a2a`, and `cli`.
+
+| Surface / Layer | Project | Role |
+|---|---|---|
+| Direct code / embedded domain | `apcore` (Core SDK) | Pure-memory capability registration, validation, governance, and invocation |
+| Host config, runtime, ops, toolkit, app | `apcore-kit` (`config`, `runtime`, `ops`, `toolkit`, `app`) | YAML/ENV config bus, official ACL rule engine, async tasks, resilience middleware, `system.*` modules, binding/schema loaders, full-stack host composition |
+| MCP / A2A / CLI | `apcore-kit` (`mcp`, `a2a`, `cli`) | Project governed capabilities to MCP tools, A2A skills, and native CLI commands |
+| HTTP / agent framework bindings | Independent framework adapter packages (HTTP and agent frameworks) | Map host framework request context and identity into `apcore` |
 
 ### When to use apcore — and when not to
 
 | If you need… | Recommended choice |
 |---|---|
-| A single standalone MCP server or script with no shared ACL, approval, or audit policy | Use the MCP / protocol SDK directly — apcore adds a layer you do not need yet. |
-| The same capability called from code, HTTP, CLI, MCP, or A2A with consistent validation, ACL, approval, and trace evidence | Use **apcore** to own the execution boundary, and attach only the surface adapters you need. |
+| A single standalone MCP server or script with no shared multi-surface governance | Use the protocol SDK directly — `apcore` adds a layer you do not need yet. |
+| One application capability invoked consistently across code, HTTP, CLI, MCP, and A2A with unified validation, authorization, approval, redaction, and audit evidence | Embed **`apcore`** at the capability boundary, and opt into only the **`apcore-kit`** layers and surface adapters you need. |
 
 ## Supported Implementations
 
-The normative protocol is implemented in Python, TypeScript, and Rust. Cross-language consistency means shared protocol behavior and conformance expectations, not identical internal code structure.
+The normative protocol is implemented in Python, TypeScript, and Rust, verified by a shared cross-language conformance fixture suite. Cross-language consistency means identical observable protocol behavior, not identical internal implementation structure.
 
-Language SDKs and adapters have separate release lifecycles. Refer to package metadata and each adapter's compatibility declaration rather than assuming all ecosystem packages share one version.
+Core SDKs and `apcore-kit` follow paired release declarations (see [0.35 Migration Ledger](spec/0.35-migration-ledger.md)). Refer to package metadata rather than assuming all ecosystem packages share one version number.
 
 ## Adoption Path
 
-The primary adoption path is deliberately narrow:
+The primary adoption path is deliberately incremental:
 
 1. start with one existing application capability;
 2. define its schema and behavioral annotations;
-3. invoke it through the native SDK with validation, ACL, approval, and trace context;
-4. expose it through `apcore-mcp` or another required surface; and
-5. verify that denied, approved, failed, and successful calls produce the expected evidence.
+3. invoke it through the native `apcore` SDK with validation, authorization, approval, and trace context;
+4. attach `apcore-kit` surface adapters (`mcp`, `cli`, `a2a`, plus `config`/`runtime`/`ops` host layers once on `0.3.0`) only as needed — in `0.34.1`, configuration and ACL ship via `apcore` optional extras/features; and
+5. verify that denied, approved, failed, and successful calls produce identical observable results and audit evidence across every exposed surface.
 
-An existing application can serve workbench views, file previews, and downloads through its
-HTTP stack. Register operations whose stable contracts benefit from shared governance or reuse.
-Stable domain queries qualify alongside mutations. Select registered capabilities first, then
-configure what each surface publishes. See
-[Integrating apcore into Existing Projects](guides/integrating-existing-projects.md#choose-the-capabilities-to-register).
+An existing application can continue serving workbench views, file previews, and downloads through its HTTP stack. Register operations whose stable contracts benefit from shared governance or multi-surface reuse. See [Integrating apcore into Existing Projects](guides/integrating-existing-projects.md#choose-the-capabilities-to-register).
 
 <span id="claims-discipline"></span>
 
@@ -120,14 +136,15 @@ configure what each surface publishes. See
     - **experimental**: available for evaluation without a stability promise; and
     - **planned**: a roadmap item, not a current capability.
 
-    Do not use maturity claims such as “enterprise-grade” or “production ready” without published adoption evidence and an explicit support policy. Do not describe research documents or adjacent projects as part of the normative apcore contract.
+    Do not use maturity claims such as “enterprise-grade”, “production ready”, or “irreplaceable”, and do not cite external vanity metrics (such as repository star counts) as engineering justification. Support comparative claims with verifiable architectural boundaries or runnable examples.
 
     A schema makes a capability contract machine-readable and validatable; it does not guarantee that a model will choose the right tool or recover from an error on its own.
 
 ## Source of Truth
 
-- [Protocol specification](spec/protocol-spec.md) — normative behavior
-- [Scope](https://github.com/apstack/apcore/blob/main/SCOPE.md) — project boundaries
+- [Protocol Specification](spec/protocol-spec.md) — current `0.34.x` normative behavior
+- [0.35 Core Contracts](spec/0.35-core-contracts.md) — target `0.35.0` normative contracts
+- [0.35 Migration Ledger](spec/0.35-migration-ledger.md) — `0.34.1 -> 0.35.0` migration inventory and `1.0` freeze gates
+- [Scope & Constitution](SCOPE.md) — architectural iron laws, boundary gate, and OS boundaries
 - [Roadmap](https://github.com/apstack/apcore/blob/main/ROADMAP.md) — current priorities and gates
 - [Adopters](https://github.com/apstack/apcore/blob/main/ADOPTERS.md) — public adoption evidence
-- Language repository package metadata — released SDK versions

@@ -4,6 +4,9 @@ description: "Pattern-based ACL with first-match-wins evaluation: wildcard and @
 
 # Access Control System
 
+!!! info "0.35 Architecture Transition"
+    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, Core **introduces** the unbypassable two-phase PEP `Authorizer` interface and minimal in-memory stubs ([0.35 Core Contracts §2](../spec/0.35-core-contracts.md#2-p0-1-two-phase-authorization-pep-pipeline-and-final-snapshot-approval-binding)), while the official YAML `ACL` rule engine (`ACLRule`, `acl_handlers`, `acl_loader`) migrates to **`apcore-kit/config`** implementing `Authorizer`. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §6 ACL Specification.
 

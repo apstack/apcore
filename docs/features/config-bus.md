@@ -4,6 +4,9 @@ description: "Config Bus turns Config into a namespace registry: per-package nam
 
 # Config Bus
 
+!!! info "0.35 Architecture Transition"
+    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, the YAML/ENV Config Bus (`Config` and `pipeline_config`) migrates to **`apcore-kit/config`** so Core remains pure-memory and zero-I/O with zero `APCORE_*` global environment reads. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §9.4 Config Bus Architecture.
 

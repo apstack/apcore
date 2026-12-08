@@ -4,6 +4,9 @@ description: "AsyncTaskManager for background module execution: task lifecycle, 
 
 # Async Task Management
 
+!!! info "0.35 Architecture Transition"
+    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, `AsyncTaskManager`, `TaskStore`, and background task queue management migrate to **`apcore-kit/runtime`**. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §5.8 Async Module Specification.
 

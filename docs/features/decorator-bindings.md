@@ -4,6 +4,9 @@ description: "Two ways to turn existing code into modules: function wrapping (Py
 
 # Decorator and YAML Bindings
 
+!!! info "0.35 Architecture Transition"
+    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, `@module` / `module()` / `FunctionModule` callable wrapping and type-inference schema generation remain in **Core**, while file-based YAML `BindingLoader` migrates to **`apcore-kit/toolkit`** (deduplicated with both scan and register entry points). See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §5.11 Function-based Module Definition / §5.12 External Schema Binding.
 

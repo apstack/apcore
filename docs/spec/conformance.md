@@ -31,6 +31,16 @@ The keywords used in this document follow [RFC 2119](https://www.rfc-editor.org/
 
 Pipeline steps are referred to by name and number from the standard execution strategy: `context_creation` (1), `call_chain_guard` (2), `module_lookup` (3), `acl_check` (4), `approval_gate` (5), `middleware_before` (6), `input_validation` (7), `execute` (8), `output_validation` (9), `middleware_after` (10), `return_result` (11).
 
+### 1.4 0.35 Refocus Conformance Transition
+
+!!! info "0.35 Conformance Scope Transition (`0.34.1 -> 0.35.0`)"
+    The Level 0 / Level 1 / Level 2 tables and the 104-fixture inventory in §8.1 below describe the active **`0.34.1` baseline**. Under the `0.35.0` architectural refocus ([0.35 Core Contracts](./0.35-core-contracts.md), [0.35 Migration Ledger](./0.35-migration-ledger.md)):
+
+    - **New Core P0 Conformance Fixtures (Required for `0.35.0`)**: Six cross-SDK fixtures (`two_phase_authorization`, `final_snapshot_approval_binding`, `audit_side_effect_semantics`, `registry_generation_replace`, `cancel_reason_and_clock`, `perception_pure_memory`) will verify two-phase authorization, single-use final-snapshot approval binding, pre-/post-dispatch audit side-effect safety, generation-scoped leases and conditional `commit_replace()`, `CancelReason`/`Clock`, and pure-memory `perception/`.
+    - **Fixture Partitioning**: Of the 104 baseline JSON fixtures plus 1 YAML binding document (`binding_yaml_canonical.yaml`), **56** remain in `apcore`, **39** (plus `binding_yaml_canonical.yaml`) migrate to `apcore-kit` (`config`, `runtime`, `ops`, `toolkit`), and **9** retire alongside removed legacy subsystems — with case-level splits preserving retained `ErrorHistory`, Prometheus, redaction, and lifecycle coverage (see [0.35 Migration Ledger §7](./0.35-migration-ledger.md#7-conformance-fixture-disposition-all-104-json-fixtures-plus-1-yaml-binding-document)).
+    - **Experimental (Non-Normative in `0.35`)**: Profile L0 (Edge/Sensor), Core Wire Envelope / `KernelCapabilities` / cross-SDK resume tokens, `ResourceRequirements` / `SandboxEnforcer` / `concurrency: exclusive` / `stream_backpressure`, and `AuditSigner` are explicitly **non-normative** in `0.35.x` and are **NOT** required for `1.0.0` Core conformance.
+    - **`1.0.0` Freeze Gates**: Core `1.0.0` conformance requires passing all named cross-SDK behavioral, clean-artifact, and host-archetype end-to-end gates in [0.35 Migration Ledger §9](./0.35-migration-ledger.md#9-100-freeze-acceptance-gates).
+
 ---
 
 ## 2. Level 0 — Core Conformance

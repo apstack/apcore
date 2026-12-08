@@ -4,6 +4,9 @@ description: "Observability overview: config-driven and programmatic tracing, sa
 
 # Observability
 
+!!! info "0.35 Architecture Transition"
+    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, W3C `trace_id` propagation and `x-sensitive` redaction remain in **Core** alongside the unified `AuditSink` contract ([0.35 Core Contracts §3](../spec/0.35-core-contracts.md#3-p0-2-unified-audit-contract-and-real-side-effect-failure-semantics)); `ContextLogger` migrates to **`apcore-kit/ops`**; and the self-built OTLP/tracing/span/storage stack is **retired** in favor of standard OpenTelemetry SDKs or host sinks. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+
 > **Normative spec:** [protocol-spec §10 Observability](../spec/protocol-spec.md#10-observability-specification). This page describes how the three SDKs implement it.
 
 apcore instruments module calls through ordinary middleware, so observability plugs into the same [middleware pipeline](./middleware-system.md) as everything else. Each concern has one page:

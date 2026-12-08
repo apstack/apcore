@@ -4,6 +4,9 @@ description: "Module Registry: filesystem discovery (scan, ID map, metadata, ent
 
 # Module Registry and Discovery System
 
+!!! info "0.35 Architecture Transition"
+    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, in-memory `Registry` (with generation leases, `enable()`/`disable()`, and atomic `replace()`) remains in **Core** ([0.35 Core Contracts §4](../spec/0.35-core-contracts.md#4-registry-generation-in-flight-leases-and-atomic-replace)); filesystem discovery/scanner/metadata migrate to **`apcore-kit/toolkit`**; managed `hot_reload_drain` migrates to **`apcore-kit/runtime`**; and OS file watchers (`watcher`) and directory-reflection auto-loaders are **retired**. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §12.2 (Registry component).
 
