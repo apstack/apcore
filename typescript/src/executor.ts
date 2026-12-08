@@ -11,7 +11,23 @@ import {
   resolveRedactionReference,
   type RedactionReferenceContext,
 } from './utils/redaction-references.js';
-import { type ApprovalHandler, discardApprovalToken, prepareApprovalInputs, stripApprovalToken } from './approval.js';
+import {
+  type ApprovalHandler,
+  type GovernedApprovalHandler,
+  discardApprovalToken,
+  prepareApprovalInputs,
+  stripApprovalToken,
+} from './approval.js';
+import type { AuditFailurePolicy, AuditSink } from './audit.js';
+import { type Authorizer, safeCheckVisibility } from './authorizer.js';
+import type { Clock } from './clock.js';
+import {
+  type GovernedConfig,
+  type InputNormalizer,
+  runGovernedCall,
+  runGovernedPreflight,
+  runGovernedStream,
+} from './governed.js';
 import { DEFAULT_EXECUTION_POLICY, ExecutionPolicy } from './policy.js';
 import {
   CapabilityCursorStore,
@@ -367,11 +383,45 @@ function redactFields(
 ): void {
   for (const variant of schemaVariants(schemaDict, context)) {
     const properties = variant['properties'];
-    if (!isPlainObject(properties)) continue;
-    for (const [fieldName, fieldSchema] of Object.entries(properties)) {
-      if (!(path === undefined ? fieldName in data : Object.hasOwn(data, fieldName)) || !isPlainObject(fieldSchema)) continue;
-      const redacted = redactBySchema(data[fieldName], fieldSchema, context, childSensitivePath(path, fieldName));
-      if (path === undefined) data[fieldName] = redacted;
+    const patternProperties = variant['patternProperties'];
+    const additionalProperties = variant['additionalProperties'];
+    const matchedKeys = new Set<string>();
+    if (isPlainObject(properties)) {
+      for (const [fieldName, fieldSchema] of Object.entries(properties)) {
+        if (!(path === undefined ? fieldName in data : Object.hasOwn(data, fieldName)) || !isPlainObject(fieldSchema)) continue;
+        matchedKeys.add(fieldName);
+        const redacted = redactBySchema(data[fieldName], fieldSchema, context, childSensitivePath(path, fieldName));
+        if (path === undefined) data[fieldName] = redacted;
+      }
+    }
+    if (isPlainObject(patternProperties)) {
+      for (const [pattern, fieldSchema] of Object.entries(patternProperties)) {
+        if (!isPlainObject(fieldSchema)) continue;
+        let regex: RegExp;
+        try {
+          regex = new RegExp(pattern);
+        } catch {
+          continue;
+        }
+        for (const fieldName of Object.keys(data)) {
+          if (!regex.test(fieldName)) continue;
+          matchedKeys.add(fieldName);
+          const redacted = redactBySchema(data[fieldName], fieldSchema, context, childSensitivePath(path, fieldName));
+          if (path === undefined) data[fieldName] = redacted;
+        }
+      }
+    }
+    if (isPlainObject(additionalProperties)) {
+      for (const fieldName of Object.keys(data)) {
+        if (matchedKeys.has(fieldName)) continue;
+        const redacted = redactBySchema(
+          data[fieldName],
+          additionalProperties,
+          context,
+          childSensitivePath(path, fieldName),
+        );
+        if (path === undefined) data[fieldName] = redacted;
+      }
     }
   }
 }
@@ -563,6 +613,8 @@ export class Executor {
   private _eventEmitterConfigured: boolean;
   private _strategy: ExecutionStrategy;
   private _pipelineEngine: PipelineEngine;
+  private readonly _governed: boolean;
+  private readonly _governedConfig: GovernedConfig | null;
 
   /** Global strategy registry for name-based resolution. */
   private static _strategyRegistry = new Map<string, ExecutionStrategy>();
@@ -579,6 +631,14 @@ export class Executor {
     capabilitySearchProvider?: CapabilitySearchProvider | null;
     toggleState?: ToggleState | null;
     eventEmitter?: EventEmitter | null;
+    // 0.35 Governed Assembly Mode options
+    governed?: boolean;
+    authorizer?: Authorizer | null;
+    auditSink?: AuditSink | null;
+    auditFailurePolicy?: AuditFailurePolicy;
+    governedApprovalHandler?: GovernedApprovalHandler | null;
+    clock?: Clock | null;
+    normalizers?: readonly InputNormalizer[];
   }) {
     this._registry = options.registry;
     this._middlewareManager = new MiddlewareManager();
@@ -589,6 +649,19 @@ export class Executor {
     this._toggleState = options.toggleState ?? DEFAULT_TOGGLE_STATE;
     this._eventEmitter = options.eventEmitter ?? null;
     this._eventEmitterConfigured = this._eventEmitter !== null;
+    this._governed = options.governed ?? false;
+    this._governedConfig = this._governed
+      ? {
+          authorizer: options.authorizer ?? null,
+          auditSink: options.auditSink ?? null,
+          auditFailurePolicy: options.auditFailurePolicy ?? 'fail_closed',
+          approvalHandler: options.governedApprovalHandler ?? null,
+          policy: options.policy ?? null,
+          clock: options.clock ?? null,
+          normalizers: options.normalizers ?? [],
+          lastDiagnostic: null,
+        }
+      : null;
 
     if (options.middlewares) {
       for (const mw of options.middlewares) {
@@ -848,6 +921,18 @@ export class Executor {
     moduleId: string, context: Context | null = null, versionHint: string | null = null,
   ): ModuleDescriptor | null {
     const parent = (context ?? Context.create()).withExecutor(this);
+    if (this._governed && this._governedConfig !== null) {
+      if (!this._registry.list().includes(moduleId)) return null;
+      const descriptor = this._registry.getDefinition(moduleId);
+      if (descriptor === null || !matchesDiscoveryVersion(descriptor.version, versionHint)) return null;
+      if (!this._registry.isEnabled(moduleId, descriptor.version)) return null;
+      const liveMod = this._registry.get(moduleId) as Record<string, unknown> | null;
+      const liveAnn = (liveMod?.['annotations'] as ModuleAnnotations | undefined) ?? null;
+      const mergedAnn = governanceUnion(liveAnn, descriptor.annotations ?? null);
+      const visDescriptor: ModuleDescriptor = { ...descriptor, annotations: mergedAnn };
+      const vis = safeCheckVisibility(this._governedConfig.authorizer, moduleId, visDescriptor, parent);
+      return vis.visible && vis.accessHint !== 'denied' ? visDescriptor : null;
+    }
     const candidate = this._discoverCapability(moduleId, parent);
     if (candidate === null) return null;
     const descriptor = this._registry.publicDefinition(moduleId, candidate.generation);
@@ -905,6 +990,41 @@ export class Executor {
   }
 
   private _capabilitySummary(moduleId: string, parent: Context): ModuleSummary | null {
+    if (this._governed && this._governedConfig !== null) {
+      const generation = this._registry.publicGeneration(moduleId);
+      if (generation === null) return null;
+      const descriptor = this._registry.getDefinition(moduleId);
+      if (descriptor === null) return null;
+      if (!this._registry.isEnabled(moduleId, descriptor.version)) return null;
+      const liveMod = this._registry.get(moduleId) as Record<string, unknown> | null;
+      const liveAnn = (liveMod?.['annotations'] as ModuleAnnotations | undefined) ?? null;
+      const mergedAnn = governanceUnion(liveAnn, descriptor.annotations ?? null);
+      const visDescriptor: ModuleDescriptor = { ...descriptor, annotations: mergedAnn };
+      const vis = safeCheckVisibility(this._governedConfig.authorizer, moduleId, visDescriptor, parent);
+      if (!vis.visible || vis.accessHint === 'denied') return null;
+      let accessHint: CapabilityAccessHint =
+        vis.accessHint === 'allowed' ||
+        vis.accessHint === 'requires_approval' ||
+        vis.accessHint === 'conditional'
+          ? vis.accessHint
+          : 'conditional';
+      const effectivePolicy = this._governedConfig.policy ?? new ExecutionPolicy();
+      const needsApproval =
+        mergedAnn?.requiresApproval === true ||
+        effectivePolicy.resolve(moduleId, mergedAnn ?? undefined).needsApproval === true;
+      if (needsApproval && accessHint === 'allowed') {
+        accessHint = 'requires_approval';
+      }
+      if (this._registry.publicGeneration(moduleId) !== generation) return null;
+      return {
+        moduleId,
+        version: descriptor.version,
+        description: descriptor.description,
+        tags: [...descriptor.tags],
+        readonly: descriptor.annotations?.readonly === true,
+        accessHint,
+      };
+    }
     const proof = this._discoverCapability(moduleId, parent);
     if (proof === null) return null;
     const metadata = this._registry.getModuleMetadata(moduleId);
@@ -973,6 +1093,36 @@ export class Executor {
    * is visible in the next one.
    */
   governanceState(): GovernanceState {
+    if (this._governed && this._governedConfig !== null) {
+      const allIds = this._registry.list({ visibility: ['public', 'hidden'] });
+      const controlIds = allIds.filter((id) => id.startsWith('system.control.'));
+      const readModulesRegistered = allIds.some(
+        (id) =>
+          id.startsWith('system.health.') ||
+          id.startsWith('system.usage.') ||
+          id.startsWith('system.manifest.'),
+      );
+      const allControlModulesRequireApproval =
+        controlIds.length > 0 &&
+        controlIds.every((id) => Boolean(this._moduleGovernanceAnnotations(id)?.requiresApproval));
+      const aclConfigured = this._governedConfig.authorizer !== null;
+      const approvalHandlerConfigured = this._governedConfig.approvalHandler !== null;
+      const unprotectedControlSurface =
+        controlIds.length > 0 && !aclConfigured && !allControlModulesRequireApproval;
+      return {
+        controlModulesRegistered: controlIds.length > 0,
+        readModulesRegistered,
+        aclConfigured,
+        builtinAclGateWired: true,
+        approvalHandlerConfigured,
+        builtinApprovalGateWired: true,
+        policyStrict: true,
+        allControlModulesRequireApproval,
+        unprotectedControlSurface,
+        governedAssembly: true,
+      };
+    }
+
     // Gate detection is by TYPE, never by step name (PROTOCOL_SPEC 6.6.5.2).
     // `StrategyInfo` carries names only, and a custom step named `acl_check`
     // that never consults an ACL would satisfy a name test — producing
@@ -1049,6 +1199,7 @@ export class Executor {
       policyStrict,
       allControlModulesRequireApproval,
       unprotectedControlSurface,
+      governedAssembly: false,
     };
   }
 
@@ -1273,6 +1424,11 @@ export class Executor {
     return output;
   }
 
+  /** @internal Access the governed assembly configuration (including last diagnostic). */
+  get governedConfig(): GovernedConfig | null {
+    return this._governedConfig;
+  }
+
   private async _callWithTrace(
     moduleId: string,
     inputs: Record<string, unknown> | null | undefined,
@@ -1282,6 +1438,31 @@ export class Executor {
     declaration?: BoundDeclaration,
   ): Promise<[Record<string, unknown>, PipelineTrace]> {
     this._validateModuleId(moduleId);
+    if (this._governed && this._governedConfig !== null) {
+      let ctx = context ?? Context.create();
+      ctx = bindExecutorToCtx(ctx, this);
+      const redactionRules = this._config !== null ? RedactionConfig.fromConfig(this._config) : null;
+      const output = await runGovernedCall({
+        registry: this._registry,
+        config: this._governedConfig,
+        middlewareManager: this._middlewareManager,
+        redactFn: (data, schema) => redactSensitive(data, schema ?? {}, redactionRules),
+        moduleId,
+        inputs,
+        context: ctx,
+        versionHint,
+      });
+      return [
+        output,
+        {
+          moduleId,
+          strategyName: 'governed',
+          steps: [],
+          totalDurationMs: 0,
+          success: true,
+        },
+      ];
+    }
     // Per-call strategies use the providers owned by this executor (D-129).
     const protectedCall = this._policyEvaluator !== null;
     strategy = this._strategyForInvocation(strategy);
@@ -1479,7 +1660,7 @@ export class Executor {
     const strategy = this._strategyForInvocation();
     const tracker = new StreamCompletionTracker(strategy.steps.map((step) => step.name));
     const chunks = this._stream(moduleId, inputs, parent._withCancellationScope(token), versionHint, tracker, strategy);
-    return createStreamExecution(chunks, token, moduleId, tracker, parent.globalDeadline);
+    return createStreamExecution(chunks, token, moduleId, tracker, parent.globalDeadline, this._governed);
   }
 
   private async *_stream(
@@ -1491,6 +1672,33 @@ export class Executor {
     strategy = this._strategyForInvocation(),
   ): AsyncGenerator<Record<string, unknown>> {
     this._validateModuleId(moduleId);
+    if (this._governed && this._governedConfig !== null) {
+      let ctx = context ?? Context.create();
+      ctx = bindExecutorToCtx(ctx, this);
+      const accumulated: Record<string, unknown> = {};
+      const mergeDepthCap = resolveMergeDepth(this._config);
+      const redactionRules = this._config !== null ? RedactionConfig.fromConfig(this._config) : null;
+      for await (const chunk of runGovernedStream({
+        registry: this._registry,
+        config: this._governedConfig,
+        middlewareManager: this._middlewareManager,
+        redactFn: (data, schema) => redactSensitive(data, schema ?? {}, redactionRules),
+        moduleId,
+        inputs,
+        context: ctx,
+        versionHint,
+        auditObserver: tracker ? (meta) => tracker.recordAuditMetadata(meta) : undefined,
+      })) {
+        if (chunk && typeof chunk === 'object') {
+          deepMergeChunk(accumulated, chunk, 0, mergeDepthCap);
+        }
+        yield chunk;
+      }
+      if (tracker && tracker.output === null) {
+        tracker.output = copyChunkValue(accumulated) as Record<string, unknown>;
+      }
+      return;
+    }
     const protectedCall = strategy !== this._strategy && strategy.findStepIndex('post_validation_policy') !== undefined;
 
     // Issue #66: auto-bind executor (see call() for rationale).
@@ -1782,6 +1990,31 @@ export class Executor {
         error: (e as InvalidInputError).toJSON(),
       });
       return createPreflightResult(checks);
+    }
+
+    if (this._governed && this._governedConfig !== null) {
+      let validateCtx = context ?? Context.create();
+      try {
+        validateCtx = bindExecutorToCtx(validateCtx, this);
+      } catch (e) {
+        if (e instanceof ContextBindingError) {
+          checks.push({
+            check: 'executor_binding',
+            passed: false,
+            error: { code: e.code, message: e.message },
+          });
+          return createPreflightResult(checks);
+        }
+        throw e;
+      }
+      return runGovernedPreflight({
+        registry: this._registry,
+        config: this._governedConfig,
+        redactFn: (data, schema) => redactSensitive(data, schema ?? {}),
+        moduleId,
+        inputs,
+        context: validateCtx,
+      });
     }
 
     const protectedCall = this._policyEvaluator !== null;

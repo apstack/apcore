@@ -1,0 +1,110 @@
+{
+  "profile": "core",
+  "description": "Verify 0.35 P0-1 two-phase Authorizer contract: pre-admission denial before validation/preview/approval, MODULE_DISABLED masking under deny and allow_conditional, fail-closed PDP errors, and check_visibility() hints.",
+  "driver_contract": {
+    "module_id": "demo.authz",
+    "module_version": "1.0.0",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "amount": {"type": "integer", "minimum": 0}
+      },
+      "required": ["amount"],
+      "additionalProperties": false
+    },
+    "notes": "Drive each case through the SDK's Governed Executor with a spy Authorizer. Track whether input validation, preview(), approval prompting, Phase 2 post_validation, and module execution ran. For visibility cases, invoke check_visibility() via the Authorizer / capability discovery path."
+  },
+  "test_cases": [
+    {
+      "id": "pre_admission_deny_blocks_validation_and_preview",
+      "entry": "call",
+      "phase1_verdict": "deny",
+      "inputs": {"amount": "not-an-int"},
+      "expected": {
+        "error_code": "ACL_DENIED",
+        "validation_ran": false,
+        "preview_ran": false,
+        "approval_prompted": false,
+        "module_starts": 0
+      }
+    },
+    {
+      "id": "disabled_module_masked_for_unauthorized_caller",
+      "entry": "call",
+      "module_disabled": true,
+      "phase1_verdict": "deny",
+      "inputs": {"amount": 10},
+      "expected": {
+        "error_code": "ACL_DENIED",
+        "module_starts": 0
+      }
+    },
+    {
+      "id": "allow_conditional_permits_guarded_validation_and_allows_matching_args",
+      "entry": "call",
+      "phase1_verdict": "allow_conditional",
+      "phase2_verdict": "allow",
+      "inputs": {"amount": 10},
+      "expected": {
+        "error_code": null,
+        "phase2_called": true,
+        "module_starts": 1
+      }
+    },
+    {
+      "id": "allow_conditional_denied_at_post_validation_on_disabled_target_masks_disabled",
+      "entry": "call",
+      "module_disabled": true,
+      "phase1_verdict": "allow_conditional",
+      "phase2_verdict": "deny",
+      "inputs": {"amount": 500},
+      "expected": {
+        "error_code": "ACL_DENIED",
+        "phase2_called": true,
+        "module_starts": 0
+      }
+    },
+    {
+      "id": "allow_conditional_admitted_on_disabled_target_reports_module_disabled",
+      "entry": "call",
+      "module_disabled": true,
+      "phase1_verdict": "allow_conditional",
+      "phase2_verdict": "allow",
+      "inputs": {"amount": 10},
+      "expected": {
+        "error_code": "MODULE_DISABLED",
+        "phase2_called": true,
+        "module_starts": 0
+      }
+    },
+    {
+      "id": "authorizer_error_in_phase1_fails_closed",
+      "entry": "call",
+      "phase1_verdict": "throw",
+      "inputs": {"amount": 10},
+      "expected": {
+        "error_code": "POLICY_EVALUATION_ERROR",
+        "validation_ran": false,
+        "module_starts": 0
+      }
+    },
+    {
+      "id": "visibility_check_preserves_conditional_and_requires_approval_hints",
+      "entry": "visibility",
+      "visibility_hint": "conditional",
+      "expected": {
+        "visible": true,
+        "access_hint": "conditional"
+      }
+    },
+    {
+      "id": "visibility_check_fault_fails_closed",
+      "entry": "visibility",
+      "visibility_fault": true,
+      "expected": {
+        "visible": false,
+        "access_hint": "denied"
+      }
+    }
+  ]
+}

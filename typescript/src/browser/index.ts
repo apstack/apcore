@@ -298,5 +298,83 @@ export {
   ConfigurationError,
 } from '../pipeline-config.js';
 
+// ---- 0.35 Core Contracts -------------------------------------------------
+export { SystemClock, FakeClock } from '../clock.js';
+export type { Clock } from '../clock.js';
+export {
+  AllowAllAuthorizer,
+  DenyAllAuthorizer,
+  CallbackAuthorizer,
+  StaticAllowlistAuthorizer,
+  safeCheckVisibility,
+} from '../authorizer.js';
+export type {
+  AuthorizationPhase,
+  DecisionVerdict,
+  VisibilityHint,
+  AuthorizationRequest,
+  AccessDecision as AuthorizationDecision,
+  VisibilityDecision as AuthorizerVisibilityDecision,
+  Authorizer,
+} from '../authorizer.js';
+export {
+  InMemoryAuditSink,
+  NoopAuditSink,
+  auditRecoveryToDetails,
+} from '../audit.js';
+export type {
+  AuditPhase,
+  AuditOutcome,
+  ExecutionState,
+  AuditStatus,
+  ModuleOutcome,
+  AuditFailurePolicy,
+  AuditApprovalStatus,
+  AuditRecord,
+  AuditAck,
+  AuditRecoveryPayload,
+  AuditSink,
+} from '../audit.js';
+export {
+  approvalBindingsEqual,
+  InMemoryGovernedApprovalHandler,
+} from '../approval.js';
+export type {
+  ApprovalBinding,
+  ApprovalVerification,
+  ApprovalConsumeResult,
+  GovernedApprovalHandler,
+} from '../approval.js';
+export {
+  CANCEL_REASON_PRECEDENCE,
+  deadlineRaceErrorCode,
+} from '../cancel.js';
+export type { CancelReason } from '../cancel.js';
+export { AuditReservationError, AuditPostCommitError } from '../errors.js';
+export type {
+  GenerationHandle,
+  SlotReloadReservation,
+  GenerationLease,
+} from '../registry/registry.js';
+export { canonicalArgsDigest } from '../governed.js';
+export type {
+  GovernedConfig,
+  InputNormalizer,
+  InvocationSnapshot,
+} from '../governed.js';
+export {
+  ErrorHistory,
+  ErrorHistoryPerceptionMiddleware,
+  UsageCollector,
+  UsageMiddleware,
+  ThresholdAlertMiddleware,
+} from '../perception/index.js';
+export type {
+  ErrorHistoryEntry,
+  ModuleUsageStats,
+  AlertEvent,
+  AlertThreshold,
+} from '../perception/index.js';
+
 // ---- VERSION -------------------------------------------------------------
 export { VERSION } from '../generated/version.js';

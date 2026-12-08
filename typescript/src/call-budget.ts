@@ -212,3 +212,55 @@ export function endBudgetAttempt(ctx: PipelineContext): void {
 export function isBudgetControlError(error: unknown): boolean {
   return error instanceof CallBudgetExceededError || error instanceof BudgetPipelineError;
 }
+
+/** @internal Direct reserve/commit/release handle for Governed Assembly Mode. */
+export interface GovernedBudgetHandle {
+  commit(): () => void;
+  release(): void;
+}
+
+/** @internal Reserve a call budget slot directly on a derived governed Context. */
+export function reserveGovernedBudget(
+  context: Context<unknown>,
+  moduleId: string,
+): GovernedBudgetHandle | null {
+  const budget = budgets.get(context);
+  if (!budget) return null;
+  const ledger = ledgers.get(budget)!;
+  if (ledger.callsUsed + ledger.callsReserved >= ledger.maxCalls) {
+    throw new CallBudgetExceededError('calls');
+  }
+  ledger.callsReserved++;
+  const attempt: Attempt = {
+    id: moduleId,
+    parent: context as Context,
+    ledger,
+    estimate: ledger.estimates.get(moduleId) ?? 0n,
+    context: context as Context,
+    state: 'reserved',
+  };
+  return {
+    commit(): () => void {
+      if (attempt.state !== 'reserved') {
+        throw new BudgetPipelineError();
+      }
+      const cost = ledger.costUsed + attempt.estimate;
+      if (ledger.maxCost !== null && cost > ledger.maxCost) {
+        releaseReservation(attempt);
+        throw new CallBudgetExceededError('cost');
+      }
+      ledger.callsReserved--;
+      ledger.callsUsed++;
+      ledger.costUsed = cost;
+      attempt.state = 'running';
+      scopes.set(context, attempt);
+      return () => {
+        attempt.state = 'settled';
+        scopes.delete(context);
+      };
+    },
+    release(): void {
+      releaseReservation(attempt);
+    },
+  };
+}

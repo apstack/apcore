@@ -1,0 +1,1882 @@
+//! Conformance drivers for the six 0.35 Core Contracts Phase 1 fixtures.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::field_reassign_with_default,
+    clippy::similar_names,
+    clippy::too_many_lines,
+    clippy::unnecessary_literal_bound
+)]
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use apcore::authorizer::{
+    safe_check_visibility, AccessDecision, AllowAllAuthorizer, AuthorizationPhase,
+    AuthorizationRequest, CallbackAuthorizer, DecisionVerdict, VisibilityDecision, VisibilityHint,
+};
+use apcore::perception::{
+    AlertEvent, AlertThreshold, ErrorHistory, ThresholdAlertMiddleware, UsageCollector,
+};
+use apcore::registry::ModuleDescriptor;
+use apcore::{
+    canonical_args_digest, deadline_race_error_code, ApprovalBinding, ApprovalConsumeResult,
+    ApprovalRequest, ApprovalResult, ApprovalVerification, AuditAck, AuditFailurePolicy,
+    AuditPhase, AuditRecord, AuditSink, CancelReason, CancelToken, Config, Context, ErrorCode,
+    ExecutionPolicy, Executor, FakeClock, GovernedApprovalHandler, GovernedConfig,
+    InMemoryAuditSink, InMemoryGovernedApprovalHandler, Middleware, Module, ModuleAnnotations,
+    ModuleError, Registry,
+};
+use async_trait::async_trait;
+use serde_json::{json, Value};
+
+fn load_fixture(name: &str) -> Value {
+    let path = crate::conformance_env::find_fixtures_root().join(name);
+    let raw = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", path.display()));
+    serde_json::from_str(&raw)
+        .unwrap_or_else(|e| panic!("failed to parse fixture {}: {e}", path.display()))
+}
+
+// ---------------------------------------------------------------------------
+// 1. two_phase_authorization.json
+// ---------------------------------------------------------------------------
+
+struct AuthzMod {
+    input_schema: Value,
+    starts: Arc<AtomicUsize>,
+    preview_ran: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Module for AuthzMod {
+    fn description(&self) -> &'static str {
+        "Two-phase authz module"
+    }
+    fn input_schema(&self) -> Value {
+        self.input_schema.clone()
+    }
+    fn output_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    async fn execute(&self, _inputs: Value, _ctx: &Context<Value>) -> Result<Value, ModuleError> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({"ok": true}))
+    }
+    fn preview(
+        &self,
+        _inputs: &Value,
+        _ctx: Option<&Context<Value>>,
+    ) -> Option<apcore::PreviewResult> {
+        self.preview_ran.store(true, Ordering::SeqCst);
+        Some(apcore::PreviewResult::default())
+    }
+}
+
+fn parse_verdict(s: &str) -> DecisionVerdict {
+    match s {
+        "allow" => DecisionVerdict::Allow,
+        "allow_conditional" => DecisionVerdict::AllowConditional,
+        "deny" => DecisionVerdict::Deny,
+        "require_approval" => DecisionVerdict::RequireApproval,
+        other => panic!("unknown verdict {other}"),
+    }
+}
+
+fn parse_hint(s: &str) -> VisibilityHint {
+    match s {
+        "allowed" => VisibilityHint::Allowed,
+        "requires_approval" => VisibilityHint::RequiresApproval,
+        "conditional" => VisibilityHint::Conditional,
+        "denied" => VisibilityHint::Denied,
+        _ => VisibilityHint::Unknown,
+    }
+}
+
+#[tokio::test]
+async fn test_two_phase_authorization_fixture() {
+    let fixture = load_fixture("two_phase_authorization.json");
+    let contract = &fixture["driver_contract"];
+    let module_id = contract["module_id"].as_str().unwrap();
+    let module_version = contract["module_version"].as_str().unwrap();
+    let input_schema = contract["input_schema"].clone();
+
+    for case in fixture["test_cases"].as_array().unwrap() {
+        let case_id = case["id"].as_str().unwrap();
+        let expected = &case["expected"];
+
+        if case["entry"].as_str() == Some("visibility") {
+            let reg = Arc::new(Registry::new());
+            let mod_inst = Box::new(AuthzMod {
+                input_schema: input_schema.clone(),
+                starts: Arc::new(AtomicUsize::new(0)),
+                preview_ran: Arc::new(AtomicBool::new(false)),
+            });
+            reg.register_versioned(module_id, mod_inst, Some(module_version), None)
+                .unwrap();
+            let ctx = Context::anonymous();
+            let fault = case["visibility_fault"].as_bool().unwrap_or(false);
+            let hint_str = case["visibility_hint"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_string();
+            let auth = Arc::new(
+                CallbackAuthorizer::new(|_req| async { Ok(AccessDecision::allow()) })
+                    .with_visibility(move |_mid, _d, _c| {
+                        if fault {
+                            Err(ModuleError::new(
+                                ErrorCode::GeneralInternalError,
+                                "visibility boom",
+                            ))
+                        } else {
+                            Ok(VisibilityDecision::new(true, parse_hint(&hint_str)))
+                        }
+                    }),
+            );
+            let mut gov = GovernedConfig::default();
+            gov.authorizer = Some(auth.clone());
+            let exe = Executor::new(reg.clone(), Arc::new(Config::in_memory())).with_governed(gov);
+            let page = exe
+                .list_callable(Some(&ctx), apcore::CapabilityQuery::default())
+                .unwrap();
+            let desc = exe.get_callable_descriptor(module_id, None, Some(&ctx));
+            let visible = page.items.iter().any(|item| item.module_id == module_id);
+            assert_eq!(
+                visible,
+                expected["visible"].as_bool().unwrap(),
+                "case {case_id}: visible"
+            );
+            assert_eq!(desc.is_some(), expected["visible"].as_bool().unwrap());
+            let dec = safe_check_visibility(
+                Some(auth.as_ref()),
+                module_id,
+                &reg.get_definition(module_id).unwrap().unwrap(),
+                &ctx,
+            );
+            assert_eq!(
+                dec.access_hint.as_str(),
+                expected["access_hint"].as_str().unwrap(),
+                "case {case_id}: access_hint"
+            );
+            continue;
+        }
+
+        let starts = Arc::new(AtomicUsize::new(0));
+        let preview_ran = Arc::new(AtomicBool::new(false));
+        let approval_prompted = false;
+        let phase2_called = Arc::new(AtomicBool::new(false));
+        let validation_ran = Arc::new(AtomicBool::new(false));
+
+        let reg = Arc::new(Registry::new());
+        let mod_inst = Box::new(AuthzMod {
+            input_schema: input_schema.clone(),
+            starts: starts.clone(),
+            preview_ran: preview_ran.clone(),
+        });
+        reg.register_versioned(module_id, mod_inst, Some(module_version), None)
+            .unwrap();
+        if case["module_disabled"].as_bool().unwrap_or(false) {
+            reg.disable(module_id).unwrap();
+        }
+
+        let p1_verdict = case["phase1_verdict"]
+            .as_str()
+            .unwrap_or("allow")
+            .to_string();
+        let p2_verdict = case["phase2_verdict"]
+            .as_str()
+            .unwrap_or("allow")
+            .to_string();
+        let p2_flag = phase2_called.clone();
+        let auth = Arc::new(CallbackAuthorizer::new(
+            move |req: &AuthorizationRequest| {
+                let phase = req.phase;
+                let p1 = p1_verdict.clone();
+                let p2 = p2_verdict.clone();
+                let p2_flag = p2_flag.clone();
+                async move {
+                    if phase == AuthorizationPhase::PreExecute {
+                        if p1 == "throw" {
+                            return Err(ModuleError::new(
+                                ErrorCode::GeneralInternalError,
+                                "pdp fault",
+                            ));
+                        }
+                        Ok(AccessDecision::new(parse_verdict(&p1)))
+                    } else {
+                        p2_flag.store(true, Ordering::SeqCst);
+                        Ok(AccessDecision::new(parse_verdict(&p2)))
+                    }
+                }
+            },
+        ));
+
+        let val_flag = validation_ran.clone();
+        let normalizer: apcore::InputNormalizer = Arc::new(move |_mid, inp, _ctx| {
+            val_flag.store(true, Ordering::SeqCst);
+            inp
+        });
+
+        let mut gov = GovernedConfig::default();
+        gov.authorizer = Some(auth);
+        gov.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
+        gov.normalizers.push(normalizer);
+
+        let exe = Executor::new(reg, Arc::new(Config::in_memory())).with_governed(gov);
+        let inputs = case.get("inputs").cloned().unwrap_or_else(|| json!({}));
+        let err_code = if case["entry"].as_str() == Some("preview") {
+            let pre = exe
+                .validate(module_id, &inputs, Some(&Context::anonymous()))
+                .await
+                .unwrap();
+            if pre.valid {
+                None
+            } else {
+                pre.checks
+                    .iter()
+                    .find(|c| !c.passed)
+                    .and_then(|c| c.error.as_ref())
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            }
+        } else {
+            let res = exe
+                .call(module_id, inputs, Some(&Context::anonymous()), None)
+                .await;
+            res.as_ref().err().map(|e| e.wire_code().into_owned())
+        };
+
+        assert_eq!(
+            err_code.as_deref(),
+            expected["error_code"].as_str(),
+            "case {case_id}: error_code"
+        );
+        if let Some(v) = expected.get("module_starts").and_then(Value::as_u64) {
+            assert_eq!(
+                starts.load(Ordering::SeqCst) as u64,
+                v,
+                "case {case_id}: starts"
+            );
+        }
+        if let Some(v) = expected.get("validation_ran").and_then(Value::as_bool) {
+            assert_eq!(
+                validation_ran.load(Ordering::SeqCst),
+                v,
+                "case {case_id}: validation_ran"
+            );
+        }
+        if let Some(v) = expected.get("preview_ran").and_then(Value::as_bool) {
+            assert_eq!(
+                preview_ran.load(Ordering::SeqCst),
+                v,
+                "case {case_id}: preview_ran"
+            );
+        }
+        if let Some(v) = expected.get("phase2_called").and_then(Value::as_bool) {
+            assert_eq!(
+                phase2_called.load(Ordering::SeqCst),
+                v,
+                "case {case_id}: phase2_called"
+            );
+        }
+        if let Some(v) = expected.get("approval_prompted").and_then(Value::as_bool) {
+            assert_eq!(approval_prompted, v, "case {case_id}: approval_prompted");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. final_snapshot_approval_binding.json
+// ---------------------------------------------------------------------------
+
+struct ApprovalMod {
+    input_schema: Value,
+    live_requires_approval: bool,
+    starts: Arc<AtomicUsize>,
+    leaked: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Module for ApprovalMod {
+    fn description(&self) -> &'static str {
+        "Approval binding module"
+    }
+    fn input_schema(&self) -> Value {
+        self.input_schema.clone()
+    }
+    fn output_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    fn annotations(&self) -> ModuleAnnotations {
+        ModuleAnnotations {
+            requires_approval: self.live_requires_approval,
+            ..ModuleAnnotations::default()
+        }
+    }
+    async fn execute(&self, inputs: Value, _ctx: &Context<Value>) -> Result<Value, ModuleError> {
+        if inputs.get("_approval_token").is_some() {
+            self.leaked.store(true, Ordering::SeqCst);
+        }
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({"ok": true}))
+    }
+}
+
+#[derive(Debug)]
+struct SpyApprovalHandler {
+    inner: Arc<InMemoryGovernedApprovalHandler>,
+    mode: String,
+    clock: Arc<FakeClock>,
+    approval_requests: Arc<AtomicUsize>,
+    verify_calls: Arc<AtomicUsize>,
+    consume_calls: Arc<AtomicUsize>,
+    barrier: Option<Arc<tokio::sync::Barrier>>,
+}
+
+#[async_trait]
+impl GovernedApprovalHandler for SpyApprovalHandler {
+    async fn request_approval(
+        &self,
+        request: &ApprovalRequest,
+    ) -> Result<ApprovalResult, ModuleError> {
+        self.approval_requests.fetch_add(1, Ordering::SeqCst);
+        self.inner.request_approval(request).await
+    }
+
+    async fn verify_approval(
+        &self,
+        credential: &str,
+        binding: &ApprovalBinding,
+        now_ms: i64,
+    ) -> Result<ApprovalVerification, ModuleError> {
+        self.verify_calls.fetch_add(1, Ordering::SeqCst);
+        if self.mode == "reject_credential" {
+            return Ok(ApprovalVerification {
+                valid: false,
+                status: "rejected".to_string(),
+                reason: Some("Stale or mismatched credential".to_string()),
+                approval_correlation_id: None,
+            });
+        }
+        let res = self
+            .inner
+            .verify_approval(credential, binding, now_ms)
+            .await?;
+        if let Some(b) = &self.barrier {
+            b.wait().await;
+        }
+        if self.mode == "expire_before_consume" {
+            self.clock.advance(100);
+        }
+        Ok(res)
+    }
+
+    async fn consume_approval(
+        &self,
+        credential: &str,
+        binding: &ApprovalBinding,
+        now_ms: i64,
+    ) -> Result<ApprovalConsumeResult, ModuleError> {
+        self.consume_calls.fetch_add(1, Ordering::SeqCst);
+        if self.mode == "consume_timeout" {
+            return Err(ModuleError::new(
+                ErrorCode::ApprovalTimeout,
+                "approval store timed out",
+            ));
+        }
+        self.inner
+            .consume_approval(credential, binding, now_ms)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn test_final_snapshot_approval_binding_fixture() {
+    let fixture = load_fixture("final_snapshot_approval_binding.json");
+    let contract = &fixture["driver_contract"];
+    let module_id = contract["module_id"].as_str().unwrap();
+    let module_version = contract["module_version"].as_str().unwrap();
+    let input_schema = contract["input_schema"].clone();
+
+    for case in fixture["test_cases"].as_array().unwrap() {
+        let case_id = case["id"].as_str().unwrap();
+        let expected = &case["expected"];
+
+        let starts = Arc::new(AtomicUsize::new(0));
+        let leaked = Arc::new(AtomicBool::new(false));
+        let approval_requests = Arc::new(AtomicUsize::new(0));
+        let verify_calls = Arc::new(AtomicUsize::new(0));
+        let consume_calls = Arc::new(AtomicUsize::new(0));
+
+        let reg = Arc::new(Registry::new());
+        let live_req = case["live_requires_approval"].as_bool().unwrap_or(false);
+        let mod_inst = Box::new(ApprovalMod {
+            input_schema: input_schema.clone(),
+            live_requires_approval: live_req,
+            starts: starts.clone(),
+            leaked: leaked.clone(),
+        });
+        if let Some(reg_req) = case
+            .get("registry_requires_approval")
+            .and_then(Value::as_bool)
+        {
+            let mut desc: ModuleDescriptor = serde_json::from_value(json!({
+                "module_id": module_id,
+                "description": "Approval binding module",
+                "input_schema": input_schema,
+                "output_schema": {"type": "object"},
+                "version": module_version
+            }))
+            .unwrap();
+            desc.annotations = Some(ModuleAnnotations {
+                requires_approval: reg_req,
+                ..ModuleAnnotations::default()
+            });
+            reg.register_with_context(module_id, mod_inst, desc, None)
+                .unwrap();
+        } else {
+            reg.register_versioned(module_id, mod_inst, Some(module_version), None)
+                .unwrap();
+        }
+
+        let clock = Arc::new(FakeClock::new(1000, None));
+        let base_inputs = json!({"amount": 42, "secret": "s3cr3t"});
+        let handle = reg.current_generation_handle(module_id, None).unwrap();
+        let binding = ApprovalBinding {
+            registry_namespace: reg.registry_namespace().to_string(),
+            resolved_module_id: module_id.to_string(),
+            module_version: module_version.to_string(),
+            version_slot: handle.version_slot.clone(),
+            registration_generation: handle.generation,
+            caller_id: None,
+            identity_projection: None,
+            canonical_args_digest: canonical_args_digest(&base_inputs).unwrap(),
+            digest_encoding_version: ApprovalBinding::DEFAULT_DIGEST_ENCODING_VERSION.to_string(),
+        };
+
+        let inner = Arc::new(InMemoryGovernedApprovalHandler::new("approved"));
+        let supply_cred = case.get("supply_credential").and_then(Value::as_str);
+        let mode = case["handler_mode"].as_str().unwrap().to_string();
+        if let Some(cred) = supply_cred {
+            if matches!(
+                mode.as_str(),
+                "valid_single_use" | "expire_before_consume" | "consume_timeout"
+            ) {
+                let exp = if mode == "expire_before_consume" {
+                    Some(1050)
+                } else {
+                    Some(5000)
+                };
+                inner.issue_grant(cred, binding, "approved", exp, None);
+            }
+        }
+
+        let concurrent_n = case
+            .get("concurrent_resumes")
+            .and_then(Value::as_u64)
+            .unwrap_or(1) as usize;
+        let barrier = if concurrent_n > 1 {
+            Some(Arc::new(tokio::sync::Barrier::new(concurrent_n)))
+        } else {
+            None
+        };
+
+        let spy = Arc::new(SpyApprovalHandler {
+            inner,
+            mode: mode.clone(),
+            clock: clock.clone(),
+            approval_requests: approval_requests.clone(),
+            verify_calls: verify_calls.clone(),
+            consume_calls: consume_calls.clone(),
+            barrier,
+        });
+
+        let sink = Arc::new(InMemoryAuditSink::new(
+            !case["audit_intent_fail"].as_bool().unwrap_or(false),
+            None,
+        ));
+        let strict = case["execution_policy_strict"].as_bool().unwrap_or(true);
+        let policy = Arc::new(ExecutionPolicy::new(vec![]).with_strict(strict));
+
+        let mut gov = GovernedConfig::default();
+        gov.authorizer = Some(Arc::new(AllowAllAuthorizer));
+        gov.audit_sink = Some(sink.clone());
+        gov.audit_failure_policy = AuditFailurePolicy::FailClosed;
+        gov.approval_handler = if mode == "none" { None } else { Some(spy) };
+        gov.policy = Some(policy);
+        gov.clock = Some(clock.clone());
+
+        let exe =
+            Arc::new(Executor::new(reg.clone(), Arc::new(Config::in_memory())).with_governed(gov));
+
+        let mut call_inputs = base_inputs.clone();
+        if let Some(cred) = supply_cred {
+            call_inputs["_approval_token"] = Value::String(cred.to_string());
+        }
+
+        if concurrent_n > 1 {
+            let mut tasks = Vec::new();
+            for _ in 0..concurrent_n {
+                let exe_c = exe.clone();
+                let mid = module_id.to_string();
+                let inp = call_inputs.clone();
+                let clk = clock.clone();
+                tasks.push(tokio::spawn(async move {
+                    let ctx = Context::anonymous().with_clock(clk);
+                    match exe_c.call(&mid, inp, Some(&ctx), None).await {
+                        Ok(_) => None,
+                        Err(e) => Some(e.wire_code().into_owned()),
+                    }
+                }));
+            }
+            let mut successful = 0usize;
+            let mut denied = 0usize;
+            for t in tasks {
+                match t.await.unwrap() {
+                    None => successful += 1,
+                    Some(c) if c == "APPROVAL_DENIED" => denied += 1,
+                    Some(other) => panic!("unexpected error {other}"),
+                }
+            }
+            assert_eq!(
+                successful as u64,
+                expected["successful_dispatches"].as_u64().unwrap(),
+                "case {case_id}: successful_dispatches"
+            );
+            assert_eq!(
+                denied as u64,
+                expected["denied_resumes"].as_u64().unwrap(),
+                "case {case_id}: denied_resumes"
+            );
+            assert_eq!(
+                consume_calls.load(Ordering::SeqCst) as u64,
+                expected["consume_attempts"].as_u64().unwrap(),
+                "case {case_id}: consume_attempts"
+            );
+            continue;
+        }
+
+        let ctx = Context::anonymous().with_clock(clock.clone());
+        let res = exe.call(module_id, call_inputs, Some(&ctx), None).await;
+        let err_code = res.as_ref().err().map(|e| e.wire_code().into_owned());
+
+        assert_eq!(
+            err_code.as_deref(),
+            expected["error_code"].as_str(),
+            "case {case_id}: error_code"
+        );
+        assert_eq!(
+            starts.load(Ordering::SeqCst) as u64,
+            expected["module_starts"].as_u64().unwrap(),
+            "case {case_id}: module_starts"
+        );
+        if let Some(v) = expected.get("approval_requests").and_then(Value::as_u64) {
+            assert_eq!(
+                approval_requests.load(Ordering::SeqCst) as u64,
+                v,
+                "case {case_id}"
+            );
+        }
+        if let Some(v) = expected.get("verify_calls").and_then(Value::as_u64) {
+            assert_eq!(
+                verify_calls.load(Ordering::SeqCst) as u64,
+                v,
+                "case {case_id}"
+            );
+        }
+        if let Some(v) = expected.get("consume_calls").and_then(Value::as_u64) {
+            assert_eq!(
+                consume_calls.load(Ordering::SeqCst) as u64,
+                v,
+                "case {case_id}"
+            );
+        }
+        if let Some(v) = expected
+            .get("credential_leaked_to_module")
+            .and_then(Value::as_bool)
+        {
+            assert_eq!(leaked.load(Ordering::SeqCst), v, "case {case_id}");
+        }
+        if let Some(v) = expected.get("active_leases_after").and_then(Value::as_u64) {
+            assert_eq!(reg.active_leases(&handle) as u64, v, "case {case_id}");
+        }
+        if let Some(v) = expected
+            .get("audit_outcome_recorded")
+            .and_then(Value::as_bool)
+        {
+            let has_outcome = sink
+                .records()
+                .iter()
+                .any(|r| r.phase == AuditPhase::Outcome);
+            assert_eq!(has_outcome, v, "case {case_id}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. audit_side_effect_semantics.json
+// ---------------------------------------------------------------------------
+
+struct AuditMod {
+    input_schema: Value,
+    behavior: String,
+    starts: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Module for AuditMod {
+    fn description(&self) -> &'static str {
+        "Audit effects module"
+    }
+    fn input_schema(&self) -> Value {
+        self.input_schema.clone()
+    }
+    fn output_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    async fn execute(&self, _inputs: Value, _ctx: &Context<Value>) -> Result<Value, ModuleError> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        if self.behavior == "retryable_error" {
+            return Err(
+                ModuleError::new(ErrorCode::ModuleExecuteError, "transient").with_retryable(true)
+            );
+        }
+        Ok(json!({"status": "done"}))
+    }
+}
+
+#[derive(Debug)]
+struct SpySink {
+    intent_ack: bool,
+    outcome_ack: bool,
+    order_log: Arc<Mutex<Vec<String>>>,
+    recorded: Arc<Mutex<Vec<AuditRecord>>>,
+}
+
+#[async_trait]
+impl AuditSink for SpySink {
+    async fn record(&self, entry: AuditRecord) -> Result<AuditAck, ModuleError> {
+        let audit_id = entry.audit_id.clone();
+        let phase = entry.phase;
+        self.recorded.lock().unwrap().push(entry);
+        if phase == AuditPhase::Outcome {
+            self.order_log.lock().unwrap().push("audit_outcome".into());
+            Ok(AuditAck {
+                acknowledged: self.outcome_ack,
+                record_id: Some(audit_id),
+                error: None,
+            })
+        } else {
+            Ok(AuditAck {
+                acknowledged: self.intent_ack,
+                record_id: Some(audit_id),
+                error: None,
+            })
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ObserverMw {
+    order_log: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl Middleware for ObserverMw {
+    fn name(&self) -> &str {
+        "test.observer"
+    }
+    async fn before(
+        &self,
+        _mid: &str,
+        _inp: Value,
+        _ctx: &Context<Value>,
+    ) -> Result<Option<Value>, ModuleError> {
+        Ok(None)
+    }
+    async fn after(
+        &self,
+        _mid: &str,
+        _inp: Value,
+        _out: Value,
+        _ctx: &Context<Value>,
+    ) -> Result<Option<Value>, ModuleError> {
+        Ok(None)
+    }
+    async fn on_error(
+        &self,
+        _mid: &str,
+        _inp: Value,
+        _err: &ModuleError,
+        _ctx: &Context<Value>,
+    ) -> Result<Option<Value>, ModuleError> {
+        self.order_log.lock().unwrap().push("on_error".into());
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn test_audit_side_effect_semantics_fixture() {
+    let fixture = load_fixture("audit_side_effect_semantics.json");
+    let contract = &fixture["driver_contract"];
+    let module_id = contract["module_id"].as_str().unwrap();
+    let module_version = contract["module_version"].as_str().unwrap();
+    let input_schema = contract["input_schema"].clone();
+
+    for case in fixture["test_cases"].as_array().unwrap() {
+        let case_id = case["id"].as_str().unwrap();
+        let expected = &case["expected"];
+
+        let starts = Arc::new(AtomicUsize::new(0));
+        let order_log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::new(Mutex::new(Vec::<AuditRecord>::new()));
+
+        let reg = Arc::new(Registry::new());
+        let mod_inst = Box::new(AuditMod {
+            input_schema: input_schema.clone(),
+            behavior: case["module_behavior"].as_str().unwrap().to_string(),
+            starts: starts.clone(),
+        });
+        reg.register_versioned(module_id, mod_inst, Some(module_version), None)
+            .unwrap();
+
+        let handler = Arc::new(InMemoryGovernedApprovalHandler::new("approved"));
+        let mut call_inputs = json!({"target": "prod", "api_key": "super-secret-value"});
+        if case["with_approval_correlation"].as_bool().unwrap_or(false) {
+            let handle = reg.current_generation_handle(module_id, None).unwrap();
+            let binding = ApprovalBinding {
+                registry_namespace: reg.registry_namespace().to_string(),
+                resolved_module_id: module_id.to_string(),
+                module_version: module_version.to_string(),
+                version_slot: handle.version_slot,
+                registration_generation: handle.generation,
+                caller_id: None,
+                identity_projection: None,
+                canonical_args_digest: canonical_args_digest(&call_inputs).unwrap(),
+                digest_encoding_version: ApprovalBinding::DEFAULT_DIGEST_ENCODING_VERSION
+                    .to_string(),
+            };
+            handler.issue_grant(
+                "secret-resume-cred",
+                binding,
+                "approved",
+                None,
+                Some("corr-public-123".to_string()),
+            );
+            call_inputs["_approval_token"] = Value::String("secret-resume-cred".to_string());
+        }
+
+        let sink_present = case["sink_present"].as_bool().unwrap_or(true);
+        let spy_sink = Arc::new(SpySink {
+            intent_ack: case["intent_ack"].as_bool().unwrap_or(true),
+            outcome_ack: case["outcome_ack"].as_bool().unwrap_or(true),
+            order_log: order_log.clone(),
+            recorded: recorded.clone(),
+        });
+
+        let mut gov = GovernedConfig::default();
+        gov.authorizer = Some(Arc::new(AllowAllAuthorizer));
+        gov.audit_sink = if sink_present { Some(spy_sink) } else { None };
+        gov.audit_failure_policy = if case["audit_policy"].as_str() == Some("fail_open") {
+            AuditFailurePolicy::FailOpen
+        } else {
+            AuditFailurePolicy::FailClosed
+        };
+        gov.approval_handler = Some(handler);
+
+        let exe = Executor::new(reg, Arc::new(Config::in_memory())).with_governed(gov);
+        exe.middleware_manager
+            .add(Box::new(ObserverMw {
+                order_log: order_log.clone(),
+            }))
+            .unwrap();
+
+        let ctx = Context::anonymous().with_idempotency_key("idem-1");
+        let res = exe.call(module_id, call_inputs, Some(&ctx), None).await;
+        let caught = res.err();
+        let diag = exe
+            .governed_config()
+            .and_then(GovernedConfig::last_diagnostic);
+
+        if expected.get("error_code").is_some() {
+            assert_eq!(
+                caught
+                    .as_ref()
+                    .map(|e| e.wire_code().into_owned())
+                    .as_deref(),
+                expected["error_code"].as_str(),
+                "case {case_id}: error_code"
+            );
+        }
+        if let Some(v) = expected.get("module_starts").and_then(Value::as_u64) {
+            assert_eq!(starts.load(Ordering::SeqCst) as u64, v, "case {case_id}");
+        }
+        if let Some(v) = expected.get("execution_state").and_then(Value::as_str) {
+            let actual = caught
+                .as_ref()
+                .and_then(|e| e.details.get("execution_state").and_then(Value::as_str))
+                .or_else(|| diag.as_ref().map(|d| d.execution_state.as_str()));
+            assert_eq!(actual, Some(v), "case {case_id}: execution_state");
+        }
+        if let Some(v) = expected.get("executed") {
+            let actual = caught
+                .as_ref()
+                .and_then(|e| e.details.get("executed").cloned())
+                .or_else(|| {
+                    diag.as_ref()
+                        .map(|d| d.executed.map_or(Value::Null, Value::Bool))
+                });
+            assert_eq!(actual.as_ref(), Some(v), "case {case_id}: executed");
+        }
+        if let Some(v) = expected.get("audit_status").and_then(Value::as_str) {
+            let actual = caught
+                .as_ref()
+                .and_then(|e| e.details.get("audit_status").and_then(Value::as_str))
+                .or_else(|| diag.as_ref().map(|d| d.audit_status.as_str()));
+            assert_eq!(actual, Some(v), "case {case_id}: audit_status");
+        }
+        if let Some(v) = expected.get("module_outcome").and_then(Value::as_str) {
+            let actual = caught
+                .as_ref()
+                .and_then(|e| e.details.get("module_outcome").and_then(Value::as_str))
+                .or_else(|| diag.as_ref().map(|d| d.module_outcome.as_str()));
+            assert_eq!(actual, Some(v), "case {case_id}: module_outcome");
+        }
+        if let Some(v) = expected.get("retryable").and_then(Value::as_bool) {
+            assert_eq!(
+                caught.as_ref().and_then(|e| e.retryable),
+                Some(v),
+                "case {case_id}: retryable"
+            );
+        }
+        if let Some(v) = expected
+            .get("audit_settled_before_on_error")
+            .and_then(Value::as_bool)
+        {
+            let log = order_log.lock().unwrap();
+            let aud_pos = log.iter().position(|s| s == "audit_outcome").unwrap();
+            let err_pos = log.iter().position(|s| s == "on_error").unwrap();
+            assert!((aud_pos < err_pos) == v, "case {case_id}: ordering");
+        }
+        if let Some(v) = expected.get("secret_in_audit").and_then(Value::as_bool) {
+            let serialized = serde_json::to_string(&*recorded.lock().unwrap()).unwrap();
+            assert_eq!(
+                serialized.contains("secret-resume-cred"),
+                v,
+                "case {case_id}: secret_in_audit"
+            );
+        }
+        if let Some(v) = expected.get("sensitive_redacted").and_then(Value::as_bool) {
+            let recs = recorded.lock().unwrap();
+            let outcome = recs
+                .iter()
+                .rfind(|r| r.phase == AuditPhase::Outcome)
+                .unwrap();
+            let redacted = outcome
+                .redacted_inputs
+                .as_ref()
+                .and_then(|m| m.get("api_key"))
+                .and_then(Value::as_str);
+            assert_eq!(redacted == Some("***REDACTED***"), v, "case {case_id}");
+        }
+        if let Some(v) = expected
+            .get("has_approval_correlation_id")
+            .and_then(Value::as_bool)
+        {
+            let recs = recorded.lock().unwrap();
+            let outcome = recs
+                .iter()
+                .rfind(|r| r.phase == AuditPhase::Outcome)
+                .unwrap();
+            assert_eq!(
+                outcome.approval_correlation_id.is_some(),
+                v,
+                "case {case_id}"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. registry_generation_replace.json
+// ---------------------------------------------------------------------------
+
+struct DummyGenMod {
+    tag: String,
+}
+
+#[async_trait]
+impl Module for DummyGenMod {
+    fn description(&self) -> &'static str {
+        "Gen module"
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    fn output_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    async fn execute(&self, _inputs: Value, _ctx: &Context<Value>) -> Result<Value, ModuleError> {
+        Ok(json!({"tag": self.tag}))
+    }
+}
+
+#[tokio::test]
+async fn test_registry_generation_replace_fixture() {
+    let fixture = load_fixture("registry_generation_replace.json");
+    let module_id = fixture["driver_contract"]["module_id"].as_str().unwrap();
+
+    for case in fixture["test_cases"].as_array().unwrap() {
+        let case_id = case["id"].as_str().unwrap();
+        let expected = &case["expected"];
+        let action = case["action"].as_str().unwrap();
+        let reg = Arc::new(Registry::new());
+
+        match action {
+            "same_version_replace" => {
+                let ver = case["version"].as_str().unwrap();
+                reg.register_versioned(
+                    module_id,
+                    Box::new(DummyGenMod { tag: "a".into() }),
+                    Some(ver),
+                    None,
+                )
+                .unwrap();
+                let res = reg.begin_reload(module_id, None).unwrap();
+                let h = reg
+                    .commit_replace(res, Arc::new(DummyGenMod { tag: "b".into() }))
+                    .unwrap();
+                assert_eq!(
+                    h.generation,
+                    expected["new_generation"].as_u64().unwrap(),
+                    "{case_id}"
+                );
+                assert_eq!(
+                    h.version_slot,
+                    expected["active_version"].as_str().unwrap(),
+                    "{case_id}"
+                );
+            }
+            "concurrent_begin_reload" => {
+                let ver = case["version"].as_str().unwrap();
+                reg.register_versioned(
+                    module_id,
+                    Box::new(DummyGenMod { tag: "a".into() }),
+                    Some(ver),
+                    None,
+                )
+                .unwrap();
+                let _r1 = reg.begin_reload(module_id, None).unwrap();
+                let err = reg.begin_reload(module_id, None).unwrap_err();
+                assert_eq!(
+                    err.wire_code().as_ref(),
+                    expected["error_code"].as_str().unwrap(),
+                    "{case_id}"
+                );
+            }
+            "multi_slot_replace" => {
+                let slot_a = case["slot_a"].as_str().unwrap();
+                let slot_b = case["slot_b"].as_str().unwrap();
+                reg.register_versioned(
+                    module_id,
+                    Box::new(DummyGenMod { tag: "a".into() }),
+                    Some(slot_a),
+                    None,
+                )
+                .unwrap();
+                reg.register_versioned(
+                    module_id,
+                    Box::new(DummyGenMod { tag: "b".into() }),
+                    Some(slot_b),
+                    None,
+                )
+                .unwrap();
+                let h_b = reg
+                    .current_generation_handle(module_id, Some(slot_b))
+                    .unwrap();
+                let _lease_b = reg.acquire_generation_lease(&h_b, None).unwrap();
+                let res_a = reg.begin_reload(module_id, Some(slot_a)).unwrap();
+                let h_a2 = reg
+                    .commit_replace(res_a, Arc::new(DummyGenMod { tag: "a2".into() }))
+                    .unwrap();
+                assert_eq!(
+                    h_a2.generation,
+                    expected["slot_a_generation"].as_u64().unwrap(),
+                    "{case_id}"
+                );
+                assert_eq!(
+                    reg.current_generation_handle(module_id, Some(slot_b))
+                        .unwrap()
+                        .generation,
+                    expected["slot_b_generation"].as_u64().unwrap(),
+                    "{case_id}"
+                );
+                assert_eq!(
+                    reg.active_leases(&h_b) as u64,
+                    expected["slot_b_leases"].as_u64().unwrap(),
+                    "{case_id}"
+                );
+            }
+            "disable_then_enable" => {
+                let ver = case["version"].as_str().unwrap();
+                reg.register_versioned(
+                    module_id,
+                    Box::new(DummyGenMod { tag: "a".into() }),
+                    Some(ver),
+                    None,
+                )
+                .unwrap();
+                let h1 = reg.current_generation_handle(module_id, None).unwrap();
+                let handler = Arc::new(InMemoryGovernedApprovalHandler::default());
+                let binding = ApprovalBinding {
+                    registry_namespace: reg.registry_namespace().to_string(),
+                    resolved_module_id: module_id.to_string(),
+                    module_version: ver.to_string(),
+                    version_slot: h1.version_slot,
+                    registration_generation: h1.generation,
+                    caller_id: None,
+                    identity_projection: None,
+                    canonical_args_digest: canonical_args_digest(&json!({})).unwrap(),
+                    digest_encoding_version: ApprovalBinding::DEFAULT_DIGEST_ENCODING_VERSION
+                        .to_string(),
+                };
+                handler.issue_grant("gen1-token", binding, "approved", None, None);
+                let h2 = reg.disable_slot(module_id, None).unwrap();
+                let h3 = reg.enable_slot(module_id, None).unwrap();
+                assert_eq!(
+                    h2.generation,
+                    expected["disabled_generation"].as_u64().unwrap(),
+                    "{case_id}"
+                );
+                assert_eq!(
+                    h3.generation,
+                    expected["reenabled_generation"].as_u64().unwrap(),
+                    "{case_id}"
+                );
+
+                let mut gov = GovernedConfig::default();
+                gov.authorizer = Some(Arc::new(AllowAllAuthorizer));
+                gov.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
+                gov.approval_handler = Some(handler);
+                let exe =
+                    Executor::new(reg.clone(), Arc::new(Config::in_memory())).with_governed(gov);
+                let err = exe
+                    .call(
+                        module_id,
+                        json!({"_approval_token": "gen1-token"}),
+                        Some(&Context::anonymous()),
+                        None,
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    err.wire_code().as_ref(),
+                    expected["stale_grant_error"].as_str().unwrap(),
+                    "{case_id}"
+                );
+            }
+            "replace_while_disabled" => {
+                let ver = case["version"].as_str().unwrap();
+                reg.register_versioned(
+                    module_id,
+                    Box::new(DummyGenMod { tag: "a".into() }),
+                    Some(ver),
+                    None,
+                )
+                .unwrap();
+                reg.disable(module_id).unwrap();
+                let res = reg.begin_reload(module_id, None).unwrap();
+                let h_new = reg
+                    .commit_replace(res, Arc::new(DummyGenMod { tag: "b".into() }))
+                    .unwrap();
+                assert_eq!(
+                    reg.is_slot_enabled(module_id, None).unwrap(),
+                    expected["enabled_after_replace"].as_bool().unwrap(),
+                    "{case_id}"
+                );
+                assert_eq!(
+                    h_new.generation,
+                    expected["new_generation"].as_u64().unwrap(),
+                    "{case_id}"
+                );
+            }
+            "in_flight_replace" => {
+                let ver = case["version"].as_str().unwrap();
+                reg.register_versioned(
+                    module_id,
+                    Box::new(DummyGenMod { tag: "a".into() }),
+                    Some(ver),
+                    None,
+                )
+                .unwrap();
+                let h1 = reg.current_generation_handle(module_id, None).unwrap();
+                {
+                    let _lease = reg.acquire_generation_lease(&h1, None).unwrap();
+                    let res = reg.begin_reload(module_id, None).unwrap();
+                    let h2 = reg
+                        .commit_replace(res, Arc::new(DummyGenMod { tag: "b".into() }))
+                        .unwrap();
+                    assert_eq!(
+                        reg.active_leases(&h1) as u64,
+                        expected["old_gen_leases_during_call"].as_u64().unwrap(),
+                        "{case_id}"
+                    );
+                    assert_eq!(
+                        h2.generation,
+                        expected["new_call_generation"].as_u64().unwrap(),
+                        "{case_id}"
+                    );
+                }
+                assert_eq!(
+                    reg.active_leases(&h1) as u64,
+                    expected["old_gen_leases_after_release"].as_u64().unwrap(),
+                    "{case_id}"
+                );
+            }
+            "abort_reload" => {
+                let ver = case["version"].as_str().unwrap();
+                reg.register_versioned(
+                    module_id,
+                    Box::new(DummyGenMod { tag: "a".into() }),
+                    Some(ver),
+                    None,
+                )
+                .unwrap();
+                let res = reg.begin_reload(module_id, None).unwrap();
+                let handle = res.handle.clone();
+                reg.close_admissions(&handle).unwrap();
+                assert!(!reg.admissions_open(&handle));
+                reg.abort_reload(res);
+                assert_eq!(
+                    reg.admissions_open(&handle),
+                    expected["admissions_open_after_abort"].as_bool().unwrap(),
+                    "{case_id}"
+                );
+                assert_eq!(
+                    reg.current_generation_handle(module_id, None)
+                        .unwrap()
+                        .generation,
+                    expected["generation_after_abort"].as_u64().unwrap(),
+                    "{case_id}"
+                );
+            }
+            other => panic!("unknown action {other}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. cancel_reason_and_clock.json
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_cancel_reason_and_clock_fixture() {
+    let fixture = load_fixture("cancel_reason_and_clock.json");
+    for case in fixture["test_cases"].as_array().unwrap() {
+        let case_id = case["id"].as_str().unwrap();
+        let expected = &case["expected"];
+        match case["action"].as_str().unwrap() {
+            "escalate_sequence" => {
+                let tok = CancelToken::new();
+                let mut observed = Vec::new();
+                for r in case["reasons"].as_array().unwrap() {
+                    tok.cancel_with_reason(
+                        CancelReason::from_str_opt(r.as_str().unwrap()).unwrap(),
+                    );
+                    observed.push(tok.reason().unwrap().as_str());
+                }
+                let exp: Vec<&str> = expected["reasons_after_steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap())
+                    .collect();
+                assert_eq!(observed, exp, "{case_id}");
+            }
+            "parent_first_transition_over_cancelled_child" => {
+                let parent = CancelToken::new();
+                let child = parent.derive();
+                child.cancel_with_reason(
+                    CancelReason::from_str_opt(case["child_initial_reason"].as_str().unwrap())
+                        .unwrap(),
+                );
+                parent.cancel_with_reason(
+                    CancelReason::from_str_opt(case["parent_reason"].as_str().unwrap()).unwrap(),
+                );
+                assert_eq!(
+                    parent.reason().map(CancelReason::as_str),
+                    expected["parent_reason"].as_str(),
+                    "{case_id}"
+                );
+                assert_eq!(
+                    child.reason().map(CancelReason::as_str),
+                    expected["child_reason"].as_str(),
+                    "{case_id}"
+                );
+            }
+            "derive_child_after_parent_cancel" => {
+                let parent = CancelToken::new();
+                parent.cancel_with_reason(
+                    CancelReason::from_str_opt(case["parent_reason"].as_str().unwrap()).unwrap(),
+                );
+                let child = parent.derive();
+                assert_eq!(
+                    child.is_cancelled(),
+                    expected["child_cancelled"].as_bool().unwrap(),
+                    "{case_id}"
+                );
+                assert_eq!(
+                    child.reason().map(CancelReason::as_str),
+                    expected["child_reason"].as_str(),
+                    "{case_id}"
+                );
+            }
+            "cancel_child_only" => {
+                let parent = CancelToken::new();
+                let child = parent.derive();
+                child.cancel_with_reason(
+                    CancelReason::from_str_opt(case["child_reason"].as_str().unwrap()).unwrap(),
+                );
+                assert_eq!(
+                    parent.is_cancelled(),
+                    expected["parent_cancelled"].as_bool().unwrap(),
+                    "{case_id}"
+                );
+                assert_eq!(
+                    parent.reason().map(CancelReason::as_str),
+                    expected["parent_reason"].as_str(),
+                    "{case_id}"
+                );
+            }
+            "deadline_race_errors" => {
+                assert_eq!(
+                    deadline_race_error_code(Some(CancelReason::EmergencyStop)),
+                    expected["emergency_stop_error"].as_str().unwrap(),
+                    "{case_id}"
+                );
+                assert_eq!(
+                    deadline_race_error_code(Some(CancelReason::HostShutdown)),
+                    expected["host_shutdown_error"].as_str().unwrap(),
+                    "{case_id}"
+                );
+                assert_eq!(
+                    deadline_race_error_code(Some(CancelReason::BudgetExceeded)),
+                    expected["budget_exceeded_error"].as_str().unwrap(),
+                    "{case_id}"
+                );
+                assert_eq!(
+                    deadline_race_error_code(Some(CancelReason::Timeout)),
+                    expected["timeout_error"].as_str().unwrap(),
+                    "{case_id}"
+                );
+            }
+            "fake_clock_sleep_until" => {
+                use apcore::Clock;
+                let start = case["start_ms"].as_i64().unwrap();
+                let deadline = case["deadline_ms"].as_i64().unwrap();
+                let clk = Arc::new(FakeClock::new(start, None));
+                let clk_wait = clk.clone();
+                let waiter = tokio::spawn(async move {
+                    clk_wait.sleep_until_ms(deadline).await;
+                    clk_wait.monotonic_ms()
+                });
+                tokio::task::yield_now().await;
+                clk.advance(deadline - start);
+                let woke_at = waiter.await.unwrap();
+                assert_eq!(
+                    woke_at,
+                    expected["woke_at_ms"].as_i64().unwrap(),
+                    "{case_id}"
+                );
+                assert_eq!(
+                    clk.wall_utc_ms(),
+                    expected["wall_utc_ms"].as_i64(),
+                    "{case_id}"
+                );
+            }
+            other => panic!("unknown action {other}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. perception_pure_memory.json
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_perception_pure_memory_fixture() {
+    let fixture = load_fixture("perception_pure_memory.json");
+    for case in fixture["test_cases"].as_array().unwrap() {
+        let case_id = case["id"].as_str().unwrap();
+        let expected = &case["expected"];
+        match case["action"].as_str().unwrap() {
+            "error_history_evict" => {
+                let clk = Arc::new(FakeClock::new(100, None));
+                let hist = ErrorHistory::new(
+                    case["max_entries"].as_u64().unwrap() as usize,
+                    Some(clk.clone()),
+                );
+                let evs = case["events"].as_array().unwrap();
+                for ev in evs {
+                    let code = ev.as_str().unwrap();
+                    clk.advance(10);
+                    hist.record(code, "demo.mod", format!("msg {code}"), None);
+                }
+                let entries = hist.list_entries(None);
+                assert_eq!(
+                    entries.len() as u64,
+                    expected["count"].as_u64().unwrap(),
+                    "{case_id}"
+                );
+                let oldest = evs[0].as_str().unwrap();
+                let evicted_oldest = !entries.iter().any(|e| e.error_code == oldest);
+                assert_eq!(
+                    evicted_oldest,
+                    expected["evicted_oldest"].as_bool().unwrap(),
+                    "{case_id}"
+                );
+            }
+            "error_history_dedup" => {
+                let clk = Arc::new(FakeClock::new(100, None));
+                let hist = ErrorHistory::new(10, Some(clk.clone()));
+                let err_code = case["error_code"].as_str().unwrap();
+                let mod_id = case["module_id"].as_str().unwrap();
+                for msg in case["messages"].as_array().unwrap() {
+                    clk.advance(5);
+                    hist.record(err_code, mod_id, msg.as_str().unwrap(), None);
+                }
+                let entries = hist.list_entries(None);
+                assert_eq!(
+                    entries.len() as u64,
+                    expected["unique_entries"].as_u64().unwrap(),
+                    "{case_id}"
+                );
+                assert_eq!(
+                    entries[0].count,
+                    expected["top_count"].as_u64().unwrap(),
+                    "{case_id}"
+                );
+                assert_eq!(
+                    entries[0].fingerprint,
+                    expected["fingerprint"].as_str().unwrap(),
+                    "{case_id}: fingerprint"
+                );
+            }
+            "usage_stats" => {
+                let clk = Arc::new(FakeClock::new(0, None));
+                let collector = UsageCollector::new(60_000, Some(clk.clone()));
+                for outcome in case["outcomes"].as_array().unwrap() {
+                    clk.advance(10);
+                    collector.record_call("demo.mod", outcome.as_str().unwrap() == "error", 5.0);
+                }
+                let stats = collector.get_stats("demo.mod");
+                assert_eq!(
+                    stats.call_count,
+                    expected["total_calls"].as_u64().unwrap(),
+                    "{case_id}"
+                );
+                assert_eq!(
+                    stats.error_count,
+                    expected["error_count"].as_u64().unwrap(),
+                    "{case_id}"
+                );
+                assert_eq!(
+                    stats.error_rate >= 0.3,
+                    expected["error_rate_ge_0_3"].as_bool().unwrap(),
+                    "{case_id}"
+                );
+            }
+            "alert_breach" | "alert_hysteresis" => {
+                let clk = Arc::new(FakeClock::new(0, None));
+                let fired = Arc::new(Mutex::new(Vec::<AlertEvent>::new()));
+                let fired_cb = fired.clone();
+                let thr = AlertThreshold {
+                    error_rate_threshold: case["error_rate_threshold"].as_f64(),
+                    clear_threshold: case.get("clear_threshold").and_then(Value::as_f64),
+                    latency_ms_threshold: None,
+                    min_samples: case["min_calls"].as_u64().unwrap() as usize,
+                    hysteresis_ratio: 0.8,
+                };
+                let mw = ThresholdAlertMiddleware::new(
+                    thr,
+                    100,
+                    Some(clk.clone()),
+                    Some(Arc::new(move |ev| {
+                        fired_cb.lock().unwrap().push(ev);
+                    })),
+                );
+                for outcome in case["outcomes"].as_array().unwrap() {
+                    clk.advance(5);
+                    mw.record_outcome("demo.mod", outcome.as_str().unwrap() == "error", 1.0);
+                }
+                let evs = fired.lock().unwrap();
+                let firing_evs: Vec<&AlertEvent> = evs
+                    .iter()
+                    .filter(|e| e.state.as_str() == "firing")
+                    .collect();
+                assert_eq!(
+                    firing_evs.len() as u64,
+                    expected["alerts_fired"].as_u64().unwrap(),
+                    "{case_id}"
+                );
+                if let Some(metric) = expected.get("alert_metric").and_then(Value::as_str) {
+                    assert_eq!(firing_evs[0].metric.as_str(), metric, "{case_id}");
+                }
+            }
+            "alert_recover_and_refire" => {
+                let clk = Arc::new(FakeClock::new(0, None));
+                let fired = Arc::new(Mutex::new(Vec::<AlertEvent>::new()));
+                let fired_cb = fired.clone();
+                let thr = AlertThreshold {
+                    error_rate_threshold: case["error_rate_threshold"].as_f64(),
+                    clear_threshold: case.get("clear_threshold").and_then(Value::as_f64),
+                    latency_ms_threshold: None,
+                    min_samples: case["min_calls"].as_u64().unwrap() as usize,
+                    hysteresis_ratio: 0.8,
+                };
+                let mw = ThresholdAlertMiddleware::new(
+                    thr,
+                    4,
+                    Some(clk.clone()),
+                    Some(Arc::new(move |ev| {
+                        fired_cb.lock().unwrap().push(ev);
+                    })),
+                );
+                for is_err in [true, true, false, false, false, false, true, true] {
+                    clk.advance(5);
+                    mw.record_outcome("demo.mod", is_err, 1.0);
+                }
+                let evs = fired.lock().unwrap();
+                let firing_count =
+                    evs.iter().filter(|e| e.state.as_str() == "firing").count() as u64;
+                assert_eq!(
+                    firing_count,
+                    expected["alerts_fired"].as_u64().unwrap(),
+                    "{case_id}"
+                );
+            }
+            other => panic!("unknown action {other}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Governed public paths & Codex review hardening assertions
+// ---------------------------------------------------------------------------
+
+struct StreamDemoMod {
+    started: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Module for StreamDemoMod {
+    fn description(&self) -> &'static str {
+        "Streaming demo module"
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    fn output_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    async fn execute(&self, _inputs: Value, _ctx: &Context<Value>) -> Result<Value, ModuleError> {
+        self.started.store(true, Ordering::SeqCst);
+        Ok(json!({"part": 1}))
+    }
+    fn as_streaming(&self) -> Option<&dyn apcore::StreamingModule> {
+        Some(self)
+    }
+}
+
+impl apcore::StreamingModule for StreamDemoMod {
+    fn stream_typed(&self, _inputs: Value, _ctx: &Context<Value>) -> apcore::ChunkStream {
+        self.started.store(true, Ordering::SeqCst);
+        Box::pin(async_stream::try_stream! {
+            yield json!({"part": 1});
+            yield json!({"part": 2});
+        })
+    }
+}
+
+struct BadOutputMod;
+
+#[async_trait]
+impl Module for BadOutputMod {
+    fn description(&self) -> &'static str {
+        "Invalid output schema module"
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    fn output_schema(&self) -> Value {
+        json!({"type": "object", "properties": {"count": {"type": "integer"}}, "required": ["count"]})
+    }
+    async fn execute(&self, _inputs: Value, _ctx: &Context<Value>) -> Result<Value, ModuleError> {
+        Ok(json!({"count": "not-an-int"}))
+    }
+}
+
+struct PendingMod;
+
+#[async_trait]
+impl Module for PendingMod {
+    fn description(&self) -> &'static str {
+        "Pending approval module"
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    fn output_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    fn annotations(&self) -> ModuleAnnotations {
+        ModuleAnnotations {
+            requires_approval: true,
+            ..ModuleAnnotations::default()
+        }
+    }
+    async fn execute(&self, _inputs: Value, _ctx: &Context<Value>) -> Result<Value, ModuleError> {
+        Ok(json!({"ok": true}))
+    }
+}
+
+struct SlowClockMod {
+    clock: Arc<FakeClock>,
+}
+
+#[async_trait]
+impl Module for SlowClockMod {
+    fn description(&self) -> &'static str {
+        "Slow clock module"
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    fn output_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    async fn execute(&self, _inputs: Value, _ctx: &Context<Value>) -> Result<Value, ModuleError> {
+        use apcore::Clock;
+        self.clock.sleep_until_ms(5000).await;
+        Ok(json!({"ok": true}))
+    }
+}
+
+#[tokio::test]
+async fn test_governed_public_paths_and_hardening() {
+    use futures_util::StreamExt;
+
+    // 1. Streaming + stream_with_completion routed through Authorizer & AuditSink
+    let reg = Arc::new(Registry::new());
+    let started = Arc::new(AtomicBool::new(false));
+    reg.register_versioned(
+        "demo.stream",
+        Box::new(StreamDemoMod {
+            started: started.clone(),
+        }),
+        Some("1.0.0"),
+        None,
+    )
+    .unwrap();
+
+    let deny_sink = Arc::new(InMemoryAuditSink::default());
+    let mut deny_gov = GovernedConfig::default();
+    deny_gov.authorizer = Some(Arc::new(CallbackAuthorizer::new(|_req| async {
+        Ok(AccessDecision::deny("no"))
+    })));
+    deny_gov.audit_sink = Some(deny_sink.clone());
+    let deny_exe =
+        Executor::new(reg.clone(), Arc::new(Config::in_memory())).with_governed(deny_gov);
+    let mut s = deny_exe.stream("demo.stream", json!({}), Some(&Context::anonymous()), None);
+    let first = s.next().await.unwrap();
+    assert!(first.is_err());
+    assert!(!started.load(Ordering::SeqCst));
+    assert!(deny_sink
+        .records()
+        .iter()
+        .any(|r| r.phase == AuditPhase::Outcome
+            && r.outcome == apcore::AuditOutcome::Denied
+            && r.auth_phase == Some(AuthorizationPhase::PreExecute)));
+
+    let allow_sink = Arc::new(InMemoryAuditSink::default());
+    let mut allow_gov = GovernedConfig::default();
+    allow_gov.authorizer = Some(Arc::new(AllowAllAuthorizer));
+    allow_gov.audit_sink = Some(allow_sink.clone());
+    let allow_exe =
+        Executor::new(reg.clone(), Arc::new(Config::in_memory())).with_governed(allow_gov);
+    let (mut chunks, completion_handle) = allow_exe.stream_with_completion(
+        "demo.stream",
+        json!({}),
+        Some(&Context::anonymous()),
+        None,
+    );
+    let mut collected = Vec::new();
+    while let Some(item) = chunks.next().await {
+        collected.push(item.unwrap());
+    }
+    let completion = completion_handle.await;
+    assert_eq!(collected.len(), 2);
+    assert_eq!(completion.reason, apcore::StreamEndReason::Completed);
+    assert_eq!(
+        allow_sink
+            .records()
+            .iter()
+            .filter(|r| r.phase == AuditPhase::Outcome && r.outcome == apcore::AuditOutcome::Ok)
+            .count(),
+        1
+    );
+
+    // 2. Phase 2 allow_conditional rejected with POLICY_EVALUATION_ERROR before MODULE_DISABLED
+    let reg2 = Arc::new(Registry::new());
+    reg2.register_versioned("demo.cond", Box::new(PendingMod), Some("1.0.0"), None)
+        .unwrap();
+    reg2.disable("demo.cond").unwrap();
+    let mut cond_gov = GovernedConfig::default();
+    cond_gov.authorizer = Some(Arc::new(CallbackAuthorizer::new(|_req| async {
+        Ok(AccessDecision::new(DecisionVerdict::AllowConditional))
+    })));
+    cond_gov.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
+    let cond_exe = Executor::new(reg2, Arc::new(Config::in_memory())).with_governed(cond_gov);
+    let err = cond_exe
+        .call("demo.cond", json!({}), Some(&Context::anonymous()), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.wire_code(), "POLICY_EVALUATION_ERROR");
+
+    // 3. Step 10 output schema validation preserves ExecutionState::Executed
+    let reg3 = Arc::new(Registry::new());
+    reg3.register_versioned("demo.out", Box::new(BadOutputMod), Some("1.0.0"), None)
+        .unwrap();
+    let out_sink = Arc::new(InMemoryAuditSink::default());
+    let mut out_gov = GovernedConfig::default();
+    out_gov.authorizer = Some(Arc::new(AllowAllAuthorizer));
+    out_gov.audit_sink = Some(out_sink.clone());
+    let out_exe = Executor::new(reg3, Arc::new(Config::in_memory())).with_governed(out_gov);
+    let out_err = out_exe
+        .call("demo.out", json!({}), Some(&Context::anonymous()), None)
+        .await
+        .unwrap_err();
+    assert_eq!(out_err.wire_code(), "SCHEMA_VALIDATION_ERROR");
+    let outcome_rec = out_sink
+        .records()
+        .into_iter()
+        .find(|r| r.phase == AuditPhase::Outcome)
+        .unwrap();
+    assert_eq!(
+        outcome_rec.execution_state,
+        apcore::ExecutionState::Executed
+    );
+
+    // 4. Sanitized ApprovalPending + 9-field binding persisted + empty _approval_token rejected
+    let reg4 = Arc::new(Registry::new());
+    reg4.register_versioned("demo.pend", Box::new(PendingMod), Some("1.0.0"), None)
+        .unwrap();
+    let pend_handler = Arc::new(InMemoryGovernedApprovalHandler::new("pending"));
+    let pend_sink = Arc::new(InMemoryAuditSink::default());
+    let mut pend_gov = GovernedConfig::default();
+    pend_gov.authorizer = Some(Arc::new(AllowAllAuthorizer));
+    pend_gov.audit_sink = Some(pend_sink.clone());
+    pend_gov.approval_handler = Some(pend_handler.clone());
+    let pend_exe = Executor::new(reg4, Arc::new(Config::in_memory())).with_governed(pend_gov);
+    let pend_err = pend_exe
+        .call("demo.pend", json!({}), Some(&Context::anonymous()), None)
+        .await
+        .unwrap_err();
+    assert_eq!(pend_err.wire_code(), "APPROVAL_PENDING");
+    assert!(!pend_err.details.contains_key("approval_id"));
+    assert!(pend_handler.last_issued_credential().is_some());
+    assert!(pend_sink
+        .records()
+        .iter()
+        .any(|r| r.phase == AuditPhase::Outcome
+            && r.outcome == apcore::AuditOutcome::ApprovalPending));
+
+    let empty_tok_err = pend_exe
+        .call(
+            "demo.pend",
+            json!({"_approval_token": ""}),
+            Some(&Context::anonymous()),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(empty_tok_err.wire_code(), "GENERAL_INVALID_INPUT");
+
+    // 5. Out-of-safe-range canonical integer rejected with POLICY_EVALUATION_ERROR
+    let huge = json!({"n": 9_007_199_254_740_993_i64});
+    assert_eq!(
+        canonical_args_digest(&huge).unwrap_err().wire_code(),
+        "POLICY_EVALUATION_ERROR"
+    );
+
+    // 6. Unregister + re-register monotonically increments generation & SHA-256 fingerprint
+    let reg6 = Arc::new(Registry::new());
+    reg6.register_versioned("demo.regen", Box::new(PendingMod), Some("1.0.0"), None)
+        .unwrap();
+    let g1 = reg6
+        .current_generation_handle("demo.regen", None)
+        .unwrap()
+        .generation;
+    reg6.unregister("demo.regen").unwrap();
+    reg6.register_versioned("demo.regen", Box::new(PendingMod), Some("1.0.0"), None)
+        .unwrap();
+    let g2 = reg6
+        .current_generation_handle("demo.regen", None)
+        .unwrap()
+        .generation;
+    assert!(g2 > g1);
+
+    let hist = ErrorHistory::new(10, Some(Arc::new(FakeClock::new(100, None))));
+    let entry = hist.record(
+        "ERR_CODE",
+        "demo.mod",
+        "Failed for 12345 at 2026-01-01T00:00:00Z",
+        None,
+    );
+    assert_eq!(entry.fingerprint.len(), 64);
+    assert!(entry.fingerprint.chars().all(|c| c.is_ascii_hexdigit()));
+
+    // 7. governance_state + FakeClock global_deadline enforcement
+    let clk = Arc::new(FakeClock::new(1000, None));
+    let reg7 = Arc::new(Registry::new());
+    reg7.register_versioned(
+        "demo.slow",
+        Box::new(SlowClockMod { clock: clk.clone() }),
+        Some("1.0.0"),
+        None,
+    )
+    .unwrap();
+    let mut slow_gov = GovernedConfig::default();
+    slow_gov.authorizer = Some(Arc::new(AllowAllAuthorizer));
+    slow_gov.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
+    slow_gov.clock = Some(clk.clone());
+    let slow_exe = Executor::new(reg7, Arc::new(Config::in_memory())).with_governed(slow_gov);
+    let gs = slow_exe.governance_state();
+    assert!(gs.governed_assembly);
+    assert!(gs.builtin_acl_gate_wired);
+    assert!(gs.acl_configured);
+    assert!(gs.builtin_approval_gate_wired);
+    assert!(gs.policy_strict);
+
+    let mut ctx = Context::anonymous().with_clock(clk.clone());
+    ctx.global_deadline = Some(2.0);
+    let clk_adv = clk.clone();
+    let advancer = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        clk_adv.advance(1500);
+    });
+    let timeout_err = slow_exe
+        .call("demo.slow", json!({}), Some(&ctx), None)
+        .await
+        .unwrap_err();
+    advancer.await.unwrap();
+    assert_eq!(timeout_err.wire_code(), "MODULE_TIMEOUT");
+
+    // 8. Public list_callable(), CallBudget, expired deadline, and StreamCompletion audit metadata
+    #[allow(clippy::items_after_statements)]
+    struct SensitiveStreamMod {
+        runs: Arc<AtomicUsize>,
+    }
+    #[allow(clippy::items_after_statements)]
+    #[async_trait]
+    impl Module for SensitiveStreamMod {
+        fn description(&self) -> &str {
+            "Public sensitive stream test module"
+        }
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn output_schema(&self) -> Value {
+            json!({
+                "type": "object",
+                "properties": {
+                    "secret": {"type": "string", "x-sensitive": true},
+                    "ok": {"type": "boolean"}
+                }
+            })
+        }
+        async fn execute(
+            &self,
+            _inputs: Value,
+            _ctx: &Context<Value>,
+        ) -> Result<Value, ModuleError> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"secret": "top-secret", "ok": true}))
+        }
+    }
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let reg8 = Arc::new(Registry::new());
+    reg8.register_versioned(
+        "demo.pub",
+        Box::new(SensitiveStreamMod { runs: runs.clone() }),
+        Some("1.0.0"),
+        None,
+    )
+    .unwrap();
+    let sink8 = Arc::new(InMemoryAuditSink::default());
+    let mut gov8 = GovernedConfig::default();
+    gov8.authorizer = Some(Arc::new(AllowAllAuthorizer));
+    gov8.audit_sink = Some(sink8.clone());
+    let exe8 = Executor::new(reg8, Arc::new(Config::in_memory())).with_governed(gov8);
+
+    let page = exe8
+        .list_callable(
+            Some(&Context::anonymous()),
+            apcore::CapabilityQuery::default(),
+        )
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].module_id, "demo.pub");
+
+    // CallBudget(max_calls=1) enforced on governed path
+    let budget =
+        Arc::new(apcore::CallBudget::new(Some(1), None, std::collections::HashMap::new()).unwrap());
+    let budget_ctx = Context::anonymous().with_budget(Some(budget));
+    assert!(exe8
+        .call("demo.pub", json!({}), Some(&budget_ctx), None)
+        .await
+        .is_ok());
+    let over = exe8
+        .call("demo.pub", json!({}), Some(&budget_ctx), None)
+        .await
+        .unwrap_err();
+    assert_eq!(over.wire_code(), "CALL_BUDGET_EXCEEDED");
+
+    // Expired deadline blocks BEFORE dispatch
+    let before_runs = runs.load(Ordering::SeqCst);
+    let exp_clk = Arc::new(FakeClock::new(5000, Some(5000)));
+    let mut exp_ctx = Context::anonymous().with_clock(exp_clk);
+    exp_ctx.global_deadline = Some(1.0);
+    let exp_err = exe8
+        .call("demo.pub", json!({}), Some(&exp_ctx), None)
+        .await
+        .unwrap_err();
+    assert_eq!(exp_err.wire_code(), "MODULE_TIMEOUT");
+    assert_eq!(runs.load(Ordering::SeqCst), before_runs);
+
+    // StreamCompletion carries execution_state + audit_status + x-sensitive redaction
+    let (mut chunks, completion_handle) =
+        exe8.stream_with_completion("demo.pub", json!({}), Some(&Context::anonymous()), None);
+    let mut collected = Vec::new();
+    while let Some(item) = futures_util::StreamExt::next(&mut chunks).await {
+        collected.push(item.unwrap());
+    }
+    let comp = completion_handle.await;
+    assert_eq!(collected, vec![json!({"secret": "top-secret", "ok": true})]);
+    assert_eq!(comp.execution_state, Some(apcore::ExecutionState::Executed));
+    assert_eq!(comp.executed, Some(true));
+    assert_eq!(comp.audit_status, Some(apcore::AuditStatus::Recorded));
+    assert!(comp.attempt_id.is_some());
+    let last_outcome = sink8
+        .records()
+        .into_iter()
+        .rev()
+        .find(|r| r.phase == AuditPhase::Outcome)
+        .unwrap();
+    assert_eq!(
+        last_outcome.redacted_output.as_ref().unwrap()["secret"],
+        json!("***REDACTED***")
+    );
+}

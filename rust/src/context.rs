@@ -12,6 +12,7 @@ use std::sync::{Arc, Weak};
 
 use crate::call_budget::{BudgetPermit, CallBudget};
 use crate::cancel::CancelToken;
+use crate::clock::Clock;
 use crate::errors::ModuleError;
 use crate::interaction::{ElicitationHandler, ProgressReporter};
 use crate::trace_context::TraceParent;
@@ -395,12 +396,15 @@ pub struct ContextRuntime {
     pub(crate) elicitation_handler: Option<ElicitationHandler>,
     pub(crate) budget: Option<Arc<CallBudget>>,
     pub(crate) active_budget: Weak<BudgetPermit>,
+    pub(crate) idempotency_key: Option<String>,
+    pub(crate) clock: Option<Arc<dyn Clock>>,
 }
 
 impl ContextRuntime {
     fn child(&self) -> Self {
         Self {
             active_budget: Weak::new(),
+            idempotency_key: None,
             ..self.clone()
         }
     }
@@ -823,6 +827,32 @@ impl<T: Default> Context<T> {
     #[must_use]
     pub fn builder() -> ContextBuilder<T> {
         ContextBuilder::new()
+    }
+
+    /// Return the opaque per-invocation idempotency key, if set.
+    #[must_use]
+    pub fn idempotency_key(&self) -> Option<&str> {
+        self.runtime.idempotency_key.as_deref()
+    }
+
+    /// Derive a context carrying an opaque per-invocation idempotency key.
+    #[must_use]
+    pub fn with_idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.runtime.idempotency_key = Some(key.into());
+        self
+    }
+
+    /// Return the injectable clock bound to this context, if any.
+    #[must_use]
+    pub fn clock(&self) -> Option<Arc<dyn Clock>> {
+        self.runtime.clock.clone()
+    }
+
+    /// Derive a context carrying an injectable [`Clock`].
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.runtime.clock = Some(clock);
+        self
     }
 }
 

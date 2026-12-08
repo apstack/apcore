@@ -31,8 +31,9 @@ pub use multi_class::{
 };
 pub use registry::{
     module_id_pattern, registry_events, DependencyInfo, DiscoveredModule, Discoverer,
-    ModuleDescriptor, ModuleValidator, Registry, RegistryEvents, DEFAULT_MODULE_VERSION,
-    MAX_MODULE_ID_LENGTH, MODULE_ID_PATTERN, REGISTRY_EVENTS, RESERVED_WORDS,
+    GenerationHandle, GenerationLease, ModuleDescriptor, ModuleValidator, Registry, RegistryEvents,
+    SlotReloadReservation, DEFAULT_MODULE_VERSION, MAX_MODULE_ID_LENGTH, MODULE_ID_PATTERN,
+    REGISTRY_EVENTS, RESERVED_WORDS,
 };
 #[cfg(feature = "discovery")]
 pub use scanner::{scan_extensions, scan_multi_root};

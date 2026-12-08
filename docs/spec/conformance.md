@@ -336,7 +336,7 @@ The following requirements are not met by the SDK implementations in this reposi
 
 ## 8. Conformance Test Fixtures
 
-The repository ships **104 cross-language fixture files** under `conformance/fixtures/` covering **1334 test cases**. `conformance-integrity` checks these two numbers, §8.1's per-fixture counts and its Total row against the fixtures themselves. Each fixture is consumed by all three SDK test runners (§5.2). An SDK declaring a conformance level **MUST** pass every fixture whose tested feature is required at that level (§5.3).
+The repository ships **110 cross-language fixture files** under `conformance/fixtures/` covering **1378 test cases**. `conformance-integrity` checks these two numbers, §8.1's per-fixture counts and its Total row against the fixtures themselves. Each fixture is consumed by all three SDK test runners (§5.2). An SDK declaring a conformance level **MUST** pass every fixture whose tested feature is required at that level (§5.3).
 
 ### 8.1 Fixture Inventory
 
@@ -446,7 +446,13 @@ The repository ships **104 cross-language fixture files** under `conformance/fix
 | [`version_negotiation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/version_negotiation.json) | 12 | Version negotiation (Algorithm A14) |
 | [`artifact_reference`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/artifact_reference.json) | 34 | Opt-in artifact reference wire shape, media and byte assertions, and schema validation |
 | [`durable_input`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/durable_input.json) | 28 | Durable input request shape and resume binding to identity, caller, deadline, and answer |
-| **Total** | **1334** | **104 fixtures** |
+| [`two_phase_authorization`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/two_phase_authorization.json) | 8 | Two-phase `Authorizer` pre-admission, `allow_conditional`, `MODULE_DISABLED` masking, and `check_visibility()` hints (0.35 P0-1) |
+| [`final_snapshot_approval_binding`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/final_snapshot_approval_binding.json) | 9 | Live-OR-registry merge, Step 7 read-only verify vs Step 8 atomic single-use consume, concurrent resume, and governed missing-handler enforcement (0.35 P0-1) |
+| [`audit_side_effect_semantics`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/audit_side_effect_semantics.json) | 8 | Pre-dispatch `intent` reservation, post-dispatch `AUDIT_POST_COMMIT_FAILED` and `fail_open` retry clamping, settlement before `on_error`, and credential redaction (0.35 P0-2) |
+| [`registry_generation_replace`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/registry_generation_replace.json) | 7 | Slot-qualified `GenerationHandle`, conditional `commit_replace`, `MODULE_RELOAD_CONFLICT`, `disable`/`enable` generation increments, and lease pinning (0.35 §4) |
+| [`cancel_reason_and_clock`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/cancel_reason_and_clock.json) | 6 | `CancelReason` escalation precedence, parent-child transitions, deadline race error codes, and injectable `Clock` (0.35 §5) |
+| [`perception_pure_memory`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/perception_pure_memory.json) | 6 | Pure-memory `perception/` trio: `ErrorHistory`, `UsageCollector`, and `ThresholdAlertMiddleware` hysteresis callback (0.35 §6) |
+| **Total** | **1378** | **110 fixtures** |
 
 ### 8.2 Loading Fixtures from a Test Runner
 

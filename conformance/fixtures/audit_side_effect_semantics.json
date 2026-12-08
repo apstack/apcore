@@ -1,0 +1,126 @@
+{
+  "profile": "core",
+  "description": "Verify 0.35 P0-2 AuditSink and side-effect failure semantics: mandatory fail_closed intent reservation, post-dispatch AUDIT_POST_COMMIT_FAILED and fail_open retry suppression, audit finalization before on_error hooks, and credential redaction with non-redeemable approval_correlation_id.",
+  "driver_contract": {
+    "module_id": "demo.audit_effects",
+    "module_version": "1.0.0",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "target": {"type": "string"},
+        "api_key": {"type": "string", "x-sensitive": true}
+      },
+      "required": ["target", "api_key"],
+      "additionalProperties": false
+    },
+    "notes": "Drive each case through the SDK's Governed Executor with configurable audit failure policy (fail_closed / fail_open), AuditSink behavior on phase=intent and phase=outcome, and an observer middleware recording whether AuditSink.record(outcome) settled before on_error ran."
+  },
+  "test_cases": [
+    {
+      "id": "fail_closed_intent_failure_aborts_before_dispatch",
+      "audit_policy": "fail_closed",
+      "intent_ack": false,
+      "module_behavior": "ok",
+      "expected": {
+        "error_code": "AUDIT_RESERVATION_FAILED",
+        "execution_state": "not_executed",
+        "executed": false,
+        "audit_status": "reservation_failed",
+        "module_starts": 0
+      }
+    },
+    {
+      "id": "fail_closed_missing_sink_blocks_dispatch",
+      "audit_policy": "fail_closed",
+      "sink_present": false,
+      "module_behavior": "ok",
+      "expected": {
+        "error_code": "AUDIT_RESERVATION_FAILED",
+        "execution_state": "not_executed",
+        "executed": false,
+        "module_starts": 0
+      }
+    },
+    {
+      "id": "fail_closed_post_dispatch_failure_after_success_is_non_retryable",
+      "audit_policy": "fail_closed",
+      "intent_ack": true,
+      "outcome_ack": false,
+      "module_behavior": "ok",
+      "expected": {
+        "error_code": "AUDIT_POST_COMMIT_FAILED",
+        "execution_state": "executed",
+        "executed": true,
+        "audit_status": "post_commit_failed",
+        "module_outcome": "ok",
+        "retryable": false,
+        "module_starts": 1
+      }
+    },
+    {
+      "id": "fail_closed_post_dispatch_failure_after_retryable_module_error_clamps_retryable",
+      "audit_policy": "fail_closed",
+      "intent_ack": true,
+      "outcome_ack": false,
+      "module_behavior": "retryable_error",
+      "expected": {
+        "error_code": "AUDIT_POST_COMMIT_FAILED",
+        "execution_state": "executed",
+        "executed": true,
+        "audit_status": "post_commit_failed",
+        "module_outcome": "error",
+        "retryable": false
+      }
+    },
+    {
+      "id": "fail_open_post_dispatch_failure_after_success_preserves_result",
+      "audit_policy": "fail_open",
+      "intent_ack": true,
+      "outcome_ack": false,
+      "module_behavior": "ok",
+      "expected": {
+        "error_code": null,
+        "audit_status": "dropped_fail_open",
+        "module_outcome": "ok",
+        "module_starts": 1
+      }
+    },
+    {
+      "id": "fail_open_post_dispatch_failure_after_error_clamps_retryable",
+      "audit_policy": "fail_open",
+      "intent_ack": true,
+      "outcome_ack": false,
+      "module_behavior": "retryable_error",
+      "expected": {
+        "error_code": "MODULE_EXECUTE_ERROR",
+        "execution_state": "executed",
+        "executed": true,
+        "audit_status": "dropped_fail_open",
+        "retryable": false
+      }
+    },
+    {
+      "id": "audit_finalizes_before_on_error_hook",
+      "audit_policy": "fail_closed",
+      "intent_ack": true,
+      "outcome_ack": true,
+      "module_behavior": "retryable_error",
+      "expected": {
+        "audit_settled_before_on_error": true
+      }
+    },
+    {
+      "id": "credential_redacted_and_non_redeemable_correlation_id_used",
+      "audit_policy": "fail_closed",
+      "intent_ack": true,
+      "outcome_ack": true,
+      "module_behavior": "ok",
+      "with_approval_correlation": true,
+      "expected": {
+        "secret_in_audit": false,
+        "sensitive_redacted": true,
+        "has_correlation_id": true
+      }
+    }
+  ]
+}

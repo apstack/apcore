@@ -1,0 +1,76 @@
+{
+  "profile": "core",
+  "description": "Verify 0.35 pure-memory perception/ trio: bounded ErrorHistory eviction and fingerprint deduplication, zero-I/O UsageCollector windowed statistics, and ThresholdAlertMiddleware hysteresis callbacks without MetricsCollector, StorageBackend, or EventEmitter.",
+  "driver_contract": {
+    "notes": "Instantiate ErrorHistory, UsageCollector, and ThresholdAlertMiddleware directly from Core's perception module with zero external storage/exporter/metrics/event dependencies."
+  },
+  "test_cases": [
+    {
+      "id": "error_history_bounded_eviction_oldest_first",
+      "action": "error_history_evict",
+      "max_entries": 2,
+      "events": ["E1", "E2", "E3"],
+      "expected": {
+        "count": 2,
+        "evicted_oldest": true
+      }
+    },
+    {
+      "id": "error_history_fingerprint_dedup",
+      "action": "error_history_dedup",
+      "error_code": "ERR_CODE",
+      "module_id": "demo.mod",
+      "messages": [
+        "failed for id 550e8400-e29b-41d4-a716-446655440000",
+        "failed for id 123e4567-e89b-12d3-a456-426614174000"
+      ],
+      "expected": {
+        "unique_entries": 1,
+        "top_count": 2,
+        "fingerprint": "ad2e73334bca1297d6cd18f68f2435a34e7cd39ddd89a93e34d0a6945fbfcf34"
+      }
+    },
+    {
+      "id": "usage_collector_windowed_stats_pure_memory",
+      "action": "usage_stats",
+      "outcomes": ["ok", "ok", "error"],
+      "expected": {
+        "total_calls": 3,
+        "error_count": 1,
+        "error_rate_ge_0_3": true
+      }
+    },
+    {
+      "id": "threshold_alert_fires_on_error_rate_breach_via_callback",
+      "action": "alert_breach",
+      "error_rate_threshold": 0.5,
+      "min_calls": 2,
+      "outcomes": ["error", "error"],
+      "expected": {
+        "alerts_fired": 1,
+        "alert_metric": "error_rate"
+      }
+    },
+    {
+      "id": "threshold_alert_hysteresis_suppresses_repeated_alerts",
+      "action": "alert_hysteresis",
+      "error_rate_threshold": 0.5,
+      "clear_threshold": 0.25,
+      "min_calls": 2,
+      "outcomes": ["error", "error", "error", "error"],
+      "expected": {
+        "alerts_fired": 1
+      }
+    },
+    {
+      "id": "threshold_alert_recovers_and_refires",
+      "action": "alert_recover_and_refire",
+      "error_rate_threshold": 0.5,
+      "clear_threshold": 0.25,
+      "min_calls": 2,
+      "expected": {
+        "alerts_fired": 2
+      }
+    }
+  ]
+}

@@ -71,6 +71,63 @@ impl<F: Future> Future for TrackedExecution<F> {
 
 use crate::errors::{ErrorCode, ModuleError};
 
+/// Typed cancellation reason ordered by severity precedence (0.35 Core Contracts §2.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelReason {
+    CallerCancelled,
+    Timeout,
+    BudgetExceeded,
+    HostShutdown,
+    EmergencyStop,
+}
+
+impl CancelReason {
+    #[must_use]
+    pub const fn precedence(self) -> u8 {
+        match self {
+            Self::EmergencyStop => 5,
+            Self::HostShutdown => 4,
+            Self::BudgetExceeded => 3,
+            Self::Timeout => 2,
+            Self::CallerCancelled => 1,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EmergencyStop => "emergency_stop",
+            Self::HostShutdown => "host_shutdown",
+            Self::BudgetExceeded => "budget_exceeded",
+            Self::Timeout => "timeout",
+            Self::CallerCancelled => "caller_cancelled",
+        }
+    }
+
+    #[must_use]
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "emergency_stop" => Some(Self::EmergencyStop),
+            "host_shutdown" => Some(Self::HostShutdown),
+            "budget_exceeded" => Some(Self::BudgetExceeded),
+            "timeout" => Some(Self::Timeout),
+            "caller_cancelled" => Some(Self::CallerCancelled),
+            _ => None,
+        }
+    }
+}
+
+/// Deterministic error code selection when deadline expiration races cancellation.
+#[must_use]
+pub const fn deadline_race_error_code(reason: Option<CancelReason>) -> &'static str {
+    match reason {
+        Some(CancelReason::BudgetExceeded) => "CALL_BUDGET_EXCEEDED",
+        Some(CancelReason::Timeout) => "MODULE_TIMEOUT",
+        _ => "EXECUTION_CANCELLED",
+    }
+}
+
 /// Error raised when an execution is cancelled mid-flight.
 ///
 /// Mirrors `apcore-python.ExecutionCancelledError(ModuleError)` and
@@ -153,6 +210,7 @@ impl From<ExecutionCancelledError> for ModuleError {
 #[derive(Debug, Clone)]
 pub struct CancelToken {
     cancelled: Arc<AtomicBool>,
+    reason: Arc<Mutex<Option<CancelReason>>>,
     parent: Option<Arc<CancelToken>>,
     executions: Arc<ExecutionState>,
     parent_span: Option<SpanLink>,
@@ -164,6 +222,7 @@ impl CancelToken {
     pub fn new() -> Self {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
+            reason: Arc::new(Mutex::new(None)),
             parent: None,
             executions: Arc::new(ExecutionState::default()),
             parent_span: None,
@@ -246,6 +305,7 @@ impl CancelToken {
     pub fn child(&self) -> Self {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
+            reason: Arc::new(Mutex::new(None)),
             parent: Some(Arc::new(self.clone())),
             executions: Arc::new(ExecutionState::default()),
             parent_span: self
@@ -254,10 +314,56 @@ impl CancelToken {
         }
     }
 
-    /// Signal cancellation.
+    /// Alias for [`Self::child`] matching cross-SDK `derive()` naming.
+    #[must_use]
+    pub fn derive(&self) -> Self {
+        self.child()
+    }
+
+    /// Signal cancellation with the default `CallerCancelled` reason.
     pub fn cancel(&self) {
+        self.cancel_with_reason(CancelReason::CallerCancelled);
+    }
+
+    /// Signal cancellation with an explicit typed reason (escalates by severity precedence).
+    pub fn cancel_with_reason(&self, reason: CancelReason) {
+        {
+            let mut guard = self
+                .reason
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match *guard {
+                None => *guard = Some(reason),
+                Some(current) if reason.precedence() > current.precedence() => {
+                    *guard = Some(reason);
+                }
+                _ => {}
+            }
+        }
         self.cancelled.store(true, Ordering::SeqCst);
         self.executions.cancelled.notify_waiters();
+    }
+
+    /// Return the effective highest-precedence cancellation reason across this token and ancestors.
+    #[must_use]
+    pub fn reason(&self) -> Option<CancelReason> {
+        let mut best: Option<CancelReason> = None;
+        let mut current = Some(self);
+        while let Some(tok) = current {
+            let own = *tok
+                .reason
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(r) = own {
+                best = match best {
+                    None => Some(r),
+                    Some(prev) if r.precedence() > prev.precedence() => Some(r),
+                    Some(prev) => Some(prev),
+                };
+            }
+            current = tok.parent.as_deref();
+        }
+        best
     }
 
     /// Cancel the call directly admitted to a retiring registration.
@@ -506,6 +612,10 @@ impl CancelToken {
 
     /// Reset the cancellation flag.
     pub fn reset(&self) {
+        *self
+            .reason
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.cancelled.store(false, Ordering::SeqCst);
     }
 }

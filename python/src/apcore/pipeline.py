@@ -375,6 +375,9 @@ class GovernanceState:
     upstream gateway is invisible here by construction.
     """
 
+    governed_assembly: bool = False
+    """True when running in 0.35 Governed Assembly Mode; False for legacy pipeline mode."""
+
 
 class ExecutionStrategy:
     """An ordered sequence of steps that defines how a module is executed."""

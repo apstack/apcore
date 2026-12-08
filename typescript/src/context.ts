@@ -4,6 +4,7 @@
 
 import { uuidV4 as uuidv4 } from './utils/uuid.js';
 import { awaitContextOperation, type CancelToken } from './cancel.js';
+import type { Clock } from './clock.js';
 import { attachBudget, inheritBudget, recordBudgetCost, type CallBudget } from './call-budget.js';
 import { ContextBindingError, InvalidInputError } from './errors.js';
 import { copyObservationState, inheritObservationParent, setRemoteSpanParent } from './execution-lifetime.js';
@@ -39,6 +40,8 @@ export class Context<T = null> {
   readonly services: T;
   readonly cancelToken: CancelToken | null;
   readonly globalDeadline: number | null;
+  readonly idempotencyKey: string | null;
+  readonly clock: Clock | null;
   private _progressReporter: ProgressReporter | null = null;
   private _elicitationHandler: ElicitationHandler | null = null;
   private _logger: ContextLogger | null = null;
@@ -66,6 +69,8 @@ export class Context<T = null> {
     services: T = null as T,
     globalDeadline: number | null = null,
     redactedOutput: Record<string, unknown> | null = null,
+    idempotencyKey: string | null = null,
+    clock: Clock | null = null,
   ) {
     this.traceId = traceId;
     this.callerId = callerId;
@@ -81,6 +86,8 @@ export class Context<T = null> {
     this.services = services;
     this.cancelToken = cancelToken;
     this.globalDeadline = globalDeadline;
+    this.idempotencyKey = idempotencyKey;
+    this.clock = clock;
   }
 
   /**
@@ -285,9 +292,29 @@ export class Context<T = null> {
     return awaitContextOperation(start, this, moduleId, false);
   }
 
+  /** Derive a context carrying an opaque per-invocation idempotency key. */
+  withIdempotencyKey(idempotencyKey: string | null): Context<T> {
+    return this._derive({ idempotencyKey });
+  }
+
+  /** Derive a context carrying an injectable Clock instance. */
+  withClock(clock: Clock | null): Context<T> {
+    return this._derive({ clock });
+  }
+
   private _derive({
-    executor = this.executor, cancelToken = this.cancelToken, globalDeadline = this.globalDeadline,
-  }: { executor?: unknown; cancelToken?: CancelToken | null; globalDeadline?: number | null } = {}): Context<T> {
+    executor = this.executor,
+    cancelToken = this.cancelToken,
+    globalDeadline = this.globalDeadline,
+    idempotencyKey = this.idempotencyKey,
+    clock = this.clock,
+  }: {
+    executor?: unknown;
+    cancelToken?: CancelToken | null;
+    globalDeadline?: number | null;
+    idempotencyKey?: string | null;
+    clock?: Clock | null;
+  } = {}): Context<T> {
     const bound = new Context<T>(
       this.traceId,
       this.callerId,
@@ -300,6 +327,8 @@ export class Context<T = null> {
       this.services,
       globalDeadline,
       this.redactedOutput,
+      idempotencyKey,
+      clock,
     );
     this._inheritCapabilities(bound);
     inheritBudget(this, bound, true);
@@ -498,6 +527,9 @@ export class Context<T = null> {
       cancelToken,
       this.services,
       this.globalDeadline,
+      null,
+      null,
+      this.clock,
     );
     this._inheritCapabilities(child);
     inheritBudget(this, child, false);

@@ -21,6 +21,7 @@ from apcore.trace_context import _valid_inbound_parent_id
 if TYPE_CHECKING:
     from contextlib import AsyncExitStack
 
+    from apcore.clock import Clock
     from apcore.trace_context import TraceParent
 
 
@@ -377,6 +378,8 @@ class Context(Generic[T]):
     services: T = None  # type: ignore[assignment]
     cancel_token: CancelToken | None = None
     global_deadline: float | None = field(default=None, repr=False)
+    idempotency_key: str | None = None
+    clock: Clock | None = field(default=None, repr=False)
     # PROTOCOL_SPEC §6.1.8. Set by pipeline Step 3 (module lookup) and read by
     # the ACL check at Step 4; None outside a pipeline run, which makes the
     # `arguments` condition unevaluable rather than vacuously true (§6.1.1).
@@ -401,6 +404,9 @@ class Context(Generic[T]):
         data: dict[str, Any] | None = None,
         services: T = None,  # type: ignore[assignment]
         global_deadline: float | None = None,
+        *,
+        idempotency_key: str | None = None,
+        clock: Clock | None = None,
     ) -> Context[T]:
         """Create a new top-level Context with a generated trace_id.
 
@@ -459,6 +465,8 @@ class Context(Generic[T]):
             services=services,  # type: ignore[arg-type]
             cancel_token=cancel_token,
             global_deadline=global_deadline,
+            idempotency_key=idempotency_key,
+            clock=clock,
         )
         if (
             trace_parent is not None
@@ -611,12 +619,12 @@ class Context(Generic[T]):
             cancel_token=None,
         )
 
-    def child(self, target_module_id: str) -> Context[T]:
+    def child(self, target_module_id: str, *, idempotency_key: str | None = None) -> Context[T]:
         """Create a child Context for calling a target module.
 
         The caller's ``data`` dictionary stays shared. A child carries its
         parent's current span explicitly, while each invocation owns its
-        middleware timing and span data.
+        middleware timing, span data, and per-invocation idempotency key.
         """
         child = Context(
             trace_id=self.trace_id,
@@ -628,6 +636,8 @@ class Context(Generic[T]):
             services=self.services,
             cancel_token=self.cancel_token,
             global_deadline=self.global_deadline,
+            idempotency_key=idempotency_key,
+            clock=self.clock,
         )
         child._invocation_data = {}
         child._local_parent_span = _current_trace_span(self, include_parent=True)

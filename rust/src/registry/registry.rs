@@ -1049,6 +1049,121 @@ pub struct Registry {
     /// failure, mirroring apcore-python `_event_emitter` /
     /// apcore-typescript `_eventEmitter`.
     event_emitter: Arc<RwLock<Option<Arc<EventEmitter>>>>,
+    /// Namespace identifier used for 9-field approval bindings.
+    #[allow(clippy::struct_field_names)]
+    registry_namespace: String,
+    /// 0.35 slot-qualified generation / reload / enable-disable state.
+    slot_state: Arc<ParkingLotMutex<SlotReloadState>>,
+}
+
+/// Slot-qualified immutable registration handle (0.35 Core Contracts §2.3).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct GenerationHandle {
+    pub module_id: String,
+    pub version_slot: String,
+    pub generation: u64,
+}
+
+/// Exclusive reload ownership token for a single `(module_id, version_slot)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotReloadReservation {
+    pub handle: GenerationHandle,
+    pub reservation_id: String,
+}
+
+#[derive(Debug, Default)]
+struct SlotReloadState {
+    generations: HashMap<(String, String), u64>,
+    disabled: HashSet<(String, String)>,
+    reservations: HashMap<(String, String), SlotReloadReservation>,
+    closed_admissions: HashSet<(String, String)>,
+    leases: HashMap<GenerationHandle, usize>,
+    next_lease_id: u64,
+    tokens: HashMap<GenerationHandle, HashMap<u64, crate::cancel::CancelToken>>,
+    commit_tokens: HashMap<GenerationHandle, HashMap<u64, crate::cancel::CancelToken>>,
+    drain_notifiers: HashMap<GenerationHandle, Arc<tokio::sync::Notify>>,
+}
+
+/// RAII guard for an in-flight Step 8 admission commit (NOT an execution lease).
+/// Guarantees `active_leases(handle)` stays 0 during approval consumption while
+/// allowing `cancel_generation` to cancel a stalled consumption.
+pub(crate) struct AdmissionCommitGuard {
+    handle: GenerationHandle,
+    state: Arc<ParkingLotMutex<SlotReloadState>>,
+    commit_id: u64,
+    has_token: bool,
+}
+
+impl Drop for AdmissionCommitGuard {
+    fn drop(&mut self) {
+        if self.has_token {
+            let mut st = self.state.lock();
+            if let Some(tokens) = st.commit_tokens.get_mut(&self.handle) {
+                tokens.remove(&self.commit_id);
+                if tokens.is_empty() {
+                    st.commit_tokens.remove(&self.handle);
+                }
+            }
+        }
+    }
+}
+
+/// RAII execution lease pinned to a specific [`GenerationHandle`].
+pub struct GenerationLease {
+    handle: GenerationHandle,
+    state: Arc<ParkingLotMutex<SlotReloadState>>,
+    lease_id: u64,
+    has_token: bool,
+    module_refs: Option<(Arc<ModuleReferences>, Option<u64>)>,
+}
+
+impl std::fmt::Debug for GenerationLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GenerationLease")
+            .field("handle", &self.handle)
+            .field("lease_id", &self.lease_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GenerationLease {
+    #[must_use]
+    pub fn handle(&self) -> &GenerationHandle {
+        &self.handle
+    }
+}
+
+impl Drop for GenerationLease {
+    fn drop(&mut self) {
+        {
+            let mut st = self.state.lock();
+            if self.has_token {
+                if let Some(tokens) = st.tokens.get_mut(&self.handle) {
+                    tokens.remove(&self.lease_id);
+                    if tokens.is_empty() {
+                        st.tokens.remove(&self.handle);
+                    }
+                }
+            }
+            let next = st
+                .leases
+                .get(&self.handle)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(1);
+            if next == 0 {
+                st.leases.remove(&self.handle);
+                if let Some(notify) = st.drain_notifiers.remove(&self.handle) {
+                    notify.notify_waiters();
+                }
+            } else {
+                st.leases.insert(self.handle.clone(), next);
+            }
+        }
+        if let Some((refs, exec_id)) = self.module_refs.take() {
+            refs.release(exec_id);
+        }
+    }
 }
 
 impl std::fmt::Debug for Registry {
@@ -1108,7 +1223,22 @@ impl Registry {
             in_flight: LoadingRegistrations::default(),
             load_failed_callbacks: RwLock::new(Vec::new()),
             event_emitter: Arc::new(RwLock::new(None)),
+            registry_namespace: format!("reg-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+            slot_state: Arc::new(ParkingLotMutex::new(SlotReloadState::default())),
         }
+    }
+
+    /// Return this registry's namespace identifier used in 9-field approval bindings.
+    #[must_use]
+    pub fn registry_namespace(&self) -> &str {
+        &self.registry_namespace
+    }
+
+    /// Override the registry namespace identifier.
+    #[must_use]
+    pub fn with_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.registry_namespace = namespace.into();
+        self
     }
 
     fn closed_error() -> ModuleError {
@@ -1501,6 +1631,7 @@ impl Registry {
                     descriptor: current_descriptor,
                 }]
             });
+            let published_version = version.clone();
             entries.push(VersionEntry {
                 version,
                 module: Arc::clone(module),
@@ -1520,6 +1651,7 @@ impl Registry {
                 );
                 core.publish_active_module(name, latest_module, latest_descriptor);
             }
+            self.bump_slot_generation(name, &published_version);
         }
 
         drop(reservation);
@@ -1551,7 +1683,15 @@ impl Registry {
             let mut core = self.core.write();
             // A coordinated drain owns the registration until its cleanup
             // begins. Another removal must not steal it before its snapshot.
-            if core.closed || core.draining.contains(name) || core.reload_owners.contains_key(name)
+            if core.closed
+                || core.draining.contains(name)
+                || core.reload_owners.contains_key(name)
+                || self
+                    .slot_state
+                    .lock()
+                    .reservations
+                    .keys()
+                    .any(|(m, _)| m == name)
             {
                 return Ok(false);
             }
@@ -1559,6 +1699,7 @@ impl Registry {
             let Some(registration) = core.remove_module(name) else {
                 return Ok(false);
             };
+            self.bump_all_slot_generations(name);
             references.state.lock().removal = Some(PendingRemoval {
                 core: Arc::downgrade(&self.core),
                 name: name.to_string(),
@@ -2142,7 +2283,9 @@ impl Registry {
                         core.schema_cache.insert(name.to_string(), schema);
                         core.lowercase_map
                             .insert(name.to_lowercase(), name.to_string());
+                        let published_version = descriptor.version.clone();
                         core.publish_active_module(name, Arc::clone(&module_arc), descriptor);
+                        self.bump_slot_generation(name, &published_version);
                         true
                     }
                 };
@@ -2396,6 +2539,31 @@ impl Registry {
         else {
             return Ok(false);
         };
+        if !clean
+            && self
+                .slot_state
+                .lock()
+                .leases
+                .keys()
+                .any(|h| h.module_id == name)
+        {
+            // Live governed generation leases are still executing; defer on_unload
+            // until the last GenerationLease drops instead of force-unloading mid-call.
+            let callbacks = self.snapshot_callbacks("unregister");
+            let event = self.ephemeral_event("apcore.registry.module_unregistered", name, None);
+            let references = Arc::clone(&completion.references);
+            references.state.lock().removal = Some(PendingRemoval {
+                core: Arc::downgrade(&self.core),
+                name: name.to_string(),
+                registration: removed,
+                callbacks,
+                event,
+            });
+            // Keep pending_removals tracking active until PendingRemoval finishes on last lease drop.
+            std::mem::forget(completion);
+            references.finish_removal(false);
+            return Ok(false);
+        }
         self.finish_detached_removal(removed, completion, false, &clock)
             .await?;
         Ok(clean)
@@ -2492,6 +2660,12 @@ impl Registry {
             if core.closed
                 || !core.modules.contains_key(name)
                 || core.reload_owners.contains_key(name)
+                || self
+                    .slot_state
+                    .lock()
+                    .reservations
+                    .keys()
+                    .any(|(m, _)| m == name)
             {
                 return None;
             }
@@ -2519,6 +2693,7 @@ impl Registry {
             );
         }
         let (removed, completion) = guard.detach()?;
+        self.bump_all_slot_generations(name);
         Some((removed, clean, completion))
     }
 
@@ -2808,34 +2983,20 @@ impl Registry {
         }))
     }
 
-    /// Mark a module as disabled in its descriptor.
+    /// Mark a module as disabled in its descriptor and bump its slot generation.
     ///
     /// Disabled modules remain registered but callers should check `is_enabled()`
     /// before dispatching. Returns an error if the module is not found.
     pub fn disable(&self, name: &str) -> Result<(), ModuleError> {
-        let mut core = self.core.write();
-        let descriptor = core.descriptors.get_mut(name).ok_or_else(|| {
-            ModuleError::new(
-                crate::errors::ErrorCode::ModuleNotFound,
-                format!("Module '{name}' not found"),
-            )
-        })?;
-        descriptor.enabled = false;
+        let _ = self.disable_slot(name, None)?;
         Ok(())
     }
 
-    /// Mark a module as enabled in its descriptor.
+    /// Mark a module as enabled in its descriptor and bump its slot generation.
     ///
     /// Returns an error if the module is not found.
     pub fn enable(&self, name: &str) -> Result<(), ModuleError> {
-        let mut core = self.core.write();
-        let descriptor = core.descriptors.get_mut(name).ok_or_else(|| {
-            ModuleError::new(
-                crate::errors::ErrorCode::ModuleNotFound,
-                format!("Module '{name}' not found"),
-            )
-        })?;
-        descriptor.enabled = true;
+        let _ = self.enable_slot(name, None)?;
         Ok(())
     }
 
@@ -2844,6 +3005,591 @@ impl Registry {
     /// Returns `None` if the module is not registered.
     pub fn is_enabled(&self, name: &str) -> Option<bool> {
         self.core.read().descriptors.get(name).map(|d| d.enabled)
+    }
+
+    // ----- 0.35 Slot-Qualified Generation & Reload Primitives -----
+
+    fn resolve_slot_locked(
+        core: &RegistryCore,
+        module_id: &str,
+        version_slot: Option<&str>,
+    ) -> Result<(String, String), ModuleError> {
+        let desc = core.descriptors.get(module_id).ok_or_else(|| {
+            ModuleError::new(
+                crate::errors::ErrorCode::ModuleNotFound,
+                format!("Module '{module_id}' not found"),
+            )
+        })?;
+        match version_slot {
+            Some(slot) => {
+                if let Some(entries) = core.versions.get(module_id) {
+                    if entries.iter().any(|e| e.version == slot) {
+                        return Ok((module_id.to_string(), slot.to_string()));
+                    }
+                }
+                if desc.version == slot {
+                    return Ok((module_id.to_string(), slot.to_string()));
+                }
+                Err(ModuleError::new(
+                    crate::errors::ErrorCode::ModuleNotFound,
+                    format!("Module '{module_id}' version slot '{slot}' not found"),
+                ))
+            }
+            None => Ok((module_id.to_string(), desc.version.clone())),
+        }
+    }
+
+    /// Return the module registered for `(module_id, version_slot)`.
+    #[must_use]
+    pub fn get_slot_module(
+        &self,
+        module_id: &str,
+        version_slot: Option<&str>,
+    ) -> Option<Arc<dyn Module>> {
+        let core = self.core.read();
+        if let Some(slot) = version_slot {
+            if let Some(entries) = core.versions.get(module_id) {
+                if let Some(found) = entries.iter().find(|e| e.version == slot) {
+                    return Some(found.module.clone());
+                }
+            }
+        }
+        core.modules.get(module_id).cloned()
+    }
+
+    /// Return the current slot-qualified [`GenerationHandle`].
+    pub fn current_generation_handle(
+        &self,
+        module_id: &str,
+        version_slot: Option<&str>,
+    ) -> Result<GenerationHandle, ModuleError> {
+        let core = self.core.read();
+        let key = Self::resolve_slot_locked(&core, module_id, version_slot)?;
+        drop(core);
+        let mut st = self.slot_state.lock();
+        let gen = *st.generations.entry(key.clone()).or_insert(1);
+        Ok(GenerationHandle {
+            module_id: key.0,
+            version_slot: key.1,
+            generation: gen,
+        })
+    }
+
+    /// Return whether the given `(module_id, version_slot)` is enabled.
+    pub fn is_slot_enabled(
+        &self,
+        module_id: &str,
+        version_slot: Option<&str>,
+    ) -> Result<bool, ModuleError> {
+        let core = self.core.read();
+        let key = Self::resolve_slot_locked(&core, module_id, version_slot)?;
+        let desc_enabled = core.descriptors.get(&key.0).is_none_or(|d| d.enabled);
+        let is_default_slot = core
+            .descriptors
+            .get(&key.0)
+            .is_some_and(|d| d.version == key.1);
+        drop(core);
+        let st = self.slot_state.lock();
+        if st.disabled.contains(&key) {
+            return Ok(false);
+        }
+        Ok(if is_default_slot { desc_enabled } else { true })
+    }
+
+    /// Disable `(module_id, version_slot)` and monotonically increment its generation.
+    pub fn disable_slot(
+        &self,
+        module_id: &str,
+        version_slot: Option<&str>,
+    ) -> Result<GenerationHandle, ModuleError> {
+        let mut core = self.core.write();
+        let key = Self::resolve_slot_locked(&core, module_id, version_slot)?;
+        if let Some(desc) = core.descriptors.get_mut(&key.0) {
+            if desc.version == key.1 {
+                desc.enabled = false;
+            }
+        }
+        drop(core);
+        let mut st = self.slot_state.lock();
+        st.disabled.insert(key.clone());
+        let next = *st.generations.entry(key.clone()).or_insert(1) + 1;
+        st.generations.insert(key.clone(), next);
+        Ok(GenerationHandle {
+            module_id: key.0,
+            version_slot: key.1,
+            generation: next,
+        })
+    }
+
+    /// Enable `(module_id, version_slot)` and monotonically increment its generation.
+    pub fn enable_slot(
+        &self,
+        module_id: &str,
+        version_slot: Option<&str>,
+    ) -> Result<GenerationHandle, ModuleError> {
+        let mut core = self.core.write();
+        let key = Self::resolve_slot_locked(&core, module_id, version_slot)?;
+        if let Some(desc) = core.descriptors.get_mut(&key.0) {
+            if desc.version == key.1 {
+                desc.enabled = true;
+            }
+        }
+        drop(core);
+        let mut st = self.slot_state.lock();
+        st.disabled.remove(&key);
+        let next = *st.generations.entry(key.clone()).or_insert(1) + 1;
+        st.generations.insert(key.clone(), next);
+        Ok(GenerationHandle {
+            module_id: key.0,
+            version_slot: key.1,
+            generation: next,
+        })
+    }
+
+    /// Acquire exclusive reload ownership for `(module_id, version_slot)`.
+    pub fn begin_reload(
+        &self,
+        module_id: &str,
+        version_slot: Option<&str>,
+    ) -> Result<SlotReloadReservation, ModuleError> {
+        let core = self.core.read();
+        let key = Self::resolve_slot_locked(&core, module_id, version_slot)?;
+        drop(core);
+        let mut st = self.slot_state.lock();
+        if st.reservations.contains_key(&key) {
+            return Err(ModuleError::new(
+                crate::errors::ErrorCode::ModuleReloadConflict,
+                format!(
+                    "Reload already in progress for '{}' slot '{}'",
+                    key.0, key.1
+                ),
+            ));
+        }
+        let gen = *st.generations.entry(key.clone()).or_insert(1);
+        let handle = GenerationHandle {
+            module_id: key.0.clone(),
+            version_slot: key.1.clone(),
+            generation: gen,
+        };
+        let reservation = SlotReloadReservation {
+            handle,
+            reservation_id: format!("rld-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+        };
+        st.reservations.insert(key, reservation.clone());
+        Ok(reservation)
+    }
+
+    /// Stop new admissions to `handle`'s slot while keeping active leases intact.
+    pub fn close_admissions(&self, handle: &GenerationHandle) -> Result<(), ModuleError> {
+        let key = (handle.module_id.clone(), handle.version_slot.clone());
+        let mut st = self.slot_state.lock();
+        let cur = *st.generations.get(&key).unwrap_or(&1);
+        if cur != handle.generation {
+            return Err(ModuleError::new(
+                crate::errors::ErrorCode::ModuleReloadConflict,
+                format!("Stale GenerationHandle for '{}'", handle.module_id),
+            ));
+        }
+        st.closed_admissions.insert(key);
+        Ok(())
+    }
+
+    /// Return whether new admissions are open for `handle`.
+    #[must_use]
+    pub fn admissions_open(&self, handle: &GenerationHandle) -> bool {
+        let key = (handle.module_id.clone(), handle.version_slot.clone());
+        let st = self.slot_state.lock();
+        !st.closed_admissions.contains(&key)
+            && *st.generations.get(&key).unwrap_or(&1) == handle.generation
+    }
+
+    /// Return the count of active in-flight leases pinned to `handle`.
+    #[must_use]
+    pub fn active_leases(&self, handle: &GenerationHandle) -> usize {
+        self.slot_state
+            .lock()
+            .leases
+            .get(handle)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn bump_slot_generation(&self, module_id: &str, version_slot: &str) {
+        let mut st = self.slot_state.lock();
+        let key = (module_id.to_string(), version_slot.to_string());
+        let next = st.generations.get(&key).copied().unwrap_or(0) + 1;
+        st.generations.insert(key, next);
+    }
+
+    fn bump_all_slot_generations(&self, module_id: &str) {
+        let mut st = self.slot_state.lock();
+        let keys: Vec<(String, String)> = st
+            .generations
+            .keys()
+            .filter(|(m, _)| m == module_id)
+            .cloned()
+            .collect();
+        for key in keys {
+            let next = st.generations.get(&key).copied().unwrap_or(0) + 1;
+            st.generations.insert(key, next);
+        }
+    }
+
+    /// Atomically resolve `(module, descriptor, handle)` for a single slot under lock.
+    pub fn resolve_slot_snapshot(
+        &self,
+        module_id: &str,
+        version_slot: Option<&str>,
+    ) -> Result<(Arc<dyn Module>, ModuleDescriptor, GenerationHandle), ModuleError> {
+        let core = self.core.read();
+        let key = Self::resolve_slot_locked(&core, module_id, version_slot)?;
+        let (module, descriptor) = if let Some(entries) = core.versions.get(&key.0) {
+            if let Some(entry) = entries.iter().find(|e| e.version == key.1) {
+                (Arc::clone(&entry.module), entry.descriptor.clone())
+            } else {
+                let m = core
+                    .modules
+                    .get(&key.0)
+                    .cloned()
+                    .ok_or_else(|| ModuleError::module_not_found(module_id))?;
+                let d = core
+                    .descriptors
+                    .get(&key.0)
+                    .cloned()
+                    .ok_or_else(|| ModuleError::module_not_found(module_id))?;
+                (m, d)
+            }
+        } else {
+            let m = core
+                .modules
+                .get(&key.0)
+                .cloned()
+                .ok_or_else(|| ModuleError::module_not_found(module_id))?;
+            let d = core
+                .descriptors
+                .get(&key.0)
+                .cloned()
+                .ok_or_else(|| ModuleError::module_not_found(module_id))?;
+            (m, d)
+        };
+        let mut st = self.slot_state.lock();
+        let gen = *st.generations.entry(key.clone()).or_insert(1);
+        let handle = GenerationHandle {
+            module_id: key.0,
+            version_slot: key.1,
+            generation: gen,
+        };
+        Ok((module, descriptor, handle))
+    }
+
+    /// Register an in-flight Step 8 admission commit WITHOUT incrementing `active_leases(handle)`.
+    pub(crate) fn begin_admission_commit(
+        &self,
+        handle: &GenerationHandle,
+        cancel_token: Option<crate::cancel::CancelToken>,
+    ) -> Result<AdmissionCommitGuard, ModuleError> {
+        let key = (handle.module_id.clone(), handle.version_slot.clone());
+        let core = self.core.read();
+        if core.closed
+            || core.draining.contains(&handle.module_id)
+            || core.unavailable.contains(&handle.module_id)
+            || !core.modules.contains_key(&handle.module_id)
+        {
+            return Err(ModuleError::new(
+                crate::errors::ErrorCode::ModuleReloadConflict,
+                format!(
+                    "Module '{}' is closing, draining, or not registered",
+                    handle.module_id
+                ),
+            ));
+        }
+        let mut st = self.slot_state.lock();
+        if st.closed_admissions.contains(&key)
+            || st.disabled.contains(&key)
+            || *st.generations.get(&key).unwrap_or(&1) != handle.generation
+        {
+            return Err(ModuleError::new(
+                crate::errors::ErrorCode::ModuleReloadConflict,
+                format!(
+                    "Admissions closed or generation stale for '{}'",
+                    handle.module_id
+                ),
+            ));
+        }
+        st.next_lease_id = st.next_lease_id.wrapping_add(1);
+        let commit_id = st.next_lease_id;
+        let has_token = if let Some(tok) = cancel_token {
+            st.commit_tokens
+                .entry(handle.clone())
+                .or_default()
+                .insert(commit_id, tok);
+            true
+        } else {
+            false
+        };
+        Ok(AdmissionCommitGuard {
+            handle: handle.clone(),
+            state: self.slot_state.clone(),
+            commit_id,
+            has_token,
+        })
+    }
+
+    /// Acquire a slot-qualified RAII lease pinned to `handle`, integrated with registry lifecycle ref-counting.
+    pub fn acquire_generation_lease(
+        &self,
+        handle: &GenerationHandle,
+        cancel_token: Option<crate::cancel::CancelToken>,
+    ) -> Result<GenerationLease, ModuleError> {
+        let key = (handle.module_id.clone(), handle.version_slot.clone());
+        let mut core = self.core.write();
+        if core.closed
+            || core.draining.contains(&handle.module_id)
+            || core.unavailable.contains(&handle.module_id)
+            || !core.modules.contains_key(&handle.module_id)
+        {
+            return Err(ModuleError::new(
+                crate::errors::ErrorCode::ModuleReloadConflict,
+                format!(
+                    "Module '{}' is closing, draining, or not registered",
+                    handle.module_id
+                ),
+            ));
+        }
+        let mut st = self.slot_state.lock();
+        if st.closed_admissions.contains(&key)
+            || st.disabled.contains(&key)
+            || *st.generations.get(&key).unwrap_or(&1) != handle.generation
+        {
+            return Err(ModuleError::new(
+                crate::errors::ErrorCode::ModuleReloadConflict,
+                format!(
+                    "Admissions closed or generation stale for '{}'",
+                    handle.module_id
+                ),
+            ));
+        }
+        st.next_lease_id = st.next_lease_id.wrapping_add(1);
+        let lease_id = st.next_lease_id;
+        *st.leases.entry(handle.clone()).or_insert(0) += 1;
+        let has_token = if let Some(tok) = cancel_token.clone() {
+            st.tokens
+                .entry(handle.clone())
+                .or_default()
+                .insert(lease_id, tok);
+            true
+        } else {
+            false
+        };
+        let references = Arc::clone(core.ref_counts.entry(handle.module_id.clone()).or_default());
+        let exec_id = cancel_token.as_ref().map(|_| lease_id | (1u64 << 63));
+        {
+            let mut ref_state = references.state.lock();
+            ref_state.count += 1;
+            if let (Some(id), Some(tok)) = (exec_id, cancel_token) {
+                ref_state.execution_tokens.insert(id, tok);
+            }
+        }
+        Ok(GenerationLease {
+            handle: handle.clone(),
+            state: self.slot_state.clone(),
+            lease_id,
+            has_token,
+            module_refs: Some((references, exec_id)),
+        })
+    }
+
+    /// Wait until `active_leases(handle) == 0` or `timeout_ms` elapses (uses injected Clock timer).
+    pub async fn wait_for_drain(
+        &self,
+        handle: &GenerationHandle,
+        timeout_ms: Option<i64>,
+        clock: Option<Arc<dyn crate::clock::Clock>>,
+    ) -> bool {
+        let clk: Arc<dyn crate::clock::Clock> =
+            clock.unwrap_or_else(|| Arc::new(crate::clock::SystemClock::new()));
+        let deadline = timeout_ms.map(|ms| clk.monotonic_ms() + ms);
+        loop {
+            let notify = {
+                let mut st = self.slot_state.lock();
+                if st.leases.get(handle).copied().unwrap_or(0) == 0 {
+                    return true;
+                }
+                st.drain_notifiers
+                    .entry(handle.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+                    .clone()
+            };
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.active_leases(handle) == 0 {
+                return true;
+            }
+            if let Some(dl) = deadline {
+                if clk.monotonic_ms() >= dl {
+                    return self.active_leases(handle) == 0;
+                }
+                tokio::select! {
+                    biased;
+                    () = notified => {}
+                    () = clk.sleep_until_ms(dl) => {
+                        return self.active_leases(handle) == 0;
+                    }
+                }
+            } else {
+                notified.await;
+            }
+        }
+    }
+
+    /// Cancel all in-flight invocation and admission-commit tokens pinned to `handle`.
+    pub fn cancel_generation(
+        &self,
+        handle: &GenerationHandle,
+        reason: crate::cancel::CancelReason,
+    ) -> usize {
+        let (tokens, commit_tokens): (Vec<_>, Vec<_>) = {
+            let st = self.slot_state.lock();
+            let lease_toks = st
+                .tokens
+                .get(handle)
+                .map(|m| m.values().cloned().collect())
+                .unwrap_or_default();
+            let c_toks = st
+                .commit_tokens
+                .get(handle)
+                .map(|m| m.values().cloned().collect())
+                .unwrap_or_default();
+            (lease_toks, c_toks)
+        };
+        let count = tokens.len();
+        for tok in tokens {
+            tok.cancel_with_reason(reason);
+        }
+        for tok in commit_tokens {
+            tok.cancel_with_reason(reason);
+        }
+        count
+    }
+
+    /// Validate candidate module and atomically publish `new_module` + updated descriptor BEFORE reopening admissions.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn commit_replace(
+        &self,
+        reservation: SlotReloadReservation,
+        new_module: Arc<dyn Module>,
+    ) -> Result<GenerationHandle, ModuleError> {
+        let input_schema = new_module.input_schema();
+        let output_schema = new_module.output_schema();
+        if !input_schema.is_object() || !output_schema.is_object() {
+            return Err(ModuleError::invalid_input(format!(
+                "Replacement module for '{}' must declare JSON object input_schema and output_schema",
+                reservation.handle.module_id
+            )));
+        }
+        if let Err(err) = crate::schema::validator::build_validator(&input_schema) {
+            return Err(ModuleError::invalid_input(format!(
+                "Invalid replacement input_schema for '{}': {err}",
+                reservation.handle.module_id
+            )));
+        }
+        if let Err(err) = crate::schema::validator::build_validator(&output_schema) {
+            return Err(ModuleError::invalid_input(format!(
+                "Invalid replacement output_schema for '{}': {err}",
+                reservation.handle.module_id
+            )));
+        }
+        let key = (
+            reservation.handle.module_id.clone(),
+            reservation.handle.version_slot.clone(),
+        );
+        let mut core = self.core.write();
+        let mut st = self.slot_state.lock();
+        let active = st.reservations.get(&key);
+        if active.is_none_or(|r| r.reservation_id != reservation.reservation_id) {
+            return Err(ModuleError::new(
+                crate::errors::ErrorCode::ModuleReloadConflict,
+                format!(
+                    "Reservation '{}' no longer owns '{}' slot '{}'",
+                    reservation.reservation_id, key.0, key.1
+                ),
+            ));
+        }
+        let cur = *st.generations.get(&key).unwrap_or(&1);
+        if cur != reservation.handle.generation {
+            return Err(ModuleError::new(
+                crate::errors::ErrorCode::ModuleReloadConflict,
+                format!(
+                    "Generation mismatch for '{}' slot '{}': expected {}, got {cur}",
+                    key.0, key.1, reservation.handle.generation
+                ),
+            ));
+        }
+
+        let mut new_descriptor = Self::descriptor_from_module(&key.0, new_module.as_ref());
+        new_descriptor.version.clone_from(&key.1);
+        let existing_disabled = core
+            .descriptors
+            .get(&key.0)
+            .is_some_and(|d| d.version == key.1 && !d.enabled)
+            || core.versions.get(&key.0).is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|e| e.version == key.1 && !e.descriptor.enabled)
+            });
+        let slot_disabled = st.disabled.contains(&key) || existing_disabled;
+        new_descriptor.enabled = !slot_disabled;
+
+        if let Some(entries) = core.versions.get_mut(&key.0) {
+            if let Some(entry) = entries.iter_mut().find(|e| e.version == key.1) {
+                entry.module = Arc::clone(&new_module);
+                entry.descriptor = new_descriptor.clone();
+            }
+        }
+        if core
+            .descriptors
+            .get(&key.0)
+            .is_some_and(|d| d.version == key.1)
+        {
+            core.schema_cache.insert(
+                key.0.clone(),
+                serde_json::json!({
+                    "input": new_descriptor.input_schema,
+                    "output": new_descriptor.output_schema,
+                }),
+            );
+            core.publish_active_module(&key.0, new_module, new_descriptor);
+        }
+
+        let next = cur + 1;
+        st.generations.insert(key.clone(), next);
+        st.reservations.remove(&key);
+        st.closed_admissions.remove(&key);
+
+        Ok(GenerationHandle {
+            module_id: key.0,
+            version_slot: key.1,
+            generation: next,
+        })
+    }
+
+    /// Abort reload, release reservation, and re-open admissions on the original generation.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn abort_reload(&self, reservation: SlotReloadReservation) {
+        let key = (
+            reservation.handle.module_id.clone(),
+            reservation.handle.version_slot.clone(),
+        );
+        let mut st = self.slot_state.lock();
+        if st
+            .reservations
+            .get(&key)
+            .is_some_and(|r| r.reservation_id == reservation.reservation_id)
+        {
+            st.reservations.remove(&key);
+            st.closed_admissions.remove(&key);
+        }
     }
 }
 

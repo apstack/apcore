@@ -29,6 +29,8 @@ __all__ = [
     "ApprovalDeniedError",
     "ApprovalTimeoutError",
     "ApprovalPendingError",
+    "AuditReservationError",
+    "AuditPostCommitError",
     "PolicyDeniedError",
     "PolicyEvaluationError",
     "ModuleNotFoundError",
@@ -339,10 +341,10 @@ class PolicyDeniedError(ModuleError):
 class PolicyEvaluationError(ModuleError):
     """The configured policy could not safely evaluate the invocation."""
 
-    def __init__(self) -> None:
+    def __init__(self, message: str | None = None) -> None:
         super().__init__(
             code="POLICY_EVALUATION_ERROR",
-            message="Policy evaluation failed",
+            message=message or "Policy evaluation failed",
             retryable=True,
             user_fixable=False,
         )
@@ -1204,14 +1206,14 @@ class ReloadFailedError(ModuleError):
 
 
 class ModuleReloadConflictError(ModuleError):
-    """Raised when both module_id and path_filter are provided to reload_module."""
+    """Raised when reload ownership or selector arguments conflict."""
 
     _default_retryable: bool | None = False
 
-    def __init__(self, **kwargs: Any) -> None:
+    def __init__(self, message: str | None = None, **kwargs: Any) -> None:
         super().__init__(
             code="MODULE_RELOAD_CONFLICT",
-            message="'module_id' and 'path_filter' are mutually exclusive",
+            message=message or "'module_id' and 'path_filter' are mutually exclusive",
             **kwargs,
         )
 
@@ -1563,6 +1565,8 @@ class ErrorCodes:
     # `TraceContext.inject()` that is not `^[0-9a-f]{16}$`. Cross-language:
     # TypeScript `code = 'INVALID_PARENT_ID'`, Rust `ErrorCode::InvalidParentId`.
     INVALID_PARENT_ID = "INVALID_PARENT_ID"
+    AUDIT_RESERVATION_FAILED = "AUDIT_RESERVATION_FAILED"
+    AUDIT_POST_COMMIT_FAILED = "AUDIT_POST_COMMIT_FAILED"
 
     # Note: this class is intentionally NOT instantiated. All callers access the
     # constants as class attributes (`ErrorCodes.MODULE_NOT_FOUND`). A previous
@@ -1738,5 +1742,61 @@ class ErrorCodeCollisionError(ModuleError):
                 "module_id": module_id,
                 "conflict_source": conflict_source,
             },
+            **kwargs,
+        )
+
+
+class AuditReservationError(ModuleError):
+    """Raised when mandatory fail-closed pre-dispatch audit reservation fails."""
+
+    _default_retryable: bool | None = False
+
+    def __init__(
+        self,
+        message: str = "Pre-dispatch audit reservation failed",
+        *,
+        details: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "execution_state": "not_executed",
+            "executed": False,
+            "audit_status": "reservation_failed",
+        }
+        if details:
+            payload.update(details)
+        kwargs.setdefault("user_fixable", False)
+        super().__init__(
+            code="AUDIT_RESERVATION_FAILED",
+            message=message,
+            details=payload,
+            retryable=False,
+            **kwargs,
+        )
+
+
+class AuditPostCommitError(ModuleError):
+    """Raised when fail-closed post-dispatch outcome audit fails after Step 9 entry."""
+
+    _default_retryable: bool | None = False
+
+    def __init__(
+        self,
+        message: str = "Post-dispatch audit outcome recording failed",
+        *,
+        details: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        payload: dict[str, Any] = dict(details or {})
+        payload.setdefault("audit_status", "post_commit_failed")
+        payload["retryable"] = False
+        # Effective top-level retryable MUST always be False on post-commit audit failure.
+        kwargs.pop("retryable", None)
+        kwargs.setdefault("user_fixable", False)
+        super().__init__(
+            code="AUDIT_POST_COMMIT_FAILED",
+            message=message,
+            details=payload,
+            retryable=False,
             **kwargs,
         )

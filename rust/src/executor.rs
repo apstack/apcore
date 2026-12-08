@@ -154,7 +154,7 @@ fn json_type_name(v: &Value) -> &'static str {
     }
 }
 
-fn deep_merge_value(base: &mut Value, overlay: &Value, depth: usize, max_depth: usize) {
+pub(crate) fn deep_merge_value(base: &mut Value, overlay: &Value, depth: usize, max_depth: usize) {
     if depth >= max_depth {
         // At the depth limit, stop recursing (stack safety) but still merge
         // SHALLOWLY: assign each overlay key onto base rather than replacing
@@ -791,6 +791,8 @@ pub struct GovernanceState {
     /// not mean the call will succeed — a custom step, custom middleware or an
     /// upstream gateway is invisible here by construction.
     pub unprotected_control_surface: bool,
+    /// True when running in 0.35 Governed Assembly Mode; false for legacy pipeline mode.
+    pub governed_assembly: bool,
 }
 
 /// The payload of an Executor's identity handle.
@@ -895,6 +897,8 @@ pub struct Executor {
     /// read path (pipeline lookup) and the write path
     /// (`ToggleFeatureModule`) share one instance-scoped store.
     toggle_state: Arc<crate::sys_modules::ToggleState>,
+    /// Optional 0.35 Governed Assembly Mode configuration.
+    governed_config: Option<crate::governed::GovernedConfig>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1005,6 +1009,7 @@ impl Executor {
             strategy,
             instance_handle: Arc::new(ExecutorHandle::default()),
             toggle_state,
+            governed_config: None,
         }
     }
 
@@ -1036,6 +1041,7 @@ impl Executor {
             strategy,
             instance_handle: Arc::new(ExecutorHandle::default()),
             toggle_state: crate::sys_modules::global_toggle_state_arc(),
+            governed_config: None,
         })
     }
 
@@ -1063,7 +1069,21 @@ impl Executor {
             strategy,
             instance_handle: Arc::new(ExecutorHandle::default()),
             toggle_state: crate::sys_modules::global_toggle_state_arc(),
+            governed_config: None,
         }
+    }
+
+    /// Enable 0.35 Governed Assembly Mode on this executor.
+    #[must_use]
+    pub fn with_governed(mut self, governed: crate::governed::GovernedConfig) -> Self {
+        self.governed_config = Some(governed);
+        self
+    }
+
+    /// Inspect the governed assembly configuration, if enabled.
+    #[must_use]
+    pub fn governed_config(&self) -> Option<&crate::governed::GovernedConfig> {
+        self.governed_config.as_ref()
     }
 
     /// Create a new executor with all optional parameters.
@@ -1106,6 +1126,7 @@ impl Executor {
             strategy,
             instance_handle: Arc::new(ExecutorHandle::default()),
             toggle_state,
+            governed_config: None,
         }
     }
 
@@ -1438,6 +1459,31 @@ impl Executor {
         }
         Self::validate_module_id(module_id)?;
         let mut parent = context.cloned().unwrap_or_else(Context::anonymous);
+        if let Some(governed) = &self.governed_config {
+            parent.bind_executor(self.instance_handle())?;
+            let redaction = self.active_redaction().await;
+            let output = crate::governed::run_governed_call(
+                &self.registry,
+                governed,
+                &self.middleware_manager,
+                redaction.as_ref(),
+                module_id,
+                inputs,
+                &parent,
+                version_hint,
+            )
+            .await?;
+            return Ok((
+                output,
+                PipelineTrace {
+                    module_id: module_id.to_string(),
+                    strategy_name: "governed".to_string(),
+                    steps: Vec::new(),
+                    total_duration_ms: 0.0,
+                    success: true,
+                },
+            ));
+        }
         self.ensure_scope_gate(strategy, module_id, &parent)?;
         Self::ensure_budget_strategy(strategy, module_id, &parent)?;
         parent.bind_executor(self.instance_handle())?;
@@ -1580,6 +1626,19 @@ impl Executor {
         let context = ctx
             .cloned()
             .unwrap_or_else(Context::<serde_json::Value>::anonymous);
+        if let Some(governed) = &self.governed_config {
+            let redaction = self.active_redaction().await;
+            return Ok(crate::governed::run_governed_preflight(
+                &self.registry,
+                governed,
+                redaction.as_ref(),
+                module_id,
+                inputs.clone(),
+                &context,
+                None,
+            )
+            .await);
+        }
         if let Err(error) = self.ensure_scope_gate(&self.strategy, module_id, &context) {
             return Ok(Self::denied_scope_preflight(&error));
         }
@@ -1893,7 +1952,19 @@ impl Executor {
         ctx: Option<&Context<Value>>,
         version_hint: Option<&str>,
     ) -> Pin<Box<dyn Stream<Item = Result<Value, ModuleError>> + Send + 'a>> {
-        self.stream_impl(module_id, inputs, ctx.cloned(), version_hint, None)
+        if self.governed_config.is_some() {
+            let close_slot = crate::governed::new_stream_close_slot();
+            let inner = self.stream_impl(
+                module_id,
+                inputs,
+                ctx.cloned(),
+                version_hint,
+                None,
+                Some(Arc::clone(&close_slot)),
+            );
+            return Box::pin(crate::governed::GovernedPlainStream::new(inner, close_slot));
+        }
+        self.stream_impl(module_id, inputs, ctx.cloned(), version_hint, None, None)
     }
 
     /// Stream an invocation with a separate completion result.
@@ -1920,16 +1991,39 @@ impl Executor {
             configured("output_validation"),
             configured("middleware_after"),
         );
+        if self.governed_config.is_some() {
+            let close_slot = crate::governed::new_stream_close_slot();
+            let close_slot_for_handler = Arc::clone(&close_slot);
+            let stream = self.stream_impl(
+                module_id,
+                inputs,
+                Some(context),
+                version_hint,
+                Some(recorder.clone()),
+                Some(close_slot),
+            );
+            let chunks = StreamChunks::with_close_handler(
+                stream,
+                recorder,
+                token,
+                Box::new(move |rec, _tok| {
+                    crate::governed::finalize_closed_governed_stream(&close_slot_for_handler, rec);
+                }),
+            );
+            return (chunks, completion);
+        }
         let stream = self.stream_impl(
             module_id,
             inputs,
             Some(context),
             version_hint,
             Some(recorder.clone()),
+            None,
         );
         (StreamChunks::new(stream, recorder, token), completion)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn stream_impl<'a>(
         &'a self,
         module_id: &str,
@@ -1937,6 +2031,7 @@ impl Executor {
         initial_context: Option<Context<Value>>,
         version_hint: Option<&str>,
         recorder: Option<StreamRecorder>,
+        close_slot: Option<crate::governed::GovernedStreamCloseSlot>,
     ) -> Pin<Box<dyn Stream<Item = Result<Value, ModuleError>> + Send + 'a>> {
         // Capture by value so the returned Stream is `'a` (only borrowing &self).
         let module_id_owned = module_id.to_string();
@@ -1945,6 +2040,48 @@ impl Executor {
         Box::pin(async_stream::try_stream! {
             // Fail fast for invalid module IDs before setting up any pipeline state.
             Self::validate_module_id(&module_id_owned)?;
+
+            if let Some(governed) = &self.governed_config {
+                let mut context = initial_context.unwrap_or_else(Context::<Value>::anonymous);
+                context.bind_executor(self.instance_handle())?;
+                let redaction = self.active_redaction().await;
+                let merge_depth = resolve_merge_depth(&self.config);
+                let mut stream = crate::governed::run_governed_stream(
+                    &self.registry,
+                    governed,
+                    &self.middleware_manager,
+                    redaction,
+                    merge_depth,
+                    module_id_owned.clone(),
+                    inputs,
+                    context,
+                    version_hint_owned,
+                    recorder.clone(),
+                    close_slot,
+                );
+                let mut accumulated = Value::Object(serde_json::Map::new());
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(chunk) => {
+                            if chunk.is_object() {
+                                deep_merge_value(&mut accumulated, &chunk, 0, merge_depth);
+                            }
+                            yield chunk;
+                        }
+                        Err(err) => {
+                            if let Some(recorder) = recorder.as_ref() {
+                                recorder.record_failure(&err);
+                            }
+                            Err(err)?;
+                            return;
+                        }
+                    }
+                }
+                if let Some(recorder) = recorder.as_ref() {
+                    recorder.capture_if_missing(&accumulated);
+                }
+                return;
+            }
 
             // Phase 1: pre-stream setup. A pre-execute failure runs the
             // middleware on_error recovery chain (A-D-001): a recovery value is
@@ -2474,6 +2611,41 @@ impl Executor {
     /// strategy is visible in the next one.
     #[must_use]
     pub fn governance_state(&self) -> GovernanceState {
+        if let Some(governed) = &self.governed_config {
+            let all_ids = self.registry.list(None, None, Some(&["public", "hidden"]));
+            let control_ids: Vec<&String> = all_ids
+                .iter()
+                .filter(|id| id.starts_with("system.control."))
+                .collect();
+            let read_modules_registered = all_ids.iter().any(|id| {
+                id.starts_with("system.health.")
+                    || id.starts_with("system.usage.")
+                    || id.starts_with("system.manifest.")
+            });
+            let all_control_modules_require_approval = !control_ids.is_empty()
+                && control_ids.iter().all(|id| {
+                    self.registry
+                        .governance_annotations(id)
+                        .is_some_and(|a| a.requires_approval)
+                });
+            let acl_configured = governed.authorizer.is_some();
+            let approval_handler_configured = governed.approval_handler.is_some();
+            let unprotected_control_surface =
+                !control_ids.is_empty() && !acl_configured && !all_control_modules_require_approval;
+            return GovernanceState {
+                control_modules_registered: !control_ids.is_empty(),
+                read_modules_registered,
+                acl_configured,
+                builtin_acl_gate_wired: true,
+                approval_handler_configured,
+                builtin_approval_gate_wired: true,
+                policy_strict: true,
+                all_control_modules_require_approval,
+                unprotected_control_surface,
+                governed_assembly: true,
+            };
+        }
+
         // Gate detection is by CAPABILITY, never by step name
         // (PROTOCOL_SPEC 6.6.5.2). `Step::builtin_gate` defaults to `None`, so
         // a custom step calling itself `acl_check` cannot be mistaken for the
@@ -2557,6 +2729,7 @@ impl Executor {
             policy_strict,
             all_control_modules_require_approval,
             unprotected_control_surface,
+            governed_assembly: false,
         }
     }
 
@@ -2667,6 +2840,15 @@ impl Executor {
     fn redaction(&self) -> &Arc<RedactionConfig> {
         self.redaction
             .get_or_init(|| Arc::new(RedactionConfig::from_config(&self.config)))
+    }
+
+    async fn active_redaction(&self) -> Arc<RedactionConfig> {
+        let runtime_config = self.runtime_config.read().clone();
+        if let Some(runtime_config) = runtime_config {
+            runtime_config.snapshot().await.redaction
+        } else {
+            Arc::clone(self.redaction())
+        }
     }
 
     /// Capture one configuration snapshot for the pipeline, including its redaction rules.

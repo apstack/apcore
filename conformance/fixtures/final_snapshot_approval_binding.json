@@ -1,0 +1,125 @@
+{
+  "profile": "core",
+  "description": "Verify 0.35 P0-1 final-snapshot approval binding: live-OR-registry annotation merge, zero strict=False missing-handler waiver in Governed Assembly Mode, mandatory credential verification, Step 1 credential stripping, Step 7 read-only verify vs Step 8 atomic consume after intent ack, concurrent single-use resume, expiry, and async consume failure.",
+  "driver_contract": {
+    "module_id": "demo.approval_binding",
+    "module_version": "1.0.0",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "amount": {"type": "integer"},
+        "secret": {"type": "string", "x-sensitive": true}
+      },
+      "required": ["amount", "secret"],
+      "additionalProperties": false
+    },
+    "notes": "Drive each case through the SDK's Governed Executor using a GovernedApprovalHandler separating read-only verify_approval() from atomic Step 8 consume_approval(). Record verify_calls, consume_calls, approval_requests, grant_consumed, module_starts, credential_leaked, execution_state, executed, and active_leases_after."
+  },
+  "test_cases": [
+    {
+      "id": "live_or_registry_merge_live_true_meta_false_requires_approval",
+      "live_requires_approval": true,
+      "registry_requires_approval": false,
+      "handler_mode": "approve",
+      "expected": {
+        "error_code": null,
+        "approval_requests": 1,
+        "module_starts": 1
+      }
+    },
+    {
+      "id": "live_or_registry_merge_live_false_meta_true_requires_approval",
+      "live_requires_approval": false,
+      "registry_requires_approval": true,
+      "handler_mode": "approve",
+      "expected": {
+        "error_code": null,
+        "approval_requests": 1,
+        "module_starts": 1
+      }
+    },
+    {
+      "id": "governed_mode_rejects_missing_handler_even_with_strict_false",
+      "live_requires_approval": true,
+      "execution_policy_strict": false,
+      "handler_mode": "none",
+      "expected": {
+        "error_code": "APPROVAL_DENIED",
+        "module_starts": 0
+      }
+    },
+    {
+      "id": "supplied_credential_verified_even_when_policy_allows",
+      "live_requires_approval": false,
+      "supply_credential": "bad-token",
+      "handler_mode": "reject_credential",
+      "expected": {
+        "error_code": "APPROVAL_DENIED",
+        "verify_calls": 1,
+        "module_starts": 0
+      }
+    },
+    {
+      "id": "credential_stripped_from_business_inputs",
+      "live_requires_approval": true,
+      "supply_credential": "valid-single-use-token",
+      "handler_mode": "valid_single_use",
+      "expected": {
+        "error_code": null,
+        "credential_leaked": false,
+        "consume_calls": 1,
+        "module_starts": 1
+      }
+    },
+    {
+      "id": "step7_verify_does_not_consume_when_step8_audit_fails",
+      "live_requires_approval": true,
+      "supply_credential": "valid-single-use-token",
+      "handler_mode": "valid_single_use",
+      "audit_intent_fail": true,
+      "expected": {
+        "error_code": "AUDIT_RESERVATION_FAILED",
+        "verify_calls": 1,
+        "consume_calls": 0,
+        "grant_consumed": false,
+        "module_starts": 0
+      }
+    },
+    {
+      "id": "concurrent_resume_permits_at_most_one_dispatch",
+      "live_requires_approval": true,
+      "supply_credential": "valid-single-use-token",
+      "handler_mode": "valid_single_use",
+      "concurrent_resumes": 2,
+      "expected": {
+        "successful_dispatches": 1,
+        "denied_resumes": 1,
+        "consume_attempts": 2
+      }
+    },
+    {
+      "id": "expired_grant_rejected_at_step8",
+      "live_requires_approval": true,
+      "supply_credential": "expiring-token",
+      "handler_mode": "expire_before_consume",
+      "expected": {
+        "error_code": "APPROVAL_DENIED",
+        "grant_consumed": false,
+        "module_starts": 0
+      }
+    },
+    {
+      "id": "consume_approval_timeout_aborts_fail_closed",
+      "live_requires_approval": true,
+      "supply_credential": "timeout-token",
+      "handler_mode": "consume_timeout",
+      "expected": {
+        "error_code": "APPROVAL_DENIED",
+        "execution_state": "not_executed",
+        "executed": false,
+        "module_starts": 0,
+        "active_leases_after": 0
+      }
+    }
+  ]
+}

@@ -221,16 +221,50 @@ class _SchemaRedactor:
 
     def _redact_object(self, data: dict[str, Any], views: list[tuple[dict[str, Any], Any]], path: str = "") -> None:
         for schema, resolver in views:
+            matched: set[str] = set()
             properties = schema.get("properties")
-            if not isinstance(properties, dict):
-                continue
-            for name, field_schema in properties.items():
-                if name in data and isinstance(field_schema, dict):
+            if isinstance(properties, dict):
+                for name, field_schema in properties.items():
+                    if name in data:
+                        matched.add(name)
+                        if isinstance(field_schema, dict):
+                            child = resolver.in_subresource(self._resource(field_schema))
+                            child_path = (
+                                f"{path}/{name.replace('~', '~0').replace('/', '~1')}"
+                                if self._paths is not None
+                                else ""
+                            )
+                            data[name] = self._redact_value(data[name], field_schema, child, child_path)
+            pattern_props = schema.get("patternProperties")
+            if isinstance(pattern_props, dict):
+                for pat, field_schema in pattern_props.items():
+                    if not isinstance(pat, str) or not isinstance(field_schema, dict):
+                        continue
+                    try:
+                        compiled = re.compile(pat)
+                    except re.error:
+                        continue
                     child = resolver.in_subresource(self._resource(field_schema))
-                    child_path = (
-                        f"{path}/{name.replace('~', '~0').replace('/', '~1')}" if self._paths is not None else ""
-                    )
-                    data[name] = self._redact_value(data[name], field_schema, child, child_path)
+                    for name in list(data.keys()):
+                        if compiled.search(name):
+                            matched.add(name)
+                            child_path = (
+                                f"{path}/{name.replace('~', '~0').replace('/', '~1')}"
+                                if self._paths is not None
+                                else ""
+                            )
+                            data[name] = self._redact_value(data[name], field_schema, child, child_path)
+            add_props = schema.get("additionalProperties")
+            if isinstance(add_props, dict):
+                child = resolver.in_subresource(self._resource(add_props))
+                for name in list(data.keys()):
+                    if name not in matched:
+                        child_path = (
+                            f"{path}/{name.replace('~', '~0').replace('/', '~1')}"
+                            if self._paths is not None
+                            else ""
+                        )
+                        data[name] = self._redact_value(data[name], add_props, child, child_path)
 
     def redact_fields(self, data: dict[str, Any], schema: dict[str, Any]) -> None:
         self._redact_object(data, self._views(schema, self._resolver))

@@ -733,6 +733,7 @@ impl BuiltinApprovalGate {
             action: ctx.module_id.clone(),
             description: (!description.is_empty()).then(|| description.to_owned()),
             tags: module.tags(),
+            binding: None,
         };
         let authority_scope = request.authority_key().is_some();
         if authority_scope && approval_token.is_some() && !handler.supports_authority_scope() {

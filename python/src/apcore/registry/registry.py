@@ -9,6 +9,7 @@ import logging
 import re
 import threading
 import time
+import uuid as _uuid
 from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -18,7 +19,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Protocol, runtime_checkable
 
 from apcore.config import Config
-from apcore.cancel import CancelToken
+from apcore.cancel import CancelReason, CancelToken
+from apcore.clock import Clock, SystemClock
 from apcore.errors import (
     DependencyVersionMismatchError,
     ErrorCodes,
@@ -26,6 +28,7 @@ from apcore.errors import (
     ModuleError,
     ModuleLoadError,
     ModuleNotFoundError,
+    ModuleReloadConflictError,
     StreamingInterfaceError,
 )
 from apcore.lifecycle import (
@@ -255,6 +258,8 @@ EPHEMERAL_NAMESPACE_PREFIX = "ephemeral."
 
 __all__ = [
     "Registry",
+    "GenerationHandle",
+    "ReloadReservation",
     "REGISTRY_EVENTS",
     "MODULE_ID_PATTERN",
     "MAX_MODULE_ID_LENGTH",
@@ -264,6 +269,23 @@ __all__ = [
     "Discoverer",
     "ModuleValidator",
 ]
+
+
+@dataclass(frozen=True)
+class GenerationHandle:
+    """Slot-qualified registration generation identifier (0.35 Core Contracts §4)."""
+
+    module_id: str
+    version_slot: str
+    generation: int
+
+
+@dataclass(frozen=True)
+class ReloadReservation:
+    """Exclusive ownership token for a single (module_id, version_slot) reload."""
+
+    handle: GenerationHandle
+    reservation_id: str
 
 
 _EXPECTED_STREAM_SIGNATURE = "(self, inputs: dict, context: Context) -> AsyncIterator[dict]"
@@ -611,6 +633,17 @@ class Registry:
         # Deferred-publish: module IDs currently executing on_load (not yet visible).
         # Concurrent same-ID registrations see the in-flight set and raise DUPLICATE_MODULE_ID.
         self._in_flight: set[str] = set()
+
+        # 0.35 slot-qualified generation, enabled/disabled, and reload ownership state.
+        self._registry_namespace: str = f"reg-{_uuid.uuid4().hex[:12]}"
+        self._slot_generations: dict[tuple[str, str], int] = {}
+        self._slot_disabled: set[tuple[str, str]] = set()
+        self._slot_closed_admissions: set[tuple[str, str]] = set()
+        self._slot_reservations: dict[tuple[str, str], ReloadReservation] = {}
+        self._gen_leases: dict[GenerationHandle, int] = {}
+        self._gen_tokens: dict[GenerationHandle, set[CancelToken]] = {}
+        self._gen_commit_tokens: dict[GenerationHandle, set[CancelToken]] = {}
+        self._gen_drain_events: dict[GenerationHandle, threading.Event] = {}
 
         if id_map_path is not None or config is not None:
             self._id_map = self._filesystem_discovery().id_map_from_config(config, id_map_path)
@@ -1349,6 +1382,9 @@ class Registry:
             # Store in versioned store
             registration = _ModuleRegistration(module, merged_meta, dict(metadata or {}), hook_loop)
             self._versioned_modules.add(module_id, effective_version, registration)
+            slot_key = (module_id, effective_version)
+            # Advance generation monotonically on every publication (including re-registration after unregister).
+            self._slot_generations[slot_key] = self._slot_generations.get(slot_key, 0) + 1
 
             # Always point the primary map to the latest version
             latest = self._versioned_modules.get_latest(module_id)
@@ -2690,6 +2726,13 @@ class Registry:
         self._schema_cache.pop(mid, None)
         self._lowercase_map.pop(mid.lower(), None)
         self._versioned_modules.remove_all(mid)
+        # Advance all slot generations for mid and cancel in-flight commit tokens so
+        # no stale Step 8 admission can lease or dispatch a removed registration.
+        for sk in [k for k in self._slot_generations if k[0] == mid]:
+            self._slot_generations[sk] = self._slot_generations[sk] + 1
+        for gh in [h for h in self._gen_commit_tokens if h.module_id == mid]:
+            for tok in self._gen_commit_tokens.pop(gh, ()):
+                tok.cancel("host_shutdown")
         self._draining.discard(mid)
         self._unavailable.discard(mid)
         event = self._drain_events.pop(mid, None)
@@ -2984,6 +3027,489 @@ class Registry:
             self._lowercase_map[module_id.lower()] = module_id
 
         self._trigger_event("register", module_id, module)
+
+    # ----- 0.35 Slot-Qualified Generation, Enable/Disable, and Reload Ownership (§4) -----
+
+    @property
+    def registry_namespace(self) -> str:
+        """Stable identifier of this Registry instance/namespace."""
+        return self._registry_namespace
+
+    def _resolve_slot(self, module_id: str, version_slot: str | None = None) -> tuple[str, str]:
+        if version_slot is not None:
+            reg = self._versioned_modules.get(module_id, version_slot)
+            if reg is None and (module_id not in self._modules or self._module_meta.get(module_id, {}).get("version", DEFAULT_MODULE_VERSION) != version_slot):
+                raise ModuleNotFoundError(module_id=module_id)
+            return (module_id, version_slot)
+        if module_id not in self._modules:
+            raise ModuleNotFoundError(module_id=module_id)
+        ver = str(self._module_meta.get(module_id, {}).get("version", DEFAULT_MODULE_VERSION))
+        return (module_id, ver)
+
+    def _slot_generation_locked(self, slot_key: tuple[str, str]) -> int:
+        return self._slot_generations.setdefault(slot_key, 1)
+
+    def resolve_slot_snapshot(
+        self,
+        module_id: str,
+        version_slot: str | None = None,
+    ) -> tuple[Any, ModuleDescriptor | None, GenerationHandle]:
+        """Atomically resolve (module, descriptor, GenerationHandle) for a single slot."""
+        with self._lock:
+            slot_key = self._resolve_slot(module_id, version_slot)
+            mid, slot = slot_key
+            reg = self._versioned_modules.get(mid, slot)
+            mod = reg.module if reg is not None else self._modules.get(mid)
+            if mod is None:
+                raise ModuleNotFoundError(module_id=mid)
+            gen = self._slot_generation_locked(slot_key)
+            handle = GenerationHandle(module_id=mid, version_slot=slot, generation=gen)
+            desc = self.get_definition(mid, version_hint=slot)
+            return mod, desc, handle
+
+    def current_generation_handle(self, module_id: str, version_slot: str | None = None) -> GenerationHandle:
+        """Return the current slot-qualified GenerationHandle for (module_id, version_slot)."""
+        with self._lock:
+            slot_key = self._resolve_slot(module_id, version_slot)
+            gen = self._slot_generation_locked(slot_key)
+            return GenerationHandle(module_id=slot_key[0], version_slot=slot_key[1], generation=gen)
+
+    def is_enabled(self, module_id: str, version_slot: str | None = None) -> bool:
+        """Return whether (module_id, version_slot) is currently enabled."""
+        with self._lock:
+            slot_key = self._resolve_slot(module_id, version_slot)
+            return slot_key not in self._slot_disabled
+
+    def disable(self, module_id: str, version_slot: str | None = None) -> GenerationHandle:
+        """Disable a module slot and monotonically increment its registration generation."""
+        with self._lock:
+            slot_key = self._resolve_slot(module_id, version_slot)
+            self._slot_disabled.add(slot_key)
+            gen = self._slot_generation_locked(slot_key) + 1
+            self._slot_generations[slot_key] = gen
+            return GenerationHandle(module_id=slot_key[0], version_slot=slot_key[1], generation=gen)
+
+    def enable(self, module_id: str, version_slot: str | None = None) -> GenerationHandle:
+        """Enable a module slot and monotonically increment its registration generation."""
+        with self._lock:
+            slot_key = self._resolve_slot(module_id, version_slot)
+            self._slot_disabled.discard(slot_key)
+            gen = self._slot_generation_locked(slot_key) + 1
+            self._slot_generations[slot_key] = gen
+            return GenerationHandle(module_id=slot_key[0], version_slot=slot_key[1], generation=gen)
+
+    def begin_reload(self, module_id: str, version_slot: str | None = None) -> ReloadReservation:
+        """Acquire exclusive reload ownership for (module_id, version_slot)."""
+        with self._lock:
+            slot_key = self._resolve_slot(module_id, version_slot)
+            if slot_key in self._slot_reservations:
+                raise ModuleReloadConflictError(
+                    f"Reload already in progress for '{slot_key[0]}' slot '{slot_key[1]}'"
+                )
+            gen = self._slot_generation_locked(slot_key)
+            handle = GenerationHandle(module_id=slot_key[0], version_slot=slot_key[1], generation=gen)
+            reservation = ReloadReservation(handle=handle, reservation_id=f"rld-{_uuid.uuid4().hex[:12]}")
+            self._slot_reservations[slot_key] = reservation
+            return reservation
+
+    def close_admissions(self, handle: GenerationHandle) -> None:
+        """Stop new dispatches to *handle*'s slot while keeping active leases intact."""
+        with self._lock:
+            slot_key = (handle.module_id, handle.version_slot)
+            if self._slot_generation_locked(slot_key) != handle.generation:
+                raise ModuleReloadConflictError(f"Stale GenerationHandle {handle}")
+            self._slot_closed_admissions.add(slot_key)
+
+    def admissions_open(self, handle: GenerationHandle) -> bool:
+        """Return whether new admissions are open for *handle*'s slot and generation."""
+        with self._lock:
+            slot_key = (handle.module_id, handle.version_slot)
+            return (
+                slot_key not in self._slot_closed_admissions
+                and self._slot_generation_locked(slot_key) == handle.generation
+            )
+
+    def active_leases(self, handle: GenerationHandle) -> int:
+        """Return the number of active in-flight leases pinned to *handle*."""
+        with self._lock:
+            return self._gen_leases.get(handle, 0)
+
+    def _slot_still_registered_locked(self, handle: GenerationHandle) -> bool:
+        if handle.module_id not in self._modules:
+            return False
+        primary_ver = str(self._module_meta.get(handle.module_id, {}).get("version", DEFAULT_MODULE_VERSION))
+        if primary_ver == handle.version_slot:
+            return True
+        return self._versioned_modules.get(handle.module_id, handle.version_slot) is not None
+
+    @contextmanager
+    def begin_admission_commit(
+        self,
+        handle: GenerationHandle,
+        cancel_token: CancelToken | None = None,
+    ) -> Iterator[GenerationHandle]:
+        """Register an in-flight Step 8 admission commit WITHOUT acquiring an execution lease.
+
+        Guarantees ``active_leases(handle)`` stays 0 during approval consumption while
+        allowing ``cancel_generation`` / slot transitions to cancel stalled consumption.
+        """
+        with self._lock:
+            slot_key = (handle.module_id, handle.version_slot)
+            if (
+                self._closed
+                or not self._slot_still_registered_locked(handle)
+                or handle.module_id in self._draining
+                or handle.module_id in self._unavailable
+                or slot_key in self._slot_closed_admissions
+                or slot_key in self._slot_disabled
+                or self._slot_generation_locked(slot_key) != handle.generation
+            ):
+                raise ModuleReloadConflictError(f"Admissions closed or generation stale for {handle}")
+            if cancel_token is not None:
+                self._gen_commit_tokens.setdefault(handle, set()).add(cancel_token)
+        try:
+            yield handle
+        finally:
+            if cancel_token is not None:
+                with self._lock:
+                    ctokens = self._gen_commit_tokens.get(handle)
+                    if ctokens is not None:
+                        ctokens.discard(cancel_token)
+                        if not ctokens:
+                            self._gen_commit_tokens.pop(handle, None)
+
+    @contextmanager
+    def acquire_generation_lease(
+        self,
+        handle: GenerationHandle,
+        cancel_token: CancelToken | None = None,
+    ) -> Iterator[GenerationHandle]:
+        """Acquire a slot-qualified execution lease pinned to *handle* and release on exit."""
+        with self._lock:
+            slot_key = (handle.module_id, handle.version_slot)
+            if (
+                self._closed
+                or not self._slot_still_registered_locked(handle)
+                or handle.module_id in self._draining
+                or handle.module_id in self._unavailable
+                or slot_key in self._slot_closed_admissions
+                or slot_key in self._slot_disabled
+                or self._slot_generation_locked(slot_key) != handle.generation
+            ):
+                raise ModuleReloadConflictError(f"Admissions closed or generation stale for {handle}")
+            self._gen_leases[handle] = self._gen_leases.get(handle, 0) + 1
+            lease_gen = self._lease_generations.setdefault(handle.module_id, object())
+            self._ref_counts[handle.module_id] = self._ref_counts.get(handle.module_id, 0) + 1
+            if cancel_token is not None:
+                self._gen_tokens.setdefault(handle, set()).add(cancel_token)
+                self._invocation_tokens.setdefault(lease_gen, set()).add(cancel_token)
+            self._gen_drain_events.pop(handle, None)
+        try:
+            yield handle
+        finally:
+            self._release_generation_lease(handle, lease_gen, cancel_token)
+
+    def _release_generation_lease(
+        self,
+        handle: GenerationHandle,
+        lease_gen: object,
+        cancel_token: CancelToken | None = None,
+    ) -> None:
+        with self._lock:
+            if cancel_token is not None:
+                tokens = self._gen_tokens.get(handle)
+                if tokens is not None:
+                    tokens.discard(cancel_token)
+                    if not tokens:
+                        self._gen_tokens.pop(handle, None)
+            count = self._gen_leases.get(handle, 0)
+            if count <= 1:
+                self._gen_leases.pop(handle, None)
+                ev = self._gen_drain_events.pop(handle, None)
+                if ev is not None:
+                    ev.set()
+            else:
+                self._gen_leases[handle] = count - 1
+        # Complete unified lifecycle release so pending detached unloads finish cleanly.
+        self._release_generation(handle.module_id, lease_gen, cancel_token)
+
+    async def wait_for_drain(
+        self,
+        handle: GenerationHandle,
+        timeout_ms: int | None = None,
+        clock: Clock | None = None,
+    ) -> bool:
+        """Wait until ``active_leases(handle) == 0`` or *timeout_ms* elapses via *clock*."""
+        clk = clock or SystemClock()
+        deadline = clk.monotonic_ms() + timeout_ms if timeout_ms is not None else None
+        with self._lock:
+            if self._gen_leases.get(handle, 0) == 0:
+                return True
+            ev = self._gen_drain_events.setdefault(handle, threading.Event())
+        if deadline is not None and clk.monotonic_ms() >= deadline:
+            return False
+
+        async def _wait_event() -> None:
+            while not ev.is_set():
+                await asyncio.to_thread(ev.wait, 0.02)
+
+        if deadline is None:
+            await _wait_event()
+            return True
+
+        drain_task = asyncio.create_task(_wait_event())
+        timer_task = asyncio.create_task(clk.sleep_until_ms(deadline))
+        try:
+            done, pending = await asyncio.wait(
+                {drain_task, timer_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            return drain_task in done or self.active_leases(handle) == 0
+        finally:
+            if not drain_task.done():
+                drain_task.cancel()
+            if not timer_task.done():
+                timer_task.cancel()
+
+    def cancel_generation(self, handle: GenerationHandle, reason: CancelReason = "host_shutdown") -> int:
+        """Cancel all in-flight invocation and admission-commit tokens pinned to *handle*."""
+        with self._lock:
+            tokens = tuple(self._gen_tokens.get(handle, ()))
+            commit_tokens = tuple(self._gen_commit_tokens.get(handle, ()))
+        for token in tokens:
+            token.cancel(reason)
+        for token in commit_tokens:
+            token.cancel(reason)
+        return len(tokens)
+
+    @staticmethod
+    def _validate_json_schema_dict(schema: dict[str, Any], *, label: str, module_id: str) -> None:
+        import math as _math
+        import re as _re
+
+        valid_types = {"object", "array", "string", "integer", "number", "boolean", "null"}
+        numeric_keys = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf")
+        nonneg_int_keys = ("minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties")
+
+        def _check_node(node: Any, path: str, depth: int = 0) -> None:
+            if depth > 64:
+                raise InvalidInputError(message=f"Replacement module '{module_id}' {label} exceeds max depth")
+            if isinstance(node, bool):
+                return
+            if not isinstance(node, dict):
+                raise InvalidInputError(
+                    message=f"Replacement module '{module_id}' has non-object schema node at {path}"
+                )
+            if "type" in node:
+                schema_type = node["type"]
+                if isinstance(schema_type, str):
+                    if schema_type not in valid_types:
+                        raise InvalidInputError(
+                            message=f"Replacement module '{module_id}' has invalid {path}.type: {schema_type!r}"
+                        )
+                elif isinstance(schema_type, list):
+                    if not schema_type or not all(isinstance(t, str) and t in valid_types for t in schema_type):
+                        raise InvalidInputError(
+                            message=f"Replacement module '{module_id}' has invalid {path}.type list"
+                        )
+                else:
+                    raise InvalidInputError(
+                        message=f"Replacement module '{module_id}' has invalid {path}.type"
+                    )
+            for nk in numeric_keys:
+                if nk in node:
+                    val = node[nk]
+                    if isinstance(val, bool) or not isinstance(val, (int, float)) or not _math.isfinite(val):
+                        raise InvalidInputError(
+                            message=f"Replacement module '{module_id}' has invalid {path}.{nk}: {val!r}"
+                        )
+                    if nk == "multipleOf" and val <= 0:
+                        raise InvalidInputError(
+                            message=f"Replacement module '{module_id}' has non-positive {path}.multipleOf"
+                        )
+            for ik in nonneg_int_keys:
+                if ik in node:
+                    val = node[ik]
+                    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                        raise InvalidInputError(
+                            message=f"Replacement module '{module_id}' has invalid {path}.{ik}: {val!r}"
+                        )
+            if "pattern" in node:
+                pat = node["pattern"]
+                if not isinstance(pat, str):
+                    raise InvalidInputError(
+                        message=f"Replacement module '{module_id}' has non-string {path}.pattern"
+                    )
+                try:
+                    _re.compile(pat)
+                except _re.error as exc:
+                    raise InvalidInputError(
+                        message=f"Replacement module '{module_id}' has invalid regex at {path}.pattern: {exc}"
+                    ) from exc
+            if "enum" in node:
+                ev = node["enum"]
+                if not isinstance(ev, list) or len(ev) == 0:
+                    raise InvalidInputError(
+                        message=f"Replacement module '{module_id}' has invalid {path}.enum"
+                    )
+            if "uniqueItems" in node and not isinstance(node["uniqueItems"], bool):
+                raise InvalidInputError(
+                    message=f"Replacement module '{module_id}' has non-boolean {path}.uniqueItems"
+                )
+            if "required" in node:
+                req = node["required"]
+                if not isinstance(req, list) or not all(isinstance(r, str) for r in req):
+                    raise InvalidInputError(
+                        message=f"Replacement module '{module_id}' has invalid {path}.required"
+                    )
+            if "properties" in node:
+                props = node["properties"]
+                if not isinstance(props, dict):
+                    raise InvalidInputError(
+                        message=f"Replacement module '{module_id}' has non-object {path}.properties"
+                    )
+                for k, v in props.items():
+                    _check_node(v, f"{path}.properties.{k}", depth + 1)
+            if "patternProperties" in node:
+                pprops = node["patternProperties"]
+                if not isinstance(pprops, dict):
+                    raise InvalidInputError(
+                        message=f"Replacement module '{module_id}' has non-object {path}.patternProperties"
+                    )
+                for pat_key, v in pprops.items():
+                    try:
+                        _re.compile(pat_key)
+                    except _re.error as exc:
+                        raise InvalidInputError(
+                            message=f"Replacement module '{module_id}' has invalid regex key in {path}.patternProperties: {exc}"
+                        ) from exc
+                    _check_node(v, f"{path}.patternProperties.{pat_key}", depth + 1)
+            if "dependentSchemas" in node:
+                dschemas = node["dependentSchemas"]
+                if not isinstance(dschemas, dict):
+                    raise InvalidInputError(
+                        message=f"Replacement module '{module_id}' has non-object {path}.dependentSchemas"
+                    )
+                for k, v in dschemas.items():
+                    _check_node(v, f"{path}.dependentSchemas.{k}", depth + 1)
+            for sub_key in (
+                "additionalProperties",
+                "unevaluatedProperties",
+                "unevaluatedItems",
+                "propertyNames",
+                "contains",
+                "if",
+                "then",
+                "else",
+            ):
+                if sub_key in node:
+                    _check_node(node[sub_key], f"{path}.{sub_key}", depth + 1)
+            if "items" in node:
+                items = node["items"]
+                if isinstance(items, list):
+                    for idx, item in enumerate(items):
+                        _check_node(item, f"{path}.items[{idx}]", depth + 1)
+                else:
+                    _check_node(items, f"{path}.items", depth + 1)
+            for comb in ("anyOf", "oneOf", "allOf", "prefixItems"):
+                if comb in node:
+                    arr = node[comb]
+                    if not isinstance(arr, list) or not arr:
+                        raise InvalidInputError(
+                            message=f"Replacement module '{module_id}' has invalid {path}.{comb}"
+                        )
+                    for idx, sub in enumerate(arr):
+                        _check_node(sub, f"{path}.{comb}[{idx}]", depth + 1)
+            if "not" in node:
+                _check_node(node["not"], f"{path}.not", depth + 1)
+            for defs_key in ("$defs", "definitions"):
+                if defs_key in node:
+                    defs = node[defs_key]
+                    if not isinstance(defs, dict):
+                        raise InvalidInputError(
+                            message=f"Replacement module '{module_id}' has non-object {path}.{defs_key}"
+                        )
+                    for k, v in defs.items():
+                        _check_node(v, f"{path}.{defs_key}.{k}", depth + 1)
+
+        _check_node(schema, label)
+        try:
+            from jsonschema import Draft202012Validator, SchemaError as _SchemaError
+
+            Draft202012Validator.check_schema(schema)
+        except _SchemaError as exc:
+            raise InvalidInputError(
+                message=f"Replacement module '{module_id}' has invalid {label}: {exc.message}"
+            ) from exc
+
+    def commit_replace(self, reservation: ReloadReservation, new_module: Any) -> GenerationHandle:
+        """Validate and atomically publish *new_module* if *reservation* still owns the current generation."""
+        # Validate replacement candidate before acquiring the commit lock / mutating state.
+        if not callable(getattr(new_module, "execute", None)):
+            raise InvalidInputError(
+                message=f"Replacement module for '{reservation.handle.module_id}' must define a callable 'execute'"
+            )
+        raw_in = getattr(new_module, "input_schema", None)
+        if isinstance(raw_in, dict):
+            self._validate_json_schema_dict(raw_in, label="input_schema", module_id=reservation.handle.module_id)
+            new_module.input_schema = _DictSchemaAdapter(raw_in)
+        elif raw_in is not None and not hasattr(raw_in, "model_validate") and not hasattr(raw_in, "model_json_schema"):
+            raise InvalidInputError(
+                message=f"Replacement module for '{reservation.handle.module_id}' has invalid input_schema"
+            )
+        raw_out = getattr(new_module, "output_schema", None)
+        if isinstance(raw_out, dict):
+            self._validate_json_schema_dict(raw_out, label="output_schema", module_id=reservation.handle.module_id)
+            new_module.output_schema = _DictSchemaAdapter(raw_out)
+        elif raw_out is not None and not hasattr(raw_out, "model_validate") and not hasattr(raw_out, "model_json_schema"):
+            raise InvalidInputError(
+                message=f"Replacement module for '{reservation.handle.module_id}' has invalid output_schema"
+            )
+
+        with self._lock:
+            slot_key = (reservation.handle.module_id, reservation.handle.version_slot)
+            active_res = self._slot_reservations.get(slot_key)
+            if active_res is None or active_res.reservation_id != reservation.reservation_id:
+                raise ModuleReloadConflictError(f"Reservation {reservation.reservation_id!r} no longer owns {slot_key}")
+            cur_gen = self._slot_generation_locked(slot_key)
+            if cur_gen != reservation.handle.generation:
+                raise ModuleReloadConflictError(
+                    f"Generation mismatch for {slot_key}: expected {reservation.handle.generation}, got {cur_gen}"
+                )
+            module_id, version_slot = slot_key
+            new_gen = cur_gen + 1
+            # Update visible module & descriptor metadata atomically BEFORE re-opening admissions.
+            existing_reg = self._versioned_modules.get(module_id, version_slot)
+            if existing_reg is not None:
+                from dataclasses import replace as _dc_replace
+
+                updated_meta = dict(existing_reg.metadata)
+                desc_text = getattr(new_module, "description", None)
+                if isinstance(desc_text, str):
+                    updated_meta["description"] = desc_text
+                updated_reg = _dc_replace(existing_reg, module=new_module, metadata=updated_meta)
+                self._versioned_modules.add(module_id, version_slot, updated_reg)
+                if self._module_meta.get(module_id, {}).get("version", DEFAULT_MODULE_VERSION) == version_slot:
+                    self._modules[module_id] = new_module
+                    self._module_meta[module_id] = updated_meta
+            elif self._module_meta.get(module_id, {}).get("version", DEFAULT_MODULE_VERSION) == version_slot:
+                self._modules[module_id] = new_module
+            self._schema_cache.pop(module_id, None)
+            self._slot_generations[slot_key] = new_gen
+            self._slot_reservations.pop(slot_key, None)
+            self._slot_closed_admissions.discard(slot_key)
+            return GenerationHandle(module_id=module_id, version_slot=version_slot, generation=new_gen)
+
+    def abort_reload(self, reservation: ReloadReservation) -> None:
+        """Abort reload, release reservation, and re-open admissions on the original generation."""
+        with self._lock:
+            slot_key = (reservation.handle.module_id, reservation.handle.version_slot)
+            active_res = self._slot_reservations.get(slot_key)
+            if active_res is not None and active_res.reservation_id == reservation.reservation_id:
+                self._slot_reservations.pop(slot_key, None)
+                self._slot_closed_admissions.discard(slot_key)
 
     # ----- Cache -----
 

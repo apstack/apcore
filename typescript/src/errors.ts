@@ -1060,8 +1060,8 @@ export class CallBudgetExceededError extends ModuleError {
 export class PolicyEvaluationError extends ModuleError {
   static override readonly DEFAULT_RETRYABLE = true;
 
-  constructor(moduleId: string) {
-    super(ErrorCodes.POLICY_EVALUATION_ERROR, 'The invocation policy could not be evaluated.', { moduleId },
+  constructor(moduleId: string, message?: string) {
+    super(ErrorCodes.POLICY_EVALUATION_ERROR, message ?? 'The invocation policy could not be evaluated.', { moduleId },
       undefined, undefined, undefined, undefined, false);
     this.name = 'PolicyEvaluationError';
   }
@@ -1390,10 +1390,15 @@ export class IdTooLongError extends ModuleError {
 export class ModuleReloadConflictError extends ModuleError {
   static override readonly DEFAULT_RETRYABLE: boolean | null = false;
 
-  constructor(options?: ErrorOptions) {
+  constructor(messageOrOptions?: string | ErrorOptions, maybeOptions?: ErrorOptions) {
+    const message =
+      typeof messageOrOptions === 'string'
+        ? messageOrOptions
+        : "'module_id' and 'path_filter' are mutually exclusive; provide exactly one";
+    const options = typeof messageOrOptions === 'string' ? maybeOptions : messageOrOptions;
     super(
       'MODULE_RELOAD_CONFLICT',
-      "'module_id' and 'path_filter' are mutually exclusive; provide exactly one",
+      message,
       {},
       options?.cause,
       options?.traceId,
@@ -1403,6 +1408,63 @@ export class ModuleReloadConflictError extends ModuleError {
       options?.suggestion,
     );
     this.name = 'ModuleReloadConflictError';
+  }
+}
+
+export class AuditReservationError extends ModuleError {
+  static override readonly DEFAULT_RETRYABLE: boolean | null = false;
+
+  constructor(
+    message = 'Pre-dispatch audit reservation failed',
+    details?: Record<string, unknown>,
+    options?: ErrorOptions,
+  ) {
+    const payload: Record<string, unknown> = {
+      execution_state: 'not_executed',
+      executed: false,
+      audit_status: 'reservation_failed',
+      ...(details ?? {}),
+    };
+    super(
+      'AUDIT_RESERVATION_FAILED',
+      message,
+      payload,
+      options?.cause,
+      options?.traceId,
+      false,
+      options?.aiGuidance,
+      options?.userFixable ?? false,
+      options?.suggestion,
+    );
+    this.name = 'AuditReservationError';
+  }
+}
+
+export class AuditPostCommitError extends ModuleError {
+  static override readonly DEFAULT_RETRYABLE: boolean | null = false;
+
+  constructor(
+    message = 'Post-dispatch audit outcome recording failed',
+    details?: Record<string, unknown>,
+    options?: ErrorOptions,
+  ) {
+    const payload: Record<string, unknown> = {
+      ...(details ?? {}),
+      audit_status: (details?.['audit_status'] as string | undefined) ?? 'post_commit_failed',
+      retryable: false,
+    };
+    super(
+      'AUDIT_POST_COMMIT_FAILED',
+      message,
+      payload,
+      options?.cause,
+      options?.traceId,
+      false,
+      options?.aiGuidance,
+      options?.userFixable ?? false,
+      options?.suggestion,
+    );
+    this.name = 'AuditPostCommitError';
   }
 }
 
@@ -1619,6 +1681,8 @@ export const ErrorCodes = Object.freeze({
   APPROVAL_DENIED: 'APPROVAL_DENIED',
   APPROVAL_TIMEOUT: 'APPROVAL_TIMEOUT',
   APPROVAL_PENDING: 'APPROVAL_PENDING',
+  AUDIT_RESERVATION_FAILED: 'AUDIT_RESERVATION_FAILED',
+  AUDIT_POST_COMMIT_FAILED: 'AUDIT_POST_COMMIT_FAILED',
   POLICY_DENIED: 'POLICY_DENIED',
   POLICY_EVALUATION_ERROR: 'POLICY_EVALUATION_ERROR',
   VERSION_INCOMPATIBLE: 'VERSION_INCOMPATIBLE',

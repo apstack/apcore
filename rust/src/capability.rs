@@ -422,6 +422,43 @@ impl Executor {
     ) -> Option<T> {
         let anonymous = Context::anonymous();
         let context = context.unwrap_or(&anonymous);
+        if let Some(governed) = self.governed_config() {
+            // Single coherent descriptor + live annotations snapshot: authorize and return the EXACT same descriptor.
+            let (desc, live_ann) = self.registry.with_discoverable_descriptor(
+                module_id,
+                |descriptor, module| {
+                    if !descriptor.enabled {
+                        return None;
+                    }
+                    if expected_version.is_some_and(|version| version != descriptor.version) {
+                        return None;
+                    }
+                    Some((descriptor.clone(), module.annotations()))
+                },
+            )??;
+            if !self
+                .registry
+                .is_slot_enabled(module_id, Some(&desc.version))
+                .unwrap_or(false)
+            {
+                return None;
+            }
+            let mut vis_desc = desc.clone();
+            vis_desc.annotations = crate::module::ModuleAnnotations::governance_union(
+                Some(&live_ann),
+                desc.annotations.as_ref(),
+            );
+            let vis = crate::authorizer::safe_check_visibility(
+                governed.authorizer.as_deref(),
+                module_id,
+                &vis_desc,
+                context,
+            );
+            if !vis.visible || vis.access_hint == crate::authorizer::VisibilityHint::Denied {
+                return None;
+            }
+            return Some(map(&vis_desc));
+        }
         self.visibility_hint(module_id, context, strategy)?;
         self.registry
             .with_discoverable_descriptor(module_id, |descriptor, _| {
@@ -438,6 +475,46 @@ impl Executor {
         parent: &Context<Value>,
         strategy: &crate::ExecutionStrategy,
     ) -> Option<AccessHint> {
+        if let Some(governed) = self.governed_config() {
+            let (desc, live_ann) = self.registry.with_discoverable_descriptor(
+                module_id,
+                |descriptor, module| {
+                    descriptor
+                        .enabled
+                        .then(|| (descriptor.clone(), module.annotations()))
+                },
+            )??;
+            if !self
+                .registry
+                .is_slot_enabled(module_id, Some(&desc.version))
+                .unwrap_or(false)
+            {
+                return None;
+            }
+            let mut vis_desc = desc;
+            vis_desc.annotations = crate::module::ModuleAnnotations::governance_union(
+                Some(&live_ann),
+                vis_desc.annotations.as_ref(),
+            );
+            let vis = crate::authorizer::safe_check_visibility(
+                governed.authorizer.as_deref(),
+                module_id,
+                &vis_desc,
+                parent,
+            );
+            if !vis.visible {
+                return None;
+            }
+            return match vis.access_hint {
+                crate::authorizer::VisibilityHint::Allowed => Some(AccessHint::Allowed),
+                crate::authorizer::VisibilityHint::RequiresApproval => {
+                    Some(AccessHint::RequiresApproval)
+                }
+                crate::authorizer::VisibilityHint::Conditional
+                | crate::authorizer::VisibilityHint::Unknown => Some(AccessHint::Conditional),
+                crate::authorizer::VisibilityHint::Denied => None,
+            };
+        }
         if self.pipeline_load_error.is_some() || self.acl_load_error.is_some() {
             return None;
         }
@@ -486,7 +563,87 @@ impl Executor {
             .any(|step| step.builtin_gate() == Some(gate))
     }
 
+    fn discover_governed_summary(
+        &self,
+        governed: &crate::governed::GovernedConfig,
+        module_id: &str,
+        context: &Context<Value>,
+    ) -> Option<ModuleSummary> {
+        // Single coherent read of (descriptor, module) so authorization and summary
+        // always describe the exact same registration generation.
+        let (desc, module) =
+            self.registry
+                .with_discoverable_descriptor(module_id, |descriptor, module| {
+                    descriptor
+                        .enabled
+                        .then(|| (descriptor.clone(), Arc::clone(module)))
+                })??;
+        if !self
+            .registry
+            .is_slot_enabled(module_id, Some(&desc.version))
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let live_ann = module.annotations();
+        let merged_ann = crate::module::ModuleAnnotations::governance_union(
+            Some(&live_ann),
+            desc.annotations.as_ref(),
+        );
+        let mut vis_desc = desc.clone();
+        vis_desc.annotations.clone_from(&merged_ann);
+        let vis = crate::authorizer::safe_check_visibility(
+            governed.authorizer.as_deref(),
+            module_id,
+            &vis_desc,
+            context,
+        );
+        if !vis.visible {
+            return None;
+        }
+        let mut access_hint = match vis.access_hint {
+            crate::authorizer::VisibilityHint::Allowed => AccessHint::Allowed,
+            crate::authorizer::VisibilityHint::RequiresApproval => AccessHint::RequiresApproval,
+            crate::authorizer::VisibilityHint::Conditional
+            | crate::authorizer::VisibilityHint::Unknown => AccessHint::Conditional,
+            crate::authorizer::VisibilityHint::Denied => return None,
+        };
+        let policy = ExecutionPolicy::effective(governed.policy.as_deref());
+        let needs_approval = merged_ann.as_ref().is_some_and(|a| a.requires_approval)
+            || policy
+                .resolve(module_id, merged_ann.as_ref())
+                .needs_approval;
+        if needs_approval && access_hint == AccessHint::Allowed {
+            access_hint = AccessHint::RequiresApproval;
+        }
+        let mut tags = desc.tags;
+        tags.extend(module.tags());
+        tags.sort_unstable();
+        tags.dedup();
+        let readonly = desc
+            .annotations
+            .as_ref()
+            .map_or(live_ann.readonly, |value| value.readonly);
+        let summary = ModuleSummary {
+            module_id: module_id.into(),
+            version: desc.version,
+            description: desc.description,
+            tags,
+            readonly,
+            access_hint,
+        };
+        self.registry
+            .with_discoverable_descriptor(module_id, |descriptor, current| {
+                (Arc::ptr_eq(current, &module) && descriptor.version == summary.version)
+                    .then_some(summary)
+            })?
+    }
+
     fn discover_summary(&self, module_id: &str, context: &Context<Value>) -> Option<ModuleSummary> {
+        if let Some(governed) = self.governed_config() {
+            return self.discover_governed_summary(governed, module_id, context);
+        }
+
         let acl = self.visibility_hint(module_id, context, self.strategy())?;
         let (mut summary, module, declared) =
             self.registry

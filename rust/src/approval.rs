@@ -61,6 +61,9 @@ pub struct ApprovalRequest {
     pub description: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Optional 9-field canonical binding populated in Governed Assembly Mode (0.35 Core Contracts §2.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<ApprovalBinding>,
 }
 
 impl ApprovalRequest {
@@ -369,5 +372,297 @@ impl ApprovalHandler for AlwaysDenyHandler {
 
     async fn check_approval(&self, _approval_id: &str) -> Result<ApprovalResult, ModuleError> {
         Ok(ApprovalResult::rejected("Always denied"))
+    }
+}
+
+/// 9-field canonical approval binding for single-use governed resume (0.35 Core Contracts §2.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalBinding {
+    pub registry_namespace: String,
+    pub resolved_module_id: String,
+    pub module_version: String,
+    pub version_slot: String,
+    pub registration_generation: u64,
+    pub caller_id: Option<String>,
+    pub identity_projection: Option<String>,
+    pub canonical_args_digest: String,
+    pub digest_encoding_version: String,
+}
+
+impl ApprovalBinding {
+    pub const DEFAULT_DIGEST_ENCODING_VERSION: &'static str = "apcore-canon-v1";
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalVerification {
+    pub valid: bool,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_correlation_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalConsumeResult {
+    pub consumed: bool,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_correlation_id: Option<String>,
+}
+
+/// Governed approval handler contract separating read-only Step 7 verify from atomic Step 8 consume.
+#[async_trait]
+pub trait GovernedApprovalHandler: Send + Sync + std::fmt::Debug {
+    async fn request_approval(
+        &self,
+        request: &ApprovalRequest,
+    ) -> Result<ApprovalResult, ModuleError>;
+
+    async fn verify_approval(
+        &self,
+        credential: &str,
+        binding: &ApprovalBinding,
+        now_ms: i64,
+    ) -> Result<ApprovalVerification, ModuleError>;
+
+    async fn consume_approval(
+        &self,
+        credential: &str,
+        binding: &ApprovalBinding,
+        now_ms: i64,
+    ) -> Result<ApprovalConsumeResult, ModuleError>;
+}
+
+#[derive(Debug, Clone)]
+struct StoredGrant {
+    binding: ApprovalBinding,
+    status: String,
+    expires_at_ms: Option<i64>,
+    correlation_id: String,
+    consumed: bool,
+}
+
+/// Pure-memory reference `GovernedApprovalHandler` with atomic single-use CAS semantics.
+#[derive(Debug)]
+pub struct InMemoryGovernedApprovalHandler {
+    default_decision: String,
+    grants: std::sync::Mutex<HashMap<String, StoredGrant>>,
+    seq: std::sync::atomic::AtomicU64,
+    last_issued_credential: std::sync::Mutex<Option<String>>,
+}
+
+impl Default for InMemoryGovernedApprovalHandler {
+    fn default() -> Self {
+        Self::new("rejected")
+    }
+}
+
+impl InMemoryGovernedApprovalHandler {
+    #[must_use]
+    pub fn new(default_decision: impl Into<String>) -> Self {
+        Self {
+            default_decision: default_decision.into(),
+            grants: std::sync::Mutex::new(HashMap::new()),
+            seq: std::sync::atomic::AtomicU64::new(0),
+            last_issued_credential: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Return the most recently issued pending bearer credential (out-of-band resume channel).
+    #[must_use]
+    pub fn last_issued_credential(&self) -> Option<String> {
+        self.last_issued_credential
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn issue_grant(
+        &self,
+        credential: impl Into<String>,
+        binding: ApprovalBinding,
+        status: impl Into<String>,
+        expires_at_ms: Option<i64>,
+        correlation_id: Option<String>,
+    ) -> String {
+        let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let corr = correlation_id.unwrap_or_else(|| format!("corr-{seq}"));
+        let mut guard = self
+            .grants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(
+            credential.into(),
+            StoredGrant {
+                binding,
+                status: status.into(),
+                expires_at_ms,
+                correlation_id: corr.clone(),
+                consumed: false,
+            },
+        );
+        corr
+    }
+}
+
+#[async_trait]
+impl GovernedApprovalHandler for InMemoryGovernedApprovalHandler {
+    async fn request_approval(
+        &self,
+        request: &ApprovalRequest,
+    ) -> Result<ApprovalResult, ModuleError> {
+        let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let corr = format!("corr-{seq}");
+        let mut res = if self.default_decision == "approved" {
+            ApprovalResult::approved("in-memory")
+        } else {
+            let mut r =
+                ApprovalResult::rejected(format!("Default decision: {}", self.default_decision));
+            r.status.clone_from(&self.default_decision);
+            if self.default_decision == "pending" {
+                let cred = format!("cred-{}", uuid::Uuid::new_v4().simple());
+                *self
+                    .last_issued_credential
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cred.clone());
+                if let Some(binding) = request.binding.clone() {
+                    let mut guard = self
+                        .grants
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.insert(
+                        cred,
+                        StoredGrant {
+                            binding,
+                            status: "pending".to_string(),
+                            expires_at_ms: None,
+                            correlation_id: corr.clone(),
+                            consumed: false,
+                        },
+                    );
+                }
+                // Never place the bearer credential in public approval_id.
+                r.approval_id = None;
+            }
+            r
+        };
+        res.audit_id = Some(corr);
+        Ok(res)
+    }
+
+    async fn verify_approval(
+        &self,
+        credential: &str,
+        binding: &ApprovalBinding,
+        now_ms: i64,
+    ) -> Result<ApprovalVerification, ModuleError> {
+        let guard = self
+            .grants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(grant) = guard.get(credential) else {
+            return Ok(ApprovalVerification {
+                valid: false,
+                status: "rejected".to_string(),
+                reason: Some("Unknown approval credential".to_string()),
+                approval_correlation_id: None,
+            });
+        };
+        if grant.consumed {
+            return Ok(ApprovalVerification {
+                valid: false,
+                status: "consumed".to_string(),
+                reason: Some("Approval credential already consumed".to_string()),
+                approval_correlation_id: Some(grant.correlation_id.clone()),
+            });
+        }
+        if let Some(exp) = grant.expires_at_ms {
+            if now_ms >= exp {
+                return Ok(ApprovalVerification {
+                    valid: false,
+                    status: "expired".to_string(),
+                    reason: Some("Approval credential expired".to_string()),
+                    approval_correlation_id: Some(grant.correlation_id.clone()),
+                });
+            }
+        }
+        if grant.status != "approved" {
+            return Ok(ApprovalVerification {
+                valid: false,
+                status: grant.status.clone(),
+                reason: Some(format!("Approval status is {}", grant.status)),
+                approval_correlation_id: Some(grant.correlation_id.clone()),
+            });
+        }
+        if &grant.binding != binding {
+            return Ok(ApprovalVerification {
+                valid: false,
+                status: "rejected".to_string(),
+                reason: Some("Approval binding mismatch".to_string()),
+                approval_correlation_id: Some(grant.correlation_id.clone()),
+            });
+        }
+        Ok(ApprovalVerification {
+            valid: true,
+            status: "approved".to_string(),
+            reason: None,
+            approval_correlation_id: Some(grant.correlation_id.clone()),
+        })
+    }
+
+    async fn consume_approval(
+        &self,
+        credential: &str,
+        binding: &ApprovalBinding,
+        now_ms: i64,
+    ) -> Result<ApprovalConsumeResult, ModuleError> {
+        let mut guard = self
+            .grants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(grant) = guard.get_mut(credential) else {
+            return Ok(ApprovalConsumeResult {
+                consumed: false,
+                status: "rejected".to_string(),
+                reason: Some("Unknown approval credential".to_string()),
+                approval_correlation_id: None,
+            });
+        };
+        if grant.consumed {
+            return Ok(ApprovalConsumeResult {
+                consumed: false,
+                status: "already_consumed".to_string(),
+                reason: Some("Approval credential already consumed".to_string()),
+                approval_correlation_id: Some(grant.correlation_id.clone()),
+            });
+        }
+        if let Some(exp) = grant.expires_at_ms {
+            if now_ms >= exp {
+                return Ok(ApprovalConsumeResult {
+                    consumed: false,
+                    status: "expired".to_string(),
+                    reason: Some("Approval credential expired".to_string()),
+                    approval_correlation_id: Some(grant.correlation_id.clone()),
+                });
+            }
+        }
+        if grant.status != "approved" || &grant.binding != binding {
+            return Ok(ApprovalConsumeResult {
+                consumed: false,
+                status: "rejected".to_string(),
+                reason: Some("Approval binding mismatch or unapproved".to_string()),
+                approval_correlation_id: Some(grant.correlation_id.clone()),
+            });
+        }
+        grant.consumed = true;
+        Ok(ApprovalConsumeResult {
+            consumed: true,
+            status: "consumed".to_string(),
+            reason: None,
+            approval_correlation_id: Some(grant.correlation_id.clone()),
+        })
     }
 }

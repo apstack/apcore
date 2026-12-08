@@ -319,6 +319,13 @@ class Executor:
         event_emitter: Any = None,
         toggle_state: Any = None,
         sync_bridge_timeout_ms: int | None = None,
+        governed: bool = False,
+        authorizer: Any = None,
+        audit_sink: Any = None,
+        audit_failure_policy: str = "fail_closed",
+        governed_approval_handler: Any = None,
+        clock: Any = None,
+        normalizers: list[Any] | None = None,
     ) -> None:
         """Initialize the Executor.
 
@@ -438,6 +445,20 @@ class Executor:
             )
 
         self._sync_bridge = _SyncBridge()
+        self._governed = governed
+        self._governed_config: Any = None
+        if governed:
+            from apcore.governed import GovernedConfig
+
+            self._governed_config = GovernedConfig(
+                authorizer=authorizer,
+                audit_sink=audit_sink,
+                audit_failure_policy=audit_failure_policy,  # type: ignore[arg-type]
+                approval_handler=governed_approval_handler,
+                policy=policy,
+                clock=clock,
+                normalizers=tuple(normalizers or ()),
+            )
 
     @classmethod
     def from_registry(
@@ -819,6 +840,23 @@ class Executor:
             )
             return PreflightResult(valid=False, checks=checks)
 
+        if self._governed and self._governed_config is not None:
+            if any(not c.passed for c in checks):
+                return PreflightResult(valid=False, checks=checks)
+            from apcore.governed import run_governed_preflight
+            from apcore.observability.context_logger import RedactionConfig
+
+            redaction_cfg = RedactionConfig.from_config(self._config) if self._config is not None else None
+            return await run_governed_preflight(
+                registry=self._registry,
+                config=self._governed_config,
+                module_id=module_id,
+                inputs=inputs,
+                context=context,
+                version_hint=version_hint,
+                redaction_config=redaction_cfg,
+            )
+
         # Run pipeline in dry_run mode — pure=False steps are skipped
         pipe_ctx = PipelineContext(
             module_id=module_id,
@@ -1116,6 +1154,25 @@ class Executor:
         strategy: ExecutionStrategy | str | None = None,
     ) -> tuple[dict[str, Any], PipelineTrace]:
         self._validate_module_id(module_id)
+        if self._governed and self._governed_config is not None:
+            from apcore.governed import run_governed_call
+            from apcore.observability.context_logger import RedactionConfig
+
+            if context is None:
+                context = Context.create()
+            context.bind_executor(self)
+            redaction_cfg = RedactionConfig.from_config(self._config) if self._config is not None else None
+            output = await run_governed_call(
+                registry=self._registry,
+                config=self._governed_config,
+                middleware_manager=self._middleware_manager,
+                module_id=module_id,
+                inputs=inputs,
+                context=context,
+                version_hint=version_hint,
+                redaction_config=redaction_cfg,
+            )
+            return output, PipelineTrace(module_id=module_id, strategy_name="governed")
         effective_strategy = self._effective_strategy(strategy)
         evaluator = self._policy_evaluator
         if evaluator is not None:
@@ -1315,7 +1372,11 @@ class Executor:
             return self._stream_timeout_error(module_id, pipeline)
 
         return StreamExecution(
-            source, self._strategy.step_names(), timeout_error=timeout_error, captures_completion=capture
+            source,
+            self._strategy.step_names(),
+            timeout_error=timeout_error,
+            captures_completion=capture,
+            await_cleanup_on_close=self._governed,
         )
 
     async def _stream(
@@ -1328,6 +1389,32 @@ class Executor:
         observation: _StreamObservation,
     ) -> AsyncGenerator[dict[str, Any], None]:
         self._validate_module_id(module_id)
+        if self._governed and self._governed_config is not None:
+            from contextlib import aclosing
+
+            from apcore.governed import run_governed_stream
+            from apcore.observability.context_logger import RedactionConfig
+
+            if context is None:
+                context = Context.create()
+            context.bind_executor(self)
+            redaction_cfg = RedactionConfig.from_config(self._config) if self._config is not None else None
+            async with aclosing(
+                run_governed_stream(
+                    registry=self._registry,
+                    config=self._governed_config,
+                    middleware_manager=self._middleware_manager,
+                    module_id=module_id,
+                    inputs=inputs,
+                    context=context,
+                    version_hint=version_hint,
+                    audit_observer=observation.record_audit_metadata,
+                    redaction_config=redaction_cfg,
+                )
+            ) as governed_chunks:
+                async for chunk in governed_chunks:
+                    yield chunk
+            return
         evaluator = self._policy_evaluator
         strategy = self._strategy
         if evaluator is not None:
@@ -1747,7 +1834,7 @@ class Executor:
         cursor: str | None = None,
         include_approval_required: bool = True,
     ) -> CapabilityPage:
-        """List public modules whose ACL proves visibility for this caller frame."""
+        """List public modules whose ACL or governed Authorizer proves visibility for this caller frame."""
         filters = _Filters.create(query, prefix, tags, readonly, limit, include_approval_required)
         return self._capability_discovery.list(
             self, context if context is not None else Context.create(), filters, cursor
@@ -1873,6 +1960,36 @@ class Executor:
             BuiltinApprovalGate,
             _requires_approval,
         )
+
+        if self._governed and self._governed_config is not None:
+            all_ids = self._registry.list(visibility=["public", "hidden"])
+            control_ids = [mid for mid in all_ids if mid.startswith("system.control.")]
+            read_modules_registered = any(
+                mid.startswith(("system.health.", "system.usage.", "system.manifest.")) for mid in all_ids
+            )
+            all_control_require_approval = bool(control_ids) and all(
+                _requires_approval(self._module_governance_annotations(mid)) for mid in control_ids
+            )
+            acl_configured = self._governed_config.authorizer is not None
+            handler_configured = self._governed_config.approval_handler is not None
+            # Governed Assembly Mode always wires built-in authorization and strict approval enforcement.
+            unprotected = (
+                bool(control_ids)
+                and not acl_configured
+                and not (all_control_require_approval and (handler_configured or True))
+            )
+            return GovernanceState(
+                control_modules_registered=bool(control_ids),
+                read_modules_registered=read_modules_registered,
+                acl_configured=acl_configured,
+                builtin_acl_gate_wired=True,
+                approval_handler_configured=handler_configured,
+                builtin_approval_gate_wired=True,
+                policy_strict=True,
+                all_control_modules_require_approval=all_control_require_approval,
+                unprotected_control_surface=unprotected,
+                governed_assembly=True,
+            )
 
         steps = self._strategy.steps
         # Gate detection is by TYPE, never by step name (PROTOCOL_SPEC 6.6.5.2).

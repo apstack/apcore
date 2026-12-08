@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
+use crate::audit::{AuditStatus, ExecutionState, ModuleOutcome};
 use crate::cancel::CancelToken;
 use crate::errors::{ErrorCode, ModuleError};
 use crate::pipeline::StepTrace;
@@ -120,6 +121,36 @@ pub struct StreamCompletion {
     pub middleware_after: StreamStepOutcome,
     /// Canonical error code if execution ended with an error.
     pub error_code: Option<String>,
+    /// 0.35 governed execution-state contract (`not_executed` | `executed` | `unknown`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_state: Option<ExecutionState>,
+    /// Convenience projection of `execution_state` (`Some(false)` / `Some(true)` / `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executed: Option<bool>,
+    /// 0.35 governed audit outcome status (`recorded` | `reservation_failed` | `post_commit_failed` | `dropped_fail_open`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_status: Option<AuditStatus>,
+    /// Audit record identifier for correlation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_id: Option<String>,
+    /// Attempt identifier for correlation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    /// Distributed trace identifier for correlation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    /// Caller-supplied idempotency key when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// Definite or ambiguous module outcome (`ok` | `error` | `cancelled` | `unknown`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_outcome: Option<ModuleOutcome>,
+    /// Underlying module error code when `module_outcome` is `error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_error_code: Option<String>,
+    /// Effective top-level retryability (always `Some(false)` on post-dispatch audit failure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
 }
 
 impl StreamCompletion {
@@ -130,8 +161,33 @@ impl StreamCompletion {
             output_validation: StreamStepOutcome::pending(validation_configured),
             middleware_after: StreamStepOutcome::pending(after_configured),
             error_code: None,
+            execution_state: None,
+            executed: None,
+            audit_status: None,
+            audit_id: None,
+            attempt_id: None,
+            trace_id: None,
+            idempotency_key: None,
+            module_outcome: None,
+            module_error_code: None,
+            retryable: None,
         }
     }
+}
+
+/// Optional governed audit settlement metadata attached to a [`StreamCompletion`].
+#[derive(Debug, Clone)]
+pub(crate) struct StreamAuditMetadata {
+    pub execution_state: ExecutionState,
+    pub executed: Option<bool>,
+    pub audit_status: AuditStatus,
+    pub audit_id: String,
+    pub attempt_id: String,
+    pub trace_id: String,
+    pub idempotency_key: Option<String>,
+    pub module_outcome: ModuleOutcome,
+    pub module_error_code: Option<String>,
+    pub retryable: Option<bool>,
 }
 
 /// The completion side of a tracked stream. Drain or close the owned chunks
@@ -156,6 +212,7 @@ impl Future for StreamCompletionHandle {
 }
 
 type ChunkSource<'a> = Pin<Box<dyn Stream<Item = Result<Value, ModuleError>> + Send + 'a>>;
+pub(crate) type CloseHandler = Box<dyn FnOnce(StreamRecorder, CancelToken) + Send>;
 
 /// The owned, pull-driven chunk stream for a tracked execution.
 /// Dropping it before exhaustion closes the invocation.
@@ -163,6 +220,7 @@ pub struct StreamChunks<'a> {
     source: Option<ChunkSource<'a>>,
     recorder: StreamRecorder,
     token: CancelToken,
+    on_close: Option<CloseHandler>,
 }
 
 impl<'a> StreamChunks<'a> {
@@ -175,6 +233,21 @@ impl<'a> StreamChunks<'a> {
             source: Some(source),
             recorder,
             token,
+            on_close: None,
+        }
+    }
+
+    pub(crate) fn with_close_handler(
+        source: ChunkSource<'a>,
+        recorder: StreamRecorder,
+        token: CancelToken,
+        on_close: CloseHandler,
+    ) -> Self {
+        Self {
+            source: Some(source),
+            recorder,
+            token,
+            on_close: Some(on_close),
         }
     }
 
@@ -182,9 +255,14 @@ impl<'a> StreamChunks<'a> {
     /// separate handle, and closing an already finished stream has no effect.
     pub fn close(&mut self) {
         if self.source.is_some() {
-            self.recorder.finish(StreamEndReason::ConsumerClosed, None);
-            self.token.cancel();
+            self.token
+                .cancel_with_reason(crate::cancel::CancelReason::CallerCancelled);
             self.source = None;
+            if let Some(handler) = self.on_close.take() {
+                handler(self.recorder.clone(), self.token.clone());
+            } else {
+                self.recorder.finish(StreamEndReason::ConsumerClosed, None);
+            }
         }
     }
 }
@@ -303,8 +381,26 @@ impl StreamRecorder {
         }
     }
 
+    pub(crate) fn record_audit_metadata(&self, meta: StreamAuditMetadata) {
+        let mut state = self.0.lock();
+        state.result.execution_state = Some(meta.execution_state);
+        state.result.executed = meta.executed;
+        state.result.audit_status = Some(meta.audit_status);
+        state.result.audit_id = Some(meta.audit_id);
+        state.result.attempt_id = Some(meta.attempt_id);
+        state.result.trace_id = Some(meta.trace_id);
+        state.result.idempotency_key = meta.idempotency_key;
+        state.result.module_outcome = Some(meta.module_outcome);
+        state.result.module_error_code = meta.module_error_code;
+        state.result.retryable = meta.retryable;
+    }
+
     pub(crate) fn record_failure(&self, error: &ModuleError) {
         self.finish(StreamEndReason::Failed, Some(error));
+    }
+
+    pub(crate) fn finish_with(&self, reason: StreamEndReason, error: Option<&ModuleError>) {
+        self.finish(reason, error);
     }
 
     fn finish(&self, reason: StreamEndReason, error: Option<&ModuleError>) {

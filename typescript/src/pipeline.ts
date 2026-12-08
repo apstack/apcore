@@ -341,6 +341,8 @@ export interface GovernanceState {
    * upstream gateway is invisible here by construction.
    */
   unprotectedControlSurface: boolean;
+  /** True when running in 0.35 Governed Assembly Mode; false for legacy pipeline mode. */
+  governedAssembly: boolean;
 }
 
 // ---------------------------------------------------------------------------

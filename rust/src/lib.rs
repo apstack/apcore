@@ -16,12 +16,15 @@ pub mod acl_handlers;
 pub mod approval;
 pub mod artifacts;
 pub mod async_task;
+pub mod audit;
+pub mod authorizer;
 pub mod bindings;
 pub mod builtin_steps;
 mod call_budget;
 pub mod cancel;
 pub mod capability;
 pub mod client;
+pub mod clock;
 pub mod config;
 pub mod context;
 pub mod context_key;
@@ -33,11 +36,13 @@ pub mod errors;
 pub mod events;
 pub mod executor;
 pub mod extensions;
+pub mod governed;
 mod interaction;
 pub mod lifecycle;
 pub mod middleware;
 pub mod module;
 pub mod observability;
+pub mod perception;
 pub mod pipeline;
 pub mod pipeline_config;
 pub mod policy;
@@ -61,16 +66,33 @@ pub use acl_handlers::{ACLConditionHandler, ConditionOutcome};
 #[cfg(feature = "macros")]
 pub use apcore_macros::module;
 pub use approval::{
-    AlwaysDenyHandler, ApprovalHandler, ApprovalRequest, ApprovalResult, AutoApproveHandler,
-    CallbackApprovalHandler,
+    AlwaysDenyHandler, ApprovalBinding, ApprovalConsumeResult, ApprovalHandler, ApprovalRequest,
+    ApprovalResult, ApprovalVerification, AutoApproveHandler, CallbackApprovalHandler,
+    GovernedApprovalHandler, InMemoryGovernedApprovalHandler,
 };
 pub use artifacts::{
     read_artifact, ArtifactContent, ArtifactRef, ArtifactStore, DEFAULT_ARTIFACT_READ_LIMIT,
     MAX_ARTIFACT_BYTES,
 };
+pub use audit::{
+    AuditAck, AuditApprovalStatus, AuditFailurePolicy, AuditOutcome, AuditPhase, AuditRecord,
+    AuditRecoveryPayload, AuditSink, AuditStatus, ExecutionState, InMemoryAuditSink, ModuleOutcome,
+    NoopAuditSink,
+};
+pub use authorizer::{
+    safe_check_visibility, AccessDecision as AuthorizationDecision, AllowAllAuthorizer,
+    AuthorizationPhase, AuthorizationRequest, Authorizer, CallbackAuthorizer, DecisionVerdict,
+    DenyAllAuthorizer, StaticAllowlistAuthorizer,
+    VisibilityDecision as AuthorizerVisibilityDecision, VisibilityHint,
+};
 pub use capability::{
     AccessHint, CallableDefinition, CapabilityPage, CapabilityQuery, CapabilitySearchProvider,
     ModuleSummary,
+};
+pub use clock::{Clock, FakeClock, SystemClock};
+pub use governed::{
+    canonical_args_digest, GovernedConfig, InputNormalizer, InvocationSnapshot,
+    DIGEST_ENCODING_VERSION,
 };
 // Note: `async_task::RetryConfig` is re-exported at the crate root as
 // `AsyncRetryConfig` to avoid colliding with `middleware::RetryConfig`,
@@ -95,7 +117,7 @@ pub use builtin_steps::{
     BuiltinModuleLookup, BuiltinOutputValidation, BuiltinReturnResult,
 };
 pub use call_budget::{CallBudget, CallBudgetSnapshot};
-pub use cancel::{CancelToken, ExecutionCancelledError};
+pub use cancel::{deadline_race_error_code, CancelReason, CancelToken, ExecutionCancelledError};
 pub use client::{APCore, APCoreOptions, APCoreStartupError, TypedModuleOptions};
 pub use config::{
     Config, ConfigMode, EnvStyle, ExecutorConfig, MetricsConfig, MountSource, NamespaceInfo,
@@ -114,7 +136,7 @@ pub use durable_input::{prepare_input_resume, InputRequiredError, InputResume};
 pub use error_formatter::{ErrorFormatter, ErrorFormatterRegistry};
 pub use errors::{
     ErrorCode, ErrorCodeRegistry, ModuleError, VersionIncompatibleError,
-    FRAMEWORK_ERROR_CODE_PREFIXES,
+    AUDIT_POST_COMMIT_FAILED_CODE, AUDIT_RESERVATION_FAILED_CODE, FRAMEWORK_ERROR_CODE_PREFIXES,
 };
 pub use events::circuit_breaker::{
     CircuitBreakerWrapper, CircuitEventSink, CircuitState, DEFAULT_OPEN_THRESHOLD,
@@ -193,9 +215,10 @@ pub use policy::{
     PolicyRule, PolicyVerdict,
 };
 pub use registry::registry::{
-    is_ephemeral_module_id, module_id_pattern, registry_events, OutputDeclaration, Registry,
-    RegistryEvents, DEFAULT_MODULE_VERSION, EPHEMERAL_NAMESPACE_PREFIX, MAX_MODULE_ID_LENGTH,
-    MODULE_ID_PATTERN, REGISTRY_EVENTS, RESERVED_WORDS,
+    is_ephemeral_module_id, module_id_pattern, registry_events, GenerationHandle, GenerationLease,
+    OutputDeclaration, Registry, RegistryEvents, SlotReloadReservation, DEFAULT_MODULE_VERSION,
+    EPHEMERAL_NAMESPACE_PREFIX, MAX_MODULE_ID_LENGTH, MODULE_ID_PATTERN, REGISTRY_EVENTS,
+    RESERVED_WORDS,
 };
 pub use registry::{
     class_name_to_segment, compute_base_id, derive_module_ids, detect_id_conflicts, ConflictResult,

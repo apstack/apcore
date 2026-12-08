@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 
 mod call_budget;
 mod capability_discovery;
+mod conformance_035_core_contracts;
 #[path = "conformance_env.rs"]
 mod conformance_env;
 mod post_validation_policy;

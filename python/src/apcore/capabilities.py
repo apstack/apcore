@@ -295,6 +295,11 @@ class _CapabilityDiscovery:
         descriptor = deepcopy(
             executor.registry._describe_registration(module_id, selected[0][0], warn_deprecation=False)
         )
+        if getattr(executor, "_governed", False) and getattr(executor, "_governed_config", None) is not None:
+            from apcore.module import ModuleAnnotations
+
+            live_ann = getattr(selected[0][0].module, "annotations", None)
+            descriptor.annotations = governance_union(live_ann, descriptor.annotations) or ModuleAnnotations()
         current = self._visible(executor, module_id, context, version_hint)
         if current is None or not _same_registration(selected[0], current[0]):
             return None
@@ -304,6 +309,37 @@ class _CapabilityDiscovery:
     def _visible(
         executor: Executor, module_id: str, context: Context, version_hint: str | None
     ) -> tuple[_Registration, VisibilityDecision] | None:
+        if getattr(executor, "_governed", False) and getattr(executor, "_governed_config", None) is not None:
+            from apcore.authorizer import safe_check_visibility
+            from apcore.module import ModuleAnnotations
+
+            selected = executor.registry._discovery_registration(module_id, version_hint)
+            if selected is None:
+                return None
+            reg = selected[0]
+            resolved_ver = executor.registry._effective_version(reg.module, reg.metadata)
+            if not executor.registry.is_enabled(module_id, version_slot=resolved_ver):
+                return None
+            live_ann = getattr(reg.module, "annotations", None)
+            if live_ann is not None and not live_ann.discoverable:
+                return None
+            desc = deepcopy(executor.registry._describe_registration(module_id, reg, warn_deprecation=False))
+            if desc.annotations is not None and not desc.annotations.discoverable:
+                return None
+            desc.annotations = governance_union(live_ann, desc.annotations) or ModuleAnnotations()
+            vis = safe_check_visibility(executor._governed_config.authorizer, module_id, desc, context)
+            if not vis.visible or vis.access_hint == "denied":
+                return None
+            if vis.access_hint == "requires_approval":
+                mapped = VisibilityDecision(True, approval_required=True, approval_conditional=False)
+            elif vis.access_hint == "allowed":
+                mapped = VisibilityDecision(True, approval_required=False, approval_conditional=False)
+            else:
+                mapped = VisibilityDecision(True, approval_required=False, approval_conditional=True)
+            if _still_current(executor, module_id, version_hint, selected):
+                return selected, mapped
+            return None
+
         strategy = executor.current_strategy
         if (
             context.identity is not None
@@ -350,7 +386,12 @@ def _same_registration(selected: _Registration, current: _Registration | None) -
 
 def _still_current(executor: Executor, module_id: str, version_hint: str | None, selected: _Registration) -> bool:
     current = executor.registry._discovery_registration(module_id, version_hint)
-    return _same_registration(selected, current) and not executor.toggle_state.is_disabled(module_id)
+    if not _same_registration(selected, current):
+        return False
+    if getattr(executor, "_governed", False) and getattr(executor, "_governed_config", None) is not None:
+        resolved_ver = executor.registry._effective_version(selected[0].module, selected[0].metadata)
+        return executor.registry.is_enabled(module_id, version_slot=resolved_ver)
+    return not executor.toggle_state.is_disabled(module_id)
 
 
 def _visibility_decision(acl: ACL | None, module_id: str, context: Context) -> VisibilityDecision:
@@ -373,6 +414,20 @@ def _visibility_decision(acl: ACL | None, module_id: str, context: Context) -> V
 
 
 def _access_hint(executor: Executor, module_id: str, annotations: Any, access: VisibilityDecision) -> AccessHint:
+    if getattr(executor, "_governed", False) and getattr(executor, "_governed_config", None) is not None:
+        base_hint: AccessHint = (
+            "requires_approval"
+            if access.approval_required
+            else ("conditional" if access.approval_conditional else "allowed")
+        )
+        effective_policy = executor._governed_config.policy or ExecutionPolicy()
+        needs_approval = bool(
+            (annotations is not None and annotations.requires_approval)
+            or effective_policy.resolve(module_id, annotations).needs_approval
+        )
+        if needs_approval and base_hint == "allowed":
+            return "requires_approval"
+        return base_hint
     gate = next((step for step in executor.current_strategy.steps if type(step) is BuiltinApprovalGate), None)
     if gate is not None:
         enforces = gate.policy.strict or gate.handler is not None or executor._policy_evaluator is not None

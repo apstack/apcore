@@ -371,6 +371,7 @@ impl Registry {
                                 Arc::clone(&dm.module),
                                 dm.descriptor.clone(),
                             );
+                            self.bump_slot_generation(&dm.name, &dm.descriptor.version);
                             core.sources.insert(dm.name.clone(), dm.source.clone());
                         }
                         published

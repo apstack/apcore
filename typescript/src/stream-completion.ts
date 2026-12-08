@@ -14,6 +14,19 @@ export type StreamStepOutcome =
 
 type Chunk = Record<string, unknown>;
 
+export interface StreamAuditMetadata {
+  readonly executionState?: 'not_executed' | 'unknown' | 'executed';
+  readonly executed?: boolean | null;
+  readonly auditStatus?: 'recorded' | 'reservation_failed' | 'post_commit_failed' | 'dropped_fail_open';
+  readonly auditId?: string;
+  readonly attemptId?: string;
+  readonly traceId?: string;
+  readonly idempotencyKey?: string | null;
+  readonly moduleOutcome?: 'ok' | 'error' | 'cancelled' | 'unknown';
+  readonly moduleErrorCode?: string | null;
+  readonly retryable?: boolean;
+}
+
 export interface StreamCompletion {
   readonly reason: StreamCompletionReason;
   /** Detached invocation output at the output-validation boundary. May contain sensitive data. */
@@ -21,6 +34,16 @@ export interface StreamCompletion {
   readonly outputValidation: StreamStepOutcome;
   readonly middlewareAfter: StreamStepOutcome;
   readonly errorCode: string | null;
+  readonly executionState?: 'not_executed' | 'unknown' | 'executed';
+  readonly executed?: boolean | null;
+  readonly auditStatus?: 'recorded' | 'reservation_failed' | 'post_commit_failed' | 'dropped_fail_open';
+  readonly auditId?: string;
+  readonly attemptId?: string;
+  readonly traceId?: string;
+  readonly idempotencyKey?: string | null;
+  readonly moduleOutcome?: 'ok' | 'error' | 'cancelled' | 'unknown';
+  readonly moduleErrorCode?: string | null;
+  readonly retryable?: boolean;
 }
 
 export interface StreamExecution {
@@ -51,10 +74,15 @@ export class StreamCompletionTracker {
   output: Chunk | null = null;
   inPostProcessing = false;
   terminalErrorCode: string | null = null;
+  auditMetadata: StreamAuditMetadata | null = null;
   armDeadline?: (deadline: number | null) => void;
   watchPostCancellation?: (token: CancelToken | null) => void;
 
   constructor(private readonly configuredSteps: readonly string[]) {}
+
+  recordAuditMetadata(meta: StreamAuditMetadata): void {
+    this.auditMetadata = { ...meta };
+  }
 
   result(reason: StreamCompletionReason, errorCode: string | null): StreamCompletion {
     const context = this.context;
@@ -68,6 +96,7 @@ export class StreamCompletionTracker {
     return {
       reason, errorCode, output: this.output,
       outputValidation: step('output_validation'), middlewareAfter: step('middleware_after'),
+      ...(this.auditMetadata ?? {}),
     };
   }
 }
@@ -89,6 +118,7 @@ export function createStreamExecution(
   moduleId: string,
   tracker: StreamCompletionTracker,
   callerDeadline: number | null,
+  awaitCleanupOnClose = false,
 ): StreamExecution {
   let resolve!: (receipt: StreamCompletion) => void;
   const completion = new Promise<StreamCompletion>((publish) => { resolve = publish; });
@@ -118,18 +148,46 @@ export function createStreamExecution(
   }
 
   function onCancelled(): void {
+    if (settled) return;
     interruption = new ExecutionCancelledError();
+    if (awaitCleanupOnClose) {
+      token.signal.removeEventListener('abort', onCancelled);
+      postSignal?.removeEventListener('abort', onCancelled);
+      token.cancel();
+      const cleanup = source.return(undefined);
+      trackExecution(token, cleanup);
+      void cleanup
+        .catch(() => {})
+        .finally(() => {
+          settle('cancelled', interruption!.code);
+        });
+      return;
+    }
     settle('cancelled', interruption.code);
     token.cancel();
     stopSource();
   }
 
   function expireDeadline(): void {
+    if (settled) return;
     const budget = Math.max(0, Math.ceil(deadlineMs! - startedAt!));
     const context = tracker.context;
     interruption = context !== null && policyInvocationOf(context)?.evaluating
       ? new PolicyEvaluationError(moduleId)
       : new ModuleTimeoutError(moduleId, budget, { retryable: isModuleIdempotent(context?.module) });
+    if (awaitCleanupOnClose) {
+      token.signal.removeEventListener('abort', onCancelled);
+      postSignal?.removeEventListener('abort', onCancelled);
+      token.cancel('timeout');
+      const cleanup = source.return(undefined);
+      trackExecution(token, cleanup);
+      void cleanup
+        .catch(() => {})
+        .finally(() => {
+          settle('timed_out', interruption!.code);
+        });
+      return;
+    }
     // Publish the deadline's own error before the interruption reaches the
     // producer as cancellation. Its physical shutdown may still be pending.
     settle('timed_out', interruption.code);
@@ -158,6 +216,20 @@ export function createStreamExecution(
   async function close(): Promise<void> {
     if (settled) return;
     closed = true;
+    if (awaitCleanupOnClose) {
+      // Remove abort listener BEFORE cancelling so onCancelled() cannot publish
+      // completion before source.return() finishes governed outcome audit settlement.
+      token.signal.removeEventListener('abort', onCancelled);
+      postSignal?.removeEventListener('abort', onCancelled);
+      token.cancel();
+      try {
+        await source.return(undefined);
+      } catch {
+        // Generator cleanup error already captured or ignored on explicit close.
+      }
+      settle('consumer_closed');
+      return;
+    }
     settle('consumer_closed');
     token.cancel();
     stopSource();
@@ -172,12 +244,14 @@ export function createStreamExecution(
           startedAt = Date.now();
           if (token.signal.aborted) onCancelled();
           else token.signal.addEventListener('abort', onCancelled, { once: true });
-          tracker.armDeadline?.(callerDeadline);
+          if (!awaitCleanupOnClose) {
+            tracker.armDeadline?.(callerDeadline);
+          }
           if (interruption) throw interruption;
         }
         const result = await awaitExecution(source.next(), token, moduleId, 0, false);
         if (closed) return end;
-        if (!settled && deadlineMs !== undefined && Date.now() >= deadlineMs) expireDeadline();
+        if (!awaitCleanupOnClose && !settled && deadlineMs !== undefined && Date.now() >= deadlineMs) expireDeadline();
         if (interruption) throw interruption;
         if (result.done) settle('completed');
         return result;

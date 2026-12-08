@@ -29,7 +29,9 @@ from apcore.registry.registry import (
     MODULE_ID_PATTERN,
     REGISTRY_EVENTS,
     RESERVED_WORDS,
+    GenerationHandle,
     Registry,
+    ReloadReservation,
 )
 from apcore.registry.scanner import scan_extensions, scan_multi_root
 from apcore.registry.types import DependencyInfo, DiscoveredModule, ModuleDescriptor
@@ -41,12 +43,14 @@ __all__ = [
     "DependencyInfo",
     "DiscoveredModule",
     "EPHEMERAL_NAMESPACE_PREFIX",
+    "GenerationHandle",
     "MAX_MODULE_ID_LENGTH",
     "MODULE_ID_PATTERN",
     "ModuleDescriptor",
     "REGISTRY_EVENTS",
     "RESERVED_WORDS",
     "Registry",
+    "ReloadReservation",
     "MAX_MODULE_ID_LEN",
     "class_name_to_segment",
     "detect_id_conflicts",

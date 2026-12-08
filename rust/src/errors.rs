@@ -272,6 +272,14 @@ pub enum ErrorCode {
     ContextBindingError,
 }
 
+/// 0.35 Core Contracts P0-2: fail-closed pre-dispatch audit reservation failed wire code.
+/// Represented via `ModuleError::audit_reservation_failed` to keep `ErrorCode` source-compatible with 0.34.1.
+pub const AUDIT_RESERVATION_FAILED_CODE: &str = "AUDIT_RESERVATION_FAILED";
+
+/// 0.35 Core Contracts P0-2: fail-closed post-dispatch outcome audit failed wire code.
+/// Represented via `ModuleError::audit_post_commit_failed` to keep `ErrorCode` source-compatible with 0.34.1.
+pub const AUDIT_POST_COMMIT_FAILED_CODE: &str = "AUDIT_POST_COMMIT_FAILED";
+
 impl ErrorCode {
     /// All `ErrorCode` variants defined by the protocol.
     ///
@@ -390,13 +398,16 @@ impl ErrorCode {
 /// [`ErrorCodeRegistry::register`] for the exact-code collision check and to
 /// seed the registry's `all_codes` set.
 pub static FRAMEWORK_CODES: std::sync::LazyLock<HashSet<String>> = std::sync::LazyLock::new(|| {
-    ErrorCode::ALL
+    let mut codes: HashSet<String> = ErrorCode::ALL
         .iter()
         .filter_map(|c| match serde_json::to_value(c) {
             Ok(serde_json::Value::String(s)) => Some(s),
             _ => None,
         })
-        .collect()
+        .collect();
+    codes.insert(AUDIT_RESERVATION_FAILED_CODE.to_string());
+    codes.insert(AUDIT_POST_COMMIT_FAILED_CODE.to_string());
+    codes
 });
 
 fn reserved_code_reason(code: &str) -> Option<Cow<'static, str>> {
@@ -884,6 +895,34 @@ impl ModuleError {
             "The input was malformed or missing required fields. Check the values against the \
              module's input_schema and retry with corrected input.",
         )
+    }
+
+    /// 0.35 Core Contracts P0-2: fail-closed pre-dispatch audit reservation failed.
+    /// Uses `wire_code = "AUDIT_RESERVATION_FAILED"` while keeping `ErrorCode` 0.34.1-compatible.
+    #[must_use]
+    pub fn audit_reservation_failed(
+        message: impl Into<String>,
+        details: HashMap<String, serde_json::Value>,
+    ) -> Self {
+        let mut err = Self::new(ErrorCode::ModuleExecuteError, message)
+            .with_retryable(false)
+            .with_user_fixable(false);
+        err.store_wire_code(Some(AUDIT_RESERVATION_FAILED_CODE.to_string()));
+        err.with_details(details)
+    }
+
+    /// 0.35 Core Contracts P0-2: fail-closed post-dispatch outcome audit failed.
+    /// Uses `wire_code = "AUDIT_POST_COMMIT_FAILED"` while keeping `ErrorCode` 0.34.1-compatible.
+    #[must_use]
+    pub fn audit_post_commit_failed(
+        message: impl Into<String>,
+        details: HashMap<String, serde_json::Value>,
+    ) -> Self {
+        let mut err = Self::new(ErrorCode::ModuleExecuteError, message)
+            .with_retryable(false)
+            .with_user_fixable(false);
+        err.store_wire_code(Some(AUDIT_POST_COMMIT_FAILED_CODE.to_string()));
+        err.with_details(details)
     }
 
     /// A `TaskStore` backend is unreachable or refused an operation (D-92).

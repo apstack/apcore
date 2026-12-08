@@ -433,7 +433,9 @@ impl Registry {
         );
         core.lowercase_map
             .insert(name.to_lowercase(), name.to_owned());
+        let published_version = descriptor.version.clone();
         core.publish_active_module(name, Arc::clone(module), descriptor);
+        self.bump_slot_generation(name, &published_version);
         if let Some(runtime) = async_runtime {
             core.ref_counts.insert(
                 name.to_owned(),

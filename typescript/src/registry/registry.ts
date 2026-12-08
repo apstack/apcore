@@ -7,7 +7,9 @@ import type { Config } from '../config.js';
 import { getDefault } from '../config-defaults.js';
 import type { Context } from '../context.js';
 import { createEvent, type ApCoreEvent, type EventEmitter } from '../events/emitter.js';
-import type { CancelToken } from '../cancel.js';
+import type { CancelReason, CancelToken } from '../cancel.js';
+import { type Clock, SystemClock } from '../clock.js';
+import { uuidV4 } from '../utils/uuid.js';
 import {
   DependencyVersionMismatchError,
   DuplicateModuleIdError,
@@ -125,6 +127,30 @@ export interface RegistryOptions {
   /** Pass a capability to enable discovery explicitly, or null to use only in-memory operations. */
   filesystem?: RegistryFilesystem | null;
   lifecycleCallbacks?: LifecycleCallbacks;
+  /** Explicit namespace identifier used for 9-field approval bindings. */
+  registryNamespace?: string | null;
+}
+
+/**
+ * Slot-qualified immutable registration handle (0.35 Core Contracts §2.3).
+ */
+export interface GenerationHandle {
+  readonly moduleId: string;
+  readonly versionSlot: string;
+  readonly generation: number;
+}
+
+/**
+ * Exclusive reload ownership token for a single (moduleId, versionSlot) (0.35 Core Contracts §2.3).
+ */
+export interface SlotReloadReservation {
+  readonly handle: GenerationHandle;
+  readonly reservationId: string;
+}
+
+export interface GenerationLease {
+  readonly handle: GenerationHandle;
+  release(): void;
 }
 
 interface DiscoveredRegistration {
@@ -506,10 +532,25 @@ export class Registry {
   private readonly _filesystem: RegistryFilesystem | null;
   /** @internal Used by components that share this registry's lifecycle. */
   readonly lifecycleCallbacks: LifecycleCallbacks;
+  /** Namespace identifier used for 9-field approval bindings. */
+  readonly registryNamespace: string;
+
+  // 0.35 slot-qualified generation / reload / enable-disable state
+  private readonly _versionSlots = new Map<string, Map<string, unknown>>();
+  private readonly _versionSlotMeta = new Map<string, Map<string, Record<string, unknown>>>();
+  private readonly _slotGenerations = new Map<string, number>();
+  private readonly _slotDisabled = new Set<string>();
+  private readonly _slotReservations = new Map<string, SlotReloadReservation>();
+  private readonly _slotClosedAdmissions = new Set<string>();
+  private readonly _genLeases = new Map<string, number>();
+  private readonly _genTokens = new Map<string, Set<CancelToken>>();
+  private readonly _genCommitTokens = new Map<string, Set<CancelToken>>();
+  private readonly _genDrainWaiters = new Map<string, Set<() => void>>();
 
   constructor(options?: RegistryOptions) {
     this._filesystem = options?.filesystem ?? null;
     this.lifecycleCallbacks = options?.lifecycleCallbacks ?? new LifecycleCallbacks();
+    this.registryNamespace = options?.registryNamespace ?? `reg-${uuidV4().replace(/-/g, '').slice(0, 12)}`;
     const config = options?.config ?? null;
     const extensionsDir = options?.extensionsDir ?? null;
     const extensionsDirs = options?.extensionsDirs ?? null;
@@ -1063,7 +1104,7 @@ export class Registry {
           if (errors.length > 0) {
             throw new InvalidInputError(`Custom validator rejected module '${moduleId}': ${errors.join('; ')}`);
           }
-          this._assertNoIdConflict(moduleId);
+          this._assertNoIdConflict(moduleId, RESERVED_WORDS, undefined, version);
           return this._registerWithOnLoad(moduleId, module, version, metadata, options, ephemeral);
         });
       }
@@ -1073,7 +1114,7 @@ export class Registry {
     }
 
     // 4. Duplicate detection (sync — preserves backward compat with `.toThrow()` tests)
-    this._assertNoIdConflict(moduleId);
+    this._assertNoIdConflict(moduleId, RESERVED_WORDS, undefined, version);
 
     return this._registerWithOnLoad(moduleId, module, version, metadata, options, ephemeral);
   }
@@ -1093,7 +1134,12 @@ export class Registry {
    * and a `duplicate_id` conflict is reported as DuplicateModuleIdError while
    * every other error-severity conflict is InvalidInputError.
    */
-  private _assertNoIdConflict(moduleId: string, reservedWords: ReadonlySet<string> = RESERVED_WORDS, managed?: ReloadReservation): void {
+  private _assertNoIdConflict(
+    moduleId: string,
+    reservedWords: ReadonlySet<string> = RESERVED_WORDS,
+    managed?: ReloadReservation,
+    version?: string | null,
+  ): void {
     const reservation = this._managedReloads.get(moduleId);
     if (reservation !== undefined && reservation !== managed) throw new DuplicateModuleIdError(moduleId);
     const conflict = detectIdConflicts(
@@ -1165,6 +1211,16 @@ export class Registry {
         discoveryToken: Object.freeze({}), references: 0, drainWaiters: new Set(),
       });
       this._moduleMeta.set(moduleId, merged);
+      const slotVersion = String(merged['version'] ?? '1.0.0');
+      let slots = this._versionSlots.get(moduleId);
+      if (!slots) {
+        slots = new Map();
+        this._versionSlots.set(moduleId, slots);
+      }
+      slots.set(slotVersion, module);
+      const slotKey = this._slotKey(moduleId, slotVersion);
+      // Advance generation monotonically on every publication (including re-registration after unregister).
+      this._slotGenerations.set(slotKey, (this._slotGenerations.get(slotKey) ?? 0) + 1);
       this._lowercaseMap.set(moduleId.toLowerCase(), moduleId);
       if (options?.sourceFile !== undefined) this._sourceFiles.set(moduleId, options.sourceFile);
       if (options?.managed) options.managed.publishedVersion = String(merged['version'] ?? '1.0.0');
@@ -1304,6 +1360,8 @@ export class Registry {
   private _detach(moduleId: string): unknown {
     const module = this._modules.get(moduleId);
     this._modules.delete(moduleId);
+    this._versionSlots.delete(moduleId);
+    this._versionSlotMeta.delete(moduleId);
     this._moduleMeta.delete(moduleId);
     this._sourceFiles.delete(moduleId);
     this._schemaCache.delete(moduleId);
@@ -1312,6 +1370,22 @@ export class Registry {
     this._draining.delete(moduleId);
     this._unavailable.delete(moduleId);
     this._executionGenerations.delete(moduleId);
+    // Advance all slot generations for moduleId and cancel in-flight commit tokens so
+    // no stale Step 8 admission can lease or dispatch a removed registration.
+    const prefix = `${moduleId}@`;
+    for (const key of [...this._slotGenerations.keys()]) {
+      if (key.startsWith(prefix)) {
+        this._slotGenerations.set(key, (this._slotGenerations.get(key) ?? 0) + 1);
+      }
+    }
+    for (const [hKey, ctokens] of [...this._genCommitTokens.entries()]) {
+      if (hKey.startsWith(prefix)) {
+        this._genCommitTokens.delete(hKey);
+        for (const tok of ctokens) {
+          tok.cancel('host_shutdown');
+        }
+      }
+    }
     return module;
   }
 
@@ -2852,5 +2926,608 @@ export class Registry {
 
   private _assertOpen(): void {
     if (this._shutdown) throw new InvalidInputError('Registry has been shut down');
+  }
+
+  // ----- 0.35 Slot-Qualified Generation & Reload Primitives -----
+
+  private _slotKey(moduleId: string, versionSlot: string): string {
+    return `${moduleId}@${versionSlot}`;
+  }
+
+  private _handleKey(handle: GenerationHandle): string {
+    return `${handle.moduleId}@${handle.versionSlot}#${handle.generation}`;
+  }
+
+  private _resolveSlot(moduleId: string, versionSlot?: string | null): [string, string] {
+    if (!this._modules.has(moduleId) && !this._versionSlots.has(moduleId)) {
+      throw new ModuleNotFoundError(moduleId);
+    }
+    const slots = this._versionSlots.get(moduleId);
+    if (versionSlot != null) {
+      if (slots && slots.has(versionSlot)) {
+        return [moduleId, versionSlot];
+      }
+      const metaVersion = String(this._moduleMeta.get(moduleId)?.['version'] ?? '1.0.0');
+      if (metaVersion === versionSlot) {
+        return [moduleId, versionSlot];
+      }
+      throw new ModuleNotFoundError(moduleId);
+    }
+    const metaVersion = String(this._moduleMeta.get(moduleId)?.['version'] ?? '1.0.0');
+    return [moduleId, metaVersion];
+  }
+
+  private _slotGeneration(slotKey: string): number {
+    return this._slotGenerations.get(slotKey) ?? 1;
+  }
+
+  resolveSlotSnapshot(
+    moduleId: string,
+    versionSlot?: string | null,
+  ): { module: unknown; descriptor: ModuleDescriptor | null; handle: GenerationHandle } {
+    const [mid, slot] = this._resolveSlot(moduleId, versionSlot);
+    const mod = this._versionSlots.get(mid)?.get(slot) ?? this._modules.get(mid);
+    if (mod === undefined) {
+      throw new ModuleNotFoundError(mid);
+    }
+    const key = this._slotKey(mid, slot);
+    const generation = this._slotGeneration(key);
+    this._slotGenerations.set(key, generation);
+    const handle: GenerationHandle = Object.freeze({ moduleId: mid, versionSlot: slot, generation });
+    const slotMeta = this._versionSlotMeta.get(mid)?.get(slot);
+    let descriptor: ModuleDescriptor | null;
+    if (slotMeta !== undefined) {
+      const m = mod as Record<string, unknown>;
+      const slotAnn = (slotMeta['annotations'] as ModuleAnnotations | null | undefined) ?? null;
+      descriptor = {
+        moduleId: mid,
+        name: String(slotMeta['name'] ?? mid),
+        description: String(slotMeta['description'] ?? m['description'] ?? ''),
+        documentation: typeof slotMeta['documentation'] === 'string' ? slotMeta['documentation'] : null,
+        inputSchema: (m['inputSchema'] ?? m['input_schema'] ?? { type: 'object' }) as Record<string, unknown>,
+        outputSchema: (m['outputSchema'] ?? m['output_schema'] ?? { type: 'object' }) as Record<string, unknown>,
+        version: slot,
+        tags: Array.isArray(slotMeta['tags']) ? (slotMeta['tags'] as string[]) : [],
+        annotations: slotAnn,
+        examples: [],
+        metadata: { ...slotMeta },
+        sunsetDate: null,
+        dependencies: [],
+      };
+    } else {
+      descriptor = this.getDefinition(mid);
+    }
+    return { module: mod, descriptor, handle };
+  }
+
+  getSlotModule(moduleId: string, versionSlot?: string | null): unknown {
+    const [mid, slot] = this._resolveSlot(moduleId, versionSlot);
+    return this._versionSlots.get(mid)?.get(slot) ?? this._modules.get(mid);
+  }
+
+  /** Register an additional distinct version slot for an already-registered moduleId. */
+  async registerVersionSlot(
+    moduleId: string,
+    module: unknown,
+    versionSlot: string,
+    metadata?: Record<string, unknown> | null,
+  ): Promise<GenerationHandle> {
+    this._assertOpen();
+    validateModuleId(moduleId, false);
+    this._assertModuleStructure(moduleId, module);
+    if (!this._modules.has(moduleId)) {
+      await this.register(moduleId, module, versionSlot, metadata);
+      return this.currentGenerationHandle(moduleId, versionSlot);
+    }
+    let slots = this._versionSlots.get(moduleId);
+    if (!slots) {
+      slots = new Map();
+      const existingVer = String(this._moduleMeta.get(moduleId)?.['version'] ?? '1.0.0');
+      slots.set(existingVer, this._modules.get(moduleId));
+      this._versionSlots.set(moduleId, slots);
+    }
+    if (slots.has(versionSlot)) {
+      throw new DuplicateModuleIdError(moduleId);
+    }
+    slots.set(versionSlot, module);
+    let slotMetas = this._versionSlotMeta.get(moduleId);
+    if (!slotMetas) {
+      slotMetas = new Map();
+      this._versionSlotMeta.set(moduleId, slotMetas);
+    }
+    const mergedSlotMeta = mergeModuleMetadata(module as Record<string, unknown>, {
+      ...(metadata ?? {}),
+      version: versionSlot,
+    });
+    slotMetas.set(versionSlot, mergedSlotMeta);
+    const key = this._slotKey(moduleId, versionSlot);
+    // Advance monotonically across unregister + re-register (never reset back to 1).
+    const nextGen = (this._slotGenerations.get(key) ?? 0) + 1;
+    this._slotGenerations.set(key, nextGen);
+    return Object.freeze({ moduleId, versionSlot, generation: nextGen });
+  }
+
+  currentGenerationHandle(moduleId: string, versionSlot?: string | null): GenerationHandle {
+    const [mid, slot] = this._resolveSlot(moduleId, versionSlot);
+    const key = this._slotKey(mid, slot);
+    const generation = this._slotGeneration(key);
+    this._slotGenerations.set(key, generation);
+    return Object.freeze({ moduleId: mid, versionSlot: slot, generation });
+  }
+
+  isEnabled(moduleId: string, versionSlot?: string | null): boolean {
+    const [mid, slot] = this._resolveSlot(moduleId, versionSlot);
+    return !this._slotDisabled.has(this._slotKey(mid, slot));
+  }
+
+  disable(moduleId: string, versionSlot?: string | null): GenerationHandle {
+    const [mid, slot] = this._resolveSlot(moduleId, versionSlot);
+    const key = this._slotKey(mid, slot);
+    this._slotDisabled.add(key);
+    const gen = this._slotGeneration(key) + 1;
+    this._slotGenerations.set(key, gen);
+    return Object.freeze({ moduleId: mid, versionSlot: slot, generation: gen });
+  }
+
+  enable(moduleId: string, versionSlot?: string | null): GenerationHandle {
+    const [mid, slot] = this._resolveSlot(moduleId, versionSlot);
+    const key = this._slotKey(mid, slot);
+    this._slotDisabled.delete(key);
+    const gen = this._slotGeneration(key) + 1;
+    this._slotGenerations.set(key, gen);
+    return Object.freeze({ moduleId: mid, versionSlot: slot, generation: gen });
+  }
+
+  beginReload(moduleId: string, versionSlot?: string | null): SlotReloadReservation {
+    const [mid, slot] = this._resolveSlot(moduleId, versionSlot);
+    const key = this._slotKey(mid, slot);
+    if (this._slotReservations.has(key)) {
+      throw new ModuleReloadConflictError(`Reload already in progress for '${mid}' slot '${slot}'`);
+    }
+    const gen = this._slotGeneration(key);
+    const handle: GenerationHandle = Object.freeze({ moduleId: mid, versionSlot: slot, generation: gen });
+    const reservation: SlotReloadReservation = Object.freeze({
+      handle,
+      reservationId: `rld-${uuidV4().replace(/-/g, '').slice(0, 12)}`,
+    });
+    this._slotReservations.set(key, reservation);
+    return reservation;
+  }
+
+  closeAdmissions(handle: GenerationHandle): void {
+    const key = this._slotKey(handle.moduleId, handle.versionSlot);
+    if (this._slotGeneration(key) !== handle.generation) {
+      throw new ModuleReloadConflictError(`Stale GenerationHandle for '${handle.moduleId}'`);
+    }
+    this._slotClosedAdmissions.add(key);
+  }
+
+  admissionsOpen(handle: GenerationHandle): boolean {
+    const key = this._slotKey(handle.moduleId, handle.versionSlot);
+    return (
+      !this._slotClosedAdmissions.has(key) &&
+      this._slotGeneration(key) === handle.generation
+    );
+  }
+
+  activeLeases(handle: GenerationHandle): number {
+    return this._genLeases.get(this._handleKey(handle)) ?? 0;
+  }
+
+  private _slotStillRegistered(handle: GenerationHandle): boolean {
+    if (!this._modules.has(handle.moduleId)) return false;
+    const desc = this._moduleMeta.get(handle.moduleId);
+    if (desc && desc.version === handle.versionSlot) return true;
+    return this._versionSlots.get(handle.moduleId)?.has(handle.versionSlot) === true;
+  }
+
+  /**
+   * Register an in-flight Step 8 admission commit WITHOUT incrementing `activeLeases(handle)`.
+   * Guarantees zero execution leases are visible during failed/stalled approval consumption (§2.5.B).
+   */
+  beginAdmissionCommit(
+    handle: GenerationHandle,
+    cancelToken?: CancelToken | null,
+  ): { release: () => void } {
+    const slotKey = this._slotKey(handle.moduleId, handle.versionSlot);
+    if (
+      this._shutdown != null ||
+      !this._slotStillRegistered(handle) ||
+      this._draining.has(handle.moduleId) ||
+      this._slotClosedAdmissions.has(slotKey) ||
+      this._slotDisabled.has(slotKey) ||
+      this._slotGeneration(slotKey) !== handle.generation
+    ) {
+      throw new ModuleReloadConflictError(`Admissions closed or generation stale for '${handle.moduleId}'`);
+    }
+    const hKey = this._handleKey(handle);
+    if (cancelToken) {
+      let ctokens = this._genCommitTokens.get(hKey);
+      if (!ctokens) {
+        ctokens = new Set();
+        this._genCommitTokens.set(hKey, ctokens);
+      }
+      ctokens.add(cancelToken);
+    }
+    let released = false;
+    return {
+      release: () => {
+        if (released) return;
+        released = true;
+        if (cancelToken) {
+          const ctokens = this._genCommitTokens.get(hKey);
+          if (ctokens) {
+            ctokens.delete(cancelToken);
+            if (ctokens.size === 0) this._genCommitTokens.delete(hKey);
+          }
+        }
+      },
+    };
+  }
+
+  acquireGenerationLease(
+    handle: GenerationHandle,
+    cancelToken?: CancelToken | null,
+  ): GenerationLease {
+    const slotKey = this._slotKey(handle.moduleId, handle.versionSlot);
+    if (
+      this._shutdown != null ||
+      !this._slotStillRegistered(handle) ||
+      this._draining.has(handle.moduleId) ||
+      this._slotClosedAdmissions.has(slotKey) ||
+      this._slotDisabled.has(slotKey) ||
+      this._slotGeneration(slotKey) !== handle.generation
+    ) {
+      throw new ModuleReloadConflictError(`Admissions closed or generation stale for '${handle.moduleId}'`);
+    }
+    const hKey = this._handleKey(handle);
+    this._genLeases.set(hKey, (this._genLeases.get(hKey) ?? 0) + 1);
+    const execGen = this._executionGenerations.get(handle.moduleId);
+    if (execGen) {
+      execGen.references += 1;
+    }
+    if (cancelToken) {
+      let tokens = this._genTokens.get(hKey);
+      if (!tokens) {
+        tokens = new Set();
+        this._genTokens.set(hKey, tokens);
+      }
+      tokens.add(cancelToken);
+    }
+    let released = false;
+    return {
+      handle,
+      release: () => {
+        if (released) return;
+        released = true;
+        if (execGen) {
+          execGen.references = Math.max(0, execGen.references - 1);
+          if (execGen.references === 0) {
+            for (const wake of [...execGen.drainWaiters]) wake();
+          }
+        }
+        if (cancelToken) {
+          const tokens = this._genTokens.get(hKey);
+          if (tokens) {
+            tokens.delete(cancelToken);
+            if (tokens.size === 0) this._genTokens.delete(hKey);
+          }
+        }
+        const count = this._genLeases.get(hKey) ?? 0;
+        if (count <= 1) {
+          this._genLeases.delete(hKey);
+          const waiters = this._genDrainWaiters.get(hKey);
+          if (waiters) {
+            this._genDrainWaiters.delete(hKey);
+            for (const wake of waiters) wake();
+          }
+        } else {
+          this._genLeases.set(hKey, count - 1);
+        }
+      },
+    };
+  }
+
+  async waitForDrain(
+    handle: GenerationHandle,
+    timeoutMs?: number | null,
+    clock?: Clock | null,
+  ): Promise<boolean> {
+    const hKey = this._handleKey(handle);
+    if ((this._genLeases.get(hKey) ?? 0) === 0) return true;
+    const clk = clock ?? new SystemClock();
+    const deadline = timeoutMs != null ? clk.monotonicMs() + timeoutMs : null;
+    if (deadline !== null && clk.monotonicMs() >= deadline) return false;
+
+    const drainPromise = new Promise<boolean>((resolve) => {
+      let waiters = this._genDrainWaiters.get(hKey);
+      if (!waiters) {
+        waiters = new Set();
+        this._genDrainWaiters.set(hKey, waiters);
+      }
+      const onDrain = () => {
+        waiters?.delete(onDrain);
+        resolve(true);
+      };
+      waiters.add(onDrain);
+    });
+
+    if (deadline === null) {
+      return await drainPromise;
+    }
+
+    const timerPromise = clk.sleepUntilMs(deadline).then(() => (this._genLeases.get(hKey) ?? 0) === 0);
+    return await Promise.race([drainPromise, timerPromise]);
+  }
+
+  cancelGeneration(handle: GenerationHandle, reason: CancelReason = 'host_shutdown'): number {
+    const hKey = this._handleKey(handle);
+    const tokens = [...(this._genTokens.get(hKey) ?? [])];
+    const commitTokens = [...(this._genCommitTokens.get(hKey) ?? [])];
+    for (const token of tokens) {
+      token.cancel(reason);
+    }
+    for (const token of commitTokens) {
+      token.cancel(reason);
+    }
+    return tokens.length;
+  }
+
+  private _validateReplacementSchema(moduleId: string, schema: unknown, label: string): void {
+    const validTypes = new Set(['object', 'array', 'string', 'integer', 'number', 'boolean', 'null']);
+    const numericKeys = ['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf'] as const;
+    const nonnegIntKeys = ['minLength', 'maxLength', 'minItems', 'maxItems', 'minProperties', 'maxProperties'] as const;
+
+    const checkNode = (node: unknown, path: string, depth: number): void => {
+      if (depth > 64) {
+        throw new InvalidInputError(`Replacement module '${moduleId}' ${label} exceeds max depth`);
+      }
+      if (typeof node === 'boolean') return;
+      if (node == null || typeof node !== 'object' || Array.isArray(node)) {
+        throw new InvalidInputError(`Replacement module '${moduleId}' has non-object schema node at ${path}`);
+      }
+      const rec = node as Record<string, unknown>;
+      if ('type' in rec) {
+        const t = rec['type'];
+        if (typeof t === 'string') {
+          if (!validTypes.has(t)) {
+            throw new InvalidInputError(`Replacement module '${moduleId}' has invalid ${path}.type: ${t}`);
+          }
+        } else if (Array.isArray(t)) {
+          if (
+            t.length === 0 ||
+            !t.every((item) => typeof item === 'string' && validTypes.has(item)) ||
+            new Set(t).size !== t.length
+          ) {
+            throw new InvalidInputError(`Replacement module '${moduleId}' has invalid ${path}.type list`);
+          }
+        } else {
+          throw new InvalidInputError(`Replacement module '${moduleId}' has invalid ${path}.type`);
+        }
+      }
+      for (const nk of numericKeys) {
+        if (nk in rec && rec[nk] !== undefined) {
+          const val = rec[nk];
+          if (typeof val !== 'number' || !Number.isFinite(val)) {
+            throw new InvalidInputError(`Replacement module '${moduleId}' has invalid ${path}.${nk}`);
+          }
+          if (nk === 'multipleOf' && val <= 0) {
+            throw new InvalidInputError(`Replacement module '${moduleId}' has non-positive ${path}.multipleOf`);
+          }
+        }
+      }
+      for (const ik of nonnegIntKeys) {
+        if (ik in rec && rec[ik] !== undefined) {
+          const val = rec[ik];
+          if (typeof val !== 'number' || !Number.isInteger(val) || val < 0) {
+            throw new InvalidInputError(`Replacement module '${moduleId}' has invalid ${path}.${ik}`);
+          }
+        }
+      }
+      if ('pattern' in rec && rec['pattern'] !== undefined) {
+        const pat = rec['pattern'];
+        if (typeof pat !== 'string') {
+          throw new InvalidInputError(`Replacement module '${moduleId}' has non-string ${path}.pattern`);
+        }
+        try {
+          new RegExp(pat);
+        } catch {
+          throw new InvalidInputError(`Replacement module '${moduleId}' has invalid regex at ${path}.pattern`);
+        }
+      }
+      if ('enum' in rec && rec['enum'] !== undefined) {
+        if (!Array.isArray(rec['enum']) || rec['enum'].length === 0) {
+          throw new InvalidInputError(`Replacement module '${moduleId}' has invalid ${path}.enum`);
+        }
+      }
+      if ('uniqueItems' in rec && rec['uniqueItems'] !== undefined && typeof rec['uniqueItems'] !== 'boolean') {
+        throw new InvalidInputError(`Replacement module '${moduleId}' has non-boolean ${path}.uniqueItems`);
+      }
+      if ('required' in rec) {
+        const req = rec['required'];
+        if (
+          !Array.isArray(req) ||
+          !req.every((r) => typeof r === 'string') ||
+          new Set(req).size !== req.length
+        ) {
+          throw new InvalidInputError(`Replacement module '${moduleId}' has invalid ${path}.required`);
+        }
+      }
+      if ('dependentRequired' in rec) {
+        const dreq = rec['dependentRequired'];
+        if (dreq === null || typeof dreq !== 'object' || Array.isArray(dreq)) {
+          throw new InvalidInputError(`Replacement module '${moduleId}' has non-object ${path}.dependentRequired`);
+        }
+        for (const [k, v] of Object.entries(dreq as Record<string, unknown>)) {
+          if (
+            !Array.isArray(v) ||
+            !v.every((item) => typeof item === 'string') ||
+            new Set(v).size !== v.length
+          ) {
+            throw new InvalidInputError(
+              `Replacement module '${moduleId}' has invalid ${path}.dependentRequired.${k}`,
+            );
+          }
+        }
+      }
+      for (const ik of ['minContains', 'maxContains'] as const) {
+        if (ik in rec) {
+          const val = rec[ik];
+          if (typeof val !== 'number' || !Number.isInteger(val) || val < 0) {
+            throw new InvalidInputError(`Replacement module '${moduleId}' has invalid ${path}.${ik}`);
+          }
+        }
+      }
+      if ('properties' in rec && rec['properties'] !== undefined) {
+        const props = rec['properties'];
+        if (props === null || typeof props !== 'object' || Array.isArray(props)) {
+          throw new InvalidInputError(`Replacement module '${moduleId}' has non-object ${path}.properties`);
+        }
+        for (const [k, v] of Object.entries(props as Record<string, unknown>)) {
+          checkNode(v, `${path}.properties.${k}`, depth + 1);
+        }
+      }
+      if ('patternProperties' in rec && rec['patternProperties'] !== undefined) {
+        const pprops = rec['patternProperties'];
+        if (pprops === null || typeof pprops !== 'object' || Array.isArray(pprops)) {
+          throw new InvalidInputError(`Replacement module '${moduleId}' has non-object ${path}.patternProperties`);
+        }
+        for (const [patKey, v] of Object.entries(pprops as Record<string, unknown>)) {
+          try {
+            new RegExp(patKey);
+          } catch {
+            throw new InvalidInputError(`Replacement module '${moduleId}' has invalid regex key in ${path}.patternProperties`);
+          }
+          checkNode(v, `${path}.patternProperties.${patKey}`, depth + 1);
+        }
+      }
+      if ('dependentSchemas' in rec && rec['dependentSchemas'] !== undefined) {
+        const dschemas = rec['dependentSchemas'];
+        if (dschemas === null || typeof dschemas !== 'object' || Array.isArray(dschemas)) {
+          throw new InvalidInputError(`Replacement module '${moduleId}' has non-object ${path}.dependentSchemas`);
+        }
+        for (const [k, v] of Object.entries(dschemas as Record<string, unknown>)) {
+          checkNode(v, `${path}.dependentSchemas.${k}`, depth + 1);
+        }
+      }
+      for (const subKey of [
+        'additionalProperties',
+        'unevaluatedProperties',
+        'unevaluatedItems',
+        'propertyNames',
+        'contains',
+        'if',
+        'then',
+        'else',
+      ] as const) {
+        if (subKey in rec && rec[subKey] !== undefined) {
+          checkNode(rec[subKey], `${path}.${subKey}`, depth + 1);
+        }
+      }
+      if ('items' in rec && rec['items'] !== undefined) {
+        if (Array.isArray(rec['items'])) {
+          rec['items'].forEach((item, idx) => checkNode(item, `${path}.items[${idx}]`, depth + 1));
+        } else {
+          checkNode(rec['items'], `${path}.items`, depth + 1);
+        }
+      }
+      for (const comb of ['anyOf', 'oneOf', 'allOf', 'prefixItems'] as const) {
+        if (comb in rec && rec[comb] !== undefined) {
+          const arr = rec[comb];
+          if (!Array.isArray(arr) || arr.length === 0) {
+            throw new InvalidInputError(`Replacement module '${moduleId}' has invalid ${path}.${comb}`);
+          }
+          arr.forEach((sub, idx) => checkNode(sub, `${path}.${comb}[${idx}]`, depth + 1));
+        }
+      }
+      if ('not' in rec && rec['not'] !== undefined) {
+        checkNode(rec['not'], `${path}.not`, depth + 1);
+      }
+      for (const defsKey of ['$defs', 'definitions'] as const) {
+        if (defsKey in rec && rec[defsKey] !== undefined) {
+          const defs = rec[defsKey];
+          if (defs === null || typeof defs !== 'object' || Array.isArray(defs)) {
+            throw new InvalidInputError(`Replacement module '${moduleId}' has non-object ${path}.${defsKey}`);
+          }
+          for (const [k, v] of Object.entries(defs as Record<string, unknown>)) {
+            checkNode(v, `${path}.${defsKey}.${k}`, depth + 1);
+          }
+        }
+      }
+    };
+
+    if (schema == null || typeof schema !== 'object' || Array.isArray(schema)) {
+      throw new InvalidInputError(`Replacement module '${moduleId}' has invalid ${label}: must be an object`);
+    }
+    checkNode(schema, label, 0);
+  }
+
+  commitReplace(reservation: SlotReloadReservation, newModule: unknown): GenerationHandle {
+    // Validate candidate module structure and schemas before publishing.
+    this._assertModuleStructure(reservation.handle.moduleId, newModule);
+    const modRec = newModule as Record<string, unknown>;
+    this._validateReplacementSchema(
+      reservation.handle.moduleId,
+      modRec['inputSchema'] ?? modRec['input_schema'],
+      'inputSchema',
+    );
+    this._validateReplacementSchema(
+      reservation.handle.moduleId,
+      modRec['outputSchema'] ?? modRec['output_schema'],
+      'outputSchema',
+    );
+    const { moduleId, versionSlot, generation } = reservation.handle;
+    const slotKey = this._slotKey(moduleId, versionSlot);
+    const active = this._slotReservations.get(slotKey);
+    if (!active || active.reservationId !== reservation.reservationId) {
+      throw new ModuleReloadConflictError(`Reservation '${reservation.reservationId}' no longer owns '${slotKey}'`);
+    }
+    const curGen = this._slotGeneration(slotKey);
+    if (curGen !== generation) {
+      throw new ModuleReloadConflictError(
+        `Generation mismatch for '${slotKey}': expected ${generation}, got ${curGen}`,
+      );
+    }
+    const newGen = curGen + 1;
+    let slots = this._versionSlots.get(moduleId);
+    if (!slots) {
+      slots = new Map();
+      this._versionSlots.set(moduleId, slots);
+    }
+    slots.set(versionSlot, newModule);
+    const existingSlotMeta = this._versionSlotMeta.get(moduleId)?.get(versionSlot);
+    if (existingSlotMeta !== undefined) {
+      this._versionSlotMeta.get(moduleId)!.set(
+        versionSlot,
+        mergeModuleMetadata(newModule as Record<string, unknown>, {
+          ...existingSlotMeta,
+          version: versionSlot,
+        }),
+      );
+    }
+    const currentMeta = this._moduleMeta.get(moduleId);
+    const currentMetaVersion = String(currentMeta?.['version'] ?? '1.0.0');
+    if (currentMetaVersion === versionSlot) {
+      this._modules.set(moduleId, newModule);
+      const updatedMeta = mergeModuleMetadata(newModule as Record<string, unknown>, {
+        ...(currentMeta ?? {}),
+        version: versionSlot,
+      });
+      this._moduleMeta.set(moduleId, updatedMeta);
+    }
+    this._schemaCache.delete(moduleId);
+    this._slotGenerations.set(slotKey, newGen);
+    this._slotReservations.delete(slotKey);
+    this._slotClosedAdmissions.delete(slotKey);
+    return Object.freeze({ moduleId, versionSlot, generation: newGen });
+  }
+
+  abortReload(reservation: SlotReloadReservation): void {
+    const slotKey = this._slotKey(reservation.handle.moduleId, reservation.handle.versionSlot);
+    const active = this._slotReservations.get(slotKey);
+    if (active && active.reservationId === reservation.reservationId) {
+      this._slotReservations.delete(slotKey);
+      this._slotClosedAdmissions.delete(slotKey);
+    }
   }
 }
