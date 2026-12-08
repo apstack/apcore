@@ -1,17 +1,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { checkRegistry, resolveRelease } from './apcore-js-release.mjs';
+import { checkRegistry, releaseOutputs, resolveRelease } from './apcore-js-release.mjs';
 
 const commit = 'a'.repeat(40);
 const manifest = { name: 'apcore-js', version: '0.2.8' };
 const integrity = 'sha512-example';
 
-test('manual and PR releases resolve the same package and commit', () => {
-  const release = { commit, manifest, onMain: true };
-  assert.deepEqual(resolveRelease({ ...release, requestedVersion: '0.2.8' }), {
+test('manual release derives its version and tag from the selected commit manifest', () => {
+  assert.deepEqual(resolveRelease({ commit, manifest, onMain: true }), {
     commit, version: '0.2.8', tag: 'core/typescript/v0.2.8',
   });
-  assert.deepEqual(resolveRelease(release), resolveRelease({ ...release, requestedVersion: '0.2.8' }));
 });
 
 test('release validation rejects wrong refs, packages, and versions', () => {
@@ -19,8 +17,18 @@ test('release validation rejects wrong refs, packages, and versions', () => {
   assert.throws(() => resolveRelease({ ...release, commit: 'main' }), /full Git commit SHA/);
   assert.throws(() => resolveRelease({ ...release, onMain: false }), /reachable from main/);
   assert.throws(() => resolveRelease({ ...release, manifest: { ...manifest, name: 'other' } }), /apcore-js/);
-  assert.throws(() => resolveRelease({ ...release, requestedVersion: '0.2.9' }), /does not match/);
   assert.throws(() => resolveRelease({ ...release, manifest: { ...manifest, version: '0.2.8-rc.1' } }), /stable/);
+});
+
+test('a version whose tag already exists is skipped instead of republished', () => {
+  const release = { commit, version: '0.2.8', tag: 'core/typescript/v0.2.8' };
+  assert.deepEqual(releaseOutputs({ ...release, tagged: undefined }), { ...release, skip: 'false' });
+  const earlier = 'b'.repeat(40);
+  for (const tagged of [commit, earlier]) {
+    const outputs = releaseOutputs({ ...release, tagged });
+    assert.equal(outputs.skip, 'true');
+    assert.match(outputs.reason, new RegExp(`already released from ${tagged}`));
+  }
 });
 
 test('an existing version is reusable only when the uploaded bytes match', async () => {

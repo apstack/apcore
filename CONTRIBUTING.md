@@ -32,6 +32,28 @@ Each SDK workflow runs for changes to its language directory or workflow file. C
 
 Each SDK has a distribution workflow that builds its package and runs the marked documentation examples against the installed package. The TypeScript distribution workflow uses the minimum supported Node version for the installed-package checks. Changes to the executable example pages or their extractor run all three distribution checks. You can also run all three manually via [Core distribution verification](.github/workflows/packages.yml). Update the marked examples directly when their public API calls change.
 
+## Publishing SDK Releases
+
+Merging a PR runs the applicable checks but does not publish an SDK. After the
+release changes are on `main` and CI has passed, open
+[Release SDK](.github/workflows/release.yml) in GitHub Actions, choose the
+`main` branch, and select **Run workflow**:
+
+- `sdk` — `all`, `python`, `rust`, or `typescript`. `all` publishes every SDK
+  whose manifest declares a version that has not been released yet, so it stays
+  safe after a single-language patch. Select one SDK to publish that language.
+- `commit` — leave blank to release the `main` commit selected for the run.
+  Supply a full SHA only to resume a release that stopped before its tag was
+  recorded and whose commit `main` has since moved past.
+
+Each selected SDK reads the stable version from that commit's package manifest,
+builds and verifies its distribution, and then records the release tag and
+GitHub release. A version whose release tag already exists is skipped, so
+re-running a release, or selecting `all` when only one SDK changed, finishes
+without republishing anything. Publishing waits for the `pypi`, `npm`, or
+`crates-io` environment approval. Do not enter a version or create a tag
+manually.
+
 ## Pull Request Process
 
 1. Fork the repository and create a branch from `main`

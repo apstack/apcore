@@ -17,6 +17,15 @@ def git(*args):
     return subprocess.check_output(["git", *args], text=True).strip()
 
 
+def plan_outputs(commit, version, tag, tagged):
+    """Describe the release, skipping a version whose tag already exists."""
+    outputs = {"commit": commit, "version": version, "tag": tag, "skip": "false"}
+    if tagged is not None:
+        outputs["skip"] = "true"
+        outputs["reason"] = f"{tag} is already released from {tagged}; nothing to publish"
+    return outputs
+
+
 def plan():
     language = os.environ["RELEASE_LANGUAGE"]
     commit = os.environ["RELEASE_COMMIT"]
@@ -28,14 +37,15 @@ def plan():
     name, version = manifest["name"], manifest["version"]
     if name != os.environ["RELEASE_PACKAGE"] or not re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", version):
         raise ValueError(f"Unexpected package or stable version: {name} {version}")
-    if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and version != os.environ["RELEASE_VERSION"]:
-        raise ValueError("The requested version does not match the selected commit")
     tag = f"{os.environ['TAG_PREFIX']}/v{version}"
     ref = f"refs/tags/{tag}"
-    if git("tag", "--list", tag) and git("rev-parse", f"{ref}^{{commit}}") != commit:
-        raise ValueError(f"{tag} already points to a different commit")
+    tagged = git("rev-parse", f"{ref}^{{commit}}") if git("tag", "--list", tag) else None
+    outputs = plan_outputs(commit, version, tag, tagged)
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        output.write(f"commit={commit}\nversion={version}\ntag={tag}\n")
+        for key, value in outputs.items():
+            output.write(f"{key}={value}\n")
+    if tagged is not None:
+        print(f"::notice::{outputs['reason']}")
 
 
 def get_json(url):

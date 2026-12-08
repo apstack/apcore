@@ -1,27 +1,23 @@
 name: Publish apcore (rust)
 
 on:
+  workflow_call:
+    inputs:
+      commit:
+        description: Optional full SHA on main (defaults to the caller's main commit)
+        type: string
+        required: false
+        default: ''
   workflow_dispatch:
     inputs:
       commit:
-        description: Full SHA of the release commit on main
+        description: Optional full SHA on main (defaults to the main commit selected for this run)
         type: string
-        required: true
-      version:
-        description: Stable package version (X.Y.Z)
-        type: string
-        required: true
-  pull_request:
-    types: [closed]
-    branches: [main]
-    paths: [rust/Cargo.toml]
+        required: false
+        default: ''
 
 permissions:
   contents: read
-
-concurrency:
-  group: publish-apcore-rust
-  queue: max
 
 defaults:
   run:
@@ -29,16 +25,13 @@ defaults:
 
 jobs:
   plan:
-    if: >-
-      github.repository == 'apstack/apcore' && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event.pull_request.merged && github.head_ref == 'release/rust' &&
-        github.event.pull_request.head.repo.full_name == github.repository))
+    if: github.repository == 'apstack/apcore' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       commit: ${{ steps.plan.outputs.commit }}
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
+      skip: ${{ steps.plan.outputs.skip }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -51,15 +44,18 @@ jobs:
       - name: Resolve the release commit
         id: plan
         env:
-          RELEASE_COMMIT: ${{ inputs.commit || github.event.pull_request.merge_commit_sha }}
-          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_COMMIT: ${{ inputs.commit || github.sha }}
           RELEASE_LANGUAGE: rust
           RELEASE_PACKAGE: apcore
           TAG_PREFIX: core/rust
-        run: python .github/scripts/registry-release.py plan
+        run: |
+          python -m unittest discover -s .github/scripts -p 'test_registry_release.py'
+          python .github/scripts/registry-release.py plan
 
   build:
     needs: plan
+    # A version whose tag already exists is released; skipping here skips the rest by `needs`.
+    if: needs.plan.result == 'success' && needs.plan.outputs.skip != 'true'
     uses: ./.github/workflows/package-rust.yml
     with:
       release_commit: ${{ needs.plan.outputs.commit }}
@@ -77,6 +73,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
@@ -143,6 +140,11 @@ jobs:
 
   release:
     needs: [plan, verify]
+    # Reconcile the tag and GitHub release even when this run published nothing: a
+    # version recorded earlier can be missing its GitHub release. `!cancelled()`
+    # suppresses the implicit `success()` check that would skip this job whenever
+    # `verify` is skipped.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.plan.outputs.skip == 'true' || needs.verify.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -158,13 +160,18 @@ jobs:
           RELEASE_COMMIT: ${{ needs.plan.outputs.commit }}
           RELEASE_VERSION: ${{ needs.plan.outputs.version }}
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE_SKIP: ${{ needs.plan.outputs.skip }}
         run: |
           tag_ref="refs/tags/$RELEASE_TAG"
           if git show-ref --verify --quiet "$tag_ref"; then
             tagged=$(git rev-parse "$tag_ref^{commit}")
             if [[ "$tagged" != "$RELEASE_COMMIT" ]]; then
-              echo "Tag $RELEASE_TAG points to $tagged, expected $RELEASE_COMMIT" >&2
-              exit 1
+              if [[ "$RELEASE_SKIP" == true ]]; then
+                echo "::notice::$RELEASE_TAG is already released from $tagged"
+              else
+                echo "Tag $RELEASE_TAG points to $tagged, expected $RELEASE_COMMIT" >&2
+                exit 1
+              fi
             fi
           else
             gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \

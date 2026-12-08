@@ -8,17 +8,20 @@ const registry = `https://registry.npmjs.org/${packageName}`;
 const stableVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const commitSha = /^[a-f0-9]{40}$/;
 
-export function resolveRelease({ commit, manifest, onMain, requestedVersion }) {
+export function resolveRelease({ commit, manifest, onMain }) {
   if (!commitSha.test(commit)) throw new Error('Expected a full Git commit SHA');
   if (!onMain) throw new Error('Release commit must be reachable from main');
   if (manifest.name !== packageName) throw new Error(`Expected package ${packageName}`);
   if (typeof manifest.version !== 'string' || !stableVersion.test(manifest.version)) {
     throw new Error('Expected a stable X.Y.Z release version');
   }
-  if (requestedVersion !== undefined && requestedVersion !== manifest.version) {
-    throw new Error(`Requested version ${requestedVersion} does not match package.json (${manifest.version})`);
-  }
   return { commit, version: manifest.version, tag: `core/typescript/v${manifest.version}` };
+}
+
+export function releaseOutputs({ commit, version, tag, tagged }) {
+  const outputs = { commit, version, tag, skip: 'false' };
+  if (tagged === undefined) return outputs;
+  return { ...outputs, skip: 'true', reason: `${tag} is already released from ${tagged}; nothing to publish` };
 }
 
 async function getMetadata(selector, request) {
@@ -56,19 +59,21 @@ export async function checkRegistry(version, integrity, request = fetch) {
 }
 
 function plan() {
-  const { RELEASE_COMMIT: commit, RELEASE_VERSION, GITHUB_EVENT_NAME } = process.env;
+  const { RELEASE_COMMIT: commit } = process.env;
   if (!commitSha.test(commit)) throw new Error('Expected a full Git commit SHA');
   const onMain = spawnSync('git', ['merge-base', '--is-ancestor', commit, 'refs/remotes/origin/main']).status === 0;
   if (!onMain) throw new Error('Release commit must be reachable from main');
   const manifest = JSON.parse(execFileSync('git', ['show', `${commit}:typescript/package.json`], { encoding: 'utf8' }));
-  const requestedVersion = GITHUB_EVENT_NAME === 'workflow_dispatch' ? (RELEASE_VERSION ?? '') : undefined;
-  const release = resolveRelease({ commit, manifest, onMain, requestedVersion });
+  const release = resolveRelease({ commit, manifest, onMain });
   const tagRef = `refs/tags/${release.tag}`;
-  if (spawnSync('git', ['show-ref', '--verify', '--quiet', tagRef]).status === 0) {
-    const tagged = execFileSync('git', ['rev-parse', `${tagRef}^{commit}`], { encoding: 'utf8' }).trim();
-    if (tagged !== commit) throw new Error(`Tag ${release.tag} points to ${tagged}, expected ${commit}`);
+  const tagged = spawnSync('git', ['show-ref', '--verify', '--quiet', tagRef]).status === 0
+    ? execFileSync('git', ['rev-parse', `${tagRef}^{commit}`], { encoding: 'utf8' }).trim()
+    : undefined;
+  const outputs = releaseOutputs({ ...release, tagged });
+  for (const [key, value] of Object.entries(outputs)) {
+    appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${value}\n`);
   }
-  for (const [key, value] of Object.entries(release)) appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${value}\n`);
+  if (outputs.reason) console.log(`::notice::${outputs.reason}`);
 }
 
 function tarballIntegrity() {
