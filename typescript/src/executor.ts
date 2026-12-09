@@ -69,6 +69,7 @@ import { buildStrategyFromConfigSync, ConfigurationError } from './pipeline-conf
 // Import directly from emitter.js (browser-safe) — NOT events/index.js, which
 // re-exports subscribers.ts (Node-only: node:fs, process) and would drag
 // Node-only code into the browser dependency graph.
+import { createObservationEvent, type Observer, ObserverRegistry } from './observer.js';
 import { type EventEmitter, createEvent } from './events/emitter.js';
 import { Context } from './context.js';
 import { hasScopeCeiling } from './identity.js';
@@ -106,7 +107,6 @@ import type {
 } from './module.js';
 import { createPreflightResult, isModuleIdempotent } from './module.js';
 import type {
-  ExecutionStrategy,
   GovernanceState,
   PipelineContext,
   PipelineTrace,
@@ -114,6 +114,7 @@ import type {
   StrategyInfo,
 } from './pipeline.js';
 import {
+  ExecutionStrategy,
   PipelineAbortError,
   PipelineEngine,
   PipelineStepError,
@@ -608,8 +609,9 @@ export class Executor {
   private _policyEvaluator: PolicyEvaluator | null = null;
   private _capabilitySearchProvider: CapabilitySearchProvider | null = null;
   private readonly _capabilityCursors = new CapabilityCursorStore();
-  private readonly _toggleState: ToggleState;
+  private _toggleState: ToggleState | null;
   private _eventEmitter: EventEmitter | null;
+  private readonly _coreObservers = new ObserverRegistry();
   private _eventEmitterConfigured: boolean;
   private _strategy: ExecutionStrategy;
   private _pipelineEngine: PipelineEngine;
@@ -646,10 +648,15 @@ export class Executor {
     this._config = options.config ?? null;
     this._approvalHandler = options.approvalHandler ?? null;
     this._policy = options.policy ?? null;
-    this._toggleState = options.toggleState ?? DEFAULT_TOGGLE_STATE;
+    this._governed = options.governed ?? false;
+    this._toggleState =
+      options.toggleState !== undefined
+        ? options.toggleState
+        : this._governed && options.config == null
+          ? null
+          : DEFAULT_TOGGLE_STATE;
     this._eventEmitter = options.eventEmitter ?? null;
     this._eventEmitterConfigured = this._eventEmitter !== null;
-    this._governed = options.governed ?? false;
     this._governedConfig = this._governed
       ? {
           authorizer: options.authorizer ?? null,
@@ -672,31 +679,36 @@ export class Executor {
     // Resolve strategy option (default to standard)
     const strategyOpt = options.strategy;
     if (strategyOpt === undefined || strategyOpt === null) {
-      // PROTOCOL_SPEC §5.16 requirement 6: a configured `pipeline:` section MUST
-      // be applied. `buildStrategyFromConfig` has always existed and takes the
-      // section as an object, but nothing extracted that object from a loaded
-      // Config — so `pipeline: remove: [acl_check]` in apcore.yaml left all
-      // eleven steps in place and a declared custom step silently never ran
-      // (apcore#118, decision D-72).
-      //
-      // Only when the caller supplied no explicit strategy: an explicit one is
-      // an API argument and wins over configuration, per D-73.
-      const pipelineSection = pipelineSectionOf(options.config ?? null);
-      if (pipelineSection !== null) {
-        warnRemovedSecuritySteps(pipelineSection);
-        const { strategy, deferred } = buildStrategyFromConfigSync(
-          pipelineSection,
-          this._buildStrategyDeps(),
-        );
-        if (deferred.length > 0) {
-          throw new ConfigurationError(
-            `The Executor cannot load asynchronous pipeline handlers during construction: ${deferred.join(', ')}. ` +
-              'Use await buildStrategyFromConfig() and pass the completed strategy as options.strategy.',
-          );
-        }
-        this._strategy = strategy;
+      if (this._governed && this._config === null) {
+        // Pure-memory governed assembly skips legacy pipeline/ToggleState singletons.
+        this._strategy = new ExecutionStrategy('governed', []);
       } else {
-        this._strategy = buildStandardStrategy(this._buildStrategyDeps());
+        // PROTOCOL_SPEC §5.16 requirement 6: a configured `pipeline:` section MUST
+        // be applied. `buildStrategyFromConfig` has always existed and takes the
+        // section as an object, but nothing extracted that object from a loaded
+        // Config — so `pipeline: remove: [acl_check]` in apcore.yaml left all
+        // eleven steps in place and a declared custom step silently never ran
+        // (apcore#118, decision D-72).
+        //
+        // Only when the caller supplied no explicit strategy: an explicit one is
+        // an API argument and wins over configuration, per D-73.
+        const pipelineSection = pipelineSectionOf(options.config ?? null);
+        if (pipelineSection !== null) {
+          warnRemovedSecuritySteps(pipelineSection);
+          const { strategy, deferred } = buildStrategyFromConfigSync(
+            pipelineSection,
+            this._buildStrategyDeps(),
+          );
+          if (deferred.length > 0) {
+            throw new ConfigurationError(
+              `The Executor cannot load asynchronous pipeline handlers during construction: ${deferred.join(', ')}. ` +
+                'Use await buildStrategyFromConfig() and pass the completed strategy as options.strategy.',
+            );
+          }
+          this._strategy = strategy;
+        } else {
+          this._strategy = buildStandardStrategy(this._buildStrategyDeps());
+        }
       }
     } else if (typeof strategyOpt === 'string') {
       // Resolve by name from the global registry
@@ -781,7 +793,7 @@ export class Executor {
       acl: this._acl,
       approvalHandler: this._approvalHandler,
       middlewareManager: this._middlewareManager,
-      toggleState: this._toggleState,
+      toggleState: this._toggleState ?? DEFAULT_TOGGLE_STATE,
       policy: this._policy,
       eventEmitter: this._eventEmitter,
     };
@@ -858,7 +870,7 @@ export class Executor {
   /** @internal State used by the current strategy's built-in module lookup. */
   get toggleState(): ToggleState {
     const lookup = this._strategy.steps.find((step) => step instanceof BuiltinModuleLookup);
-    return lookup?.toggleState ?? this._toggleState;
+    return lookup?.toggleState ?? this._toggleState ?? DEFAULT_TOGGLE_STATE;
   }
 
   private _moduleGovernanceAnnotations(moduleId: string): ModuleAnnotations | null {
@@ -1259,6 +1271,14 @@ export class Executor {
   }
 
   /** Set the emitter for governance and post-stream validation events. */
+  addObserver(observer: Observer): void {
+    this._coreObservers.add(observer);
+  }
+
+  removeObserver(observer: Observer): boolean {
+    return this._coreObservers.remove(observer);
+  }
+
   setEventEmitter(emitter: EventEmitter | null): void {
     this._eventEmitter = emitter;
     this._eventEmitterConfigured = true;
@@ -1424,6 +1444,11 @@ export class Executor {
     return output;
   }
 
+  /** Whether this executor is configured in 0.35 Governed Assembly Mode. */
+  get isGoverned(): boolean {
+    return this._governed && this._governedConfig !== null;
+  }
+
   /** @internal Access the governed assembly configuration (including last diagnostic). */
   get governedConfig(): GovernedConfig | null {
     return this._governedConfig;
@@ -1437,21 +1462,47 @@ export class Executor {
     versionHint: string | null | undefined,
     declaration?: BoundDeclaration,
   ): Promise<[Record<string, unknown>, PipelineTrace]> {
-    this._validateModuleId(moduleId);
+    try {
+      this._validateModuleId(moduleId);
+    } catch (err) {
+      this._coreObservers.notify(
+        createObservationEvent('executor.call_failed', moduleId, {
+          errorCode: err instanceof ModuleError ? err.code : null,
+          traceId: context?.traceId ?? null,
+        }),
+      );
+      throw err;
+    }
     if (this._governed && this._governedConfig !== null) {
       let ctx = context ?? Context.create();
       ctx = bindExecutorToCtx(ctx, this);
       const redactionRules = this._config !== null ? RedactionConfig.fromConfig(this._config) : null;
-      const output = await runGovernedCall({
-        registry: this._registry,
-        config: this._governedConfig,
-        middlewareManager: this._middlewareManager,
-        redactFn: (data, schema) => redactSensitive(data, schema ?? {}, redactionRules),
-        moduleId,
-        inputs,
-        context: ctx,
-        versionHint,
-      });
+      let output: Record<string, unknown>;
+      try {
+        output = await runGovernedCall({
+          registry: this._registry,
+          config: this._governedConfig,
+          middlewareManager: this._middlewareManager,
+          redactFn: (data, schema) => redactSensitive(data, schema ?? {}, redactionRules),
+          moduleId,
+          inputs,
+          context: ctx,
+          versionHint,
+        });
+      } catch (err) {
+        this._coreObservers.notify(
+          createObservationEvent('executor.call_failed', moduleId, {
+            errorCode: err instanceof ModuleError ? err.code : null,
+            traceId: ctx.traceId,
+          }),
+        );
+        throw err;
+      }
+      this._coreObservers.notify(
+        createObservationEvent('executor.call_completed', moduleId, {
+          traceId: ctx.traceId,
+        }),
+      );
       return [
         output,
         {
@@ -1509,10 +1560,23 @@ export class Executor {
           assertDeclarationDispatch(pipeCtx);
           assertBudgetDispatch(pipeCtx);
           if (protectedCall && !policyInvocationOf(pipeCtx)?.dispatched) throw new PolicyEvaluationError(moduleId);
+          this._coreObservers.notify(
+            createObservationEvent('executor.call_completed', moduleId, {
+              traceId: ctx.traceId,
+            }),
+          );
           return [(output ?? {}) as Record<string, unknown>, trace];
         } catch (exc) {
           releaseBudgetReservation(pipeCtx);
-          if (exc instanceof ExecutionCancelledError) throw exc;
+          if (exc instanceof ExecutionCancelledError) {
+            this._coreObservers.notify(
+              createObservationEvent('executor.call_failed', moduleId, {
+                errorCode: exc.code,
+                traceId: ctx.traceId,
+              }),
+            );
+            throw exc;
+          }
           // PipelineStepError is the engine-level contract (protocol-spec §5.16 requirement 1). Unwrap the cause
           // so the executor's public API surfaces the original typed error.
           const unwrapped =
@@ -1520,19 +1584,49 @@ export class Executor {
           // D-20: cancellation MUST bypass on_error recovery even when the engine
           // wrapped it in a PipelineStepError. Re-check the unwrapped cause and
           // rethrow before any middleware onError handling runs.
-          if (unwrapped instanceof ExecutionCancelledError) throw unwrapped;
+          if (unwrapped instanceof ExecutionCancelledError) {
+            this._coreObservers.notify(
+              createObservationEvent('executor.call_failed', moduleId, {
+                errorCode: unwrapped.code,
+                traceId: ctx.traceId,
+              }),
+            );
+            throw unwrapped;
+          }
           // MiddlewareChainError wraps the original; unwrap it so callers see the
           // real error class/code instead of a generic MODULE_EXECUTE_ERROR.
           const ctxObj = pipeCtx.context;
           const underlying =
             unwrapped instanceof MiddlewareChainError ? unwrapped.original : (unwrapped as Error);
-          if (underlying instanceof ExecutionCancelledError) throw underlying;
+          if (underlying instanceof ExecutionCancelledError) {
+            this._coreObservers.notify(
+              createObservationEvent('executor.call_failed', moduleId, {
+                errorCode: underlying.code,
+                traceId: ctx.traceId,
+              }),
+            );
+            throw underlying;
+          }
           const wrapped = propagateError(underlying, moduleId, ctxObj);
           if (isScopedAdmissionError(pipeCtx, underlying) || isDeclarationAdmissionError(pipeCtx, underlying) ||
             isBudgetControlError(underlying)) {
+            this._coreObservers.notify(
+              createObservationEvent('executor.call_failed', moduleId, {
+                errorCode: wrapped instanceof ModuleError ? wrapped.code : null,
+                traceId: ctx.traceId,
+              }),
+            );
             throw wrapped;
           }
-          if (protectedCall && !policyInvocationOf(pipeCtx)?.dispatched) throw wrapped;
+          if (protectedCall && !policyInvocationOf(pipeCtx)?.dispatched) {
+            this._coreObservers.notify(
+              createObservationEvent('executor.call_failed', moduleId, {
+                errorCode: wrapped instanceof ModuleError ? wrapped.code : null,
+                traceId: ctx.traceId,
+              }),
+            );
+            throw wrapped;
+          }
           const executedMw = pipeCtx.executedMiddlewares;
           if (executedMw && executedMw.length > 0) {
             const recovery = await this._middlewareManager.executeOnError(
@@ -1549,8 +1643,21 @@ export class Executor {
               pipeCtx.context = ctx;
               continue;
             }
-            if (recovery !== null) return [recovery, pipeCtx.trace!];
+            if (recovery !== null) {
+              this._coreObservers.notify(
+                createObservationEvent('executor.call_completed', moduleId, {
+                  traceId: ctx.traceId,
+                }),
+              );
+              return [recovery, pipeCtx.trace!];
+            }
           }
+          this._coreObservers.notify(
+            createObservationEvent('executor.call_failed', moduleId, {
+              errorCode: wrapped instanceof ModuleError ? wrapped.code : null,
+              traceId: ctx.traceId,
+            }),
+          );
           throw wrapped;
         }
       }
@@ -1671,7 +1778,17 @@ export class Executor {
     tracker?: StreamCompletionTracker,
     strategy = this._strategyForInvocation(),
   ): AsyncGenerator<Record<string, unknown>> {
-    this._validateModuleId(moduleId);
+    try {
+      this._validateModuleId(moduleId);
+    } catch (err) {
+      this._coreObservers.notify(
+        createObservationEvent('executor.call_failed', moduleId, {
+          errorCode: err instanceof ModuleError ? err.code : null,
+          traceId: context?.traceId ?? null,
+        }),
+      );
+      throw err;
+    }
     if (this._governed && this._governedConfig !== null) {
       let ctx = context ?? Context.create();
       ctx = bindExecutorToCtx(ctx, this);

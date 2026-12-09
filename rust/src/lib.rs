@@ -42,6 +42,7 @@ pub mod lifecycle;
 pub mod middleware;
 pub mod module;
 pub mod observability;
+pub mod observer;
 pub mod perception;
 pub mod pipeline;
 pub mod pipeline_config;
@@ -118,7 +119,9 @@ pub use builtin_steps::{
 };
 pub use call_budget::{CallBudget, CallBudgetSnapshot};
 pub use cancel::{deadline_race_error_code, CancelReason, CancelToken, ExecutionCancelledError};
-pub use client::{APCore, APCoreOptions, APCoreStartupError, TypedModuleOptions};
+pub use client::{
+    APCore, APCoreOptions, APCoreStartupError, GovernedClientOptions, TypedModuleOptions,
+};
 pub use config::{
     Config, ConfigMode, EnvStyle, ExecutorConfig, MetricsConfig, MountSource, NamespaceInfo,
     NamespaceRegistration, ObservabilityConfig, TracingConfig, RESERVED_NAMESPACES,
@@ -135,8 +138,10 @@ pub use decorator::FunctionModule;
 pub use durable_input::{prepare_input_resume, InputRequiredError, InputResume};
 pub use error_formatter::{ErrorFormatter, ErrorFormatterRegistry};
 pub use errors::{
-    ErrorCode, ErrorCodeRegistry, ModuleError, VersionIncompatibleError,
+    official_layer_reserved_codes, ErrorCode, ErrorCodeRegistry, ModuleError,
+    OfficialLayerAuthority, OfficialLayerToken, VersionIncompatibleError,
     AUDIT_POST_COMMIT_FAILED_CODE, AUDIT_RESERVATION_FAILED_CODE, FRAMEWORK_ERROR_CODE_PREFIXES,
+    OFFICIAL_LAYER_IDS,
 };
 pub use events::circuit_breaker::{
     CircuitBreakerWrapper, CircuitEventSink, CircuitState, DEFAULT_OPEN_THRESHOLD,
@@ -192,7 +197,6 @@ pub use observability::processor::{
     BatchSpanProcessor, BatchSpanProcessorBuilder, BatchSpanProcessorConfig, SimpleSpanProcessor,
     SpanProcessor,
 };
-pub use observability::redaction::{RedactionConfig, RedactionConfigBuilder, RedactionConfigError};
 pub use observability::render_prometheus_metrics;
 pub use observability::span::{Span, SpanExporter};
 pub use observability::storage::{
@@ -202,6 +206,7 @@ pub use observability::store::{InMemoryObservabilityStore, MetricPoint, Observab
 pub use observability::tracing_middleware::{SamplingStrategy, TracingMiddleware};
 pub use observability::usage::{UsageCollector, UsageMiddleware, UsageStats};
 pub use observability::usage_exporter::{NoopUsageExporter, PeriodicUsageExporter, UsageExporter};
+pub use observer::{ObservationEvent, Observer, ObserverRegistry};
 pub use pipeline::{
     BuiltinGate, ExecutionStrategy, PipelineContext, PipelineEngine, PipelineState, PipelineTrace,
     RunOptions, RunUntilPredicate, Step, StepMiddleware, StepResult, StepTrace, StrategyInfo,
@@ -229,7 +234,7 @@ pub use registry::{
 pub use registry::{DefaultDiscoverer, ModuleFactory};
 pub use schema::{
     assert_openai_strict_compatible, detect_openai_strict_incompatibilities, export_generic,
-    to_strict_schema, SchemaDefinition, SchemaValidator,
+    to_strict_schema, InMemoryRefResolver, SchemaDefinition, SchemaValidator,
 };
 #[cfg(feature = "config")]
 pub use schema::{RefResolver, SchemaLoader, SchemaStrategy};
@@ -258,6 +263,7 @@ pub use trace_context::{TraceContext, TraceParent};
 pub use typed_module::__declare_module;
 #[cfg(feature = "macros")]
 pub use typed_module::{ModuleDeclaration, ModulePack, TypedHandle, TypedModuleSerdeDiagnostic};
+pub use utils::redaction::{RedactionConfig, RedactionConfigBuilder, RedactionConfigError};
 pub use utils::{
     calculate_specificity, canonicalize_name, guard_call_chain, guard_call_chain_for_context,
     guard_call_chain_with_repeat, match_pattern, normalize_to_canonical_id, propagate_error,

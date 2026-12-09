@@ -3,6 +3,10 @@
  */
 
 import type { ACL } from './acl.js';
+import type { GovernedApprovalHandler } from './approval.js';
+import type { AuditFailurePolicy, AuditSink } from './audit.js';
+import type { Authorizer } from './authorizer.js';
+import type { Clock } from './clock.js';
 import type { CallableDefinition, CapabilityPage, CapabilitySearchOptions, CapabilitySearchProvider } from './capability-discovery.js';
 import type { TSchema } from '@sinclair/typebox';
 import type { Config } from './config.js';
@@ -96,6 +100,29 @@ export interface APCoreOptions {
   capabilitySearchProvider?: CapabilitySearchProvider;
   /** Throw on system-module registration failures during startup. Defaults to false. */
   failOnError?: boolean;
+  /** Optional 0.35 Governed Assembly Mode configuration. */
+  governed?: boolean;
+  authorizer?: Authorizer | null;
+  governedApprovalHandler?: GovernedApprovalHandler | null;
+  auditSink?: AuditSink | null;
+  auditFailurePolicy?: AuditFailurePolicy;
+  clock?: Clock | null;
+  middlewares?: readonly Middleware[];
+}
+
+/** Typed pure-memory configuration for `APCore.inMemory()` (0.35 Core Decoupling). */
+export interface APCoreInMemoryOptions {
+  registry?: Registry;
+  executor?: Executor;
+  authorizer?: Authorizer | null;
+  approvalHandler?: GovernedApprovalHandler | null;
+  auditSink?: AuditSink | null;
+  auditFailurePolicy?: AuditFailurePolicy;
+  policy?: ExecutionPolicy | null;
+  clock?: Clock | null;
+  middlewares?: readonly Middleware[];
+  governed?: boolean;
+  capabilitySearchProvider?: CapabilitySearchProvider;
 }
 
 export interface ModuleOptions {
@@ -149,6 +176,12 @@ interface ClientShutdown {
   readonly waitError: () => InvalidInputError | undefined;
 }
 
+const IN_MEMORY_GOVERNED_BRAND = Symbol('apcore.inMemoryGoverned');
+
+interface InternalInMemoryProfile {
+  readonly [IN_MEMORY_GOVERNED_BRAND]: true;
+}
+
 /**
  * A high-level client that manages Registry and Executor.
  *
@@ -164,24 +197,58 @@ export class APCore {
    * Per-instance ToggleState (Issue #71). Shared between the toggle module
    * (write path, via the sys-modules installer) and the Executor's pipeline
    * lookup (read path) so toggles are isolated to this instance.
+   * Null when constructed via pure-memory `APCore.inMemory()`.
    */
-  private readonly _toggleState: ToggleState;
+  private _toggleState: ToggleState | null;
+  private _inMemory = false;
   private _sysModulesContext: SysModulesContext = {};
   private readonly _sysModulesErrors: Error[] = [];
   private _shutdown: ClientShutdown | undefined;
 
   constructor(options?: APCoreOptions);
   /** @internal Profile-specific defaults that do not consult the legacy adapters. */
-  constructor(options: APCoreOptions | undefined, profile: APCorePlugin);
-  constructor(options?: APCoreOptions, profile?: APCorePlugin) {
-    this.config = options?.config ?? null;
-    this.metricsCollector = options?.metricsCollector ?? null;
+  constructor(options: APCoreOptions | undefined, profile: APCorePlugin | InternalInMemoryProfile);
+  constructor(options?: APCoreOptions, profile?: APCorePlugin | InternalInMemoryProfile) {
+    const isInMemoryGoverned =
+      profile != null &&
+      typeof profile === 'object' &&
+      IN_MEMORY_GOVERNED_BRAND in profile &&
+      profile[IN_MEMORY_GOVERNED_BRAND] === true;
+    const activeProfile = isInMemoryGoverned ? undefined : (profile as APCorePlugin | undefined);
+    this._inMemory = isInMemoryGoverned;
+    this.config = isInMemoryGoverned ? null : (options?.config ?? null);
+    this.metricsCollector = isInMemoryGoverned ? null : (options?.metricsCollector ?? null);
     const prebuiltExecutor = options?.executor;
-    const createRegistry = pluginCapability(options?.plugins, 'createRegistry') ?? profile?.createRegistry;
-    const discoverAcl = pluginCapability(options?.plugins, 'discoverAcl') ?? profile?.discoverAcl;
-    const installSysModules = pluginCapability(options?.plugins, 'registerSysModules') ?? profile?.registerSysModules;
+
+    if (isInMemoryGoverned) {
+      this._toggleState = null;
+      this.registry = prebuiltExecutor?.registry ?? options?.registry ?? new Registry();
+      this.executor =
+        prebuiltExecutor ??
+        new Executor({
+          registry: this.registry,
+          policy: options?.policy ?? null,
+          capabilitySearchProvider: options?.capabilitySearchProvider,
+          ...(options?.middlewares ? { middlewares: [...options.middlewares] } : {}),
+          governed: true,
+          ...(options?.authorizer !== undefined ? { authorizer: options.authorizer } : {}),
+          ...(options?.governedApprovalHandler !== undefined
+            ? { governedApprovalHandler: options.governedApprovalHandler }
+            : {}),
+          ...(options?.auditSink !== undefined ? { auditSink: options.auditSink } : {}),
+          ...(options?.auditFailurePolicy !== undefined
+            ? { auditFailurePolicy: options.auditFailurePolicy }
+            : {}),
+          ...(options?.clock !== undefined ? { clock: options.clock } : {}),
+        });
+      return;
+    }
+
+    const createRegistry = pluginCapability(options?.plugins, 'createRegistry') ?? activeProfile?.createRegistry;
+    const discoverAcl = pluginCapability(options?.plugins, 'discoverAcl') ?? activeProfile?.discoverAcl;
+    const installSysModules = pluginCapability(options?.plugins, 'registerSysModules') ?? activeProfile?.registerSysModules;
     const createTracingMiddleware = pluginCapability(options?.plugins, 'createTracingMiddleware')
-      ?? profile?.createTracingMiddleware;
+      ?? activeProfile?.createTracingMiddleware;
     this._toggleState = prebuiltExecutor?.toggleState ?? options?.toggleState ?? new ToggleState();
 
     // CLI-1: a supplied Executor brings its own Registry, and that is the one
@@ -206,7 +273,7 @@ export class APCore {
     // to exactly the previous default, so this only ever narrows.
     const suppliedRegistry = prebuiltExecutor?.registry ?? options?.registry;
     const callbacks = suppliedRegistry === undefined
-      ? (pluginCapability(options?.plugins, 'createLifecycleCallbacks') ?? profile?.createLifecycleCallbacks)?.()
+      ? (pluginCapability(options?.plugins, 'createLifecycleCallbacks') ?? activeProfile?.createLifecycleCallbacks)?.()
       : undefined;
     this.registry = suppliedRegistry
       ?? createRegistry?.(this.config, callbacks)
@@ -222,6 +289,17 @@ export class APCore {
         // Execution-time governance overrides for the approval gate (apcore#76).
         policy: options?.policy ?? null,
         capabilitySearchProvider: options?.capabilitySearchProvider,
+        ...(options?.middlewares ? { middlewares: [...options.middlewares] } : {}),
+        ...(options?.governed !== undefined ? { governed: options.governed } : {}),
+        ...(options?.authorizer !== undefined ? { authorizer: options.authorizer } : {}),
+        ...(options?.governedApprovalHandler !== undefined
+          ? { governedApprovalHandler: options.governedApprovalHandler }
+          : {}),
+        ...(options?.auditSink !== undefined ? { auditSink: options.auditSink } : {}),
+        ...(options?.auditFailurePolicy !== undefined
+          ? { auditFailurePolicy: options.auditFailurePolicy }
+          : {}),
+        ...(options?.clock !== undefined ? { clock: options.clock } : {}),
       });
 
     // Respect ACLs already configured on a supplied Executor.
@@ -287,7 +365,15 @@ export class APCore {
    * and conformance testing; mutate via {@link disable}/{@link enable}.
    */
   get toggleState(): ToggleState {
+    if (this._toggleState === null) {
+      this._toggleState = new ToggleState();
+    }
     return this._toggleState;
+  }
+
+  /** Whether this client was assembled in pure-memory governed mode via `APCore.inMemory()`. */
+  get isInMemory(): boolean {
+    return this._inMemory;
   }
 
   /**
@@ -628,10 +714,67 @@ export class APCore {
   }
 
   /**
+   * Assemble a pure-memory governed APCore client with zero Config/sys_modules/EventEmitter coupling.
+   */
+  static inMemory(options: APCoreInMemoryOptions = {}): APCore {
+    if (options.governed === false) {
+      throw new InvalidInputError(
+        'APCore.inMemory() requires governed mode; use new APCore() for legacy assembly',
+      );
+    }
+    if (options.executor !== undefined) {
+      if (!options.executor.isGoverned) {
+        throw new InvalidInputError(
+          'APCore.inMemory() requires a governed Executor; legacy executors are not allowed',
+        );
+      }
+      const conflicts: string[] = [];
+      if (options.registry !== undefined && options.registry !== options.executor.registry) {
+        conflicts.push('registry');
+      }
+      if (options.authorizer !== undefined && options.authorizer !== null) conflicts.push('authorizer');
+      if (options.approvalHandler !== undefined && options.approvalHandler !== null) {
+        conflicts.push('approvalHandler');
+      }
+      if (options.auditSink !== undefined && options.auditSink !== null) conflicts.push('auditSink');
+      if (options.auditFailurePolicy !== undefined) conflicts.push('auditFailurePolicy');
+      if (options.policy !== undefined && options.policy !== null) conflicts.push('policy');
+      if (options.clock !== undefined && options.clock !== null) conflicts.push('clock');
+      if (options.middlewares !== undefined && options.middlewares.length > 0) conflicts.push('middlewares');
+      if (options.capabilitySearchProvider !== undefined) conflicts.push('capabilitySearchProvider');
+      if (conflicts.length > 0) {
+        throw new InvalidInputError(
+          `APCore.inMemory() cannot combine an explicit executor with governance/assembly options: ${conflicts.join(', ')}`,
+        );
+      }
+    }
+    return new APCore(
+      {
+        registry: options.registry,
+        executor: options.executor,
+        policy: options.policy ?? undefined,
+        capabilitySearchProvider: options.capabilitySearchProvider,
+        middlewares: options.middlewares,
+        governed: true,
+        authorizer: options.authorizer ?? null,
+        governedApprovalHandler: options.approvalHandler ?? null,
+        auditSink: options.auditSink ?? null,
+        auditFailurePolicy: options.auditFailurePolicy ?? 'fail_closed',
+        clock: options.clock ?? null,
+      },
+      { [IN_MEMORY_GOVERNED_BRAND]: true },
+    );
+  }
+
+  /**
    * Disable a module without unloading it.
-   * Convenience wrapper around system.control.toggle_feature.
+   * Convenience wrapper around system.control.toggle_feature (or direct Registry.disable in pure-memory mode).
    */
   async disable(moduleId: string, reason: string = 'Disabled via APCore client'): Promise<Record<string, unknown>> {
+    if (this._inMemory) {
+      this.registry.disable(moduleId);
+      return { success: true, module_id: moduleId, enabled: false };
+    }
     this._requireSysModules('disable');
     return this.executor.call('system.control.toggle_feature', {
       module_id: moduleId,
@@ -642,9 +785,13 @@ export class APCore {
 
   /**
    * Re-enable a previously disabled module.
-   * Convenience wrapper around system.control.toggle_feature.
+   * Convenience wrapper around system.control.toggle_feature (or direct Registry.enable in pure-memory mode).
    */
   async enable(moduleId: string, reason: string = 'Enabled via APCore client'): Promise<Record<string, unknown>> {
+    if (this._inMemory) {
+      this.registry.enable(moduleId);
+      return { success: true, module_id: moduleId, enabled: true };
+    }
     this._requireSysModules('enable');
     return this.executor.call('system.control.toggle_feature', {
       module_id: moduleId,

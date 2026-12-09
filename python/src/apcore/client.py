@@ -54,6 +54,28 @@ from apcore.sys_modules.control import ToggleState
 logger = logging.getLogger(__name__)
 
 
+@dataclasses.dataclass(frozen=True)
+class APCoreOptions:
+    """Typed pure-memory configuration for ``APCore.in_memory()`` (0.35 Core Decoupling).
+
+    Assembles a pure-memory ``Registry`` and governed ``Executor`` with zero implicit
+    ``Config``, ``ACL``, ``Metrics``, ``Tracing``, ``sys_modules``, or ``EventEmitter``
+    coupling.
+    """
+
+    registry: Registry | None = None
+    executor: Executor | None = None
+    authorizer: Any = None
+    approval_handler: Any = None
+    audit_sink: Any = None
+    audit_failure_policy: str | None = None
+    policy: ExecutionPolicy | None = None
+    clock: Any = None
+    middlewares: tuple[Any, ...] = ()
+    governed: bool = True
+    capability_search_provider: CapabilitySearchProvider | None = None
+
+
 class APCore:
     """A high-level client that manages Registry and Executor.
 
@@ -95,6 +117,7 @@ class APCore:
                 Configure it on the supplied Executor when one is provided.
         """
         self.config = config
+        self._in_memory = False
         self._shutdown_lock = threading.Lock()
         self._shutdown_operation: LifecycleOperation | None = None
         self._event_flush_timeout_ms = 5000
@@ -206,6 +229,70 @@ class APCore:
                 self.executor.set_event_emitter(emitter)
         else:
             self.metrics_collector = metrics_collector
+
+    @classmethod
+    def in_memory(cls, options: APCoreOptions | None = None) -> APCore:
+        """Assemble a pure-memory governed APCore client without Config/sys_modules/EventEmitter coupling."""
+        opts = options or APCoreOptions()
+        if not opts.governed:
+            raise InvalidInputError(
+                message="APCore.in_memory() requires governed=True; use APCore() for legacy assembly"
+            )
+        if opts.executor is not None:
+            if not opts.executor.is_governed:
+                raise InvalidInputError(
+                    message="APCore.in_memory() requires a governed Executor; legacy executors are not allowed"
+                )
+            conflicting = [
+                name
+                for name, present in (
+                    ("registry", opts.registry is not None and opts.registry is not opts.executor.registry),
+                    ("authorizer", opts.authorizer is not None),
+                    ("approval_handler", opts.approval_handler is not None),
+                    ("audit_sink", opts.audit_sink is not None),
+                    ("audit_failure_policy", opts.audit_failure_policy is not None),
+                    ("policy", opts.policy is not None),
+                    ("clock", opts.clock is not None),
+                    ("middlewares", bool(opts.middlewares)),
+                    ("capability_search_provider", opts.capability_search_provider is not None),
+                )
+                if present
+            ]
+            if conflicting:
+                raise InvalidInputError(
+                    message=(
+                        "APCore.in_memory() cannot combine an explicit executor with "
+                        f"governance/assembly options: {', '.join(conflicting)}"
+                    )
+                )
+        instance = cls.__new__(cls)
+        instance.config = None
+        instance._in_memory = True
+        instance._shutdown_lock = threading.Lock()
+        instance._shutdown_operation = None
+        instance._event_flush_timeout_ms = 5000
+        instance._sys_modules_context = {}
+        instance._sys_modules_errors = []
+        instance.metrics_collector = None
+        instance.toggle_state = None  # type: ignore[assignment]
+        if opts.executor is not None:
+            instance.executor = opts.executor
+            instance.registry = opts.executor.registry
+        else:
+            instance.registry = opts.registry or Registry()
+            instance.executor = Executor(
+                registry=instance.registry,
+                middlewares=list(opts.middlewares) if opts.middlewares else None,
+                policy=opts.policy,
+                capability_search_provider=opts.capability_search_provider,
+                governed=True,
+                authorizer=opts.authorizer,
+                governed_approval_handler=opts.approval_handler,
+                audit_sink=opts.audit_sink,
+                audit_failure_policy=opts.audit_failure_policy or "fail_closed",  # type: ignore[arg-type]
+                clock=opts.clock,
+            )
+        return instance
 
     @property
     def sys_modules_errors(self) -> tuple[Exception, ...]:
@@ -615,6 +702,9 @@ class APCore:
             TypeScript and Rust expose this as an async method.
             Python keeps it synchronous; do not ``await`` it.
         """
+        if self._in_memory:
+            self.registry.disable(module_id)
+            return {"success": True, "module_id": module_id, "enabled": False}
         self._require_sys_modules("disable")
         return self.call(
             "system.control.toggle_feature",
@@ -641,6 +731,9 @@ class APCore:
             TypeScript and Rust expose this as an async method.
             Python keeps it synchronous; do not ``await`` it.
         """
+        if self._in_memory:
+            self.registry.enable(module_id)
+            return {"success": True, "module_id": module_id, "enabled": True}
         self._require_sys_modules("enable")
         return self.call(
             "system.control.toggle_feature",

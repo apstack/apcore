@@ -98,7 +98,8 @@ from apcore.registry.conflicts import (
     detect_id_conflicts as detect_id_conflicts,
 )
 from apcore.registry.registry import Discoverer, ModuleValidator
-from apcore.client import APCore
+from apcore.client import APCore, APCoreOptions
+from apcore.observer import ObservationEvent, Observer, ObserverRegistry
 from apcore.bound_module import AsyncBoundModule, BoundModule
 from apcore.lifecycle import (
     DrainAbortedContext,
@@ -171,6 +172,7 @@ from apcore.errors import (
     ConfigEnvMapConflictError,
     ConfigEnvPrefixConflictError,
     ConfigError,
+    ConfigKeyRestrictedError,
     ConfigMountError,
     ConfigNamespaceDuplicateError,
     ConfigNamespaceReservedError,
@@ -183,6 +185,10 @@ from apcore.errors import (
     ErrorCodes,
     ErrorFormatterDuplicateError,
     FRAMEWORK_ERROR_CODE_PREFIXES,
+    OFFICIAL_LAYER_IDS,
+    OFFICIAL_LAYER_RESERVED_CODES,
+    OfficialLayerAuthority,
+    OfficialLayerToken,
     FuncMissingReturnTypeError,
     FuncMissingTypeHintError,
     IdTooLongError,
@@ -281,6 +287,7 @@ from apcore.schema import (
     SchemaStrategy as SchemaStrategy,
     SchemaValidator as SchemaValidator,
     SchemaExporter as SchemaExporter,
+    InMemoryRefResolver as InMemoryRefResolver,
     RefResolver as RefResolver,
     to_strict_schema as to_strict_schema,
 )
@@ -637,6 +644,16 @@ __all__ = [
     "ACL",
     "ACLRule",
     "APCore",
+    "APCoreOptions",
+    "ObservationEvent",
+    "Observer",
+    "ObserverRegistry",
+    "ConfigKeyRestrictedError",
+    "InMemoryRefResolver",
+    "OFFICIAL_LAYER_IDS",
+    "OFFICIAL_LAYER_RESERVED_CODES",
+    "OfficialLayerAuthority",
+    "OfficialLayerToken",
     "AsyncBoundModule",
     "ApprovalDeniedError",
     "ApprovalHandler",

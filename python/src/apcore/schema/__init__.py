@@ -22,7 +22,7 @@ from apcore.schema.openai_strict import (
     assert_openai_strict_compatible,
     detect_openai_strict_incompatibilities,
 )
-from apcore.schema.ref_resolver import RefResolver
+from apcore.schema.ref_resolver import InMemoryRefResolver, RefResolver
 from apcore.schema.strict import to_strict_schema
 from apcore.schema.types import (
     LLMExtensions,
@@ -41,6 +41,7 @@ __all__ = [
     "SchemaValidationResult",
     "SchemaValidationErrorDetail",
     "LLMExtensions",
+    "InMemoryRefResolver",
     "RefResolver",
     "SchemaLoader",
     "SchemaValidator",

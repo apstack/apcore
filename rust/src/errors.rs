@@ -410,8 +410,136 @@ pub static FRAMEWORK_CODES: std::sync::LazyLock<HashSet<String>> = std::sync::La
     codes
 });
 
+/// Official ecosystem layers authorized to register pre-reserved error codes
+/// via [`ErrorCodeRegistry::register_official_layer`] (0.35 Migration Ledger §5.1).
+pub const OFFICIAL_LAYER_IDS: &[&str] = &[
+    "config", "runtime", "ops", "toolkit", "packs", "mcp", "a2a", "cli",
+];
+
+/// Return the immutable static set of error codes pre-reserved for an official layer.
+#[must_use]
+pub fn official_layer_reserved_codes(layer_id: &str) -> Option<&'static [&'static str]> {
+    match layer_id {
+        "config" => Some(&[
+            "CONFIG_NOT_FOUND",
+            "CONFIG_INVALID",
+            "CONFIG_KEY_RESTRICTED",
+            "CONFIG_NAMESPACE_DUPLICATE",
+            "CONFIG_NAMESPACE_RESERVED",
+            "CONFIG_ENV_PREFIX_CONFLICT",
+            "CONFIG_MOUNT_ERROR",
+            "CONFIG_BIND_ERROR",
+            "CONFIG_ENV_MAP_CONFLICT",
+            "ACL_RULE_ERROR",
+        ]),
+        "runtime" => Some(&[
+            "CIRCUIT_OPEN",
+            "CIRCUIT_BREAKER_OPEN",
+            "TASK_LIMIT_EXCEEDED",
+            "TASK_STORE_UNAVAILABLE",
+            "REAPER_ALREADY_RUNNING",
+        ]),
+        "ops" => Some(&["SYS_MODULE_REGISTRATION_FAILED", "SYS_MODULES_DISABLED"]),
+        "toolkit" => Some(&[
+            "BINDING_INVALID_TARGET",
+            "BINDING_MODULE_NOT_FOUND",
+            "BINDING_CALLABLE_NOT_FOUND",
+            "BINDING_NOT_CALLABLE",
+            "BINDING_SCHEMA_MISSING",
+            "BINDING_SCHEMA_INFERENCE_FAILED",
+            "BINDING_SCHEMA_MODE_CONFLICT",
+            "BINDING_STRICT_SCHEMA_INCOMPATIBLE",
+            "BINDING_FILE_INVALID",
+        ]),
+        "packs" => Some(&[
+            "PACK_ARCHIVE_LIMIT_EXCEEDED",
+            "PACK_CONSENT_REQUIRED",
+            "PACK_CONTENT_INVALID",
+            "PACK_DECRYPTION_FAILED",
+            "PACK_DECRYPTION_REQUIRED",
+            "PACK_DIGEST_MISMATCH",
+            "PACK_DOWNLOAD_FAILED",
+            "PACK_INCOMPATIBLE_HOST",
+            "PACK_INDEX_CORRUPTED",
+            "PACK_INVALID_MANIFEST",
+            "PACK_KEY_REVOKED",
+            "PACK_KEY_UNKNOWN",
+            "PACK_LOCK_LOST",
+            "PACK_LOCK_TIMEOUT",
+            "PACK_MANIFEST_EXPIRED",
+            "PACK_NAMESPACE_DENIED",
+            "PACK_NOT_FOUND",
+            "PACK_REVOKED",
+            "PACK_ROLLBACK_DETECTED",
+            "PACK_SEQUENCE_CONFLICT",
+            "PACK_SIGNATURE_INVALID",
+            "PACK_SOURCE_CONFLICT",
+            "PACK_STALE_CANDIDATE",
+            "PACK_UNSAFE_PATH",
+        ]),
+        "mcp" | "a2a" | "cli" => Some(&[]),
+        _ => None,
+    }
+}
+
+static OFFICIAL_RESERVED_ALL: std::sync::LazyLock<HashSet<&'static str>> =
+    std::sync::LazyLock::new(|| {
+        let mut all = HashSet::new();
+        for layer in OFFICIAL_LAYER_IDS {
+            if let Some(codes) = official_layer_reserved_codes(layer) {
+                all.extend(codes.iter().copied());
+            }
+        }
+        all
+    });
+
+static NEXT_AUTHORITY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Host/bootstrap-authorized capability token bound to one [`ErrorCodeRegistry`] instance.
+///
+/// Cannot be constructed as a struct literal or minted globally; obtain via an
+/// [`OfficialLayerAuthority`] returned from [`ErrorCodeRegistry::with_authority`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfficialLayerToken {
+    layer_id: &'static str,
+    authority_id: u64,
+}
+
+impl OfficialLayerToken {
+    #[must_use]
+    pub const fn layer_id(&self) -> &'static str {
+        self.layer_id
+    }
+}
+
+/// Host/bootstrap-only capability minter paired 1:1 with an [`ErrorCodeRegistry`].
+///
+/// Never expose this authority to untrusted application module code.
+#[derive(Debug)]
+pub struct OfficialLayerAuthority {
+    authority_id: u64,
+}
+
+impl OfficialLayerAuthority {
+    /// Mint a capability token for `layer_id` bound exclusively to the paired registry.
+    ///
+    /// # Errors
+    /// Returns [`ErrorCode::GeneralInvalidInput`] if `layer_id` is not a recognized official layer.
+    pub fn issue(&self, layer_id: &str) -> Result<OfficialLayerToken, ModuleError> {
+        let Some(&canonical) = OFFICIAL_LAYER_IDS.iter().find(|&&id| id == layer_id) else {
+            return Err(ModuleError::invalid_input(format!(
+                "Unknown official layer_id: '{layer_id}'"
+            )));
+        };
+        Ok(OfficialLayerToken {
+            layer_id: canonical,
+            authority_id: self.authority_id,
+        })
+    }
+}
+
 fn reserved_code_reason(code: &str) -> Option<Cow<'static, str>> {
-    if FRAMEWORK_CODES.contains(code) {
+    if FRAMEWORK_CODES.contains(code) || OFFICIAL_RESERVED_ALL.contains(code) {
         return Some(Cow::Borrowed("is a reserved framework code"));
     }
     FRAMEWORK_ERROR_CODE_PREFIXES
@@ -1575,19 +1703,134 @@ impl ErrorCodeCollisionError {
 ///
 /// Matches the Python `ErrorCodeRegistry` for conformance testing.
 pub struct ErrorCodeRegistry {
+    authority_id: u64,
     module_codes: HashMap<String, HashSet<String>>,
+    official_layer_codes: HashMap<String, HashSet<String>>,
+    official_recovery_metadata: HashMap<String, serde_json::Value>,
     all_codes: HashSet<String>,
 }
 
 impl ErrorCodeRegistry {
     #[must_use]
     pub fn new() -> Self {
+        let authority_id = NEXT_AUTHORITY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
+            authority_id,
             module_codes: HashMap::new(),
+            official_layer_codes: HashMap::new(),
+            official_recovery_metadata: HashMap::new(),
             // Seed with the framework code set so `all_codes()` returns
-            // framework + module codes (mirrors Python/TS `_all_codes`).
+            // framework + official-layer + module codes (mirrors Python/TS `_all_codes`).
             all_codes: FRAMEWORK_CODES.clone(),
         }
+    }
+
+    /// Construct an [`ErrorCodeRegistry`] paired with its host-only [`OfficialLayerAuthority`].
+    #[must_use]
+    pub fn with_authority() -> (Self, OfficialLayerAuthority) {
+        let registry = Self::new();
+        let authority = OfficialLayerAuthority {
+            authority_id: registry.authority_id,
+        };
+        (registry, authority)
+    }
+
+    /// Return recovery metadata registered for an official-layer error code, if any.
+    #[must_use]
+    pub fn recovery_metadata(&self, code: &str) -> Option<&serde_json::Value> {
+        self.official_recovery_metadata.get(code)
+    }
+
+    /// Register pre-reserved error codes owned by an official ecosystem layer.
+    ///
+    /// # Errors
+    /// Returns `ErrorCode::ErrorCodeCollision` if `token` was not minted by this registry's
+    /// host authority for `layer_id`, any code is not pre-authorized for `layer_id` in Core's
+    /// static reservation table, another official layer owns the code, or re-registration
+    /// supplies conflicting recovery metadata.
+    pub fn register_official_layer(
+        &mut self,
+        token: &OfficialLayerToken,
+        layer_id: &str,
+        codes: &HashSet<String>,
+        recovery_metadata: Option<&HashMap<String, serde_json::Value>>,
+    ) -> Result<(), ModuleError> {
+        let first_code = codes.iter().next().map_or(layer_id, String::as_str);
+        if token.authority_id != self.authority_id || token.layer_id() != layer_id {
+            return Err(ErrorCodeCollisionError::new(
+                format!("Unauthorized official layer token for '{layer_id}'"),
+                first_code,
+                format!("official:{layer_id}"),
+                "unauthorized official layer token",
+            )
+            .to_module_error());
+        }
+        let Some(allowed) = official_layer_reserved_codes(layer_id) else {
+            return Err(ErrorCodeCollisionError::new(
+                format!("Unknown official layer '{layer_id}'"),
+                first_code,
+                format!("official:{layer_id}"),
+                "unknown official layer",
+            )
+            .to_module_error());
+        };
+        let empty_meta = serde_json::json!({});
+        for code in codes {
+            if !allowed.contains(&code.as_str()) {
+                return Err(ErrorCodeCollisionError::new(
+                    format!("Error code '{code}' is not reserved for official layer '{layer_id}'"),
+                    code,
+                    format!("official:{layer_id}"),
+                    format!("not reserved for official layer '{layer_id}'"),
+                )
+                .to_module_error());
+            }
+            for (other_layer, other_codes) in &self.official_layer_codes {
+                if other_layer != layer_id && other_codes.contains(code) {
+                    return Err(ErrorCodeCollisionError::new(
+                        format!(
+                            "Error code '{code}' already registered by official layer '{other_layer}'"
+                        ),
+                        code,
+                        format!("official:{layer_id}"),
+                        format!("official:{other_layer}"),
+                    )
+                    .to_module_error());
+                }
+            }
+            let incoming = recovery_metadata
+                .and_then(|m| m.get(code))
+                .unwrap_or(&empty_meta);
+            if let Some(existing) = self.official_recovery_metadata.get(code) {
+                if existing != incoming {
+                    return Err(ErrorCodeCollisionError::new(
+                        format!(
+                            "Conflicting recovery metadata for '{code}' in official:{layer_id}"
+                        ),
+                        code,
+                        format!("official:{layer_id}"),
+                        format!("conflicting recovery metadata in official:{layer_id}"),
+                    )
+                    .to_module_error());
+                }
+            }
+        }
+
+        let entry = self
+            .official_layer_codes
+            .entry(layer_id.to_string())
+            .or_default();
+        for code in codes {
+            entry.insert(code.clone());
+            let incoming = recovery_metadata
+                .and_then(|m| m.get(code))
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            self.official_recovery_metadata
+                .insert(code.clone(), incoming);
+        }
+        self.rebuild_all_codes();
+        Ok(())
     }
 
     /// Register a set of error codes for the given module.
@@ -1652,6 +1895,11 @@ impl ErrorCodeRegistry {
     /// `module_codes`, so `all_codes()` always returns framework + module codes.
     fn rebuild_all_codes(&mut self) {
         let mut all = FRAMEWORK_CODES.clone();
+        all.extend(
+            self.official_layer_codes
+                .values()
+                .flat_map(|codes| codes.iter().cloned()),
+        );
         all.extend(
             self.module_codes
                 .values()

@@ -70,6 +70,7 @@ from apcore.module import (
     PreviewResult,
 )
 
+from apcore.observer import ObservationEvent, Observer, ObserverRegistry
 from apcore.policy import ExecutionPolicy, PolicyEvaluator, strip_approval_token
 from apcore.pipeline import (
     AbortReason,
@@ -370,6 +371,7 @@ class Executor:
         self._event_emitter_configured = event_emitter is not None
         self._toggle_state = toggle_state
         self._toggle_state_lock = threading.Lock()
+        self._core_observers = ObserverRegistry()
 
         if middlewares:
             for mw in middlewares:
@@ -389,25 +391,29 @@ class Executor:
             "toggle_state": toggle_state,
         }
         if strategy is None:
-            from apcore.builtin_steps import build_standard_strategy
-
-            # PROTOCOL_SPEC §5.16 requirement 6: a configured `pipeline:` section
-            # MUST be applied. The builder has always existed — it takes the
-            # section as a dict — but nothing extracted that dict from a loaded
-            # Config, so `pipeline: remove: [acl_check]` in apcore.yaml left all
-            # eleven steps in place and a declared custom step silently never
-            # ran (apcore#118, decision D-72).
-            #
-            # Only when the caller supplied no explicit strategy: an explicit
-            # one is an API argument and wins over configuration, per D-73.
-            pipeline_config = _pipeline_section(config)
-            if pipeline_config:
-                from apcore.pipeline_config import build_strategy_from_config
-
-                _warn_removed_security_steps(pipeline_config)
-                self._strategy = build_strategy_from_config(pipeline_config, **strategy_kwargs)
+            if governed and config is None:
+                # Pure-memory governed assembly skips legacy pipeline/ToggleState singletons.
+                self._strategy = ExecutionStrategy(name="governed", steps=())
             else:
-                self._strategy = build_standard_strategy(**strategy_kwargs)
+                from apcore.builtin_steps import build_standard_strategy
+
+                # PROTOCOL_SPEC §5.16 requirement 6: a configured `pipeline:` section
+                # MUST be applied. The builder has always existed — it takes the
+                # section as a dict — but nothing extracted that dict from a loaded
+                # Config, so `pipeline: remove: [acl_check]` in apcore.yaml left all
+                # eleven steps in place and a declared custom step silently never
+                # ran (apcore#118, decision D-72).
+                #
+                # Only when the caller supplied no explicit strategy: an explicit
+                # one is an API argument and wins over configuration, per D-73.
+                pipeline_config = _pipeline_section(config)
+                if pipeline_config:
+                    from apcore.pipeline_config import build_strategy_from_config
+
+                    _warn_removed_security_steps(pipeline_config)
+                    self._strategy = build_strategy_from_config(pipeline_config, **strategy_kwargs)
+                else:
+                    self._strategy = build_standard_strategy(**strategy_kwargs)
         elif isinstance(strategy, str):
             self._strategy = self._resolve_strategy_name(strategy, **strategy_kwargs)
         else:
@@ -434,10 +440,11 @@ class Executor:
             val = config.get("executor.max_module_repeat")
             self._max_module_repeat: int = val if val is not None else Config.get_default("executor.max_module_repeat")
         else:
-            self._default_timeout = Config.get_default("executor.default_timeout")
-            self._global_timeout = Config.get_default("executor.global_timeout")
-            self._max_call_depth = Config.get_default("executor.max_call_depth")
-            self._max_module_repeat = Config.get_default("executor.max_module_repeat")
+            # Pure-memory Core defaults (decoupled from legacy Config).
+            self._default_timeout = 30000
+            self._global_timeout = 60000
+            self._max_call_depth = 32
+            self._max_module_repeat = 3
 
         if self._default_timeout < 0:
             raise InvalidInputError(
@@ -459,6 +466,11 @@ class Executor:
                 clock=clock,
                 normalizers=tuple(normalizers or ()),
             )
+
+    @property
+    def is_governed(self) -> bool:
+        """Whether this executor is configured in 0.35 Governed Assembly Mode."""
+        return bool(self._governed and self._governed_config is not None)
 
     @classmethod
     def from_registry(
@@ -509,6 +521,19 @@ class Executor:
     def registry(self) -> Registry:
         """Return the Registry instance."""
         return self._registry
+
+    def add_observer(self, observer: Observer) -> None:
+        """Register a dependency-free Core observer on this Executor."""
+        self._core_observers.add(observer)
+
+    def remove_observer(self, observer: Observer) -> bool:
+        """Unregister a Core observer from this Executor."""
+        return self._core_observers.remove(observer)
+
+    def _notify_observer(self, event_type: str, module_id: str | None = None, payload: dict[str, Any] | None = None) -> None:
+        self._core_observers.notify(
+            ObservationEvent(event_type=event_type, module_id=module_id, payload=payload or {})
+        )
 
     @property
     def toggle_state(self) -> ToggleState:
@@ -1153,24 +1178,48 @@ class Executor:
         version_hint: str | None,
         strategy: ExecutionStrategy | str | None = None,
     ) -> tuple[dict[str, Any], PipelineTrace]:
-        self._validate_module_id(module_id)
+        try:
+            self._validate_module_id(module_id)
+        except BaseException as exc:
+            self._notify_observer(
+                "executor.call_failed",
+                module_id=module_id,
+                payload={"error_code": getattr(exc, "code", None), "trace_id": getattr(context, "trace_id", None)},
+            )
+            raise
         if self._governed and self._governed_config is not None:
             from apcore.governed import run_governed_call
-            from apcore.observability.context_logger import RedactionConfig
 
             if context is None:
                 context = Context.create()
             context.bind_executor(self)
-            redaction_cfg = RedactionConfig.from_config(self._config) if self._config is not None else None
-            output = await run_governed_call(
-                registry=self._registry,
-                config=self._governed_config,
-                middleware_manager=self._middleware_manager,
+            redaction_cfg = None
+            if self._config is not None:
+                from apcore.observability.context_logger import RedactionConfig
+
+                redaction_cfg = RedactionConfig.from_config(self._config)
+            try:
+                output = await run_governed_call(
+                    registry=self._registry,
+                    config=self._governed_config,
+                    middleware_manager=self._middleware_manager,
+                    module_id=module_id,
+                    inputs=inputs,
+                    context=context,
+                    version_hint=version_hint,
+                    redaction_config=redaction_cfg,
+                )
+            except BaseException as exc:
+                self._notify_observer(
+                    "executor.call_failed",
+                    module_id=module_id,
+                    payload={"error_code": getattr(exc, "code", None), "trace_id": context.trace_id},
+                )
+                raise
+            self._notify_observer(
+                "executor.call_completed",
                 module_id=module_id,
-                inputs=inputs,
-                context=context,
-                version_hint=version_hint,
-                redaction_config=redaction_cfg,
+                payload={"trace_id": context.trace_id},
             )
             return output, PipelineTrace(module_id=module_id, strategy_name="governed")
         effective_strategy = self._effective_strategy(strategy)
@@ -1202,9 +1251,23 @@ class Executor:
                 try:
                     output, trace = await self._pipeline_engine.run(effective_strategy, pipe_ctx)
                 except PipelineAbortError as exc:
-                    raise self._translate_abort(exc) from exc
+                    translated = self._translate_abort(exc)
+                    self._notify_observer(
+                        "executor.call_failed",
+                        module_id=module_id,
+                        payload={"error_code": getattr(translated, "code", None), "trace_id": context.trace_id},
+                    )
+                    raise translated from exc
                 except Exception as exc:
-                    recovery = await self._recover_from_call_error(exc, pipe_ctx, module_id)
+                    try:
+                        recovery = await self._recover_from_call_error(exc, pipe_ctx, module_id)
+                    except BaseException as final_exc:
+                        self._notify_observer(
+                            "executor.call_failed",
+                            module_id=module_id,
+                            payload={"error_code": getattr(final_exc, "code", None), "trace_id": context.trace_id},
+                        )
+                        raise
                     if isinstance(recovery, RetrySignal):
                         inputs = recovery.inputs
                         invocation_deadline = pipe_ctx.invocation_deadline
@@ -1218,6 +1281,11 @@ class Executor:
             if attempted_steps:
                 trace.steps[:0] = attempted_steps
                 trace.total_duration_ms = (time.monotonic() - started) * 1000
+            self._notify_observer(
+                "executor.call_completed",
+                module_id=module_id,
+                payload={"trace_id": context.trace_id},
+            )
             return output, trace
 
     @staticmethod
@@ -1388,17 +1456,28 @@ class Executor:
         execution_scope: AsyncExitStack,
         observation: _StreamObservation,
     ) -> AsyncGenerator[dict[str, Any], None]:
-        self._validate_module_id(module_id)
+        try:
+            self._validate_module_id(module_id)
+        except BaseException as exc:
+            self._notify_observer(
+                "executor.call_failed",
+                module_id=module_id,
+                payload={"error_code": getattr(exc, "code", None), "trace_id": getattr(context, "trace_id", None)},
+            )
+            raise
         if self._governed and self._governed_config is not None:
             from contextlib import aclosing
 
             from apcore.governed import run_governed_stream
-            from apcore.observability.context_logger import RedactionConfig
 
             if context is None:
                 context = Context.create()
             context.bind_executor(self)
-            redaction_cfg = RedactionConfig.from_config(self._config) if self._config is not None else None
+            redaction_cfg = None
+            if self._config is not None:
+                from apcore.observability.context_logger import RedactionConfig
+
+                redaction_cfg = RedactionConfig.from_config(self._config)
             async with aclosing(
                 run_governed_stream(
                     registry=self._registry,

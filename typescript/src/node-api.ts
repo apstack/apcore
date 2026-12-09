@@ -517,5 +517,24 @@ export type {
   AlertEvent,
   AlertThreshold,
 } from './perception/index.js';
+export {
+  OFFICIAL_LAYER_IDS,
+  OFFICIAL_LAYER_RESERVED_CODES,
+  OfficialLayerAuthority,
+} from './error-code-registry.js';
+export type {
+  OfficialLayerId,
+  OfficialLayerToken,
+} from './error-code-registry.js';
+export {
+  ObserverRegistry,
+  createObservationEvent,
+} from './observer.js';
+export type {
+  ObservationEvent,
+  Observer,
+} from './observer.js';
+export { InMemoryRefResolver } from './schema/in-memory-ref-resolver.js';
+export type { APCoreInMemoryOptions } from './client.js';
 
 export { VERSION } from './generated/version.js';

@@ -8,8 +8,12 @@ user_fixable, suggestion) to enable Self-Healing agents.
 
 from __future__ import annotations
 
+import copy
 import threading
+import weakref
+from collections.abc import Mapping
 from datetime import datetime, timezone
+from types import MappingProxyType
 from typing import Any, Literal, TypeGuard
 
 __all__ = [
@@ -17,6 +21,7 @@ __all__ = [
     "StreamingInterfaceError",
     "ConfigNotFoundError",
     "ConfigError",
+    "ConfigKeyRestrictedError",
     "ConfigNamespaceDuplicateError",
     "ConfigNamespaceReservedError",
     "ConfigEnvPrefixConflictError",
@@ -82,6 +87,10 @@ __all__ = [
     "ErrorCodeCollisionError",
     "ErrorCodeRegistry",
     "FRAMEWORK_ERROR_CODE_PREFIXES",
+    "OFFICIAL_LAYER_IDS",
+    "OFFICIAL_LAYER_RESERVED_CODES",
+    "OfficialLayerAuthority",
+    "OfficialLayerToken",
 ]
 
 _UNSET: Any = object()
@@ -196,6 +205,18 @@ class ConfigError(ModuleError):
 
     def __init__(self, message: str, **kwargs: Any) -> None:
         super().__init__(code="CONFIG_INVALID", message=message, **kwargs)
+
+
+class ConfigKeyRestrictedError(ModuleError):
+    """Raised when a caller attempts to read or mutate a restricted configuration key."""
+
+    _default_retryable: bool | None = False
+
+    def __init__(self, message: str, *, key: str | None = None, **kwargs: Any) -> None:
+        details = dict(kwargs.pop("details", None) or {})
+        if key is not None:
+            details.setdefault("key", key)
+        super().__init__(code="CONFIG_KEY_RESTRICTED", message=message, details=details, **kwargs)
 
 
 class ConfigNamespaceDuplicateError(ModuleError):
@@ -1470,6 +1491,7 @@ class ErrorCodes:
 
     CONFIG_NOT_FOUND = "CONFIG_NOT_FOUND"
     CONFIG_INVALID = "CONFIG_INVALID"
+    CONFIG_KEY_RESTRICTED = "CONFIG_KEY_RESTRICTED"
     CONFIG_NAMESPACE_DUPLICATE = "CONFIG_NAMESPACE_DUPLICATE"
     CONFIG_NAMESPACE_RESERVED = "CONFIG_NAMESPACE_RESERVED"
     CONFIG_ENV_PREFIX_CONFLICT = "CONFIG_ENV_PREFIX_CONFLICT"
@@ -1619,26 +1641,256 @@ def _collect_framework_codes() -> frozenset[str]:
 
 _FRAMEWORK_CODES: frozenset[str] = _collect_framework_codes()
 
+#: Official ecosystem layers authorized to register pre-reserved error codes via
+#: ``ErrorCodeRegistry.register_official_layer(...)`` (0.35 Migration Ledger §5.1).
+OFFICIAL_LAYER_IDS: frozenset[str] = frozenset(
+    {"config", "runtime", "ops", "toolkit", "packs", "mcp", "a2a", "cli"}
+)
+
+def _build_official_layer_reserved_codes() -> Mapping[str, frozenset[str]]:
+    return MappingProxyType(
+        {
+            "config": frozenset(
+                {
+                    "CONFIG_NOT_FOUND",
+                    "CONFIG_INVALID",
+                    "CONFIG_KEY_RESTRICTED",
+                    "CONFIG_NAMESPACE_DUPLICATE",
+                    "CONFIG_NAMESPACE_RESERVED",
+                    "CONFIG_ENV_PREFIX_CONFLICT",
+                    "CONFIG_MOUNT_ERROR",
+                    "CONFIG_BIND_ERROR",
+                    "CONFIG_ENV_MAP_CONFLICT",
+                    "ACL_RULE_ERROR",
+                }
+            ),
+            "runtime": frozenset(
+                {
+                    "CIRCUIT_OPEN",
+                    "CIRCUIT_BREAKER_OPEN",
+                    "TASK_LIMIT_EXCEEDED",
+                    "TASK_STORE_UNAVAILABLE",
+                    "REAPER_ALREADY_RUNNING",
+                }
+            ),
+            "ops": frozenset(
+                {
+                    "SYS_MODULE_REGISTRATION_FAILED",
+                    "SYS_MODULES_DISABLED",
+                }
+            ),
+            "toolkit": frozenset(
+                {
+                    "BINDING_INVALID_TARGET",
+                    "BINDING_MODULE_NOT_FOUND",
+                    "BINDING_CALLABLE_NOT_FOUND",
+                    "BINDING_NOT_CALLABLE",
+                    "BINDING_SCHEMA_MISSING",
+                    "BINDING_SCHEMA_INFERENCE_FAILED",
+                    "BINDING_SCHEMA_MODE_CONFLICT",
+                    "BINDING_STRICT_SCHEMA_INCOMPATIBLE",
+                    "BINDING_FILE_INVALID",
+                }
+            ),
+            "packs": frozenset(
+                {
+                    "PACK_ARCHIVE_LIMIT_EXCEEDED",
+                    "PACK_CONSENT_REQUIRED",
+                    "PACK_CONTENT_INVALID",
+                    "PACK_DECRYPTION_FAILED",
+                    "PACK_DECRYPTION_REQUIRED",
+                    "PACK_DIGEST_MISMATCH",
+                    "PACK_DOWNLOAD_FAILED",
+                    "PACK_INCOMPATIBLE_HOST",
+                    "PACK_INDEX_CORRUPTED",
+                    "PACK_INVALID_MANIFEST",
+                    "PACK_KEY_REVOKED",
+                    "PACK_KEY_UNKNOWN",
+                    "PACK_LOCK_LOST",
+                    "PACK_LOCK_TIMEOUT",
+                    "PACK_MANIFEST_EXPIRED",
+                    "PACK_NAMESPACE_DENIED",
+                    "PACK_NOT_FOUND",
+                    "PACK_REVOKED",
+                    "PACK_ROLLBACK_DETECTED",
+                    "PACK_SEQUENCE_CONFLICT",
+                    "PACK_SIGNATURE_INVALID",
+                    "PACK_SOURCE_CONFLICT",
+                    "PACK_STALE_CANDIDATE",
+                    "PACK_UNSAFE_PATH",
+                }
+            ),
+            "mcp": frozenset(),
+            "a2a": frozenset(),
+            "cli": frozenset(),
+        }
+    )
+
+
+#: Immutable static reservation table mapping each official layer to its exact
+#: pre-authorized error codes. Public ``ErrorCodeRegistry.register()`` rejects
+#: every code in this table even before optional layers load.
+OFFICIAL_LAYER_RESERVED_CODES: Mapping[str, frozenset[str]] = _build_official_layer_reserved_codes()
+
+_OFFICIAL_RESERVED_ALL: frozenset[str] = frozenset().union(*OFFICIAL_LAYER_RESERVED_CODES.values())
+_TOKEN_SEAL = object()
+_AUTHORITY_SEAL = object()
+# Private capability tables keyed by object identity — immune to subclass method overrides
+# or attribute copying.
+_ISSUED_TOKENS: weakref.WeakKeyDictionary[OfficialLayerToken, tuple[object, str]] = weakref.WeakKeyDictionary()
+_AUTHORITY_SECRETS: weakref.WeakKeyDictionary[OfficialLayerAuthority, object] = weakref.WeakKeyDictionary()
+_REGISTRY_SECRETS: weakref.WeakKeyDictionary[ErrorCodeRegistry, object] = weakref.WeakKeyDictionary()
+
+
+class OfficialLayerToken:
+    """Host/bootstrap-authorized capability token bound to one ``ErrorCodeRegistry`` instance.
+
+    Cannot be forged from raw strings, subclassed to spoof checks, or minted globally;
+    must be issued by the registry's ``OfficialLayerAuthority`` obtained from
+    ``ErrorCodeRegistry.with_authority()``.
+    """
+
+    __slots__ = ("_layer_id", "__weakref__")
+
+    def __init__(self, layer_id: str, _authority_secret: object = None, _seal: object = None) -> None:
+        if _seal is not _TOKEN_SEAL or _authority_secret is None:
+            raise PermissionError(
+                "OfficialLayerToken can only be minted by a host OfficialLayerAuthority "
+                "returned from ErrorCodeRegistry.with_authority()"
+            )
+        self._layer_id = layer_id
+
+    @property
+    def layer_id(self) -> str:
+        return self._layer_id
+
+
+class OfficialLayerAuthority:
+    """Host/bootstrap-only capability minter paired 1:1 with an ``ErrorCodeRegistry``.
+
+    Only the host assembly holding this authority can mint ``OfficialLayerToken``
+    values accepted by that specific ``ErrorCodeRegistry`` instance. Never expose
+    this object to untrusted application module code.
+    """
+
+    __slots__ = ("__weakref__",)
+
+    def __init__(self, _authority_secret: object = None, _seal: object = None) -> None:
+        if _seal is not _AUTHORITY_SEAL or _authority_secret is None:
+            raise PermissionError("OfficialLayerAuthority must be obtained via ErrorCodeRegistry.with_authority()")
+        _AUTHORITY_SECRETS[self] = _authority_secret
+
+    def issue(self, layer_id: str) -> OfficialLayerToken:
+        """Mint a capability token for *layer_id* bound exclusively to this registry."""
+        if layer_id not in OFFICIAL_LAYER_IDS:
+            raise ValueError(f"Unknown official layer_id: {layer_id!r}")
+        secret = _AUTHORITY_SECRETS.get(self)
+        if secret is None:
+            raise PermissionError("Invalid OfficialLayerAuthority")
+        token = OfficialLayerToken(layer_id, _authority_secret=secret, _seal=_TOKEN_SEAL)
+        _ISSUED_TOKENS[token] = (secret, layer_id)
+        return token
+
 
 class ErrorCodeRegistry:
     """Registry for custom module error codes with collision detection (Algorithm A17).
 
     Detects conflicts between module custom error codes and framework reserved
-    codes, as well as between modules.
+    codes, as well as between modules, and provides the host/bootstrap-authorized
+    ``register_official_layer()`` seam for official ecosystem layers.
 
     Thread-safe: all public methods are internally synchronized.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        _REGISTRY_SECRETS[self] = object()
         self._module_codes: dict[str, frozenset[str]] = {}
+        self._official_layer_codes: dict[str, set[str]] = {}
+        self._official_recovery_metadata: dict[str, dict[str, Any]] = {}
         self._all_codes: set[str] = set(_FRAMEWORK_CODES)
+
+    @classmethod
+    def with_authority(cls) -> tuple[ErrorCodeRegistry, OfficialLayerAuthority]:
+        """Construct an ``ErrorCodeRegistry`` paired with its host-only ``OfficialLayerAuthority``."""
+        registry = cls()
+        authority = OfficialLayerAuthority(_authority_secret=_REGISTRY_SECRETS[registry], _seal=_AUTHORITY_SEAL)
+        return registry, authority
 
     @property
     def all_codes(self) -> frozenset[str]:
-        """Return all registered error codes (framework + module)."""
+        """Return all registered error codes (framework + official layers + module)."""
         with self._lock:
             return frozenset(self._all_codes)
+
+    def recovery_metadata(self, code: str) -> dict[str, Any] | None:
+        """Return a detached copy of recovery metadata registered for an official-layer error code."""
+        with self._lock:
+            meta = self._official_recovery_metadata.get(code)
+            return copy.deepcopy(meta) if meta is not None else None
+
+    def register_official_layer(
+        self,
+        token: OfficialLayerToken,
+        layer_id: str,
+        codes: set[str] | frozenset[str],
+        recovery_metadata: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        """Register pre-reserved error codes owned by an official ecosystem layer.
+
+        Validates that *token* is a genuine ``OfficialLayerToken`` minted by this
+        registry's host ``OfficialLayerAuthority`` for *layer_id*, every code is
+        pre-authorized in Core's immutable static reservation table for that exact
+        *layer_id*, and re-registration with structurally identical metadata is
+        idempotent while conflicting metadata or cross-layer duplicates fail with
+        ``ErrorCodeCollisionError``.
+        """
+        registry_secret = _REGISTRY_SECRETS.get(self)
+        issued = _ISSUED_TOKENS.get(token) if type(token) is OfficialLayerToken else None
+        if registry_secret is None or issued is None or issued != (registry_secret, layer_id):
+            raise ErrorCodeCollisionError(
+                code=next(iter(codes), layer_id),
+                module_id=f"official:{layer_id}",
+                conflict_source="unauthorized official layer token",
+            )
+        if layer_id not in OFFICIAL_LAYER_IDS:
+            raise ErrorCodeCollisionError(
+                code=next(iter(codes), layer_id),
+                module_id=f"official:{layer_id}",
+                conflict_source="unknown official layer",
+            )
+        allowed = OFFICIAL_LAYER_RESERVED_CODES[layer_id]
+        meta_map = recovery_metadata or {}
+
+        with self._lock:
+            for code in codes:
+                if code not in allowed:
+                    raise ErrorCodeCollisionError(
+                        code=code,
+                        module_id=f"official:{layer_id}",
+                        conflict_source=f"not reserved for official layer '{layer_id}'",
+                    )
+                for other_layer, other_codes in self._official_layer_codes.items():
+                    if other_layer != layer_id and code in other_codes:
+                        raise ErrorCodeCollisionError(
+                            code=code,
+                            module_id=f"official:{layer_id}",
+                            conflict_source=f"official:{other_layer}",
+                        )
+                incoming = meta_map.get(code, {})
+                if code in self._official_recovery_metadata:
+                    if self._official_recovery_metadata[code] != incoming:
+                        raise ErrorCodeCollisionError(
+                            code=code,
+                            module_id=f"official:{layer_id}",
+                            conflict_source=f"conflicting recovery metadata in official:{layer_id}",
+                        )
+
+            layer_set = self._official_layer_codes.setdefault(layer_id, set())
+            layer_set.update(codes)
+            self._all_codes.update(codes)
+            for code in codes:
+                self._official_recovery_metadata[code] = copy.deepcopy(meta_map.get(code, {}))
 
     def register(self, module_id: str, codes: set[str]) -> None:
         """Register custom error codes for a module.
@@ -1648,16 +1900,17 @@ class ErrorCodeRegistry:
             codes: Set of error code strings to register.
 
         Raises:
-            ErrorCodeCollisionError: If any code collides with a framework
-                code or a code already registered by another module.
+            ErrorCodeCollisionError: If any code collides with a framework or
+                official-layer reserved code, a reserved prefix, or a code
+                already registered by another module.
         """
         if not codes:
             return
 
         with self._lock:
             for code in codes:
-                # Check collision with framework reserved codes
-                if code in _FRAMEWORK_CODES:
+                # Check collision with framework or official-layer reserved codes
+                if code in _FRAMEWORK_CODES or code in _OFFICIAL_RESERVED_ALL:
                     raise ErrorCodeCollisionError(
                         code=code,
                         module_id=module_id,

@@ -4,6 +4,7 @@
 pub mod error_propagation;
 pub mod helpers;
 pub mod name;
+pub mod redaction;
 
 pub use error_propagation::{propagate_error, propagate_module_error};
 pub use helpers::{

@@ -28,7 +28,6 @@ use crate::middleware::base::{Middleware, OnErrorOutcome};
 use crate::middleware::manager::{MiddlewareHandle, MiddlewareManager};
 use crate::module::PreflightCheckResult as PfCheck;
 use crate::module::{PreflightCheckResult, PreflightResult};
-use crate::observability::redaction::RedactionConfig;
 use crate::pipeline::{
     BuiltinGate, ExecutionStrategy, PipelineContext, PipelineEngine, PipelineTrace, RunOptions,
     StepTrace, StrategyInfo,
@@ -38,6 +37,7 @@ use crate::registry::registry::{module_id_pattern, ModuleExecutionLease, Registr
 use crate::runtime::background_runtime;
 use crate::stream_completion::{StreamChunks, StreamCompletionHandle, StreamRecorder};
 use crate::utils::propagate_module_error;
+use crate::utils::redaction::RedactionConfig;
 
 /// Maximum nesting depth for deep_merge_value to prevent stack overflow on
 /// adversarial or pathological inputs.
@@ -899,6 +899,8 @@ pub struct Executor {
     toggle_state: Arc<crate::sys_modules::ToggleState>,
     /// Optional 0.35 Governed Assembly Mode configuration.
     governed_config: Option<crate::governed::GovernedConfig>,
+    /// Dependency-free Core observation callbacks (0.35 Core Decoupling).
+    core_observers: crate::observer::ObserverRegistry,
 }
 
 // ---------------------------------------------------------------------------
@@ -1010,6 +1012,7 @@ impl Executor {
             instance_handle: Arc::new(ExecutorHandle::default()),
             toggle_state,
             governed_config: None,
+            core_observers: crate::observer::ObserverRegistry::new(),
         }
     }
 
@@ -1042,6 +1045,7 @@ impl Executor {
             instance_handle: Arc::new(ExecutorHandle::default()),
             toggle_state: crate::sys_modules::global_toggle_state_arc(),
             governed_config: None,
+            core_observers: crate::observer::ObserverRegistry::new(),
         })
     }
 
@@ -1070,6 +1074,38 @@ impl Executor {
             instance_handle: Arc::new(ExecutorHandle::default()),
             toggle_state: crate::sys_modules::global_toggle_state_arc(),
             governed_config: None,
+            core_observers: crate::observer::ObserverRegistry::new(),
+        }
+    }
+
+    /// Create a pure-memory governed executor without consulting `Config` pipeline loading
+    /// or the process-global `sys_modules` toggle store (0.35 Core Decoupling).
+    #[must_use]
+    pub fn in_memory_governed(
+        registry: impl Into<Arc<Registry>>,
+        governed: crate::governed::GovernedConfig,
+    ) -> Self {
+        Self {
+            registry: registry.into(),
+            config: Arc::new(Config::in_memory()),
+            runtime_config: parking_lot::RwLock::new(None),
+            acl: None,
+            acl_load_error: None,
+            pipeline_load_error: None,
+            approval_handler: None,
+            policy: None,
+            policy_evaluator: None,
+            capability_discovery: crate::capability::DiscoveryState::default(),
+            event_emitter: None,
+            governance_warned: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
+            redaction: std::sync::OnceLock::new(),
+            middleware_manager: Arc::new(MiddlewareManager::new()),
+            strategy: ExecutionStrategy::new("governed", Vec::new())
+                .expect("empty governed strategy is valid"),
+            instance_handle: Arc::new(ExecutorHandle::default()),
+            toggle_state: Arc::new(crate::sys_modules::ToggleState::new()),
+            governed_config: Some(governed),
+            core_observers: crate::observer::ObserverRegistry::new(),
         }
     }
 
@@ -1084,6 +1120,16 @@ impl Executor {
     #[must_use]
     pub fn governed_config(&self) -> Option<&crate::governed::GovernedConfig> {
         self.governed_config.as_ref()
+    }
+
+    /// Register a dependency-free Core observer on this Executor.
+    pub fn add_observer(&self, observer: crate::observer::Observer) -> u64 {
+        self.core_observers.add(observer)
+    }
+
+    /// Remove a previously registered Core observer by handle ID.
+    pub fn remove_observer(&self, id: u64) -> bool {
+        self.core_observers.remove(id)
     }
 
     /// Create a new executor with all optional parameters.
@@ -1127,6 +1173,7 @@ impl Executor {
             instance_handle: Arc::new(ExecutorHandle::default()),
             toggle_state,
             governed_config: None,
+            core_observers: crate::observer::ObserverRegistry::new(),
         }
     }
 
@@ -1457,12 +1504,17 @@ impl Executor {
                 "Per-call strategy overrides cannot replace the active policy strategy",
             ));
         }
-        Self::validate_module_id(module_id)?;
+        if let Err(err) = Self::validate_module_id(module_id) {
+            let trace_id = context.map_or("", |c| c.trace_id.as_str());
+            return Err(self
+                .record_call_observation(module_id, trace_id, Err(err))
+                .unwrap_err());
+        }
         let mut parent = context.cloned().unwrap_or_else(Context::anonymous);
         if let Some(governed) = &self.governed_config {
             parent.bind_executor(self.instance_handle())?;
             let redaction = self.active_redaction().await;
-            let output = crate::governed::run_governed_call(
+            let result = crate::governed::run_governed_call(
                 &self.registry,
                 governed,
                 &self.middleware_manager,
@@ -1472,7 +1524,8 @@ impl Executor {
                 &parent,
                 version_hint,
             )
-            .await?;
+            .await;
+            let output = self.record_call_observation(module_id, &parent.trace_id, result)?;
             return Ok((
                 output,
                 PipelineTrace {
@@ -1519,7 +1572,11 @@ impl Executor {
                             }
                             continue;
                         }
-                        None => return Err(error),
+                        None => {
+                            return Err(self
+                                .record_call_observation(module_id, &parent.trace_id, Err(error))
+                                .unwrap_err());
+                        }
                     }
                 }
             };
@@ -1528,8 +1585,37 @@ impl Executor {
                 trace.steps = previous_steps;
                 trace.total_duration_ms = started.elapsed().as_secs_f64() * 1000.0;
             }
+            let output = self.record_call_observation(module_id, &parent.trace_id, Ok(output))?;
             return Ok((output, trace));
         }
+    }
+
+    fn record_call_observation(
+        &self,
+        module_id: &str,
+        trace_id: &str,
+        result: Result<Value, ModuleError>,
+    ) -> Result<Value, ModuleError> {
+        match &result {
+            Ok(_) => self
+                .core_observers
+                .notify(&crate::observer::ObservationEvent::new(
+                    "executor.call_completed",
+                    Some(module_id.to_string()),
+                    serde_json::json!({ "trace_id": trace_id }),
+                )),
+            Err(err) => self
+                .core_observers
+                .notify(&crate::observer::ObservationEvent::new(
+                    "executor.call_failed",
+                    Some(module_id.to_string()),
+                    serde_json::json!({
+                        "error_code": err.wire_code(),
+                        "trace_id": trace_id,
+                    }),
+                )),
+        }
+        result
     }
 
     fn call_error(module_id: &str, ctx: &PipelineContext, error: ModuleError) -> ModuleError {
@@ -2039,7 +2125,12 @@ impl Executor {
 
         Box::pin(async_stream::try_stream! {
             // Fail fast for invalid module IDs before setting up any pipeline state.
-            Self::validate_module_id(&module_id_owned)?;
+            if let Err(err) = Self::validate_module_id(&module_id_owned) {
+                let trace_id = initial_context.as_ref().map_or("", |c| c.trace_id.as_str());
+                Err(self
+                    .record_call_observation(&module_id_owned, trace_id, Err(err))
+                    .unwrap_err())?;
+            }
 
             if let Some(governed) = &self.governed_config {
                 let mut context = initial_context.unwrap_or_else(Context::<Value>::anonymous);

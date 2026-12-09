@@ -4,6 +4,7 @@
 mod artifact_reference;
 pub mod exporter;
 pub mod hardening;
+pub mod in_memory_ref_resolver;
 #[cfg(feature = "config")]
 pub mod loader;
 pub mod openai_strict;
@@ -14,6 +15,7 @@ pub mod validator;
 
 pub use exporter::export_generic;
 pub use hardening::{content_hash, format_warnings, FormatWarning};
+pub use in_memory_ref_resolver::InMemoryRefResolver;
 #[cfg(feature = "config")]
 pub use loader::{SchemaLoader, SchemaStrategy};
 pub use openai_strict::{assert_openai_strict_compatible, detect_openai_strict_incompatibilities};

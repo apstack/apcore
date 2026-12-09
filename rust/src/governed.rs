@@ -27,12 +27,12 @@ use crate::module::{
     Module, ModuleAnnotations, PreflightCheckResult, PreflightResult, ACL_CHECK_NAME,
     MODULE_PREFLIGHT_CHECK_NAME, MODULE_PREVIEW_CHECK_NAME,
 };
-use crate::observability::redaction::RedactionConfig;
 use crate::policy::{final_arguments_digest, ExecutionPolicy};
 use crate::registry::{GenerationHandle, GenerationLease, Registry};
 use crate::schema::SchemaValidator;
 use crate::stream_completion::{StreamAuditMetadata, StreamEndReason, StreamRecorder};
 use crate::utils::guard_call_chain;
+use crate::utils::redaction::RedactionConfig;
 
 pub const DIGEST_ENCODING_VERSION: &str = "apcore-canon-v1";
 const APPROVAL_TOKEN_KEY: &str = "_approval_token";

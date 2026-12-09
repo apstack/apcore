@@ -15,6 +15,7 @@ import {
 import { deepCopy } from '../utils/index.js';
 import { CANONICAL_ID_RE } from '../utils/normalize.js';
 import { appendFilesystemPath, isWithinFilesystemPath } from '../utils/filesystem-path.js';
+export { InMemoryRefResolver } from './in-memory-ref-resolver.js';
 
 const INLINE_SENTINEL = '__inline__';
 

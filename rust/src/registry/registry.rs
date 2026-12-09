@@ -1054,6 +1054,8 @@ pub struct Registry {
     registry_namespace: String,
     /// 0.35 slot-qualified generation / reload / enable-disable state.
     slot_state: Arc<ParkingLotMutex<SlotReloadState>>,
+    /// Dependency-free Core observation callbacks (0.35 Core Decoupling).
+    core_observers: crate::observer::ObserverRegistry,
 }
 
 /// Slot-qualified immutable registration handle (0.35 Core Contracts §2.3).
@@ -1225,6 +1227,7 @@ impl Registry {
             event_emitter: Arc::new(RwLock::new(None)),
             registry_namespace: format!("reg-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
             slot_state: Arc::new(ParkingLotMutex::new(SlotReloadState::default())),
+            core_observers: crate::observer::ObserverRegistry::new(),
         }
     }
 
@@ -1323,6 +1326,12 @@ impl Registry {
     }
 
     fn notify_callbacks(&self, event: &str, name: &str, module: &dyn Module) {
+        self.core_observers
+            .notify(&crate::observer::ObservationEvent::new(
+                format!("registry.{event}"),
+                Some(name.to_string()),
+                serde_json::json!({}),
+            ));
         run_module_callbacks(event, name, module, self.snapshot_callbacks(event));
     }
 
@@ -1714,6 +1723,12 @@ impl Registry {
             references
         };
         references.finish_removal(false);
+        self.core_observers
+            .notify(&crate::observer::ObservationEvent::new(
+                "registry.unregister",
+                Some(name.to_string()),
+                serde_json::json!({}),
+            ));
         Ok(true)
     }
 
@@ -3102,23 +3117,39 @@ impl Registry {
         module_id: &str,
         version_slot: Option<&str>,
     ) -> Result<GenerationHandle, ModuleError> {
-        let mut core = self.core.write();
-        let key = Self::resolve_slot_locked(&core, module_id, version_slot)?;
-        if let Some(desc) = core.descriptors.get_mut(&key.0) {
-            if desc.version == key.1 {
-                desc.enabled = false;
+        let handle = {
+            let mut core = self.core.write();
+            let key = Self::resolve_slot_locked(&core, module_id, version_slot)?;
+            if let Some(desc) = core.descriptors.get_mut(&key.0) {
+                if desc.version == key.1 {
+                    desc.enabled = false;
+                }
             }
-        }
-        drop(core);
-        let mut st = self.slot_state.lock();
-        st.disabled.insert(key.clone());
-        let next = *st.generations.entry(key.clone()).or_insert(1) + 1;
-        st.generations.insert(key.clone(), next);
-        Ok(GenerationHandle {
-            module_id: key.0,
-            version_slot: key.1,
-            generation: next,
-        })
+            if let Some(entries) = core.versions.get_mut(&key.0) {
+                if let Some(entry) = entries.iter_mut().find(|e| e.version == key.1) {
+                    entry.descriptor.enabled = false;
+                }
+            }
+            let mut st = self.slot_state.lock();
+            st.disabled.insert(key.clone());
+            let next = *st.generations.entry(key.clone()).or_insert(1) + 1;
+            st.generations.insert(key.clone(), next);
+            GenerationHandle {
+                module_id: key.0,
+                version_slot: key.1,
+                generation: next,
+            }
+        };
+        self.core_observers
+            .notify(&crate::observer::ObservationEvent::new(
+                "registry.disabled",
+                Some(handle.module_id.clone()),
+                serde_json::json!({
+                    "version_slot": handle.version_slot,
+                    "generation": handle.generation,
+                }),
+            ));
+        Ok(handle)
     }
 
     /// Enable `(module_id, version_slot)` and monotonically increment its generation.
@@ -3127,23 +3158,70 @@ impl Registry {
         module_id: &str,
         version_slot: Option<&str>,
     ) -> Result<GenerationHandle, ModuleError> {
-        let mut core = self.core.write();
-        let key = Self::resolve_slot_locked(&core, module_id, version_slot)?;
-        if let Some(desc) = core.descriptors.get_mut(&key.0) {
-            if desc.version == key.1 {
-                desc.enabled = true;
+        let handle = {
+            let mut core = self.core.write();
+            let key = Self::resolve_slot_locked(&core, module_id, version_slot)?;
+            if let Some(desc) = core.descriptors.get_mut(&key.0) {
+                if desc.version == key.1 {
+                    desc.enabled = true;
+                }
+            }
+            if let Some(entries) = core.versions.get_mut(&key.0) {
+                if let Some(entry) = entries.iter_mut().find(|e| e.version == key.1) {
+                    entry.descriptor.enabled = true;
+                }
+            }
+            let mut st = self.slot_state.lock();
+            st.disabled.remove(&key);
+            let next = *st.generations.entry(key.clone()).or_insert(1) + 1;
+            st.generations.insert(key.clone(), next);
+            GenerationHandle {
+                module_id: key.0,
+                version_slot: key.1,
+                generation: next,
+            }
+        };
+        self.core_observers
+            .notify(&crate::observer::ObservationEvent::new(
+                "registry.enabled",
+                Some(handle.module_id.clone()),
+                serde_json::json!({
+                    "version_slot": handle.version_slot,
+                    "generation": handle.generation,
+                }),
+            ));
+        Ok(handle)
+    }
+
+    /// Register a dependency-free Core observer for registry transitions.
+    pub fn add_observer(&self, observer: crate::observer::Observer) -> u64 {
+        self.core_observers.add(observer)
+    }
+
+    /// Remove a previously registered Core observer by handle ID.
+    pub fn remove_observer(&self, id: u64) -> bool {
+        self.core_observers.remove(id)
+    }
+
+    /// Atomically validate and replace a registered module slot without disk reload machinery.
+    ///
+    /// Preserves the slot's existing enabled/disabled state and monotonically increments
+    /// `registration_generation`. On validation failure, aborts cleanly leaving the
+    /// existing registration untouched.
+    pub fn replace(
+        &self,
+        module_id: &str,
+        new_module: impl Module + 'static,
+        version_slot: Option<&str>,
+    ) -> Result<GenerationHandle, ModuleError> {
+        let reservation = self.begin_reload(module_id, version_slot)?;
+        match self.commit_replace(reservation.clone(), Arc::new(new_module)) {
+            Ok(handle) => Ok(handle),
+            Err(err) => {
+                self.abort_reload(reservation);
+                Err(err)
             }
         }
-        drop(core);
-        let mut st = self.slot_state.lock();
-        st.disabled.remove(&key);
-        let next = *st.generations.entry(key.clone()).or_insert(1) + 1;
-        st.generations.insert(key.clone(), next);
-        Ok(GenerationHandle {
-            module_id: key.0,
-            version_slot: key.1,
-            generation: next,
-        })
     }
 
     /// Acquire exclusive reload ownership for `(module_id, version_slot)`.
@@ -3566,12 +3644,25 @@ impl Registry {
         st.generations.insert(key.clone(), next);
         st.reservations.remove(&key);
         st.closed_admissions.remove(&key);
+        drop(st);
+        drop(core);
 
-        Ok(GenerationHandle {
+        let handle = GenerationHandle {
             module_id: key.0,
             version_slot: key.1,
             generation: next,
-        })
+        };
+        self.core_observers
+            .notify(&crate::observer::ObservationEvent::new(
+                "registry.replaced",
+                Some(handle.module_id.clone()),
+                serde_json::json!({
+                    "version_slot": handle.version_slot,
+                    "generation": handle.generation,
+                }),
+            ));
+
+        Ok(handle)
     }
 
     /// Abort reload, release reservation, and re-open admissions on the original generation.

@@ -34,9 +34,9 @@ import {
   type WatchOptions,
   validateLifecycleOptions,
 } from '../lifecycle.js';
+import { createObservationEvent, type Observer, ObserverRegistry } from '../observer.js';
 import { isStreamingModule } from '../streaming.js';
 import type { Module, ModuleAnnotations, ModuleExample } from '../module.js';
-import { detectIdConflicts } from './conflicts.js';
 import { resolveDependencies } from './dependencies.js';
 import { resolveEntryPoint } from './entry-point.js';
 import { mergeModuleMetadata, parseDependencies, snapshotRegistryData } from './metadata-pure.js';
@@ -46,7 +46,7 @@ import { _discoverMultiClass } from './multi-class.js';
 import { getSchema } from './schema-query.js';
 import { toStrictSchema } from '../schema/strict.js';
 import type { DependencyInfo, DiscoveredModule, ModuleDescriptor, OutputDeclaration } from './types.js';
-import { validateModule } from './validation.js';
+import { detectIdConflicts, validateModule } from './validation.js';
 import { matchesVersionHint } from './version.js';
 import { type ManagedDrainPolicy, runManagedDrain } from './managed-drain.js';
 
@@ -528,6 +528,7 @@ export class Registry {
    * `Registry.set_event_emitter`.
    */
   private _eventEmitter: EventEmitter | null = null;
+  private readonly _coreObservers = new ObserverRegistry();
 
   private readonly _filesystem: RegistryFilesystem | null;
   /** @internal Used by components that share this registry's lifecycle. */
@@ -1901,6 +1902,7 @@ export class Registry {
   }
 
   private _triggerEvent(event: string, moduleId: string, module: unknown): void {
+    this._coreObservers.notify(createObservationEvent(`registry.${event}`, moduleId));
     const callbacks = this._callbacks.get(event) ?? [];
     for (const cb of [...callbacks]) {
       try {
@@ -3066,7 +3068,14 @@ export class Registry {
     this._slotDisabled.add(key);
     const gen = this._slotGeneration(key) + 1;
     this._slotGenerations.set(key, gen);
-    return Object.freeze({ moduleId: mid, versionSlot: slot, generation: gen });
+    const handle = Object.freeze({ moduleId: mid, versionSlot: slot, generation: gen });
+    this._coreObservers.notify(
+      createObservationEvent('registry.disabled', handle.moduleId, {
+        versionSlot: handle.versionSlot,
+        generation: handle.generation,
+      }),
+    );
+    return handle;
   }
 
   enable(moduleId: string, versionSlot?: string | null): GenerationHandle {
@@ -3075,7 +3084,32 @@ export class Registry {
     this._slotDisabled.delete(key);
     const gen = this._slotGeneration(key) + 1;
     this._slotGenerations.set(key, gen);
-    return Object.freeze({ moduleId: mid, versionSlot: slot, generation: gen });
+    const handle = Object.freeze({ moduleId: mid, versionSlot: slot, generation: gen });
+    this._coreObservers.notify(
+      createObservationEvent('registry.enabled', handle.moduleId, {
+        versionSlot: handle.versionSlot,
+        generation: handle.generation,
+      }),
+    );
+    return handle;
+  }
+
+  addObserver(observer: Observer): void {
+    this._coreObservers.add(observer);
+  }
+
+  removeObserver(observer: Observer): boolean {
+    return this._coreObservers.remove(observer);
+  }
+
+  replace(moduleId: string, newModule: unknown, versionSlot?: string | null): GenerationHandle {
+    const reservation = this.beginReload(moduleId, versionSlot);
+    try {
+      return this.commitReplace(reservation, newModule);
+    } catch (err) {
+      this.abortReload(reservation);
+      throw err;
+    }
   }
 
   beginReload(moduleId: string, versionSlot?: string | null): SlotReloadReservation {
@@ -3519,7 +3553,14 @@ export class Registry {
     this._slotGenerations.set(slotKey, newGen);
     this._slotReservations.delete(slotKey);
     this._slotClosedAdmissions.delete(slotKey);
-    return Object.freeze({ moduleId, versionSlot, generation: newGen });
+    const handle = Object.freeze({ moduleId, versionSlot, generation: newGen });
+    this._coreObservers.notify(
+      createObservationEvent('registry.replaced', handle.moduleId, {
+        versionSlot: handle.versionSlot,
+        generation: handle.generation,
+      }),
+    );
+    return handle;
   }
 
   abortReload(reservation: SlotReloadReservation): void {

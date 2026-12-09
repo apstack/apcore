@@ -17,6 +17,7 @@ mod capability_discovery;
 mod conformance_035_core_contracts;
 #[path = "conformance_env.rs"]
 mod conformance_env;
+mod core_decoupling_035;
 mod post_validation_policy;
 mod realtime_context;
 

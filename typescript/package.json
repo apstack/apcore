@@ -43,6 +43,10 @@
       "types": "./dist/observability/portable.d.ts",
       "default": "./dist/observability/portable.js"
     },
+    "./perception": {
+      "types": "./dist/perception/index.d.ts",
+      "default": "./dist/perception/index.js"
+    },
     "./compiler": {
       "types": "./dist/compiler.d.ts",
       "node": "./dist/compiler.js"

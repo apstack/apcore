@@ -14,10 +14,10 @@ use crate::errors::{ErrorCode, ModuleError};
 use crate::events::emitter::EventEmitter;
 use crate::middleware::manager::MiddlewareManager;
 use crate::module::Module;
-use crate::observability::redaction::RedactionConfig;
 use crate::policy::ExecutionPolicy;
 use crate::registry::registry::Registry;
 use crate::utils::helpers::match_pattern;
+use crate::utils::redaction::RedactionConfig;
 
 /// Predicate evaluated by [`PipelineEngine`] after each step completes.
 /// Returning `true` halts the pipeline; subsequent steps are not executed.

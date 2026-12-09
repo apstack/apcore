@@ -44,7 +44,7 @@ from apcore.lifecycle import (
     _validate_drain_options,
     _validate_duration,
 )
-from apcore.registry.conflicts import ConflictSeverity, detect_id_conflicts
+from apcore.observer import ObservationEvent, Observer, ObserverRegistry
 from apcore.registry.dependencies import resolve_dependencies
 from apcore.registry.entry_point import resolve_entry_point as resolve_entry_point
 from apcore.schema.annotations import governance_union
@@ -53,7 +53,7 @@ from apcore.registry.metadata import (
     parse_dependencies,
 )
 from apcore.registry.types import DependencyInfo, ModuleDescriptor
-from apcore.registry.validation import validate_module
+from apcore.registry.validation import ConflictSeverity, detect_id_conflicts, validate_module
 from apcore.registry.version import VersionedStore, matches_version_hint
 
 if TYPE_CHECKING:
@@ -608,6 +608,7 @@ class Registry:
         # unset, ephemeral audit events are emitted to the standard logger
         # instead so they are never silently dropped.
         self._event_emitter: Any = None
+        self._core_observers = ObserverRegistry()
 
         # Safe hot-reload state (F09 / Algorithm A21)
         self._ref_counts: dict[str, int] = {}
@@ -1947,6 +1948,13 @@ class Registry:
         """
         with self._lock:
             callbacks = list(self._callbacks.get(event, []))
+        self._core_observers.notify(
+            ObservationEvent(
+                event_type=f"registry.{event}",
+                module_id=module_id,
+                payload={},
+            )
+        )
         for cb in callbacks:
             try:
                 cb(module_id, module)
@@ -3087,7 +3095,15 @@ class Registry:
             self._slot_disabled.add(slot_key)
             gen = self._slot_generation_locked(slot_key) + 1
             self._slot_generations[slot_key] = gen
-            return GenerationHandle(module_id=slot_key[0], version_slot=slot_key[1], generation=gen)
+            handle = GenerationHandle(module_id=slot_key[0], version_slot=slot_key[1], generation=gen)
+        self._core_observers.notify(
+            ObservationEvent(
+                event_type="registry.disabled",
+                module_id=handle.module_id,
+                payload={"version_slot": handle.version_slot, "generation": handle.generation},
+            )
+        )
+        return handle
 
     def enable(self, module_id: str, version_slot: str | None = None) -> GenerationHandle:
         """Enable a module slot and monotonically increment its registration generation."""
@@ -3096,7 +3112,37 @@ class Registry:
             self._slot_disabled.discard(slot_key)
             gen = self._slot_generation_locked(slot_key) + 1
             self._slot_generations[slot_key] = gen
-            return GenerationHandle(module_id=slot_key[0], version_slot=slot_key[1], generation=gen)
+            handle = GenerationHandle(module_id=slot_key[0], version_slot=slot_key[1], generation=gen)
+        self._core_observers.notify(
+            ObservationEvent(
+                event_type="registry.enabled",
+                module_id=handle.module_id,
+                payload={"version_slot": handle.version_slot, "generation": handle.generation},
+            )
+        )
+        return handle
+
+    def add_observer(self, observer: Observer) -> None:
+        """Register a dependency-free Core observer for registry lifecycle transitions."""
+        self._core_observers.add(observer)
+
+    def remove_observer(self, observer: Observer) -> bool:
+        """Unregister a Core observer."""
+        return self._core_observers.remove(observer)
+
+    def replace(self, module_id: str, new_module: Any, version_slot: str | None = None) -> GenerationHandle:
+        """Atomically validate and replace a registered module slot without disk reload machinery.
+
+        Preserves the slot's existing enabled/disabled state and monotonically increments
+        ``registration_generation``. On validation failure, aborts cleanly leaving the
+        existing registration untouched.
+        """
+        reservation = self.begin_reload(module_id, version_slot=version_slot)
+        try:
+            return self.commit_replace(reservation, new_module)
+        except BaseException:
+            self.abort_reload(reservation)
+            raise
 
     def begin_reload(self, module_id: str, version_slot: str | None = None) -> ReloadReservation:
         """Acquire exclusive reload ownership for (module_id, version_slot)."""
@@ -3500,7 +3546,15 @@ class Registry:
             self._slot_generations[slot_key] = new_gen
             self._slot_reservations.pop(slot_key, None)
             self._slot_closed_admissions.discard(slot_key)
-            return GenerationHandle(module_id=module_id, version_slot=version_slot, generation=new_gen)
+            handle = GenerationHandle(module_id=module_id, version_slot=version_slot, generation=new_gen)
+        self._core_observers.notify(
+            ObservationEvent(
+                event_type="registry.replaced",
+                module_id=handle.module_id,
+                payload={"version_slot": handle.version_slot, "generation": handle.generation},
+            )
+        )
+        return handle
 
     def abort_reload(self, reservation: ReloadReservation) -> None:
         """Abort reload, release reservation, and re-open admissions on the original generation."""

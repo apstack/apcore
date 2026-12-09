@@ -1,10 +1,74 @@
 /**
- * Module validation for the registry system.
+ * Module validation and ID conflict detection for the registry system.
  *
  * In TypeScript, modules use TypeBox TSchema (which are plain objects) instead of
  * Pydantic BaseModel classes. Duck-type checks validate that the module has
  * inputSchema, outputSchema, description, and execute.
  */
+
+/** The type of conflict detected. */
+export type ConflictType = 'duplicate_id' | 'reserved_word' | 'case_collision';
+
+/** The severity of a conflict. */
+export type ConflictSeverity = 'error' | 'warning';
+
+/** Result of an ID conflict check. */
+export interface ConflictResult {
+  readonly type: ConflictType;
+  readonly severity: ConflictSeverity;
+  readonly message: string;
+}
+
+/**
+ * Check if a new module ID conflicts with existing IDs or reserved words (Algorithm A03).
+ */
+export function detectIdConflicts(
+  newId: string,
+  existingIds: ReadonlySet<string>,
+  reservedWords: ReadonlySet<string>,
+  lowercaseMap?: ReadonlyMap<string, string>,
+): ConflictResult | null {
+  if (existingIds.has(newId)) {
+    return {
+      type: 'duplicate_id',
+      severity: 'error',
+      message: `Module ID '${newId}' is already registered`,
+    };
+  }
+
+  const firstSegment = newId.split('.')[0];
+  if (reservedWords.has(firstSegment)) {
+    return {
+      type: 'reserved_word',
+      severity: 'error',
+      message: `Module ID '${newId}' contains reserved word '${firstSegment}'`,
+    };
+  }
+
+  const normalizedNew = newId.toLowerCase();
+  if (lowercaseMap != null) {
+    const existing = lowercaseMap.get(normalizedNew);
+    if (existing != null && existing !== newId) {
+      return {
+        type: 'case_collision',
+        severity: 'warning',
+        message: `Module ID '${newId}' has a case collision with existing '${existing}'`,
+      };
+    }
+  } else {
+    for (const existingId of existingIds) {
+      if (existingId.toLowerCase() === normalizedNew && existingId !== newId) {
+        return {
+          type: 'case_collision',
+          severity: 'warning',
+          message: `Module ID '${newId}' has a case collision with existing '${existingId}'`,
+        };
+      }
+    }
+  }
+
+  return null;
+}
 
 export function validateModule(
   moduleOrClass: unknown,

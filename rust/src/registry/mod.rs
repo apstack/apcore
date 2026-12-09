@@ -17,7 +17,6 @@ pub mod types;
 pub mod validation;
 pub mod version;
 
-pub use conflicts::{detect_id_conflicts, ConflictResult, ConflictSeverity, ConflictType};
 #[cfg(feature = "discovery")]
 pub use default_discoverer::{DefaultDiscoverer, ModuleFactory};
 pub use dependencies::resolve_dependencies;
@@ -38,7 +37,9 @@ pub use registry::{
 #[cfg(feature = "discovery")]
 pub use scanner::{scan_extensions, scan_multi_root};
 pub use types::{DepInfo, DiscoveredFile};
-pub use validation::validate_descriptor;
+pub use validation::{
+    detect_id_conflicts, validate_descriptor, ConflictResult, ConflictSeverity, ConflictType,
+};
 pub use version::{
     matches_version_hint, parse_semver, select_best_version, try_matches_version_hint,
     try_select_best_version, VersionedStore,

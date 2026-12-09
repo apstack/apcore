@@ -44,6 +44,16 @@ pub struct APCoreOptions {
     pub policy: Option<ExecutionPolicy>,
 }
 
+/// Options for [`APCore::in_memory_governed`].
+///
+/// Constructs a pure-memory governed `APCore` client with zero filesystem
+/// discovery, zero config-file parsing, and zero system-module coupling.
+pub struct GovernedClientOptions {
+    pub registry: Option<Registry>,
+    pub governed_config: crate::governed::GovernedConfig,
+    pub middlewares: Vec<Box<dyn Middleware>>,
+}
+
 /// Failure to initialize a client with [`APCore::try_start`].
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -96,6 +106,9 @@ pub struct APCore {
     /// (write path, via `register_sys_modules`). Disabling a module on one
     /// instance MUST NOT affect another instance in the same process.
     toggle_state: Arc<ToggleState>,
+    /// True when constructed via [`APCore::in_memory_governed`], routing
+    /// `disable()` / `enable()` directly to [`Registry`] without requiring `sys_modules`.
+    in_memory_governed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -134,6 +147,7 @@ impl std::fmt::Debug for APCore {
             )
             .field("sys_modules_errors", &self.sys_modules_errors.len())
             .field("toggle_state", &self.toggle_state)
+            .field("in_memory_governed", &self.in_memory_governed)
             .finish()
     }
 }
@@ -157,6 +171,42 @@ impl APCore {
     #[must_use]
     pub fn in_memory() -> Self {
         Self::build(APCoreOptions::default(), Bootstrap::InMemory)
+    }
+
+    /// Assemble a pure-memory governed client (0.35 Core Decoupling).
+    ///
+    /// Performs zero filesystem discovery, zero config-file parsing, and zero
+    /// `sys_modules` registration or global toggle-state coupling. `disable()`
+    /// and `enable()` delegate directly to [`Registry::disable_slot`] and
+    /// [`Registry::enable_slot`].
+    #[must_use]
+    pub fn in_memory_governed(options: GovernedClientOptions) -> Self {
+        let GovernedClientOptions {
+            registry,
+            governed_config,
+            middlewares,
+        } = options;
+        let registry = Arc::new(registry.unwrap_or_default());
+        let executor = Executor::in_memory_governed(Arc::clone(&registry), governed_config);
+        for mw in middlewares {
+            if let Err(err) = executor.use_middleware(mw) {
+                tracing::warn!("Skipping middleware during in_memory_governed construction: {err}");
+            }
+        }
+        let toggle_state = executor.toggle_state();
+        let config = Config::in_memory();
+        Self {
+            config,
+            executor: executor.into_shared(),
+            registry,
+            event_emitter: None,
+            shutdown_operation: parking_lot::Mutex::new(None),
+            metrics_collector: None,
+            sys_modules_context: None,
+            sys_modules_errors: Vec::new(),
+            toggle_state,
+            in_memory_governed: true,
+        }
     }
 
     /// Create a new `APCore` client with all optional parameters.
@@ -353,6 +403,7 @@ impl APCore {
             sys_modules_context: system.context,
             sys_modules_errors: system.errors,
             toggle_state,
+            in_memory_governed: false,
         }
     }
 
@@ -1000,6 +1051,17 @@ impl APCore {
         module_id: &str,
         reason: Option<&str>,
     ) -> Result<Value, ModuleError> {
+        if self.in_memory_governed {
+            let handle = self.registry.disable_slot(module_id, None)?;
+            return Ok(serde_json::json!({
+                "success": true,
+                "module_id": handle.module_id,
+                "version_slot": handle.version_slot,
+                "generation": handle.generation,
+                "enabled": false,
+                "reason": reason.unwrap_or("Disabled via APCore client"),
+            }));
+        }
         if self.sys_modules_context.is_none() {
             return Err(ModuleError::new(
                 crate::errors::ErrorCode::SysModulesDisabled,
@@ -1036,6 +1098,17 @@ impl APCore {
         module_id: &str,
         reason: Option<&str>,
     ) -> Result<Value, ModuleError> {
+        if self.in_memory_governed {
+            let handle = self.registry.enable_slot(module_id, None)?;
+            return Ok(serde_json::json!({
+                "success": true,
+                "module_id": handle.module_id,
+                "version_slot": handle.version_slot,
+                "generation": handle.generation,
+                "enabled": true,
+                "reason": reason.unwrap_or("Enabled via APCore client"),
+            }));
+        }
         if self.sys_modules_context.is_none() {
             return Err(ModuleError::new(
                 crate::errors::ErrorCode::SysModulesDisabled,
