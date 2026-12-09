@@ -1,7 +1,7 @@
 {
   "name": "apcore-js",
-  "version": "0.34.1",
-  "description": "Build once, invoke by code or AI — with schema, ACL, approval, and audit enforced at every call",
+  "version": "0.35.0-rc.0",
+  "description": "Build once, invoke by code or AI \u2014 with schema, ACL, approval, and audit enforced at every call",
   "type": "module",
   "main": "./dist/index.js",
   "browser": "./dist/index.js",
