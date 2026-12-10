@@ -2056,13 +2056,12 @@ impl Executor {
         let acl_denied = checks
             .iter()
             .any(|c| c.check == crate::module::ACL_CHECK_NAME && !c.passed);
-        let acl_required = pipe_ctx.acl.is_some()
-            || pipe_ctx.acl_provider.is_some()
-                && self
-                    .strategy
-                    .steps()
-                    .iter()
-                    .any(|step| step.builtin_gate() == Some(BuiltinGate::Acl));
+        let acl_required = pipe_ctx.acl_provider.is_some()
+            && self
+                .strategy
+                .steps()
+                .iter()
+                .any(|step| step.builtin_gate() == Some(BuiltinGate::Acl));
         let acl_permitted = pipe_ctx
             .acl_decision
             .as_ref()
@@ -3142,7 +3141,6 @@ impl Executor {
     fn inject_resources(&self, ctx: &mut PipelineContext, settings: &Arc<ExecutorSettings>) {
         ctx.registry = Some(Arc::clone(&self.registry));
         ctx.redaction = Some(Arc::clone(&settings.redaction));
-        ctx.acl = self.acl.as_ref().map(Arc::clone);
         ctx.acl_provider = self.acl_provider.as_ref().map(Arc::clone);
         ctx.settings = Some(Arc::clone(settings));
         ctx.approval_handler = self.approval_handler.as_ref().map(Arc::clone);

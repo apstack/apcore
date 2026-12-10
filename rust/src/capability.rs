@@ -569,14 +569,6 @@ impl Executor {
                 Some(&prospective),
             );
         }
-        if let Some(acl) = &self.acl {
-            let prospective = parent.child(module_id);
-            return acl.evaluate_visibility(
-                prospective.caller_id.as_deref(),
-                module_id,
-                Some(&prospective),
-            );
-        }
         (!scoped).then_some(AccessHint::Allowed)
     }
 

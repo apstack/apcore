@@ -362,8 +362,6 @@ pub struct PipelineContext {
     /// the configuration read. `None` means the spec defaults, which is what
     /// the capture point already applied.
     pub redaction: Option<Arc<RedactionConfig>>,
-    /// Access control list, if configured.
-    pub acl: Option<Arc<crate::acl::ACL>>,
     /// Typed execution settings snapshotted for this invocation.
     pub settings: Option<Arc<crate::executor::ExecutorSettings>>,
     /// Provider-backed ACL (Kit rule engine) when the host installed one.
@@ -480,7 +478,6 @@ impl PipelineContext {
             terminal_gate_failure: false,
             registry: None,
             redaction: None,
-            acl: None,
             acl_provider: None,
             settings: None,
             approval_handler: None,
