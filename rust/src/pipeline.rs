@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use crate::acl_provider::AclProvider;
 use crate::approval::ApprovalHandler;
-use crate::config::Config;
 use crate::context::Context;
 use crate::errors::{ErrorCode, ModuleError};
 use crate::events::emitter::EventEmitter;
@@ -348,8 +347,6 @@ pub struct PipelineContext {
     // -- Executor resources (injected by Executor::call) --
     /// Module registry for lookups.
     pub registry: Option<Arc<Registry>>,
-    /// Executor configuration (timeouts, call depth limits, etc.).
-    pub config: Option<Arc<Config>>,
     /// The `obs.redaction.*` rules the input/output capture point applies.
     ///
     /// PROTOCOL_SPEC §10.6.1 "Where the rules apply": the union of §10.6's
@@ -482,7 +479,6 @@ impl PipelineContext {
             middleware_snapshot: None,
             terminal_gate_failure: false,
             registry: None,
-            config: None,
             redaction: None,
             acl: None,
             acl_provider: None,

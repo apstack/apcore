@@ -208,6 +208,7 @@ fn refresh_snapshot(
 /// Update a runtime configuration value by dot-path key (F11).
 pub struct UpdateConfigModule {
     config: ControlConfig,
+    settings: Option<Arc<parking_lot::RwLock<crate::executor::ExecutorSettings>>>,
     emitter: Arc<EventEmitter>,
     overrides_path: Option<PathBuf>,
     overrides_store: Option<Arc<dyn OverridesStore>>,
@@ -218,6 +219,7 @@ impl UpdateConfigModule {
     pub fn new(config: Arc<Mutex<Config>>, emitter: Arc<EventEmitter>) -> Self {
         Self {
             config: ControlConfig::new(config, None),
+            settings: None,
             emitter,
             overrides_path: None,
             overrides_store: None,
@@ -227,6 +229,14 @@ impl UpdateConfigModule {
 
     pub(super) fn with_control_config(mut self, config: ControlConfig) -> Self {
         self.config = config;
+        self
+    }
+
+    pub(super) fn with_settings_handle(
+        mut self,
+        settings: Arc<parking_lot::RwLock<crate::executor::ExecutorSettings>>,
+    ) -> Self {
+        self.settings = Some(settings);
         self
     }
 
@@ -362,6 +372,11 @@ impl Module for UpdateConfigModule {
         }
 
         let _operation = self.config.operation.lock().await;
+        if let Some(settings) = self.settings.as_ref() {
+            settings
+                .write()
+                .apply(&canonical_config_key(&key), &value)?;
+        }
         let effective_key = canonical_config_key(&key);
         let (redacted_old, redacted_new) = self.update_config(&key, effective_key, &value).await?;
 

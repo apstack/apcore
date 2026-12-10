@@ -777,7 +777,7 @@ async fn module_lookup_populates_the_projection_before_step_4() {
         "standard",
     );
     pipe.registry = Some(Arc::clone(&registry));
-    pipe.config = Some(Arc::new(apcore::config::Config::default()));
+    pipe.settings = Some(Arc::new(apcore::executor::ExecutorSettings::default()));
     assert!(
         pipe.governance_projection.is_none(),
         "nothing before Step 3 computes it"
@@ -825,7 +825,7 @@ async fn the_projection_never_reaches_the_wire_context() {
         "standard",
     );
     pipe.registry = Some(Arc::clone(&registry));
-    pipe.config = Some(Arc::new(apcore::config::Config::default()));
+    pipe.settings = Some(Arc::new(apcore::executor::ExecutorSettings::default()));
     BuiltinModuleLookup::default()
         .execute(&mut pipe)
         .await
@@ -853,7 +853,7 @@ async fn the_projection_is_not_context_redacted_inputs() {
         "standard",
     );
     pipe.registry = Some(Arc::clone(&registry));
-    pipe.config = Some(Arc::new(apcore::config::Config::default()));
+    pipe.settings = Some(Arc::new(apcore::executor::ExecutorSettings::default()));
     BuiltinModuleLookup::default()
         .execute(&mut pipe)
         .await

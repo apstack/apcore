@@ -1003,6 +1003,7 @@ pub(crate) fn register_sys_modules_for_client(
                 "system.control.update_config",
                 Box::new(
                     UpdateConfigModule::new(Arc::clone(&config_arc), Arc::clone(&emitter_arc))
+                        .with_settings_handle(executor.settings_handle())
                         .with_control_config(control_config.clone())
                         // The RESOLVED path: an overrides file named only by the
                         // config key is restored above and must be written back

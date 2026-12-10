@@ -239,12 +239,7 @@ impl Step for BuiltinContextCreation {
             let global_timeout_ms = ctx
                 .settings
                 .as_ref()
-                .map(|settings| settings.global_timeout)
-                .or_else(|| {
-                    ctx.config
-                        .as_ref()
-                        .map(|config| config.executor.global_timeout)
-                });
+                .map(|settings| settings.global_timeout);
             if let Some(global_timeout_ms) = global_timeout_ms {
                 if global_timeout_ms > 0 {
                     let now = std::time::SystemTime::now()
@@ -290,26 +285,12 @@ impl Step for BuiltinCallChainGuard {
     }
 
     async fn execute(&self, ctx: &mut PipelineContext) -> Result<StepResult, ModuleError> {
-        let max_call_depth = ctx
+        let settings = ctx
             .settings
             .as_ref()
-            .map(|settings| settings.max_call_depth)
-            .or_else(|| {
-                ctx.config
-                    .as_ref()
-                    .map(|config| config.executor.max_call_depth)
-            })
             .ok_or_else(|| missing_pipeline_input("settings"))?;
-        let max_module_repeat = ctx
-            .settings
-            .as_ref()
-            .map(|settings| settings.max_module_repeat)
-            .or_else(|| {
-                ctx.config
-                    .as_ref()
-                    .map(|config| config.executor.max_module_repeat)
-            })
-            .ok_or_else(|| missing_pipeline_input("settings"))?;
+        let max_call_depth = settings.max_call_depth;
+        let max_module_repeat = settings.max_module_repeat;
         // Cancellation check before any expensive validation/middleware work
         // (D-21 — `Cancel Token Mid-Pipeline Check`, point 1). The pipeline
         // MUST observe `cancel_token` at the call-chain guard so a caller
@@ -467,22 +448,23 @@ impl Step for BuiltinACLCheck {
                 .governance_projection
                 .as_ref()
                 .map(|projection| projection.to_value());
-            let decision = if let Some(provider) = provider.as_ref() {
+            let decision = if let Some(acl) = acl.as_ref() {
+                let core_projection = projection
+                    .as_ref()
+                    .map(crate::acl::GovernanceProjection::from_arguments);
+                acl.async_check_access(
+                    caller_id.as_deref(),
+                    &ctx.module_id,
+                    Some(&ctx.context),
+                    core_projection.as_ref(),
+                )
+                .await
+            } else if let Some(provider) = provider.as_ref() {
                 provider.check_access(
                     caller_id.as_deref(),
                     &ctx.module_id,
                     Some(&ctx.context),
                     projection.as_ref(),
-                )
-            } else if let Some(acl) = acl.as_ref() {
-                let core_projection = projection
-                    .as_ref()
-                    .map(crate::acl::GovernanceProjection::from_arguments);
-                acl.check_access(
-                    caller_id.as_deref(),
-                    &ctx.module_id,
-                    Some(&ctx.context),
-                    core_projection.as_ref(),
                 )
             } else {
                 unreachable!("checked above")
@@ -1303,11 +1285,6 @@ impl Step for BuiltinExecute {
             .settings
             .as_ref()
             .map(|settings| settings.default_timeout)
-            .or_else(|| {
-                ctx.config
-                    .as_ref()
-                    .map(|config| config.executor.default_timeout)
-            })
             .ok_or_else(|| missing_pipeline_input("settings"))?;
 
         // Compute effective timeout — start from per-module override

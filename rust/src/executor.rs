@@ -94,6 +94,72 @@ impl ExecutorSettings {
     }
 }
 
+impl ExecutorSettings {
+    /// Apply one validated settings patch.
+    ///
+    /// Unknown paths are ignored; known keys reject invalid values.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error for a known key with an invalid value.
+    pub fn apply(&mut self, path: &str, value: &serde_json::Value) -> Result<(), ModuleError> {
+        match path {
+            "executor.default_timeout" => {
+                self.default_timeout = value.as_u64().ok_or_else(|| {
+                    ModuleError::new(
+                        ErrorCode::ConfigInvalid,
+                        "executor.default_timeout must be an integer",
+                    )
+                })?;
+            }
+            "executor.global_timeout" => {
+                self.global_timeout = value.as_u64().ok_or_else(|| {
+                    ModuleError::new(
+                        ErrorCode::ConfigInvalid,
+                        "executor.global_timeout must be an integer",
+                    )
+                })?;
+            }
+            "executor.max_call_depth" => {
+                self.max_call_depth = value
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        ModuleError::new(
+                            ErrorCode::ConfigInvalid,
+                            "executor.max_call_depth must be a non-negative integer",
+                        )
+                    })?;
+            }
+            "executor.max_module_repeat" => {
+                self.max_module_repeat = value
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        ModuleError::new(
+                            ErrorCode::ConfigInvalid,
+                            "executor.max_module_repeat must be a non-negative integer",
+                        )
+                    })?;
+            }
+            "stream.max_merge_depth" => {
+                self.max_merge_depth = value
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .filter(|v| *v >= 1)
+                    .ok_or_else(|| {
+                        ModuleError::new(
+                            ErrorCode::ConfigInvalid,
+                            "stream.max_merge_depth must be a positive integer",
+                        )
+                    })?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 impl Default for ExecutorSettings {
     fn default() -> Self {
         Self {
@@ -857,18 +923,21 @@ impl ExecutorHandle {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug)]
 struct RuntimeConfig {
     source: Arc<tokio::sync::Mutex<Config>>,
     snapshot: parking_lot::Mutex<Option<ConfigSnapshot>>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 struct ConfigSnapshot {
     config: Arc<Config>,
     redaction: Arc<RedactionConfig>,
 }
 
+#[allow(dead_code)]
 impl RuntimeConfig {
     async fn snapshot(&self) -> ConfigSnapshot {
         let source = self.source.lock().await;
@@ -894,7 +963,7 @@ pub struct Executor {
     /// Configuration supplied when this executor was constructed.
     pub config: Arc<Config>,
     /// Typed execution settings (host-compiled; updated in memory).
-    settings: parking_lot::RwLock<ExecutorSettings>,
+    settings: Arc<parking_lot::RwLock<ExecutorSettings>>,
     runtime_config: parking_lot::RwLock<Option<Arc<RuntimeConfig>>>,
     pub acl: Option<Arc<ACL>>,
     /// Concrete ACL provider installed by a Kit rule engine.
@@ -921,6 +990,7 @@ pub struct Executor {
     /// Lazy rather than eager so an `Executor` constructed and never used pays
     /// nothing, and so a `Config` mutated between construction and first call
     /// is still read — `Config::set` is public and callers do use it.
+    #[allow(dead_code)]
     redaction: std::sync::OnceLock<Arc<RedactionConfig>>,
     pub middleware_manager: Arc<MiddlewareManager>,
     /// Execution strategy — all calls go through PipelineEngine.
@@ -1051,7 +1121,7 @@ impl Executor {
         Self {
             registry: registry.into(),
             config,
-            settings: parking_lot::RwLock::new(settings),
+            settings: Arc::new(parking_lot::RwLock::new(settings)),
             runtime_config: parking_lot::RwLock::new(None),
             acl: None,
             acl_provider: None,
@@ -1100,7 +1170,7 @@ impl Executor {
         Ok(Self {
             registry: registry.into(),
             config,
-            settings: parking_lot::RwLock::new(settings),
+            settings: Arc::new(parking_lot::RwLock::new(settings)),
             runtime_config: parking_lot::RwLock::new(None),
             acl: None,
             acl_provider: None,
@@ -1142,7 +1212,7 @@ impl Executor {
         Self {
             registry: registry.into(),
             config,
-            settings: parking_lot::RwLock::new(settings),
+            settings: Arc::new(parking_lot::RwLock::new(settings)),
             runtime_config: parking_lot::RwLock::new(None),
             acl: None,
             acl_provider: None,
@@ -1174,7 +1244,7 @@ impl Executor {
         Self {
             registry: registry.into(),
             config: Arc::new(Config::in_memory()),
-            settings: parking_lot::RwLock::new(ExecutorSettings::default()),
+            settings: Arc::new(parking_lot::RwLock::new(ExecutorSettings::default())),
             runtime_config: parking_lot::RwLock::new(None),
             acl: None,
             acl_provider: None,
@@ -1246,7 +1316,7 @@ impl Executor {
         Self {
             registry: registry.into(),
             config,
-            settings: parking_lot::RwLock::new(settings),
+            settings: Arc::new(parking_lot::RwLock::new(settings)),
             runtime_config: parking_lot::RwLock::new(None),
             acl: acl.as_ref().map(|acl| Arc::new(acl.clone())),
             acl_provider: acl.map(|acl| Arc::new(acl) as Arc<dyn AclProvider>),
@@ -1611,7 +1681,8 @@ impl Executor {
         let mut parent = context.cloned().unwrap_or_else(Context::anonymous);
         if let Some(governed) = &self.governed_config {
             parent.bind_executor(self.instance_handle())?;
-            let redaction = self.active_redaction().await;
+            let settings = self.settings();
+            let redaction = Arc::clone(&settings.redaction);
             let result = crate::governed::run_governed_call(
                 &self.registry,
                 governed,
@@ -1640,13 +1711,14 @@ impl Executor {
         parent.bind_executor(self.instance_handle())?;
         let started = std::time::Instant::now();
         let mut previous_steps = Vec::new();
+        let settings = self.capture_settings().await;
 
         loop {
             let mut attempt =
                 PipelineContext::new(module_id, inputs, parent.clone(), strategy.name());
             attempt.validate_approval_credential()?;
             attempt.version_hint = version_hint.map(str::to_owned);
-            self.inject_resources(&mut attempt).await;
+            self.inject_resources(&mut attempt, &settings);
 
             let (output, mut trace) = match PipelineEngine::run(strategy, &mut attempt).await {
                 Ok((output, trace)) => {
@@ -1811,7 +1883,8 @@ impl Executor {
             .cloned()
             .unwrap_or_else(Context::<serde_json::Value>::anonymous);
         if let Some(governed) = &self.governed_config {
-            let redaction = self.active_redaction().await;
+            let settings = self.settings();
+            let redaction = Arc::clone(&settings.redaction);
             return Ok(crate::governed::run_governed_preflight(
                 &self.registry,
                 governed,
@@ -1833,7 +1906,8 @@ impl Executor {
             .then(|| pipe_ctx.inputs.clone());
         let inputs = business_inputs.as_ref().unwrap_or(inputs);
         pipe_ctx.dry_run = true;
-        self.inject_resources(&mut pipe_ctx).await;
+        let settings = self.capture_settings().await;
+        self.inject_resources(&mut pipe_ctx, &settings);
         // validate() is non-throwing per A-D-010: bind errors surface as a
         // failed `executor_binding` check rather than bubbling up.
         if let Err(err) = self.bind_to_context(&mut pipe_ctx) {
@@ -2234,8 +2308,9 @@ impl Executor {
             if let Some(governed) = &self.governed_config {
                 let mut context = initial_context.unwrap_or_else(Context::<Value>::anonymous);
                 context.bind_executor(self.instance_handle())?;
-                let redaction = self.active_redaction().await;
-                let merge_depth = self.settings().max_merge_depth;
+                let settings = self.capture_settings().await;
+                let redaction = Arc::clone(&settings.redaction);
+                let merge_depth = settings.max_merge_depth;
                 let mut stream = crate::governed::run_governed_stream(
                     &self.registry,
                     governed,
@@ -2681,7 +2756,8 @@ impl Executor {
         if let Some(hint) = version_hint {
             pipe_ctx.version_hint = Some(hint.to_string());
         }
-        self.inject_resources(&mut pipe_ctx).await;
+        let settings = self.capture_settings().await;
+        self.inject_resources(&mut pipe_ctx, &settings);
         self.bind_to_context(&mut pipe_ctx)?;
 
         // Drive the shared pipeline engine up to — but not including — the
@@ -3036,6 +3112,20 @@ impl Executor {
         Arc::new(self.settings.read().clone())
     }
 
+    /// Capture settings for a top-level invocation.
+    ///
+    /// When a legacy Core config bus is attached, its current generation is
+    /// compiled once; otherwise the in-memory typed settings are used.
+    async fn capture_settings(&self) -> Arc<ExecutorSettings> {
+        let runtime_config = self.runtime_config.read().clone();
+        if let Some(runtime_config) = runtime_config {
+            return Arc::new(ExecutorSettings::from_config(
+                &runtime_config.snapshot().await.config,
+            ));
+        }
+        self.settings()
+    }
+
     /// Apply an in-memory settings update.
     ///
     /// Unknown paths are ignored so host layers can share one update entry
@@ -3045,70 +3135,21 @@ impl Executor {
     ///
     /// Returns a configuration error when a known key has an invalid value.
     pub fn update_setting(&self, path: &str, value: &Value) -> Result<(), ModuleError> {
-        {
-            let mut settings = self.settings.write();
-            match path {
-                "executor.default_timeout" => {
-                    settings.default_timeout = value.as_u64().ok_or_else(|| {
-                        ModuleError::new(
-                            ErrorCode::ConfigInvalid,
-                            "executor.default_timeout must be an integer",
-                        )
-                    })?;
-                }
-                "executor.global_timeout" => {
-                    settings.global_timeout = value.as_u64().ok_or_else(|| {
-                        ModuleError::new(
-                            ErrorCode::ConfigInvalid,
-                            "executor.global_timeout must be an integer",
-                        )
-                    })?;
-                }
-                "executor.max_call_depth" => {
-                    settings.max_call_depth = value
-                        .as_u64()
-                        .and_then(|v| u32::try_from(v).ok())
-                        .ok_or_else(|| {
-                            ModuleError::new(
-                                ErrorCode::ConfigInvalid,
-                                "executor.max_call_depth must be a non-negative integer",
-                            )
-                        })?;
-                }
-                "executor.max_module_repeat" => {
-                    settings.max_module_repeat = value
-                        .as_u64()
-                        .and_then(|v| u32::try_from(v).ok())
-                        .ok_or_else(|| {
-                            ModuleError::new(
-                                ErrorCode::ConfigInvalid,
-                                "executor.max_module_repeat must be a non-negative integer",
-                            )
-                        })?;
-                }
-                "stream.max_merge_depth" => {
-                    settings.max_merge_depth = value
-                        .as_u64()
-                        .and_then(|v| usize::try_from(v).ok())
-                        .filter(|v| *v >= 1)
-                        .ok_or_else(|| {
-                            ModuleError::new(
-                                ErrorCode::ConfigInvalid,
-                                "stream.max_merge_depth must be a positive integer",
-                            )
-                        })?;
-                }
-                _ => {}
-            }
-        }
-        Ok(())
+        self.settings.write().apply(path, value)
     }
 
+    /// Shared settings handle for Core control modules.
+    pub(crate) fn settings_handle(&self) -> Arc<parking_lot::RwLock<ExecutorSettings>> {
+        Arc::clone(&self.settings)
+    }
+
+    #[allow(dead_code)]
     fn redaction(&self) -> &Arc<RedactionConfig> {
         self.redaction
             .get_or_init(|| Arc::new(RedactionConfig::from_config(&self.config)))
     }
 
+    #[allow(dead_code)]
     async fn active_redaction(&self) -> Arc<RedactionConfig> {
         let runtime_config = self.runtime_config.read().clone();
         if let Some(runtime_config) = runtime_config {
@@ -3119,22 +3160,12 @@ impl Executor {
     }
 
     /// Capture one configuration snapshot for the pipeline, including its redaction rules.
-    async fn inject_resources(&self, ctx: &mut PipelineContext) {
-        let runtime_config = self.runtime_config.read().clone();
-        let snapshot = if let Some(runtime_config) = runtime_config {
-            runtime_config.snapshot().await
-        } else {
-            ConfigSnapshot {
-                config: Arc::clone(&self.config),
-                redaction: Arc::clone(self.redaction()),
-            }
-        };
+    fn inject_resources(&self, ctx: &mut PipelineContext, settings: &Arc<ExecutorSettings>) {
         ctx.registry = Some(Arc::clone(&self.registry));
-        ctx.config = Some(snapshot.config);
-        ctx.redaction = Some(snapshot.redaction);
+        ctx.redaction = Some(Arc::clone(&settings.redaction));
         ctx.acl = self.acl.as_ref().map(Arc::clone);
         ctx.acl_provider = self.acl_provider.as_ref().map(Arc::clone);
-        ctx.settings = Some(self.settings());
+        ctx.settings = Some(Arc::clone(settings));
         ctx.approval_handler = self.approval_handler.as_ref().map(Arc::clone);
         ctx.policy = self.policy.as_ref().map(Arc::clone);
         ctx.policy_evaluator = self.policy_evaluator.as_ref().map(Arc::clone);
