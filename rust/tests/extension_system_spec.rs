@@ -770,7 +770,10 @@ fn apply_side_effect_3_set_acl() {
 
     let registry = Arc::new(Registry::new());
     let mut executor = Executor::new(Arc::clone(&registry), Arc::new(Config::default()));
-    assert!(executor.acl_provider.is_none(), "precondition: nothing wired yet");
+    assert!(
+        executor.acl_provider.is_none(),
+        "precondition: nothing wired yet"
+    );
 
     mgr.apply(&registry, &mut executor).expect("apply");
 
