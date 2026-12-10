@@ -363,7 +363,10 @@ impl APCore {
             Self::apply_configured_tracing(&mut executor, &config);
         }
 
-        let system = if configured
+        // Legacy Core auto-registration is a conformance-harness compatibility
+        // path only. Production hosts assemble `system.*` through apcore-kit/ops.
+        let system = if cfg!(feature = "test-support")
+            && configured
             && executor.pipeline_load_error.is_none()
             && executor.acl_load_error.is_none()
             && Self::sys_modules_enabled(&config)

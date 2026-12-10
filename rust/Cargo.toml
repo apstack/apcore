@@ -187,6 +187,8 @@ notify = { version = "8", optional = true, default-features = false, features = 
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [features]
+# Enables the conformance-harness-only sys_modules auto-registration shim.
+test-support = []
 # Retain the existing default API while consumers opt into named extensions.
 default = []
 config = ["dep:serde_yaml_ng"]

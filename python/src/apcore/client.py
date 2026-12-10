@@ -14,6 +14,8 @@ for preflight, and ``stream()`` for chunked results.
 
 from __future__ import annotations
 
+import os
+
 import asyncio
 import dataclasses
 import logging
@@ -194,10 +196,11 @@ class APCore:
             if tracing_mw is not None:
                 self.executor.use(tracing_mw)
 
-        # Auto-register sys.* modules and middleware from config
+        # Legacy Core auto-registration is a conformance-harness compatibility
+        # path only. Production hosts assemble `system.*` through apcore-kit/ops.
         self._sys_modules_context: dict[str, Any] = {}
         self._sys_modules_errors: list[Exception] = []
-        if self.config is not None:
+        if self.config is not None and os.environ.get("APSTACK_TEST_SUPPORT") == "1":
             from apcore.sys_modules.registration import register_sys_modules
 
             # Auto-create MetricsCollector when sys_modules are enabled

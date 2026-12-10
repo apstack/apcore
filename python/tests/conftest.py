@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+
+os.environ.setdefault("APSTACK_TEST_SUPPORT", "1")
+
 import time
 from typing import Any
 

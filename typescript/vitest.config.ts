@@ -3,6 +3,7 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     globals: true,
+    setupFiles: ['tests/setup.ts'],
     // Explicit, rather than relying on vitest's 5000ms default. The C7 cases in
     // tests/test-sync-examples.test.ts dynamically `import()` example modules,
     // which pays a one-off TS transform cost on a cold cache — ~2.3s warm, and

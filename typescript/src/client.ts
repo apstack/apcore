@@ -329,7 +329,9 @@ export class APCore {
       if (tracingMw !== null) this.executor.use(tracingMw);
     }
 
-    if (this.config && installSysModules) {
+    // Legacy Core auto-registration is a conformance-harness compatibility
+    // path only. Production hosts assemble `system.*` through apcore-kit/ops.
+    if (this.config && installSysModules && (globalThis as { __APSTACK_TEST_SUPPORT__?: boolean }).__APSTACK_TEST_SUPPORT__ === true) {
       try {
         this._sysModulesContext = installSysModules(
           this.registry,
