@@ -374,6 +374,22 @@ impl Executor {
         )
     }
 
+    /// Advisory access hint for a caller, when the module is visible to them.
+    ///
+    /// Returns `None` for an unknown, disabled, or denied module. A
+    /// `RequiresApproval` hint lets discovery surfaces keep approval-gated
+    /// modules off the anonymous card while still exposing them to the
+    /// extended card when appropriate.
+    #[must_use]
+    pub fn callable_access_hint(
+        &self,
+        module_id: &str,
+        context: Option<&Context<Value>>,
+    ) -> Option<AccessHint> {
+        let anonymous = Context::anonymous();
+        self.visibility_hint(module_id, context.unwrap_or(&anonymous), self.strategy())
+    }
+
     /// Project a detached, currently authorized descriptor for a trusted adapter.
     #[must_use]
     pub fn get_callable_descriptor(
