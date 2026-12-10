@@ -197,9 +197,9 @@ class TestACLDiscoverCallerSuppliedExecutor:
 
         # Caller supplies their own executor with no ACL set.
         caller_executor = Executor(registry=Registry())
-        assert caller_executor._acl is None
+        assert caller_executor._acl_provider is None
 
         APCore(config=config, executor=caller_executor)
 
         # Discovery must have been skipped: the caller's executor is untouched.
-        assert caller_executor._acl is None
+        assert caller_executor._acl_provider is None

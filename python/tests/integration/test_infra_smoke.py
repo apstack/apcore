@@ -29,7 +29,7 @@ class TestIntegrationFixtures:
 
     def test_acl_executor_created(self, int_acl_executor):
         assert isinstance(int_acl_executor, Executor)
-        assert int_acl_executor._acl is not None
+        assert int_acl_executor._acl_provider is not None
 
     def test_context_created(self, int_context):
         assert isinstance(int_context, Context)

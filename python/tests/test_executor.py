@@ -115,7 +115,7 @@ class TestExecutorInit:
         reg = Registry()
         acl = ACL(rules=[], default_effect="allow")
         ex = Executor(registry=reg, acl=acl)
-        assert ex._acl is acl
+        assert ex._acl_provider is acl
 
     def test_init_with_config(self) -> None:
         """Executor reads settings from config."""

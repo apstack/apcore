@@ -5,7 +5,7 @@
  * Timeout uses Promise.race instead of threading.
  */
 
-import type { ACL, VisibilityDecision } from './acl.js';
+import type { AclProvider, VisibilityDecision } from './acl.js';
 import {
   createRedactionReferenceContext,
   resolveRedactionReference,
@@ -601,7 +601,7 @@ async function* streamWithinDeadline(
 export class Executor {
   private _registry: Registry;
   private _middlewareManager: MiddlewareManager;
-  private _acl: ACL | null;
+  private _aclProvider: AclProvider | null;
   private _config: ConfigLookup | null;
   private _approvalHandler: ApprovalHandler | null;
   private _policy: ExecutionPolicy | null;
@@ -624,7 +624,7 @@ export class Executor {
     registry: Registry;
     strategy?: ExecutionStrategy | string | null;
     middlewares?: Middleware[] | null;
-    acl?: ACL | null;
+    acl?: AclProvider | null;
     config?: ConfigLookup | null;
     approvalHandler?: ApprovalHandler | null;
     policy?: ExecutionPolicy | null;
@@ -643,7 +643,7 @@ export class Executor {
   }) {
     this._registry = options.registry;
     this._middlewareManager = new MiddlewareManager();
-    this._acl = options.acl ?? null;
+    this._aclProvider = options.acl ?? null;
     this._config = options.config ?? null;
     this._approvalHandler = options.approvalHandler ?? null;
     this._policy = options.policy ?? null;
@@ -770,7 +770,7 @@ export class Executor {
       if (step instanceof BuiltinACLCheck) {
         const gate = step.copy();
         if (this._eventEmitterConfigured) gate.setEventEmitter(this._eventEmitter);
-        if (this._acl !== null) gate.setAcl(this._acl);
+        if (this._aclProvider !== null) gate.setAcl(this._aclProvider);
         return gate;
       }
       if (step instanceof BuiltinApprovalGate) {
@@ -789,7 +789,7 @@ export class Executor {
     return {
       config: this._config,
       registry: this._registry,
-      acl: this._acl,
+      acl: this._aclProvider,
       approvalHandler: this._approvalHandler,
       middlewareManager: this._middlewareManager,
       toggleState: this._toggleState ?? DEFAULT_TOGGLE_STATE,
@@ -1180,7 +1180,7 @@ export class Executor {
     // provider one of them lacks — the direction 6.6.5.2 forbids.
     const aclConfigured = builtinAclGateWired
       ? aclGates.every((gate) => gate.acl !== null)
-      : this._acl !== null;
+      : this._aclProvider !== null;
     const approvalHandlerConfigured = builtinApprovalGateWired
       ? approvalGates.every((gate) => gate.approvalHandler !== null)
       : this._approvalHandler !== null;
@@ -1217,7 +1217,7 @@ export class Executor {
   static fromRegistry(
     registry: Registry,
     middlewares?: Middleware[] | null,
-    acl?: ACL | null,
+    acl?: AclProvider | null,
     config?: ConfigLookup | null,
     approvalHandler?: ApprovalHandler | null,
     policy?: ExecutionPolicy | null,
@@ -1234,8 +1234,8 @@ export class Executor {
   }
 
   /** Set the access control provider. Updates both the executor field and the strategy's ACL step. */
-  setAcl(acl: ACL): void {
-    this._acl = acl;
+  setAcl(acl: AclProvider): void {
+    this._aclProvider = acl;
     // Located by type, like `_bindProviders()` and `governanceState()`
     // (PROTOCOL_SPEC 6.6.5.2 / 6.6.5.5).
     let found = false;

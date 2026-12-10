@@ -1,4 +1,4 @@
-import { ACL, type AccessDecision } from './acl.js';
+import { ACL, type AccessDecision, type AclProvider } from './acl.js';
 import type { Context, Identity } from './context.js';
 import { ACLDeniedError } from './errors.js';
 import { hasScopeCeiling } from './identity.js';
@@ -16,7 +16,7 @@ type ScopedBinding = {
 const bindings = new WeakMap<PipelineContext, ScopedBinding>();
 
 /** @internal Require the actual stock ACL semantics for a scoped call. */
-export function isStockScopeAcl(acl: ACL | null): acl is ACL {
+export function isStockScopeAcl(acl: AclProvider | null): acl is ACL {
   return acl !== null && Object.getPrototypeOf(acl) === ACL.prototype &&
     acl.asyncCheckAccess === ACL.prototype.asyncCheckAccess &&
     acl.evaluateVisibility === ACL.prototype.evaluateVisibility;

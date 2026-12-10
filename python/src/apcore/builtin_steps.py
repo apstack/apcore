@@ -23,7 +23,6 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import pydantic
 
 from apcore._post_validation_policy import _evaluate_policy, _PolicyInvocation, _safe_rule_id
-from apcore.acl import ACL
 from apcore.approval import ApprovalRequest, ApprovalResult, ScopedApprovalHandler
 from apcore.call_budget import _CallReservation
 from apcore.cancel import CancelToken, ExecutionCancelledError
@@ -651,7 +650,7 @@ class BuiltinACLCheck(_GovernanceGateFields):
 
     async def execute(self, ctx: PipelineContext) -> StepResult:
         identity = getattr(ctx.context, "identity", None)
-        if getattr(identity, "scopes", None) is not None and type(self._acl) is not ACL:
+        if getattr(identity, "scopes", None) is not None and not getattr(self._acl, "supports_scopes", False):
             caller_id = ctx.context.caller_id
             self._emit_denied(caller_id, ctx.module_id, ctx.context, ctx.dry_run)
             raise ACLDeniedError(caller_id=caller_id, target_id=ctx.module_id)

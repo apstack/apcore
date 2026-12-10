@@ -1212,6 +1212,34 @@ export function warnAuditBlockOverridden(
 }
 
 
+/**
+ * Access-provider contract enforced by the built-in `acl_check` step.
+ *
+ * Core's stock `ACL` implements it, and host rule engines may implement it
+ * directly so the pipeline never depends on the concrete ACL class.
+ */
+export interface AclProvider {
+  checkAccess(
+    callerId: string | null,
+    targetId: string,
+    context?: Context | null,
+    options?: AccessCheckOptions | null,
+  ): AccessDecision;
+  asyncCheckAccess?(
+    callerId: string | null,
+    targetId: string,
+    context?: Context | null,
+    options?: AccessCheckOptions | null,
+  ): Promise<AccessDecision>;
+  evaluateVisibility?(
+    callerId: string | null,
+    targetId: string,
+    context?: Context | null,
+  ): VisibilityDecision;
+  asyncCheck?(callerId: string | null, targetId: string, context?: Context | null): Promise<boolean>;
+  check?(callerId: string | null, targetId: string, context?: Context | null): boolean;
+}
+
 export class ACL {
   private static conditionHandlers = new Map<string, ACLConditionHandler>();
   private static asyncConditionHandlers = new Map<string, ACLConditionHandler>();

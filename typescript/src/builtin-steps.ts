@@ -8,7 +8,7 @@
 
 import type { TSchema } from '@sinclair/typebox';
 import { Kind } from '@sinclair/typebox';
-import type { ACL, AccessDecision } from './acl.js';
+import type { AccessDecision, AclProvider } from './acl.js';
 import { buildGovernanceProjection } from './acl-handlers.js';
 import { governanceUnion } from './schema/annotations.js';
 import { RedactionConfig, type ConfigLookup } from './observability/context-logger.js';
@@ -339,11 +339,11 @@ export class BuiltinACLCheck implements Step {
   /** A governance gate: `configure` cannot weaken it (PROTOCOL_SPEC 5.16.1, D-130). */
   readonly [GOVERNANCE_GATE]: GovernanceGateMarker = { pureIsDefault: true };
 
-  private _acl: ACL | null;
+  private _aclProvider: AclProvider | null;
   private _eventEmitter: EventEmitter | null;
 
-  constructor(acl: ACL | null, eventEmitter: EventEmitter | null = null) {
-    this._acl = acl;
+  constructor(acl: AclProvider | null, eventEmitter: EventEmitter | null = null) {
+    this._aclProvider = acl;
     this._eventEmitter = eventEmitter;
   }
 
@@ -353,8 +353,8 @@ export class BuiltinACLCheck implements Step {
   }
 
   /** Update the ACL provider at runtime. */
-  setAcl(acl: ACL): void {
-    this._acl = acl;
+  setAcl(acl: AclProvider): void {
+    this._aclProvider = acl;
   }
 
   /** Set the event emitter for ACL denials. */
@@ -368,18 +368,18 @@ export class BuiltinACLCheck implements Step {
    * Read by `Executor.governanceState()`, which reports what the running gate
    * holds rather than what the executor was given (PROTOCOL_SPEC 6.6.5.5, D-129).
    */
-  get acl(): ACL | null {
-    return this._acl;
+  get acl(): AclProvider | null {
+    return this._aclProvider;
   }
 
   async execute(ctx: PipelineContext): Promise<StepResult> {
     const invocation = policyInvocationOf(ctx);
     if (invocation) assertPolicyBinding(ctx, invocation);
     assertScopedInvocation(ctx, false);
-    if (hasScopeCeiling(ctx.context.identity) && !isStockScopeAcl(this._acl)) {
+    if (hasScopeCeiling(ctx.context.identity) && !isStockScopeAcl(this._aclProvider)) {
       throw new ACLDeniedError(ctx.context.callerId, ctx.moduleId);
     }
-    if (this._acl === null) {
+    if (this._aclProvider === null) {
       if (invocation) invocation.aclApprovalRequired = false;
       return { action: 'continue' };
     }
@@ -426,23 +426,24 @@ export class BuiltinACLCheck implements Step {
    */
   private async _decide(ctx: PipelineContext, callerId: string | null): Promise<AccessDecision> {
     const options = { arguments: ctx.governanceProjection ?? null };
-    const aclLike = this._acl as unknown as {
+    const acl = this._aclProvider!;
+    const aclLike = acl as unknown as {
       asyncCheckAccess?: unknown;
       checkAccess?: unknown;
       asyncCheck?: unknown;
     };
     if (typeof aclLike.asyncCheckAccess === 'function') {
-      return await (this._acl as ACL).asyncCheckAccess(
+      return await acl.asyncCheckAccess!(
         callerId, ctx.moduleId, ctx.context, options,
       );
     }
     if (typeof aclLike.checkAccess === 'function') {
-      return (this._acl as ACL).checkAccess(callerId, ctx.moduleId, ctx.context, options);
+      return acl.checkAccess(callerId, ctx.moduleId, ctx.context, options);
     }
     const allowed =
       typeof aclLike.asyncCheck === 'function'
-        ? await (this._acl as ACL).asyncCheck(callerId, ctx.moduleId, ctx.context)
-        : (this._acl as ACL).check(callerId, ctx.moduleId, ctx.context);
+        ? await acl.asyncCheck!(callerId, ctx.moduleId, ctx.context)
+        : acl.check!(callerId, ctx.moduleId, ctx.context);
     return {
       access: allowed ? 'allow' : 'deny',
       approvalRequired: false,
@@ -1266,7 +1267,7 @@ export class BuiltinReturnResult implements Step {
 export interface StandardStrategyDeps {
   config: ConfigLookup | null;
   registry: Registry;
-  acl: ACL | null;
+  acl: AclProvider | null;
   approvalHandler: ApprovalHandler | null;
   middlewareManager: MiddlewareManager;
   toggleState?: ToggleState | null;

@@ -17,7 +17,6 @@ from copy import copy, deepcopy
 from typing import TYPE_CHECKING, Any, Callable
 
 from apcore._sync_bridge import _SyncBridge
-from apcore.acl import ACL
 from apcore.approval import ApprovalHandler
 from apcore.builtin_steps import (
     BuiltinCallChainGuard,
@@ -311,7 +310,7 @@ class Executor:
         *,
         strategy: ExecutionStrategy | str | None = None,
         middlewares: list[Middleware] | None = None,
-        acl: ACL | None = None,
+        acl: Any | None = None,
         config: Config | None = None,
         approval_handler: ApprovalHandler | None = None,
         policy: ExecutionPolicy | None = None,
@@ -363,7 +362,7 @@ class Executor:
         self._sync_bridge_timeout_ms = sync_bridge_timeout_ms
         self._registry = registry
         self._middleware_manager = MiddlewareManager()
-        self._acl = acl
+        self._acl_provider = acl
         self._config = config
         self._approval_handler = approval_handler
         self._policy = policy
@@ -479,7 +478,7 @@ class Executor:
         *,
         strategy: ExecutionStrategy | str | None = None,
         middlewares: list[Middleware] | None = None,
-        acl: ACL | None = None,
+        acl: Any | None = None,
         config: Config | None = None,
         approval_handler: ApprovalHandler | None = None,
         policy: ExecutionPolicy | None = None,
@@ -592,8 +591,8 @@ class Executor:
             if self._event_emitter_configured and isinstance(step, (BuiltinACLCheck, BuiltinApprovalGate)):
                 step.set_event_emitter(self._event_emitter)
             if isinstance(step, BuiltinACLCheck):
-                if self._acl is not None:
-                    step.set_acl(self._acl)
+                if self._acl_provider is not None:
+                    step.set_acl(self._acl_provider)
             elif isinstance(step, BuiltinApprovalGate):
                 if self._approval_handler is not None:
                     step.set_handler(self._approval_handler)
@@ -601,7 +600,7 @@ class Executor:
                     step.set_policy(self._policy)
         return bound
 
-    def set_acl(self, acl: ACL) -> None:
+    def set_acl(self, acl: Any) -> None:
         """Set the access control provider.
 
         Updates both the executor field and every built-in ACL gate step
@@ -610,11 +609,12 @@ class Executor:
         built-in gate is not touched.
 
         Args:
-            acl: The ACL instance to use for access control enforcement.
+            acl: An object implementing the access-provider contract (``check_access``/
+            ``async_check_access``).
         """
         from apcore.builtin_steps import BuiltinACLCheck
 
-        self._acl = acl
+        self._acl_provider = acl
         found = False
         for step in self._strategy.steps:
             if isinstance(step, BuiltinACLCheck):
@@ -1871,7 +1871,7 @@ class Executor:
                 strategy,
                 registry=self._registry,
                 config=self._config,
-                acl=self._acl,
+                acl=self._acl_provider,
                 approval_handler=self._approval_handler,
                 policy=self._policy,
                 event_emitter=self._event_emitter,
@@ -2109,7 +2109,7 @@ class Executor:
         if acl_gates:
             acl_configured = all(gate.acl is not None for gate in acl_gates)
         else:
-            acl_configured = self._acl is not None
+            acl_configured = self._acl_provider is not None
         if approval_gates:
             handler_configured = all(gate.handler is not None for gate in approval_gates)
             policy_strict = all(gate.policy.strict for gate in approval_gates)

@@ -10,7 +10,7 @@ forget.
 Each case is replayed end to end: an `apcore.yaml` is written into a tmp dir
 with the case's `acl.root`, the case's `fs` block materializes the filesystem
 state, then `APCore(config=...)` runs the real discovery path and the attached
-ACL (`Executor._acl`) is inspected. Cases carrying `caller_id` / `target_id`
+ACL (`Executor._acl_provider`) is inspected. Cases carrying `caller_id` / `target_id`
 additionally assert the enforcement decision, so "attached" is never confused
 with "attached but inert".
 """
@@ -84,7 +84,7 @@ def _attached_acl(case: dict[str, Any], root: Path) -> ACL | None:
         client = APCore(registry=registry, executor=Executor(registry=registry), config=config)
     else:
         client = APCore(config=config)
-    return client.executor._acl
+    return client.executor._acl_provider
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c["id"])

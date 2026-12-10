@@ -776,6 +776,7 @@ _audit_logger_default = logging.getLogger("apcore.acl.audit")
 
 
 class ACL:
+
     """Access Control List with pattern-based rules and first-match-wins evaluation.
 
     Implements PROTOCOL_SPEC section 6 for module access control.
@@ -792,6 +793,10 @@ class ACL:
         remove_rule, reload) and the read-only accessors are safe to call
         concurrently. The accessors take the same snapshot the check path does.
     """
+
+    #: The provider understands delegation `scopes`; custom providers that do
+    #: not must not be treated as scope-aware by the pipeline.
+    supports_scopes = True
 
     _condition_handlers: ClassVar[dict[str, ACLConditionHandler]] = {
         **_VISIBILITY_HANDLERS,
