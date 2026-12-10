@@ -2,13 +2,18 @@
  * Structured logging: ContextLogger, RedactionConfig, and ObsLoggingMiddleware.
  */
 
-import type { Config } from '../config.js';
 import { DEFAULT_MAX_REGEX_SCAN_LENGTH, isRegexScanLength } from '../config-defaults.js';
 import type { Context } from '../context.js';
 import { InvalidInputError } from '../errors.js';
 import { startMiddlewareTiming, takeMiddlewareTiming } from '../execution-lifetime.js';
 import { Middleware } from '../middleware/base.js';
 import { matchGlob } from '../utils/pattern.js';
+
+/** Minimal configuration reader: callers may supply Core `Config` or the Kit config bus. */
+export interface ConfigLookup {
+  get(key: string): unknown;
+}
+
 // `matchGlob` (Algorithm A25, PROTOCOL_SPEC 9.2.3) is the matcher for
 // sensitive_keys glob entries; `matchPattern` (A08) is deliberately NOT used
 // here — it matches module IDs and has no `?`.
@@ -235,7 +240,7 @@ export class RedactionConfig {
    * than merging with it, and an empty override is not re-interpreted as
    * "unset" (docs/features/observability.md, D-54; matches apcore-python).
    */
-  static fromConfig(config: Config): RedactionConfig {
+  static fromConfig(config: ConfigLookup): RedactionConfig {
     const legacyKeysUsed: string[] = [];
 
     const fieldPatterns = readSensitiveKeyPatterns(config, legacyKeysUsed);
@@ -283,7 +288,7 @@ export class RedactionConfig {
 
   /** @internal Load only the key-based rule for config-update records. */
   static forSensitiveKeys(
-    config: Config,
+    config: ConfigLookup,
     replacement: string,
     additionalFieldMatcher: (fieldName: string) => boolean,
   ): RedactionConfig {
@@ -446,7 +451,7 @@ function exceedsUtf8ByteLength(value: string, limit: number): boolean {
   return false;
 }
 
-function readSensitiveKeyPatterns(config: Config, legacyKeysUsed: string[]): string[] {
+function readSensitiveKeyPatterns(config: ConfigLookup, legacyKeysUsed: string[]): string[] {
   let rawFields = config.get('obs.redaction.sensitive_keys');
   if (rawFields == null) {
     rawFields = config.get('observability.redaction.field_patterns');

@@ -11,10 +11,9 @@ import { Kind } from '@sinclair/typebox';
 import type { ACL, AccessDecision } from './acl.js';
 import { buildGovernanceProjection } from './acl-handlers.js';
 import { governanceUnion } from './schema/annotations.js';
-import { RedactionConfig } from './observability/context-logger.js';
+import { RedactionConfig, type ConfigLookup } from './observability/context-logger.js';
 import type { ApprovalHandler, ApprovalRequest, ApprovalResult } from './approval.js';
 import { createApprovalRequest, createApprovalResult, takeApprovalToken } from './approval.js';
-import type { Config } from './config.js';
 import { getDefault } from './config-defaults.js';
 import { CancelToken, awaitExecution } from './cancel.js';
 import { bindBudgetContext, commitBudgetCall, recordBudgetProducer, reserveBudgetCall } from './call-budget.js';
@@ -102,7 +101,7 @@ export class BuiltinContextCreation implements Step {
 
   private _globalTimeout: number;
 
-  constructor(config: Config | null) {
+  constructor(config: ConfigLookup | null) {
     if (config !== null) {
       this._globalTimeout =
         (config.get('executor.global_timeout') as number) ??
@@ -186,7 +185,7 @@ export class BuiltinCallChainGuard implements Step {
   private _maxCallDepth: number;
   private _maxModuleRepeat: number;
 
-  constructor(config: Config | null) {
+  constructor(config: ConfigLookup | null) {
     if (config !== null) {
       this._maxCallDepth =
         (config.get('executor.max_call_depth') as number) ??
@@ -979,7 +978,7 @@ export class BuiltinExecute implements Step {
   readonly provides = ['output'] as const;
   readonly pure = false;
 
-  constructor(private readonly _config: Config | null) {}
+  constructor(private readonly _config: ConfigLookup | null) {}
 
   async execute(ctx: PipelineContext): Promise<StepResult> {
     assertScopedInvocation(ctx, true);
@@ -1265,7 +1264,7 @@ export class BuiltinReturnResult implements Step {
 // ---------------------------------------------------------------------------
 
 export interface StandardStrategyDeps {
-  config: Config | null;
+  config: ConfigLookup | null;
   registry: Registry;
   acl: ACL | null;
   approvalHandler: ApprovalHandler | null;
@@ -1300,7 +1299,7 @@ export interface StandardStrategyDeps {
  * With no config the DEFAULTS apply (requirement 3), which is what the capture
  * point already did — so an unconfigured caller sees no change.
  */
-function resolveRedaction(config: Config | null): RedactionConfig {
+function resolveRedaction(config: ConfigLookup | null): RedactionConfig {
   return config === null ? RedactionConfig.default() : RedactionConfig.fromConfig(config);
 }
 

@@ -64,7 +64,6 @@ import {
   isBudgetControlError, releaseBudgetReservation,
 } from './call-budget.js';
 import { finishCall, trackExecution } from './execution-lifetime.js';
-import type { Config } from './config.js';
 import { buildStrategyFromConfigSync, ConfigurationError } from './pipeline-config.js';
 // Import directly from emitter.js (browser-safe) — NOT events/index.js, which
 // re-exports subscribers.ts (Node-only: node:fs, process) and would drag
@@ -80,7 +79,7 @@ import {
 } from './declaration-invocation.js';
 import { governanceUnion } from './schema/annotations.js';
 import { sourceSchemaFor } from './schema/loader-pure.js';
-import { RedactionConfig } from './observability/context-logger.js';
+import { RedactionConfig, type ConfigLookup } from './observability/context-logger.js';
 import {
   ContextBindingError,
   ErrorCodes,
@@ -170,7 +169,7 @@ function callbackIdentity(kind: 'before' | 'after', callback: object): string {
   return `apcore.${kind}.${id}`;
 }
 
-function pipelineSectionOf(config: Config | null): Record<string, unknown> | null {
+function pipelineSectionOf(config: ConfigLookup | null): Record<string, unknown> | null {
   if (config === null) return null;
   const section = config.get('pipeline');
   if (section === null || typeof section !== 'object' || Array.isArray(section)) return null;
@@ -466,7 +465,7 @@ const MAX_MERGE_DEPTH = 32;
  * rather than disabling the cap. The cap exists to prevent stack exhaustion
  * from adversarial chunk shapes, so a misconfiguration must not remove it.
  */
-export function resolveMergeDepth(config: Config | null | undefined): number {
+export function resolveMergeDepth(config: ConfigLookup | null | undefined): number {
   if (config == null) return MAX_MERGE_DEPTH;
   let value: unknown;
   try {
@@ -603,7 +602,7 @@ export class Executor {
   private _registry: Registry;
   private _middlewareManager: MiddlewareManager;
   private _acl: ACL | null;
-  private _config: Config | null;
+  private _config: ConfigLookup | null;
   private _approvalHandler: ApprovalHandler | null;
   private _policy: ExecutionPolicy | null;
   private _policyEvaluator: PolicyEvaluator | null = null;
@@ -626,7 +625,7 @@ export class Executor {
     strategy?: ExecutionStrategy | string | null;
     middlewares?: Middleware[] | null;
     acl?: ACL | null;
-    config?: Config | null;
+    config?: ConfigLookup | null;
     approvalHandler?: ApprovalHandler | null;
     policy?: ExecutionPolicy | null;
     policyEvaluator?: PolicyEvaluator | null;
@@ -1219,7 +1218,7 @@ export class Executor {
     registry: Registry,
     middlewares?: Middleware[] | null,
     acl?: ACL | null,
-    config?: Config | null,
+    config?: ConfigLookup | null,
     approvalHandler?: ApprovalHandler | null,
     policy?: ExecutionPolicy | null,
   ): Executor {
