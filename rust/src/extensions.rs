@@ -609,7 +609,8 @@ impl ExtensionManager {
 
         // ACL
         if let Some(ExtensionKind::Acl(acl)) = self.first_builtin("acl") {
-            executor.set_acl_shared(Arc::clone(acl));
+            let provider = Arc::clone(acl) as Arc<dyn crate::acl_provider::AclProvider>;
+            executor.set_acl_shared(provider);
         }
 
         // Approval handler

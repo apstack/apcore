@@ -770,13 +770,20 @@ fn apply_side_effect_3_set_acl() {
 
     let registry = Arc::new(Registry::new());
     let mut executor = Executor::new(Arc::clone(&registry), Arc::new(Config::default()));
-    assert!(executor.acl.is_none(), "precondition: nothing wired yet");
+    assert!(executor.acl_provider.is_none(), "precondition: nothing wired yet");
 
     mgr.apply(&registry, &mut executor).expect("apply");
 
-    let wired = executor.acl.as_ref().expect("apply must wire the acl");
+    let wired = executor
+        .acl_provider
+        .as_ref()
+        .expect("apply must wire the acl");
+    let wired_acl = wired
+        .as_any()
+        .downcast_ref::<ACL>()
+        .expect("provider must be the registered ACL");
     assert!(
-        Arc::ptr_eq(wired, &acl),
+        std::ptr::eq(wired_acl, acl.as_ref()),
         "the executor must hold the registered ACL object, not a copy"
     );
     assert_eq!(mgr.count("acl"), Some(1), "apply must not drain the store");

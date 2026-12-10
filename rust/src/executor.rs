@@ -968,7 +968,6 @@ pub struct Executor {
     /// this field with the Phase 3 deletion.
     #[cfg(feature = "sys-modules")]
     pub(crate) sys_config: Option<Arc<Config>>,
-    pub acl: Option<Arc<ACL>>,
     /// Concrete ACL provider installed by a Kit rule engine.
     pub acl_provider: Option<Arc<dyn AclProvider>>,
     pub(crate) acl_load_error: Option<ModuleError>,
@@ -1119,7 +1118,6 @@ impl Executor {
             runtime_config: parking_lot::RwLock::new(None),
             #[cfg(feature = "sys-modules")]
             sys_config: Some(Arc::clone(&config)),
-            acl: None,
             acl_provider: None,
             acl_load_error: None,
             pipeline_load_error,
@@ -1168,7 +1166,6 @@ impl Executor {
             runtime_config: parking_lot::RwLock::new(None),
             #[cfg(feature = "sys-modules")]
             sys_config: Some(Arc::clone(&config)),
-            acl: None,
             acl_provider: None,
             acl_load_error: None,
             pipeline_load_error: None,
@@ -1210,7 +1207,6 @@ impl Executor {
             runtime_config: parking_lot::RwLock::new(None),
             #[cfg(feature = "sys-modules")]
             sys_config: Some(Arc::clone(&config)),
-            acl: None,
             acl_provider: None,
             acl_load_error: None,
             pipeline_load_error: None,
@@ -1242,7 +1238,6 @@ impl Executor {
             runtime_config: parking_lot::RwLock::new(None),
             #[cfg(feature = "sys-modules")]
             sys_config: None,
-            acl: None,
             acl_provider: None,
             acl_load_error: None,
             pipeline_load_error: None,
@@ -1314,7 +1309,6 @@ impl Executor {
             runtime_config: parking_lot::RwLock::new(None),
             #[cfg(feature = "sys-modules")]
             sys_config: Some(Arc::clone(&config)),
-            acl: acl.as_ref().map(|acl| Arc::new(acl.clone())),
             acl_provider: acl.map(|acl| Arc::new(acl) as Arc<dyn AclProvider>),
             acl_load_error: None,
             pipeline_load_error,
@@ -1411,19 +1405,18 @@ impl Executor {
         isolated
     }
 
-    /// Set the ACL for access control.
-    pub fn set_acl(&mut self, acl: ACL) {
-        self.set_acl_shared(Arc::new(acl));
+    /// Install any ACL provider for access control.
+    pub fn set_acl(&mut self, acl: impl AclProvider + 'static) {
+        self.set_acl_provider(Arc::new(acl));
     }
 
-    /// Install an already-shared ACL handle.
+    /// Install an already-shared ACL provider handle.
     ///
     /// The counterpart to [`Self::set_acl`] for callers that keep their own
     /// reference — [`ExtensionManager::apply`](crate::extensions::ExtensionManager::apply)
     /// retains its registrations (D-78), so it wires a clone rather than the
     /// only copy.
-    pub fn set_acl_shared(&mut self, acl: Arc<ACL>) {
-        self.acl = Some(Arc::clone(&acl));
+    pub fn set_acl_shared(&mut self, acl: Arc<dyn AclProvider>) {
         self.acl_provider = Some(acl);
         self.acl_load_error = None;
     }
@@ -1458,7 +1451,7 @@ impl Executor {
             .as_ref()
             .and_then(crate::Identity::scopes)
             .is_some()
-            && (self.acl.is_none() && self.acl_provider.is_none()
+            && (self.acl_provider.is_none()
                 || !crate::pipeline_config::builtin_scope_gate_applies(strategy, module_id))
         {
             return Err(ModuleError::acl_denied(
@@ -2961,7 +2954,7 @@ impl Executor {
         // `PipelineContext`. However the strategy was supplied, the executor
         // fields ARE what the running gate enforces, so reading them here
         // cannot drift from the gate.
-        let acl_configured = self.acl.is_some() || self.acl_provider.is_some();
+        let acl_configured = self.acl_provider.is_some();
         let approval_handler_configured = self.approval_handler.is_some();
         let policy_strict = if builtin_approval_gate_wired {
             ExecutionPolicy::effective(self.policy.as_deref()).strict
