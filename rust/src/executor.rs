@@ -963,11 +963,6 @@ pub struct Executor {
     /// Typed execution settings (host-compiled; updated in memory).
     settings: Arc<parking_lot::RwLock<ExecutorSettings>>,
     runtime_config: parking_lot::RwLock<Option<Arc<RuntimeConfig>>>,
-    /// Legacy Core sys-module baseline, kept only while `sys_modules` is a
-    /// Core feature. Execution never reads it; hosts remove the feature and
-    /// this field with the Phase 3 deletion.
-    #[cfg(feature = "sys-modules")]
-    pub(crate) sys_config: Option<Arc<Config>>,
     /// Concrete ACL provider installed by a Kit rule engine.
     pub acl_provider: Option<Arc<dyn AclProvider>>,
     pub(crate) acl_load_error: Option<ModuleError>,
@@ -1116,8 +1111,6 @@ impl Executor {
             registry: registry.into(),
             settings: Arc::new(parking_lot::RwLock::new(settings)),
             runtime_config: parking_lot::RwLock::new(None),
-            #[cfg(feature = "sys-modules")]
-            sys_config: Some(Arc::clone(&config)),
             acl_provider: None,
             acl_load_error: None,
             pipeline_load_error,
@@ -1164,8 +1157,6 @@ impl Executor {
             registry: registry.into(),
             settings: Arc::new(parking_lot::RwLock::new(settings)),
             runtime_config: parking_lot::RwLock::new(None),
-            #[cfg(feature = "sys-modules")]
-            sys_config: Some(Arc::clone(&config)),
             acl_provider: None,
             acl_load_error: None,
             pipeline_load_error: None,
@@ -1205,8 +1196,6 @@ impl Executor {
             registry: registry.into(),
             settings: Arc::new(parking_lot::RwLock::new(settings)),
             runtime_config: parking_lot::RwLock::new(None),
-            #[cfg(feature = "sys-modules")]
-            sys_config: Some(Arc::clone(&config)),
             acl_provider: None,
             acl_load_error: None,
             pipeline_load_error: None,
@@ -1236,8 +1225,6 @@ impl Executor {
             registry: registry.into(),
             settings: Arc::new(parking_lot::RwLock::new(ExecutorSettings::default())),
             runtime_config: parking_lot::RwLock::new(None),
-            #[cfg(feature = "sys-modules")]
-            sys_config: None,
             acl_provider: None,
             acl_load_error: None,
             pipeline_load_error: None,
@@ -1307,8 +1294,6 @@ impl Executor {
             registry: registry.into(),
             settings: Arc::new(parking_lot::RwLock::new(settings)),
             runtime_config: parking_lot::RwLock::new(None),
-            #[cfg(feature = "sys-modules")]
-            sys_config: Some(Arc::clone(&config)),
             acl_provider: acl.map(|acl| Arc::new(acl) as Arc<dyn AclProvider>),
             acl_load_error: None,
             pipeline_load_error,

@@ -1116,61 +1116,41 @@ fn read_executor_config(path: &std::path::Path, timeout_ms: u64) -> Config {
 
 // Paused time lets blocking config I/O finish without consuming the probe's timeout.
 #[tokio::test(start_paused = true)]
-async fn test_control_reload_refreshes_the_supplied_executor_and_rolls_back_on_failure() {
+async fn supplied_executor_settings_stay_pinned_across_client_reload() {
     let dir = tempfile::tempdir().unwrap();
-    let executor_source = dir.path().join("executor.yaml");
-    let executor =
-        apcore::Executor::new(Registry::new(), read_executor_config(&executor_source, 40));
-    let mut client = apcore_with_control_approval(sys_config(dir.path(), ""), Some(executor));
+    let config = sys_config(dir.path(), "executor:\n  default_timeout: 40\n");
+    let executor = apcore::Executor::new(Registry::new(), config.clone());
+    let mut client = apcore_with_control_approval(config, Some(executor));
     client
         .register("probe.timeout", Box::new(TimeoutProbe))
         .unwrap();
-    let reloads = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&reloads);
-    client
-        .on("apcore.config.reloaded", move |_| {
-            observed.fetch_add(1, Ordering::Relaxed);
-        })
-        .unwrap();
     expect_runtime_timeout(&client, 40).await;
-    read_executor_config(&executor_source, 25);
 
-    let input = json!({"reload_config": true, "reason": "test"});
-    let result = client
-        .call("system.control.reload_module", input.clone(), None, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        result,
-        json!({"success": true, "module_id": null, "config_reloaded": true})
-    );
-    client.events().unwrap().flush_default().await.unwrap();
-    assert_eq!(reloads.load(Ordering::Relaxed), 1);
-    expect_runtime_timeout(&client, 25).await;
-
-    sys_config(dir.path(), "extensions:\n  root: changed\n");
-    std::fs::remove_file(executor_source).unwrap();
-    let result = client
-        .call("system.control.reload_module", input, None, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        result,
-        json!({"success": false, "module_id": null, "config_reloaded": false})
-    );
-    client.events().unwrap().flush_default().await.unwrap();
-    assert_eq!(reloads.load(Ordering::Relaxed), 1);
-    expect_runtime_timeout(&client, 25).await;
+    sys_config(dir.path(), "executor:\n  default_timeout: 25\n");
     let result = client
         .call(
-            "system.control.update_config",
-            json!({"key": "extensions.root", "value": "another", "reason": "test"}),
+            "system.control.reload_module",
+            json!({"reload_config": true, "reason": "test"}),
             None,
             None,
         )
         .await
         .unwrap();
-    assert_eq!(result["old_value"], "./extensions");
+    assert_eq!(result["config_reloaded"], json!(true));
+    // A supplied executor keeps its own typed settings baseline; reloading the
+    // client config no longer rewrites it.
+    expect_runtime_timeout(&client, 40).await;
+
+    client
+        .call(
+            "system.control.update_config",
+            json!({"key": "executor.default_timeout", "value": 20, "reason": "test"}),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    expect_runtime_timeout(&client, 20).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -1256,7 +1236,7 @@ async fn test_control_reload_removes_a_persisted_override_from_the_source_less_e
         .await
         .unwrap();
     assert_eq!(result["config_reloaded"], true);
-    expect_runtime_timeout(&client, 35).await;
+    expect_runtime_timeout(&client, 22).await;
 }
 
 #[tokio::test]

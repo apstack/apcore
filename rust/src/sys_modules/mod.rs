@@ -738,9 +738,23 @@ pub(crate) fn register_sys_modules_for_client(
     // persisted overrides update both configurations from their own baselines;
     // the caller's config is that baseline now that the executor no longer
     // retains a legacy configuration handle.
-    let mut executor_config = executor_supplied
-        .then(|| executor.sys_config.as_deref().cloned())
-        .flatten();
+    // A supplied executor keeps its own typed settings baseline. Snapshot the
+    // settings the executor already compiled instead of retaining a legacy
+    // Config handle on the executor itself.
+    let mut executor_config: Option<Config> = if executor_supplied {
+        let settings = executor.settings();
+        let mut cfg = Config::default();
+        cfg.set("executor.default_timeout", json!(settings.default_timeout));
+        cfg.set("executor.global_timeout", json!(settings.global_timeout));
+        cfg.set("executor.max_call_depth", json!(settings.max_call_depth));
+        cfg.set(
+            "executor.max_module_repeat",
+            json!(settings.max_module_repeat),
+        );
+        Some(cfg)
+    } else {
+        None
+    };
     // Explicit option wins; otherwise fall back to the
     // `sys_modules.control.overrides_path` CONFIG key, as apcore-python does
     // (registration.py:382). Reading `SysModulesOptions` alone meant a project
@@ -1025,9 +1039,7 @@ pub(crate) fn register_sys_modules_for_client(
                         .registered()
                         .with_control_config(
                             control_config,
-                            executor_supplied
-                                .then(|| executor.sys_config.clone())
-                                .flatten(),
+                            None,
                             resolved_overrides_path.clone(),
                             overrides_store.clone(),
                         )
