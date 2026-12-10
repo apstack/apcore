@@ -521,6 +521,20 @@ impl GovernanceProjection {
         self.keys.contains_key(key)
     }
 
+    /// Projection as a JSON object whose keys are the argument names.
+    ///
+    /// Values are deliberately `null`: the projection contract exposes the
+    /// key set, never the caller's values.
+    #[must_use]
+    pub fn to_value(&self) -> serde_json::Value {
+        serde_json::Value::Object(
+            self.keys
+                .keys()
+                .map(|key| (key.clone(), serde_json::Value::Null))
+                .collect(),
+        )
+    }
+
     /// The projected key set, in ascending lexicographic order.
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.keys.keys().map(String::as_str)

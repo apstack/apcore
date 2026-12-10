@@ -13,6 +13,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod acl;
 pub mod acl_handlers;
+pub mod acl_provider;
 pub mod approval;
 pub mod artifacts;
 pub mod async_task;

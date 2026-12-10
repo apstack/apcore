@@ -419,7 +419,9 @@ impl Step for BuiltinACLCheck {
 
     async fn execute(&self, ctx: &mut PipelineContext) -> Result<StepResult, ModuleError> {
         ctx.require_scope_binding(false)?;
-        if let Some(acl) = ctx.acl.clone() {
+        let provider = ctx.acl_provider.clone();
+        let acl = ctx.acl.clone();
+        if provider.is_some() || acl.is_some() {
             let caller_id = ctx.context.caller_id.clone();
             // The structured accessor (PROTOCOL_SPEC §6.8.1), never the boolean:
             // Step 4 now produces TWO results (§6.1.6) and `check()` folds them
@@ -437,14 +439,30 @@ impl Step for BuiltinACLCheck {
             // enforces. Mirrors apcore-python (builtin_steps.py) and
             // apcore-typescript (builtin-steps.ts), which both prefer the async
             // accessor when the ACL exposes one.
-            let decision = acl
-                .async_check_access(
+            let projection = ctx
+                .governance_projection
+                .as_ref()
+                .map(|projection| projection.to_value());
+            let decision = if let Some(provider) = provider.as_ref() {
+                provider.check_access(
                     caller_id.as_deref(),
                     &ctx.module_id,
                     Some(&ctx.context),
-                    ctx.governance_projection.as_ref(),
+                    projection.as_ref(),
                 )
-                .await;
+            } else if let Some(acl) = acl.as_ref() {
+                let core_projection = projection
+                    .as_ref()
+                    .map(crate::acl::GovernanceProjection::from_arguments);
+                acl.check_access(
+                    caller_id.as_deref(),
+                    &ctx.module_id,
+                    Some(&ctx.context),
+                    core_projection.as_ref(),
+                )
+            } else {
+                unreachable!("checked above")
+            };
             // Carried to Step 5 and to `Executor::validate`'s preflight, which
             // union it with the module annotation and the policy (§6.9 rows
             // 3-6). Recorded even on a denial, where it is always false.

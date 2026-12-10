@@ -545,6 +545,14 @@ impl Executor {
                 return None;
             }
         }
+        if let Some(provider) = &self.acl_provider {
+            let prospective = parent.child(module_id);
+            return provider.evaluate_visibility(
+                prospective.caller_id.as_deref(),
+                module_id,
+                Some(&prospective),
+            );
+        }
         if let Some(acl) = &self.acl {
             let prospective = parent.child(module_id);
             return acl.evaluate_visibility(

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::acl::ACL;
+use crate::acl_provider::AclProvider;
 use crate::approval::ApprovalHandler;
 use crate::config::Config;
 use crate::context::Context;
@@ -366,7 +366,9 @@ pub struct PipelineContext {
     /// the capture point already applied.
     pub redaction: Option<Arc<RedactionConfig>>,
     /// Access control list, if configured.
-    pub acl: Option<Arc<ACL>>,
+    pub acl: Option<Arc<crate::acl::ACL>>,
+    /// Provider-backed ACL (Kit rule engine) when the host installed one.
+    pub acl_provider: Option<Arc<dyn AclProvider>>,
     /// Approval handler, if configured.
     pub approval_handler: Option<Arc<dyn ApprovalHandler>>,
     /// Execution-time governance policy for the approval gate (apcore#76 RFC pilot).
@@ -481,6 +483,7 @@ impl PipelineContext {
             config: None,
             redaction: None,
             acl: None,
+            acl_provider: None,
             approval_handler: None,
             policy: None,
             event_emitter: None,

@@ -13,6 +13,7 @@ use futures_util::StreamExt;
 use serde_json::Value;
 
 use crate::acl::ACL;
+use crate::acl_provider::AclProvider;
 use crate::approval::ApprovalHandler;
 use crate::builtin_steps::{
     build_internal_strategy, build_minimal_strategy, build_performance_strategy,
@@ -853,6 +854,8 @@ pub struct Executor {
     pub config: Arc<Config>,
     runtime_config: parking_lot::RwLock<Option<Arc<RuntimeConfig>>>,
     pub acl: Option<Arc<ACL>>,
+    /// Concrete ACL provider installed by a Kit rule engine.
+    pub acl_provider: Option<Arc<dyn AclProvider>>,
     pub(crate) acl_load_error: Option<ModuleError>,
     pub(crate) pipeline_load_error: Option<ModuleError>,
     pub approval_handler: Option<Arc<dyn ApprovalHandler>>,
@@ -987,6 +990,14 @@ impl Executor {
     /// Builds a standard execution strategy — all calls go through PipelineEngine.
     /// Accepts either an owned `Registry`/`Config` (convenient for tests) or a
     /// pre-shared `Arc<Registry>`/`Arc<Config>` (required for runtime wiring).
+    /// Create an executor with default in-memory settings.
+    ///
+    /// Pure-memory hosts that do not load a configuration bus use this entry
+    /// point; the 0.35 slim Core keeps no file or environment configuration.
+    pub fn new_default(registry: impl Into<Arc<Registry>>) -> Self {
+        Self::new(registry, Config::default())
+    }
+
     pub fn new(registry: impl Into<Arc<Registry>>, config: impl Into<Arc<Config>>) -> Self {
         let toggle_state = crate::sys_modules::global_toggle_state_arc();
         let config = config.into();
@@ -998,6 +1009,7 @@ impl Executor {
             config,
             runtime_config: parking_lot::RwLock::new(None),
             acl: None,
+            acl_provider: None,
             acl_load_error: None,
             pipeline_load_error,
             approval_handler: None,
@@ -1020,6 +1032,18 @@ impl Executor {
     ///
     /// Built-in preset names: `"standard"`, `"internal"`, `"testing"`,
     /// `"performance"`, `"minimal"`.
+    /// Strategy-by-name constructor with default in-memory settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the named strategy is unknown.
+    pub fn with_strategy_name_default(
+        registry: impl Into<Arc<Registry>>,
+        name: &str,
+    ) -> Result<Self, ModuleError> {
+        Self::with_strategy_name(registry, Config::default(), name)
+    }
+
     pub fn with_strategy_name(
         registry: impl Into<Arc<Registry>>,
         config: impl Into<Arc<Config>>,
@@ -1031,6 +1055,7 @@ impl Executor {
             config: config.into(),
             runtime_config: parking_lot::RwLock::new(None),
             acl: None,
+            acl_provider: None,
             acl_load_error: None,
             pipeline_load_error: None,
             approval_handler: None,
@@ -1050,6 +1075,15 @@ impl Executor {
     }
 
     /// Create a new executor with a custom execution strategy.
+    /// Strategy constructor with default in-memory settings.
+    #[must_use]
+    pub fn with_strategy_default(
+        registry: impl Into<Arc<Registry>>,
+        strategy: ExecutionStrategy,
+    ) -> Self {
+        Self::with_strategy(registry, Config::default(), strategy)
+    }
+
     pub fn with_strategy(
         registry: impl Into<Arc<Registry>>,
         config: impl Into<Arc<Config>>,
@@ -1060,6 +1094,7 @@ impl Executor {
             config: config.into(),
             runtime_config: parking_lot::RwLock::new(None),
             acl: None,
+            acl_provider: None,
             acl_load_error: None,
             pipeline_load_error: None,
             approval_handler: None,
@@ -1090,6 +1125,7 @@ impl Executor {
             config: Arc::new(Config::in_memory()),
             runtime_config: parking_lot::RwLock::new(None),
             acl: None,
+            acl_provider: None,
             acl_load_error: None,
             pipeline_load_error: None,
             approval_handler: None,
@@ -1158,7 +1194,8 @@ impl Executor {
             registry: registry.into(),
             config,
             runtime_config: parking_lot::RwLock::new(None),
-            acl: acl.map(Arc::new),
+            acl: acl.as_ref().map(|acl| Arc::new(acl.clone())),
+            acl_provider: acl.map(|acl| Arc::new(acl) as Arc<dyn AclProvider>),
             acl_load_error: None,
             pipeline_load_error,
             approval_handler: approval_handler.map(|h| Arc::from(h) as Arc<dyn ApprovalHandler>),
@@ -1267,7 +1304,14 @@ impl Executor {
     /// retains its registrations (D-78), so it wires a clone rather than the
     /// only copy.
     pub fn set_acl_shared(&mut self, acl: Arc<ACL>) {
-        self.acl = Some(acl);
+        self.acl = Some(Arc::clone(&acl));
+        self.acl_provider = Some(acl);
+        self.acl_load_error = None;
+    }
+
+    /// Install any ACL provider (Kit rule engines implement this contract).
+    pub fn set_acl_provider(&mut self, acl: Arc<dyn AclProvider>) {
+        self.acl_provider = Some(acl);
         self.acl_load_error = None;
     }
 
@@ -1295,7 +1339,7 @@ impl Executor {
             .as_ref()
             .and_then(crate::Identity::scopes)
             .is_some()
-            && (self.acl.is_none()
+            && (self.acl.is_none() && self.acl_provider.is_none()
                 || !crate::pipeline_config::builtin_scope_gate_applies(strategy, module_id))
         {
             return Err(ModuleError::acl_denied(
@@ -1890,11 +1934,12 @@ impl Executor {
             .iter()
             .any(|c| c.check == crate::module::ACL_CHECK_NAME && !c.passed);
         let acl_required = pipe_ctx.acl.is_some()
-            && self
-                .strategy
-                .steps()
-                .iter()
-                .any(|step| step.builtin_gate() == Some(BuiltinGate::Acl));
+            || pipe_ctx.acl_provider.is_some()
+                && self
+                    .strategy
+                    .steps()
+                    .iter()
+                    .any(|step| step.builtin_gate() == Some(BuiltinGate::Acl));
         let acl_permitted = pipe_ctx
             .acl_decision
             .as_ref()
@@ -2789,7 +2834,7 @@ impl Executor {
         // `PipelineContext`. However the strategy was supplied, the executor
         // fields ARE what the running gate enforces, so reading them here
         // cannot drift from the gate.
-        let acl_configured = self.acl.is_some();
+        let acl_configured = self.acl.is_some() || self.acl_provider.is_some();
         let approval_handler_configured = self.approval_handler.is_some();
         let policy_strict = if builtin_approval_gate_wired {
             ExecutionPolicy::effective(self.policy.as_deref()).strict
@@ -2957,6 +3002,7 @@ impl Executor {
         ctx.config = Some(snapshot.config);
         ctx.redaction = Some(snapshot.redaction);
         ctx.acl = self.acl.as_ref().map(Arc::clone);
+        ctx.acl_provider = self.acl_provider.as_ref().map(Arc::clone);
         ctx.approval_handler = self.approval_handler.as_ref().map(Arc::clone);
         ctx.policy = self.policy.as_ref().map(Arc::clone);
         ctx.policy_evaluator = self.policy_evaluator.as_ref().map(Arc::clone);
