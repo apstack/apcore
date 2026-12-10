@@ -66,6 +66,47 @@ pub fn resolve_merge_depth(config: &Config) -> usize {
         .unwrap_or(DEEP_MERGE_MAX_DEPTH)
 }
 
+/// Typed in-memory execution settings consumed by the pipeline.
+///
+/// Host layers compile YAML/environment into this value once; Core reads it at
+/// call admission and snapshots it for the lifetime of the invocation.
+#[derive(Debug, Clone)]
+pub struct ExecutorSettings {
+    pub default_timeout: u64,
+    pub global_timeout: u64,
+    pub max_call_depth: u32,
+    pub max_module_repeat: u32,
+    pub max_merge_depth: usize,
+    pub redaction: Arc<RedactionConfig>,
+}
+
+impl ExecutorSettings {
+    #[must_use]
+    pub fn from_config(config: &Config) -> Self {
+        Self {
+            default_timeout: config.executor.default_timeout,
+            global_timeout: config.executor.global_timeout,
+            max_call_depth: config.executor.max_call_depth,
+            max_module_repeat: config.executor.max_module_repeat,
+            max_merge_depth: resolve_merge_depth(config),
+            redaction: Arc::new(RedactionConfig::from_config(config)),
+        }
+    }
+}
+
+impl Default for ExecutorSettings {
+    fn default() -> Self {
+        Self {
+            default_timeout: 30_000,
+            global_timeout: 60_000,
+            max_call_depth: 32,
+            max_module_repeat: 3,
+            max_merge_depth: DEEP_MERGE_MAX_DEPTH,
+            redaction: Arc::new(RedactionConfig::default()),
+        }
+    }
+}
+
 /// Deep-merge a list of JSON Value chunks into a single accumulated Value.
 ///
 /// Retained for tests of the unchecked merge behavior. The streaming pipeline
@@ -852,6 +893,8 @@ pub struct Executor {
     pub registry: Arc<Registry>,
     /// Configuration supplied when this executor was constructed.
     pub config: Arc<Config>,
+    /// Typed execution settings (host-compiled; updated in memory).
+    settings: parking_lot::RwLock<ExecutorSettings>,
     runtime_config: parking_lot::RwLock<Option<Arc<RuntimeConfig>>>,
     pub acl: Option<Arc<ACL>>,
     /// Concrete ACL provider installed by a Kit rule engine.
@@ -1004,9 +1047,11 @@ impl Executor {
         // §5.16 requirement 6: a `pipeline:` section in the loaded config is
         // what runs. It used to be parsed, validated and then ignored.
         let (strategy, pipeline_load_error) = strategy_from_config(&config, &toggle_state);
+        let settings = ExecutorSettings::from_config(&config);
         Self {
             registry: registry.into(),
             config,
+            settings: parking_lot::RwLock::new(settings),
             runtime_config: parking_lot::RwLock::new(None),
             acl: None,
             acl_provider: None,
@@ -1050,9 +1095,12 @@ impl Executor {
         name: &str,
     ) -> Result<Self, ModuleError> {
         let strategy = resolve_strategy_by_name(name)?;
+        let config: Arc<Config> = config.into();
+        let settings = ExecutorSettings::from_config(&config);
         Ok(Self {
             registry: registry.into(),
-            config: config.into(),
+            config,
+            settings: parking_lot::RwLock::new(settings),
             runtime_config: parking_lot::RwLock::new(None),
             acl: None,
             acl_provider: None,
@@ -1089,9 +1137,12 @@ impl Executor {
         config: impl Into<Arc<Config>>,
         strategy: ExecutionStrategy,
     ) -> Self {
+        let config: Arc<Config> = config.into();
+        let settings = ExecutorSettings::from_config(&config);
         Self {
             registry: registry.into(),
-            config: config.into(),
+            config,
+            settings: parking_lot::RwLock::new(settings),
             runtime_config: parking_lot::RwLock::new(None),
             acl: None,
             acl_provider: None,
@@ -1123,6 +1174,7 @@ impl Executor {
         Self {
             registry: registry.into(),
             config: Arc::new(Config::in_memory()),
+            settings: parking_lot::RwLock::new(ExecutorSettings::default()),
             runtime_config: parking_lot::RwLock::new(None),
             acl: None,
             acl_provider: None,
@@ -1190,9 +1242,11 @@ impl Executor {
         let config = config.into();
         // §5.16 requirement 6 — see `Executor::new`.
         let (strategy, pipeline_load_error) = strategy_from_config(&config, &toggle_state);
+        let settings = ExecutorSettings::from_config(&config);
         Self {
             registry: registry.into(),
             config,
+            settings: parking_lot::RwLock::new(settings),
             runtime_config: parking_lot::RwLock::new(None),
             acl: acl.as_ref().map(|acl| Arc::new(acl.clone())),
             acl_provider: acl.map(|acl| Arc::new(acl) as Arc<dyn AclProvider>),
@@ -2181,7 +2235,7 @@ impl Executor {
                 let mut context = initial_context.unwrap_or_else(Context::<Value>::anonymous);
                 context.bind_executor(self.instance_handle())?;
                 let redaction = self.active_redaction().await;
-                let merge_depth = resolve_merge_depth(&self.config);
+                let merge_depth = self.settings().max_merge_depth;
                 let mut stream = crate::governed::run_governed_stream(
                     &self.registry,
                     governed,
@@ -2692,11 +2746,14 @@ impl Executor {
         module_id: &str,
         pipe_ctx: PipelineContext,
     ) -> StreamSetup {
-        let config = pipe_ctx.config.as_deref().unwrap_or(self.config.as_ref());
+        // Settings are snapshotted on the pipeline context at admission.
         StreamSetup {
             module,
             module_id: module_id.to_string(),
-            merge_depth: resolve_merge_depth(config),
+            merge_depth: pipe_ctx.settings.as_ref().map_or_else(
+                || self.settings().max_merge_depth,
+                |settings| settings.max_merge_depth,
+            ),
             pipe_ctx,
         }
     }
@@ -2973,6 +3030,80 @@ impl Executor {
     }
 
     /// The resolved capture-point redaction rules, built on first use.
+    /// Snapshot of the typed execution settings for one invocation.
+    #[must_use]
+    pub fn settings(&self) -> Arc<ExecutorSettings> {
+        Arc::new(self.settings.read().clone())
+    }
+
+    /// Apply an in-memory settings update.
+    ///
+    /// Unknown paths are ignored so host layers can share one update entry
+    /// point for both execution settings and their own namespaces.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error when a known key has an invalid value.
+    pub fn update_setting(&self, path: &str, value: &Value) -> Result<(), ModuleError> {
+        {
+            let mut settings = self.settings.write();
+            match path {
+                "executor.default_timeout" => {
+                    settings.default_timeout = value.as_u64().ok_or_else(|| {
+                        ModuleError::new(
+                            ErrorCode::ConfigInvalid,
+                            "executor.default_timeout must be an integer",
+                        )
+                    })?;
+                }
+                "executor.global_timeout" => {
+                    settings.global_timeout = value.as_u64().ok_or_else(|| {
+                        ModuleError::new(
+                            ErrorCode::ConfigInvalid,
+                            "executor.global_timeout must be an integer",
+                        )
+                    })?;
+                }
+                "executor.max_call_depth" => {
+                    settings.max_call_depth = value
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .ok_or_else(|| {
+                            ModuleError::new(
+                                ErrorCode::ConfigInvalid,
+                                "executor.max_call_depth must be a non-negative integer",
+                            )
+                        })?;
+                }
+                "executor.max_module_repeat" => {
+                    settings.max_module_repeat = value
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .ok_or_else(|| {
+                            ModuleError::new(
+                                ErrorCode::ConfigInvalid,
+                                "executor.max_module_repeat must be a non-negative integer",
+                            )
+                        })?;
+                }
+                "stream.max_merge_depth" => {
+                    settings.max_merge_depth = value
+                        .as_u64()
+                        .and_then(|v| usize::try_from(v).ok())
+                        .filter(|v| *v >= 1)
+                        .ok_or_else(|| {
+                            ModuleError::new(
+                                ErrorCode::ConfigInvalid,
+                                "stream.max_merge_depth must be a positive integer",
+                            )
+                        })?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn redaction(&self) -> &Arc<RedactionConfig> {
         self.redaction
             .get_or_init(|| Arc::new(RedactionConfig::from_config(&self.config)))
@@ -3003,6 +3134,7 @@ impl Executor {
         ctx.redaction = Some(snapshot.redaction);
         ctx.acl = self.acl.as_ref().map(Arc::clone);
         ctx.acl_provider = self.acl_provider.as_ref().map(Arc::clone);
+        ctx.settings = Some(self.settings());
         ctx.approval_handler = self.approval_handler.as_ref().map(Arc::clone);
         ctx.policy = self.policy.as_ref().map(Arc::clone);
         ctx.policy_evaluator = self.policy_evaluator.as_ref().map(Arc::clone);
@@ -4038,5 +4170,35 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::ApprovalDenied);
         assert_eq!(error.details["result"]["status"], "rejected");
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn update_setting_changes_the_next_invocation_snapshot() {
+        let executor = Executor::new_default(Arc::new(Registry::new()));
+        executor
+            .update_setting("executor.default_timeout", &serde_json::json!(42))
+            .expect("valid timeout");
+        executor
+            .update_setting("stream.max_merge_depth", &serde_json::json!(4))
+            .expect("valid merge depth");
+        let snapshot = executor.settings();
+        assert_eq!(snapshot.default_timeout, 42);
+        assert_eq!(snapshot.max_merge_depth, 4);
+    }
+
+    #[test]
+    fn update_setting_rejects_invalid_values() {
+        let executor = Executor::new_default(Arc::new(Registry::new()));
+        assert!(executor
+            .update_setting("stream.max_merge_depth", &serde_json::json!(0))
+            .is_err());
+        assert!(executor
+            .update_setting("executor.max_call_depth", &serde_json::json!("deep"))
+            .is_err());
     }
 }

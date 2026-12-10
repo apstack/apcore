@@ -367,6 +367,8 @@ pub struct PipelineContext {
     pub redaction: Option<Arc<RedactionConfig>>,
     /// Access control list, if configured.
     pub acl: Option<Arc<crate::acl::ACL>>,
+    /// Typed execution settings snapshotted for this invocation.
+    pub settings: Option<Arc<crate::executor::ExecutorSettings>>,
     /// Provider-backed ACL (Kit rule engine) when the host installed one.
     pub acl_provider: Option<Arc<dyn AclProvider>>,
     /// Approval handler, if configured.
@@ -484,6 +486,7 @@ impl PipelineContext {
             redaction: None,
             acl: None,
             acl_provider: None,
+            settings: None,
             approval_handler: None,
             policy: None,
             event_emitter: None,

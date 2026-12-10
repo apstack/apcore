@@ -236,8 +236,16 @@ impl Step for BuiltinContextCreation {
         // since UNIX_EPOCH (see builtin_steps.rs:500-507). We store the same
         // unit here so set+read are consistent.
         if ctx.context.global_deadline.is_none() {
-            if let Some(config) = ctx.config.as_ref() {
-                let global_timeout_ms = config.executor.global_timeout;
+            let global_timeout_ms = ctx
+                .settings
+                .as_ref()
+                .map(|settings| settings.global_timeout)
+                .or_else(|| {
+                    ctx.config
+                        .as_ref()
+                        .map(|config| config.executor.global_timeout)
+                });
+            if let Some(global_timeout_ms) = global_timeout_ms {
                 if global_timeout_ms > 0 {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -282,10 +290,26 @@ impl Step for BuiltinCallChainGuard {
     }
 
     async fn execute(&self, ctx: &mut PipelineContext) -> Result<StepResult, ModuleError> {
-        let config = ctx
-            .config
+        let max_call_depth = ctx
+            .settings
             .as_ref()
-            .ok_or_else(|| missing_pipeline_input("config"))?;
+            .map(|settings| settings.max_call_depth)
+            .or_else(|| {
+                ctx.config
+                    .as_ref()
+                    .map(|config| config.executor.max_call_depth)
+            })
+            .ok_or_else(|| missing_pipeline_input("settings"))?;
+        let max_module_repeat = ctx
+            .settings
+            .as_ref()
+            .map(|settings| settings.max_module_repeat)
+            .or_else(|| {
+                ctx.config
+                    .as_ref()
+                    .map(|config| config.executor.max_module_repeat)
+            })
+            .ok_or_else(|| missing_pipeline_input("settings"))?;
         // Cancellation check before any expensive validation/middleware work
         // (D-21 — `Cancel Token Mid-Pipeline Check`, point 1). The pipeline
         // MUST observe `cancel_token` at the call-chain guard so a caller
@@ -305,8 +329,8 @@ impl Step for BuiltinCallChainGuard {
         crate::utils::guard_call_chain_with_repeat(
             &ctx.context,
             &ctx.module_id,
-            config.executor.max_call_depth as usize,
-            config.executor.max_module_repeat as usize,
+            max_call_depth as usize,
+            max_module_repeat as usize,
         )?;
         if !ctx.dry_run && ctx.budget_reservation.is_none() {
             if let Some(budget) = ctx.call_budget.as_ref() {
@@ -1275,10 +1299,16 @@ impl Step for BuiltinExecute {
             }
             started_budget = active_budget;
         }
-        let config = ctx
-            .config
+        let default_timeout = ctx
+            .settings
             .as_ref()
-            .ok_or_else(|| missing_pipeline_input("config"))?;
+            .map(|settings| settings.default_timeout)
+            .or_else(|| {
+                ctx.config
+                    .as_ref()
+                    .map(|config| config.executor.default_timeout)
+            })
+            .ok_or_else(|| missing_pipeline_input("settings"))?;
 
         // Compute effective timeout — start from per-module override
         // (`annotations.extra["resources"]["timeout"]`, in milliseconds; spec
@@ -1289,7 +1319,7 @@ impl Step for BuiltinExecute {
             ctx.declared_module_annotations().as_ref(),
             &ctx.module_id,
             ctx.context.global_deadline,
-            config.executor.default_timeout,
+            default_timeout,
         ) {
             Ok(timeout) => timeout,
             Err(error) => {
