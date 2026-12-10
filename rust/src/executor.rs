@@ -960,11 +960,14 @@ impl RuntimeConfig {
 #[derive(Debug)]
 pub struct Executor {
     pub registry: Arc<Registry>,
-    /// Configuration supplied when this executor was constructed.
-    pub config: Arc<Config>,
     /// Typed execution settings (host-compiled; updated in memory).
     settings: Arc<parking_lot::RwLock<ExecutorSettings>>,
     runtime_config: parking_lot::RwLock<Option<Arc<RuntimeConfig>>>,
+    /// Legacy Core sys-module baseline, kept only while `sys_modules` is a
+    /// Core feature. Execution never reads it; hosts remove the feature and
+    /// this field with the Phase 3 deletion.
+    #[cfg(feature = "sys-modules")]
+    pub(crate) sys_config: Option<Arc<Config>>,
     pub acl: Option<Arc<ACL>>,
     /// Concrete ACL provider installed by a Kit rule engine.
     pub acl_provider: Option<Arc<dyn AclProvider>>,
@@ -984,14 +987,6 @@ pub struct Executor {
     /// governance warnings (apcore#76). Executor-owned so dedup persists across
     /// calls; threaded into each `PipelineContext` by `inject_resources`.
     governance_warned: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
-    /// The `obs.redaction.*` rules the capture point applies, built ONCE from
-    /// `config` (PROTOCOL_SPEC §10.6.1 requirement 5, aiperceivable/apcore#120).
-    ///
-    /// Lazy rather than eager so an `Executor` constructed and never used pays
-    /// nothing, and so a `Config` mutated between construction and first call
-    /// is still read — `Config::set` is public and callers do use it.
-    #[allow(dead_code)]
-    redaction: std::sync::OnceLock<Arc<RedactionConfig>>,
     pub middleware_manager: Arc<MiddlewareManager>,
     /// Execution strategy — all calls go through PipelineEngine.
     strategy: ExecutionStrategy,
@@ -1120,9 +1115,10 @@ impl Executor {
         let settings = ExecutorSettings::from_config(&config);
         Self {
             registry: registry.into(),
-            config,
             settings: Arc::new(parking_lot::RwLock::new(settings)),
             runtime_config: parking_lot::RwLock::new(None),
+            #[cfg(feature = "sys-modules")]
+            sys_config: Some(Arc::clone(&config)),
             acl: None,
             acl_provider: None,
             acl_load_error: None,
@@ -1133,7 +1129,6 @@ impl Executor {
             capability_discovery: crate::capability::DiscoveryState::default(),
             event_emitter: None,
             governance_warned: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
-            redaction: std::sync::OnceLock::new(),
             middleware_manager: Arc::new(MiddlewareManager::new()),
             strategy,
             instance_handle: Arc::new(ExecutorHandle::default()),
@@ -1169,9 +1164,10 @@ impl Executor {
         let settings = ExecutorSettings::from_config(&config);
         Ok(Self {
             registry: registry.into(),
-            config,
             settings: Arc::new(parking_lot::RwLock::new(settings)),
             runtime_config: parking_lot::RwLock::new(None),
+            #[cfg(feature = "sys-modules")]
+            sys_config: Some(Arc::clone(&config)),
             acl: None,
             acl_provider: None,
             acl_load_error: None,
@@ -1182,7 +1178,6 @@ impl Executor {
             capability_discovery: crate::capability::DiscoveryState::default(),
             event_emitter: None,
             governance_warned: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
-            redaction: std::sync::OnceLock::new(),
             middleware_manager: Arc::new(MiddlewareManager::new()),
             strategy,
             instance_handle: Arc::new(ExecutorHandle::default()),
@@ -1211,9 +1206,10 @@ impl Executor {
         let settings = ExecutorSettings::from_config(&config);
         Self {
             registry: registry.into(),
-            config,
             settings: Arc::new(parking_lot::RwLock::new(settings)),
             runtime_config: parking_lot::RwLock::new(None),
+            #[cfg(feature = "sys-modules")]
+            sys_config: Some(Arc::clone(&config)),
             acl: None,
             acl_provider: None,
             acl_load_error: None,
@@ -1224,7 +1220,6 @@ impl Executor {
             capability_discovery: crate::capability::DiscoveryState::default(),
             event_emitter: None,
             governance_warned: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
-            redaction: std::sync::OnceLock::new(),
             middleware_manager: Arc::new(MiddlewareManager::new()),
             strategy,
             instance_handle: Arc::new(ExecutorHandle::default()),
@@ -1243,9 +1238,10 @@ impl Executor {
     ) -> Self {
         Self {
             registry: registry.into(),
-            config: Arc::new(Config::in_memory()),
             settings: Arc::new(parking_lot::RwLock::new(ExecutorSettings::default())),
             runtime_config: parking_lot::RwLock::new(None),
+            #[cfg(feature = "sys-modules")]
+            sys_config: None,
             acl: None,
             acl_provider: None,
             acl_load_error: None,
@@ -1256,7 +1252,6 @@ impl Executor {
             capability_discovery: crate::capability::DiscoveryState::default(),
             event_emitter: None,
             governance_warned: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
-            redaction: std::sync::OnceLock::new(),
             middleware_manager: Arc::new(MiddlewareManager::new()),
             strategy: ExecutionStrategy::new("governed", Vec::new())
                 .expect("empty governed strategy is valid"),
@@ -1315,9 +1310,10 @@ impl Executor {
         let settings = ExecutorSettings::from_config(&config);
         Self {
             registry: registry.into(),
-            config,
             settings: Arc::new(parking_lot::RwLock::new(settings)),
             runtime_config: parking_lot::RwLock::new(None),
+            #[cfg(feature = "sys-modules")]
+            sys_config: Some(Arc::clone(&config)),
             acl: acl.as_ref().map(|acl| Arc::new(acl.clone())),
             acl_provider: acl.map(|acl| Arc::new(acl) as Arc<dyn AclProvider>),
             acl_load_error: None,
@@ -1328,7 +1324,6 @@ impl Executor {
             capability_discovery: crate::capability::DiscoveryState::default(),
             event_emitter: None,
             governance_warned: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
-            redaction: std::sync::OnceLock::new(),
             middleware_manager: Arc::new(middleware_manager),
             strategy,
             instance_handle: Arc::new(ExecutorHandle::default()),
@@ -3141,22 +3136,6 @@ impl Executor {
     /// Shared settings handle for Core control modules.
     pub(crate) fn settings_handle(&self) -> Arc<parking_lot::RwLock<ExecutorSettings>> {
         Arc::clone(&self.settings)
-    }
-
-    #[allow(dead_code)]
-    fn redaction(&self) -> &Arc<RedactionConfig> {
-        self.redaction
-            .get_or_init(|| Arc::new(RedactionConfig::from_config(&self.config)))
-    }
-
-    #[allow(dead_code)]
-    async fn active_redaction(&self) -> Arc<RedactionConfig> {
-        let runtime_config = self.runtime_config.read().clone();
-        if let Some(runtime_config) = runtime_config {
-            runtime_config.snapshot().await.redaction
-        } else {
-            Arc::clone(self.redaction())
-        }
     }
 
     /// Capture one configuration snapshot for the pipeline, including its redaction rules.

@@ -735,8 +735,12 @@ pub(crate) fn register_sys_modules_for_client(
     // --- §1.1: load overrides into a mutable Config clone, then share it ---
     let mut effective_config = config.clone();
     // A supplied executor has its own defaults. Explicit control writes and
-    // persisted overrides update both configurations from their own baselines.
-    let mut executor_config = executor_supplied.then(|| executor.config.as_ref().clone());
+    // persisted overrides update both configurations from their own baselines;
+    // the caller's config is that baseline now that the executor no longer
+    // retains a legacy configuration handle.
+    let mut executor_config = executor_supplied
+        .then(|| executor.sys_config.as_deref().cloned())
+        .flatten();
     // Explicit option wins; otherwise fall back to the
     // `sys_modules.control.overrides_path` CONFIG key, as apcore-python does
     // (registration.py:382). Reading `SysModulesOptions` alone meant a project
@@ -1021,7 +1025,9 @@ pub(crate) fn register_sys_modules_for_client(
                         .registered()
                         .with_control_config(
                             control_config,
-                            executor_supplied.then(|| Arc::clone(&executor.config)),
+                            executor_supplied
+                                .then(|| executor.sys_config.clone())
+                                .flatten(),
                             resolved_overrides_path.clone(),
                             overrides_store.clone(),
                         )
