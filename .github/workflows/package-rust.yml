@@ -47,14 +47,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: 1.86.0
-      - name: Package Core against the published macro dependency
+      - name: Package Core and verify the macro dependency
         shell: bash
+        env:
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
         run: |
-          # Package only Core so Cargo locks to the published macro archive.
-          # Packaging its workspace copy would lock to a new, unpublished checksum.
           rustup toolchain install 1.100.0 --profile minimal
-          cargo +1.100.0 package --locked --all-features -p apcore
+          if [[ -n "$RELEASE_COMMIT" ]]; then
+            # Releases lock Core against the published macro archive.
+            cargo +1.100.0 package --locked --all-features -p apcore
+          else
+            # Cargo can package both members before either is published.
+            # Verify the extracted archives in the downstream build below.
+            cargo +1.100.0 package --locked --all-features --workspace --no-verify
+          fi
           python3 - <<'PYTHON'
+          from hashlib import sha256
+          from os import environ
           from pathlib import Path
           import tarfile
           import tomllib
@@ -98,6 +107,11 @@ jobs:
           macro, = (package for package in lock["package"] if package["name"] == "apcore-macros")
           assert macro["source"] == "registry+https://github.com/rust-lang/crates.io-index"
           assert len(macro["checksum"]) == 64
+          workspace_macro = tomllib.loads(Path("apcore-macros/Cargo.toml").read_text())["package"]["version"]
+          assert macro["version"] == workspace_macro
+          if not environ.get("RELEASE_COMMIT"):
+              archive = Path("target/package") / f"apcore-macros-{workspace_macro}.crate"
+              assert sha256(archive.read_bytes()).hexdigest() == macro["checksum"]
           PYTHON
       - name: Run downstream examples against the packaged crate
         shell: bash
@@ -105,10 +119,22 @@ jobs:
           CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
         run: |
           sdk=( "$PWD"/target/package/apcore-[0-9]*.crate )
+          shopt -s nullglob
+          macros=( "$PWD"/target/package/apcore-macros-[0-9]*.crate )
           temporary=$(mktemp -d)
           cd "$temporary"
           mkdir sdk
           tar -xzf "${sdk[0]}" --strip-components=1 -C sdk
+          if (( ${#macros[@]} )); then
+            [[ ${#macros[@]} == 1 ]]
+            mkdir -p macro .cargo
+            tar -xzf "${macros[0]}" --strip-components=1 -C macro
+            cat > .cargo/config.toml <<'EOF'
+          [patch.crates-io]
+          apcore-macros = { path = "macro" }
+          EOF
+            cargo +1.100.0 tree --manifest-path sdk/Cargo.toml --features macros --edges normal
+          fi
           cargo +1.100.0 tree --manifest-path sdk/Cargo.toml --locked --features macros --edges normal
           python3 "$GITHUB_WORKSPACE/apcore-kit-source/scripts/stage-rust-release.py" "$temporary/kit"
           cp sdk/Cargo.lock Cargo.lock
@@ -168,4 +194,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ steps.archive.outputs.name }}
-          path: rust/target/package/apcore-[0-9]*.crate
+          path: |
+            rust/target/package/apcore-[0-9]*.crate
+            rust/target/package/apcore-macros-[0-9]*.crate

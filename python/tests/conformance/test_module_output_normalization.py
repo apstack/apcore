@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from pydantic import AliasChoices, BaseModel, Field, field_serializer
 
-from apcore import Context, Executor, Registry
+from apcore import AllowAllAuthorizer, Context, Executor, NoopAuditSink, Registry
 from apcore.decorator import FunctionModule
 from apcore.errors import ModuleExecuteError
 from apcore.middleware import Middleware
@@ -89,7 +89,7 @@ async def test_typed_module_outputs(case: dict[str, Any], kind: str) -> None:
     }
     registry.register(module_id, variant[kind])
     recorder = _Recorder()
-    executor = Executor(registry=registry, middlewares=[recorder])
+    executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry, middlewares=[recorder])
 
     result = await executor.call_async(module_id, {})
     assert_json_output(result, case["expected"]["output"])
@@ -153,7 +153,7 @@ async def test_typed_outputs_use_the_published_names_with_distinct_serialization
     registry = Registry()
     registry.register("test.typed_aliases", AliasedModule())
     registry.register("test.wrapped_aliases", FunctionModule(wrapped, "test.wrapped_aliases"))
-    executor = Executor(registry=registry)
+    executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
     for module_id in ("test.typed_aliases", "test.wrapped_aliases"):
         definition = registry.get_definition(module_id)
         assert definition is not None
@@ -165,7 +165,7 @@ async def test_typed_outputs_use_the_published_names_with_distinct_serialization
 
 
 @pytest.mark.asyncio
-async def test_execute_rejects_non_map_results_even_without_output_validation() -> None:
+async def test_execute_rejects_non_map_results_before_output_validation() -> None:
     class ScalarModule(_NativeModule):
         def execute(self, inputs: dict[str, Any], context: Context) -> Any:
             return ["not an object"]
@@ -174,7 +174,7 @@ async def test_execute_rejects_non_map_results_even_without_output_validation() 
     registry = Registry()
     output = _Output(item=_Item(id="alpha"), updated_at=datetime.fromisoformat("2026-11-24T12:00:00Z"))
     registry.register(module_id, ScalarModule(output))
-    executor = Executor(registry=registry, strategy="minimal")
+    executor = Executor(registry=registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
 
     with pytest.raises(ModuleExecuteError, match="Return value must be Map"):
         await executor.call_async(module_id, {})

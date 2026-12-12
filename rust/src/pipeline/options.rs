@@ -1,9 +1,8 @@
 //! Typed, in-memory overrides for pipeline step metadata.
 
-use crate::builtin_steps::{BuiltinContextCreation, BuiltinExecute};
 use crate::errors::ModuleError;
 
-use super::{ExecutionStrategy, Step};
+use super::Step;
 
 /// Optional overrides applied to a pipeline step. Omitted values retain the
 /// step's defaults. The step's implementation and capability contract stay intact.
@@ -47,48 +46,6 @@ struct ConfiguredStep {
     ignore_errors: bool,
     pure: bool,
     timeout_ms: u64,
-}
-
-pub(crate) fn builtin_context_creation_applies(step: &dyn Step, module_id: &str) -> bool {
-    // The outermost overlay supplies the engine's matcher. Inspect wrapped
-    // steps only for their implementation identity.
-    builtin_step_applies::<BuiltinContextCreation>(step, module_id)
-}
-
-pub(crate) fn builtin_budget_steps_apply(strategy: &ExecutionStrategy, module_id: &str) -> bool {
-    let mut guard_ready = false;
-    for step in strategy.steps().iter().map(Box::as_ref) {
-        if !step_applies(step, module_id) {
-            continue;
-        }
-        if step.name() == "execute" {
-            return guard_ready && is_builtin_step::<BuiltinExecute>(step) && !step.ignore_errors();
-        }
-        if is_builtin_step::<crate::BuiltinCallChainGuard>(step) {
-            guard_ready = !step.ignore_errors();
-        }
-    }
-    false
-}
-
-fn builtin_step_applies<T: Step>(step: &dyn Step, module_id: &str) -> bool {
-    step_applies(step, module_id) && is_builtin_step::<T>(step)
-}
-
-fn step_applies(step: &dyn Step, module_id: &str) -> bool {
-    step.match_modules().is_none_or(|patterns| {
-        patterns
-            .iter()
-            .any(|pattern| crate::utils::helpers::match_pattern(pattern, module_id))
-    })
-}
-
-fn is_builtin_step<T: Step>(step: &dyn Step) -> bool {
-    let implementation = step as &dyn std::any::Any;
-    implementation.downcast_ref::<ConfiguredStep>().map_or_else(
-        || implementation.is::<T>(),
-        |configured| is_builtin_step::<T>(configured.inner.as_ref()),
-    )
 }
 
 #[async_trait::async_trait]

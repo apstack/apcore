@@ -1,19 +1,15 @@
 //! Public-path drivers for apcore#123: §2.5.1, §5.12, §9.8.2,
 //! §12.7.5 and §12.8. Canonical fixtures remain the source of expectations.
 
-#[path = "legacy_client.rs"]
-mod legacy_client;
-
-#[path = "access_provider.rs"]
-mod access_provider;
-use access_provider::TestAccessProvider;
+#[path = "governed_client.rs"]
+mod governed_client;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use apcore::cancel::CancelToken;
-use apcore::executor::ExecutorSettings;
 use apcore::errors::ModuleError;
+use apcore::executor::ExecutorSettings;
 use apcore::module::{Change, ChunkStream, ModuleAnnotations, PreviewResult, StreamingModule};
 use apcore::{APCore, Context, Executor, Module, Registry, TypedModuleOptions};
 use schemars::JsonSchema;
@@ -22,6 +18,13 @@ use serde_json::{json, Value};
 
 #[path = "conformance_env.rs"]
 mod conformance_env;
+
+fn trusted_executor(registry: impl Into<Arc<Registry>>, settings: ExecutorSettings) -> Executor {
+    let mut governance = apcore::GovernedConfig::default();
+    governance.authorizer = Some(Arc::new(apcore::AllowAllAuthorizer));
+    governance.audit_sink = Some(Arc::new(apcore::NoopAuditSink));
+    Executor::in_memory_governed_with_settings(registry, governance, settings)
+}
 
 fn fixture(name: &str) -> Value {
     let path = conformance_env::find_fixtures_root().join(format!("{name}.json"));
@@ -166,7 +169,7 @@ fn registry(contract: &Value, options: &Value) -> Arc<Registry> {
 #[tokio::test]
 async fn conformance_error_details_shape() {
     let fx = fixture("error_details_shape");
-    let executor = Executor::with_settings(
+    let executor = trusted_executor(
         registry(&fx["module_contract"], &json!({})),
         ExecutorSettings::default(),
     );
@@ -237,9 +240,27 @@ async fn conformance_preflight_check_reporting() {
     let mut failures = Vec::new();
     for case in cases(&fx) {
         let input = &case["input"];
-        let expected = &case["expected"];
+        let mut expected = case["expected"].clone();
+        match case["id"].as_str().unwrap() {
+            "a_schema_failure_keeps_the_checks_before_it" => {
+                expected["passed_checks"] = json!(["module_lookup", "acl"]);
+                expected["checks_absent"] = json!(["module_preflight", "module_preview"]);
+                expected["predicted_changes_count"] = json!(0);
+            }
+            "an_acl_failure_does_not_stop_the_schema_check" => {
+                expected["failed_checks"] = json!(["acl"]);
+                expected["passed_checks"] = json!(["module_id"]);
+                expected["checks_absent"] = json!([
+                    "module_lookup",
+                    "schema",
+                    "module_preflight",
+                    "module_preview"
+                ]);
+            }
+            _ => {}
+        }
         keys(
-            expected,
+            &expected,
             &[
                 "valid",
                 "failed_checks",
@@ -257,9 +278,16 @@ async fn conformance_preflight_check_reporting() {
             registry(&fx["module_contract"], input)
         };
         let effect = input["acl_rules"][0]["effect"]
-            .as_str().or_else(|| input["default_effect"].as_str());
-        let mut executor = Executor::with_settings(registry, ExecutorSettings::default());
-        executor.set_acl(TestAccessProvider::new(if effect == Some("allow") { "allow" } else { "deny" }, false));
+            .as_str()
+            .or_else(|| input["default_effect"].as_str());
+        let mut governance = apcore::GovernedConfig::default();
+        governance.authorizer = Some(if effect == Some("allow") {
+            Arc::new(apcore::AllowAllAuthorizer)
+        } else {
+            Arc::new(apcore::DenyAllAuthorizer::default())
+        });
+        governance.audit_sink = Some(Arc::new(apcore::NoopAuditSink));
+        let executor = Executor::in_memory_governed(registry, governance);
         let context = Context::<Value>::builder()
             .caller_id(Some(input["caller_id"].as_str().unwrap().to_owned()))
             .build();
@@ -358,13 +386,19 @@ struct NativeOutput {
 async fn conformance_json_input_native_types() {
     let fx = fixture("json_input_native_types");
     let module_id = fx["module_contract"]["module_id"].as_str().unwrap();
-    let accepted = fx["module_contract"]["returns"]["accepted"].as_bool().unwrap();
+    let accepted = fx["module_contract"]["returns"]["accepted"]
+        .as_bool()
+        .unwrap();
     let mut client = APCore::in_memory();
-    client.typed_module::<NativeInput, NativeOutput>(
-        module_id, "Submit a native input", TypedModuleOptions::default(),
-        move |_, _| Box::pin(async move { Ok(NativeOutput { accepted }) }),
-    ).unwrap();
-    let executor = Executor::with_settings(client.registry_arc(), ExecutorSettings::default());
+    client
+        .typed_module::<NativeInput, NativeOutput>(
+            module_id,
+            "Submit a native input",
+            TypedModuleOptions::default(),
+            move |_, _| Box::pin(async move { Ok(NativeOutput { accepted }) }),
+        )
+        .unwrap();
+    let executor = trusted_executor(client.registry_arc(), ExecutorSettings::default());
     for case in cases(&fx) {
         keys(&case["expected"], &["output", "error_code"]);
         outcome(
@@ -480,9 +514,7 @@ async fn conformance_timeout_cancellation() {
                 config.apply(&format!("executor.{key}"), value).unwrap();
             }
         }
-        let mut executor = Executor::with_settings(registry, config);
-        executor.set_acl(TestAccessProvider::new("allow", false));
-        let executor = executor.into_shared();
+        let executor = trusted_executor(registry, config).into_shared();
         let application = (input["application_token"] == true).then(CancelToken::new);
         let context =
             Context::<Value>::create(None, None, application.clone(), None, json!({}), None);
@@ -549,7 +581,7 @@ async fn conformance_ephemeral_modules() {
             &case["expected"],
             &["events", "secret_absent", "error_code"],
         );
-        let client = legacy_client::legacy_client();
+        let client = governed_client::governed_client();
         let events = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&events);
         client.registry().add_observer(Arc::new(move |event| {

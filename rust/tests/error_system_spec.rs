@@ -16,13 +16,14 @@
 //! `serde_json::Value` object — `None`/empty fields are omitted. The clause
 //! intents are mirrored by asserting the equivalent Rust behavior.
 
-#[path = "governed_client.rs"]
-mod governed_client;
+use crate::governed_client;
 
 use std::collections::HashMap;
 
 use apcore::errors::{ErrorCode, ErrorCodeRegistry, ModuleError};
-use apcore::{ChunkStream, Context, ErrorFormatterRegistry, Module, StreamEndReason, StreamingModule};
+use apcore::{
+    ChunkStream, Context, ErrorFormatterRegistry, Module, StreamEndReason, StreamingModule,
+};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 
@@ -214,14 +215,18 @@ async fn custom_error_code_is_preserved_by_public_execution_and_stream_completio
     client.register(module_id, Box::new(OutOfStock)).unwrap();
     let context = Context::<Value>::anonymous();
 
-    let failure = client.call(module_id, None, Some(&context), None).await.unwrap_err();
+    let failure = client
+        .call(module_id, None, Some(&context), None)
+        .await
+        .unwrap_err();
     assert_eq!(failure.wire_code(), BUSINESS_CODE);
     assert_eq!(failure.to_dict()["code"], BUSINESS_CODE);
     assert_eq!(failure.to_dict()["details"]["module_id"], module_id);
     assert_eq!(failure.details["call_chain"], json!([module_id]));
     assert_eq!(failure.trace_id.as_deref(), Some(context.trace_id.as_str()));
 
-    let (mut chunks, completion) = client.stream_with_completion(module_id, None, Some(&context), None);
+    let (mut chunks, completion) =
+        client.stream_with_completion(module_id, None, Some(&context), None);
     assert_eq!(
         chunks.next().await.unwrap().unwrap(),
         json!({"available": 0})

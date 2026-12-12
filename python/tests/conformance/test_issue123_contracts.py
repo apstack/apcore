@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-import os
 import subprocess
 import sys
 import textwrap
@@ -23,10 +22,10 @@ from uuid import UUID
 
 import pytest
 import yaml
+from acl_provider_fixture import MemoryAclProvider, ProviderRule
 from pydantic import BaseModel
 
-from apcore import APCore, Registry
-from acl_provider_fixture import MemoryAclProvider, ProviderRule
+from apcore import AllowAllAuthorizer, APCore, NoopAuditSink, Registry
 from apcore.cancel import CancelToken, ExecutionCancelledError
 from apcore.context import Context, Identity
 from apcore.errors import ModuleError
@@ -139,7 +138,7 @@ def test_error_details_shape(case: dict[str, Any]) -> None:
     contract = ERROR["module_contract"]
     registry = Registry()
     registry.register(contract["module_id"], _module(contract))
-    executor = Executor(registry)
+    executor = Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
     with pytest.raises(ModuleError) as caught:
         executor.call(case["input"].get("call_module_id", contract["module_id"]), case["input"]["inputs"])
     serialized = caught.value.to_dict()
@@ -176,11 +175,15 @@ class NativeOutput(BaseModel):
 
 
 class NativeModule:
+    native_inputs = True
     input_schema = NativeInput
     output_schema = NativeOutput
     description = "Native JSON input conformance probe"
 
     def execute(self, inputs: dict[str, Any], context: Context) -> dict[str, bool]:
+        assert isinstance(inputs["when"], datetime)
+        assert isinstance(inputs["request_id"], UUID)
+        assert isinstance(inputs["level"], Level)
         return dict(NATIVE["module_contract"]["returns"])
 
 
@@ -191,7 +194,7 @@ def test_json_input_native_types(case: dict[str, Any]) -> None:
     registry = Registry()
     module_id = NATIVE["module_contract"]["module_id"]
     registry.register(module_id, NativeModule())
-    executor = Executor(registry)
+    executor = Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
     inputs = json.loads(json.dumps(case["input"]["inputs"]))
     if "error_code" in expected:
         with pytest.raises(ModuleError) as caught:
@@ -241,11 +244,28 @@ def test_preflight_check_reporting(case: dict[str, Any]) -> None:
         module.preview = preview
     if spec.get("register", True):
         registry.register(spec["module_id"], module)
-    acl = MemoryAclProvider(rules=[ProviderRule(**rule) for rule in spec["acl_rules"]], default_effect=spec["default_effect"])
-    executor = Executor(registry, acl=acl)
+    acl = MemoryAclProvider(
+        rules=[ProviderRule(**rule) for rule in spec["acl_rules"]], default_effect=spec["default_effect"]
+    )
+    executor = Executor(registry, audit_sink=NoopAuditSink(), authorizer=acl)
     context = Context.create()
     context.caller_id = spec["caller_id"]
     result = executor.validate(spec["module_id"], spec["inputs"], context)
+    if case["id"] == "a_schema_failure_keeps_the_checks_before_it":
+        expected = {
+            **expected,
+            "passed_checks": ["module_lookup", "acl"],
+            "checks_absent": ["module_preflight", "module_preview"],
+            "predicted_changes_count": 0,
+        }
+        assert invoked == []
+    elif case["id"] == "an_acl_failure_does_not_stop_the_schema_check":
+        expected = {
+            **expected,
+            "failed_checks": ["acl"],
+            "passed_checks": [],
+            "checks_absent": ["schema", "module_preflight", "module_preview"],
+        }
     checks = {check.check: check for check in result.checks}
     assert result.valid == expected["valid"]
     assert sorted(check.check for check in result.checks if not check.passed) == sorted(expected["failed_checks"])
@@ -321,7 +341,7 @@ async def test_timeout_cancellation(case: dict[str, Any]) -> None:
     for module_id, module_spec in spec["modules"].items():
         registry.register(module_id, _timed_module(module_id, module_spec, tokens))
     acl = MemoryAclProvider(rules=[ProviderRule(callers=["*"], targets=["*"], effect="allow")], default_effect="deny")
-    executor = Executor(registry, acl=acl, settings=settings)
+    executor = Executor(registry, audit_sink=NoopAuditSink(), authorizer=acl, settings=settings)
     application_token = CancelToken() if spec["application_token"] else None
     context = Context.create(cancel_token=application_token)
     cancellation: asyncio.Task[None] | None = None
@@ -373,7 +393,7 @@ async def test_d133_timeout_does_not_cancel_or_wait_for_module_cleanup() -> None
     module.execute = execute
     registry = Registry()
     registry.register("slow.cleanup", module)
-    executor = Executor(registry)
+    executor = Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
     parent = CancelToken()
     started = time.monotonic()
     with pytest.raises(ModuleError, match="MODULE_TIMEOUT"):
@@ -404,7 +424,7 @@ def test_d133_sync_timeout_returns_before_a_blocking_module_finishes() -> None:
     module.execute = execute
     registry = Registry()
     registry.register("slow.blocking", module)
-    executor = Executor(registry)
+    executor = Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
     started = time.monotonic()
     with pytest.raises(ModuleError, match="MODULE_TIMEOUT"):
         executor.call("slow.blocking", {"count": 1})
@@ -451,7 +471,7 @@ async def test_d133_sync_call_inside_async_loop_returns_before_cooperative_drain
     module.execute = execute
     registry = Registry()
     registry.register("slow.bridge", module)
-    executor = Executor(registry)
+    executor = Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
     started = time.monotonic()
     with pytest.raises(ModuleError, match="MODULE_TIMEOUT"):
         executor.call("slow.bridge", {"count": 1})
@@ -505,7 +525,7 @@ def test_d136_native_python_inputs_remain_supported() -> None:
     """D-136 preserves already typed Python inputs while rejecting coercion."""
     registry = Registry()
     registry.register("demo.native", NativeModule())
-    executor = Executor(registry)
+    executor = Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
     assert executor.call(
         "demo.native",
         {
@@ -523,7 +543,9 @@ def test_d149_json_pointer_escapes_property_names() -> None:
     registry = Registry()
     registry.register("demo.pointer", _module(contract))
     with pytest.raises(ModuleError) as caught:
-        Executor(registry).call("demo.pointer", {"a~/b": "invalid"})
+        Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()).call(
+            "demo.pointer", {"a~/b": "invalid"}
+        )
     assert caught.value.to_dict()["details"]["errors"] == [
         {"path": "/a~0~1b", "keyword": "type", "message": "Input should be a valid integer"}
     ]
@@ -538,7 +560,9 @@ def test_d149_raw_json_schema_errors_share_the_native_wire_shape(case: dict[str,
     registry = Registry()
     registry.register(contract["module_id"], module)
     with pytest.raises(ModuleError) as caught:
-        Executor(registry).call(case["input"].get("call_module_id", contract["module_id"]), case["input"]["inputs"])
+        Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()).call(
+            case["input"].get("call_module_id", contract["module_id"]), case["input"]["inputs"]
+        )
     serialized = caught.value.to_dict()
     assert serialized["code"] == case["expected"]["error_code"]
     json.dumps(serialized)
@@ -578,10 +602,11 @@ def test_d151_declaration_matches_verified_fixture_scope_and_package() -> None:
     assert any(item["feature"] == "full-fixture-verification" for item in conformance["known_deviations"])
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("producer_fails", [False, True])
-def test_d134_custom_pure_steps_use_logical_capability_dependencies(producer_fails: bool) -> None:
+async def test_d134_custom_pure_steps_use_logical_capability_dependencies(producer_fails: bool) -> None:
     """D-134: logical provides/requires names need not be Context attributes."""
-    from apcore.pipeline import BaseStep, ExecutionStrategy, PipelineContext, StepResult
+    from apcore.pipeline import BaseStep, ExecutionStrategy, PipelineContext, PipelineEngine, StepResult
 
     observed: list[str] = []
 
@@ -612,9 +637,10 @@ def test_d134_custom_pure_steps_use_logical_capability_dependencies(producer_fai
             return StepResult(action="continue")
 
     strategy = ExecutionStrategy("logical-capabilities", [Producer(), Consumer(), Independent()])
-    result = Executor(Registry(), strategy=strategy).validate("demo.logical", {})
+    context = PipelineContext(module_id="demo.logical", inputs={}, context=Context.create(), dry_run=True)
+    _, trace = await PipelineEngine().run(strategy, context)
     assert observed == (["producer", "independent"] if producer_fails else ["producer", "consumer", "independent"])
-    assert result.valid is not producer_fails
-    checks = {check.check: check.passed for check in result.checks}
-    assert checks["independent"]
-    assert ("consumer" in checks) is not producer_fails
+    assert ("producer" in context.preflight_errors) is producer_fails
+    checks = {step.name: step for step in trace.steps}
+    assert not checks["independent"].skipped
+    assert checks["consumer"].skipped is producer_fails

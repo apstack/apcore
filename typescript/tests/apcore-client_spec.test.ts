@@ -20,6 +20,9 @@
 import { describe, it, expect } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { APCore } from './fixtures/node-host.js';
+import { APCore as GovernedAPCore } from '../src/client.js';
+import { NoopAuditSink } from '../src/audit.js';
+import { AllowAllAuthorizer } from '../src/authorizer.js';
 import { TestConfig as Config } from './fixtures/settings-input.js';
 import { FunctionModule } from '../src/decorator.js';
 import {
@@ -702,19 +705,24 @@ describe('APCore.use', () => {
 });
 
 // ===========================================================================
-// Contract: APCore.use_before
+// Contract: APCore governed input normalization
 // ===========================================================================
 
-describe('APCore.use_before', () => {
-  it('apcore_client.use_before.returns.self: useBefore() returns the client', () => {
-    const client = new APCore();
-    const returned = client.useBefore(() => null);
-    expect(returned).toBe(client);
+describe('APCore governed input normalization', () => {
+  it('retires the mutable useBefore registration method', () => {
+    expect(new GovernedAPCore()).not.toHaveProperty('useBefore');
   });
 
-  it('apcore_client.use_before.side_effect.1.before_execute: before-callback runs before execute', async () => {
-    const client = new APCore();
+  it('runs the configured normalizer before execute', async () => {
     const order: string[] = [];
+    const client = GovernedAPCore.inMemory({
+      authorizer: new AllowAllAuthorizer(),
+      auditSink: new NoopAuditSink(),
+      normalizers: [(_moduleId, inputs) => {
+        order.push('normalize');
+        return inputs;
+      }],
+    });
     client.module({
       id: 'ord.mod',
       inputSchema: Type.Object({}),
@@ -725,32 +733,26 @@ describe('APCore.use_before', () => {
         return {};
       },
     });
-    client.useBefore(() => {
-      order.push('before');
-      return null;
-    });
     await client.call('ord.mod', {});
-    expect(order).toEqual(['before', 'execute']);
+    expect(order).toEqual(['normalize', 'execute']);
   });
 
-  it('apcore_client.use_before.property.idempotent_false: same callback twice fires twice', async () => {
-    const client = new APCore();
-    const fired: number[] = [];
+  it('applies each configured normalizer, in order, even when reused', async () => {
+    const surround = (_moduleId: string, inputs: Record<string, unknown>) =>
+      ({ text: `[${inputs['text']}]` });
+    const client = GovernedAPCore.inMemory({
+      authorizer: new AllowAllAuthorizer(),
+      auditSink: new NoopAuditSink(),
+      normalizers: [surround, surround],
+    });
     client.module({
       id: 'ord.dup',
-      inputSchema: Type.Object({}),
-      outputSchema: Type.Object({}),
+      inputSchema: Type.Object({ text: Type.String() }),
+      outputSchema: Type.Object({ text: Type.String() }),
       description: 'ordered',
-      execute: () => ({}),
+      execute: (inputs) => inputs,
     });
-    const cb = (): null => {
-      fired.push(1);
-      return null;
-    };
-    client.useBefore(cb);
-    client.useBefore(cb);
-    await client.call('ord.dup', {});
-    expect(fired.length).toBe(2);
+    await expect(client.call('ord.dup', { text: 'x' })).resolves.toEqual({ text: '[[x]]' });
   });
 });
 

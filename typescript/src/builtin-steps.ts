@@ -16,10 +16,8 @@ import type { ApprovalHandler, ApprovalRequest, ApprovalResult } from './approva
 import { createApprovalRequest, createApprovalResult, takeApprovalToken } from './approval.js';
 import { ExecutorSettings, DEFAULT_GLOBAL_TIMEOUT_MS, DEFAULT_TIMEOUT_MS } from './executor-settings.js';
 import { CancelToken, awaitExecution } from './cancel.js';
-import { bindBudgetContext, commitBudgetCall, recordBudgetProducer, reserveBudgetCall } from './call-budget.js';
 import { Context } from './context.js';
-import { assertDeclarationInvocation, recordDeclarationDispatch } from './declaration-invocation.js';
-import { authorityKeyOf, delegationDepthOf, isTrustedIdentity, rootSubjectOf } from './identity.js';
+import { authorityKeyOf } from './identity.js';
 import { rejectLegacyScopedIdentity } from './scoped-invocation.js';
 import {
   ACLDeniedError,
@@ -31,24 +29,19 @@ import {
   ModuleExecuteError,
   ModuleNotFoundError,
   ModuleTimeoutError,
-  PolicyDeniedError,
-  PolicyEvaluationError,
   SchemaValidationError,
 } from './errors.js';
-import { redactSensitive, sensitivePolicyFields } from './executor.js';
+import { redactSensitive } from './executor.js';
 import { type Observer, createObservationEvent } from './observer.js';
 import { applyDecisionToAnnotations, DEFAULT_EXECUTION_POLICY } from './policy.js';
 import type { ExecutionPolicy, PolicyDecision } from './policy.js';
-import {
-  assertPolicyBinding, copyPolicyInputs, evaluatePolicy, policyApprovalContext, policyArgumentsDigest, policyInvocationOf,
-  type PolicyEvaluator,
-} from './policy-evaluation.js';
+import { policyApprovalContext } from './policy-evaluation.js';
 import { MiddlewareChainError, type MiddlewareManager } from './middleware/manager.js';
 import type { Module, ModuleAnnotations } from './module.js';
 import { DEFAULT_ANNOTATIONS, isModuleIdempotent } from './module.js';
 import type { GovernanceGateMarker, PipelineContext, Step, StepResult } from './pipeline.js';
-import { ConfigurationError, ExecutionStrategy, GOVERNANCE_GATE } from './pipeline.js';
-import { isStreamingModule } from './streaming.js';
+import { ExecutionStrategy, GOVERNANCE_GATE } from './pipeline.js';
+import { isStreamingModule, type StreamingModule } from './streaming.js';
 import type { Registry } from './registry/registry.js';
 import { jsonSchemaToTypeBox } from './schema/loader-pure.js';
 import { declarationJsonObject, declarationOf, takeDeclarationInputs, validateDeclarationInputs } from './schema/standard.js';
@@ -106,8 +99,6 @@ export class BuiltinContextCreation implements Step {
   async execute(ctx: PipelineContext): Promise<StepResult> {
     // Always wrap in a child context for this module call.
     // If no parent context was provided, create a fresh root first.
-    const invocation = policyInvocationOf(ctx);
-    if (invocation) assertPolicyBinding(ctx, invocation);
     let derived: Context;
     if (ctx.context == null) {
       // Issue #66: no executor arg; auto-binding happens on the next
@@ -146,16 +137,7 @@ export class BuiltinContextCreation implements Step {
       );
     }
 
-    bindBudgetContext(ctx, derived);
     ctx.context = derived;
-    if (invocation) {
-      invocation.context = derived;
-      invocation.callerId = derived.callerId;
-      invocation.identity = derived.identity;
-      invocation.principalId = derived.identity?.id;
-      invocation.principalType = derived.identity?.type;
-      invocation.authorityKey = authorityKeyOf(derived.identity);
-    }
     ctx.onContextReady?.(derived);
     return { action: 'continue' };
   }
@@ -190,7 +172,6 @@ export class BuiltinCallChainGuard implements Step {
 
     // Call chain safety guard — throws CallDepthExceededError, CircularCallError, etc.
     guardCallChain(ctx.moduleId, ctx.context.callChain, this._maxCallDepth, this._maxModuleRepeat);
-    reserveBudgetCall(ctx);
 
     return { action: 'continue' };
   }
@@ -231,14 +212,11 @@ export class BuiltinModuleLookup implements Step {
   }
 
   async execute(ctx: PipelineContext): Promise<StepResult> {
-    const invocation = policyInvocationOf(ctx);
-    if (invocation) assertPolicyBinding(ctx, invocation);
     if (this._registry.isClosed) throw new ModuleNotFoundError(ctx.moduleId);
     const mod = this._registry.get(ctx.moduleId, ctx.versionHint);
-    if (mod === null || (!(invocation?.preflight ?? ctx.dryRun) && this._registry.isDraining(ctx.moduleId))) {
+    if (mod === null || (!ctx.dryRun && this._registry.isDraining(ctx.moduleId))) {
       throw new ModuleNotFoundError(ctx.moduleId);
     }
-    assertDeclarationInvocation(ctx, mod);
 
     if (!this._registry.isEnabled(ctx.moduleId)) {
       throw new ModuleDisabledError(ctx.moduleId);
@@ -255,15 +233,6 @@ export class BuiltinModuleLookup implements Step {
     // reached `getDefinition()` and the manifest while the module executed
     // UNGATED.
     ctx.declaredAnnotations = this._registry.getDeclaredAnnotations(ctx.moduleId);
-    if (invocation) {
-      const version = this._registry.getModuleMetadata(moduleId)['version'];
-      invocation.selected = {
-        module: mod,
-        version: typeof version === 'string' ? version : null,
-        governance: governanceUnion((mod as Record<string, unknown>)['annotations'], ctx.declaredAnnotations),
-      };
-    }
-
     // PROTOCOL_SPEC §6.1.8: the governance projection is computed HERE, during
     // module lookup, so it is available to the ACL check at Step 4. The
     // ordering is normative, not incidental.
@@ -311,7 +280,7 @@ export class BuiltinACLCheck implements Step {
   /** A governance gate: `configure` cannot weaken it (PROTOCOL_SPEC 5.16.1, D-130). */
   readonly [GOVERNANCE_GATE]: GovernanceGateMarker = { pureIsDefault: true };
 
-  private _aclProvider: AclProvider | null;
+  private readonly _aclProvider: AclProvider | null;
   private _observer: Observer | null = null;
 
   constructor(acl: AclProvider | null) {
@@ -321,11 +290,6 @@ export class BuiltinACLCheck implements Step {
   /** @internal Copy the gate, including any declared step configuration. */
   copy(): BuiltinACLCheck {
     return Object.create(Object.getPrototypeOf(this), Object.getOwnPropertyDescriptors(this)) as BuiltinACLCheck;
-  }
-
-  /** Update the ACL provider at runtime. */
-  setAcl(acl: AclProvider): void {
-    this._aclProvider = acl;
   }
 
   /** @internal Bind this gate to the executor's Core observers. */
@@ -344,11 +308,8 @@ export class BuiltinACLCheck implements Step {
   }
 
   async execute(ctx: PipelineContext): Promise<StepResult> {
-    const invocation = policyInvocationOf(ctx);
-    if (invocation) assertPolicyBinding(ctx, invocation);
     rejectLegacyScopedIdentity(ctx.context, ctx.moduleId);
     if (this._aclProvider === null) {
-      if (invocation) invocation.aclApprovalRequired = false;
       return { action: 'continue' };
     }
     const callerId = ctx.context.callerId;
@@ -368,7 +329,6 @@ export class BuiltinACLCheck implements Step {
       this._emitDenied(callerId, ctx.moduleId, ctx.context, ctx.dryRun === true);
       throw new ACLDeniedError(callerId, ctx.moduleId);
     }
-    if (invocation) invocation.aclApprovalRequired = decision.approvalRequired;
     return { action: 'continue' };
   }
 
@@ -512,9 +472,7 @@ export class BuiltinApprovalGate implements Step {
 
   async execute(ctx: PipelineContext): Promise<StepResult> {
     const mod = ctx.module as Record<string, unknown> | null;
-    const invocation = policyInvocationOf(ctx);
-    const approvalToken = invocation ? null : takeApprovalToken(ctx);
-    if (invocation) assertPolicyBinding(ctx, invocation);
+    const approvalToken = takeApprovalToken(ctx);
 
     // §6.9 row 4 — the ACL is a CALLER-scoped authorization layer and an
     // `ExecutionPolicy` is a MODULE-scoped platform override, so a policy may
@@ -523,7 +481,7 @@ export class BuiltinApprovalGate implements Step {
     // escalation: a policy rule written for `orders.*` would silently strip a
     // requirement an ACL author attached to one untrusted caller. Union is the
     // only safe composition, so this term is OR-ed with the policy's resolution.
-    const aclApprovalRequired = (invocation ? invocation.aclApprovalRequired : ctx.aclApprovalRequired) === true;
+    const aclApprovalRequired = ctx.aclApprovalRequired === true;
 
     // PROTOCOL_SPEC §7.4 (D-96): governance is the UNION of the live module
     // instance and the registry's declared annotations. Reading the instance
@@ -533,8 +491,7 @@ export class BuiltinApprovalGate implements Step {
     // worse: it carries YAML > code precedence, so a metadata `false` would
     // cancel a module that asks to be gated. Both single-source readings are
     // fail-OPEN.
-    const governance = invocation?.selected ? invocation.selected.governance
-      : governanceUnion(mod?.['annotations'], ctx.declaredAnnotations);
+    const governance = governanceUnion(mod?.['annotations'], ctx.declaredAnnotations);
 
     // §7.9.6: policy resolution receives arguments before schema validation.
     // The executor isolates the credential before the pipeline starts.
@@ -547,15 +504,6 @@ export class BuiltinApprovalGate implements Step {
     }
 
     const needsApproval = decision.needsApproval || aclApprovalRequired;
-    if (invocation && !(needsApproval && this._handler === null && this._policy.strict)) {
-      invocation.earlyApproval = {
-        needed: needsApproval,
-        annotations: applyDecisionToAnnotations(governance ?? DEFAULT_ANNOTATIONS, decision),
-        handler: this._handler,
-      };
-      return { action: 'continue' };
-    }
-
     if (!needsApproval) {
       if (approvalToken !== null && authorityKeyOf(ctx.context.identity) !== null) {
         throw new ApprovalDeniedError(createApprovalResult({ status: 'rejected' }), ctx.moduleId);
@@ -598,35 +546,10 @@ export class BuiltinApprovalGate implements Step {
     return { action: 'continue' };
   }
 
-  /** Authorize the detached and validated scope, using the handler selected in Step 5. */
-  async authorizeFinal(ctx: PipelineContext, needsApproval: boolean): Promise<void> {
-    const invocation = policyInvocationOf(ctx);
-    const early = invocation?.earlyApproval;
-    const snapshot = invocation?.validated;
-    if (!invocation || !early || !snapshot) throw new PolicyEvaluationError(ctx.moduleId);
-    const token = takeApprovalToken(ctx);
-    if (!needsApproval && token === null) return;
-    if (early.handler === null) {
-      throw new ApprovalDeniedError(createApprovalResult({
-        status: 'rejected', reason: 'Final approval requires an ApprovalHandler',
-      }), ctx.moduleId);
-    }
-    const digest = await policyArgumentsDigest(ctx.moduleId, snapshot);
-    assertPolicyBinding(ctx, invocation);
-    ctx.context.cancelToken?.check();
-    const request = this._request(ctx, early.annotations, structuredClone(snapshot.arguments), {
-      moduleVersion: invocation.selected?.version ?? null,
-      canonicalArgsDigest: digest,
-    });
-    await this._authorize(early.handler, token, request, ctx.context);
-    assertPolicyBinding(ctx, invocation);
-  }
-
   private _request(
     ctx: PipelineContext,
     annotations: ModuleAnnotations,
     args: Record<string, unknown>,
-    scope?: { moduleVersion: string | null; canonicalArgsDigest: string },
   ): ApprovalRequest {
     const mod = ctx.module as Record<string, unknown> | null;
     const authorityKey = authorityKeyOf(ctx.context.identity);
@@ -635,32 +558,30 @@ export class BuiltinApprovalGate implements Step {
       callerId: ctx.context.callerId,
       action: ctx.moduleId,
       arguments: args,
-      context: scope === undefined && authorityKey === null ? ctx.context : policyApprovalContext(ctx.context),
+      context: authorityKey === null ? ctx.context : policyApprovalContext(ctx.context),
       annotations: annotations.requiresApproval ? annotations : Object.freeze({ ...annotations, requiresApproval: true }),
       description: (mod?.['description'] as string) ?? null,
       tags: (mod?.['tags'] as string[]) ?? [],
-      ...scope,
       ...(authorityKey === null ? {} : { authorityKey }),
     });
   }
 
   private async _authorize(
-    handler: ApprovalHandler, token: string | null, request: ApprovalRequest, auditContext = request.context,
+    handler: ApprovalHandler, token: string | null, request: ApprovalRequest,
   ): Promise<void> {
-    const final = request.canonicalArgsDigest !== undefined;
     const authorityScoped = request.authorityKey !== undefined;
     let result: ApprovalResult;
     try {
-      const supportsScope = (!final || handler.supportsFinalScope === true) &&
-        (!authorityScoped || handler.supportsAuthorityScope === true);
-      result = await this._requestApproval(handler, token, request, supportsScope);
-      if (final || authorityScoped) result = this._safeFinalResult(result, supportsScope);
+      result = token === null
+        ? await handler.requestApproval(request)
+        : createApprovalResult({ status: 'rejected', reason: 'Resume credentials require a governed executor' });
+      if (authorityScoped) result = this._safeFinalResult(result, handler.supportsAuthorityScope === true);
     } catch (error) {
-      if (!final && !authorityScoped) throw error;
+      if (!authorityScoped) throw error;
       result = createApprovalResult({ status: 'rejected' });
     }
-    if (final || authorityScoped) auditContext.cancelToken?.check();
-    this._emitAudit(result, request.moduleId, auditContext, token);
+    if (authorityScoped) request.context.cancelToken?.check();
+    this._emitAudit(result, request.moduleId, request.context, token);
 
     if (result.status === 'approved') {
       return;
@@ -678,22 +599,11 @@ export class BuiltinApprovalGate implements Step {
     throw new ApprovalDeniedError(result, request.moduleId);
   }
 
-  private async _requestApproval(
-    handler: ApprovalHandler, token: string | null, request: ApprovalRequest, resumeAllowed: boolean,
-  ): Promise<ApprovalResult> {
-    if (token === null) return await handler.requestApproval(request);
-    if (resumeAllowed) {
-      const result = await handler.checkApprovalForCall?.(token, request);
-      if (result) return result;
-    }
-    return createApprovalResult({ status: 'rejected', reason: 'The approval handler does not support scoped resumption' });
-  }
-
-  private _safeFinalResult(result: ApprovalResult, supportsFinalScope: boolean): ApprovalResult {
+  private _safeFinalResult(result: ApprovalResult, supportsAuthorityScope: boolean): ApprovalResult {
     const status = result?.status;
     const id = result?.approvalId;
     const auditId = result?.auditId;
-    const pending = status === 'pending' && supportsFinalScope && typeof id === 'string' && id.length > 0;
+    const pending = status === 'pending' && supportsAuthorityScope && typeof id === 'string' && id.length > 0;
     return createApprovalResult({
       status: pending ? 'pending' : status === 'approved' || status === 'timeout' ? status : 'rejected',
       approvalId: pending ? id : null,
@@ -777,84 +687,15 @@ export class BuiltinInputValidation implements Step {
   readonly provides = ['validated_inputs'] as const;
 
   async execute(ctx: PipelineContext): Promise<StepResult> {
-    assertDeclarationInvocation(ctx);
-    const invocation = policyInvocationOf(ctx);
-    if (invocation) assertPolicyBinding(ctx, invocation);
-    let snapshot = invocation ? copyPolicyInputs(ctx.moduleId, ctx.inputs) : null;
     const mod = ctx.module as Record<string, unknown>;
     const declaration = declarationOf(mod);
     const inputSchema = resolveSchema(mod, 'inputSchema');
-    let effectiveInputs = snapshot?.arguments ?? ctx.inputs;
-    if (declaration && !snapshot) effectiveInputs = declarationJsonObject(effectiveInputs, 'input');
-    if (inputSchema !== null) {
-      validateSchema(inputSchema, effectiveInputs, 'Input');
-      // Native TypeBox validators can change the inputs and retain aliases.
-      // Capture both the values and their encoding from the detached result.
-      if (snapshot && !declaration) snapshot = copyPolicyInputs(ctx.moduleId, effectiveInputs);
-    }
-    if (declaration) {
-      effectiveInputs = await validateDeclarationInputs(ctx, declaration, effectiveInputs);
-      if (snapshot) snapshot = copyPolicyInputs(ctx.moduleId, effectiveInputs);
-    }
+    let effectiveInputs = declaration ? declarationJsonObject(ctx.inputs, 'input') : ctx.inputs;
+    if (inputSchema !== null) validateSchema(inputSchema, effectiveInputs, 'Input');
+    if (declaration) effectiveInputs = await validateDeclarationInputs(ctx, declaration, effectiveInputs);
 
-    const effectiveSchema = inputSchema ?? {};
-    effectiveInputs = snapshot?.arguments ?? effectiveInputs;
-    ctx.context.redactedInputs = redactSensitive(effectiveInputs, effectiveSchema, this._redaction);
-    ctx.validatedInputs = snapshot || declaration ? structuredClone(effectiveInputs) : effectiveInputs;
-    if (invocation && snapshot) {
-      snapshot.sensitiveFields = sensitivePolicyFields(effectiveInputs, effectiveSchema);
-      invocation.validated = snapshot;
-    }
-    return { action: 'continue' };
-  }
-}
-
-/** Evaluate and approve the inputs owned by the invocation before dispatch. */
-class BuiltinPostValidationPolicy implements Step {
-  readonly name = 'post_validation_policy';
-  readonly description = 'Evaluate policy and approve the validated invocation';
-  readonly removable = false;
-  readonly replaceable = false;
-  readonly pure = true;
-  readonly requires = ['validated_inputs', 'policy_acl_checked'] as const;
-  readonly [GOVERNANCE_GATE]: GovernanceGateMarker = { pureIsDefault: true };
-
-  constructor(
-    private readonly evaluator: PolicyEvaluator,
-    private readonly approvalGate: BuiltinApprovalGate,
-    private readonly observer: Observer,
-  ) {}
-
-  async execute(ctx: PipelineContext): Promise<StepResult> {
-    const invocation = policyInvocationOf(ctx);
-    if (!invocation?.validated || invocation.aclApprovalRequired === undefined ||
-        (!invocation.preflight && !invocation.earlyApproval)) {
-      throw new PolicyEvaluationError(ctx.moduleId);
-    }
-    assertPolicyBinding(ctx, invocation);
-    const verdict = await evaluatePolicy(this.evaluator, ctx, invocation, invocation.validated);
-    assertPolicyBinding(ctx, invocation);
-    if (!invocation.preflight) {
-      const identity = ctx.context.identity;
-      const data = {
-        decision: verdict.decision,
-        ...(verdict.ruleId === undefined ? {} : { rule_id: verdict.ruleId }),
-        sensitive_fields: [...invocation.validated.sensitiveFields],
-        ...(isTrustedIdentity(identity) && identity.scopes !== undefined ? {
-          actor_id: identity.id,
-          subject_id: rootSubjectOf(identity).id,
-          delegation_depth: delegationDepthOf(identity),
-        } : {}),
-      };
-      this.observer(createObservationEvent('policy.decision', ctx.moduleId, data, undefined, verdict.decision === 'deny' ? 'warn' : 'info'));
-    }
-    if (verdict.decision === 'deny') throw new PolicyDeniedError(ctx.moduleId);
-
-    invocation.requiresApproval = invocation.earlyApproval?.needed === true || verdict.decision === 'require_approval';
-    if (!invocation.preflight) {
-      await this.approvalGate.authorizeFinal(ctx, invocation.requiresApproval);
-    }
-    invocation.approvedForDispatch = true;
+    ctx.context.redactedInputs = redactSensitive(effectiveInputs, inputSchema ?? {}, this._redaction);
+    ctx.validatedInputs = declaration ? structuredClone(effectiveInputs) : effectiveInputs;
     return { action: 'continue' };
   }
 }
@@ -923,18 +764,9 @@ export class BuiltinExecute implements Step {
 
   async execute(ctx: PipelineContext): Promise<StepResult> {
     rejectLegacyScopedIdentity(ctx.context, ctx.moduleId);
-    assertDeclarationInvocation(ctx);
-    const invocation = policyInvocationOf(ctx);
     const declaration = declarationOf(ctx.module);
-    let inputs = declaration ? takeDeclarationInputs(ctx) : ctx.inputs;
-    if (invocation) {
-      assertPolicyBinding(ctx, invocation);
-      if (!invocation.approvedForDispatch || !invocation.validated) throw new PolicyEvaluationError(ctx.moduleId);
-      ctx.inputs = structuredClone(invocation.validated.arguments);
-      inputs = invocation.validated.arguments;
-    }
+    const inputs = declaration ? takeDeclarationInputs(ctx) : ctx.inputs;
     const mod = ctx.module as Record<string, unknown>;
-    const context = ctx.context;
 
     // Cancel check before execution — throw directly for error type preservation
     if (ctx.context.cancelToken !== null) {
@@ -943,20 +775,11 @@ export class BuiltinExecute implements Step {
 
     // The stream executor pauses the pipeline once the producer is available.
     // Its next configured step runs after the chunks have been accumulated.
-    if (invocation?.stream ?? ctx.stream) {
+    if (ctx.stream) {
       const candidate = ctx.module as Module;
       if (isStreamingModule(candidate)) {
-        const producer = this._streamWithLease(ctx, () => {
-          rejectLegacyScopedIdentity(ctx.context, ctx.moduleId);
-          if (invocation) assertPolicyBinding(ctx, invocation);
-        }, () => {
-          if (!invocation) return candidate.stream(ctx.inputs, ctx.context);
-          invocation.dispatched = true;
-          return candidate.stream(inputs, context);
-        });
-        if (invocation) invocation.producer = producer;
+        const producer = this._streamWithLease(ctx, candidate);
         ctx.outputStream = producer;
-        recordBudgetProducer(ctx, producer);
         return { action: 'continue' };
       }
       // fallback: execute normally and wrap as single-chunk
@@ -996,11 +819,7 @@ export class BuiltinExecute implements Step {
 
     const release = moduleExecutionLeases.get(ctx)?.();
     let executionPromise: Promise<Record<string, unknown>>;
-    let settleBudget: (() => void) | undefined;
     try {
-      settleBudget = commitBudgetCall(ctx);
-      recordDeclarationDispatch(ctx);
-      if (invocation) invocation.dispatched = true;
       executionPromise = Promise.resolve(
         (
           executeFn as (
@@ -1010,14 +829,10 @@ export class BuiltinExecute implements Step {
         ).call(mod, inputs, ctx.context),
       );
     } catch (error) {
-      settleBudget?.();
       release?.();
       throw error;
     }
-    if (release || settleBudget) {
-      const settle = (): void => { settleBudget?.(); release?.(); };
-      void executionPromise.then(settle, settle);
-    }
+    if (release) void executionPromise.then(release, release);
 
     const output = await awaitExecution(
       executionPromise,
@@ -1040,18 +855,14 @@ export class BuiltinExecute implements Step {
 
   private async *_streamWithLease(
     ctx: PipelineContext,
-    assertAuthorized: () => void,
-    createStream: () => AsyncGenerator<Record<string, unknown>>,
+    module: StreamingModule,
   ): AsyncGenerator<Record<string, unknown>> {
     ctx.context.cancelToken?.check();
-    assertAuthorized();
+    rejectLegacyScopedIdentity(ctx.context, ctx.moduleId);
     const release = moduleExecutionLeases.get(ctx)?.();
-    let settleBudget: (() => void) | undefined;
     try {
-      settleBudget = commitBudgetCall(ctx);
-      yield* createStream();
+      yield* module.stream(ctx.inputs, ctx.context);
     } finally {
-      settleBudget?.();
       release?.();
     }
   }
@@ -1292,35 +1103,6 @@ export function buildPerformanceStrategy(deps: StandardStrategyDeps): ExecutionS
     new BuiltinOutputValidation(redaction),
     new BuiltinReturnResult(),
   ]);
-}
-
-/** Attach the final gate only to a strategy with enforceable built-in boundaries. */
-export function withPostValidationPolicy(
-  strategy: ExecutionStrategy,
-  evaluator: PolicyEvaluator,
-  observer: Observer,
-): ExecutionStrategy {
-  const withMiddleware = strategy.steps.length === 11;
-  const expected = [
-    BuiltinContextCreation, BuiltinCallChainGuard, BuiltinModuleLookup, BuiltinACLCheck, BuiltinApprovalGate,
-    ...(withMiddleware ? [BuiltinMiddlewareBefore] : []), BuiltinInputValidation,
-    BuiltinExecute, BuiltinOutputValidation, ...(withMiddleware ? [BuiltinMiddlewareAfter] : []), BuiltinReturnResult,
-  ];
-  const pureSteps: ReadonlySet<unknown> = new Set([
-    BuiltinContextCreation, BuiltinCallChainGuard, BuiltinModuleLookup, BuiltinACLCheck, BuiltinInputValidation,
-    BuiltinOutputValidation, BuiltinReturnResult,
-  ]);
-  if (strategy.steps.length !== expected.length || strategy.steps.some((step, index) => {
-    const expectedType = expected[index];
-    return Object.getPrototypeOf(step) !== expectedType.prototype || step.execute !== expectedType.prototype.execute ||
-      step.matchModules != null || step.ignoreErrors === true || Boolean(step.pure) !== pureSteps.has(expectedType);
-  })) {
-    throw new ConfigurationError('A policy evaluator requires the built-in standard or performance pipeline boundaries.');
-  }
-  const approvedStrategy = strategy.mapSteps(step => step);
-  const approvalGate = approvedStrategy.steps[4] as BuiltinApprovalGate;
-  approvedStrategy.insertAfter('input_validation', new BuiltinPostValidationPolicy(evaluator, approvalGate, observer));
-  return approvedStrategy;
 }
 
 /**

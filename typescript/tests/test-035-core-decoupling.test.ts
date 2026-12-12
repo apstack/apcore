@@ -55,6 +55,15 @@ function makeEchoMod(suffix = '') {
 }
 
 describe('0.35 Core Decoupling (TypeScript)', () => {
+  it('requires a configured authorizer on a directly constructed executor', async () => {
+    const registry = new Registry();
+    await registry.register('demo.echo', makeEchoMod());
+    const executor = new Executor({ registry, auditSink: new InMemoryAuditSink() });
+
+    expect(executor.governanceState().governedAssembly).toBe(true);
+    await expect(executor.call('demo.echo', { x: 'hello' })).rejects.toMatchObject({ code: 'ACL_DENIED' });
+  });
+
   describe('ErrorCodeRegistry official-layer seam', () => {
     it('blocks official-layer exact codes before layer init', () => {
       const reg = new ErrorCodeRegistry();
@@ -168,7 +177,7 @@ describe('0.35 Core Decoupling (TypeScript)', () => {
       expect(client.executor.isGoverned).toBe(true);
       await expect(client.call('sample.echo', { x: 'demo' })).resolves.toEqual({ y: 'demo' });
       expect(() => new APCore({ governed: false })).toThrow(InvalidInputError);
-      expect(() => new APCore({ executor: new Executor({ registry: new Registry() }) })).toThrow(InvalidInputError);
+      expect(new APCore({ executor: new Executor({ registry: new Registry() }) }).executor.isGoverned).toBe(true);
     });
 
     it('keeps dependency metadata with the resolved version slot', async () => {
@@ -218,9 +227,9 @@ describe('0.35 Core Decoupling (TypeScript)', () => {
       }
     });
 
-    it('reads enabled state from the Registry in the standard pipeline', async () => {
+    it('reads enabled state from the Registry in the governed pipeline', async () => {
       const registry = new Registry();
-      const executor = new Executor({ registry });
+      const executor = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
       await registry.register('demo.echo', makeEchoMod('!'));
       registry.disable('demo.echo');
       await expect(executor.call('demo.echo', { x: 'hi' })).rejects.toThrow(ModuleDisabledError);
@@ -255,10 +264,8 @@ describe('0.35 Core Decoupling (TypeScript)', () => {
       expect(await client.call('demo.echo', { x: 'ok' })).toEqual({ y: 'ok!' });
       expect(client.isInMemory).toBe(true);
 
-      // Reject legacy executor or governed=false in APCore.inMemory()
+      // Reject incompatible settings on an already assembled executor.
       expect(() => APCore.inMemory({ governed: false })).toThrow(InvalidInputError);
-      const legacyExec = new Executor({ registry: new Registry() });
-      expect(() => APCore.inMemory({ executor: legacyExec })).toThrow(InvalidInputError);
       const govExec = new Executor({ registry: new Registry(), governed: true, auditFailurePolicy: 'fail_open' });
       expect(() => APCore.inMemory({ executor: govExec, auditFailurePolicy: 'fail_closed' })).toThrow(
         InvalidInputError,

@@ -3,13 +3,19 @@
 from typing import Any
 
 import pytest
-
-from apcore import Context, Executor, Identity, ModuleAnnotations, Registry
-from apcore import capabilities
 from acl_provider_fixture import MemoryAclProvider, ProviderRule
-from apcore.builtin_steps import build_standard_strategy
-from apcore.errors import ACLDeniedError, InvalidInputError, ModuleError, SchemaValidationError
-from apcore.pipeline import BaseStep, ExecutionStrategy, PipelineContext, StepResult
+
+from apcore import (
+    AllowAllAuthorizer,
+    Context,
+    Executor,
+    Identity,
+    ModuleAnnotations,
+    NoopAuditSink,
+    Registry,
+    capabilities,
+)
+from apcore.errors import ACLDeniedError, InvalidInputError, ModuleDisabledError
 
 
 class Module:
@@ -30,7 +36,7 @@ def test_cursor_is_scoped_rechecked_and_input_validation_is_generic() -> None:
     for module_id in ("demo.a", "demo.b", "demo.c"):
         registry.register(module_id, Module())
     acl = MemoryAclProvider([ProviderRule(["@external"], ["demo.*"], "allow")])
-    with Executor(registry, acl=acl) as executor:
+    with Executor(registry, audit_sink=NoopAuditSink(), authorizer=acl) as executor:
         identity = Identity("reader", roles=("staff",), attrs={"tenant": {"region": "north"}})
         context = Context.create(identity=identity)
         first = executor.list_callable(context, limit=1)
@@ -59,7 +65,7 @@ def test_cursor_distinguishes_identity_attribute_types(original: Any, other: Any
     registry = Registry()
     for module_id in ("demo.a", "demo.b"):
         registry.register(module_id, Module())
-    with Executor(registry) as executor:
+    with Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()) as executor:
         context = Context.create(identity=Identity("reader", attrs={"tenant": [original]}))
         first = executor.list_callable(context, limit=1)
         assert first.next_cursor
@@ -74,7 +80,7 @@ def test_cursor_expires_at_its_monotonic_deadline(monkeypatch: pytest.MonkeyPatc
         registry.register(module_id, Module())
     now = 1_000.0
     monkeypatch.setattr(capabilities, "monotonic", lambda: now)
-    with Executor(registry) as executor:
+    with Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()) as executor:
         cursor = executor.list_callable(limit=1).next_cursor
         assert cursor
         now = 1_299.999
@@ -85,49 +91,56 @@ def test_cursor_expires_at_its_monotonic_deadline(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("step_name", ["context_creation", "module_lookup"])
-async def test_discovery_omits_targets_skipped_by_essential_pipeline_step(step_name: str) -> None:
+async def test_disabled_target_is_hidden_in_discovery_and_rejected_at_admission() -> None:
     registry = Registry()
-    registry.register("demo.visible", Module())
+    registry.register("demo.disabled", Module())
     registry.register("demo.matching", Module())
+    registry.disable("demo.disabled")
     acl = MemoryAclProvider([ProviderRule(["worker.reader"], ["demo.*"], "allow")])
-    strategy = build_standard_strategy(registry=registry)
-    next(step for step in strategy.steps if step.name == step_name).match_modules = ["demo.match*"]
     context = Context.create().child("worker.reader")
-    with Executor(registry, acl=acl, strategy=strategy) as executor:
-        with pytest.raises(ModuleError) as actual:
-            await executor.call_async("demo.visible", {}, context)
-        if step_name == "context_creation":
-            assert isinstance(actual.value, ACLDeniedError)
-        assert executor.get_callable_descriptor("demo.visible", context) is None
+    with Executor(registry, authorizer=acl, audit_sink=NoopAuditSink()) as executor:
+        with pytest.raises(ModuleDisabledError):
+            await executor.call_async("demo.disabled", {}, context)
+        assert executor.get_callable_descriptor("demo.disabled", context) is None
         assert [item.module_id for item in executor.list_callable(context).items] == ["demo.matching"]
 
 
 @pytest.mark.asyncio
-async def test_discovery_does_not_guess_a_custom_context_step() -> None:
-    class HostContextStep(BaseStep):
-        async def execute(self, ctx: PipelineContext) -> StepResult:
-            return StepResult(action="continue")
-
+async def test_discovery_and_admission_use_the_same_prospective_caller() -> None:
     registry = Registry()
     registry.register("demo.visible", Module())
     acl = MemoryAclProvider([ProviderRule(["worker.reader"], ["demo.*"], "allow")])
-    steps = build_standard_strategy(registry=registry).steps
-    steps[0] = HostContextStep(name="context_creation", description="Host caller frame", provides=("context",))
-    strategy = ExecutionStrategy("host-context", steps)
-    context = Context.create().child("worker.reader")
-    with Executor(registry, acl=acl, strategy=strategy) as executor:
+    with Executor(registry, authorizer=acl, audit_sink=NoopAuditSink()) as executor:
+        rejected = Context.create().child("worker.other")
         with pytest.raises(ACLDeniedError):
-            await executor.call_async("demo.visible", {}, context)
-        assert executor.get_callable_descriptor("demo.visible", context) is None
-        assert not executor.list_callable(context).items
+            await executor.call_async("demo.visible", {}, rejected)
+        assert executor.get_callable_descriptor("demo.visible", rejected) is None
+        assert not executor.list_callable(rejected).items
+        allowed = Context.create().child("worker.reader")
+        assert executor.get_callable_descriptor("demo.visible", allowed) is not None
+
+
+def test_discovery_honors_dictionary_annotations() -> None:
+    registry = Registry()
+    for module_id, annotations in [
+        ("demo.hidden", {"discoverable": False}),
+        ("demo.approval", {"requires_approval": True}),
+    ]:
+        module = Module()
+        module.annotations = annotations
+        registry.register(module_id, module)
+    with Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()) as executor:
+        assert executor.get_callable_descriptor("demo.hidden") is None
+        assert [(item.module_id, item.access_hint) for item in executor.list_callable().items] == [
+            ("demo.approval", "requires_approval")
+        ]
 
 
 def test_full_definition_uses_live_version_and_detaches_schemas() -> None:
     registry = Registry()
     registry.register("demo.versioned", Module(discoverable=False), version="1.0.0")
     registry.register("demo.versioned", Module(version="2.0.0"), version="2.0.0")
-    with Executor(registry) as executor:
+    with Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()) as executor:
         assert executor.get_callable_definition("demo.versioned", version_hint="1.0.0") is None
         definition = executor.get_callable_definition("demo.versioned", version_hint="2.0.0")
         assert definition is not None and definition.version == "2.0.0"
@@ -148,7 +161,7 @@ def test_summary_readonly_uses_descriptor_while_approval_uses_both_annotations()
     registry.register(
         "demo.annotated", module, metadata={"annotations": {"readonly": True, "requires_approval": False}}
     )
-    with Executor(registry) as executor:
+    with Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()) as executor:
         (summary,) = executor.list_callable(readonly=True).items
         assert summary.readonly and summary.access_hint == "requires_approval"
 
@@ -166,7 +179,9 @@ def test_search_provider_output_cannot_disclose_hidden_or_denied_ids() -> None:
             return ["demo.hidden", "demo.denied", "demo.unknown", "demo.allowed", "demo.allowed"]
 
     acl = MemoryAclProvider([ProviderRule(["@external"], ["demo.allowed"], "allow")])
-    with Executor(registry, acl=acl, capability_search_provider=SearchProvider()) as executor:
+    with Executor(
+        registry, audit_sink=NoopAuditSink(), authorizer=acl, capability_search_provider=SearchProvider()
+    ) as executor:
         assert [item.module_id for item in executor.list_callable(query="semantic match").items] == ["demo.allowed"]
 
 
@@ -182,7 +197,7 @@ def test_summary_page_drops_a_replaced_registration_before_emission(monkeypatch:
         return snapshot(module_id, version_hint)
 
     monkeypatch.setattr(registry, "_discovery_registration", replace_prior_registration)
-    with Executor(registry) as executor:
+    with Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()) as executor:
         assert [item.module_id for item in executor.list_callable().items] == ["demo.b"]
 
 
@@ -202,6 +217,6 @@ def test_definition_discards_schema_when_the_same_version_is_replaced(monkeypatc
         return metadata
 
     monkeypatch.setattr(registry, "_describe_registration", replace_registration)
-    with Executor(registry) as executor:
+    with Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()) as executor:
         assert executor.get_callable_descriptor("demo.versioned", version_hint="1.0.0") is None
         assert replaced

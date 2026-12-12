@@ -3,10 +3,10 @@ use apcore::{
     Module, ModuleError,
 };
 use async_trait::async_trait;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 struct Echo {
     input: Value,
@@ -68,7 +68,7 @@ async fn main() {
                     e.message.clone(),
                     Value::Null,
                 ),
-                Ok(_) => {
+                Ok(()) => {
                     match client
                         .call("suite.check", row["instance"].clone(), None, None)
                         .await

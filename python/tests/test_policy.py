@@ -8,21 +8,26 @@ and the fail-loud warnings for ungated governance gaps.
 
 from __future__ import annotations
 
+from approval_provider_fixture import RequestOnlyApproval
+
+import asyncio
 import logging
 from typing import Any
 
 import pytest
 from pydantic import BaseModel, ConfigDict
 
-from apcore import ExecutionPolicy, PolicyDecision, PolicyRule
+from apcore import AllowAllAuthorizer, ExecutionPolicy, NoopAuditSink, PolicyDecision, PolicyRule
 from apcore.approval import AlwaysDenyHandler, ApprovalRequest, ApprovalResult, AutoApproveHandler
-from apcore.builtin_steps import build_standard_strategy
+from apcore.audit import InMemoryAuditSink
+from apcore.authorizer import DenyAllAuthorizer
+from apcore.builtin_steps import BuiltinApprovalGate, build_standard_strategy
 from apcore.context import Context
-from apcore.errors import ApprovalDeniedError
+from apcore.errors import ACLDeniedError, ApprovalDeniedError
 from apcore.executor import Executor
 from apcore.module import ModuleAnnotations
+from apcore.pipeline import PipelineContext
 from apcore.registry import Registry
-
 
 # ---------------------------------------------------------------------------
 # Test module implementations
@@ -97,16 +102,16 @@ def registry() -> Registry:
 
 
 @pytest.mark.parametrize("strict", [True, False])
-def test_prebuilt_strategy_retains_its_policy_for_preflight_and_execution(registry: Registry, strict: bool) -> None:
-    strategy = build_standard_strategy(registry=registry, policy=ExecutionPolicy(strict=strict, gate_destructive=True))
-    with Executor(registry, strategy=strategy) as executor:
+def test_executor_policy_enforces_approval_regardless_of_strict_flag(registry: Registry, strict: bool) -> None:
+    policy = ExecutionPolicy(strict=strict, gate_destructive=True)
+    strategy = build_standard_strategy(registry=registry, policy=policy)
+    with pytest.raises(TypeError, match="strategy"):
+        Executor(registry, strategy=strategy)
+    with Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), policy=policy) as executor:
         assert executor.validate("orders.delete_order").requires_approval
-        assert executor.governance_state().policy_strict is strict
-        if strict:
-            with pytest.raises(ApprovalDeniedError):
-                executor.call("orders.delete_order")
-        else:
-            assert executor.call("orders.delete_order") == {"status": "executed"}
+        assert executor.governance_state().policy_strict
+        with pytest.raises(ApprovalDeniedError):
+            executor.call("orders.delete_order")
 
 
 # ---------------------------------------------------------------------------
@@ -301,7 +306,13 @@ class TestApprovalGateWithPolicy:
     def test_policy_forces_approval_handler_consulted(self, registry: Registry) -> None:
         handler = RecordingHandler(status="approved")
         policy = ExecutionPolicy([PolicyRule("orders.delete_*", requires_approval=True, reason="sign-off")])
-        executor = Executor(registry=registry, approval_handler=handler, policy=policy)
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=NoopAuditSink(),
+            registry=registry,
+            governed_approval_handler=RequestOnlyApproval(handler.request_approval),
+            policy=policy,
+        )
         result = executor.call("orders.delete_order")
         assert result["status"] == "executed"
         assert len(handler.requests) == 1
@@ -309,99 +320,129 @@ class TestApprovalGateWithPolicy:
 
     def test_policy_forces_approval_deny_blocks(self, registry: Registry) -> None:
         policy = ExecutionPolicy([PolicyRule("orders.delete_*", requires_approval=True)])
-        executor = Executor(registry=registry, approval_handler=AlwaysDenyHandler(), policy=policy)
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=NoopAuditSink(),
+            registry=registry,
+            governed_approval_handler=RequestOnlyApproval(AlwaysDenyHandler().request_approval),
+            policy=policy,
+        )
         with pytest.raises(ApprovalDeniedError):
             executor.call("orders.delete_order")
 
-    def test_policy_exempts_module_handler_not_consulted(self, registry: Registry) -> None:
+    def test_policy_cannot_waive_declared_approval(self, registry: Registry) -> None:
         handler = RecordingHandler(status="rejected")
         policy = ExecutionPolicy([PolicyRule("admin.reset", requires_approval=False)])
-        executor = Executor(registry=registry, approval_handler=handler, policy=policy)
-        result = executor.call("admin.reset")
-        assert result["status"] == "executed"
-        assert handler.requests == []
+        executor = Executor(
+            registry,
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=NoopAuditSink(),
+            governed_approval_handler=RequestOnlyApproval(handler.request_approval),
+            policy=policy,
+        )
+        with pytest.raises(ApprovalDeniedError):
+            executor.call("admin.reset")
+        assert len(handler.requests) == 1
 
     def test_strict_policy_fails_closed_without_handler(self, registry: Registry) -> None:
         policy = ExecutionPolicy(strict=True)
-        executor = Executor(registry=registry, policy=policy)
-        with pytest.raises(ApprovalDeniedError, match="fails closed"):
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry, policy=policy
+        )
+        with pytest.raises(ApprovalDeniedError, match="no ApprovalHandler"):
             executor.call("admin.reset")
 
     def test_strict_policy_without_gated_modules_executes(self, registry: Registry) -> None:
         policy = ExecutionPolicy(strict=True)
-        executor = Executor(registry=registry, policy=policy)
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry, policy=policy
+        )
         result = executor.call("orders.list_orders")
         assert result["status"] == "executed"
 
-    def test_no_handler_warns_once_and_skips(self, registry: Registry, caplog: pytest.LogCaptureFixture) -> None:
-        """Explicit compatibility warns once before continuing without a handler."""
-        executor = Executor(registry=registry, policy=ExecutionPolicy(strict=False))
+    def test_missing_handler_records_denial_on_each_attempt(self, registry: Registry) -> None:
+        audit = InMemoryAuditSink()
+        executor = Executor(
+            registry, authorizer=AllowAllAuthorizer(), audit_sink=audit, policy=ExecutionPolicy(strict=False)
+        )
+        for _ in range(2):
+            with pytest.raises(ApprovalDeniedError):
+                executor.call("admin.reset")
+        assert [record.approval_status for record in audit.records] == ["rejected", "rejected"]
+        assert all(record.phase == "outcome" and record.execution_state == "not_executed" for record in audit.records)
+        assert len({record.attempt_id for record in audit.records}) == 2
+
+    @pytest.mark.parametrize(
+        ("module_id", "module", "warning"),
+        [
+            ("orders.delete_order", DestructiveNoApprovalModule(), True),
+            ("orders.list_orders", PlainModule(), False),
+        ],
+    )
+    def test_standalone_gate_warns_once_for_ungated_destructive_module(
+        self, module_id, module, warning, caplog
+    ) -> None:
+        gate = BuiltinApprovalGate(policy=ExecutionPolicy(gate_destructive=False))
+        context = PipelineContext(module_id=module_id, inputs={}, context=Context.create(), module=module)
         with caplog.at_level(logging.WARNING, logger="apcore.builtin_steps"):
-            result = executor.call("admin.reset")
-            assert result["status"] == "executed"
-            result = executor.call("admin.reset")
-            assert result["status"] == "executed"
-
-        warnings = [r for r in caplog.records if "no ApprovalHandler is configured" in r.message]
-        assert len(warnings) == 1
-        assert "admin.reset" in warnings[0].getMessage()
-
-    def test_destructive_ungated_warns_once(self, registry: Registry, caplog: pytest.LogCaptureFixture) -> None:
-        executor = Executor(registry=registry, policy=ExecutionPolicy(gate_destructive=False))
-        with caplog.at_level(logging.WARNING, logger="apcore.builtin_steps"):
-            executor.call("orders.delete_order")
-            executor.call("orders.delete_order")
-
-        warnings = [r for r in caplog.records if "destructive=True" in r.message]
-        assert len(warnings) == 1
-        assert "orders.delete_order" in warnings[0].getMessage()
-
-    def test_non_destructive_module_no_warning(self, registry: Registry, caplog: pytest.LogCaptureFixture) -> None:
-        executor = Executor(registry=registry)
-        with caplog.at_level(logging.WARNING, logger="apcore.builtin_steps"):
-            executor.call("orders.list_orders")
-        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+            for _ in range(2):
+                assert asyncio.run(gate.execute(context)).action == "continue"
+        warnings = [record.message for record in caplog.records if "destructive=True" in record.message]
+        assert len(warnings) == int(warning)
+        if warning:
+            assert module_id in warnings[0]
 
     def test_gate_destructive_covers_destructive_module(self, registry: Registry) -> None:
         handler = RecordingHandler(status="approved")
         policy = ExecutionPolicy(gate_destructive=True)
-        executor = Executor(registry=registry, approval_handler=handler, policy=policy)
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=NoopAuditSink(),
+            registry=registry,
+            governed_approval_handler=RequestOnlyApproval(handler.request_approval),
+            policy=policy,
+        )
         result = executor.call("orders.delete_order")
         assert result["status"] == "executed"
         assert len(handler.requests) == 1
 
-    def test_policy_override_audit_logged(self, registry: Registry, caplog: pytest.LogCaptureFixture) -> None:
-        policy = ExecutionPolicy([PolicyRule("orders.delete_*", requires_approval=True, reason="sign-off")])
-        executor = Executor(registry=registry, approval_handler=AutoApproveHandler(), policy=policy)
+    @pytest.mark.parametrize("matches", [True, False])
+    def test_standalone_gate_reports_matching_policy_overrides(self, matches, caplog) -> None:
+        rule = PolicyRule("orders.*" if matches else "other.*", requires_approval=True, reason="sign-off")
+        gate = BuiltinApprovalGate(handler=AutoApproveHandler(), policy=ExecutionPolicy([rule]))
+        ctx = PipelineContext(module_id="orders.list_orders", inputs={}, context=Context.create(), module=PlainModule())
         with caplog.at_level(logging.INFO, logger="apcore.builtin_steps"):
-            executor.call("orders.delete_order")
+            assert asyncio.run(gate.execute(ctx)).action == "continue"
+        entries = [record.message for record in caplog.records if "Policy override" in record.message]
+        assert len(entries) == int(matches)
+        if matches:
+            assert "orders.list_orders" in entries[0]
+            assert "sign-off" in entries[0]
 
-        audits = [r for r in caplog.records if "Policy override" in r.message]
-        assert len(audits) == 1
-        message = audits[0].getMessage()
-        assert "orders.delete_order" in message
-        assert "sign-off" in message
-
-    def test_no_audit_when_policy_does_not_override(self, registry: Registry, caplog: pytest.LogCaptureFixture) -> None:
-        policy = ExecutionPolicy([PolicyRule("other.*", requires_approval=True)])
-        executor = Executor(registry=registry, policy=policy)
-        with caplog.at_level(logging.INFO, logger="apcore.builtin_steps"):
-            executor.call("orders.list_orders")
-        assert [r for r in caplog.records if "Policy override" in r.message] == []
-
-    def test_set_policy_at_runtime(self, registry: Registry) -> None:
-        executor = Executor(
-            registry=registry, approval_handler=AlwaysDenyHandler(), policy=ExecutionPolicy(gate_destructive=False)
-        )
-        assert executor.call("orders.delete_order")["status"] == "executed"
-
-        executor.set_policy(ExecutionPolicy([PolicyRule("orders.delete_*", requires_approval=True)]))
-        with pytest.raises(ApprovalDeniedError):
-            executor.call("orders.delete_order")
-
-        executor.set_policy(None)
-        with pytest.raises(ApprovalDeniedError):
-            executor.call("orders.delete_order")
+    def test_policy_is_configured_per_executor(self, registry: Registry) -> None:
+        approval = RequestOnlyApproval(AlwaysDenyHandler().request_approval)
+        permissive = ExecutionPolicy(gate_destructive=False)
+        strict = ExecutionPolicy([PolicyRule("orders.delete_*", requires_approval=True)])
+        with (
+            Executor(
+                registry,
+                authorizer=AllowAllAuthorizer(),
+                audit_sink=NoopAuditSink(),
+                governed_approval_handler=approval,
+                policy=permissive,
+            ) as allowed,
+            Executor(
+                registry,
+                authorizer=AllowAllAuthorizer(),
+                audit_sink=NoopAuditSink(),
+                governed_approval_handler=approval,
+                policy=strict,
+            ) as denied,
+        ):
+            assert allowed.call("orders.delete_order")["status"] == "executed"
+            with pytest.raises(ApprovalDeniedError):
+                denied.call("orders.delete_order")
+            assert allowed.call("orders.delete_order")["status"] == "executed"
 
     def test_policy_gated_request_upholds_annotations_contract(self, registry: Registry) -> None:
         """ApprovalRequest.annotations must keep the 'requires_approval is guaranteed
@@ -409,7 +450,13 @@ class TestApprovalGateWithPolicy:
         module that declares requires_approval=False."""
         handler = RecordingHandler(status="approved")
         policy = ExecutionPolicy([PolicyRule("orders.delete_*", requires_approval=True)])
-        executor = Executor(registry=registry, approval_handler=handler, policy=policy)
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=NoopAuditSink(),
+            registry=registry,
+            governed_approval_handler=RequestOnlyApproval(handler.request_approval),
+            policy=policy,
+        )
         executor.call("orders.delete_order")
 
         assert len(handler.requests) == 1
@@ -420,7 +467,13 @@ class TestApprovalGateWithPolicy:
     def test_gate_destructive_request_upholds_annotations_contract(self, registry: Registry) -> None:
         """gate_destructive-driven approval also presents effective annotations."""
         handler = RecordingHandler(status="approved")
-        executor = Executor(registry=registry, approval_handler=handler, policy=ExecutionPolicy(gate_destructive=True))
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=NoopAuditSink(),
+            registry=registry,
+            governed_approval_handler=RequestOnlyApproval(handler.request_approval),
+            policy=ExecutionPolicy(gate_destructive=True),
+        )
         executor.call("orders.delete_order")
 
         assert len(handler.requests) == 1
@@ -434,7 +487,13 @@ class TestApprovalGateWithPolicy:
         policy = ExecutionPolicy(
             [PolicyRule("admin.reset", destructive=True)],
         )
-        executor = Executor(registry=registry, approval_handler=handler, policy=policy)
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=NoopAuditSink(),
+            registry=registry,
+            governed_approval_handler=RequestOnlyApproval(handler.request_approval),
+            policy=policy,
+        )
         executor.call("admin.reset")
 
         assert len(handler.requests) == 1
@@ -443,137 +502,47 @@ class TestApprovalGateWithPolicy:
         assert annotations.destructive is True  # policy-effective, module declared False
 
     def test_from_registry_accepts_policy(self, registry: Registry) -> None:
-        policy = ExecutionPolicy([PolicyRule("admin.*", requires_approval=False)])
+        policy = ExecutionPolicy([PolicyRule("orders.list_orders", requires_approval=True)])
         handler = RecordingHandler(status="rejected")
-        executor = Executor.from_registry(registry, approval_handler=handler, policy=policy)
-        assert executor.call("admin.reset")["status"] == "executed"
-        assert handler.requests == []
-
-
-# ---------------------------------------------------------------------------
-# Governance events on the event bus (apcore#77)
-# ---------------------------------------------------------------------------
-
-
-class CollectingEmitter:
-    """Duck-typed EventEmitter that records events synchronously."""
-
-    def __init__(self) -> None:
-        self.events: list[Any] = []
-
-    def emit(self, event: Any) -> None:
-        self.events.append(event)
-
-    def of_type(self, event_type: str) -> list[Any]:
-        return [e for e in self.events if e.event_type == event_type]
-
-
-class TestGovernanceEvents:
-    def test_approved_decision_event(self, registry: Registry) -> None:
-        emitter = CollectingEmitter()
-        executor = Executor(registry=registry, approval_handler=AutoApproveHandler())
-        executor.add_observer(emitter.emit)
-        executor.call("admin.reset")
-
-        events = emitter.of_type("approval.decision")
-        assert len(events) == 1
-        event = events[0]
-        assert event.module_id == "admin.reset"
-        assert event.severity == "info"
-        assert event.payload["status"] == "approved"
-        assert event.payload["approved_by"] == "auto"
-        assert event.payload["trace_id"]
-
-    def test_rejected_decision_event_severity_warn(self, registry: Registry) -> None:
-        emitter = CollectingEmitter()
-        executor = Executor(registry=registry, approval_handler=AlwaysDenyHandler())
-        executor.add_observer(emitter.emit)
-        with pytest.raises(ApprovalDeniedError):
-            executor.call("admin.reset")
-
-        events = emitter.of_type("approval.decision")
-        assert len(events) == 1
-        assert events[0].severity == "warn"
-        assert events[0].payload["status"] == "rejected"
-
-    def test_strict_fail_closed_emits_decision_event(self, registry: Registry) -> None:
-        emitter = CollectingEmitter()
-        executor = Executor(registry=registry, policy=ExecutionPolicy(strict=True))
-        executor.add_observer(emitter.emit)
-        with pytest.raises(ApprovalDeniedError):
-            executor.call("admin.reset")
-
-        events = emitter.of_type("approval.decision")
-        assert len(events) == 1
-        assert events[0].severity == "warn"
-        assert events[0].payload["status"] == "rejected"
-
-    def test_policy_override_event(self, registry: Registry) -> None:
-        emitter = CollectingEmitter()
-        policy = ExecutionPolicy([PolicyRule("orders.delete_*", requires_approval=True, reason="sign-off")])
-        executor = Executor(
-            registry=registry, approval_handler=AutoApproveHandler(), policy=policy
+        executor = Executor.from_registry(
+            registry,
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=NoopAuditSink(),
+            governed_approval_handler=RequestOnlyApproval(handler.request_approval),
+            policy=policy,
         )
-        executor.add_observer(emitter.emit)
-        executor.call("orders.delete_order")
+        with pytest.raises(ApprovalDeniedError):
+            executor.call("orders.list_orders")
+        assert [request.module_id for request in handler.requests] == ["orders.list_orders"]
 
-        overrides = emitter.of_type("policy.override")
-        assert len(overrides) == 1
-        data = overrides[0].payload
-        assert data["module_id"] == "orders.delete_order"
-        assert data["pattern"] == "orders.delete_*"
-        assert data["requires_approval"] is True
-        assert data["needs_approval"] is True
-        assert data["reason"] == "sign-off"
-        # The final adjudication is a separate event.
-        assert len(emitter.of_type("approval.decision")) == 1
 
-    def test_no_events_when_gate_not_involved(self, registry: Registry) -> None:
-        emitter = CollectingEmitter()
-        executor = Executor(registry=registry, approval_handler=AutoApproveHandler())
-        executor.add_observer(emitter.emit)
-        executor.call("orders.list_orders")
-        assert emitter.of_type("approval.decision") == []
-        assert emitter.of_type("policy.override") == []
-
-    def test_no_decision_event_when_gate_skipped_without_handler(self, registry: Registry) -> None:
-        """Non-strict skip (spec §7.4) emits no decision event — parity with the
-        'no audit log when gate skipped' contract."""
-        emitter = CollectingEmitter()
-        executor = Executor(registry=registry, policy=ExecutionPolicy(strict=False))
-        executor.add_observer(emitter.emit)
-        executor.call("admin.reset")
-        assert emitter.of_type("approval.decision") == []
-
-    def test_acl_denied_event(self, registry: Registry) -> None:
-        from acl_provider_fixture import MemoryAclProvider
-        from apcore.errors import ACLDeniedError
-
-        emitter = CollectingEmitter()
-        executor = Executor(registry=registry, acl=MemoryAclProvider(rules=[], default_effect="deny"))
-        executor.add_observer(emitter.emit)
+class TestGovernanceRecords:
+    def test_acl_denial_records_the_phase_and_trace(self, registry: Registry) -> None:
+        audit = InMemoryAuditSink()
+        executor = Executor(registry, authorizer=DenyAllAuthorizer(), audit_sink=audit)
         with pytest.raises(ACLDeniedError):
             executor.call("orders.list_orders")
+        [record] = audit.records
+        assert record.module_id == "orders.list_orders"
+        assert record.auth_phase == "pre_execute"
+        assert record.error_code == "ACL_DENIED"
+        assert record.execution_state == "not_executed"
+        assert record.caller_id is None
+        assert record.trace_id
 
-        events = emitter.of_type("acl.denied")
-        assert len(events) == 1
-        assert events[0].severity == "warn"
-        assert events[0].payload["module_id"] == "orders.list_orders"
-        # caller_id mirrors what the ACL used to decide — None at a top-level
-        # entry (no upstream caller in the call chain); the field carries the
-        # calling module on inter-module calls, which is the ACL's real subject.
-        assert "caller_id" in events[0].payload
-        assert events[0].payload["trace_id"]
-
-    def test_acl_denied_event_not_emitted_in_preflight(self, registry: Registry) -> None:
-        """validate() runs the ACL step in dry_run — it must NOT emit a denial event."""
-        from acl_provider_fixture import MemoryAclProvider
-
-        emitter = CollectingEmitter()
-        executor = Executor(registry=registry, acl=MemoryAclProvider(rules=[], default_effect="deny"))
-        executor.add_observer(emitter.emit)
-        executor.validate("orders.list_orders", {})
-        assert emitter.of_type("acl.denied") == []
+    def test_acl_denial_audits_only_the_outcome_in_preflight(self, registry: Registry) -> None:
+        audit = InMemoryAuditSink()
+        events = []
+        executor = Executor(registry, authorizer=DenyAllAuthorizer(), audit_sink=audit)
+        executor.add_observer(events.append)
+        report = executor.validate("orders.list_orders", {})
+        assert not report.valid
+        assert [error["code"] for error in report.errors] == ["ACL_DENIED"]
+        [record] = audit.records
+        assert record.phase == "outcome"
+        assert record.approval_status == "not_required"
+        assert record.redacted_inputs is None
+        assert not events
 
 
 # ---------------------------------------------------------------------------
@@ -584,23 +553,32 @@ class TestGovernanceEvents:
 class TestValidateWithPolicy:
     def test_validate_reports_policy_forced_approval(self, registry: Registry) -> None:
         policy = ExecutionPolicy([PolicyRule("orders.delete_*", requires_approval=True)])
-        executor = Executor(registry=registry, policy=policy)
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry, policy=policy
+        )
         preflight = executor.validate("orders.delete_order", {})
         assert preflight.requires_approval is True
 
     def test_validate_reports_gate_destructive(self, registry: Registry) -> None:
-        executor = Executor(registry=registry, policy=ExecutionPolicy(gate_destructive=True))
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=NoopAuditSink(),
+            registry=registry,
+            policy=ExecutionPolicy(gate_destructive=True),
+        )
         preflight = executor.validate("orders.delete_order", {})
         assert preflight.requires_approval is True
 
-    def test_validate_reports_policy_exemption(self, registry: Registry) -> None:
+    def test_validate_preserves_declared_approval_requirement(self, registry: Registry) -> None:
         policy = ExecutionPolicy([PolicyRule("admin.reset", requires_approval=False)])
-        executor = Executor(registry=registry, policy=policy)
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry, policy=policy
+        )
         preflight = executor.validate("admin.reset", {})
-        assert preflight.requires_approval is False
+        assert preflight.requires_approval is True
 
     def test_validate_without_policy_unchanged(self, registry: Registry) -> None:
-        executor = Executor(registry=registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
         assert executor.validate("admin.reset", {}).requires_approval is True
         assert executor.validate("orders.list_orders", {}).requires_approval is False
 
@@ -738,7 +716,13 @@ class TestPolicyCallSite:
 
     def test_the_approval_gate_passes_the_call_site(self, registry: Registry) -> None:
         policy = _CallSiteRecordingPolicy([PolicyRule("admin.reset", requires_approval=True)])
-        executor = Executor(registry=registry, approval_handler=AutoApproveHandler(), policy=policy)
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=NoopAuditSink(),
+            registry=registry,
+            governed_approval_handler=RequestOnlyApproval(AutoApproveHandler().request_approval),
+            policy=policy,
+        )
         context = Context.create()
         executor.call("admin.reset", {"scope": "all"}, context=context)
 
@@ -762,7 +746,13 @@ class TestPolicyCallSite:
         the ``apcore.policy.override`` payload.
         """
         policy = _CallSiteRecordingPolicy([PolicyRule("admin.reset", requires_approval=True)])
-        executor = Executor(registry=registry, approval_handler=AutoApproveHandler(), policy=policy)
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=NoopAuditSink(),
+            registry=registry,
+            governed_approval_handler=RequestOnlyApproval(AutoApproveHandler().request_approval),
+            policy=policy,
+        )
         with pytest.raises(ApprovalDeniedError):
             executor.call("admin.reset", {"scope": "all", "_approval_token": "tok"})
         assert policy.seen
@@ -771,7 +761,9 @@ class TestPolicyCallSite:
     def test_preflight_passes_the_call_site_too(self, registry: Registry) -> None:
         """§7.9.5 reports the verdict the gate will enforce, from the same inputs."""
         policy = _CallSiteRecordingPolicy([PolicyRule("admin.reset", requires_approval=True)])
-        executor = Executor(registry=registry, policy=policy)
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry, policy=policy
+        )
         executor.validate("admin.reset", {"scope": "all"})
         assert any(args == {"scope": "all"} for _, args, _ in policy.seen)
 
@@ -809,7 +801,13 @@ class TestPolicyCallSite:
                 return base
 
         handler = RecordingHandler(status="approved")
-        executor = Executor(registry=registry, approval_handler=handler, policy=AmountPolicy())
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=NoopAuditSink(),
+            registry=registry,
+            governed_approval_handler=RequestOnlyApproval(handler.request_approval),
+            policy=AmountPolicy(),
+        )
         executor.call("orders.list_orders", {"amount": 5})
         assert handler.requests == [], "a small call is not gated"
         executor.call("orders.list_orders", {"amount": 5000})

@@ -27,10 +27,9 @@ from conformance.canonical_fixtures import (
     spec_repo_env,
 )
 
+from apcore import AllowAllAuthorizer, NoopAuditSink
 from apcore.context import Context, Identity
 from apcore.errors import (
-    ModuleLoadError,
-    VersionConstraintError,
     CallDepthExceededError,
     CallFrequencyExceededError,
     CircularCallError,
@@ -43,7 +42,7 @@ from apcore.schema.model import SchemaModelCompiler
 from apcore.schema.validator import SchemaValidator
 from apcore.utils.call_chain import guard_call_chain
 from apcore.utils.normalize import normalize_to_canonical_id
-from apcore.utils.pattern import calculate_specificity, match_glob, match_pattern
+from apcore.utils.pattern import match_glob, match_pattern
 from apcore.version import VersionIncompatibleError, negotiate_version
 
 # ---------------------------------------------------------------------------
@@ -965,7 +964,7 @@ def test_annotations_extra_round_trip(case: dict[str, Any]) -> None:
 
 import asyncio  # noqa: E402
 
-from apcore.approval import ApprovalResult  # noqa: E402
+from apcore.approval import ApprovalResult, InMemoryGovernedApprovalHandler  # noqa: E402
 from apcore.builtin_steps import BuiltinApprovalGate  # noqa: E402
 from apcore.errors import ApprovalDeniedError, ApprovalPendingError, ApprovalTimeoutError  # noqa: E402
 from apcore.pipeline import PipelineContext  # noqa: E402
@@ -997,21 +996,12 @@ class _FixtureApprovalHandler:
             metadata=result_data.get("metadata"),
         )
         self.called = False
-        self.resume_arguments: dict[str, Any] | None = None
 
     async def request_approval(self, request: Any) -> ApprovalResult:
         self.called = True
         return self._result
 
     async def check_approval(self, approval_id: str) -> ApprovalResult:
-        self.called = True
-        return self._result
-
-
-class _ScopedFixtureApprovalHandler(_FixtureApprovalHandler):
-    async def check_approval_for_call(self, approval_id: str, request: Any) -> ApprovalResult:
-        assert request.module_id == "test.module"
-        self.resume_arguments = request.arguments
         self.called = True
         return self._result
 
@@ -1063,8 +1053,7 @@ def test_approval_gate(case: dict[str, Any]) -> None:
     handler: _FixtureApprovalHandler | None = None
     resume = case.get("resume", {})
     if case["approval_handler_configured"] and case["approval_result"] is not None:
-        handler_type = _ScopedFixtureApprovalHandler if resume.get("scoped_handler") else _FixtureApprovalHandler
-        handler = handler_type(case["approval_result"])
+        handler = _FixtureApprovalHandler(case["approval_result"])
 
     policy_data = case.get("execution_policy")
     policy = ExecutionPolicy.from_dict(policy_data) if policy_data is not None else None
@@ -1081,6 +1070,41 @@ def test_approval_gate(case: dict[str, Any]) -> None:
     )
 
     expected = case["expected"]
+
+    if expected.get("error_code") == "APPROVAL_PENDING" or resume.get("scoped_handler"):
+        from apcore.executor import Executor
+        from apcore.registry import Registry
+
+        class Issuer(InMemoryGovernedApprovalHandler):
+            async def request_approval(self, request):
+                assert handler is not None
+                supplied = await handler.request_approval(request)
+                if resume:
+                    assert request.arguments == expected["resume_arguments"]
+                    assert request.binding is not None
+                    correlation = self.issue_grant(resume["credential"], request.binding)
+                    return ApprovalResult("pending", audit_id=correlation)
+                return supplied
+
+        issuer = Issuer()
+        registry = Registry()
+        registry.register("test.module", module)
+        with Executor(
+            registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), governed_approval_handler=issuer
+        ) as executor:
+            with pytest.raises(ApprovalPendingError) as pending:
+                executor.call("test.module", resume.get("arguments", {}))
+            if resume:
+                assert executor.call("test.module", pipe_ctx.inputs) == {}
+                assert issuer.is_consumed(resume["credential"])
+            else:
+                assert pending.value.code == expected["error_code"]
+                assert pending.value.approval_id is None
+                assert expected["approval_id"] not in repr(pending.value.to_dict())
+                assert pending.value.result.status == expected["result"]["status"]
+                assert pending.value.result.metadata is None
+        assert handler is not None and handler.called is expected["gate_invoked"]
+        return
 
     async def _run() -> None:
         case_id = case["id"]
@@ -1113,9 +1137,6 @@ def test_approval_gate(case: dict[str, Any]) -> None:
         assert (
             gate_invoked == expected["gate_invoked"]
         ), f"gate_invoked: expected {expected['gate_invoked']}, got {gate_invoked}"
-        if "resume_arguments" in expected:
-            assert handler is not None
-            assert handler.resume_arguments == expected["resume_arguments"]
 
     asyncio.run(_run())
 
@@ -1307,7 +1328,7 @@ class _EchoModule(_CtxCreateModule):
 def _build_executor_with_echo(module_id: str = "test.echo") -> _CtxCreateExecutor:
     reg = _CtxCreateRegistry()
     reg.register(module_id, _EchoModule())
-    return _CtxCreateExecutor(registry=reg)
+    return _CtxCreateExecutor(registry=reg, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
 
 
 def _assert_trace_id(trace_id: str, pattern: str) -> None:

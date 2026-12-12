@@ -22,7 +22,10 @@
  * direction is the whole argument. The controls at the bottom pin both.
  */
 
-import { describe, it, expect } from 'vitest';
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryGovernedApprovalHandler } from '../src/approval.js';
 import { Registry } from '../src/registry/registry.js';
 import { Executor } from '../src/executor.js';
 
@@ -43,27 +46,19 @@ const declaringModule = {
   annotations: { requiresApproval: true },
 };
 
-function countingHandler(): { handler: unknown; calls: () => number; seen: () => any } {
-  let calls = 0;
-  let seen: any = null;
-  return {
-    handler: {
-      requestApproval: async (request: any) => {
-        calls++;
-        seen = request.annotations;
-        return { status: 'approved', approvedBy: 'probe' };
-      },
-      checkApproval: async () => ({ status: 'approved' }),
-    },
-    calls: () => calls,
-    seen: () => seen,
-  };
+function countingHandler() {
+  const handler = new InMemoryGovernedApprovalHandler('approved');
+  const requestApproval = vi.spyOn(handler, 'requestApproval');
+  return { handler, requestApproval };
 }
 
-function executorOver(registry: Registry, handler?: unknown): Executor {
-  const ex = new Executor({ registry });
-  if (handler !== undefined) ex.setApprovalHandler(handler as never);
-  return ex;
+function executorOver(registry: Registry, handler?: InMemoryGovernedApprovalHandler): Executor {
+  return new Executor({
+    registry,
+    authorizer: new LocalTestAuthorizer(),
+    auditSink: new LocalTestAuditSink(),
+    governedApprovalHandler: handler,
+  });
 }
 
 describe('metadata-declared governance is enforced (D-96)', () => {
@@ -78,7 +73,7 @@ describe('metadata-declared governance is enforced (D-96)', () => {
 
     // The bypass: before this fix the module executed with a handler
     // configured and the handler was never consulted.
-    expect(h.calls()).toBe(1);
+    expect(h.requestApproval).toHaveBeenCalledOnce();
   });
 
   it('the request carries the metadata-declared destructive flag', async () => {
@@ -92,7 +87,9 @@ describe('metadata-declared governance is enforced (D-96)', () => {
 
     // A handler routing by risk takes the low-risk path when told
     // destructive=false for a call the operator marked high-risk.
-    expect(h.seen()?.destructive).toBe(true);
+    expect(h.requestApproval).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      annotations: expect.objectContaining({ destructive: true }),
+    }));
   });
 
   it('preflight reports a metadata-declared requirement', async () => {
@@ -134,7 +131,7 @@ describe('the union is a union', () => {
 
     await executorOver(registry, h.handler).call(MODULE_ID, {});
 
-    expect(h.calls()).toBe(1);
+    expect(h.requestApproval).toHaveBeenCalledOnce();
   });
 
   it('no gate when neither source declares one', async () => {
@@ -145,7 +142,7 @@ describe('the union is a union', () => {
 
     await executorOver(registry, h.handler).call(MODULE_ID, {});
 
-    expect(h.calls()).toBe(0);
+    expect(h.requestApproval).not.toHaveBeenCalled();
     expect((await executorOver(registry).validate(MODULE_ID, {}) as any).requiresApproval).toBe(false);
   });
 });

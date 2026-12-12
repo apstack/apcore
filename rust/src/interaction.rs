@@ -126,10 +126,19 @@ async fn await_interaction<T, R, F: Future<Output = Result<R, ModuleError>>>(
 ) -> Result<R, ModuleError> {
     let module_id = context.call_chain.last().map(String::as_str);
     let token = context.cancel_token.as_ref();
-    let expiration = context
-        .global_deadline
-        .and_then(deadline_remaining)
-        .and_then(|remaining| Instant::now().checked_add(remaining));
+    let governed_deadline = context
+        .runtime
+        .clock
+        .as_ref()
+        .zip(context.runtime.governed_deadline_ms);
+    let expiration = if governed_deadline.is_none() {
+        context
+            .global_deadline
+            .and_then(deadline_remaining)
+            .and_then(|remaining| Instant::now().checked_add(remaining))
+    } else {
+        None
+    };
     let deadline_error = || {
         let mut error = ModuleError::module_timeout(module_id.unwrap_or(""), 0);
         "Interaction exceeded its execution deadline".clone_into(&mut error.message);
@@ -141,7 +150,11 @@ async fn await_interaction<T, R, F: Future<Output = Result<R, ModuleError>>>(
     };
     let check_interruption = || {
         check_interaction_cancellation(token, module_id)?;
-        if expiration.is_some_and(|deadline| Instant::now() >= deadline) {
+        if governed_deadline
+            .as_ref()
+            .is_some_and(|(clock, deadline)| clock.monotonic_ms() >= *deadline)
+            || expiration.is_some_and(|deadline| Instant::now() >= deadline)
+        {
             return Err(deadline_error());
         }
         Ok(())
@@ -149,9 +162,10 @@ async fn await_interaction<T, R, F: Future<Output = Result<R, ModuleError>>>(
 
     check_interruption()?;
     let timeout = async {
-        match expiration {
-            Some(expiration) => sleep_until(expiration).await,
-            None => std::future::pending().await,
+        match (&governed_deadline, expiration) {
+            (Some((clock, deadline)), _) => clock.sleep_until_ms(*deadline).await,
+            (None, Some(expiration)) => sleep_until(expiration).await,
+            (None, None) => std::future::pending().await,
         }
     };
     let result = tokio::select! {

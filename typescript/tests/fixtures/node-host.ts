@@ -1,8 +1,8 @@
 /** Node test assembly for the pre-slim source-level integration suite. */
-import type { AclProvider } from '../../src/acl-provider.js';
+import { buildGovernanceProjection, type AclProvider } from '../../src/acl-provider.js';
 import type { GovernedApprovalHandler } from '../../src/approval.js';
-import type { AuditFailurePolicy, AuditSink } from '../../src/audit.js';
-import type { Authorizer } from '../../src/authorizer.js';
+import { NoopAuditSink, type AuditFailurePolicy, type AuditSink } from '../../src/audit.js';
+import { AllowAllAuthorizer, CallbackAuthorizer, type Authorizer } from '../../src/authorizer.js';
 import type { CapabilitySearchProvider } from '../../src/capability-discovery.js';
 import { APCore as RuntimeAPCore } from '../../src/client.js';
 import type { Clock } from '../../src/clock.js';
@@ -677,40 +677,57 @@ function assembleExecutor(options?: LegacyAPCoreOptions): Executor {
   const registry = suppliedRegistry
     ?? createRegistry?.(config, callbacks)
     ?? new Registry({ config, lifecycleCallbacks: callbacks });
-  const executor =
-    prebuiltExecutor ??
-    new Executor({
+  if (prebuiltExecutor !== undefined) return prebuiltExecutor;
+
+  let discoveredAuthorizer: Authorizer | undefined;
+  if (config !== null) {
+    const aclRoot = config.getDeclared('acl.root');
+    if (discoverAcl === undefined && aclRoot != null && aclRoot !== '') {
+      throw new InvalidInputError('Configured ACL paths require an ACL discovery plugin or a configured executor');
+    }
+    const discovered = discoverAcl?.(config);
+    if (discovered != null) {
+      discoveredAuthorizer = new CallbackAuthorizer(
+        async (request) => {
+          const args = [
+            request.callerId, request.moduleId, request.context,
+            { arguments: buildGovernanceProjection(request.inputs) },
+          ] as const;
+          const decision = discovered.asyncCheckAccess === undefined
+            ? discovered.checkAccess(...args)
+            : await discovered.asyncCheckAccess(...args);
+          return { verdict: decision.access, approvalRequired: decision.approvalRequired };
+        },
+        (moduleId, _descriptor, context) => {
+          const decision = discovered.evaluateVisibility?.(context.callerId, moduleId, context);
+          const visible = decision?.visible ?? discovered.checkAccess(context.callerId, moduleId, context).access === 'allow';
+          return { visible, accessHint: visible ? 'allowed' : 'denied' };
+        },
+      );
+    }
+  }
+
+  return new Executor({
       registry,
-      ...(options?.governed && config
+      ...(config !== null
         ? { settingsProvider: () => legacyExecutorSettings(config) }
         : { settings: legacyExecutorSettings(config) }),
       // Execution-time governance overrides for the approval gate (apcore#76).
       policy: options?.policy ?? null,
       capabilitySearchProvider: options?.capabilitySearchProvider,
       ...(options?.middlewares ? { middlewares: [...options.middlewares] } : {}),
-      ...(options?.governed !== undefined ? { governed: options.governed } : {}),
-      ...(options?.authorizer !== undefined ? { authorizer: options.authorizer } : {}),
+      authorizer: options?.authorizer === undefined
+        ? discoveredAuthorizer ?? new AllowAllAuthorizer()
+        : options.authorizer,
       ...(options?.governedApprovalHandler !== undefined
         ? { governedApprovalHandler: options.governedApprovalHandler }
         : {}),
-      ...(options?.auditSink !== undefined ? { auditSink: options.auditSink } : {}),
+      auditSink: options?.auditSink === undefined ? new NoopAuditSink() : options.auditSink,
       ...(options?.auditFailurePolicy !== undefined
         ? { auditFailurePolicy: options.auditFailurePolicy }
         : {}),
       ...(options?.clock !== undefined ? { clock: options.clock } : {}),
-    });
-
-  // Respect ACLs already configured on a supplied Executor.
-  if (config && prebuiltExecutor === undefined) {
-    const aclRoot = config.getDeclared('acl.root');
-    if (discoverAcl === undefined && aclRoot != null && aclRoot !== '') {
-      throw new InvalidInputError('Configured ACL paths require an ACL discovery plugin or a configured executor');
-    }
-    const discovered = discoverAcl?.(config);
-    if (discovered) executor.setAcl(discovered);
-  }
-
-  return executor;
+  });
 }
 
 /** Assemble the supported Node capabilities for this client. */

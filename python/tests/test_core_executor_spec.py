@@ -27,6 +27,7 @@ from typing import Any
 
 import pytest
 
+from apcore import AllowAllAuthorizer, NoopAuditSink
 from apcore.cancel import CancelToken
 from apcore.context import Context, Identity
 from apcore.errors import (
@@ -45,7 +46,6 @@ from apcore.pipeline import (
     StepResult,
 )
 from apcore.registry import Registry
-
 
 # ---------------------------------------------------------------------------
 # Minimal module + registry/executor helpers
@@ -71,7 +71,7 @@ def _make_registry(module_id: str = "test.echo") -> Registry:
 
 
 def _make_executor(module_id: str = "test.echo", settings: ExecutorSettings | None = None) -> Executor:
-    return Executor(registry=_make_registry(module_id), settings=settings)
+    return Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=_make_registry(module_id), settings=settings)
 
 
 # ---------------------------------------------------------------------------
@@ -400,7 +400,7 @@ class TestExecutorBindingContract:
         passed to another Executor.
         """
         ex_a = _make_executor()
-        ex_b = Executor(registry=_make_registry())
+        ex_b = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=_make_registry())
         ctx = Context.create()
         ex_a.call("test.echo", {"name": "x"}, context=ctx)
         assert ctx.executor is ex_a

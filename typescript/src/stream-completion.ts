@@ -1,9 +1,6 @@
 import { awaitExecution, type CancelToken, ExecutionCancelledError } from './cancel.js';
-import { ModuleError, ModuleTimeoutError, PolicyEvaluationError } from './errors.js';
+import { ModuleError } from './errors.js';
 import { trackExecution } from './execution-lifetime.js';
-import { isModuleIdempotent } from './module.js';
-import type { PipelineContext, StepTrace } from './pipeline.js';
-import { policyInvocationOf } from './policy-evaluation.js';
 
 export type StreamCompletionReason = 'completed' | 'failed' | 'cancelled' | 'timed_out' | 'consumer_closed';
 
@@ -54,33 +51,12 @@ export interface StreamExecution {
   close(): Promise<void>;
 }
 
-function classifyStep(step: StepTrace | undefined, configured: boolean): StreamStepOutcome {
-  if (step === undefined) {
-    return { status: 'skipped', reason: configured ? 'not_reached' : 'not_configured' };
-  }
-  switch (step.skipReason) {
-    case 'error_ignored': return { status: 'failed', disposition: 'ignored' };
-    case 'error_recovered': return { status: 'failed', disposition: 'recovered' };
-    case 'no_match': return { status: 'skipped', reason: 'no_match' };
-  }
-  if (step.skipped) return { status: 'skipped', reason: 'strategy_skipped' };
-  if (step.result.action === 'abort') return { status: 'failed', disposition: 'unhandled' };
-  return { status: 'passed' };
-}
-
 /** @internal Per-invocation state shared by the producer and public iterator. */
 export class StreamCompletionTracker {
-  context: PipelineContext | null = null;
   output: Chunk | null = null;
-  inPostProcessing = false;
-  terminalErrorCode: string | null = null;
   auditMetadata: StreamAuditMetadata | null = null;
-  armDeadline?: (deadline: number | null) => void;
-  watchPostCancellation?: (token: CancelToken | null) => void;
-  private governedOutputValidation: StreamStepOutcome | undefined;
-  private governedMiddlewareAfter: StreamStepOutcome | undefined;
-
-  constructor(private readonly configuredSteps: readonly string[]) {}
+  private governedOutputValidation: StreamStepOutcome = { status: 'skipped', reason: 'not_reached' };
+  private governedMiddlewareAfter: StreamStepOutcome = { status: 'skipped', reason: 'not_reached' };
 
   recordAuditMetadata(meta: StreamAuditMetadata): void {
     this.auditMetadata = { ...meta };
@@ -100,18 +76,10 @@ export class StreamCompletionTracker {
   }
 
   result(reason: StreamCompletionReason, errorCode: string | null): StreamCompletion {
-    const context = this.context;
-    // A native Phase 1 deliberately skips post steps. Only the real Phase 3
-    // trace may assign an outcome to those steps.
-    const trace = context?.outputStream != null && !this.inPostProcessing ? null : context?.trace;
-    const step = (name: string) => classifyStep(
-      trace?.steps.find((entry) => entry.name === name),
-      (context?.strategy?.steps.some((candidate) => candidate.name === name)) ?? this.configuredSteps.includes(name),
-    );
     return {
       reason, errorCode, output: this.output,
-      outputValidation: this.governedOutputValidation ?? step('output_validation'),
-      middlewareAfter: this.governedMiddlewareAfter ?? step('middleware_after'),
+      outputValidation: { ...this.governedOutputValidation },
+      middlewareAfter: { ...this.governedMiddlewareAfter },
       ...(this.auditMetadata ?? {}),
     };
   }
@@ -133,124 +101,48 @@ export function createStreamExecution(
   token: CancelToken,
   moduleId: string,
   tracker: StreamCompletionTracker,
-  callerDeadline: number | null,
-  awaitCleanupOnClose = false,
 ): StreamExecution {
   let resolve!: (receipt: StreamCompletion) => void;
   const completion = new Promise<StreamCompletion>((publish) => { resolve = publish; });
   let settled = false;
   let closed = false;
-  let startedAt: number | undefined;
-  let deadlineMs: number | undefined;
-  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-  let interruption: ModuleError | undefined;
-  let postSignal: AbortSignal | undefined;
+  let started = false;
+  let interruption: ExecutionCancelledError | undefined;
   const end = { done: true, value: undefined } as const;
 
-  function settle(reason: StreamCompletionReason, errorCode = tracker.terminalErrorCode): void {
+  function settle(reason: StreamCompletionReason, errorCode: string | null = null): void {
     if (settled) return;
     settled = true;
-    clearTimeout(deadlineTimer);
     token.signal.removeEventListener('abort', onCancelled);
-    postSignal?.removeEventListener('abort', onCancelled);
     token.dispose();
     resolve(tracker.result(errorCode === null ? reason : errorReason(errorCode), errorCode));
   }
 
-  function stopSource(): void {
+  function onCancelled(): void {
+    // An outcome already recorded by the producer is authoritative. At that
+    // point cancellation can interrupt only the observers.
+    if (settled || tracker.auditMetadata !== null) return;
+    const error = new ExecutionCancelledError();
+    interruption = error;
+    token.signal.removeEventListener('abort', onCancelled);
+    token.cancel();
     const cleanup = source.return(undefined);
     trackExecution(token, cleanup);
-    void cleanup.catch(() => console.warn(`[apcore:executor] Stream cleanup failed for '${moduleId}'`));
+    void cleanup.catch(() => {}).finally(() => { settle('cancelled', error.code); });
   }
-
-  function onCancelled(): void {
-    // A governed outcome already recorded by the producer is authoritative.
-    // Cancellation at this point can cut short observers only.
-    if (settled || (awaitCleanupOnClose && tracker.auditMetadata !== null)) return;
-    interruption = new ExecutionCancelledError();
-    if (awaitCleanupOnClose) {
-      token.signal.removeEventListener('abort', onCancelled);
-      postSignal?.removeEventListener('abort', onCancelled);
-      token.cancel();
-      const cleanup = source.return(undefined);
-      trackExecution(token, cleanup);
-      void cleanup
-        .catch(() => {})
-        .finally(() => {
-          settle('cancelled', interruption!.code);
-        });
-      return;
-    }
-    settle('cancelled', interruption.code);
-    token.cancel();
-    stopSource();
-  }
-
-  function expireDeadline(): void {
-    if (settled) return;
-    const budget = Math.max(0, Math.ceil(deadlineMs! - startedAt!));
-    const context = tracker.context;
-    interruption = context !== null && policyInvocationOf(context)?.evaluating
-      ? new PolicyEvaluationError(moduleId)
-      : new ModuleTimeoutError(moduleId, budget, { retryable: isModuleIdempotent(context?.module) });
-    if (awaitCleanupOnClose) {
-      token.signal.removeEventListener('abort', onCancelled);
-      postSignal?.removeEventListener('abort', onCancelled);
-      token.cancel('timeout');
-      const cleanup = source.return(undefined);
-      trackExecution(token, cleanup);
-      void cleanup
-        .catch(() => {})
-        .finally(() => {
-          settle('timed_out', interruption!.code);
-        });
-      return;
-    }
-    // Publish the deadline's own error before the interruption reaches the
-    // producer as cancellation. Its physical shutdown may still be pending.
-    settle('timed_out', interruption.code);
-    token.cancel();
-    stopSource();
-  }
-
-  function scheduleDeadline(): void {
-    const remaining = deadlineMs! - Date.now();
-    if (remaining <= 0) expireDeadline();
-    else deadlineTimer = setTimeout(scheduleDeadline, Math.min(Math.ceil(remaining), 2_147_483_647));
-  }
-
-  tracker.armDeadline = (deadline) => {
-    if (settled || deadlineMs !== undefined || deadline === null || !Number.isFinite(deadline)) return;
-    deadlineMs = deadline * 1000;
-    scheduleDeadline();
-  };
-  tracker.watchPostCancellation = (postToken) => {
-    if (settled || postSignal || postToken === null) return;
-    postSignal = postToken.signal;
-    if (postSignal.aborted) onCancelled();
-    else postSignal.addEventListener('abort', onCancelled, { once: true });
-  };
 
   async function close(): Promise<void> {
     if (settled) return;
     closed = true;
-    if (awaitCleanupOnClose) {
-      // Remove abort listener BEFORE cancelling so onCancelled() cannot publish
-      // completion before source.return() finishes governed outcome audit settlement.
-      token.signal.removeEventListener('abort', onCancelled);
-      postSignal?.removeEventListener('abort', onCancelled);
-      token.cancel();
-      try {
-        await source.return(undefined);
-      } catch {
-        // Generator cleanup error already captured or ignored on explicit close.
-      }
-      settle('consumer_closed');
-      return;
+    // The producer records any outcome before close publishes completion.
+    token.signal.removeEventListener('abort', onCancelled);
+    token.cancel();
+    try {
+      await source.return(undefined);
+    } catch {
+      // Explicit close does not surface the producer's cleanup error.
     }
     settle('consumer_closed');
-    token.cancel();
-    stopSource();
   }
 
   const chunks: StreamExecution['chunks'] = {
@@ -258,13 +150,10 @@ export function createStreamExecution(
     async next() {
       if (settled) return end;
       try {
-        if (startedAt === undefined) {
-          startedAt = Date.now();
+        if (!started) {
+          started = true;
           if (token.signal.aborted) onCancelled();
           else token.signal.addEventListener('abort', onCancelled, { once: true });
-          if (!awaitCleanupOnClose) {
-            tracker.armDeadline?.(callerDeadline);
-          }
           if (interruption) throw interruption;
         }
         const pull = source.next();
@@ -272,7 +161,7 @@ export function createStreamExecution(
         try {
           result = await awaitExecution(pull, token, moduleId, 0, false);
         } catch (error) {
-          if (!(awaitCleanupOnClose && tracker.auditMetadata !== null && error instanceof ExecutionCancelledError)) {
+          if (tracker.auditMetadata === null || !(error instanceof ExecutionCancelledError)) {
             throw error;
           }
           // After audit, the producer applies cancellation to observer work.
@@ -280,7 +169,6 @@ export function createStreamExecution(
           result = await pull;
         }
         if (closed) return end;
-        if (!awaitCleanupOnClose && !settled && deadlineMs !== undefined && Date.now() >= deadlineMs) expireDeadline();
         if (interruption) throw interruption;
         if (result.done) settle('completed');
         return result;

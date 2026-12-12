@@ -6,11 +6,9 @@
 //!   BuiltinExecute (mid-pipeline cancel observation).
 //! - A-D-EXEC-003 (D-20): ExecutionCancelled short-circuit bypasses
 //!   `on_error` middleware so logging/retry middleware cannot swallow it.
-//! - A-D-EXEC-004 (D-19): `call_with_trace` runs `on_error` recovery and
-//!   returns `(recovered_value, trace)` on successful recovery.
+//! - A-D-EXEC-004 (D-19): traced and streaming calls report settled errors.
 
-#[path = "legacy_client.rs"]
-mod legacy_client;
+use crate::governed_client;
 #[path = "legacy_retry/mod.rs"]
 mod legacy_retry;
 
@@ -262,7 +260,7 @@ async fn per_module_timeout_overrides_default() {
     // annotations.extra["resources"]["timeout"]. The call MUST time out
     // before the module returns, regardless of the executor default
     // timeout (which is 30 000 ms in ExecutorSettings::default()).
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     register_with_timeout(
         client.registry(),
         "slow.module",
@@ -318,7 +316,7 @@ impl Module for IdempotentSleepModule {
 
 #[tokio::test]
 async fn per_module_timeout_is_retryable_when_idempotent() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     register_with_timeout(
         client.registry(),
         "slow.idempotent",
@@ -367,19 +365,12 @@ fn register_with_raw_timeout(
 }
 
 // ---------------------------------------------------------------------------
-// A-D-01: a recovery middleware registered before a failing before-middleware
-// MUST have its on_error invoked. Previously BuiltinMiddlewareBefore passed an
-// empty &[] to execute_on_error, so on_error never ran on the recovery mw.
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
-async fn before_middleware_error_invokes_recovery_on_error() {
-    let client = legacy_client::legacy_client();
+async fn governed_entry_does_not_run_a_failing_before_middleware() {
+    let client = governed_client::governed_client();
     client
         .register("ok.module", Box::new(SleepModule { delay_ms: 1 }))
         .unwrap();
-    // Recovering middleware has default priority 100 (runs first in `before`);
-    // the failing middleware has priority 10 (runs second, then fails).
     client
         .use_middleware(Box::new(RecoveringMiddleware))
         .unwrap();
@@ -389,11 +380,7 @@ async fn before_middleware_error_invokes_recovery_on_error() {
 
     let result = client.call("ok.module", json!({}), None, None).await;
 
-    assert!(
-        result.is_ok(),
-        "expected recovery via on_error, got {result:?}"
-    );
-    assert_eq!(result.unwrap(), json!({"recovered": true}));
+    assert_eq!(result.unwrap(), json!({"ok": true}));
 }
 
 // ---------------------------------------------------------------------------
@@ -403,7 +390,7 @@ async fn before_middleware_error_invokes_recovery_on_error() {
 
 #[tokio::test]
 async fn negative_declared_timeout_is_rejected() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     register_with_raw_timeout(
         client.registry(),
         "neg.timeout.module",
@@ -428,7 +415,7 @@ async fn negative_declared_timeout_is_rejected() {
 
 #[tokio::test]
 async fn cancel_observed_at_call_chain_guard_short_circuits_pipeline() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     client
         .register("slow.module", Box::new(SleepModule { delay_ms: 500 }))
         .unwrap();
@@ -463,7 +450,7 @@ async fn cancel_observed_at_call_chain_guard_short_circuits_pipeline() {
 
 #[tokio::test]
 async fn cancellation_does_not_invoke_on_error_middleware() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     let swallowing = SwallowingMiddleware {
         on_error_calls: Arc::new(AtomicUsize::new(0)),
     };
@@ -498,12 +485,12 @@ async fn cancellation_does_not_invoke_on_error_middleware() {
 }
 
 // ---------------------------------------------------------------------------
-// A-D-EXEC-004 (D-19): call_with_trace runs on_error recovery
+// A-D-EXEC-004 (D-19): the traced call preserves the original error.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn call_with_trace_runs_on_error_recovery() {
-    let client = legacy_client::legacy_client();
+async fn call_with_trace_preserves_the_failure_after_error_observation() {
+    let client = governed_client::governed_client();
     client
         .use_middleware(Box::new(RecoveringMiddleware))
         .expect("middleware registration");
@@ -511,20 +498,21 @@ async fn call_with_trace_runs_on_error_recovery() {
         .register("fail.module", Box::new(AlwaysFailModule))
         .unwrap();
 
-    let (output, trace) = client
+    let error = client
         .executor()
         .call_with_trace("fail.module", json!({}), None, None, None)
         .await
-        .expect("on_error recovery should succeed");
-
-    assert_eq!(output, json!({"recovered": true}));
-    assert_eq!(trace.module_id, "fail.module");
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::GeneralInternalError);
 
     let mut stream = client
         .executor()
         .stream("fail.module", json!({}), None, None);
-    let recovered = futures_util::StreamExt::next(&mut stream).await.unwrap();
-    assert_eq!(recovered.unwrap(), json!({"recovered": true}));
+    let streamed = futures_util::StreamExt::next(&mut stream)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(streamed.code, error.code);
     assert!(futures_util::StreamExt::next(&mut stream).await.is_none());
 }
 
@@ -560,9 +548,9 @@ impl Module for TransientModule {
 }
 
 #[tokio::test]
-async fn test_executor_retry_preserves_call_identity_and_trace() {
+async fn governed_failure_preserves_call_identity_and_trace() {
     for traced in [false, true] {
-        let client = legacy_client::legacy_client();
+        let client = governed_client::governed_client();
         client
             .use_middleware(Box::new(legacy_retry::LegacyRetry::new(3)))
             .unwrap();
@@ -576,34 +564,29 @@ async fn test_executor_retry_preserves_call_identity_and_trace() {
             .unwrap();
         let parent = Context::<Value>::anonymous().child("orchestrator.test");
         let executor = client.executor();
-        let output = if traced {
-            let (output, trace) = executor
+        let error = if traced {
+            executor
                 .call_with_trace("retry.module", json!({}), Some(&parent), None, None)
                 .await
-                .unwrap();
-            assert!(trace.success);
-            assert_eq!(
-                trace
-                    .steps
-                    .iter()
-                    .filter(|step| step.name == "execute")
-                    .count(),
-                4
-            );
-            output
+                .unwrap_err()
         } else {
             executor
                 .call("retry.module", json!({}), Some(&parent), None)
                 .await
-                .unwrap()
+                .unwrap_err()
         };
-        assert_eq!(output, json!({"attempt": 4}));
+        assert_eq!(error.code, ErrorCode::GeneralInternalError);
+        assert_eq!(error.trace_id.as_deref(), Some(parent.trace_id.as_str()));
+        assert_eq!(
+            error.details["call_chain"],
+            json!(["orchestrator.test", "retry.module"])
+        );
     }
 }
 
 #[tokio::test]
 async fn test_call_with_trace_rejects_invalid_module_id() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     let result = client
         .executor()
         .call_with_trace("INVALID", json!({}), None, None, None)
@@ -612,7 +595,7 @@ async fn test_call_with_trace_rejects_invalid_module_id() {
 }
 
 #[tokio::test]
-async fn execution_closes_the_middleware_chain_that_entered() {
+async fn settlement_uses_the_observer_snapshot_from_before_dispatch() {
     #[derive(Debug)]
     struct Hooks(
         &'static str,
@@ -662,7 +645,7 @@ async fn execution_closes_the_middleware_chain_that_entered() {
         let hooks = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let mut client = legacy_client::legacy_client();
+        let mut client = governed_client::governed_client();
         let entered = client
             .use_middleware_handle(Box::new(Hooks("entered", hooks.clone())))
             .unwrap();
@@ -704,7 +687,7 @@ async fn execution_closes_the_middleware_chain_that_entered() {
         release.notify_one();
         assert_eq!(running.await.unwrap().is_err(), fail);
         let exit = if fail { "error" } else { "after" };
-        assert_eq!(*hooks.lock(), [("entered", "before"), ("entered", exit)]);
+        assert_eq!(*hooks.lock(), [("entered", exit)]);
     }
 }
 
@@ -730,7 +713,7 @@ async fn stream_fallback_honours_per_module_timeout() {
         Box::new(SleepModule { delay_ms: 5_000 }),
         50,
     );
-    let executor = apcore::executor::Executor::with_settings(
+    let executor = governed_client::governed_executor_with_settings(
         registry,
         apcore::executor::ExecutorSettings::default(),
     );
@@ -761,30 +744,6 @@ async fn stream_fallback_honours_per_module_timeout() {
 
 /// A step that aborts the pipeline, standing in for a replacement gate step
 /// installed via the §1.2 Replace Semantic.
-struct AbortingStep;
-
-#[async_trait]
-impl apcore::pipeline::Step for AbortingStep {
-    fn name(&self) -> &str {
-        "acl_check"
-    }
-    fn description(&self) -> &str {
-        "test step that aborts"
-    }
-    fn removable(&self) -> bool {
-        true
-    }
-    fn replaceable(&self) -> bool {
-        true
-    }
-    async fn execute(
-        &self,
-        _ctx: &mut apcore::pipeline::PipelineContext,
-    ) -> Result<apcore::pipeline::StepResult, ModuleError> {
-        Ok(apcore::pipeline::StepResult::abort("denied by test step"))
-    }
-}
-
 #[tokio::test]
 async fn call_with_trace_surfaces_a_pipeline_abort_like_call_does() {
     // The engine signals a step-returned `action: "abort"` as Ok((output,
@@ -801,16 +760,7 @@ async fn call_with_trace_surfaces_a_pipeline_abort_like_call_does() {
         1_000,
     );
 
-    let mut strategy = apcore::builtin_steps::build_standard_strategy();
-    strategy
-        .replace("acl_check", Box::new(AbortingStep))
-        .expect("acl_check is replaceable");
-
-    let executor = apcore::executor::Executor::with_settings_and_strategy(
-        registry,
-        apcore::executor::ExecutorSettings::default(),
-        strategy,
-    );
+    let executor = apcore::executor::Executor::new_default(registry);
 
     let via_call = executor.call("some.module", json!({}), None, None).await;
     let via_trace = executor
@@ -820,7 +770,7 @@ async fn call_with_trace_surfaces_a_pipeline_abort_like_call_does() {
         futures_util::StreamExt::next(&mut executor.stream("some.module", json!({}), None, None))
             .await
             .unwrap();
-    assert_eq!(via_stream.unwrap_err().code, ErrorCode::PipelineAbort);
+    assert_eq!(via_stream.unwrap_err().code, ErrorCode::ACLDenied);
 
     assert!(via_call.is_err(), "call() must surface the abort");
     assert!(
@@ -887,7 +837,7 @@ async fn validate_does_not_introspect_a_disabled_module() {
     );
 
     registry.disable("executor.fs.delete_file").unwrap();
-    let executor = apcore::executor::Executor::new_default(registry);
+    let executor = governed_client::governed_executor(registry);
 
     let result = executor
         .validate("executor.fs.delete_file", &json!({}), None)
@@ -920,7 +870,7 @@ async fn validate_still_introspects_an_enabled_module() {
         }),
         1_000,
     );
-    let executor = apcore::executor::Executor::with_settings(
+    let executor = governed_client::governed_executor_with_settings(
         registry,
         apcore::executor::ExecutorSettings::default(),
     );

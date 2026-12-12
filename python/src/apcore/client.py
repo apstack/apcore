@@ -18,10 +18,14 @@ import logging
 import threading
 from collections.abc import AsyncGenerator, Awaitable, Iterable
 from contextlib import aclosing
-from typing import Any, Callable, cast
+from typing import Any, Callable, Literal, cast
 
+from apcore.approval import GovernedApprovalHandler
+from apcore.audit import AuditFailurePolicy, AuditSink
+from apcore.authorizer import Authorizer
 from apcore.bound_module import _BoundModuleDecorator, _bind_module
 from apcore.capabilities import CallableDefinition, CapabilityPage, CapabilitySearchProvider
+from apcore.clock import Clock
 from apcore.context import Context
 from apcore.errors import InvalidInputError
 from apcore.decorator import FunctionModule, _make_auto_id
@@ -34,6 +38,7 @@ from apcore.lifecycle import (
     _require_lifecycle_loop,
     _validate_drain_options,
 )
+from apcore.middleware import Middleware
 from apcore.module import ModuleAnnotations, ModuleExample, PreflightResult, PreviewResult
 from apcore.policy import ExecutionPolicy
 from apcore.registry import Registry
@@ -55,16 +60,16 @@ class APCoreOptions:
 
     registry: Registry | None = None
     executor: Executor | None = None
-    authorizer: Any = None
-    approval_handler: Any = None
-    audit_sink: Any = None
-    audit_failure_policy: str | None = None
+    authorizer: Authorizer | None = None
+    approval_handler: GovernedApprovalHandler | None = None
+    audit_sink: AuditSink | None = None
+    audit_failure_policy: AuditFailurePolicy | None = None
     policy: ExecutionPolicy | None = None
-    clock: Any = None
-    middlewares: tuple[Any, ...] = ()
+    clock: Clock | None = None
+    middlewares: tuple[Middleware, ...] = ()
     normalizers: tuple[Callable[[str, dict[str, Any], Context[Any]], dict[str, Any]], ...] = ()
     settings: ExecutorSettings | None = None
-    governed: bool = True
+    governed: Literal[True] = True
     capability_search_provider: CapabilitySearchProvider | None = None
 
 
@@ -98,7 +103,7 @@ class APCore:
         self._shutdown_lock = threading.Lock()
         self._shutdown_operation: LifecycleOperation | None = None
 
-        if not opts.governed:
+        if opts.governed is not True:
             raise InvalidInputError(message="APCore requires governed=True")
         if opts.executor is not None:
             if not opts.executor.is_governed:
@@ -142,7 +147,7 @@ class APCore:
                 authorizer=opts.authorizer,
                 governed_approval_handler=opts.approval_handler,
                 audit_sink=opts.audit_sink,
-                audit_failure_policy=opts.audit_failure_policy or "fail_closed",  # type: ignore[arg-type]
+                audit_failure_policy=opts.audit_failure_policy if opts.audit_failure_policy is not None else "fail_closed",
                 clock=opts.clock,
                 normalizers=list(opts.normalizers),
             )
@@ -249,7 +254,7 @@ class APCore:
         self,
         module_id: str,
         inputs: dict[str, Any] | None = None,
-        context: Context | None = None,
+        context: Context[Any] | None = None,
         version_hint: str | None = None,
         *,
         timeout_ms: int | None = None,
@@ -279,7 +284,7 @@ class APCore:
         self,
         module_id: str,
         inputs: dict[str, Any] | None = None,
-        context: Context | None = None,
+        context: Context[Any] | None = None,
         version_hint: str | None = None,
     ) -> dict[str, Any]:
         """Execute an asynchronous module call.
@@ -299,7 +304,7 @@ class APCore:
         self,
         module_id: str,
         inputs: dict[str, Any] | None = None,
-        context: Context | None = None,
+        context: Context[Any] | None = None,
         version_hint: str | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Stream module output chunk by chunk.
@@ -321,7 +326,7 @@ class APCore:
         self,
         module_id: str,
         inputs: dict[str, Any] | None = None,
-        context: Context | None = None,
+        context: Context[Any] | None = None,
         version_hint: str | None = None,
     ) -> StreamExecution:
         """Open one lazy stream with a separately observable completion."""
@@ -331,7 +336,7 @@ class APCore:
         self,
         module_id: str,
         inputs: dict[str, Any] | None = None,
-        context: Context | None = None,
+        context: Context[Any] | None = None,
         *,
         timeout_ms: int | None = None,
         version_hint: str | None = None,
@@ -362,7 +367,7 @@ class APCore:
         self,
         module_id: str,
         inputs: dict[str, Any] | None = None,
-        context: Context | None = None,
+        context: Context[Any] | None = None,
         *,
         version_hint: str | None = None,
     ) -> PreflightResult:
@@ -382,7 +387,7 @@ class APCore:
 
     def list_callable(
         self,
-        context: Context | None = None,
+        context: Context[Any] | None = None,
         *,
         query: str | None = None,
         prefix: str | None = None,
@@ -405,19 +410,19 @@ class APCore:
         )
 
     def get_callable_definition(
-        self, module_id: str, context: Context | None = None, *, version_hint: str | None = None
+        self, module_id: str, context: Context[Any] | None = None, *, version_hint: str | None = None
     ) -> CallableDefinition | None:
         """Expand one visible module to its complete schemas."""
         return self.executor.get_callable_definition(module_id, context, version_hint=version_hint)
 
     def get_callable_definitions(
-        self, module_ids: Iterable[str], context: Context | None = None
+        self, module_ids: Iterable[str], context: Context[Any] | None = None
     ) -> list[CallableDefinition]:
         """Expand visible module IDs in request order."""
         return self.executor.get_callable_definitions(module_ids, context)
 
     def get_callable_descriptor(
-        self, module_id: str, context: Context | None = None, *, version_hint: str | None = None
+        self, module_id: str, context: Context[Any] | None = None, *, version_hint: str | None = None
     ) -> ModuleDescriptor | None:
         """Return a detached, authorized descriptor for trusted host projections."""
         return self.executor.get_callable_descriptor(module_id, context, version_hint=version_hint)

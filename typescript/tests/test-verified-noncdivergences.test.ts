@@ -1,12 +1,6 @@
 /**
- * Two divergences where TypeScript is the CORRECT implementation and the peer
- * SDKs are being aligned to it. Pinned here so this repo cannot drift off the
- * behaviour the others are adopting.
- *
- * STR-4 / CAN-002 — `Executor.stream` Phase 3 rethrows
- *   `ExecutionCancelledError` while apcore-python and apcore-rust swallow it
- *   with the rest of the post-stream failures. D-20 says cancellation must
- *   never be swallowed, so the rethrow stands.
+ * Cancellation in an observer occurs after the governed stream settles. It
+ * does not change the producer's result (0.35 Core Contracts §2.6).
  *
  * MMD-5 — `scanExtensions` throws `ConfigNotFoundError` when the extensions
  *   root is not a usable directory, where apcore-python and apcore-rust log
@@ -15,6 +9,8 @@
  *   apcore#118 was about.
  */
 
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, it, expect, afterAll } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -48,28 +44,32 @@ class ThrowsInAfter extends Middleware {
   }
 }
 
-async function drain(gen: AsyncGenerator<Record<string, unknown>>): Promise<number> {
+async function drain(gen: AsyncIterable<Record<string, unknown>>): Promise<number> {
   let count = 0;
   for await (const _chunk of gen) count += 1;
   return count;
 }
 
-describe('stream Phase 3 never swallows a cancellation (STR-4 / CAN-002)', () => {
-  it('ExecutionCancelledError from Phase 3 reaches the caller', async () => {
+describe('governed stream after observers', () => {
+  it('reports an observer cancellation while preserving the completed stream', async () => {
     const registry = new Registry();
     registry.registerInternal('executor.demo.stream', STREAMER);
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     executor.use(new ThrowsInAfter(new ExecutionCancelledError()));
 
-    await expect(drain(executor.stream('executor.demo.stream', {}))).rejects.toThrow(
-      ExecutionCancelledError,
-    );
+    const stream = executor.streamWithCompletion('executor.demo.stream', {});
+    await expect(drain(stream.chunks)).resolves.toBe(2);
+    expect(await stream.completion).toMatchObject({
+      reason: 'completed',
+      output: { n: 2 },
+      middlewareAfter: { status: 'failed', disposition: 'ignored' },
+    });
   });
 
-  it('every OTHER Phase 3 failure is still swallowed, as the spec requires', async () => {
+  it('keeps already delivered chunks when an observer fails', async () => {
     const registry = new Registry();
     registry.registerInternal('executor.demo.stream', STREAMER);
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     executor.use(new ThrowsInAfter(new SchemaValidationError('boom', [])));
 
     // Chunks are already delivered and cannot be recalled, so the post-stream

@@ -2,12 +2,17 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 
 use futures_core::Stream;
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use serde_json::{Map, Value};
+use tracing::Instrument;
 
 use crate::approval::{ApprovalBinding, ApprovalRequest, GovernedApprovalHandler};
 use crate::audit::{
@@ -18,7 +23,7 @@ use crate::authorizer::{
     AccessDecision, AuthorizationPhase, AuthorizationRequest, Authorizer, DecisionVerdict,
 };
 use crate::builtin_steps::resolve_effective_timeout_ms;
-use crate::cancel::{deadline_race_error_code, CancelReason, CancelToken};
+use crate::cancel::{deadline_race_error_code, wait_for_cancellation, CancelReason, CancelToken};
 use crate::clock::{Clock, SystemClock};
 use crate::context::Context;
 use crate::errors::{ErrorCode, ModuleError};
@@ -216,12 +221,21 @@ fn monotonic_deadline_ms(deadline_secs: f64, clock: &dyn Clock) -> i64 {
     }
 }
 
-fn apply_global_timeout(context: &mut Context<Value>, clock: &dyn Clock, timeout_ms: u64) {
-    if context.global_deadline.is_none() && timeout_ms > 0 {
-        let now = clock.wall_utc_ms().unwrap_or_else(|| clock.monotonic_ms());
-        let deadline = now.saturating_add(i64::try_from(timeout_ms).unwrap_or(i64::MAX));
+fn apply_global_timeout(context: &mut Context<Value>, clock: &Arc<dyn Clock>, timeout_ms: u64) {
+    context.runtime.clock = Some(Arc::clone(clock));
+    if context.runtime.governed_deadline_ms.is_some() {
+        return;
+    }
+    if let Some(deadline) = context.global_deadline {
+        context.runtime.governed_deadline_ms =
+            Some(monotonic_deadline_ms(deadline, clock.as_ref()));
+    } else if timeout_ms > 0 {
+        let now = clock.monotonic_ms();
+        let epoch_now = clock.wall_utc_ms().unwrap_or(now);
+        let timeout = i64::try_from(timeout_ms).unwrap_or(i64::MAX);
+        context.runtime.governed_deadline_ms = Some(now.saturating_add(timeout));
         #[allow(clippy::cast_precision_loss)]
-        let seconds = deadline as f64 / 1000.0;
+        let seconds = epoch_now.saturating_add(timeout) as f64 / 1000.0;
         context.global_deadline = Some(seconds);
     }
 }
@@ -231,9 +245,7 @@ fn execution_deadline_ms(
     clock: &dyn Clock,
     timeout_ms: u64,
 ) -> Option<i64> {
-    let global_deadline = context
-        .global_deadline
-        .map(|secs| monotonic_deadline_ms(secs, clock));
+    let global_deadline = context.runtime.governed_deadline_ms;
     if timeout_ms == 0 {
         return global_deadline;
     }
@@ -290,8 +302,7 @@ async fn emit_audit(
     {
         return false;
     }
-    let dl_ms = context.global_deadline.map(|secs| {
-        let raw_dl = monotonic_deadline_ms(secs, clock);
+    let dl_ms = context.runtime.governed_deadline_ms.map(|raw_dl| {
         let now = clock.monotonic_ms();
         if strict_deadline || raw_dl > now {
             raw_dl
@@ -337,13 +348,45 @@ async fn emit_audit(
 async fn authorize_phase(
     authorizer: Option<&Arc<dyn Authorizer>>,
     request: &AuthorizationRequest,
+    clock: &dyn Clock,
 ) -> Result<AccessDecision, ModuleError> {
     let Some(auth) = authorizer else {
         return Ok(AccessDecision::deny(
             "No Authorizer configured (fail-closed)",
         ));
     };
-    let Ok(decision) = auth.authorize(request).await else {
+    let context = &request.context;
+    let token = context.cancel_token.as_ref();
+    let deadline = context.runtime.governed_deadline_ms;
+    let timeout_ms = deadline.map_or(0, |deadline| {
+        u64::try_from(deadline.saturating_sub(clock.monotonic_ms())).unwrap_or(0)
+    });
+    let check_interruption = || {
+        let expired = deadline.is_some_and(|deadline| clock.monotonic_ms() >= deadline);
+        if expired {
+            if let Some(token) = token {
+                token.cancel_with_reason(CancelReason::Timeout);
+            }
+        }
+        if expired || token.is_some_and(CancelToken::is_cancelled) {
+            return Err(deadline_race_error(&request.module_id, context, timeout_ms));
+        }
+        Ok(())
+    };
+    check_interruption()?;
+    let result = tokio::select! {
+        biased;
+        () = wait_for_cancellation(token) => None,
+        () = async {
+            match deadline {
+                Some(deadline) => clock.sleep_until_ms(deadline).await,
+                None => std::future::pending().await,
+            }
+        } => None,
+        result = auth.authorize(request) => Some(result),
+    };
+    check_interruption()?;
+    let Some(Ok(decision)) = result else {
         return Err(ModuleError::new(
             ErrorCode::PolicyEvaluationError,
             "Authorizer evaluation failed",
@@ -358,6 +401,15 @@ async fn authorize_phase(
         ));
     }
     Ok(decision)
+}
+
+fn safe_rule_id(rule_id: &str) -> bool {
+    let mut bytes = rule_id.bytes();
+    rule_id.len() <= 64
+        && bytes
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -398,7 +450,7 @@ fn make_audit_record(
         redacted_inputs,
         redacted_output,
         auth_verdict,
-        auth_rule_id,
+        auth_rule_id: auth_rule_id.filter(|rule_id| safe_rule_id(rule_id)),
         auth_phase,
         approval_status,
         approval_correlation_id,
@@ -552,6 +604,9 @@ async fn emit_safe_pre_dispatch_outcome(
 struct Steps1To6 {
     module: Arc<dyn Module>,
     merged_ann: ModuleAnnotations,
+    timeout_annotations: ModuleAnnotations,
+    description: String,
+    tags: Vec<String>,
     handle: GenerationHandle,
     snapshot: InvocationSnapshot,
     p1_decision: AccessDecision,
@@ -571,6 +626,7 @@ async fn admit_steps_1_to_6(
     attempt_id: &str,
     start_ms: i64,
     clock: &dyn Clock,
+    pre_admission_granted: Option<&mut bool>,
 ) -> Result<Steps1To6, ModuleError> {
     let redaction = settings.redaction.as_ref();
     // Invocation guard: call-chain depth / cycle / frequency check before authorization.
@@ -656,8 +712,12 @@ async fn admit_steps_1_to_6(
     }
 
     // Step 2: Atomic coherent (module, descriptor, handle) resolution (do NOT disclose MODULE_DISABLED before auth).
-    let (module, descriptor, handle) = match registry.resolve_slot_snapshot(module_id, version_hint)
-    {
+    let snapshot = if registry.is_draining(module_id) {
+        Err(ModuleError::module_not_found(module_id))
+    } else {
+        registry.resolve_slot_snapshot(module_id, version_hint)
+    };
+    let (module, descriptor, handle) = match snapshot {
         Ok(triple) => triple,
         Err(err) => {
             emit_safe_pre_dispatch_outcome(
@@ -702,7 +762,7 @@ async fn admit_steps_1_to_6(
         canonical_args_digest: None,
         caller_id: context.caller_id.clone(),
     };
-    let p1_decision = match authorize_phase(config.authorizer.as_ref(), &p1_req).await {
+    let p1_decision = match authorize_phase(config.authorizer.as_ref(), &p1_req, clock).await {
         Ok(dec) => dec,
         Err(err) => {
             emit_safe_pre_dispatch_outcome(
@@ -748,10 +808,14 @@ async fn admit_steps_1_to_6(
             clock,
         )
         .await;
-        return Err(ModuleError::new(
-            ErrorCode::ACLDenied,
-            format!("Access denied: {:?} -> {module_id}", context.caller_id),
+        return Err(ModuleError::acl_denied(
+            context.caller_id.as_deref(),
+            module_id,
         ));
+    }
+
+    if let Some(granted) = pre_admission_granted {
+        *granted = p1_decision.verdict != DecisionVerdict::AllowConditional;
     }
 
     // Mask MODULE_DISABLED until Step 6 when Phase 1 returned AllowConditional.
@@ -910,7 +974,7 @@ async fn admit_steps_1_to_6(
         canonical_args_digest: Some(snapshot.canonical_args_digest.clone()),
         caller_id: context.caller_id.clone(),
     };
-    let p2_decision = match authorize_phase(config.authorizer.as_ref(), &p2_req).await {
+    let p2_decision = match authorize_phase(config.authorizer.as_ref(), &p2_req, clock).await {
         Ok(dec) => dec,
         Err(err) => {
             emit_safe_pre_dispatch_outcome(
@@ -958,9 +1022,9 @@ async fn admit_steps_1_to_6(
             clock,
         )
         .await;
-        return Err(ModuleError::new(
-            ErrorCode::ACLDenied,
-            format!("Access denied: {:?} -> {module_id}", context.caller_id),
+        return Err(ModuleError::acl_denied(
+            context.caller_id.as_deref(),
+            module_id,
         ));
     }
 
@@ -997,6 +1061,9 @@ async fn admit_steps_1_to_6(
     Ok(Steps1To6 {
         module,
         merged_ann,
+        timeout_annotations: descriptor.annotations.unwrap_or(live_ann),
+        description: descriptor.description,
+        tags: descriptor.tags,
         handle,
         snapshot,
         p1_decision,
@@ -1008,7 +1075,7 @@ async fn admit_steps_1_to_6(
 struct Steps7And8 {
     approval_status: AuditApprovalStatus,
     approval_correlation_id: Option<String>,
-    lease: GenerationLease,
+    lease: Arc<GenerationLease>,
 }
 
 async fn consume_with_cancel_and_deadline(
@@ -1019,9 +1086,7 @@ async fn consume_with_cancel_and_deadline(
     clock: &dyn Clock,
 ) -> Result<crate::approval::ApprovalConsumeResult, bool> {
     // Returns Err(true) if cancelled/timed out, Err(false) if handler returned error.
-    let deadline_ms = context
-        .global_deadline
-        .map(|secs| monotonic_deadline_ms(secs, clock));
+    let deadline_ms = context.runtime.governed_deadline_ms;
     if let Some(dl) = deadline_ms {
         if clock.monotonic_ms() >= dl {
             if let Some(tok) = &context.cancel_token {
@@ -1060,6 +1125,158 @@ async fn consume_with_cancel_and_deadline(
         }
         (None, None) => consume_fut.await.map_err(|_| false),
     }
+}
+
+async fn wait_for_execution_deadline(clock: &dyn Clock, deadline_ms: Option<i64>) {
+    match deadline_ms {
+        Some(deadline) => clock.sleep_until_ms(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Give the module's pending poll the first chance to observe cancellation.
+/// Once it acknowledges the signal, keep its lease until cleanup completes.
+/// Otherwise drop the pending Rust future to release its owned resources.
+async fn poll_until_cancelled_or_cleaned<F: Future>(
+    future: F,
+    token: &CancelToken,
+    cancellation_observed: &AtomicBool,
+) -> Option<F::Output> {
+    tokio::pin!(future);
+    tokio::select! {
+        biased;
+        value = &mut future => Some(value),
+        () = token.cancelled() => {
+            if cancellation_observed.load(Ordering::Acquire) {
+                Some(future.await)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Share a generation lease between Step 11 and the tracked module task so
+/// audit and cooperative cleanup can settle in either order.
+async fn execute_tracked_unary(
+    admission: &Steps1To6,
+    context: &Context<Value>,
+    lease: Arc<GenerationLease>,
+    budget: Option<Arc<crate::call_budget::ActiveBudget>>,
+    clock: &dyn Clock,
+    deadline_ms: Option<i64>,
+    start_ms: i64,
+) -> Result<Value, ModuleError> {
+    let module_id = &admission.handle.module_id;
+    let token = context
+        .cancel_token
+        .as_ref()
+        .expect("governed invocation has a token");
+    token.check_for(module_id)?;
+    let timeout_ms = deadline_ms.map_or(0, |deadline| {
+        u64::try_from(deadline.saturating_sub(start_ms)).unwrap_or(0)
+    });
+    let task_module_id = module_id.clone();
+    let task_token = token.clone();
+    let module = Arc::clone(&admission.module);
+    let inputs = admission.snapshot.inputs.clone();
+    let (module_token, cancellation_observed) = token.observe_cancellation();
+    let mut exec_ctx = context.clone();
+    exec_ctx.cancel_token = Some(module_token);
+    let invocation = token.spawn_tracked(
+        async move {
+            let _lease = lease;
+            let _budget = budget;
+            task_token.check_for(&task_module_id)?;
+            let output = poll_until_cancelled_or_cleaned(
+                module.execute(inputs, &exec_ctx),
+                &task_token,
+                &cancellation_observed,
+            )
+            .await
+            .unwrap_or_else(|| Err(deadline_race_error(&task_module_id, &exec_ctx, timeout_ms)))?;
+            if !output.is_object() {
+                let reason = if output.is_null() {
+                    "Return value cannot be None"
+                } else {
+                    "Return value must be Map"
+                };
+                return Err(ModuleError::new(ErrorCode::ModuleExecuteError, reason));
+            }
+            Ok(output)
+        }
+        .instrument(tracing::Span::current()),
+    );
+    tokio::select! {
+        biased;
+        () = token.cancelled() => Err(deadline_race_error(module_id, context, timeout_ms)),
+        () = wait_for_execution_deadline(clock, deadline_ms) => {
+            token.cancel_with_reason(CancelReason::Timeout);
+            Err(deadline_race_error(module_id, context, timeout_ms))
+        }
+        result = invocation => result.map_err(|error| ModuleError::new(
+            ErrorCode::GeneralInternalError,
+            format!("Module execution task failed: {error}"),
+        ))?,
+    }
+}
+
+type ChunkDelivery = tokio::sync::oneshot::Sender<Option<Result<Value, ModuleError>>>;
+
+/// Poll the producer on demand, holding its lease through cooperative cleanup.
+fn track_native_producer(
+    mut producer: crate::module::ChunkStream,
+    token: &CancelToken,
+    cancellation_observed: Arc<AtomicBool>,
+    lease: Arc<GenerationLease>,
+    budget: Option<Arc<crate::call_budget::ActiveBudget>>,
+) -> crate::module::ChunkStream {
+    let (requests, mut demand) = tokio::sync::mpsc::channel::<ChunkDelivery>(1);
+    let task_token = token.clone();
+    token.spawn_tracked(
+        async move {
+            let _lease = lease;
+            let _budget = budget;
+            while let Some(send) = demand.recv().await {
+                let poll = std::panic::AssertUnwindSafe(producer.next()).catch_unwind();
+                let Some(result) =
+                    poll_until_cancelled_or_cleaned(poll, &task_token, &cancellation_observed)
+                        .await
+                else {
+                    break;
+                };
+                let item = result.unwrap_or_else(|_| {
+                    Some(Err(ModuleError::new(
+                        ErrorCode::GeneralInternalError,
+                        "Streaming executor panicked.",
+                    )))
+                });
+                let finished = !matches!(item, Some(Ok(_)));
+                if send.send(item).is_err() || finished {
+                    break;
+                }
+            }
+            drop(producer);
+        }
+        .instrument(tracing::Span::current()),
+    );
+    Box::pin(async_stream::stream! {
+        loop {
+            let (send, received) = tokio::sync::oneshot::channel();
+            if requests.send(send).await.is_err() {
+                yield Err(ModuleError::new(ErrorCode::GeneralInternalError, "Stream producer task stopped"));
+                break;
+            }
+            match received.await {
+                Ok(Some(item)) => yield item,
+                Ok(None) => break,
+                Err(_) => {
+                    yield Err(ModuleError::new(ErrorCode::GeneralInternalError, "Stream producer task stopped"));
+                    break;
+                }
+            }
+        }
+    })
 }
 
 fn step8_approval_denied(
@@ -1107,7 +1324,8 @@ async fn admit_steps_7_and_8(
 
     // Step 7: Merged Approval Gate & Read-Only Credential Verification.
     let policy = ExecutionPolicy::effective(config.policy.as_deref());
-    let policy_requires = policy.resolve(module_id, Some(merged_ann)).needs_approval;
+    let policy_decision = policy.resolve(module_id, Some(merged_ann));
+    let policy_requires = policy_decision.needs_approval;
     let needs_approval = merged_ann.requires_approval
         || policy_requires
         || p1_decision.verdict == DecisionVerdict::RequireApproval
@@ -1243,6 +1461,7 @@ async fn admit_steps_7_and_8(
         // value, not the module's raw annotation.
         let mut effective_ann = merged_ann.clone();
         effective_ann.requires_approval = true;
+        effective_ann.destructive |= policy_decision.destructive;
         let req = ApprovalRequest {
             module_id: module_id.to_string(),
             arguments: snapshot.redacted_inputs.clone(),
@@ -1250,6 +1469,8 @@ async fn admit_steps_7_and_8(
             canonical_args_digest: Some(snapshot.canonical_args_digest.clone()),
             context: Some(context.clone()),
             annotations: effective_ann,
+            description: Some(s16.description.clone()),
+            tags: s16.tags.clone(),
             caller_id: context.caller_id.clone(),
             action: module_id.to_string(),
             binding: Some(binding.clone()),
@@ -1370,8 +1591,7 @@ async fn admit_steps_7_and_8(
     }
 
     // Fail fast with MODULE_TIMEOUT before Step 8 intent reservation if deadline already expired.
-    if let Some(deadline_secs) = context.global_deadline {
-        let dl_pre = monotonic_deadline_ms(deadline_secs, clock);
+    if let Some(dl_pre) = context.runtime.governed_deadline_ms {
         if clock.monotonic_ms() >= dl_pre {
             if let Some(tok) = &context.cancel_token {
                 tok.cancel_with_reason(CancelReason::Timeout);
@@ -1582,8 +1802,7 @@ async fn admit_steps_7_and_8(
     }
 
     // Check deadline BEFORE acquiring lease or spending any single-use approval grant.
-    if let Some(deadline_secs) = context.global_deadline {
-        let dl = monotonic_deadline_ms(deadline_secs, clock);
+    if let Some(dl) = context.runtime.governed_deadline_ms {
         if clock.monotonic_ms() >= dl {
             if let Some(tok) = &context.cancel_token {
                 tok.cancel_with_reason(CancelReason::Timeout);
@@ -1785,7 +2004,7 @@ async fn admit_steps_7_and_8(
     Ok(Steps7And8 {
         approval_status,
         approval_correlation_id,
-        lease,
+        lease: Arc::new(lease),
     })
 }
 
@@ -1794,9 +2013,7 @@ async fn settle_stream_observer<T>(
     context: &Context<Value>,
     clock: &dyn Clock,
 ) -> bool {
-    let deadline = context
-        .global_deadline
-        .map(|secs| monotonic_deadline_ms(secs, clock));
+    let deadline = context.runtime.governed_deadline_ms;
     tokio::select! {
         biased;
         result = result => result.is_ok(),
@@ -1838,6 +2055,13 @@ async fn settle_outcome(
 ) -> Result<Value, ModuleError> {
     let handle = &s16.handle;
     let snapshot = &s16.snapshot;
+    if execution_state == ExecutionState::Unknown && !s16.merged_ann.idempotent {
+        if let Some(error) = &mut module_error {
+            if error.code == ErrorCode::ModuleTimeout {
+                error.retryable = Some(false);
+            }
+        }
+    }
     let auth_rule_id = s16
         .p2_decision
         .rule_id
@@ -2029,6 +2253,9 @@ async fn settle_outcome(
         .map(|values| values.clone().into_iter().collect());
     if let Some(err) = final_error {
         let err = propagate_module_error(err, module_id, context);
+        if module_outcome == ModuleOutcome::Cancelled {
+            return Err(err);
+        }
         for mw in active_mws.iter().rev() {
             let result = mw.on_error(
                 module_id,
@@ -2087,7 +2314,7 @@ pub async fn run_governed_call(
     let start_ms = clock.monotonic_ms();
     let attempt_id = format!("att-{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
     let mut exec_ctx = derive_invocation_context(context, module_id);
-    apply_global_timeout(&mut exec_ctx, clock.as_ref(), settings.global_timeout);
+    apply_global_timeout(&mut exec_ctx, &clock, settings.global_timeout);
 
     // Reserve CallBudget slot before admission (auto-released on drop if not started).
     let budget_reservation = if let Some(budget) = exec_ctx.runtime.budget.as_ref() {
@@ -2131,10 +2358,11 @@ pub async fn run_governed_call(
         &attempt_id,
         start_ms,
         clock.as_ref(),
+        None,
     )
     .await?;
     let timeout_ms = resolve_effective_timeout_ms(
-        Some(&s16.module.annotations()),
+        Some(&s16.timeout_annotations),
         module_id,
         None,
         settings.default_timeout,
@@ -2152,17 +2380,17 @@ pub async fn run_governed_call(
     )
     .await?;
 
-    let _lease = s78.lease;
+    let lease = Arc::clone(&s78.lease);
     let active_mws = middleware_manager.execution_snapshot();
     let output_schema = s16.module.output_schema();
 
     // Commit CallBudget permit right before entering Step 9.
-    let _active_budget = if let Some(reservation) = budget_reservation.as_ref() {
+    let active_budget = if let Some(reservation) = budget_reservation.as_ref() {
         if let Some(permit) = reservation.permit(module_id) {
             match permit.start() {
                 Ok(active) => {
                     active.bind(&mut exec_ctx);
-                    Some(active)
+                    Some(Arc::new(active))
                 }
                 Err(err) => {
                     return settle_outcome(
@@ -2234,40 +2462,16 @@ pub async fn run_governed_call(
 
     // Step 9: Tracked execution boundary (no mutating `before` middleware) with Clock deadline + cancel race.
     let exec_start_ms = clock.monotonic_ms();
-    let exec_result = match (deadline_ms, exec_ctx.cancel_token.clone()) {
-        (Some(dl), Some(tok)) => {
-            let timeout_ms = u64::try_from((dl - exec_start_ms).max(0)).unwrap_or(0);
-            tokio::select! {
-                biased;
-                res = s16.module.execute(s16.snapshot.inputs.clone(), &exec_ctx) => res,
-                () = tok.cancelled() => Err(deadline_race_error(module_id, &exec_ctx, timeout_ms)),
-                () = clock.sleep_until_ms(dl) => {
-                    tok.cancel_with_reason(CancelReason::Timeout);
-                    Err(deadline_race_error(module_id, &exec_ctx, timeout_ms))
-                }
-            }
-        }
-        (Some(dl), None) => {
-            let timeout_ms = u64::try_from((dl - exec_start_ms).max(0)).unwrap_or(0);
-            tokio::select! {
-                biased;
-                res = s16.module.execute(s16.snapshot.inputs.clone(), &exec_ctx) => res,
-                () = clock.sleep_until_ms(dl) => Err(deadline_race_error(module_id, &exec_ctx, timeout_ms)),
-            }
-        }
-        (None, Some(tok)) => {
-            tokio::select! {
-                biased;
-                res = s16.module.execute(s16.snapshot.inputs.clone(), &exec_ctx) => res,
-                () = tok.cancelled() => Err(deadline_race_error(module_id, &exec_ctx, 0)),
-            }
-        }
-        (None, None) => {
-            s16.module
-                .execute(s16.snapshot.inputs.clone(), &exec_ctx)
-                .await
-        }
-    };
+    let exec_result = execute_tracked_unary(
+        &s16,
+        &exec_ctx,
+        lease,
+        active_budget,
+        clock.as_ref(),
+        deadline_ms,
+        exec_start_ms,
+    )
+    .await;
     #[allow(clippy::cast_precision_loss)]
     let exec_duration_ms = (clock.monotonic_ms() - exec_start_ms).max(0) as f64;
     exec_ctx.runtime.governed_duration_ms = Some(exec_duration_ms);
@@ -2318,6 +2522,17 @@ pub async fn run_governed_call(
 }
 
 /// Execute governed Steps 1–6 before invoking module `preflight()` / `preview()` (never bypasses Authorizer).
+fn preflight_passed(check: &str) -> PreflightCheckResult {
+    PreflightCheckResult {
+        check: check.to_owned(),
+        passed: true,
+        error: None,
+        warnings: vec![],
+    }
+}
+
+/// Run Steps 1–6 before reporting advisory module preflight and preview.
+#[allow(clippy::too_many_lines)]
 pub async fn run_governed_preflight(
     registry: &Registry,
     config: &GovernedConfig,
@@ -2334,7 +2549,7 @@ pub async fn run_governed_preflight(
     let start_ms = clock.monotonic_ms();
     let attempt_id = format!("att-{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
     let mut exec_ctx = derive_invocation_context(context, module_id);
-    apply_global_timeout(&mut exec_ctx, clock.as_ref(), settings.global_timeout);
+    apply_global_timeout(&mut exec_ctx, &clock, settings.global_timeout);
     let mut checks = vec![PreflightCheckResult {
         check: "module_id".to_string(),
         passed: true,
@@ -2342,6 +2557,7 @@ pub async fn run_governed_preflight(
         warnings: vec![],
     }];
 
+    let mut pre_admission_granted = false;
     match admit_steps_1_to_6(
         registry,
         config,
@@ -2353,22 +2569,12 @@ pub async fn run_governed_preflight(
         &attempt_id,
         start_ms,
         clock.as_ref(),
+        Some(&mut pre_admission_granted),
     )
     .await
     {
         Ok(s16) => {
-            checks.push(PreflightCheckResult {
-                check: ACL_CHECK_NAME.to_string(),
-                passed: true,
-                error: None,
-                warnings: vec![],
-            });
-            checks.push(PreflightCheckResult {
-                check: "schema".to_string(),
-                passed: true,
-                error: None,
-                warnings: vec![],
-            });
+            checks.extend(["module_lookup", ACL_CHECK_NAME, "schema"].map(preflight_passed));
             let policy = ExecutionPolicy::effective(config.policy.as_deref());
             let policy_requires = policy
                 .resolve(module_id, Some(&s16.merged_ann))
@@ -2380,7 +2586,10 @@ pub async fn run_governed_preflight(
                 || s16.p2_decision.verdict == DecisionVerdict::RequireApproval
                 || s16.p2_decision.approval_required;
 
-            let warnings = s16.module.preflight(&s16.snapshot.inputs, Some(&exec_ctx));
+            let warnings = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                s16.module.preflight(&s16.snapshot.inputs, Some(&exec_ctx))
+            }))
+            .unwrap_or_else(|_| vec!["Module preflight() panicked".to_owned()]);
             checks.push(PreflightCheckResult {
                 check: MODULE_PREFLIGHT_CHECK_NAME.to_string(),
                 passed: true,
@@ -2388,14 +2597,25 @@ pub async fn run_governed_preflight(
                 warnings,
             });
             let mut predicted_changes = Vec::new();
-            if let Some(preview) = s16.module.preview(&s16.snapshot.inputs, Some(&exec_ctx)) {
-                predicted_changes = preview.changes;
-                checks.push(PreflightCheckResult {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                s16.module.preview(&s16.snapshot.inputs, Some(&exec_ctx))
+            })) {
+                Ok(Some(preview)) => {
+                    predicted_changes = preview.changes;
+                    checks.push(PreflightCheckResult {
+                        check: MODULE_PREVIEW_CHECK_NAME.to_string(),
+                        passed: true,
+                        error: None,
+                        warnings: vec![],
+                    });
+                }
+                Err(_) => checks.push(PreflightCheckResult {
                     check: MODULE_PREVIEW_CHECK_NAME.to_string(),
                     passed: true,
                     error: None,
-                    warnings: vec![],
-                });
+                    warnings: vec!["Module preview() panicked".to_owned()],
+                }),
+                Ok(None) => {}
             }
             PreflightResult {
                 valid: true,
@@ -2405,6 +2625,9 @@ pub async fn run_governed_preflight(
             }
         }
         Err(err) => {
+            if err.code == ErrorCode::SchemaValidationError && pre_admission_granted {
+                checks.extend(["module_lookup", ACL_CHECK_NAME].map(preflight_passed));
+            }
             let check_name = match err.code {
                 ErrorCode::ACLDenied | ErrorCode::PolicyEvaluationError => ACL_CHECK_NAME,
                 ErrorCode::ModuleNotFound | ErrorCode::ModuleDisabled => "module_lookup",
@@ -2460,7 +2683,7 @@ pub(crate) struct GovernedStreamCloseState {
     start_ms: i64,
     exec_start_ms: i64,
     clock: Arc<dyn Clock>,
-    lease: Option<GenerationLease>,
+    lease: Option<Arc<GenerationLease>>,
 }
 
 pub(crate) enum CloseSlotState {
@@ -2514,7 +2737,9 @@ fn spawn_close_settlement(mut state: GovernedStreamCloseState, recorder: Option<
         )
         .await;
         if let Some(rec) = recorder {
-            let err = res.err();
+            let err = res
+                .err()
+                .filter(|error| error.code != ErrorCode::ExecutionCancelled);
             rec.finish_with(StreamEndReason::ConsumerClosed, err.as_ref());
         }
     });
@@ -2533,7 +2758,11 @@ pub(crate) fn finalize_closed_governed_stream(
         Some(CloseSlotState::Settling(rx)) => {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
-                    let err = rx.await.ok().flatten();
+                    let err = rx
+                        .await
+                        .ok()
+                        .flatten()
+                        .filter(|error| error.code != ErrorCode::ExecutionCancelled);
                     recorder.finish_with(StreamEndReason::ConsumerClosed, err.as_ref());
                 });
             } else {
@@ -2611,7 +2840,7 @@ pub(crate) fn run_governed_stream<'a>(
         let start_ms = clock.monotonic_ms();
         let attempt_id = format!("att-{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
         let mut exec_ctx = derive_invocation_context(&context, &module_id);
-        apply_global_timeout(&mut exec_ctx, clock.as_ref(), settings.global_timeout);
+        apply_global_timeout(&mut exec_ctx, &clock, settings.global_timeout);
 
         // Reserve CallBudget slot before admission.
         let budget_reservation = if let Some(budget) = exec_ctx.runtime.budget.as_ref() {
@@ -2656,10 +2885,11 @@ pub(crate) fn run_governed_stream<'a>(
             &attempt_id,
             start_ms,
             clock.as_ref(),
+            None,
         )
         .await?;
         let timeout_ms = resolve_effective_timeout_ms(
-            Some(&s16.module.annotations()),
+            Some(&s16.timeout_annotations),
             &module_id,
             None,
             settings.default_timeout,
@@ -2677,17 +2907,17 @@ pub(crate) fn run_governed_stream<'a>(
         )
         .await?;
 
-        let mut stream_lease = Some(s78.lease);
+        let mut stream_lease = Some(Arc::clone(&s78.lease));
         let active_mws = middleware_manager.execution_snapshot();
         let output_schema = s16.module.output_schema();
 
         // Start CallBudget permit right before entering Step 9.
-        let _active_budget = if let Some(reservation) = budget_reservation.as_ref() {
+        let active_budget = if let Some(reservation) = budget_reservation.as_ref() {
             if let Some(permit) = reservation.permit(&module_id) {
                 match permit.start() {
                     Ok(active) => {
                         active.bind(&mut exec_ctx);
-                        Some(active)
+                        Some(Arc::new(active))
                     }
                     Err(err) => {
                         let settled = settle_outcome(
@@ -2793,9 +3023,20 @@ pub(crate) fn run_governed_stream<'a>(
                 })));
         }
 
-        let streaming = s16.module.as_streaming();
-        if let Some(streaming) = streaming {
-            let mut inner = streaming.stream_typed(s16.snapshot.inputs.clone(), &exec_ctx);
+        let token = exec_ctx.cancel_token.as_ref().expect("governed invocation has a token");
+        let (module_token, cancellation_observed) = token.observe_cancellation();
+        let mut stream_context = exec_ctx.clone();
+        stream_context.cancel_token = Some(module_token);
+        let stream = s16
+            .module
+            .as_streaming()
+            .map(|streaming| streaming.stream_typed(s16.snapshot.inputs.clone(), &stream_context))
+            .or_else(|| s16.module.stream(s16.snapshot.inputs.clone(), &stream_context));
+        let streamed = stream.is_some();
+        if let Some(producer) = stream {
+            let mut inner = track_native_producer(
+                producer, token, cancellation_observed, Arc::clone(&s78.lease), active_budget,
+            );
             let mut chunk_index: usize = 0;
             loop {
                 if let Some(tok) = &exec_ctx.cancel_token {
@@ -2823,35 +3064,17 @@ pub(crate) fn run_governed_stream<'a>(
                         break;
                     }
                 }
-                let next_item = match (deadline_ms, exec_ctx.cancel_token.clone()) {
-                    (Some(dl), Some(tok)) => {
-                        let timeout_ms = u64::try_from((dl - exec_start_ms).max(0)).unwrap_or(0);
-                        tokio::select! {
-                            biased;
-                            item = inner.next() => Ok(item),
-                            () = tok.cancelled() => Err(deadline_race_error(&module_id, &exec_ctx, timeout_ms)),
-                            () = clock.sleep_until_ms(dl) => {
-                                tok.cancel_with_reason(CancelReason::Timeout);
-                                Err(deadline_race_error(&module_id, &exec_ctx, timeout_ms))
-                            }
-                        }
+                let timeout_ms = deadline_ms.map_or(0, |dl| {
+                    u64::try_from(dl.saturating_sub(exec_start_ms)).unwrap_or(0)
+                });
+                let next_item = tokio::select! {
+                    biased;
+                    () = token.cancelled() => Err(deadline_race_error(&module_id, &exec_ctx, timeout_ms)),
+                    () = wait_for_execution_deadline(clock.as_ref(), deadline_ms) => {
+                        token.cancel_with_reason(CancelReason::Timeout);
+                        Err(deadline_race_error(&module_id, &exec_ctx, timeout_ms))
                     }
-                    (Some(dl), None) => {
-                        let timeout_ms = u64::try_from((dl - exec_start_ms).max(0)).unwrap_or(0);
-                        tokio::select! {
-                            biased;
-                            item = inner.next() => Ok(item),
-                            () = clock.sleep_until_ms(dl) => Err(deadline_race_error(&module_id, &exec_ctx, timeout_ms)),
-                        }
-                    }
-                    (None, Some(tok)) => {
-                        tokio::select! {
-                            biased;
-                            item = inner.next() => Ok(item),
-                            () = tok.cancelled() => Err(deadline_race_error(&module_id, &exec_ctx, 0)),
-                        }
-                    }
-                    (None, None) => Ok(inner.next().await),
+                    item = inner.next() => Ok(item),
                 };
 
                 match next_item {
@@ -2901,51 +3124,15 @@ pub(crate) fn run_governed_stream<'a>(
             if let Some(rec) = recorder.as_ref() {
                 rec.mark_governed_fallback();
             }
-            let exec_res = match (deadline_ms, exec_ctx.cancel_token.clone()) {
-                (Some(dl), Some(tok)) => {
-                    let timeout_ms = u64::try_from((dl - exec_start_ms).max(0)).unwrap_or(0);
-                    tokio::select! {
-                        biased;
-                        res = s16.module.execute(s16.snapshot.inputs.clone(), &exec_ctx) => res,
-                        () = tok.cancelled() => Err(deadline_race_error(&module_id, &exec_ctx, timeout_ms)),
-                        () = clock.sleep_until_ms(dl) => {
-                            tok.cancel_with_reason(CancelReason::Timeout);
-                            Err(deadline_race_error(&module_id, &exec_ctx, timeout_ms))
-                        }
-                    }
-                }
-                (Some(dl), None) => {
-                    let timeout_ms = u64::try_from((dl - exec_start_ms).max(0)).unwrap_or(0);
-                    tokio::select! {
-                        biased;
-                        res = s16.module.execute(s16.snapshot.inputs.clone(), &exec_ctx) => res,
-                        () = clock.sleep_until_ms(dl) => Err(deadline_race_error(&module_id, &exec_ctx, timeout_ms)),
-                    }
-                }
-                (None, Some(tok)) => {
-                    tokio::select! {
-                        biased;
-                        res = s16.module.execute(s16.snapshot.inputs.clone(), &exec_ctx) => res,
-                        () = tok.cancelled() => Err(deadline_race_error(&module_id, &exec_ctx, 0)),
-                    }
-                }
-                (None, None) => {
-                    s16.module
-                        .execute(s16.snapshot.inputs.clone(), &exec_ctx)
-                        .await
-                }
-            };
+            let exec_res = execute_tracked_unary(
+                &s16, &exec_ctx, Arc::clone(&s78.lease), active_budget,
+                clock.as_ref(), deadline_ms, exec_start_ms,
+            ).await;
             match exec_res {
                 Ok(out) => {
-                    if out.is_object() {
-                        deep_merge_value(&mut accumulated, &out, 0, merge_depth);
-                        execution_state = ExecutionState::Executed;
-                        module_outcome = ModuleOutcome::Ok;
-                    } else {
-                        module_error = Some(stream_chunk_not_object_error(0, &out));
-                        execution_state = ExecutionState::Executed;
-                        module_outcome = ModuleOutcome::Error;
-                    }
+                    deep_merge_value(&mut accumulated, &out, 0, merge_depth);
+                    execution_state = ExecutionState::Executed;
+                    module_outcome = ModuleOutcome::Ok;
                 }
                 Err(err) if err.code == ErrorCode::ExecutionCancelled => {
                     execution_state = ExecutionState::Unknown;
@@ -3067,7 +3254,7 @@ pub(crate) fn run_governed_stream<'a>(
             .await
         };
         let output = settled?;
-        if streaming.is_none() {
+        if !streamed {
             yield output;
         }
     })

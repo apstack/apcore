@@ -274,15 +274,19 @@ export async function awaitExecution<T>(
 /** @internal Wait within a context's cancellation scope and global deadline. */
 export async function awaitContextOperation<T>(
   start: () => Promise<T>,
-  context: Pick<Context, 'cancelToken' | 'globalDeadline' | 'signal'>,
+  context: Context<unknown>,
   moduleId: string,
   retryable: boolean,
 ): Promise<T> {
   const token = context.cancelToken;
+  const clock = context.clock;
+  const governedDeadline = context._getGovernedDeadlineMs();
   const deadline = context.globalDeadline;
   const checkInterruption = (): number => {
     if (context.signal.aborted) throw new ExecutionCancelledError();
-    const remainingMs = deadline === null ? 0 : deadline * 1000 - Date.now();
+    const remainingMs = governedDeadline !== null && clock !== null
+      ? governedDeadline - clock.monotonicMs()
+      : deadline === null ? 0 : deadline * 1000 - Date.now();
     if (deadline !== null && remainingMs <= 0) {
       token?.cancel();
       throw new ModuleTimeoutError(moduleId, 0, { retryable });
@@ -291,6 +295,22 @@ export async function awaitContextOperation<T>(
   };
 
   const timeoutMs = checkInterruption();
+  if (governedDeadline !== null && clock !== null) {
+    const timer = new AbortController();
+    try {
+      const result = await Promise.race([
+        awaitExecution(start(), token, moduleId, 0, retryable),
+        clock.sleepUntilMs(governedDeadline, timer.signal).then(() => {
+          token?.cancel('timeout');
+          throw new ModuleTimeoutError(moduleId, timeoutMs, { retryable });
+        }),
+      ]);
+      checkInterruption();
+      return result;
+    } finally {
+      timer.abort();
+    }
+  }
   const result = await awaitExecution(start(), token, moduleId, timeoutMs, retryable);
   checkInterruption();
   return result;

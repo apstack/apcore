@@ -1,7 +1,6 @@
 //! Exercise registry and host lifecycle through the public SDK.
 
-#[path = "legacy_client.rs"]
-mod legacy_client;
+use crate::governed_client;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,7 +8,7 @@ use std::time::Duration;
 
 use apcore::errors::{ErrorCode, ModuleError};
 use apcore::{
-    APCore, ExecutorSettings, Context, Executor, LifecycleOperation, Module, ShutdownOptions,
+    APCore, Context, ExecutorSettings, LifecycleOperation, Module, ShutdownOptions,
     UnregisterOptions,
 };
 use async_trait::async_trait;
@@ -113,6 +112,10 @@ async fn admission_closed(client: &APCore, module_id: &str) -> String {
             match client.call(module_id, json!({}), None, None).await {
                 Err(error) if error.code == ErrorCode::ModuleNotFound => {
                     return error.wire_code().into_owned();
+                }
+                Err(error)
+                    if error.code == ErrorCode::ApprovalDenied
+                        && error.details.get("execution_state") == Some(&json!("not_executed")) => {
                 }
                 outcome => assert!(outcome.is_ok(), "unexpected error: {outcome:?}"),
             }
@@ -351,7 +354,10 @@ async fn exercise_managed_shutdown_shared(
     client
         .register(id, counter_box(events, &Arc::new(Gate::default())))
         .unwrap();
-    let peer = APCore::with_executor(Executor::with_settings(client.registry_arc(), ExecutorSettings::default()));
+    let peer = APCore::with_executor(governed_client::governed_executor_with_settings(
+        client.registry_arc(),
+        ExecutorSettings::default(),
+    ));
     let timeout_ms: u32 = case["drain_timeout_ms"]
         .as_u64()
         .unwrap()
@@ -477,9 +483,6 @@ impl Module for CancellableCounter {
     }
 }
 
-
-
-
 async fn run_managed_force(client: Arc<APCore>, case: &Value, events: &EventLog) -> Value {
     let target = case["module_id"].as_str().unwrap();
     let other = case["other_module_id"].as_str().unwrap();
@@ -571,7 +574,7 @@ async fn conformance_module_lifecycle() {
             continue;
         }
         let events = Arc::new(Mutex::new(Vec::new()));
-        let client = Arc::new(legacy_client::legacy_client());
+        let client = Arc::new(governed_client::governed_client());
         let mut actual = match operation {
             "batch" => {
                 exercise_batch(
@@ -660,7 +663,7 @@ impl apcore::AsyncLifecycleModule for AsyncProbe {
 
 #[tokio::test]
 async fn async_registration_outlives_its_waiter_and_ordinary_unload_is_joinable() {
-    let client = Arc::new(legacy_client::legacy_client());
+    let client = Arc::new(governed_client::governed_client());
     let loading = Arc::new(Gate::default());
     let unloading = Arc::new(Gate::default());
     let new_probe = || {
@@ -709,7 +712,7 @@ async fn async_registration_outlives_its_waiter_and_ordinary_unload_is_joinable(
 
 #[tokio::test]
 async fn safe_unregister_cleanup_outlives_its_waiter() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     let loading = Arc::new(Gate::default());
     let unloading = Arc::new(Gate::default());
     let id = "lifecycle.async_probe";
@@ -746,7 +749,7 @@ async fn safe_unregister_cleanup_outlives_its_waiter() {
 
 #[test]
 fn ordinary_async_cleanup_survives_the_registration_runtime() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     let loading = Arc::new(Gate::default());
     let unloading = Arc::new(Gate::default());
     let id = "lifecycle.async_probe";
@@ -785,7 +788,7 @@ fn ordinary_async_cleanup_survives_the_registration_runtime() {
 
 #[test]
 fn lifecycle_budgets_use_timers_on_a_host_runtime_without_time() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     let events = Arc::new(Mutex::new(Vec::new()));
     let gate = Arc::new(Gate::default());
     let id = "lifecycle.counter";
@@ -865,7 +868,7 @@ async fn forced_native_stream_removal_keeps_tracking_late_cleanup() {
 }
 
 async fn exercise_retiring_native_stream(force: bool) {
-    let client = Arc::new(legacy_client::legacy_client());
+    let client = Arc::new(governed_client::governed_client());
     let events = Arc::new(Mutex::new(Vec::new()));
     let stream = Arc::new(Gate::default());
     let cleanup = Arc::new(Gate::default());

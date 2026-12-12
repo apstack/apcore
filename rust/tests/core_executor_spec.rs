@@ -18,6 +18,8 @@
 //   - Distributed cancellation
 //   - global_deadline distributed semantics
 
+use crate::governed_client;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -25,10 +27,10 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use apcore::cancel::CancelToken;
-use apcore::executor::ExecutorSettings;
 use apcore::context::{Context, Identity};
 use apcore::errors::{ErrorCode, ModuleError};
 use apcore::executor::Executor;
+use apcore::executor::ExecutorSettings;
 use apcore::module::Module;
 use apcore::pipeline::{ExecutionStrategy, PipelineContext, Step, StepResult};
 use apcore::registry::registry::Registry;
@@ -69,11 +71,14 @@ fn make_registry(module_id: &str) -> Registry {
 }
 
 fn make_executor(module_id: &str) -> Executor {
-    Executor::with_settings(make_registry(module_id), ExecutorSettings::default())
+    governed_client::governed_executor_with_settings(
+        make_registry(module_id),
+        ExecutorSettings::default(),
+    )
 }
 
 fn make_executor_with_config(module_id: &str, config: ExecutorSettings) -> Executor {
-    Executor::with_settings(make_registry(module_id), config)
+    governed_client::governed_executor_with_settings(make_registry(module_id), config)
 }
 
 /// A fresh top-level `Context<Value>` (services = `Value::Null`).
@@ -636,7 +641,6 @@ fn global_deadline_side_effect_1_no_serialize() {
 // ===========================================================================
 // D-74 / D-75 — boundary values at the entry doors
 // ===========================================================================
-
 
 // clause: core_executor.call.input.module_id.over_length
 #[tokio::test]

@@ -6,13 +6,12 @@ import asyncio
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
-from pathlib import Path
 from threading import Barrier, Event, current_thread
 from typing import Any
 
 import pytest
 
-from apcore.builtin_steps import build_standard_strategy
+from apcore import NoopAuditSink
 from apcore.audit import InMemoryAuditSink
 from apcore.authorizer import AllowAllAuthorizer
 from apcore.context import Context
@@ -20,7 +19,6 @@ from apcore.errors import ModuleError, ModuleTimeoutError
 from apcore.executor import Executor, ExecutorSettings
 from apcore.middleware import Middleware
 from apcore.registry import Registry
-
 
 # === Test Helpers ===
 
@@ -67,7 +65,7 @@ def _make_executor(
         reg.register(module_id, module)
     else:
         reg.register(module_id, SyncModule())
-    return Executor(registry=reg, settings=settings)
+    return Executor(registry=reg, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), settings=settings)
 
 
 # === call_async() with async module ===
@@ -314,14 +312,14 @@ class TestCallSyncWithAsyncModule:
         registry = Registry()
         registry.register("test.module", LongBudgetModule())
         config = ExecutorSettings(default_timeout_ms=10, global_timeout_ms=global_timeout)
-        with Executor(registry, settings=config) as ex:
+        with Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), settings=config) as ex:
             context = Context.create(global_deadline=time.time() + 3) if global_timeout else None
             wait = ex._sync_bridge_wait(context, None)
             assert wait is None or wait * 1000 >= LongBudgetModule.resources["timeout"]
             assert ex.call("test.module", {"name": "bridge"}, context) == {"greeting": "Hello, bridge"}
 
     @pytest.mark.parametrize("trace", [False, True])
-    async def test_bridge_uses_the_selected_strategy_budget(self, trace: bool) -> None:
+    async def test_bridge_uses_the_governed_executor_budget(self, trace: bool) -> None:
         class LongBudgetModule(AsyncModule):
             resources = {"timeout": 2000}
 
@@ -331,12 +329,11 @@ class TestCallSyncWithAsyncModule:
 
         registry = Registry()
         registry.register("test.module", LongBudgetModule())
-        executor_config = ExecutorSettings(global_timeout_ms=10)
-        strategy_config = ExecutorSettings(global_timeout_ms=3000)
-        strategy = build_standard_strategy(registry=registry, settings=strategy_config)
-        with Executor(registry, settings=executor_config, strategy=None if trace else strategy) as ex:
+        settings = ExecutorSettings(global_timeout_ms=3000)
+        with Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), settings=settings) as ex:
             if trace:
-                result, _ = ex.call_with_trace("test.module", {}, strategy=strategy)
+                result, timings = ex.call_with_trace("test.module", {})
+                assert timings.success
             else:
                 result = ex.call("test.module", {})
             assert result == {"greeting": "Hello, World"}
@@ -349,7 +346,9 @@ class TestCallSyncWithAsyncModule:
 
         registry = Registry()
         registry.register("test.module", BrieflyWaitingModule())
-        with Executor(registry, sync_bridge_timeout_ms=5) as ex:
+        with Executor(
+            registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), sync_bridge_timeout_ms=5
+        ) as ex:
             with pytest.raises(ModuleTimeoutError):
                 ex.call("test.module", {})
             assert ex.call("test.module", {}, timeout_ms=600_000) == {"greeting": "Hello, World"}
@@ -363,19 +362,29 @@ class TestCallSyncWithAsyncModule:
 
         registry = Registry()
         registry.register("test.module", BrieflyWaitingModule())
-        with Executor(registry, sync_bridge_timeout_ms=5) as ex:
+        with Executor(
+            registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), sync_bridge_timeout_ms=5
+        ) as ex:
             with pytest.raises(ModuleTimeoutError) as caught:
                 ex.call("test.module", {})
             assert caught.value.details["timeout_ms"] == 5
             assert ex.call("test.module", {}, timeout_ms=600_000) == {"greeting": "Hello, World"}
-        with Executor(registry, sync_bridge_timeout_ms=0) as ex:
+        with Executor(
+            registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), sync_bridge_timeout_ms=0
+        ) as ex:
             assert ex.call("test.module", {}) == {"greeting": "Hello, World"}
 
     async def test_unbounded_constructor_bridge_wait_preserves_pipeline_timeout(self) -> None:
         registry = Registry()
         registry.register("test.module", SlowAsyncModule())
         config = ExecutorSettings(default_timeout_ms=10)
-        with Executor(registry, settings=config, sync_bridge_timeout_ms=0) as ex:
+        with Executor(
+            registry,
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=NoopAuditSink(),
+            settings=config,
+            sync_bridge_timeout_ms=0,
+        ) as ex:
             with pytest.raises(ModuleTimeoutError) as raised:
                 ex.call("test.module", {})
             assert raised.value.details["timeout_ms"] == 10
@@ -445,8 +454,8 @@ class TestAsyncMiddleware:
     """Tests for async middleware detection and invocation."""
 
     @pytest.mark.asyncio
-    async def test_awaits_async_before_middleware(self) -> None:
-        """call_async() awaits async before() middleware."""
+    async def test_does_not_invoke_async_before_middleware(self) -> None:
+        """The former before hook is outside governed execution."""
         calls: list[str] = []
 
         class AsyncBeforeMW(Middleware):
@@ -456,9 +465,11 @@ class TestAsyncMiddleware:
 
         reg = Registry()
         reg.register("test.module", SyncModule())
-        ex = Executor(registry=reg, middlewares=[AsyncBeforeMW()])
+        ex = Executor(
+            registry=reg, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), middlewares=[AsyncBeforeMW()]
+        )
         await ex.call_async("test.module", {"name": "test"})
-        assert "async_before" in calls
+        assert calls == []
 
     @pytest.mark.asyncio
     async def test_awaits_async_after_middleware(self) -> None:
@@ -478,7 +489,9 @@ class TestAsyncMiddleware:
 
         reg = Registry()
         reg.register("test.module", SyncModule())
-        ex = Executor(registry=reg, middlewares=[AsyncAfterMW()])
+        ex = Executor(
+            registry=reg, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), middlewares=[AsyncAfterMW()]
+        )
         await ex.call_async("test.module", {"name": "test"})
         assert "async_after" in calls
 
@@ -488,15 +501,17 @@ class TestAsyncMiddleware:
         calls: list[str] = []
 
         class SyncMW(Middleware):
-            def before(self, module_id: str, inputs: dict[str, Any], context: Context) -> dict[str, Any] | None:
-                calls.append("sync_before")
+            def after(self, module_id: str, inputs: dict[str, Any], output: dict[str, Any], context: Context) -> None:
+                assert asyncio.get_running_loop() is loop
+                calls.append("sync_after")
                 return None
 
         reg = Registry()
         reg.register("test.module", SyncModule())
-        ex = Executor(registry=reg, middlewares=[SyncMW()])
+        ex = Executor(registry=reg, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), middlewares=[SyncMW()])
+        loop = asyncio.get_running_loop()
         await ex.call_async("test.module", {"name": "test"})
-        assert "sync_before" in calls
+        assert calls == ["sync_after"]
 
 
 # === Module type caching ===

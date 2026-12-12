@@ -1,5 +1,6 @@
-import { AllowAllAuthorizer } from '../src/authorizer.js';
-import { InMemoryAuditSink } from '../src/audit.js';
+import { AllowAllAuthorizer, CallbackAuthorizer, DenyAllAuthorizer } from '../src/authorizer.js';
+import { InMemoryGovernedApprovalHandler } from '../src/approval.js';
+import { InMemoryAuditSink, NoopAuditSink } from '../src/audit.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -7,7 +8,6 @@ import {
   APCore, Context, ExecutionPolicy, Executor, Registry, createAnnotations, createIdentity,
   type CapabilitySearchOptions,
 } from '../src/index.js';
-import { testAccessProvider } from './access-provider.js';
 import { findFixturesRoot } from './spec-repo.js';
 
 interface DiscoveryCase {
@@ -65,30 +65,32 @@ function requester(roles: string[] = [], id = 'reader', attrs = {}): Context {
 describe('capability_discovery.json', () => {
   it.each(fixture.test_cases)('$id', async ({ id, input, expected }) => {
     const { registry, execute } = await fixtureRegistry();
-    const audit = vi.fn();
-    const evaluate = vi.fn(async () => ({ decision: 'allow' as const }));
+    const audit = vi.fn(async () => ({ acknowledged: true }));
+    const evaluate = vi.fn(async () => ({ verdict: 'allow' as const }));
     const echoVisible = ![
       'unauthorized_role_omits_both_levels', 'possible_deny_prevents_disclosure',
       'argument_only_grant_has_no_authorized_fallback', 'module_requires_approval',
     ].includes(id);
     const reviewVisible = ['module_requires_approval', 'hide_definite_approval_from_summaries',
       'lexical_tag_filter_only_changes_summary'].includes(id);
-    const acl = {
-      checkAccess: audit,
-      evaluateVisibility(caller: string | null, target: string, frame?: Context | null) {
+    const authorizer = new CallbackAuthorizer(
+      evaluate,
+      (target, _descriptor, frame) => {
         const visible = target === 'demo.echo' ? echoVisible
           && (id !== 'prospective_nested_context_depth' ||
-            (caller === 'worker.reader' && frame?.callChain.length === 2))
-          && (id !== 'authenticated_role_grant' || frame?.identity?.roles.includes('reader') === true)
+            (frame.callerId === 'worker.reader' && frame.callChain.length === 2))
+          && (id !== 'authenticated_role_grant' || frame.identity?.roles.includes('reader') === true)
           : target === 'demo.review' ? reviewVisible : target === 'demo.hidden';
+        const conditional = id === 'possible_approval_does_not_prevent_proven_visibility'
+          || input.policy_evaluator;
         return {
-          visible, approvalRequired: false,
-          approvalConditional: id === 'possible_approval_does_not_prevent_proven_visibility',
+          visible,
+          accessHint: visible ? conditional ? 'conditional' : 'allowed' : 'denied',
         };
       },
-    };
+    );
     const executor = new Executor({
-      registry, acl, policyEvaluator: input.policy_evaluator ? { evaluate } : undefined,
+      registry, authorizer, auditSink: { record: audit },
     });
     const base = requester(input.roles);
     const context = input.caller_id ? base.child(input.caller_id) : base;
@@ -119,65 +121,57 @@ describe('capability_discovery.json', () => {
 });
 
 describe('capability discovery lifecycle and identity', () => {
-  it('reports approval only when the active gate enforces it', async () => {
+  it('reports and enforces declared approval independently of the legacy strict setting', async () => {
     const { registry } = await fixtureRegistry();
     const policy = new ExecutionPolicy(null, { strict: false });
-    const executor = new Executor({ registry, policy });
+    const executor = new Executor({ registry, policy, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
     const context = requester();
 
-    expect(executor.listCallable(context).items.map(item => item.accessHint)).toEqual(['allowed', 'allowed']);
-    await expect(executor.call('demo.review', { message: 'test' }, context)).resolves.toEqual({});
-
-    const evaluate = vi.fn(async () => ({ decision: 'allow' as const }));
-    executor.setPolicyEvaluator({ evaluate });
     expect(executor.listCallable(context).items.map(item => item.accessHint)).toEqual([
-      'conditional', 'requires_approval',
+      'allowed', 'requires_approval',
     ]);
-    expect(evaluate).not.toHaveBeenCalled();
-
-    const withoutGate = new Executor({ registry });
-    withoutGate.currentStrategy.remove('approval_gate');
-    expect(withoutGate.listCallable(context).items.map(item => item.accessHint)).toEqual(['allowed', 'allowed']);
+    await expect(executor.call('demo.review', { message: 'test' }, context))
+      .rejects.toMatchObject({ code: 'APPROVAL_DENIED' });
+    const withApproval = new Executor({
+      registry,
+      authorizer: new AllowAllAuthorizer(),
+      auditSink: new NoopAuditSink(),
+      governedApprovalHandler: new InMemoryGovernedApprovalHandler('approved'),
+    });
+    await expect(withApproval.call('demo.review', { message: 'test' }, context)).resolves.toEqual({});
   });
 
-  it('withholds discovery when the active strategy has no built-in ACL gate', async () => {
+  it('withholds discovery when no authorizer is configured', async () => {
     const { registry } = await fixtureRegistry();
-    const executor = new Executor({ registry, strategy: 'minimal' });
+    const executor = new Executor({ registry });
     expect(executor.listCallable(requester()).items).toEqual([]);
     expect(executor.getCallableDefinition('demo.echo', requester())).toBeNull();
   });
 
-  it.each(['context_creation', 'module_lookup'] as const)(
-    'withholds discovery when configured %s does not apply to the target', async step => {
+  it('uses the same prospective caller frame for discovery and invocation', async () => {
       const { registry, execute } = await fixtureRegistry();
       const context = requester().child('agent.reader');
       const visible = (caller: string | null, target: string, frame?: Context | null) =>
         caller === 'agent.reader' && target === 'demo.echo' && frame?.callChain.length === 2;
-      const acl = {
-        checkAccess: (caller: string | null, target: string, frame?: Context | null) =>
-          testAccessProvider(visible(caller, target, frame) ? 'allow' : 'deny').checkAccess(caller, target, frame),
-        evaluateVisibility: (caller: string | null, target: string, frame?: Context | null) => ({
-          visible: visible(caller, target, frame),
-          approvalRequired: false,
-          approvalConditional: false,
+      const authorizer = new CallbackAuthorizer(
+        (request) => ({
+          verdict: visible(request.callerId, request.moduleId, request.context) ? 'allow' : 'deny',
         }),
-      };
-      const executorFor = (pattern: string): Executor => {
-        const executor = new Executor({ registry, acl });
-        const configuredStep = executor.currentStrategy.steps.find((entry) => entry.name === step)!;
-        Object.assign(configuredStep, { matchModules: [pattern] });
-        return executor;
-      };
-      const skipped = executorFor('other.*');
-
-      await expect(skipped.call('demo.echo', { message: 'test' }, context)).rejects.toThrow();
+        (target, _descriptor, frame) => {
+          const allowed = visible(frame.callerId, target, frame);
+          return { visible: allowed, accessHint: allowed ? 'allowed' : 'denied' };
+        },
+      );
+      const executor = new Executor({ registry, authorizer, auditSink: new NoopAuditSink() });
+      const other = requester().child('agent.other');
+      await expect(executor.call('demo.echo', { message: 'test' }, other))
+        .rejects.toMatchObject({ code: 'ACL_DENIED' });
       expect(execute).not.toHaveBeenCalled();
-      expect(skipped.listCallable(context).items).toEqual([]);
-      expect(skipped.getCallableDefinitions(['demo.echo'], context)).toEqual([]);
+      expect(executor.listCallable(other).items).toEqual([]);
+      expect(executor.getCallableDefinitions(['demo.echo'], other)).toEqual([]);
 
-      const matching = executorFor('demo.*');
-      expect(matching.listCallable(context).items.map(item => item.moduleId)).toEqual(['demo.echo']);
-      await expect(matching.call('demo.echo', { message: 'test' }, context)).resolves.toEqual({});
+      expect(executor.listCallable(context).items.map(item => item.moduleId)).toEqual(['demo.echo']);
+      await expect(executor.call('demo.echo', { message: 'test' }, context)).resolves.toEqual({});
     },
   );
 
@@ -205,7 +199,7 @@ describe('capability discovery lifecycle and identity', () => {
 
   it('rejects a continuation at its expiry boundary', async () => {
     const { registry } = await fixtureRegistry();
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
     const context = requester();
     const now = vi.spyOn(Date, 'now').mockReturnValue(1_000);
     try {
@@ -230,13 +224,13 @@ describe('capability discovery lifecycle and identity', () => {
     [{ readonly: null }, /filters must be booleans/i],
   ])('rejects invalid discovery options %j', async (options, error) => {
     const { registry } = await fixtureRegistry();
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
     expect(() => executor.listCallable(null, options as CapabilitySearchOptions)).toThrow(error);
   });
 
   it('lists read-only capabilities and rejects malformed definition and cursor requests', async () => {
     const { registry } = await fixtureRegistry();
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
     expect(executor.listCallable(null, { readonly: true }).items.map(item => item.moduleId)).toEqual(['demo.echo']);
     expect(() => executor.getCallableDefinitions(['demo.echo', 5] as unknown as string[]))
       .toThrow(/module IDs must be a list of strings/i);
@@ -251,21 +245,24 @@ describe('capability discovery lifecycle and identity', () => {
 
   it('rejects a capability provider that returns a non-list', async () => {
     const { registry } = await fixtureRegistry();
-    const executor = new Executor({ registry, capabilitySearchProvider: { search: () => 'demo.echo' as never } });
+    const executor = new Executor({ registry, capabilitySearchProvider: { search: () => 'demo.echo' as never }, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
     expect(() => executor.listCallable()).toThrow(/search must return a list of module IDs/i);
   });
 
   it('filters revoked, inactive and unknown candidates on every request and returns detached definitions', async () => {
     const { registry } = await fixtureRegistry();
     const search = vi.fn(() => ['demo.hidden', 'demo.echo', 'demo.review', 'demo.unknown', 'demo.echo']);
-    const acl = testAccessProvider('allow');
-    const executor = new Executor({ registry, acl, capabilitySearchProvider: { search } });
+    const executor = new Executor({
+      registry,
+      authorizer: new AllowAllAuthorizer(),
+      capabilitySearchProvider: { search },
+    });
     const first = executor.listCallable(requester(), { limit: 1 });
     expect(first.items.map(item => item.moduleId)).toEqual(['demo.echo']);
     expect(search).toHaveBeenCalledTimes(1);
     expect(search).toHaveBeenCalledWith(undefined, ['demo.echo', 'demo.review']);
     expect(executor.getCallableDefinition('demo.echo', requester(), '2.0.0')).toBeNull();
-    expect(executor.getCallableDefinition('demo.echo', requester(), '^1.0.0')?.version).toBe('1.0.0');
+    expect(executor.getCallableDefinition('demo.echo', requester(), '^1.0.0')).toBeNull();
     const current = executor.getCallableDefinition('demo.echo', requester(), '1.0.0');
     expect(current?.inputSchema).toEqual(inputSchema);
     delete current!.inputSchema['properties'];
@@ -273,6 +270,63 @@ describe('capability discovery lifecycle and identity', () => {
     registry.disable('demo.review');
     expect(executor.listCallable(requester(), { limit: 1, cursor: first.nextCursor! }).items).toEqual([]);
     expect(executor.getCallableDefinition('demo.review', requester())).toBeNull();
+  });
+
+  it('authorizes and returns the same exact version slot used by invocation', async () => {
+    const { registry } = await fixtureRegistry();
+    const slotSchema = {
+      type: 'object', properties: { count: { type: 'integer' } }, required: ['count'],
+    };
+    const alternate = {
+      description: 'Version with a counter',
+      inputSchema: slotSchema,
+      outputSchema,
+      execute: () => ({ version: '2.0.0' }),
+    };
+    await registry.registerVersionSlot('demo.echo', alternate, '2.0.0');
+    await registry.registerVersionSlot('demo.echo', alternate, '3.0.0', {
+      annotations: { discoverable: false },
+    });
+    const authorizer = new CallbackAuthorizer(
+      request => ({ verdict: request.moduleVersion === '2.0.0' ? 'allow' : 'deny' }),
+      (_id, descriptor) => {
+        const allowed = descriptor.version === '2.0.0' || descriptor.version === '3.0.0';
+        return { visible: allowed, accessHint: allowed ? 'allowed' : 'denied' };
+      },
+    );
+    const executor = new Executor({ registry, authorizer, auditSink: new NoopAuditSink() });
+    const context = requester();
+
+    expect(executor.getCallableDefinition('demo.echo', context, '1.0.0')).toBeNull();
+    expect(executor.getCallableDefinition('demo.echo', context, '3.0.0')).toBeNull();
+    const definition = executor.getCallableDefinition('demo.echo', context, '2.0.0');
+    expect(definition).toMatchObject({ version: '2.0.0', inputSchema: slotSchema });
+    delete definition!.inputSchema['required'];
+    expect(executor.getCallableDefinition('demo.echo', context, '2.0.0')?.inputSchema).toEqual(slotSchema);
+    await expect(executor.call('demo.echo', { count: 2 }, context, '2.0.0')).resolves.toEqual({ version: '2.0.0' });
+  });
+
+  it('rechecks the selected registration generation after visibility policy evaluation', async () => {
+    const { registry } = await fixtureRegistry();
+    await registry.registerVersionSlot('demo.echo', {
+      description: 'Registration subject to revocation',
+      inputSchema,
+      outputSchema,
+      execute: () => ({}),
+    }, '2.0.0');
+    const checkVisibility = vi.fn(() => {
+      registry.disable('demo.echo', '2.0.0');
+      return { visible: true, accessHint: 'allowed' as const };
+    });
+    const executor = new Executor({
+      registry,
+      authorizer: new CallbackAuthorizer(() => ({ verdict: 'allow' }), checkVisibility),
+    });
+
+    expect(executor.getCallableDefinition('demo.echo', requester(), '2.0.0')).toBeNull();
+    expect(checkVisibility).toHaveBeenCalledExactlyOnceWith(
+      'demo.echo', expect.objectContaining({ version: '2.0.0' }), expect.any(Context),
+    );
   });
 
   it.each([
@@ -283,7 +337,7 @@ describe('capability discovery lifecycle and identity', () => {
   ] as CapabilitySearchOptions[])('applies structured filters before ranking: %j', async (options) => {
     const { registry } = await fixtureRegistry();
     const search = vi.fn(() => ['demo.echo', 'demo.review']);
-    const executor = new Executor({ registry, capabilitySearchProvider: { search } });
+    const executor = new Executor({ registry, capabilitySearchProvider: { search }, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
     const expected = options.tags ? 'demo.review' : 'demo.echo';
     const page = executor.listCallable(requester(), { ...options, query: ' Semantic Query ' });
     expect(search).toHaveBeenCalledExactlyOnceWith('semantic query', [expected]);
@@ -292,12 +346,13 @@ describe('capability discovery lifecycle and identity', () => {
 
   it('does not invoke the access check while filtering candidate visibility', async () => {
     const { registry } = await fixtureRegistry();
-    const checkAccess = vi.fn(testAccessProvider('allow').checkAccess);
-    const evaluateVisibility = vi.fn(testAccessProvider('deny').evaluateVisibility!);
-    const executor = new Executor({ registry, acl: { checkAccess, evaluateVisibility } });
+    const authorize = vi.fn(new AllowAllAuthorizer().authorize);
+    const deny = new DenyAllAuthorizer();
+    const checkVisibility = vi.fn(deny.checkVisibility.bind(deny));
+    const executor = new Executor({ registry, authorizer: { authorize, checkVisibility } });
     expect(executor.listCallable(requester()).items).toEqual([]);
     expect(executor.getCallableDefinition('demo.echo', requester())).toBeNull();
-    expect(evaluateVisibility).toHaveBeenCalled();
-    expect(checkAccess).not.toHaveBeenCalled();
+    expect(checkVisibility).toHaveBeenCalled();
+    expect(authorize).not.toHaveBeenCalled();
   });
 });

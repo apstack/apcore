@@ -16,6 +16,8 @@
  * Conventions copied from tests/test-executor-stream.test.ts.
  */
 
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, it, expect } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Executor } from '../src/executor.js';
@@ -96,7 +98,7 @@ function makeExecutor(
   if (module !== null) {
     reg.register(moduleId, module as never);
   }
-  return new Executor({ registry: reg, middlewares });
+  return new Executor({ registry: reg, middlewares, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 }
 
 async function collect(
@@ -346,10 +348,14 @@ describe('streaming — side effects', () => {
       }
     }
     const ex = makeExecutor(makeNestedMergeModule(), 'merge', [new CaptureAfter()]);
-    await collect(ex.stream('merge', {}));
+    const stream = ex.streamWithCompletion('merge', {});
+    for await (const _chunk of stream.chunks) { /* Drain to settle the invocation. */ }
+    await expect(stream.completion).resolves.toMatchObject({
+      output: { content: ' world', metadata: { tokens: 1, model: 'gpt-4' } },
+    });
     expect(captured).toEqual({
       content: ' world',
-      metadata: { tokens: 1, model: 'gpt-4' },
+      metadata: { tokens: '***REDACTED***', model: 'gpt-4' },
     });
   });
 
@@ -359,14 +365,10 @@ describe('streaming — side effects', () => {
     expect(chunks).toEqual([{ result: 'done' }]);
   });
 
-  it('streaming.stream.side_effect.after_middleware_post_accumulation: before runs first, after runs last on merged output', async () => {
+  it('streaming.stream.side_effect.after_middleware_post_accumulation: observes merged output after the producer', async () => {
     const order: string[] = [];
     let captured: Record<string, unknown> = {};
     class OrderMiddleware extends Middleware {
-      override before(): null {
-        order.push('before');
-        return null;
-      }
       override after(
         _moduleId: string,
         _inputs: Record<string, unknown>,
@@ -377,11 +379,17 @@ describe('streaming — side effects', () => {
         return null;
       }
     }
-    const ex = makeExecutor(makeNestedMergeModule(), 'merge', [new OrderMiddleware()]);
+    const module = makeNestedMergeModule();
+    const producer = module.stream;
+    module.stream = async function* (...args: Parameters<typeof producer>) {
+      order.push('stream');
+      yield* producer(...args);
+    };
+    const ex = makeExecutor(module, 'merge', [new OrderMiddleware()]);
     const chunks = await collect(ex.stream('merge', {}));
     expect(chunks).toHaveLength(2);
-    expect(order).toEqual(['before', 'after']);
-    expect(captured['metadata']).toEqual({ tokens: 1, model: 'gpt-4' });
+    expect(order).toEqual(['stream', 'after']);
+    expect(captured['metadata']).toEqual({ tokens: '***REDACTED***', model: 'gpt-4' });
   });
 
   it('streaming.stream.side_effect.deep_merge_depth_capped: deep merge depth-capped, right wins at cap (spec)', async () => {
@@ -402,22 +410,12 @@ describe('streaming — side effects', () => {
         yield nested(40, 'b');
       },
     };
-    let captured: Record<string, unknown> = {};
-    class CaptureAfter extends Middleware {
-      override after(
-        _moduleId: string,
-        _inputs: Record<string, unknown>,
-        output: Record<string, unknown>,
-      ): null {
-        captured = output;
-        return null;
-      }
-    }
-    const ex = makeExecutor(deepModule, 'deep', [new CaptureAfter()]);
-    // Must complete without stack overflow despite 40 > 32 levels.
-    const chunks = await collect(ex.stream('deep', {}));
+    const ex = makeExecutor(deepModule, 'deep');
+    const stream = ex.streamWithCompletion('deep', {});
+    const chunks: Record<string, unknown>[] = [];
+    for await (const chunk of stream.chunks) chunks.push(chunk);
     expect(chunks).toHaveLength(2);
-    let node: Record<string, unknown> = captured;
+    let node = (await stream.completion).output!;
     for (let i = 0; i < 40; i++) {
       node = node['n'] as Record<string, unknown>;
     }

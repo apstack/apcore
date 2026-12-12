@@ -7,25 +7,20 @@ Supports sync, async, and streaming execution modes.
 
 from __future__ import annotations
 
-import inspect
 import logging
 import threading
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Iterable
+from collections.abc import AsyncGenerator, Iterable
 from contextlib import AsyncExitStack, aclosing
-from copy import copy, deepcopy
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from apcore._sync_bridge import _SyncBridge
-from apcore.approval import ApprovalHandler, GovernedApprovalHandler
+from apcore.approval import GovernedApprovalHandler
+from apcore.audit import AuditFailurePolicy, AuditSink
+from apcore.authorizer import AllowAllAuthorizer, Authorizer
 from apcore.builtin_steps import (
-    BuiltinCallChainGuard,
-    BuiltinContextCreation,
-    BuiltinExecute,
-    _bind_post_validation_policy,
-    _is_idempotent,
+    _requires_approval,
 )
-from apcore.cancel import CancelToken, ExecutionCancelledError
 from apcore.capabilities import (
     CallableDefinition,
     CapabilityPage,
@@ -33,59 +28,35 @@ from apcore.capabilities import (
     _CapabilityDiscovery,
     _Filters,
 )
+from apcore.clock import Clock
 from apcore.context import Context
-from apcore.context_keys import _current_trace_span
 from apcore.errors import (
-    ACLDeniedError,
-    CallBudgetExceededError,
-    CallDepthExceededError,
-    CallFrequencyExceededError,
-    CircularCallError,
     ContextBindingError,
     ErrorCodes,
     InvalidInputError,
-    ModuleError,
-    ModuleNotFoundError,
     ModuleTimeoutError,
-    PolicyEvaluationError,
-    SchemaValidationError,
 )
-from apcore.executor_settings import ExecutorSettings, _MAX_MERGE_DEPTH
-from apcore.utils.error_propagation import propagate_error
-from apcore.utils.module_output import normalize_module_output
+from apcore.executor_settings import _MAX_MERGE_DEPTH, ExecutorSettings
+from apcore.governed import GovernedConfig, run_governed_call, run_governed_preflight, run_governed_stream
 from apcore.middleware import AfterMiddleware, BeforeMiddleware, Middleware
 from apcore.middleware.manager import (
-    MiddlewareChainError,
     MiddlewareManager,
-    RetrySignal,
 )
-from apcore.schema.annotations import governance_union
 from apcore.module import (
-    Change,
     ModuleAnnotations,
     PreflightCheckResult,
     PreflightResult,
-    PreviewResult,
 )
-
 from apcore.observer import ObservationEvent, Observer, ObserverRegistry
-from apcore.policy import ExecutionPolicy, PolicyEvaluator, strip_approval_token
 from apcore.pipeline import (
-    AbortReason,
-    ConfigurationError,
-    ExecutionStrategy,
     GovernanceState,
-    PipelineAbortError,
-    PipelineContext,
-    PipelineEngine,
-    PipelineStepError,
     PipelineTrace,
     StrategyInfo,
-    StrategyNotFoundError,
-    _any_match,
 )
+from apcore.policy import ExecutionPolicy, strip_approval_token
 from apcore.registry import MAX_MODULE_ID_LENGTH, MODULE_ID_PATTERN, Registry
 from apcore.registry.types import ModuleDescriptor
+from apcore.schema.annotations import governance_union
 from apcore.streaming import StreamExecution, _StreamObservation
 
 __all__ = ["Executor", "ExecutorSettings"]
@@ -94,101 +65,12 @@ __all__ = ["Executor", "ExecutorSettings"]
 
 _logger = logging.getLogger(__name__)
 
-# Canonical PreflightResult check names (PROTOCOL_SPEC §12.8.4 enum). Named
-# rather than spelled inline because §12.8.5.1 makes `acl` the switch that
-# withholds the other two — a rename that silently stopped matching would turn
-# the disclosure gate off. apcore-rust exports the same three as public
-# constants (`apcore::ACL_CHECK_NAME` and friends).
-_ACL_CHECK = "acl"
-_MODULE_PREFLIGHT_CHECK = "module_preflight"
-_MODULE_PREVIEW_CHECK = "module_preview"
-
-# Map pipeline step names to PreflightResult check names
-_STEP_TO_CHECK: dict[str, str] = {
-    "context_creation": "context",
-    "call_chain_guard": "call_chain",
-    "module_lookup": "module_lookup",
-    "acl_check": _ACL_CHECK,
-    "approval_gate": "approval",
-    "middleware_before": "middleware",
-    "input_validation": "schema",
-}
-
-
-def _trace_to_checks(
-    trace: PipelineTrace, errors: dict[str, dict[str, Any]] | None = None
-) -> list[PreflightCheckResult]:
-    """Convert PipelineTrace steps to PreflightCheckResult list."""
-    checks: list[PreflightCheckResult] = []
-    for st in trace.steps:
-        if st.skipped:
-            continue
-        check_name = _STEP_TO_CHECK.get(st.name, st.name)
-        passed = st.result.action != "abort"
-        error = None
-        if not passed and st.result.explanation:
-            error = (errors or {}).get(st.name) or {
-                "code": f"STEP_{st.name.upper()}_FAILED",
-                "message": st.result.explanation,
-            }
-        checks.append(PreflightCheckResult(check=check_name, passed=passed, error=error))
-    return checks
-
-
-_PREFLIGHT_CHECK_BY_TYPE: list[tuple[type[BaseException], str]] = [
-    # Ordered: more specific first. isinstance() matches subclasses, so
-    # walking in declaration order is enough to give the narrowest label.
-    (ModuleNotFoundError, "module_lookup"),
-    (ACLDeniedError, _ACL_CHECK),
-    (SchemaValidationError, "schema"),
-    (InvalidInputError, "schema"),
-    (CallDepthExceededError, "call_chain"),
-    (CircularCallError, "call_chain"),
-    (CallFrequencyExceededError, "call_chain"),
-]
-
-
-def _preflight_check_for(exc: BaseException) -> str:
-    """Map an exception raised mid-pipeline to a preflight check name.
-
-    Drives off the error class hierarchy (``isinstance``) rather than error
-    code strings so adding a new ``Approval*Error`` or ``Config*Error``
-    subclass inherits a sensible check label via its base class instead of
-    silently falling through to ``"unknown"``.
-    """
-    for error_cls, check_name in _PREFLIGHT_CHECK_BY_TYPE:
-        if isinstance(exc, error_cls):
-            return check_name
-    return "unknown"
-
-
 _SYNC_BRIDGE_GRACE_SECONDS = 1.0
 
 
 def _validate_bridge_timeout(timeout_ms: int | None) -> None:
     if timeout_ms is not None and (type(timeout_ms) is not int or not 0 <= timeout_ms <= threading.TIMEOUT_MAX * 1000):
         raise InvalidInputError(message="Sync bridge timeout must be a non-negative integer in milliseconds")
-
-
-def _json_type_name(value: Any) -> str:
-    """Return the JSON type name for *value*, matching Rust's ``json_type_name``.
-
-    Used to label invalid streaming chunks identically across SDKs. ``bool``
-    MUST be checked before ``int`` because ``bool`` is a subclass of ``int``.
-    """
-    if value is None:
-        return "null"
-    if isinstance(value, bool):
-        return "bool"
-    if isinstance(value, (int, float)):
-        return "number"
-    if isinstance(value, str):
-        return "string"
-    if isinstance(value, list):
-        return "array"
-    if isinstance(value, dict):
-        return "object"
-    return type(value).__name__
 
 
 def _deep_merge(
@@ -236,170 +118,72 @@ class Executor:
     middleware after chain, and result return.
     """
 
-    _registered_strategies: dict[str, ExecutionStrategy] = {}
-
     def __init__(
         self,
         registry: Registry,
         *,
-        strategy: ExecutionStrategy | str | None = None,
         middlewares: list[Middleware] | None = None,
-        acl: Any | None = None,
-        approval_handler: ApprovalHandler | None = None,
         policy: ExecutionPolicy | None = None,
-        policy_evaluator: PolicyEvaluator | None = None,
         capability_search_provider: CapabilitySearchProvider | None = None,
         sync_bridge_timeout_ms: int | None = None,
-        governed: bool = False,
+        governed: Literal[True] = True,
         settings: ExecutorSettings | None = None,
         settings_provider: Callable[[], ExecutorSettings] | None = None,
-        authorizer: Any = None,
-        audit_sink: Any = None,
-        audit_failure_policy: str = "fail_closed",
-        governed_approval_handler: Any = None,
-        clock: Any = None,
-        normalizers: list[Any] | None = None,
+        authorizer: Authorizer | None = None,
+        audit_sink: AuditSink | None = None,
+        audit_failure_policy: AuditFailurePolicy = "fail_closed",
+        governed_approval_handler: GovernedApprovalHandler | None = None,
+        clock: Clock | None = None,
+        normalizers: list[Callable[..., dict[str, Any]]] | None = None,
     ) -> None:
-        """Initialize the Executor.
-
-        Args:
-            registry: Module registry for looking up modules by ID.
-            strategy: Optional execution strategy. Can be an ExecutionStrategy
-                instance, a preset name string ("standard", "internal",
-                "testing", "performance", "minimal"), or None (defaults to
-                standard).
-            middlewares: Optional list of middleware instances to register.
-            acl: Optional ACL for access control enforcement.
-            settings: Optional in-memory execution settings.
-            settings_provider: Host callback capturing one governed invocation's settings.
-            approval_handler: Optional approval handler for Step 5 gate.
-            policy: Optional ExecutionPolicy with execution-time governance
-                overrides for the Step 5 gate (apcore#76 RFC pilot).
-            policy_evaluator: Optional evaluator for the validated invocation.
-            capability_search_provider: Optional ranker for discoverable module IDs.
-            sync_bridge_timeout_ms: Default wait for the sync thread bridge.
-                None derives the wait from the call deadline. Zero disables
-                the wait bound.
-        """
-        if settings_provider is not None and not governed:
-            raise InvalidInputError("An executor settings provider requires governed execution")
+        """Assemble the fixed governed pipeline with explicit providers."""
+        if governed is not True:
+            raise InvalidInputError("Executor requires Governed Assembly")
+        if audit_failure_policy not in ("fail_closed", "fail_open"):
+            raise InvalidInputError("audit_failure_policy must be fail_closed or fail_open")
         if settings is not None and settings_provider is not None:
             raise InvalidInputError("Choose either settings or settings_provider")
+        if governed_approval_handler is not None and not isinstance(governed_approval_handler, GovernedApprovalHandler):
+            raise InvalidInputError("A GovernedApprovalHandler is required")
+        _validate_bridge_timeout(sync_bridge_timeout_ms)
         self._settings = settings if settings is not None else ExecutorSettings()
         self._settings_provider = settings_provider
-        _validate_bridge_timeout(sync_bridge_timeout_ms)
         self._sync_bridge_timeout_ms = sync_bridge_timeout_ms
         self._registry = registry
         self._middleware_manager = MiddlewareManager()
-        self._acl_provider = acl
-        self._approval_handler = approval_handler
-        self._policy = policy
         self._core_observers = ObserverRegistry()
-
-        if middlewares:
-            for mw in middlewares:
-                self._middleware_manager.add(mw)
-
-        # Resolve strategy (pass middleware_manager and executor for production parity)
-        strategy_kwargs: dict[str, Any] = {
-            "registry": registry,
-            "settings": self._settings,
-            "acl": acl,
-            "approval_handler": approval_handler,
-            "policy": policy,
-            "middlewares": middlewares,
-            "middleware_manager": self._middleware_manager,
-            "executor": self,
-        }
-        if strategy is None:
-            if governed:
-                self._strategy = ExecutionStrategy(name="governed", steps=())
-            else:
-                from apcore.builtin_steps import build_standard_strategy
-
-                self._strategy = build_standard_strategy(**strategy_kwargs)
-        elif isinstance(strategy, str):
-            self._strategy = self._resolve_strategy_name(strategy, **strategy_kwargs)
-        else:
-            self._strategy = strategy
-
-        # PROTOCOL_SPEC §6.6.5.5 (D-129): however the strategy was supplied, the
-        # executor's providers reach its built-in gate steps. A pre-built
-        # instance never received them, so a deny-all ACL let every call through
-        # while governance_state() reported the gate as configured and wired.
-        self._strategy = self._bind_providers(self._strategy)
-        self.set_policy_evaluator(policy_evaluator)
         self._capability_discovery = _CapabilityDiscovery()
         self.set_capability_search_provider(capability_search_provider)
-
-        self._pipeline_engine = PipelineEngine()
+        for middleware in middlewares or ():
+            self._middleware_manager.add(middleware)
 
         self._sync_bridge = _SyncBridge()
-        self._governed = governed
-        self._governed_config: Any = None
         self._approval_assembly_lock = threading.Lock()
-        if governed:
-            from apcore.governed import GovernedConfig
-
-            self._governed_config = GovernedConfig(
-                authorizer=authorizer,
-                audit_sink=audit_sink,
-                audit_failure_policy=audit_failure_policy,  # type: ignore[arg-type]
-                approval_handler=governed_approval_handler,
-                policy=policy,
-                clock=clock,
-                normalizers=tuple(normalizers or ()),
-            )
+        self._governed_config = GovernedConfig(
+            authorizer=authorizer,
+            audit_sink=audit_sink,
+            audit_failure_policy=audit_failure_policy,
+            approval_handler=governed_approval_handler,
+            policy=policy,
+            clock=clock,
+            normalizers=tuple(normalizers or ()),
+        )
 
     @property
     def is_governed(self) -> bool:
-        """Whether this executor is configured in 0.35 Governed Assembly Mode."""
-        return bool(self._governed and self._governed_config is not None)
+        """Report that this executor uses Governed Assembly."""
+        return True
+
+    @property
+    def remote_governance_ready(self) -> bool:
+        """Whether a host has configured an authorizer for remote exposure."""
+        authorizer = self._governed_config.authorizer
+        return authorizer is not None and not isinstance(authorizer, AllowAllAuthorizer)
 
     @classmethod
-    def from_registry(
-        cls,
-        registry: Registry,
-        *,
-        strategy: ExecutionStrategy | str | None = None,
-        middlewares: list[Middleware] | None = None,
-        acl: Any | None = None,
-        settings: ExecutorSettings | None = None,
-        approval_handler: ApprovalHandler | None = None,
-        policy: ExecutionPolicy | None = None,
-        policy_evaluator: PolicyEvaluator | None = None,
-        capability_search_provider: CapabilitySearchProvider | None = None,
-        sync_bridge_timeout_ms: int | None = None,
-    ) -> Executor:
-        """Convenience factory for creating an Executor from a Registry.
-
-        Args:
-            registry: The module registry.
-            strategy: Optional execution strategy or preset name.
-            middlewares: Optional middleware list.
-            acl: Optional access control list.
-            settings: Optional in-memory execution settings.
-            approval_handler: Optional approval handler.
-            policy: Optional execution-time governance policy (apcore#76).
-            policy_evaluator: Optional evaluator for the validated invocation.
-            capability_search_provider: Optional ranker for discoverable module IDs.
-            sync_bridge_timeout_ms: Optional wait limit for the sync thread bridge.
-
-        Returns:
-            A configured Executor instance.
-        """
-        return cls(
-            registry=registry,
-            strategy=strategy,
-            middlewares=middlewares,
-            acl=acl,
-            settings=settings,
-            approval_handler=approval_handler,
-            policy=policy,
-            policy_evaluator=policy_evaluator,
-            capability_search_provider=capability_search_provider,
-            sync_bridge_timeout_ms=sync_bridge_timeout_ms,
-        )
+    def from_registry(cls, registry: Registry, **options: Any) -> Executor:
+        """Assemble a governed Executor from a Registry and constructor options."""
+        return cls(registry, **options)
 
     @property
     def registry(self) -> Registry:
@@ -424,114 +208,14 @@ class Executor:
         """Return a copy of the current middleware list."""
         return self._middleware_manager.snapshot()
 
-    def _bind_providers(self, strategy: ExecutionStrategy) -> ExecutionStrategy:
-        """Bind this executor's providers into a private strategy and gate steps.
-
-        PROTOCOL_SPEC §6.6.5.5 (D-129). Gates are located by TYPE, never by step
-        name (§6.6.5.2), exactly as :meth:`governance_state` recognises them. A
-        provider the executor holds replaces the one the step holds; a provider
-        the executor was not given leaves the step's own provider untouched, so a
-        pre-built strategy that carries its own ACL keeps enforcing it.
-
-        Shared strategy templates keep their own providers and custom hook state.
-        """
-        from apcore.builtin_steps import BuiltinACLCheck, BuiltinApprovalGate
-
-        bound = copy(strategy)
-        bound.steps = [
-            copy(step) if isinstance(step, (BuiltinACLCheck, BuiltinApprovalGate)) else step for step in strategy.steps
-        ]
-        bound.step_middlewares = list(strategy.step_middlewares)
-        bound._rebuild_index()
-        for step in bound.steps:
-            if isinstance(step, (BuiltinACLCheck, BuiltinApprovalGate)):
-                step.set_observer(self._core_observers.notify)
-            if isinstance(step, BuiltinACLCheck):
-                if self._acl_provider is not None:
-                    step.set_acl(self._acl_provider)
-            elif isinstance(step, BuiltinApprovalGate):
-                if self._approval_handler is not None:
-                    step.set_handler(self._approval_handler)
-                if self._policy is not None:
-                    step.set_policy(self._policy)
-        return bound
-
-    def set_acl(self, acl: Any) -> None:
-        """Set the access control provider.
-
-        Updates both the executor field and every built-in ACL gate step
-        (:class:`BuiltinACLCheck`, located by type — PROTOCOL_SPEC §6.6.5.5) of
-        the running strategy. A custom step named ``acl_check`` that is not the
-        built-in gate is not touched.
-
-        Args:
-            acl: An object implementing the access-provider contract (``check_access``/
-            ``async_check_access``).
-        """
-        from apcore.builtin_steps import BuiltinACLCheck
-
-        self._acl_provider = acl
-        found = False
-        for step in self._strategy.steps:
-            if isinstance(step, BuiltinACLCheck):
-                step.set_acl(acl)
-                found = True
-        if not found:
-            _logger.warning(
-                "set_acl() called but current strategy has no BuiltinACLCheck step — ACL will not be enforced"
-            )
-
-    def set_approval_handler(self, handler: ApprovalHandler) -> None:
-        """Set the approval handler for Step 5 gate.
-
-        Updates both the executor field and every built-in approval gate step
-        (:class:`BuiltinApprovalGate`, located by type — PROTOCOL_SPEC §6.6.5.5)
-        of the running strategy.
-
-        Args:
-            handler: The ApprovalHandler instance to use for approval enforcement.
-        """
-        from apcore.builtin_steps import BuiltinApprovalGate
-
-        self._approval_handler = handler
-        for step in self._strategy.steps:
-            if isinstance(step, BuiltinApprovalGate):
-                step.set_handler(handler)
-
     def bind_governed_approval_handler(self, handler: GovernedApprovalHandler) -> None:
         """Install a governed approval provider once during host assembly."""
-        if not self.is_governed or not isinstance(handler, GovernedApprovalHandler):
-            raise ValueError("A governed executor and a GovernedApprovalHandler are required")
+        if not isinstance(handler, GovernedApprovalHandler):
+            raise ValueError("A GovernedApprovalHandler is required")
         with self._approval_assembly_lock:
-            config = self._governed_config
-            if config.approval_handler is not None:
+            if self._governed_config.approval_handler is not None:
                 raise ValueError("The supplied Core executor already has an approval handler")
-            config.approval_handler = handler
-
-    def set_policy(self, policy: ExecutionPolicy | None) -> None:
-        """Set the execution-time governance policy for the Step 5 gate.
-
-        Updates both the executor field and every built-in approval gate step
-        (:class:`BuiltinApprovalGate`, located by type — PROTOCOL_SPEC §6.6.5.5)
-        of the running strategy.
-
-        Args:
-            policy: The ExecutionPolicy to apply, or None to restore the defaults.
-        """
-        from apcore.builtin_steps import BuiltinApprovalGate
-
-        self._policy = policy
-        for step in self._strategy.steps:
-            if isinstance(step, BuiltinApprovalGate):
-                step.set_policy(policy)
-
-    def set_policy_evaluator(self, evaluator: PolicyEvaluator | None) -> None:
-        """Install the evaluator for future invocations, or remove it with None."""
-        if evaluator is not None:
-            if not isinstance(evaluator, PolicyEvaluator) or not callable(evaluator.evaluate):
-                raise InvalidInputError("Policy evaluator must implement evaluate()")
-            _bind_post_validation_policy(self._strategy, evaluator)
-        self._policy_evaluator = evaluator
+            self._governed_config.approval_handler = handler
 
     def set_capability_search_provider(self, provider: CapabilitySearchProvider | None) -> None:
         """Install a ranker for new discovery queries, or restore lexical matching."""
@@ -584,7 +268,7 @@ class Executor:
         self,
         module_id: str,
         inputs: dict[str, Any] | None = None,
-        context: Context | None = None,
+        context: Context[Any] | None = None,
         version_hint: str | None = None,
         *,
         timeout_ms: int | None = None,
@@ -604,7 +288,7 @@ class Executor:
                 A value of 0 disables the bridge wait limit.
 
         Returns:
-            The module output dict, possibly modified by middleware.
+            The module output dict.
         """
         bridge_wait = self._sync_bridge_wait(context, timeout_ms)
         return self._sync_bridge.run(
@@ -613,37 +297,20 @@ class Executor:
             bridge_wait,
         )
 
-    def _sync_bridge_wait(
-        self,
-        context: Context | None,
-        timeout_ms: int | None,
-        strategy: ExecutionStrategy | str | None = None,
-    ) -> float | None:
+    def _sync_bridge_wait(self, context: Context[Any] | None, timeout_ms: int | None) -> float | None:
         _validate_bridge_timeout(timeout_ms)
         configured = self._sync_bridge_timeout_ms if timeout_ms is None else timeout_ms
         if configured is not None:
             return configured / 1000.0 if configured else None
 
-        deadline = context.global_deadline if context is not None else None
-        if deadline is not None:
-            remaining = max(0.0, deadline - time.time())
+        if context is not None and context._governed_deadline_ms is not None and context.clock is not None:
+            remaining = max(0, context._governed_deadline_ms - context.clock.monotonic_ms()) / 1000.0
+        elif context is not None and context.global_deadline is not None:
+            remaining = max(0.0, context.global_deadline - time.time())
+        elif self._settings_provider is None and self._settings.global_timeout_ms > 0:
+            remaining = self._settings.global_timeout_ms / 1000.0
         else:
-            selected = self._strategy if strategy is None else strategy
-            # Infer a bound only from the actual context step when its budget
-            # is known before dispatch. Custom or unresolved strategies may
-            # start their deadline later or use a different budget entirely.
-            if not isinstance(selected, ExecutionStrategy) or not selected.steps:
-                return None
-            first = selected.steps[0]
-            if (
-                type(first) is not BuiltinContextCreation
-                or first.match_modules is not None
-                or not first.pure
-                or selected.step_middlewares
-                or first.global_timeout_ms <= 0
-            ):
-                return None
-            remaining = first.global_timeout_ms / 1000.0
+            return None
         wait = remaining + _SYNC_BRIDGE_GRACE_SECONDS
         return wait if wait <= threading.TIMEOUT_MAX else None
 
@@ -651,16 +318,12 @@ class Executor:
         self,
         module_id: str,
         inputs: dict[str, Any] | None = None,
-        context: Context | None = None,
+        context: Context[Any] | None = None,
         *,
         timeout_ms: int | None = None,
         version_hint: str | None = None,
     ) -> PreflightResult:
-        """Non-destructive preflight check using pipeline dry_run mode.
-
-        Runs all pure steps (context creation, call chain guard, module lookup,
-        ACL, input validation). Steps with pure=False (approval, middleware,
-        execute) are automatically skipped. User-added pure steps are included.
+        """Run authorization and validation without dispatching the module.
 
         Args:
             module_id: The module to validate against.
@@ -683,7 +346,7 @@ class Executor:
         self,
         module_id: str,
         inputs: dict[str, Any] | None = None,
-        context: Context | None = None,
+        context: Context[Any] | None = None,
         *,
         version_hint: str | None = None,
     ) -> PreflightResult:
@@ -692,7 +355,6 @@ class Executor:
         inputs = business_inputs if business_inputs is not None else {}
 
         checks: list[PreflightCheckResult] = []
-        evaluator = self._policy_evaluator
 
         # Check 0: module_id format (before pipeline)
         try:
@@ -721,221 +383,20 @@ class Executor:
             )
             return PreflightResult(valid=False, checks=checks)
 
-        if self._governed and self._governed_config is not None:
-            if any(not c.passed for c in checks):
-                return PreflightResult(valid=False, checks=checks)
-            from apcore.governed import run_governed_preflight
-
-            settings = self._governed_settings()
-            return await run_governed_preflight(
-                registry=self._registry,
-                config=self._governed_config,
-                module_id=module_id,
-                inputs=inputs,
-                context=context,
-                version_hint=version_hint,
-                redaction_config=settings.audit_redaction,
-                global_timeout_ms=settings.global_timeout_ms,
-                max_call_depth=settings.max_call_depth,
-                max_module_repeat=settings.max_module_repeat,
-            )
-
-        # Run pipeline in dry_run mode — pure=False steps are skipped
-        pipe_ctx = PipelineContext(
+        if any(not c.passed for c in checks):
+            return PreflightResult(valid=False, checks=checks)
+        settings = self._governed_settings()
+        return await run_governed_preflight(
+            registry=self._registry,
+            config=self._governed_config,
             module_id=module_id,
             inputs=inputs,
             context=context,
-            dry_run=True,
             version_hint=version_hint,
-            _policy_enabled=evaluator is not None,
-        )
-
-        trace = None
-        try:
-            strategy = self._strategy
-            if evaluator is not None:
-                strategy = _bind_post_validation_policy(strategy, evaluator)
-            _, trace = await self._pipeline_engine.run(strategy, pipe_ctx)
-        except PipelineAbortError as e:
-            trace = e.pipeline_trace
-        except PipelineStepError as e:
-            # Unwrap to the original typed error for preflight reporting.
-            # trace is intentionally not set here to avoid _trace_to_checks
-            # adding a second, redundant failure entry for the same step.
-            underlying_e: Exception = e.cause if isinstance(e.cause, Exception) else e
-            error_dict: dict[str, Any] = {
-                "code": type(underlying_e).__name__,
-                "message": str(underlying_e),
-            }
-            to_dict_fn = getattr(underlying_e, "to_dict", None)
-            if callable(to_dict_fn):
-                produced = to_dict_fn()
-                if isinstance(produced, dict):
-                    error_dict = produced
-            checks.append(
-                PreflightCheckResult(
-                    check=_preflight_check_for(underlying_e),
-                    passed=False,
-                    error=error_dict,
-                )
-            )
-        except Exception as e:
-            # Step raised an error (e.g., ModuleNotFoundError, ACLDeniedError)
-            # Convert to a failed check using the error's own code/dict
-            error_dict = {"code": type(e).__name__, "message": str(e)}
-            to_dict_fn = getattr(e, "to_dict", None)
-            if callable(to_dict_fn):
-                produced = to_dict_fn()
-                if isinstance(produced, dict):
-                    error_dict = produced
-
-            checks.append(
-                PreflightCheckResult(
-                    check=_preflight_check_for(e),
-                    passed=False,
-                    error=error_dict,
-                )
-            )
-
-        # Convert pipeline trace to PreflightResult checks
-        if trace is not None:
-            checks.extend(_trace_to_checks(trace, pipe_ctx.preflight_errors))
-        scoped = getattr(getattr(context, "identity", None), "scopes", None) is not None
-        if scoped and not pipe_ctx._acl_allowed and not any(c.check == _ACL_CHECK and not c.passed for c in checks):
-            error = ACLDeniedError(context.caller_id, module_id)
-            checks.append(PreflightCheckResult(check=_ACL_CHECK, passed=False, error=error.to_dict()))
-
-        # Detect requires_approval (preflight reports, does not enforce).
-        #
-        # §7.9.5 binds this to the verdict the Step-5 gate will enforce, so it
-        # MUST read the same governance source: the D-96 union of the live
-        # instance and the registry's DECLARED annotations. Reading the instance
-        # alone reported "no approval needed" for a requirement an operator
-        # declared in a `*.binding.yaml` / `metadata=` source — and the gate,
-        # now reading the union, would stop the call the preflight waved
-        # through. That disagreement is the one thing this method exists to
-        # prevent.
-        requires_approval = bool(pipe_ctx._policy_requires_approval)
-        if evaluator is None and pipe_ctx.module is not None:
-            annotations = governance_union(
-                getattr(pipe_ctx.module, "annotations", None),
-                pipe_ctx.declared_annotations,
-            )
-            if isinstance(annotations, ModuleAnnotations):
-                requires_approval = annotations.requires_approval
-            elif isinstance(annotations, dict):
-                requires_approval = bool(annotations.get("requires_approval", False))
-            from apcore.builtin_steps import BuiltinApprovalGate
-
-            policies = [
-                step.policy
-                for step in self._strategy.steps
-                if isinstance(step, BuiltinApprovalGate)
-                and (step.match_modules is None or _any_match(step.match_modules, module_id))
-            ]
-            if not policies and self._policy is not None:
-                policies = [self._policy]
-            if policies:
-                # Evaluate the same policy providers as the invocation gate,
-                # including policies attached to a prebuilt strategy. A host's
-                # custom resolver must never see the resume credential.
-                arguments = strip_approval_token(pipe_ctx.inputs)
-                requires_approval = any(
-                    policy.resolve(module_id, annotations, arguments=arguments, context=pipe_ctx.context).needs_approval
-                    for policy in policies
-                )
-
-        # PROTOCOL_SPEC §7.9.5: report the GOVERNANCE-effective requirement —
-        # the union of §6.9 rows 3-5 — and not merely the policy-effective one.
-        # An ACL rule carrying `approval` (§6.1.6) is a third source, and the
-        # union is also what §6.9 row 4 demands: a policy that clears the
-        # module's annotation MUST NOT clear the ACL's requirement, so this OR
-        # sits deliberately after the policy resolution above and not inside it.
-        # Reporting only the policy-effective value would tell a caller no
-        # approval is needed for a call the gate will stop.
-        requires_approval = requires_approval or pipe_ctx.acl_approval_required
-
-        # Module introspection requires an explicit ACL verdict when a provider
-        # is wired. A skipped or interrupted gate produces no authorization.
-        from apcore.builtin_steps import BuiltinACLCheck
-
-        acl_enforced = any(isinstance(step, BuiltinACLCheck) and step.acl is not None for step in self._strategy.steps)
-        acl_denied = (acl_enforced and not pipe_ctx._acl_allowed) or any(
-            c.check == _ACL_CHECK and not c.passed for c in checks
-        )
-        can_disclose = not acl_denied and (evaluator is None or pipe_ctx._policy_requires_approval is not None)
-        module = pipe_ctx.module if can_disclose else None
-        disclosure_inputs, disclosure_context = inputs, pipe_ctx.context
-        if evaluator is not None and module is not None:
-            try:
-                invocation = pipe_ctx._policy_invocation
-                if invocation is None:
-                    raise PolicyEvaluationError()
-                disclosure_inputs, disclosure_context = invocation.preflight_snapshot(pipe_ctx)
-            except PolicyEvaluationError as exc:
-                checks.append(PreflightCheckResult(check=_preflight_check_for(exc), passed=False, error=exc.to_dict()))
-                module = None
-
-        def callback_inputs() -> tuple[dict[str, Any], Context[Any]]:
-            if evaluator is None:
-                return disclosure_inputs, disclosure_context
-            callback_context = copy(disclosure_context)
-            callback_context.identity = deepcopy(disclosure_context.identity)
-            callback_context.call_chain = list(disclosure_context.call_chain)
-            return deepcopy(disclosure_inputs), callback_context
-
-        # Module-level preflight (optional)
-        if module is not None and callable(getattr(module, "preflight", None)):
-            try:
-                preflight_warnings = module.preflight(*callback_inputs())
-                if isinstance(preflight_warnings, list) and preflight_warnings:
-                    checks.append(
-                        PreflightCheckResult(
-                            check=_MODULE_PREFLIGHT_CHECK,
-                            passed=True,
-                            warnings=preflight_warnings,
-                        )
-                    )
-                else:
-                    checks.append(PreflightCheckResult(check=_MODULE_PREFLIGHT_CHECK, passed=True))
-            except Exception as exc:
-                checks.append(
-                    PreflightCheckResult(
-                        check=_MODULE_PREFLIGHT_CHECK,
-                        passed=True,
-                        warnings=[f"preflight() raised {type(exc).__name__}: {exc}"],
-                    )
-                )
-
-        # Module-level preview (optional, protocol-spec §5.6 / §12.8.5.1).
-        # Predicted changes are an advisory signal — if preview() raises, we
-        # surface the failure as a warning on the module_preview check rather
-        # than failing validation. This mirrors preflight() exception semantics.
-        predicted_changes: list[Change] = []
-        if module is not None and callable(getattr(module, "preview", None)):
-            try:
-                raw = module.preview(*callback_inputs())
-                # Support both sync and async preview() implementations.
-                if inspect.isawaitable(raw):
-                    raw = await raw
-                if isinstance(raw, PreviewResult):
-                    predicted_changes = list(raw.changes)
-                    checks.append(PreflightCheckResult(check=_MODULE_PREVIEW_CHECK, passed=True))
-            except Exception as exc:
-                checks.append(
-                    PreflightCheckResult(
-                        check=_MODULE_PREVIEW_CHECK,
-                        passed=True,
-                        warnings=[f"preview() raised {type(exc).__name__}: {exc}"],
-                    )
-                )
-
-        valid = all(c.passed for c in checks)
-        return PreflightResult(
-            valid=valid,
-            checks=checks,
-            requires_approval=requires_approval,
-            predicted_changes=predicted_changes,
+            redaction_config=settings.audit_redaction,
+            global_timeout_ms=settings.global_timeout_ms,
+            max_call_depth=settings.max_call_depth,
+            max_module_repeat=settings.max_module_repeat,
         )
 
     @staticmethod
@@ -959,62 +420,14 @@ class Executor:
                 code=ErrorCodes.INVALID_MODULE_ID,
             )
 
-    def _translate_abort(self, abort: PipelineAbortError) -> ModuleError:
-        """Translate PipelineAbortError into the appropriate ModuleError subclass.
-
-        Dispatches on stable signals (``abort.step`` name and
-        ``abort.abort_reason``) rather than free-form explanation text so a
-        change in step-level wording does not silently break error
-        translation.
-        """
-        explanation = abort.explanation or ""
-        step = abort.step
-        reason = abort.abort_reason
-
-        # Honour typed abort_reason first (new in v0.20). Older call paths
-        # still default to AbortReason.OTHER and fall through to step-based
-        # dispatch below.
-        if reason is AbortReason.MODULE_TIMEOUT:
-            return ModuleTimeoutError(module_id="", timeout_ms=0)
-        if reason is AbortReason.MODULE_CANCELLED:
-            from apcore.cancel import ExecutionCancelledError
-
-            return ExecutionCancelledError()
-
-        if step == "module_lookup":
-            # Explanation format: "Module 'id' not found" — extract the id.
-            return ModuleNotFoundError(module_id=explanation.split(": ")[-1] if ": " in explanation else "")
-        if step == "acl_check":
-            # Explanation format: "Access denied: {caller} -> {target}"
-            caller_id = ""
-            target_id = ""
-            if " -> " in explanation:
-                parts = explanation.split(": ", 1)[-1]
-                pair = parts.split(" -> ", 1)
-                if len(pair) == 2:
-                    caller_id, target_id = pair[0].strip(), pair[1].strip()
-            return ACLDeniedError(caller_id=caller_id, target_id=target_id)
-        # Note: there is no `approval_gate` branch here. BuiltinApprovalGate
-        # raises typed Approval{Denied,Timeout,Pending}Error subclasses
-        # *directly* (see builtin_steps.BuiltinApprovalGate.execute), so the
-        # error never reaches this translation path. Custom user-supplied
-        # approval steps MUST follow the same contract: raise the typed
-        # Approval*Error subclass with a real ApprovalResult — do NOT abort
-        # via StepResult(action="abort", explanation="...rejected...").
-        if step in ("input_validation", "output_validation"):
-            return SchemaValidationError(message=explanation)
-
-        # Fallback: return as ModuleError
-        return ModuleError(code="PIPELINE_ABORT", message=explanation)
-
     async def call_async(
         self,
         module_id: str,
         inputs: dict[str, Any] | None = None,
-        context: Context | None = None,
+        context: Context[Any] | None = None,
         version_hint: str | None = None,
     ) -> dict[str, Any]:
-        """Async module execution — delegates to PipelineEngine.
+        """Execute the module on the current event loop.
 
         Args:
             module_id: The module to execute.
@@ -1023,10 +436,9 @@ class Executor:
             version_hint: Optional semver hint for version negotiation.
 
         Returns:
-            The module output dict, possibly modified by middleware.
+            The module output dict.
         """
-        output, _ = await self._run_call(module_id, inputs, context, version_hint)
-        return output
+        return await self._run_call(module_id, inputs, context, version_hint)
 
     def _governed_settings(self) -> ExecutorSettings:
         if self._settings_provider is not None:
@@ -1039,8 +451,9 @@ class Executor:
         inputs: dict[str, Any] | None,
         context: Any | None,
         version_hint: str | None,
-        strategy: ExecutionStrategy | str | None = None,
-    ) -> tuple[dict[str, Any], PipelineTrace]:
+        *,
+        trace: PipelineTrace | None = None,
+    ) -> dict[str, Any]:
         try:
             self._validate_module_id(module_id)
         except BaseException as exc:
@@ -1050,197 +463,45 @@ class Executor:
                 payload={"error_code": getattr(exc, "code", None), "trace_id": getattr(context, "trace_id", None)},
             )
             raise
-        if self._governed and self._governed_config is not None:
-            from apcore.governed import run_governed_call
-
-            if context is None:
-                context = Context.create()
-            context.bind_executor(self)
-            settings = self._governed_settings()
-            try:
-                output = await run_governed_call(
-                    registry=self._registry,
-                    config=self._governed_config,
-                    middleware_manager=self._middleware_manager,
-                    module_id=module_id,
-                    inputs=inputs,
-                    context=context,
-                    version_hint=version_hint,
-                    redaction_config=settings.audit_redaction,
-                    default_timeout_ms=settings.default_timeout_ms,
-                    global_timeout_ms=settings.global_timeout_ms,
-                    max_call_depth=settings.max_call_depth,
-                    max_module_repeat=settings.max_module_repeat,
-                )
-            except BaseException as exc:
-                self._notify_observer(
-                    "executor.call_failed",
-                    module_id=module_id,
-                    payload={"error_code": getattr(exc, "code", None), "trace_id": context.trace_id},
-                )
-                raise
-            self._notify_observer(
-                "executor.call_completed",
-                module_id=module_id,
-                payload={"trace_id": context.trace_id},
-            )
-            return output, PipelineTrace(module_id=module_id, strategy_name="governed", success=True)
-        effective_strategy = self._effective_strategy(strategy)
-        evaluator = self._policy_evaluator
-        if evaluator is not None:
-            effective_strategy = _bind_post_validation_policy(effective_strategy, evaluator)
         if context is None:
             context = Context.create()
-        self._check_budget_strategy(effective_strategy, module_id, context)
         context.bind_executor(self)
-
-        invocation_deadline: float | None = None
-        attempted_steps = []
-        started = time.monotonic()
-        while True:
-            async with AsyncExitStack() as execution_scope:
-                # Every retry derives from the original caller. Context data is
-                # shared across attempts, while caller identity and depth stay fixed.
-                pipe_ctx = PipelineContext(
-                    module_id=module_id,
-                    inputs=inputs or {},
-                    context=context,
-                    strategy=effective_strategy,
-                    version_hint=version_hint,
-                    invocation_deadline=invocation_deadline,
-                    execution_scope=execution_scope,
-                    _policy_enabled=evaluator is not None,
-                )
-                try:
-                    output, trace = await self._pipeline_engine.run(effective_strategy, pipe_ctx)
-                except PipelineAbortError as exc:
-                    translated = self._translate_abort(exc)
-                    self._notify_observer(
-                        "executor.call_failed",
-                        module_id=module_id,
-                        payload={"error_code": getattr(translated, "code", None), "trace_id": context.trace_id},
-                    )
-                    raise translated from exc
-                except Exception as exc:
-                    try:
-                        recovery = await self._recover_from_call_error(exc, pipe_ctx, module_id)
-                    except BaseException as final_exc:
-                        self._notify_observer(
-                            "executor.call_failed",
-                            module_id=module_id,
-                            payload={"error_code": getattr(final_exc, "code", None), "trace_id": context.trace_id},
-                        )
-                        raise
-                    if isinstance(recovery, RetrySignal):
-                        inputs = recovery.inputs
-                        invocation_deadline = pipe_ctx.invocation_deadline
-                        if pipe_ctx.trace is not None:
-                            attempted_steps.extend(pipe_ctx.trace.steps)
-                        continue
-                    output = recovery
-                    trace = pipe_ctx.trace or PipelineTrace(module_id=module_id, strategy_name=effective_strategy.name)
-                finally:
-                    self._sync_bridge.retain_invocation(pipe_ctx.module_task)
-            if attempted_steps:
-                trace.steps[:0] = attempted_steps
-                trace.total_duration_ms = (time.monotonic() - started) * 1000
-            self._notify_observer(
-                "executor.call_completed",
+        settings = self._governed_settings()
+        try:
+            output = await run_governed_call(
+                registry=self._registry,
+                config=self._governed_config,
+                middleware_manager=self._middleware_manager,
                 module_id=module_id,
-                payload={"trace_id": context.trace_id},
+                inputs=inputs,
+                context=context,
+                version_hint=version_hint,
+                redaction_config=settings.audit_redaction,
+                default_timeout_ms=settings.default_timeout_ms,
+                global_timeout_ms=settings.global_timeout_ms,
+                max_call_depth=settings.max_call_depth,
+                max_module_repeat=settings.max_module_repeat,
+                trace=trace,
             )
-            return output, trace
-
-    @staticmethod
-    def _unwrap_cancellation(exc: Exception) -> "ExecutionCancelledError | None":
-        """Return the ExecutionCancelledError ``exc`` is/wraps, else None.
-
-        D-20: cancellation must propagate ahead of on_error recovery. The
-        typed cancellation may be wrapped twice on the way out of the engine:
-        ``PipelineEngine.run`` wraps the step's failure in a
-        ``PipelineStepError`` (cause), and middleware machinery may wrap it in
-        a ``MiddlewareChainError`` (original). Peel both layers before
-        checking so every entry point (call_async, stream, call_with_trace)
-        detects the cancellation regardless of how deeply it is wrapped.
-        """
-        unwrapped = exc
-        if isinstance(unwrapped, PipelineStepError) and isinstance(unwrapped.cause, Exception):
-            unwrapped = unwrapped.cause
-        if isinstance(unwrapped, MiddlewareChainError):
-            unwrapped = unwrapped.original
-        return unwrapped if isinstance(unwrapped, ExecutionCancelledError) else None
-
-    async def _recover_from_call_error(
-        self,
-        exc: Exception,
-        pipe_ctx: PipelineContext,
-        module_id: str,
-    ) -> "dict[str, Any] | RetrySignal":
-        """Run A11 error propagation + middleware on_error recovery.
-
-        Returns:
-            - ``dict`` — a recovery output from the first handler that provided one.
-            - :class:`RetrySignal` — a handler asked for a retry; the caller
-              must re-run the pipeline.
-            - Never returns ``None``: if no handler recovered, the unwrapped
-              original error is raised (D-22 / A-D-EXEC-005).
-
-        D-22 — Error Unwrap Rule: when middleware machinery wraps a
-        domain-typed error (e.g. ``ApprovalDeniedError``) in a
-        ``MiddlewareChainError`` for diagnostics, the executor MUST unwrap
-        the wrapper and propagate ``MiddlewareChainError.original`` to
-        ``propagate_error`` and to the caller. Replacing the cause with a
-        generic ``ModuleExecuteError`` collapses callers' ability to
-        dispatch on the typed cause (e.g. MCP/A2A bridges keying on
-        ``APPROVAL_DENIED`` vs ``MODULE_EXECUTE_ERROR``). This mirrors the
-        TypeScript and Rust SDKs.
-
-        D-20 — Cancellation short-circuit: an ExecutionCancelledError raised
-        mid-pipeline MUST bypass on_error recovery entirely. The engine wraps
-        it in a PipelineStepError (and machinery may further wrap it in a
-        MiddlewareChainError), so re-check the unwrapped cause here as a
-        backstop. This guarantees ALL entry points — call_async, stream, and
-        call_with_trace — honour the bypass even if their caller did not
-        unwrap first. Idempotent for callers (call_async/stream) that already
-        short-circuited: they pass in the typed cause, not the wrapper.
-        """
-        cancelled = self._unwrap_cancellation(exc)
-        if cancelled is not None:
-            raise cancelled
-        recoverable = not pipe_ctx._policy_pending
-        if isinstance(exc, PipelineStepError):
-            recoverable = recoverable and exc.recoverable
-            if isinstance(exc.cause, Exception):
-                exc = exc.cause
-        ctx_obj = pipe_ctx.context
-        # Unwrap MiddlewareChainError BEFORE propagation so the wrapped
-        # typed cause is what middleware on_error handlers and the final
-        # caller observe — not the chain-machinery wrapper.
-        original = exc.original if isinstance(exc, MiddlewareChainError) else exc
-        if isinstance(original, CallBudgetExceededError) or (
-            isinstance(original, ACLDeniedError)
-            and getattr(getattr(ctx_obj, "identity", None), "scopes", None) is not None
-        ):
-            recoverable = False
-        wrapped = propagate_error(original, module_id, ctx_obj) if ctx_obj else original
-        executed_mw = pipe_ctx.executed_middlewares
-        if recoverable and executed_mw:
-            recovery = await self._middleware_manager.execute_on_error_async(
-                module_id, pipe_ctx.inputs, wrapped, ctx_obj, executed_mw
+        except BaseException as exc:
+            self._notify_observer(
+                "executor.call_failed",
+                module_id=module_id,
+                payload={"error_code": getattr(exc, "code", None), "trace_id": context.trace_id},
             )
-            if recovery is not None:
-                return recovery
-        raise wrapped from original
-
-    def _merge_depth_cap(self) -> int:
-        """The streaming deep-merge depth cap for this executor (PROTOCOL_SPEC §5)."""
-        return self._settings.max_stream_merge_depth
+            raise
+        self._notify_observer(
+            "executor.call_completed",
+            module_id=module_id,
+            payload={"trace_id": context.trace_id},
+        )
+        return output
 
     async def stream(
         self,
         module_id: str,
         inputs: dict[str, Any] | None = None,
-        context: Context | None = None,
+        context: Context[Any] | None = None,
         version_hint: str | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Async generator that streams module output chunks.
@@ -1275,7 +536,7 @@ class Executor:
         self,
         module_id: str,
         inputs: dict[str, Any] | None = None,
-        context: Context | None = None,
+        context: Context[Any] | None = None,
         version_hint: str | None = None,
     ) -> StreamExecution:
         """Open one lazy stream with a separately observable completion."""
@@ -1285,38 +546,28 @@ class Executor:
         self,
         module_id: str,
         inputs: dict[str, Any] | None,
-        context: Context | None,
+        context: Context[Any] | None,
         version_hint: str | None,
         *,
         capture: bool,
     ) -> StreamExecution:
-
-        def source(observation: _StreamObservation, scope: AsyncExitStack) -> AsyncGenerator[dict[str, Any], None]:
-            return self._stream(module_id, inputs, context, version_hint, scope, observation)
-
-        def timeout_error(pipeline: PipelineContext | None) -> ModuleError:
-            if pipeline is not None and pipeline._policy_evaluation_active:
-                token = pipeline.context.cancel_token
-                if token is not None and token.is_cancelled:
-                    return ExecutionCancelledError()
-                return PolicyEvaluationError()
-            return self._stream_timeout_error(module_id, pipeline)
+        def source(observation: _StreamObservation, _scope: AsyncExitStack) -> AsyncGenerator[dict[str, Any], None]:
+            return self._stream(module_id, inputs, context, version_hint, observation)
 
         return StreamExecution(
             source,
-            ["output_validation", "middleware_after"] if self.is_governed else self._strategy.step_names(),
-            timeout_error=timeout_error,
+            ["output_validation", "middleware_after"],
+            timeout_error=lambda _: ModuleTimeoutError(module_id, self._settings.global_timeout_ms),
             captures_completion=capture,
-            await_cleanup_on_close=self._governed,
+            await_cleanup_on_close=True,
         )
 
     async def _stream(
         self,
         module_id: str,
         inputs: dict[str, Any] | None,
-        context: Context | None,
+        context: Context[Any] | None,
         version_hint: str | None,
-        execution_scope: AsyncExitStack,
         observation: _StreamObservation,
     ) -> AsyncGenerator[dict[str, Any], None]:
         try:
@@ -1328,424 +579,60 @@ class Executor:
                 payload={"error_code": getattr(exc, "code", None), "trace_id": getattr(context, "trace_id", None)},
             )
             raise
-        if self._governed and self._governed_config is not None:
-            from contextlib import aclosing
-
-            from apcore.governed import run_governed_stream
-
-            if context is None:
-                context = Context.create()
-            context.bind_executor(self)
-            settings = self._governed_settings()
-            async with aclosing(
-                run_governed_stream(
-                    registry=self._registry,
-                    config=self._governed_config,
-                    middleware_manager=self._middleware_manager,
-                    module_id=module_id,
-                    inputs=inputs,
-                    context=context,
-                    version_hint=version_hint,
-                    stream_observation=observation,
-                    redaction_config=settings.audit_redaction,
-                    default_timeout_ms=settings.default_timeout_ms,
-                    global_timeout_ms=settings.global_timeout_ms,
-                    max_call_depth=settings.max_call_depth,
-                    max_module_repeat=settings.max_module_repeat,
-                    max_merge_depth=settings.max_stream_merge_depth,
-                )
-            ) as governed_chunks:
-                async for chunk in governed_chunks:
-                    yield chunk
-            return
-        evaluator = self._policy_evaluator
-        strategy = self._strategy
-        if evaluator is not None:
-            strategy = _bind_post_validation_policy(strategy, evaluator)
-
-        # PROTOCOL_SPEC §"Contract: Executor binding to Context": bind self
-        # to the Context before pipeline step 1.
         if context is None:
             context = Context.create()
-        self._check_budget_strategy(strategy, module_id, context)
         context.bind_executor(self)
-        context = copy(context)
-        observation.cancel_token = CancelToken(parent=context.cancel_token)
-        context.cancel_token = observation.cancel_token
-
-        pipe_ctx = PipelineContext(
-            module_id=module_id,
-            inputs=inputs or {},
-            context=context,
-            version_hint=version_hint,
-            stream=True,
-            execution_scope=execution_scope,
-            _stream_observation=observation,
-            _policy_enabled=evaluator is not None,
-        )
-        observation.context = pipe_ctx
-        observation.steps = strategy.step_names()
-        observation.monitor(context)
-        self._check_stream_context(pipe_ctx)
-
-        # Phase 1: Run pipeline up to execute step.
-        # BuiltinExecute detects ctx.stream=True and checks for module.stream().
-        try:
-            await self._pipeline_engine.run(strategy, pipe_ctx)
-        except PipelineAbortError as e:
-            raise self._translate_abort(e) from e
-        except PipelineStepError as e:
-            underlying = e.cause if isinstance(e.cause, Exception) else e
-            # D-20: cancellation short-circuits BEFORE on_error (mirror call_async).
-            cancelled = self._unwrap_cancellation(underlying)
-            if cancelled is not None:
-                raise cancelled
-            recovery = await self._recover_from_call_error(e, pipe_ctx, module_id)
-            if isinstance(recovery, RetrySignal):
-                _logger.warning(
-                    "Retry requested during stream for '%s' — ignored; re-raising",
-                    module_id,
-                )
-                raise underlying
-            self._check_stream_context(pipe_ctx)
-            if observation.captures_completion:
-                observation.record_execution_error(underlying)
-            yield recovery
-            return
-        except ExecutionCancelledError:
-            raise
-        except Exception as exc:
-            recovery = await self._recover_from_call_error(exc, pipe_ctx, module_id)
-            if isinstance(recovery, RetrySignal):
-                # Retry is not meaningful once a stream has been entered: the
-                # first failure-aware caller of stream() could only be mid-
-                # stream, so we translate a retry request back into the
-                # original error rather than silently re-running.
-                _logger.warning(
-                    "Retry requested during stream for '%s' — ignored; re-raising",
-                    module_id,
-                )
-                raise exc
-            self._check_stream_context(pipe_ctx)
-            if observation.captures_completion:
-                observation.record_execution_error(exc)
-            yield recovery
-            return
-
-        # If module has no stream(), pipeline already executed and set ctx.output
-        self._check_stream_context(pipe_ctx)
-        if pipe_ctx.output_stream is None:
-            observation.capture_fallback_output(pipe_ctx.output)
-            yield pipe_ctx.output or {}
-            return
-
-        # Phase 2: Iterate stream, accumulate chunks
-        accumulated: dict[str, Any] = {}
-        # PROTOCOL_SPEC §5: resolved ONCE per stream, not per chunk. A
-        # configuration mutated mid-stream — `system.control.update_config`
-        # can do exactly that — must not change the cap of a stream already
-        # in flight. This used to be called inside the chunk loop, which
-        # contradicted the guarantee its own commit message stated.
-        merge_depth_cap = self._merge_depth_cap()
-        try:
-            async for idx, chunk in self._stream_chunks(pipe_ctx):
-                chunk = normalize_module_output(chunk)
-                # Cross-SDK contract (Rust ``deep_merge_chunks_checked``):
-                # a stream chunk is valid iff it is a JSON object (dict).
-                # Reject the first non-object chunk BEFORE merge and BEFORE
-                # yield so the invalid chunk is never delivered to the
-                # consumer; deep_merge can only accumulate objects.
-                if not isinstance(chunk, dict):
-                    actual_type = _json_type_name(chunk)
-                    raise InvalidInputError(
-                        message=(
-                            f"Streaming chunk at index {idx} is not a JSON object "
-                            f"(got {actual_type}); chunks must be objects so "
-                            f"deep_merge can accumulate them."
-                        ),
-                        code="GENERAL_INVALID_INPUT",
-                        details={
-                            "code": "STREAM_CHUNK_NOT_OBJECT",
-                            "chunk_index": idx,
-                            "actual_type": actual_type,
-                        },
-                    )
-                _deep_merge(
-                    accumulated,
-                    deepcopy(chunk) if observation.captures_completion else chunk,
-                    max_depth=merge_depth_cap,
-                )
+        settings = self._governed_settings()
+        async with aclosing(
+            run_governed_stream(
+                registry=self._registry,
+                config=self._governed_config,
+                middleware_manager=self._middleware_manager,
+                module_id=module_id,
+                inputs=inputs,
+                context=context,
+                version_hint=version_hint,
+                stream_observation=observation,
+                redaction_config=settings.audit_redaction,
+                default_timeout_ms=settings.default_timeout_ms,
+                global_timeout_ms=settings.global_timeout_ms,
+                max_call_depth=settings.max_call_depth,
+                max_module_repeat=settings.max_module_repeat,
+                max_merge_depth=settings.max_stream_merge_depth,
+            )
+        ) as governed_chunks:
+            async for chunk in governed_chunks:
                 yield chunk
-        except ExecutionCancelledError:
-            raise
-        except Exception as exc:
-            recovery = await self._recover_from_call_error(exc, pipe_ctx, module_id)
-            if isinstance(recovery, RetrySignal):
-                # Retry is not meaningful once a stream has been entered: the
-                # first failure-aware caller of stream() could only be mid-
-                # stream, so we translate a retry request back into the
-                # original error rather than silently re-running.
-                _logger.warning(
-                    "Retry requested during stream for '%s' — ignored; re-raising",
-                    module_id,
-                )
-                raise exc
-            self._check_stream_context(pipe_ctx)
-            if observation.captures_completion:
-                observation.record_execution_error(exc)
-            yield recovery
-            return
-
-        # Phase 3: Output validation + middleware_after on accumulated result
-        self._check_stream_context(pipe_ctx)
-        pipe_ctx.output = accumulated
-        observation.start_post_processing()
-        post_steps = [s for s in strategy.steps if s.name in ("output_validation", "middleware_after", "return_result")]
-        if post_steps:
-            # The post-stream sub-strategy is a slice of an already-validated
-            # parent strategy; its ``requires`` keys (e.g. ``module``,
-            # ``output``) are seeded by the streaming pre-flight, not by
-            # earlier steps in this sub-strategy. Skip the strict §2.1
-            # dependency check that would otherwise reject the slice.
-            post_strategy = ExecutionStrategy("post_stream", post_steps, validate_dependencies=False)
-            if observation.captures_completion:
-                post_strategy.step_middlewares.extend(strategy.step_middlewares)
-            try:
-                await self._pipeline_engine.run(post_strategy, pipe_ctx)
-            except Exception as post_exc:
-                cancelled = self._unwrap_cancellation(post_exc)
-                if cancelled is not None:
-                    raise cancelled
-                if observation.captures_completion:
-                    observation.record_post_error(post_exc)
-                # Non-fatal for the caller: chunks have already been yielded,
-                # so a failed post-stream validation/middleware run cannot
-                # retroactively change the observable output. Still emit an
-                # observability event + WARNING log so the failure is visible
-                # — unvalidated output that reached a consumer is worth
-                # investigating even if it can't be un-sent.
-                _logger.warning(
-                    "Post-stream validation/middleware failed for module %s",
-                    module_id,
-                    exc_info=True,
-                )
-                self._emit_post_stream_failure(module_id, pipe_ctx.context, post_exc)
-                return
-        self._check_stream_context(pipe_ctx)
-        observation.capture_fallback_output(accumulated)
-
-    async def _stream_chunks(self, ctx: PipelineContext) -> AsyncIterator[tuple[int, Any]]:
-        """Read each chunk within the call deadline and check the linked token."""
-        source = ctx.output_stream
-        if source is None:
-            return
-        index = 0
-        while True:
-            self._check_stream_context(ctx)
-            if ctx._budget_stream_pending:
-                BuiltinExecute._start_budgeted_dispatch(ctx)
-                ctx._budget_stream_pending = False
-            try:
-                chunk = await anext(source)
-            except StopAsyncIteration:
-                self._check_stream_context(ctx)
-                return
-            self._check_stream_context(ctx)
-            yield index, chunk
-            index += 1
-
-    def _check_stream_context(self, ctx: PipelineContext) -> None:
-        observation = ctx._stream_observation
-        if observation is not None and observation.timeout_error is not None:
-            raise observation.timeout_error
-        token = getattr(ctx.context, "cancel_token", None)
-        if token is not None:
-            token.check()
-        deadline = getattr(ctx.context, "global_deadline", None)
-        if deadline is not None and time.time() >= deadline:
-            raise self._stream_timeout_error(ctx.module_id, ctx)
-
-    def _stream_timeout_error(self, module_id: str, ctx: PipelineContext | None) -> ModuleTimeoutError:
-        return ModuleTimeoutError(
-            module_id=module_id, timeout_ms=self._settings.global_timeout_ms, retryable=_is_idempotent(ctx.module if ctx else None)
-        )
-
-    def _emit_post_stream_failure(
-        self,
-        module_id: str,
-        context: Context | None,
-        exc: BaseException,
-    ) -> None:
-        """Report a post-stream validation or middleware failure.
-
-        Also annotates the active tracing span (if any) with status='error'
-        and an exception attribute so trace exporters surface the failure.
-        """
-        payload = {
-            "error_type": type(exc).__name__,
-            "message": str(exc),
-            "trace_id": context.trace_id if context is not None else None,
-        }
-        self._notify_observer("executor.stream_post_validation_failed", module_id, payload.copy())
-        if context is not None:
-            active_span = _current_trace_span(context)
-            if active_span is not None:
-                setattr(active_span, "status", "error")
-                attrs = getattr(active_span, "attributes", None)
-                if isinstance(attrs, dict):
-                    attrs["exception"] = f"{type(exc).__name__}: {exc}"
-
-    # _execute_async removed in v0.17 (replaced by BuiltinExecute pipeline step)
-
-    # -------------------------------------------------------------------------
-    # Strategy resolution
-    # -------------------------------------------------------------------------
-
-    @staticmethod
-    def _resolve_strategy_name(name: str, **kwargs: Any) -> ExecutionStrategy:
-        """Resolve a strategy name to an ExecutionStrategy instance.
-
-        Checks preset names first, then the class-level registered strategies.
-
-        Args:
-            name: Strategy name ("standard", "internal", "testing", "performance",
-                "minimal", or a previously registered name).
-            **kwargs: Forwarded to preset builder functions.
-
-        Returns:
-            The resolved ExecutionStrategy.
-
-        Raises:
-            StrategyNotFoundError: If the name is not recognized.
-        """
-        from apcore.builtin_steps import (
-            build_internal_strategy,
-            build_minimal_strategy,
-            build_performance_strategy,
-            build_standard_strategy,
-            build_testing_strategy,
-        )
-
-        preset_builders: dict[str, Any] = {
-            "standard": build_standard_strategy,
-            "internal": build_internal_strategy,
-            "testing": build_testing_strategy,
-            "performance": build_performance_strategy,
-            "minimal": build_minimal_strategy,
-        }
-
-        if name in preset_builders:
-            return preset_builders[name](**kwargs)
-
-        if name in Executor._registered_strategies:
-            return Executor._registered_strategies[name]
-
-        raise StrategyNotFoundError(
-            message=f"Strategy '{name}' not found. "
-            f"Available: {sorted(set(list(preset_builders) + list(Executor._registered_strategies)))}"
-        )
-
-    # -------------------------------------------------------------------------
-    # call_with_trace / call_async_with_trace
-    # -------------------------------------------------------------------------
+        return
 
     def call_with_trace(
         self,
         module_id: str,
         inputs: dict[str, Any] | None = None,
-        context: Any | None = None,
+        context: Context[Any] | None = None,
         *,
         version_hint: str | None = None,
-        strategy: ExecutionStrategy | str | None = None,
         timeout_ms: int | None = None,
     ) -> tuple[dict[str, Any], PipelineTrace]:
-        """Sync call that returns (result, trace).
-
-        Sync wrapper around :meth:`call_async_with_trace`. Runs the module
-        through the pipeline engine and returns both the output and the full
-        pipeline trace for introspection.
-
-        Args:
-            module_id: The module to execute.
-            inputs: Input data dict. None is treated as {}.
-            context: Optional execution context.
-            version_hint: Optional semver hint for version negotiation.
-            strategy: Override strategy for this call.
-            timeout_ms: Optional per-call thread-bridge wait in milliseconds.
-
-        Returns:
-            A tuple of (result dict, PipelineTrace).
-        """
-        bridge_wait = self._sync_bridge_wait(context, timeout_ms, strategy)
+        """Execute a governed call and return its result and trace."""
         return self._sync_bridge.run(
-            self.call_async_with_trace(module_id, inputs, context, version_hint=version_hint, strategy=strategy),
+            self.call_async_with_trace(module_id, inputs, context, version_hint=version_hint),
             module_id,
-            bridge_wait,
+            self._sync_bridge_wait(context, timeout_ms),
         )
 
     async def call_async_with_trace(
         self,
         module_id: str,
         inputs: dict[str, Any] | None = None,
-        context: Any | None = None,
+        context: Context[Any] | None = None,
         *,
         version_hint: str | None = None,
-        strategy: ExecutionStrategy | str | None = None,
     ) -> tuple[dict[str, Any], PipelineTrace]:
-        """Async call that returns (result, trace).
-
-        Runs the module through the pipeline engine and returns both the
-        output and the full pipeline trace for introspection. Errors flow
-        through the same A11 propagation + middleware ``on_error`` recovery
-        path as :meth:`call_async`; if a middleware recovers, the recovery
-        dict is returned alongside the trace captured up to the failure.
-
-        Args:
-            module_id: The module to execute.
-            inputs: Input data dict. None is treated as {}.
-            context: Optional execution context.
-            strategy: Override strategy for this call.
-
-        Returns:
-            A tuple of (result dict, PipelineTrace).
-        """
-        return await self._run_call(module_id, inputs, context, version_hint, strategy)
-
-    def _effective_strategy(
-        self,
-        strategy: ExecutionStrategy | str | None,
-    ) -> ExecutionStrategy:
-        """Return the strategy to use for a call, resolving strings."""
-        if strategy is None:
-            return self._strategy
-        if isinstance(strategy, str):
-            resolved = self._resolve_strategy_name(
-                strategy,
-                registry=self._registry,
-                settings=self._settings,
-                acl=self._acl_provider,
-                approval_handler=self._approval_handler,
-                policy=self._policy,
-                middlewares=self._middleware_manager.snapshot(),
-            )
-        else:
-            resolved = strategy
-        # §6.6.5.5 (D-129): a per-call strategy is still a way this executor gets
-        # a strategy, so its gates receive the executor's providers too.
-        return self._bind_providers(resolved)
-
-    @staticmethod
-    def _check_budget_strategy(strategy: ExecutionStrategy, module_id: str, context: Any) -> None:
-        if getattr(context, "_call_budget", None) is None:
-            return
-        required = (BuiltinContextCreation, BuiltinCallChainGuard, BuiltinExecute)
-        active = tuple(
-            type(step)
-            for step in strategy.steps
-            if isinstance(step, required) and (step.match_modules is None or _any_match(step.match_modules, module_id))
-        )
-        if active != required:
-            raise ConfigurationError("CallBudget requires the stock context, call-chain guard, and execute steps")
+        """Execute a governed call on the current event loop and return its trace."""
+        trace = PipelineTrace(module_id=module_id, strategy_name="governed")
+        output = await self._run_call(module_id, inputs, context, version_hint, trace=trace)
+        return output, trace
 
     # -------------------------------------------------------------------------
     # Introspection
@@ -1753,7 +640,7 @@ class Executor:
 
     def list_callable(
         self,
-        context: Context | None = None,
+        context: Context[Any] | None = None,
         *,
         query: str | None = None,
         prefix: str | None = None,
@@ -1770,7 +657,7 @@ class Executor:
         )
 
     def get_callable_descriptor(
-        self, module_id: str, context: Context | None = None, *, version_hint: str | None = None
+        self, module_id: str, context: Context[Any] | None = None, *, version_hint: str | None = None
     ) -> ModuleDescriptor | None:
         """Return a detached, authorized descriptor for trusted host projections."""
         return self._capability_discovery.descriptor(
@@ -1778,7 +665,7 @@ class Executor:
         )
 
     def get_callable_definition(
-        self, module_id: str, context: Context | None = None, *, version_hint: str | None = None
+        self, module_id: str, context: Context[Any] | None = None, *, version_hint: str | None = None
     ) -> CallableDefinition | None:
         """Expand one ACL-visible module to its complete input and output schemas."""
         descriptor = self.get_callable_descriptor(module_id, context, version_hint=version_hint)
@@ -1789,7 +676,7 @@ class Executor:
         )
 
     def get_callable_definitions(
-        self, module_ids: Iterable[str], context: Context | None = None
+        self, module_ids: Iterable[str], context: Context[Any] | None = None
     ) -> list[CallableDefinition]:
         """Expand visible IDs in request order, suppressing absent and ineligible IDs."""
         if isinstance(module_ids, (str, bytes)):
@@ -1802,42 +689,9 @@ class Executor:
                 definitions.append(definition)
         return definitions
 
-    @classmethod
-    def register_strategy(cls, name: str, strategy: ExecutionStrategy) -> None:
-        """Register a named strategy for resolution by string name.
-
-        Args:
-            name: The name to register under.
-            strategy: The ExecutionStrategy instance.
-        """
-        cls._registered_strategies[name] = strategy
-
     def list_strategies(self) -> list[StrategyInfo]:
-        """Return StrategyInfo for the current strategy and all registered strategies.
-
-        Returns:
-            A list of StrategyInfo, starting with the current strategy.
-        """
-        seen: set[str] = set()
-        result: list[StrategyInfo] = []
-
-        # Current strategy first
-        info = self._strategy.info()
-        result.append(info)
-        seen.add(info.name)
-
-        # Registered strategies
-        for name, strat in sorted(self._registered_strategies.items()):
-            if name not in seen:
-                result.append(strat.info())
-                seen.add(name)
-
-        return result
-
-    @property
-    def current_strategy(self) -> ExecutionStrategy:
-        """Return the current execution strategy."""
-        return self._strategy
+        """Return a description of the fixed governed pipeline."""
+        return [self.describe_pipeline()]
 
     def _module_governance_annotations(self, module_id: str) -> ModuleAnnotations | None:
         return governance_union(
@@ -1846,27 +700,8 @@ class Executor:
         )
 
     def ungated_approval_modules(self) -> list[str]:
-        """List registered module IDs with an approval declaration the built-in gate would skip.
-
-        Use after registration to report the default strategy's approval posture.
-        The report includes hidden modules and evaluates the policy without a call site.
-        Caller-specific ACL requirements are evaluated during each invocation.
-        """
-        from apcore.builtin_steps import BuiltinApprovalGate
-
-        enforcing_gates = [
-            step
-            for step in self._strategy.steps
-            if isinstance(step, BuiltinApprovalGate) and (step.handler is not None or step.policy.strict)
-        ]
-        ungated: list[str] = []
-        for module_id in self._registry.list(visibility=["public", "hidden"]):
-            annotations = self._module_governance_annotations(module_id)
-            if annotations is None or not annotations.requires_approval:
-                continue
-            if not any(gate.policy.resolve(module_id, annotations).needs_approval for gate in enforcing_gates):
-                ungated.append(module_id)
-        return ungated
+        """Return an empty list because every approval requirement is enforced."""
+        return []
 
     def governance_state(self) -> GovernanceState:
         """Return what is actually gating this executor (PROTOCOL_SPEC 6.6.5).
@@ -1877,122 +712,44 @@ class Executor:
         endpoint may report. Putting the reaction here would make it
         unavoidable and untestable.
 
-        The value is computed fresh on every call, so attaching an ACL or
-        swapping the strategy is visible in the next one.
-
         Returns:
             A :class:`~apcore.pipeline.GovernanceState` of eight observations
             plus one derived flag.
         """
-        from apcore.builtin_steps import (
-            BuiltinACLCheck,
-            BuiltinApprovalGate,
-            _requires_approval,
-        )
-
-        if self._governed and self._governed_config is not None:
-            all_ids = self._registry.list(visibility=["public", "hidden"])
-            control_ids = [mid for mid in all_ids if mid.startswith("system.control.")]
-            read_modules_registered = any(
-                mid.startswith(("system.health.", "system.usage.", "system.manifest.")) for mid in all_ids
-            )
-            all_control_require_approval = bool(control_ids) and all(
-                _requires_approval(self._module_governance_annotations(mid)) for mid in control_ids
-            )
-            acl_configured = self._governed_config.authorizer is not None
-            handler_configured = self._governed_config.approval_handler is not None
-            # Governed Assembly Mode always wires built-in authorization and strict approval enforcement.
-            unprotected = (
-                bool(control_ids)
-                and not acl_configured
-                and not (all_control_require_approval and (handler_configured or True))
-            )
-            return GovernanceState(
-                control_modules_registered=bool(control_ids),
-                read_modules_registered=read_modules_registered,
-                acl_configured=acl_configured,
-                builtin_acl_gate_wired=True,
-                approval_handler_configured=handler_configured,
-                builtin_approval_gate_wired=True,
-                policy_strict=True,
-                all_control_modules_require_approval=all_control_require_approval,
-                unprotected_control_surface=unprotected,
-                governed_assembly=True,
-            )
-
-        steps = self._strategy.steps
-        # Gate detection is by TYPE, never by step name (PROTOCOL_SPEC 6.6.5.2).
-        # `StrategyInfo` carries names only, and a custom step named
-        # `acl_check` that never consults an ACL would satisfy a name test --
-        # producing `builtin_acl_gate_wired=True` for a gate that is not there.
-        # That is the one direction this accessor must never fail in.
-        acl_gate_wired = any(isinstance(step, BuiltinACLCheck) for step in steps)
-        approval_gate_wired = any(isinstance(step, BuiltinApprovalGate) for step in steps)
-
-        # `visibility` must include hidden: the accessor reports what is
-        # REGISTERED, and `list()` defaults to public-only. A control module
-        # registered with `discoverable: false` is still callable by ID, so
-        # omitting it would under-report the write surface.
         all_ids = self._registry.list(visibility=["public", "hidden"])
         control_ids = [mid for mid in all_ids if mid.startswith("system.control.")]
         read_modules_registered = any(
             mid.startswith(("system.health.", "system.usage.", "system.manifest.")) for mid in all_ids
         )
-
-        # Read governance through the SAME union the approval gate uses (D-96).
-        # A second, narrower reading here would be a second way for the accessor
-        # to disagree with the pipeline it describes: a control module whose
-        # requirement is declared in a metadata source, not on the instance, is
-        # gated by the pipeline and was reported here as ungated — which a
-        # serve-time adapter may act on by refusing to start.
         all_control_require_approval = bool(control_ids) and all(
             _requires_approval(self._module_governance_annotations(mid)) for mid in control_ids
         )
-
-        # PROTOCOL_SPEC §6.6.5.5 requirement 3 (D-129): report what the RUNNING
-        # gate step holds when that gate is wired — a gate may enforce a provider
-        # the executor never saw — and fall back to the executor's own provider
-        # only when no built-in gate is wired ("configured and not wired").
-        acl_gates = [step for step in steps if isinstance(step, BuiltinACLCheck)]
-        approval_gates = [step for step in steps if isinstance(step, BuiltinApprovalGate)]
-        # Mixed providers are not reported as a fully configured stage.
-        if acl_gates:
-            acl_configured = all(gate.acl is not None for gate in acl_gates)
-        else:
-            acl_configured = self._acl_provider is not None
-        if approval_gates:
-            handler_configured = all(gate.handler is not None for gate in approval_gates)
-            policy_strict = all(gate.policy.strict for gate in approval_gates)
-        else:
-            handler_configured = self._approval_handler is not None
-            policy_strict = self._policy is not None and bool(getattr(self._policy, "strict", False))
-
-        # PROTOCOL_SPEC 6.6.5.1. The approval conjunct carries
-        # `all_control_modules_require_approval` because `approval_gate` is
-        # per-module conditional while `acl_check` is not (6.6.5.1.1).
+        acl_configured = self._governed_config.authorizer is not None
+        handler_configured = self._governed_config.approval_handler is not None
+        # Governed Assembly Mode always wires built-in authorization and strict approval enforcement.
         unprotected = (
             bool(control_ids)
-            and not (acl_configured and acl_gate_wired)
-            and not (approval_gate_wired and all_control_require_approval and (handler_configured or policy_strict))
+            and not acl_configured
+            and not all_control_require_approval
         )
-
         return GovernanceState(
             control_modules_registered=bool(control_ids),
             read_modules_registered=read_modules_registered,
             acl_configured=acl_configured,
-            builtin_acl_gate_wired=acl_gate_wired,
+            builtin_acl_gate_wired=True,
             approval_handler_configured=handler_configured,
-            builtin_approval_gate_wired=approval_gate_wired,
-            policy_strict=policy_strict,
+            builtin_approval_gate_wired=True,
+            policy_strict=True,
             all_control_modules_require_approval=all_control_require_approval,
             unprotected_control_surface=unprotected,
+            governed_assembly=True,
         )
 
     def describe_pipeline(self) -> StrategyInfo:
-        """Return an AI-introspectable description of the current pipeline.
-
-        Returns:
-            A StrategyInfo dataclass with name, step_count, step_names, and
-            a human-readable description string.
-        """
-        return self._strategy.info()
+        """Return an introspectable description of the governed pipeline."""
+        steps = [
+            "context_creation", "module_lookup", "pre_execute_authorization", "input_normalization",
+            "input_validation", "post_validation_authorization", "approval_verification", "dispatch_admission",
+            "execute", "output_validation", "audit_outcome",
+        ]
+        return StrategyInfo("governed", len(steps), steps, "Fixed governed execution pipeline")

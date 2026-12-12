@@ -8,10 +8,10 @@ from typing import Any
 
 import pytest
 
+from apcore import AllowAllAuthorizer, NoopAuditSink
 from apcore.errors import ModuleNotFoundError, ModuleTimeoutError
 from apcore.executor import Executor
 from apcore.registry.registry import Registry
-
 
 # ---------------------------------------------------------------------------
 # Helper module class
@@ -78,7 +78,7 @@ class TestSafeUnregisterWaitsForInflight:
                 unloaded.set()
 
         registry.register("busy.mod", BusyModule(), version="2.0.0")
-        call = asyncio.create_task(Executor(registry).call_async("busy.mod", version_hint="2.0.0"))
+        call = asyncio.create_task(Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()).call_async("busy.mod", version_hint="2.0.0"))
         await asyncio.wait_for(entered.wait(), timeout=1)
         unregister = asyncio.create_task(asyncio.to_thread(registry.safe_unregister, "busy.mod", timeout_ms=1000))
         try:
@@ -105,7 +105,12 @@ class TestSafeUnregisterWaitsForInflight:
             resources = {"timeout": 10}
 
             async def execute(self, inputs, context):
-                await finish.wait()
+                try:
+                    await finish.wait()
+                except asyncio.CancelledError:
+                    # Hold the lease through a module's outstanding cleanup.
+                    await finish.wait()
+                    raise
                 return {"ok": True}
 
             def on_unload(self):
@@ -113,7 +118,7 @@ class TestSafeUnregisterWaitsForInflight:
 
         registry.register("busy.mod", BusyModule())
         with pytest.raises(ModuleTimeoutError):
-            await Executor(registry).call_async("busy.mod")
+            await Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()).call_async("busy.mod")
 
         unregister = asyncio.create_task(asyncio.to_thread(registry.safe_unregister, "busy.mod", timeout_ms=1000))
         try:

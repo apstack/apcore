@@ -787,24 +787,22 @@
       "note": "The 0.35 migration ledger \u00a7\u00a73.3, 4.2, and 8 retire ExtensionManager in favor of direct typed Core interfaces."
     },
     "D-129": {
-      "title": "providers reach the gate they configure",
+      "title": "explicit providers govern capability calls",
       "kind": "behavioural",
       "cases": [
-        "gate_provider_binding.json#instance_binds_executor_acl",
-        "gate_provider_binding.json#instance_own_acl_is_reported",
-        "gate_provider_binding.json#instance_binds_approval_handler",
-        "gate_provider_binding.json#instance_binds_strict_policy"
+        "gate_provider_binding.json#missing_authorizer_denies",
+        "gate_provider_binding.json#deny_authorizer_prevents_dispatch",
+        "gate_provider_binding.json#rejecting_approval_provider_prevents_dispatch",
+        "gate_provider_binding.json#approving_provider_permits_dispatch",
+        "approval_startup_report.json#missing_provider_fails_closed"
       ],
-      "discriminates": "Each case makes a REAL call with a pre-built strategy instance and a provider given only to the executor (or only to the step). An implementation that assigns the executor field without binding the step runs the call (`ok` instead of ACL_DENIED / APPROVAL_DENIED); one that reports the executor field instead of the step's provider fails instance_own_acl_is_reported. Both directions are covered.",
+      "discriminates": "Real calls distinguish a missing, allowing, or denying authorizer and an approving or rejecting approval provider. The cases assert the dispatch count and what governance_state() reports. A required approval without a provider prevents dispatch even when the caller is authorized.",
       "sdk_tests": {
         "python": [
           "tests/test_gate_provider_binding.py"
         ],
         "typescript": [
           "tests/test-gate-provider-binding.test.ts"
-        ],
-        "rust": [
-          "tests/test_gate_provider_binding.rs"
         ]
       }
     },

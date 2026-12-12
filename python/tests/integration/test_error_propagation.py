@@ -43,7 +43,7 @@ class TestErrorPropagation:
         assert failure.value.details["call_chain"] == [module_id]
 
     def test_module_not_found_error_code(self, int_registry):
-        executor = Executor(registry=int_registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=int_registry)
         with pytest.raises(ModuleNotFoundError) as exc_info:
             executor.call("nonexistent.module", {})
         assert exc_info.value.code == "MODULE_NOT_FOUND"
@@ -65,6 +65,8 @@ class TestErrorPropagation:
                 return None
 
         executor = Executor(
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=NoopAuditSink(),
             registry=int_registry,
             middlewares=[TrackingMiddleware("A"), TrackingMiddleware("B")],
         )
@@ -73,7 +75,7 @@ class TestErrorPropagation:
         assert log == ["B", "A"]
 
     def test_schema_validation_error_includes_field_details(self, int_registry):
-        executor = Executor(registry=int_registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=int_registry)
         with pytest.raises(SchemaValidationError) as exc_info:
             executor.call("greet", {"name": 12345})
         err = exc_info.value

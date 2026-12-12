@@ -6,6 +6,7 @@
 //
 // Demonstrates four Core APIs in a single runnable script.
 
+import { AllowAllAuthorizer, NoopAuditSink } from 'apcore-js';
 import { Type } from '@sinclair/typebox';
 import {
   APCore,
@@ -120,7 +121,7 @@ await loadPromise;
 console.log('After  await: has(demo.slow) =', reg.has('demo.slow')); // true
 
 // Touch APCore to demonstrate end-to-end client wiring is unchanged.
-const _client = new APCore();
+const _client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
 void _client; // suppress unused
 
 console.log('\nv0.22.0 tour complete.');

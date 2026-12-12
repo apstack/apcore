@@ -13,7 +13,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Generic, Literal, Mapping, Protocol, TypeVar, runtime_checkable
 
 from apcore.call_budget import CallBudget, _CallReservation
-from apcore.cancel import CancelToken, _AwaitDeadlineExpired, _await_with_cancellation
+from apcore.cancel import CancelToken, _await_with_cancellation, _AwaitDeadlineExpired
 from apcore.context_keys import TRACING_SAMPLED, _current_trace_span, invocation_middleware_data
 from apcore.errors import InvalidInputError, ModuleTimeoutError
 from apcore.trace_context import _valid_inbound_parent_id
@@ -396,6 +396,7 @@ class Context(Generic[T]):
     _execution_scope: AsyncExitStack | None = field(default=None, init=False, repr=False, compare=False)
     _invocation_data: dict[str, Any] | None = field(default=None, init=False, repr=False, compare=False)
     _governed_duration_ms: int | None = field(default=None, init=False, repr=False, compare=False)
+    _governed_deadline_ms: int | None = field(default=None, init=False, repr=False, compare=False)
     _local_parent_span: Any = field(default=None, init=False, repr=False, compare=False)
     _parent_sampled: bool | None = field(default=None, init=False, repr=False, compare=False)
     _inbound_trace_parent: TraceParent | None = field(default=None, init=False, repr=False, compare=False)
@@ -585,9 +586,16 @@ class Context(Generic[T]):
         return result
 
     async def _wait_for_interaction(self, callback: Callable[[], Awaitable[R]]) -> R:
-        remaining = self.global_deadline - time.time() if self.global_deadline is not None else None
+        deadline_ms = self._governed_deadline_ms
+        remaining = (
+            self.global_deadline - time.time()
+            if deadline_ms is None and self.global_deadline is not None
+            else None
+        )
         try:
-            return await _await_with_cancellation(callback, self.cancel_token, remaining)
+            return await _await_with_cancellation(
+                callback, self.cancel_token, remaining, clock=self.clock, deadline_ms=deadline_ms,
+            )
         except _AwaitDeadlineExpired:
             module_id = self.call_chain[-1] if self.call_chain else ""
             raise ModuleTimeoutError(module_id, int(max(0, remaining or 0) * 1000)) from None
@@ -687,6 +695,7 @@ class Context(Generic[T]):
             clock=self.clock,
         )
         child._invocation_data = {}
+        child._governed_deadline_ms = self._governed_deadline_ms
         child._local_parent_span = _current_trace_span(self, include_parent=True)
         child._parent_sampled = invocation_middleware_data(self).get(TRACING_SAMPLED.name, self._parent_sampled)
         child._inbound_trace_parent = self._inbound_trace_parent

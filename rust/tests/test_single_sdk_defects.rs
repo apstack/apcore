@@ -4,17 +4,16 @@
 //! source, against the behaviour apcore-python and apcore-typescript already
 //! have. They are grouped by subsystem, not by finding number.
 
-#[path = "legacy_client.rs"]
-mod legacy_client;
+use crate::governed_client;
 
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use apcore::executor::ExecutorSettings;
 use apcore::context::Context;
 use apcore::errors::{ErrorCode, ModuleError};
+use apcore::executor::ExecutorSettings;
 use apcore::module::Module;
 use apcore::registry::registry::Registry;
 
@@ -85,7 +84,6 @@ fn builder_value_patterns_are_case_insensitive() {
         .value_patterns([r"secret-\d+"])
         .build();
     assert!(built.value_matches("SECRET-42"));
-
 }
 
 struct Outer;
@@ -135,7 +133,7 @@ impl Module for Inner {
 
 #[tokio::test]
 async fn a_module_registered_through_apcore_can_call_another() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     client.register("probe.outer", Box::new(Outer)).unwrap();
     client.register("probe.inner", Box::new(Inner)).unwrap();
 
@@ -152,8 +150,6 @@ async fn a_module_registered_through_apcore_can_call_another() {
 
 #[tokio::test]
 async fn an_executor_placed_in_an_arc_is_reachable_from_the_context() {
-    use apcore::executor::Executor;
-
     let registry = Arc::new(Registry::new());
     registry
         .register_module("probe.outer", Box::new(Outer))
@@ -161,7 +157,11 @@ async fn an_executor_placed_in_an_arc_is_reachable_from_the_context() {
     registry
         .register_module("probe.inner", Box::new(Inner))
         .unwrap();
-    let executor = Executor::with_settings(Arc::clone(&registry), ExecutorSettings::default()).into_shared();
+    let executor = governed_client::governed_executor_with_settings(
+        Arc::clone(&registry),
+        ExecutorSettings::default(),
+    )
+    .into_shared();
 
     let out = executor
         .call("probe.outer", json!({}), None, None)
@@ -254,7 +254,6 @@ fn an_unknown_strategy_name_is_strategy_not_found() {
 
 #[tokio::test]
 async fn stream_fallback_runs_a_replaced_execute_step() {
-    use apcore::executor::Executor;
     use apcore::pipeline::{PipelineContext, Step, StepResult};
     use futures_util::StreamExt;
 
@@ -288,14 +287,19 @@ async fn stream_fallback_runs_a_replaced_execute_step() {
     strategy
         .replace("execute", Box::new(ReplacedExecute))
         .unwrap();
-    let executor = Executor::with_settings_and_strategy(registry, ExecutorSettings::default(), strategy);
+    let executor = governed_client::governed_executor(registry);
+    let error = executor
+        .call_with_trace("probe.unary", json!({}), None, None, Some(&strategy))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, apcore::ErrorCode::PipelineConfigurationError);
 
     let chunks: Vec<Value> = executor
         .stream("probe.unary", json!({}), None, None)
         .map(|c| c.unwrap())
         .collect()
         .await;
-    assert_eq!(chunks, vec![json!({"replaced": true})]);
+    assert_eq!(chunks, vec![json!({"replaced": false})]);
 }
 
 #[tokio::test]
@@ -343,7 +347,7 @@ async fn apcore_use_middleware_detects_a_duplicate_identity() {
         .with_writer(capture.clone())
         .with_ansi(false)
         .finish();
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     tracing::subscriber::with_default(subscriber, || {
         client.use_middleware(Box::new(Named)).unwrap();
         client.use_middleware(Box::new(Named)).unwrap();

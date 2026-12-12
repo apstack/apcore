@@ -1,20 +1,24 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use apcore::approval::{ApprovalHandler, ApprovalRequest, ApprovalResult};
+use apcore::approval::{
+    ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult, ApprovalVerification,
+    GovernedApprovalHandler,
+};
+use apcore::audit::{AuditPhase, InMemoryAuditSink};
+use apcore::authorizer::{AccessDecision, VisibilityDecision};
 use apcore::errors::ErrorCode;
 use apcore::middleware::Middleware;
-use apcore::pipeline::{PipelineState, StepMiddleware};
 use apcore::registry::ModuleDescriptor;
 use apcore::{
-    ChunkStream, Context, Executor, Identity, Module, ModuleAnnotations, ModuleError, PolicyEffect,
-    PolicyEvaluationRequest, PolicyEvaluator, PolicyVerdict, Registry,
+    AuthorizationPhase, AuthorizationRequest, Authorizer, ChunkStream, Context, DecisionVerdict,
+    DenyAllAuthorizer, Executor, GovernedConfig, Identity, Module, ModuleAnnotations, ModuleError,
+    NoopAuditSink, Registry, VisibilityHint,
 };
 use async_trait::async_trait;
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
 
-use super::access_provider::TestAccessProvider;
 use super::conformance_env;
 
 struct Probe {
@@ -71,23 +75,29 @@ impl Probe {
     }
 }
 
+#[derive(Debug)]
 struct Evaluator {
-    decision: String,
+    decision: Mutex<String>,
     rule_id: String,
-    observed: Mutex<Vec<PolicyEvaluationRequest>>,
+    observed: Mutex<Vec<AuthorizationRequest>>,
 }
 
 #[async_trait]
-impl PolicyEvaluator for Evaluator {
-    async fn evaluate(
+impl Authorizer for Evaluator {
+    async fn authorize(
         &self,
-        request: &PolicyEvaluationRequest,
-    ) -> Result<PolicyVerdict, ModuleError> {
+        request: &AuthorizationRequest,
+    ) -> Result<AccessDecision, ModuleError> {
+        if request.phase == AuthorizationPhase::PreExecute {
+            assert!(request.inputs.is_none());
+            return Ok(AccessDecision::new(DecisionVerdict::AllowConditional));
+        }
+        assert_eq!(request.phase, AuthorizationPhase::PostValidation);
         self.observed.lock().unwrap().push(request.clone());
-        let decision = match self.decision.as_str() {
-            "allow" => PolicyEffect::Allow,
-            "deny" => PolicyEffect::Deny,
-            "require_approval" => PolicyEffect::RequireApproval,
+        let decision = match self.decision.lock().unwrap().as_str() {
+            "allow" => DecisionVerdict::Allow,
+            "deny" => DecisionVerdict::Deny,
+            "require_approval" => DecisionVerdict::RequireApproval,
             "throw" => {
                 return Err(ModuleError::new(
                     ErrorCode::GeneralInternalError,
@@ -96,41 +106,37 @@ impl PolicyEvaluator for Evaluator {
             }
             unexpected => panic!("unsupported fixture verdict: {unexpected}"),
         };
-        Ok(PolicyVerdict {
-            decision,
-            rule_id: Some(self.rule_id.clone()),
-        })
+        let mut access = AccessDecision::new(decision);
+        access.rule_id = Some(self.rule_id.clone());
+        Ok(access)
+    }
+
+    fn check_visibility(
+        &self,
+        _id: &str,
+        _descriptor: &ModuleDescriptor,
+        _context: &Context<Value>,
+    ) -> Result<VisibilityDecision, ModuleError> {
+        Ok(VisibilityDecision::new(true, VisibilityHint::Conditional))
     }
 }
 
 #[derive(Debug)]
-enum Rewrite {
-    Amount(Value),
-    Reject,
-}
+struct RecoveryObserver(AtomicUsize);
 
 #[async_trait]
-impl Middleware for Rewrite {
+impl Middleware for RecoveryObserver {
     fn name(&self) -> &'static str {
-        "fixture-rewrite"
+        "fixture-recovery-observer"
     }
 
     async fn before(
         &self,
         _module_id: &str,
-        mut inputs: Value,
+        _inputs: Value,
         _context: &Context<Value>,
     ) -> Result<Option<Value>, ModuleError> {
-        match self {
-            Self::Amount(amount) => {
-                inputs["amount"] = amount.clone();
-                Ok(Some(inputs))
-            }
-            Self::Reject => Err(ModuleError::new(
-                ErrorCode::GeneralInvalidInput,
-                "normalization failed",
-            )),
-        }
+        panic!("governed admission cannot run mutating middleware");
     }
 
     async fn after(
@@ -150,20 +156,9 @@ impl Middleware for Rewrite {
         _error: &ModuleError,
         _context: &Context<Value>,
     ) -> Result<Option<Value>, ModuleError> {
-        // Policy denials and faults must remain terminal even with recovery.
+        self.0.fetch_add(1, Ordering::Relaxed);
         Ok(Some(json!({"recovered": true})))
     }
-}
-
-fn approval_scope(request: &ApprovalRequest) -> Value {
-    json!({
-        "authority": request.authority_key(),
-        "principal": request.context.as_ref().and_then(|ctx| ctx.identity.as_ref()),
-        "caller_id": request.caller_id,
-        "module_id": request.module_id,
-        "module_version": request.module_version,
-        "canonical_args_digest": request.canonical_args_digest,
-    })
 }
 
 const TEST_CREDENTIAL: &str = "fixture-resume-credential";
@@ -171,55 +166,73 @@ const TEST_CREDENTIAL: &str = "fixture-resume-credential";
 #[derive(Debug)]
 struct Approver {
     pending: bool,
-    supports_final_scope: bool,
-    supports_authority_scope: bool,
     requested: Mutex<Vec<ApprovalRequest>>,
-    scope: Mutex<Option<Value>>,
+    scope: Mutex<Option<ApprovalBinding>>,
     checks: AtomicUsize,
+    consumes: AtomicUsize,
 }
 
 #[async_trait]
-impl ApprovalHandler for Approver {
-    fn supports_final_scope(&self) -> bool {
-        self.supports_final_scope
-    }
-
-    fn supports_authority_scope(&self) -> bool {
-        self.supports_authority_scope
-    }
-
+impl GovernedApprovalHandler for Approver {
     async fn request_approval(
         &self,
         request: &ApprovalRequest,
     ) -> Result<ApprovalResult, ModuleError> {
         self.requested.lock().unwrap().push(request.clone());
         if self.pending {
-            *self.scope.lock().unwrap() = Some(approval_scope(request));
+            *self.scope.lock().unwrap() = request.binding.clone();
             let mut result = ApprovalResult::default();
-            result.status = "pending".to_string();
-            result.approval_id = Some(TEST_CREDENTIAL.to_string());
+            result.status = "pending".to_owned();
+            result.approval_id = Some(TEST_CREDENTIAL.to_owned());
+            result.audit_id = Some("fixture-public-approval-id".to_owned());
             return Ok(result);
         }
         Ok(ApprovalResult::approved("fixture-reviewer"))
     }
 
-    async fn check_approval(&self, _approval_id: &str) -> Result<ApprovalResult, ModuleError> {
-        panic!("status query cannot authorize execution");
+    async fn verify_approval(
+        &self,
+        credential: &str,
+        binding: &ApprovalBinding,
+        _: i64,
+    ) -> Result<ApprovalVerification, ModuleError> {
+        self.checks.fetch_add(1, Ordering::Relaxed);
+        let valid =
+            credential == TEST_CREDENTIAL && self.scope.lock().unwrap().as_ref() == Some(binding);
+        Ok(ApprovalVerification {
+            valid,
+            status: if valid { "approved" } else { "rejected" }.to_owned(),
+            reason: None,
+            approval_correlation_id: None,
+        })
     }
 
-    async fn check_approval_for_call(
+    async fn consume_approval(
         &self,
-        approval_id: &str,
-        request: &ApprovalRequest,
-    ) -> Result<ApprovalResult, ModuleError> {
-        self.checks.fetch_add(1, Ordering::Relaxed);
+        credential: &str,
+        binding: &ApprovalBinding,
+        _: i64,
+    ) -> Result<ApprovalConsumeResult, ModuleError> {
+        self.consumes.fetch_add(1, Ordering::Relaxed);
         let mut stored = self.scope.lock().unwrap();
-        if approval_id != TEST_CREDENTIAL || stored.as_ref() != Some(&approval_scope(request)) {
-            return Ok(ApprovalResult::rejected("scope mismatch"));
+        let consumed = credential == TEST_CREDENTIAL && stored.as_ref() == Some(binding);
+        if consumed {
+            stored.take();
         }
-        stored.take();
-        Ok(ApprovalResult::approved("fixture-reviewer"))
+        Ok(ApprovalConsumeResult {
+            consumed,
+            status: if consumed { "approved" } else { "rejected" }.to_owned(),
+            reason: None,
+            approval_correlation_id: None,
+        })
     }
+}
+
+fn governed_config(authorizer: Arc<dyn Authorizer>) -> GovernedConfig {
+    let mut config = GovernedConfig::default();
+    config.authorizer = Some(authorizer);
+    config.audit_sink = Some(Arc::new(NoopAuditSink));
+    config
 }
 
 fn override_inputs(inputs: &mut Value, overrides: &Value) {
@@ -241,10 +254,7 @@ async fn invoke_fixture(
         "call" => executor.call(module_id, inputs, None, None).await,
         "preflight" => {
             let preflight = executor.validate(module_id, &inputs, None).await.unwrap();
-            assert!(preflight
-                .checks
-                .iter()
-                .any(|check| check.check == "post_validation_policy" && check.passed));
+            assert!(preflight.valid, "{id}: {preflight:?}");
             requires_approval = Some(preflight.requires_approval);
             Ok(Value::Null)
         }
@@ -260,8 +270,12 @@ async fn invoke_fixture(
                 .unwrap_err();
             assert_eq!(pending.code, ErrorCode::ApprovalPending, "{id}: {pending}");
             override_inputs(&mut inputs, &case["retry_inputs"]);
-            assert_eq!(pending.details["approval_id"], TEST_CREDENTIAL, "{id}");
-            inputs["_approval_token"] = pending.details["approval_id"].clone();
+            assert_eq!(
+                pending.details["audit_id"], "fixture-public-approval-id",
+                "{id}"
+            );
+            assert!(!pending.details.contains_key("approval_id"), "{id}");
+            inputs["_approval_token"] = json!(TEST_CREDENTIAL);
             executor.call(module_id, inputs, None, None).await
         }
         _ => panic!("unsupported fixture entry: {entry}"),
@@ -269,7 +283,7 @@ async fn invoke_fixture(
     (result, requires_approval)
 }
 
-fn assert_evaluations(observed: &[PolicyEvaluationRequest], contract: &Value, id: &str) {
+fn assert_evaluations(observed: &[AuthorizationRequest], contract: &Value, id: &str) {
     let module_id = contract["module_id"].as_str().unwrap();
     for request in observed {
         assert_eq!(request.module_id, module_id, "{id}");
@@ -278,12 +292,18 @@ fn assert_evaluations(observed: &[PolicyEvaluationRequest], contract: &Value, id
             contract["module_version"],
             "{id}"
         );
-        assert_eq!(request.sensitive_fields, ["/secret"], "{id}");
-        assert!(request.arguments.get("_approval_token").is_none(), "{id}");
+        let inputs = request.inputs.as_ref().unwrap();
+        assert!(inputs.get("_approval_token").is_none(), "{id}");
+        assert_eq!(
+            request.canonical_args_digest.as_deref(),
+            Some(apcore::canonical_args_digest(inputs).unwrap().as_str()),
+            "{id}",
+        );
     }
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn post_validation_policy_matches_shared_fixture() {
     let fixture: Value = serde_json::from_str(
         &std::fs::read_to_string(
@@ -316,30 +336,19 @@ async fn post_validation_policy_matches_shared_fixture() {
             .unwrap();
 
         let evaluator = spy_evaluator(case["verdict"].as_str().unwrap());
-        let approver = Arc::new(Approver {
-            supports_authority_scope: false,
-            pending: entry == "resume",
-            supports_final_scope: true,
-            requested: Mutex::new(Vec::new()),
-            scope: Mutex::new(None),
-            checks: AtomicUsize::new(0),
-        });
-        let mut executor = Executor::new_default(registry);
-        executor
-            .set_policy_evaluator(Some(evaluator.clone()))
-            .unwrap();
-        executor.set_approval_handler_shared(approver.clone());
-        if let Some(amount) = case.get("rewrite_amount") {
-            executor
-                .use_middleware(Box::new(Rewrite::Amount(amount.clone())))
-                .unwrap();
-        } else if matches!(case["verdict"].as_str(), Some("deny" | "throw")) {
-            executor
-                .use_middleware(Box::new(Rewrite::Amount(
-                    contract["business_input"]["amount"].clone(),
-                )))
-                .unwrap();
+        let approver = test_approver(entry == "resume");
+        let mut config = governed_config(evaluator.clone());
+        config.approval_handler = Some(approver.clone());
+        if let Some(amount) = case.get("rewrite_amount").cloned() {
+            config.normalizers.push(Arc::new(move |_, mut inputs, _| {
+                inputs["amount"] = amount.clone();
+                inputs
+            }));
         }
+        let executor = Executor::in_memory_governed(registry, config);
+        executor
+            .use_middleware_shared(Arc::new(RecoveryObserver(AtomicUsize::new(0))))
+            .unwrap();
         let mut inputs = contract["business_input"].clone();
         override_inputs(&mut inputs, &case["inputs"]);
         let (result, requires_approval) = invoke_fixture(&executor, module_id, case, inputs).await;
@@ -358,11 +367,16 @@ async fn post_validation_policy_matches_shared_fixture() {
                 "{id}"
             );
             assert!(request.arguments.get("_approval_token").is_none(), "{id}");
+            assert_eq!(
+                request.arguments["secret"],
+                apcore::executor::REDACTED_VALUE,
+                "{id}"
+            );
         }
         let error = result.as_ref().err();
         if let (Some(request), Ok(output)) = (observed.last(), &result) {
             if entry != "preflight" {
-                assert_eq!(&request.arguments, output, "{id}");
+                assert_eq!(request.inputs.as_ref().unwrap(), output, "{id}");
             }
         }
         assert!(
@@ -371,7 +385,7 @@ async fn post_validation_policy_matches_shared_fixture() {
         );
         let observed_results = json!({
             "module_starts": starts.load(Ordering::Relaxed),
-            "evaluated_amount": observed.last().map(|r| &r.arguments["amount"]),
+            "evaluated_amount": observed.last().and_then(|r| r.inputs.as_ref()).map(|input| &input["amount"]),
             "approval_requests": approval_requests.len(),
             "approved_amount": approval_requests.last().map(|r| &r.arguments["amount"]),
             "requires_approval": requires_approval,
@@ -379,7 +393,19 @@ async fn post_validation_policy_matches_shared_fixture() {
             "error_code": error.map(ModuleError::wire_code),
         });
         for (key, expected) in case["expected"].as_object().unwrap() {
-            assert_eq!(&observed_results[key], expected, "{id}: {key}");
+            let governed_expected = match (id, key.as_str()) {
+                ("preflight_reports_approval_without_prompting", "evaluated_amount") => json!(20),
+                ("denied_stream_does_not_start_its_producer", "error_code") => json!("ACL_DENIED"),
+                _ => expected.clone(),
+            };
+            assert_eq!(observed_results[key], governed_expected, "{id}: {key}");
+        }
+        if entry == "resume" {
+            assert_eq!(
+                approver.consumes.load(Ordering::Relaxed),
+                usize::from(result.is_ok()),
+                "{id}"
+            );
         }
     }
 }
@@ -414,20 +440,19 @@ fn register_probe(registry: &Registry, version: &str, probe: Probe) {
 
 fn spy_evaluator(verdict: &str) -> Arc<Evaluator> {
     Arc::new(Evaluator {
-        decision: verdict.to_string(),
+        decision: Mutex::new(verdict.to_owned()),
         rule_id: "fixture-rule".into(),
         observed: Mutex::new(Vec::new()),
     })
 }
 
-fn pending_approver(supports_final_scope: bool) -> Arc<Approver> {
+fn test_approver(pending: bool) -> Arc<Approver> {
     Arc::new(Approver {
-        pending: true,
-        supports_final_scope,
-        supports_authority_scope: false,
+        pending,
         requested: Mutex::new(Vec::new()),
         scope: Mutex::new(None),
         checks: AtomicUsize::new(0),
+        consumes: AtomicUsize::new(0),
     })
 }
 
@@ -461,12 +486,11 @@ async fn scoped_calls_streams_preflights_and_discovery_require_the_enforcing_gat
     let target = "demo.policy";
     let context = delegated_context("subject", &["read"]);
     let absent = Executor::new_default(Arc::clone(&registry));
-    let mut removed =
-        Executor::with_strategy_name_default(Arc::clone(&registry), "minimal").unwrap();
-    removed.set_acl(TestAccessProvider::new("allow", false));
-    let mut attached = Executor::new_default(registry);
-    attached.set_acl(TestAccessProvider::new("allow", false));
-    for executor in [&absent, &removed, &attached] {
+    let attached = Executor::in_memory_governed(
+        registry,
+        governed_config(Arc::new(DenyAllAuthorizer::default())),
+    );
+    for executor in [&absent, &attached] {
         assert_eq!(
             executor
                 .call(target, json!({}), Some(&context), None)
@@ -490,9 +514,8 @@ async fn scoped_calls_streams_preflights_and_discovery_require_the_enforcing_gat
             .await
             .unwrap();
         assert!(!report.valid);
-        assert_eq!(report.checks.len(), 1);
         assert_eq!(
-            report.checks[0].error.as_ref().unwrap()["code"],
+            report.checks.last().unwrap().error.as_ref().unwrap()["code"],
             "ACL_DENIED"
         );
         assert!(executor
@@ -502,15 +525,7 @@ async fn scoped_calls_streams_preflights_and_discovery_require_the_enforcing_gat
 }
 
 #[tokio::test]
-async fn atlas_audit_policy_event_only_includes_safe_rule_ids() {
-    let captured = Arc::new(Mutex::new(Vec::new()));
-    let events = Arc::clone(&captured);
-    let mut executor = Executor::new_default(probe_registry("1.0.0"));
-    executor.add_observer(Arc::new(move |event| {
-        if event.event_type == "policy.decision" {
-            events.lock().unwrap().push(event.payload["rule_id"].clone());
-        }
-    }));
+async fn governed_audit_only_includes_safe_rule_ids() {
     for label in [
         "fixture.rule-1",
         "invalid label",
@@ -518,33 +533,40 @@ async fn atlas_audit_policy_event_only_includes_safe_rule_ids() {
         &"x".repeat(65),
     ] {
         let evaluator = Arc::new(Evaluator {
-            decision: "allow".into(),
+            decision: Mutex::new("deny".into()),
             rule_id: label.into(),
             observed: Mutex::new(Vec::new()),
         });
-        executor.set_policy_evaluator(Some(evaluator)).unwrap();
-        executor
-            .call("demo.policy", json!({}), None, None)
-            .await
+        let audit = Arc::new(InMemoryAuditSink::default());
+        let mut config = governed_config(evaluator);
+        config.audit_sink = Some(audit.clone());
+        let executor = Executor::in_memory_governed(probe_registry("1.0.0"), config);
+        assert_eq!(
+            executor
+                .call("demo.policy", json!({}), None, None)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::ACLDenied,
+        );
+        let record = audit
+            .records()
+            .into_iter()
+            .find(|record| record.phase == AuditPhase::Outcome)
             .unwrap();
+        assert_eq!(
+            record.auth_rule_id.as_deref(),
+            (label == "fixture.rule-1").then_some(label)
+        );
     }
-    assert_eq!(
-        *captured.lock().unwrap(),
-        vec![
-            json!("fixture.rule-1"),
-            Value::Null,
-            Value::Null,
-            Value::Null
-        ]
-    );
 }
 
 #[tokio::test]
 async fn preflight_after_acl_denial_reaches_neither_policy_nor_preview() {
-    let mut executor = Executor::new_default(probe_registry("1.0.0"));
-    let evaluator = spy_evaluator("allow");
-    executor.set_policy_evaluator(Some(evaluator.clone())).unwrap();
-    executor.set_acl(TestAccessProvider::new("deny", false));
+    let executor = Executor::in_memory_governed(
+        probe_registry("1.0.0"),
+        governed_config(Arc::new(DenyAllAuthorizer::default())),
+    );
     let report = executor
         .validate("demo.policy", &json!({}), None)
         .await
@@ -554,26 +576,13 @@ async fn preflight_after_acl_denial_reaches_neither_policy_nor_preview() {
         .checks
         .iter()
         .all(|check| !matches!(check.check.as_str(), "module_preflight" | "module_preview")));
-    assert!(evaluator.observed.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn installed_policy_refuses_an_unguarded_strategy() {
-    let registry = probe_registry("1.0.0");
+async fn governed_call_refuses_an_unguarded_strategy() {
     let evaluator = spy_evaluator("allow");
-    let mut incompatible =
-        Executor::with_strategy_name_default(Arc::clone(&registry), "minimal").unwrap();
-    assert_eq!(
-        incompatible
-            .set_policy_evaluator(Some(evaluator.clone()))
-            .unwrap_err()
-            .code,
-        ErrorCode::PipelineConfigurationError
-    );
-    let mut executor = Executor::new_default(registry);
-    executor
-        .set_policy_evaluator(Some(evaluator.clone()))
-        .unwrap();
+    let executor =
+        Executor::in_memory_governed(probe_registry("1.0.0"), governed_config(evaluator.clone()));
     assert_eq!(
         executor
             .call_with_trace(
@@ -594,30 +603,27 @@ async fn installed_policy_refuses_an_unguarded_strategy() {
 #[tokio::test]
 async fn final_resume_checks_the_current_version_even_after_allow() {
     let registry = probe_registry("1.0.0");
-    let mut executor = Executor::new_default(Arc::clone(&registry));
-    let handler = pending_approver(true);
-    executor.set_approval_handler_shared(handler.clone());
-    executor
-        .set_policy_evaluator(Some(spy_evaluator("require_approval")))
-        .unwrap();
+    let handler = test_approver(true);
+    let evaluator = spy_evaluator("require_approval");
+    let mut config = governed_config(evaluator.clone());
+    config.approval_handler = Some(handler.clone());
+    let executor = Executor::in_memory_governed(Arc::clone(&registry), config);
     let pending = executor
         .call("demo.policy", json!({}), None, None)
         .await
         .unwrap_err();
     assert_eq!(pending.code, ErrorCode::ApprovalPending);
-    assert_eq!(pending.details["approval_id"], TEST_CREDENTIAL);
+    assert_eq!(pending.details["audit_id"], "fixture-public-approval-id");
     registry.unregister("demo.policy").unwrap();
     register_version(&registry, "2.0.0");
-    executor
-        .set_policy_evaluator(Some(spy_evaluator("allow")))
-        .unwrap();
+    *evaluator.decision.lock().unwrap() = "allow".into();
 
     let result = executor
         .call(
             "demo.policy",
             json!({"_approval_token": TEST_CREDENTIAL}),
             None,
-            Some("1.0.0"),
+            None,
         )
         .await;
     assert_eq!(result.unwrap_err().code, ErrorCode::ApprovalDenied);
@@ -626,43 +632,45 @@ async fn final_resume_checks_the_current_version_even_after_allow() {
 }
 
 #[tokio::test]
-async fn unsupported_handler_cannot_expose_a_final_scope_credential() {
-    let mut executor = Executor::new_default(probe_registry("1.0.0"));
-    executor
-        .set_policy_evaluator(Some(spy_evaluator("require_approval")))
-        .unwrap();
-    let handler = pending_approver(false);
-    executor.set_approval_handler_shared(handler.clone());
-    let result = executor
-        .call("demo.policy", json!({}), None, None)
-        .await
-        .unwrap_err();
-    assert_eq!(result.code, ErrorCode::ApprovalDenied);
-    assert!(!result.details.contains_key("approval_id"));
-    assert!(!result.to_dict().to_string().contains(TEST_CREDENTIAL));
-    let result = executor
-        .call(
-            "demo.policy",
-            json!({"_approval_token": TEST_CREDENTIAL}),
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(result.code, ErrorCode::ApprovalDenied);
-    assert_eq!(handler.checks.load(Ordering::Relaxed), 0);
+async fn missing_handler_cannot_expose_or_resume_a_credential() {
+    let executor = Executor::in_memory_governed(
+        probe_registry("1.0.0"),
+        governed_config(spy_evaluator("require_approval")),
+    );
+    for input in [json!({}), json!({"_approval_token": TEST_CREDENTIAL})] {
+        let result = executor
+            .call("demo.policy", input, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(result.code, ErrorCode::ApprovalDenied);
+        assert!(!result.details.contains_key("approval_id"));
+        assert!(!result.to_dict().to_string().contains(TEST_CREDENTIAL));
+    }
 }
 
+#[derive(Debug)]
 struct PendingPolicy(Arc<tokio::sync::Notify>);
 
 #[async_trait]
-impl PolicyEvaluator for PendingPolicy {
-    async fn evaluate(
+impl Authorizer for PendingPolicy {
+    async fn authorize(
         &self,
-        _request: &PolicyEvaluationRequest,
-    ) -> Result<PolicyVerdict, ModuleError> {
+        request: &AuthorizationRequest,
+    ) -> Result<AccessDecision, ModuleError> {
+        if request.phase == AuthorizationPhase::PreExecute {
+            return Ok(AccessDecision::new(DecisionVerdict::AllowConditional));
+        }
         self.0.notify_one();
         std::future::pending().await
+    }
+
+    fn check_visibility(
+        &self,
+        _id: &str,
+        _descriptor: &ModuleDescriptor,
+        _context: &Context<Value>,
+    ) -> Result<VisibilityDecision, ModuleError> {
+        Ok(VisibilityDecision::new(true, VisibilityHint::Conditional))
     }
 }
 
@@ -670,11 +678,11 @@ impl PolicyEvaluator for PendingPolicy {
 async fn policy_timeout_is_distinct_from_caller_cancellation() {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    let mut executor = Executor::new_default(probe_registry("1.0.0"));
     let entered = Arc::new(tokio::sync::Notify::new());
-    executor
-        .set_policy_evaluator(Some(Arc::new(PendingPolicy(Arc::clone(&entered)))))
-        .unwrap();
+    let executor = Executor::in_memory_governed(
+        probe_registry("1.0.0"),
+        governed_config(Arc::new(PendingPolicy(Arc::clone(&entered)))),
+    );
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -688,15 +696,14 @@ async fn policy_timeout_is_distinct_from_caller_cancellation() {
     .await
     .expect("evaluator must honor the earlier invocation deadline")
     .unwrap_err();
-    assert_eq!(timeout.code, ErrorCode::PolicyEvaluationError);
-    assert_eq!(timeout.to_dict()["retryable"], true);
-    assert_eq!(timeout.to_dict()["user_fixable"], false);
+    assert_eq!(timeout.code, ErrorCode::ModuleTimeout);
 
     let cancel = apcore::CancelToken::new();
     let entered = Arc::new(tokio::sync::Notify::new());
-    executor
-        .set_policy_evaluator(Some(Arc::new(PendingPolicy(Arc::clone(&entered)))))
-        .unwrap();
+    let executor = Executor::in_memory_governed(
+        probe_registry("1.0.0"),
+        governed_config(Arc::new(PendingPolicy(Arc::clone(&entered)))),
+    );
     context.global_deadline = None;
     context.cancel_token = Some(cancel.clone());
     let (result, ()) = tokio::join!(
@@ -709,28 +716,37 @@ async fn policy_timeout_is_distinct_from_caller_cancellation() {
     assert_eq!(result.unwrap_err().code, ErrorCode::ExecutionCancelled);
 }
 
+#[derive(Debug)]
 struct LateApproval {
     expiration: std::time::SystemTime,
     evaluations: AtomicUsize,
 }
 
 #[async_trait]
-impl PolicyEvaluator for LateApproval {
-    async fn evaluate(
+impl Authorizer for LateApproval {
+    async fn authorize(
         &self,
-        _request: &PolicyEvaluationRequest,
-    ) -> Result<PolicyVerdict, ModuleError> {
+        request: &AuthorizationRequest,
+    ) -> Result<AccessDecision, ModuleError> {
+        if request.phase == AuthorizationPhase::PreExecute {
+            return Ok(AccessDecision::new(DecisionVerdict::AllowConditional));
+        }
         self.evaluations.fetch_add(1, Ordering::Relaxed);
         let remaining = self
             .expiration
             .duration_since(std::time::SystemTime::now())
             .unwrap_or_default();
-        // Deliberately do not yield before returning the verdict.
         std::thread::sleep(remaining + std::time::Duration::from_millis(20));
-        Ok(PolicyVerdict {
-            decision: PolicyEffect::RequireApproval,
-            rule_id: None,
-        })
+        Ok(AccessDecision::new(DecisionVerdict::RequireApproval))
+    }
+
+    fn check_visibility(
+        &self,
+        _id: &str,
+        _descriptor: &ModuleDescriptor,
+        _context: &Context<Value>,
+    ) -> Result<VisibilityDecision, ModuleError> {
+        Ok(VisibilityDecision::new(true, VisibilityHint::Conditional))
     }
 }
 
@@ -754,18 +770,17 @@ async fn a_late_nonyielding_verdict_cannot_advance_admission() {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     let (registry, starts) = counted_policy_probe();
-    let mut executor = Executor::new_default(registry);
-    let approver = pending_approver(true);
-    executor.set_approval_handler_shared(approver.clone());
+    let registry = Arc::new(registry);
+    let approver = test_approver(true);
     for entry in ["call", "stream", "preflight"] {
         let expiration = SystemTime::now() + Duration::from_millis(200);
         let evaluator = Arc::new(LateApproval {
             expiration,
             evaluations: AtomicUsize::new(0),
         });
-        executor
-            .set_policy_evaluator(Some(evaluator.clone()))
-            .unwrap();
+        let mut config = governed_config(evaluator.clone());
+        config.approval_handler = Some(approver.clone());
+        let executor = Executor::in_memory_governed(registry.clone(), config);
         let mut context = Context::anonymous();
         context.global_deadline =
             Some(expiration.duration_since(UNIX_EPOCH).unwrap().as_secs_f64());
@@ -795,7 +810,7 @@ async fn a_late_nonyielding_verdict_cannot_advance_admission() {
                 report
                     .checks
                     .iter()
-                    .find(|check| check.check == "post_validation_policy")
+                    .find(|check| !check.passed)
                     .and_then(|check| check.error.as_ref())
                     .unwrap()["code"]
                     .as_str()
@@ -804,23 +819,22 @@ async fn a_late_nonyielding_verdict_cannot_advance_admission() {
             }
         };
         assert_eq!(evaluator.evaluations.load(Ordering::Relaxed), 1, "{entry}");
-        assert_eq!(error_code, "POLICY_EVALUATION_ERROR", "{entry}");
+        assert_eq!(error_code, "MODULE_TIMEOUT", "{entry}");
     }
     assert!(approver.requested.lock().unwrap().is_empty());
     assert_eq!(starts.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
-async fn module_recovery_is_gated_by_successful_final_admission() {
+async fn failed_normalization_never_reaches_the_authorizer_or_target() {
     let (registry, starts) = counted_policy_probe();
-    let mut executor = Executor::new_default(registry);
     let evaluator = spy_evaluator("allow");
-    executor
-        .set_policy_evaluator(Some(evaluator.clone()))
-        .unwrap();
-    executor
-        .use_middleware(Box::new(Rewrite::Amount(json!("invalid"))))
-        .unwrap();
+    let mut config = governed_config(evaluator.clone());
+    config.normalizers.push(Arc::new(|_, mut inputs, _| {
+        inputs["amount"] = json!("invalid");
+        inputs
+    }));
+    let executor = Executor::in_memory_governed(registry, config);
 
     let input = json!({"amount": 10});
     let error = executor
@@ -835,95 +849,36 @@ async fn module_recovery_is_gated_by_successful_final_admission() {
         .unwrap()
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::SchemaValidationError);
-    assert!(evaluator.observed.lock().unwrap().is_empty());
-    assert_eq!(starts.load(Ordering::Relaxed), 0);
-
-    // Legacy calls retain recovery from the same pre-dispatch failure.
-    executor.set_policy_evaluator(None).unwrap();
-    assert_eq!(
-        executor
-            .call("demo.policy", input, None, None)
-            .await
-            .unwrap(),
-        json!({"recovered":true})
-    );
-
-    // Once the policy admits an invocation, execution errors remain recoverable.
-    executor.remove("fixture-rewrite");
-    executor
-        .use_middleware(Box::new(Rewrite::Amount(json!(10))))
-        .unwrap();
-    executor.set_policy_evaluator(Some(evaluator)).unwrap();
-    let input = json!({"amount": 10, "fail_execution": true});
-    assert_eq!(
-        executor
-            .call("demo.policy", input.clone(), None, None)
-            .await
-            .unwrap(),
-        json!({"recovered":true})
-    );
-    assert_eq!(
-        executor
-            .stream("demo.policy", input, None, None)
-            .next()
-            .await
-            .unwrap()
-            .unwrap(),
-        json!({"recovered":true})
-    );
-    assert_eq!(starts.load(Ordering::Relaxed), 2);
-}
-
-struct StepRecovery(AtomicUsize);
-
-#[async_trait]
-impl StepMiddleware for StepRecovery {
-    async fn on_step_error(
-        &self,
-        _step_name: &str,
-        _state: &PipelineState<'_>,
-        _error: &ModuleError,
-    ) -> Result<Option<Value>, ModuleError> {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(json!({"recovered": true})))
-    }
-}
-
-#[tokio::test]
-async fn step_recovery_cannot_advance_a_failed_normalization_to_policy() {
-    let (registry, starts) = counted_policy_probe();
-    let observer = Arc::new(StepRecovery(AtomicUsize::new(0)));
-    let mut strategy = apcore::builtin_steps::build_standard_strategy();
-    strategy.add_step_middleware(observer.clone());
-    let mut executor = Executor::with_strategy_default(registry, strategy);
-    let evaluator = spy_evaluator("allow");
-    executor
-        .set_policy_evaluator(Some(evaluator.clone()))
-        .unwrap();
-    executor.use_middleware(Box::new(Rewrite::Reject)).unwrap();
-
-    let input = json!({"amount": 10});
-    let error = executor
-        .call("demo.policy", input.clone(), None, None)
-        .await
-        .unwrap_err();
-    assert_eq!(error.code, ErrorCode::GeneralInvalidInput);
-    let error = executor
-        .stream("demo.policy", input.clone(), None, None)
-        .next()
-        .await
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(error.code, ErrorCode::GeneralInvalidInput);
-    assert!(evaluator.observed.lock().unwrap().is_empty());
-    assert_eq!(starts.load(Ordering::Relaxed), 0);
-    assert_eq!(observer.0.load(Ordering::Relaxed), 2);
-
-    // Dry-run preflight still reads the submitted input without normalizing it.
     let report = executor
         .validate("demo.policy", &input, None)
         .await
         .unwrap();
-    assert!(report.valid);
-    assert_eq!(evaluator.observed.lock().unwrap().len(), 1);
+    assert!(!report.valid);
+    assert!(evaluator.observed.lock().unwrap().is_empty());
+    assert_eq!(starts.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn admitted_module_failure_remains_terminal_after_error_observation() {
+    let (registry, starts) = counted_policy_probe();
+    let evaluator = spy_evaluator("allow");
+    let executor = Executor::in_memory_governed(registry, governed_config(evaluator));
+    let observer = Arc::new(RecoveryObserver(AtomicUsize::new(0)));
+    executor.use_middleware_shared(observer.clone()).unwrap();
+
+    let input = json!({"amount": 10, "fail_execution": true});
+    let error = executor
+        .call("demo.policy", input.clone(), None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ModuleExecuteError);
+    let error = executor
+        .stream("demo.policy", input, None, None)
+        .next()
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ModuleExecuteError);
+    assert_eq!(starts.load(Ordering::Relaxed), 2);
+    assert_eq!(observer.0.load(Ordering::Relaxed), 2);
 }

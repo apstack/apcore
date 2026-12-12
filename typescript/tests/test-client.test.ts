@@ -1,3 +1,5 @@
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { testAccessProvider } from './access-provider.js';
 /**
  * Unit tests for APCore client class.
@@ -20,7 +22,6 @@ import { Middleware } from '../src/middleware/index.js';
 import { ExecutionPolicy, PolicyRule } from '../src/policy.js';
 import { Registry } from './fixtures/node-host.js';
 import type { Context } from '../src/context.js';
-import type { PipelineState, StepMiddleware } from '../src/pipeline.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -83,7 +84,7 @@ describe('APCore construction', () => {
 
   it('accepts a custom Executor', () => {
     const registry = new Registry();
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const client = new APCore({ registry, executor });
     expect(client.executor).toBe(executor);
   });
@@ -268,14 +269,14 @@ describe('APCore.use()', () => {
     expect(result).toBe(client);
   });
 
-  it('fires middleware during call', async () => {
+  it('fires the outcome observer during call', async () => {
     const client = new APCore();
     const mw = new TrackingMiddleware();
     client.use(mw);
     registerAdd(client);
 
     await client.call('math.add', { a: 1, b: 2 });
-    expect(mw.beforeCalled).toBe(true);
+    expect(mw.beforeCalled).toBe(false);
     expect(mw.afterCalled).toBe(true);
   });
 });
@@ -435,38 +436,37 @@ describe('APCore.describe()', () => {
 // useBefore / useAfter / remove tests
 // ---------------------------------------------------------------------------
 
-describe('APCore.useBefore()', () => {
-  it('returns self for chaining', () => {
-    const client = new APCore();
-    const result = client.useBefore(() => null);
-    expect(result).toBe(client);
-  });
-
-  it('fires before callback during call', async () => {
-    const client = new APCore();
-    registerAdd(client);
-
-    let called = false;
-    client.useBefore((_moduleId, _inputs, _ctx) => {
-      called = true;
-      return null;
+describe('APCore normalizers', () => {
+  it('applies supplied normalizers before execution', async () => {
+    const { APCore: CoreClient } = await import('../src/client.js');
+    const client = new CoreClient({
+      authorizer: new LocalTestAuthorizer(),
+      auditSink: new LocalTestAuditSink(),
+      normalizers: [(_moduleId, inputs) => ({ ...inputs, b: Number(inputs.b) + 4 })],
     });
-
-    await client.call('math.add', { a: 1, b: 2 });
-    expect(called).toBe(true);
+    client.module({
+      id: 'math.add',
+      inputSchema: AddInputSchema,
+      outputSchema: AddOutputSchema,
+      description: 'Add two numbers',
+      execute: ({ a, b }) => ({ result: Number(a) + Number(b) }),
+    });
+    await expect(client.call('math.add', { a: 1, b: 2 })).resolves.toEqual({ result: 7 });
   });
+});
 
+describe('APCore outcome callback registration', () => {
   it('registering a second callback does not trigger the duplicate-middleware warning', async () => {
     const client = new APCore();
     registerAdd(client);
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const seen: string[] = [];
     try {
-      client.useBefore(() => {
+      client.useAfter(() => {
         seen.push('first');
         return null;
       });
-      client.useBefore(() => {
+      client.useAfter(() => {
         seen.push('second');
         return null;
       });
@@ -482,7 +482,7 @@ describe('APCore.useBefore()', () => {
     }
 
     await client.call('math.add', { a: 1, b: 2 });
-    expect(seen).toEqual(['first', 'second']);
+    expect(seen).toEqual(['second', 'first']);
   });
 
   it('registering the SAME callback twice still warns', () => {
@@ -490,8 +490,8 @@ describe('APCore.useBefore()', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       const cb = () => null;
-      client.useBefore(cb);
-      client.useBefore(cb);
+      client.useAfter(cb);
+      client.useAfter(cb);
       const duplicateWarnings = warnSpy.mock.calls.filter((c) =>
         String(c[0]).includes('Duplicate middleware registration'),
       );
@@ -503,7 +503,7 @@ describe('APCore.useBefore()', () => {
 
   it('a registered callback wrapper can still be removed', () => {
     const client = new APCore();
-    client.useBefore(() => null);
+    client.useAfter(() => null);
     const wrapper = client.executor.middlewares[0];
     expect(client.remove(wrapper)).toBe(true);
     expect(client.executor.middlewares).toHaveLength(0);
@@ -585,47 +585,8 @@ describe('APCore exports', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Step middleware (protocol-spec §5.16 requirement 5)
-// ---------------------------------------------------------------------------
-
-describe('APCore.addStepMiddleware()', () => {
-  class RecordingStepMiddleware implements StepMiddleware {
-    readonly before: string[] = [];
-    readonly after: string[] = [];
-
-    beforeStep(stepName: string, _state: PipelineState): void {
-      this.before.push(stepName);
-    }
-
-    afterStep(stepName: string, _state: PipelineState, _result: unknown): void {
-      this.after.push(stepName);
-    }
-  }
-
-  it('returns self for chaining', () => {
-    const client = new APCore();
-    expect(client.addStepMiddleware(new RecordingStepMiddleware())).toBe(client);
-  });
-
-  it('runs around every pipeline step of a call', async () => {
-    const client = new APCore();
-    registerAdd(client);
-    const mw = new RecordingStepMiddleware();
-    client.addStepMiddleware(mw);
-
-    await client.call('math.add', { a: 1, b: 2 });
-
-    const steps = client.executor.currentStrategy.stepNames();
-    expect(mw.before).toEqual(steps);
-    expect(mw.after).toEqual(steps);
-  });
-
-  it('is exposed on the Executor as well', async () => {
-    const registry = new Registry();
-    const executor = new Executor({ registry });
-    const mw = new RecordingStepMiddleware();
-    expect(executor.addStepMiddleware(mw)).toBe(executor);
-    expect(executor.stepMiddlewares).toEqual([mw]);
-  });
+it('does not expose configurable pipeline steps on governed entry points', () => {
+  const client = new APCore();
+  expect('addStepMiddleware' in client).toBe(false);
+  expect('addStepMiddleware' in client.executor).toBe(false);
 });

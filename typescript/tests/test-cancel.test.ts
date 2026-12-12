@@ -1,3 +1,5 @@
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, it, expect, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { CancelToken, ExecutionCancelledError } from '../src/cancel.js';
@@ -145,7 +147,7 @@ describe('Executor cancellation', () => {
     });
     registry.register('test.module', mod);
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const token = new CancelToken();
     token.cancel();
 
@@ -189,7 +191,7 @@ describe('Executor cancellation', () => {
     });
     registry.register('test.longrun', mod);
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const token = new CancelToken();
     const ctx = new Context('trace-1', null, [], executor, null, null, {}, token);
 

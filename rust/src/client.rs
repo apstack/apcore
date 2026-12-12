@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::approval::ApprovalHandler;
-use crate::decorator::typed_async_handler;
+use crate::approval::GovernedApprovalHandler;
 use crate::context::Context;
+use crate::decorator::typed_async_handler;
 use crate::decorator::FunctionModule;
 use crate::errors::ModuleError;
 use crate::executor::Executor;
@@ -25,7 +25,7 @@ pub struct APCoreOptions {
     pub registry: Option<Registry>,
     pub executor: Option<Executor>,
     /// Approval handler for the Executor built by the client.
-    pub approval_handler: Option<Box<dyn ApprovalHandler>>,
+    pub approval_handler: Option<Arc<dyn GovernedApprovalHandler>>,
     /// Execution policy for the Executor built by the client.
     pub policy: Option<ExecutionPolicy>,
 }
@@ -135,14 +135,9 @@ impl APCore {
         if let Some(executor) = executor {
             return Self::with_executor(executor);
         }
-        if let Some(handler) = approval_handler {
-            let mut executor = Executor::new_default(registry.unwrap_or_default());
-            executor.set_approval_handler(handler);
-            executor.set_policy(policy);
-            return Self::with_executor(executor);
-        }
         let mut governed_config = crate::governed::GovernedConfig::default();
         governed_config.policy = policy.map(Arc::new);
+        governed_config.approval_handler = approval_handler;
         Self::in_memory_governed(GovernedClientOptions {
             registry,
             governed_config,

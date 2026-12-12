@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from typing import Annotated, Any, ClassVar, Literal, Union, cast
 
@@ -393,7 +393,7 @@ class _ArtifactSourceSchemaModel(_SourceSchemaModel):
     model_config = ConfigDict(hide_input_in_errors=True)
 
 
-def _uses_dynamic_references(schema: dict[str, Any] | bool) -> bool:
+def _uses_dynamic_references(schema: Mapping[str, Any] | bool) -> bool:
     if isinstance(schema, bool):
         return False
     return "$dynamicRef" in schema or any(

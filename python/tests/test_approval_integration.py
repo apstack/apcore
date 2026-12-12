@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
@@ -267,14 +268,13 @@ class TestGovernedApprovalResumption:
         request_approval.assert_awaited_once()
 
 
-class TestLegacyApprovalBridge:
-    def test_legacy_handler_is_status_only(self, registry: Registry) -> None:
+class TestLegacyApprovalExit:
+    def test_status_only_handler_is_rejected_at_assembly(self, registry: Registry) -> None:
         from apcore.approval import AutoApproveHandler
+        from apcore.errors import InvalidInputError
 
-        executor = Executor(registry=registry, approval_handler=AutoApproveHandler())
-        assert executor.call("admin.delete_user", {"user_id": "123"})["deleted"] is True
-        with pytest.raises(ApprovalDeniedError, match="scoped resumption"):
-            executor.call("admin.delete_user", {"user_id": "123", "_approval_token": "test-resume-credential"})
+        with pytest.raises(InvalidInputError, match="GovernedApprovalHandler"):
+            Executor(registry, governed_approval_handler=AutoApproveHandler())
 
 
 class TestApprovalImports:

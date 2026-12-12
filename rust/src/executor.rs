@@ -3,8 +3,7 @@
 
 mod schema_redaction;
 
-use parking_lot::RwLock;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 
@@ -12,30 +11,20 @@ use futures_core::Stream;
 use futures_util::StreamExt;
 use serde_json::Value;
 
-use crate::acl_provider::AclProvider;
-use crate::approval::ApprovalHandler;
 use crate::builtin_steps::{
     build_internal_strategy, build_minimal_strategy, build_performance_strategy,
-    build_standard_strategy, build_testing_strategy, BuiltinPostValidationPolicy,
+    build_standard_strategy, build_testing_strategy,
 };
 use crate::cancel::{deadline_remaining, wait_for_cancellation, CancelToken};
 use crate::context::Context;
 use crate::errors::{ErrorCode, ModuleError};
-use crate::observer::ObservationEvent;
 use crate::middleware::adapters::{AfterMiddleware, BeforeMiddleware};
-use crate::middleware::base::{Middleware, OnErrorOutcome};
+use crate::middleware::base::Middleware;
 use crate::middleware::manager::{MiddlewareHandle, MiddlewareManager};
-use crate::module::PreflightCheckResult as PfCheck;
 use crate::module::{PreflightCheckResult, PreflightResult};
-use crate::pipeline::{
-    BuiltinGate, ExecutionStrategy, PipelineContext, PipelineEngine, PipelineTrace, RunOptions,
-    StepTrace, StrategyInfo,
-};
-use crate::policy::{ExecutionPolicy, PolicyEffect, PolicyEvaluator};
-use crate::registry::registry::{module_id_pattern, ModuleExecutionLease, Registry};
-use crate::runtime::background_runtime;
+use crate::pipeline::{ExecutionStrategy, PipelineContext, PipelineTrace, StrategyInfo};
+use crate::registry::registry::{module_id_pattern, Registry};
 use crate::stream_completion::{StreamChunks, StreamCompletionHandle, StreamRecorder};
-use crate::utils::propagate_module_error;
 use crate::utils::redaction::RedactionConfig;
 
 /// Maximum nesting depth for deep_merge_value to prevent stack overflow on
@@ -278,57 +267,6 @@ pub fn resolve_strategy_by_name(name: &str) -> Result<ExecutionStrategy, ModuleE
     }
 }
 
-/// Map pipeline step names to PreflightResult check names.
-fn step_to_check_name(step_name: &str) -> &str {
-    match step_name {
-        "context_creation" => "context",
-        "call_chain_guard" => "call_chain",
-        "module_lookup" => "module_lookup",
-        "acl_check" => crate::module::ACL_CHECK_NAME,
-        "approval_gate" => "approval",
-        "middleware_before" => "middleware",
-        "input_validation" => "schema",
-        other => other,
-    }
-}
-
-/// Convert `PipelineTrace` steps into `PreflightCheckResult` entries.
-fn trace_to_checks(
-    steps: &[StepTrace],
-    preflight_errors: &[(String, ModuleError)],
-) -> Vec<PfCheck> {
-    steps
-        .iter()
-        .filter(|st| !st.skipped)
-        .map(|st| {
-            let check_name = step_to_check_name(&st.name).to_string();
-            let passed = st.result.action != "abort";
-            let error = if passed {
-                None
-            } else {
-                preflight_errors
-                    .iter()
-                    .find(|(step, _)| step == &st.name)
-                    .map(|(_, error)| error.to_dict())
-                    .or_else(|| {
-                        st.result.explanation.as_ref().map(|msg| {
-                            serde_json::json!({
-                                "code": format!("STEP_{}_FAILED", st.name.to_uppercase()),
-                                "message": msg,
-                            })
-                        })
-                    })
-            };
-            PfCheck {
-                check: check_name,
-                passed,
-                error,
-                warnings: vec![],
-            }
-        })
-        .collect()
-}
-
 /// Returns true if the schema is non-trivial (not null and not an empty object).
 pub fn has_schema(schema: &Value) -> bool {
     if schema.is_null() {
@@ -342,70 +280,6 @@ pub fn has_schema(schema: &Value) -> bool {
 
 /// Sentinel value used to replace sensitive fields in redacted output.
 pub const REDACTED_VALUE: &str = "***REDACTED***";
-
-/// Internal: context carried from stream setup through post-processing.
-struct StreamSetup {
-    module: Arc<dyn crate::module::Module>,
-    /// The same pipeline context serves every phase and retains its module lease.
-    pipe_ctx: PipelineContext,
-    /// The target module, for decorating errors raised after Phase 1.
-    module_id: String,
-    /// `stream.max_merge_depth` resolved once at setup (PROTOCOL_SPEC §5).
-    /// Carried on the setup rather than re-read in Phase 3 so one stream uses
-    /// one cap even if the configuration is mutated mid-stream.
-    merge_depth: usize,
-}
-
-impl StreamSetup {
-    fn context(&self) -> &Context<Value> {
-        &self.pipe_ctx.context
-    }
-
-    fn settle_retiring_producer(&self, producer: crate::module::ChunkStream, error: &ModuleError) {
-        let Some(token) = self.context().cancel_token.as_ref().filter(|token| {
-            error.code == ErrorCode::ExecutionCancelled && token.retirement_requested()
-        }) else {
-            return;
-        };
-        // A retirement owner uses this time-enabled worker to signal the token.
-        let Ok(runtime) = background_runtime() else {
-            return;
-        };
-        let execution = RetiringProducer {
-            producer,
-            _lease: self.pipe_ctx.module_lease.clone(),
-        };
-        token.spawn_tracked_on(&runtime, execution.settle());
-    }
-}
-
-struct RetiringProducer {
-    // Drop the producer before releasing the generation's lease.
-    producer: crate::module::ChunkStream,
-    _lease: Option<Arc<ModuleExecutionLease>>,
-}
-
-impl RetiringProducer {
-    async fn settle(mut self) {
-        while self.producer.next().await.is_some() {
-            // Cleanup may produce output. The cancelled caller has already left.
-            tokio::task::yield_now().await;
-        }
-    }
-}
-
-/// Internal: outcome of `Executor::prepare_stream`. A Phase-1 (pre-execute)
-/// pipeline failure can be intercepted by a middleware `on_error` handler that
-/// supplies a recovery value — mirroring `call()` and the Python/TypeScript
-/// SDKs. In that case the streaming body must YIELD the recovery value as the
-/// stream's chunk rather than surfacing the error (sync finding A-D-001).
-enum StreamPrep {
-    /// Phase 1 succeeded; proceed with the selected strategy.
-    Setup(Box<StreamSetup>),
-    /// A middleware `on_error` handler recovered from a Phase-1 failure; yield
-    /// this value as the single stream chunk, then end the stream.
-    Recovery(Value, Box<ModuleError>),
-}
 
 /// Validate a JSON value against a JSON Schema.
 ///
@@ -509,21 +383,6 @@ pub fn validate_against_schema(
     .with_ai_guidance(format!(
         "{direction} failed schema validation. Check the 'errors' field in details for specific validation failures."
     )))
-}
-
-async fn next_stream_chunk(
-    inner: &mut crate::module::ChunkStream,
-    setup: &StreamSetup,
-) -> Result<Option<Result<Value, ModuleError>>, ModuleError> {
-    let context = setup.context();
-    tokio::select! {
-        biased;
-        error = wait_stream_interruption(
-            context.cancel_token.as_ref(), context.global_deadline, &setup.module_id,
-            setup.module.as_ref(),
-        ) => Err(error),
-        item = inner.next() => Ok(item),
-    }
 }
 
 fn stream_timeout_error(
@@ -744,60 +603,7 @@ fn redact_secret_prefix_in_list(items: &mut [Value]) {
 
 // PreflightResult is re-exported from module.rs — used as the return type for Executor::validate().
 
-// ---------------------------------------------------------------------------
-// Global strategy registry (introspection)
-// ---------------------------------------------------------------------------
-
-/// Global registry of named execution strategies for introspection.
-static STRATEGY_REGISTRY: LazyLock<RwLock<Vec<StrategyInfo>>> =
-    LazyLock::new(|| RwLock::new(Vec::new()));
-
-/// Register a strategy's info in the global registry for introspection.
-///
-/// Replaces any existing entry with the same name.
-///
-/// Cross-language parity: apcore-python and apcore-typescript accept
-/// `(name, strategy)` to the equivalent `Executor.register_strategy()` class
-/// method. Use [`register_strategy_from_executor`] for that form
-/// (sync finding A-015).
-pub fn register_strategy(info: StrategyInfo) {
-    let mut registry = STRATEGY_REGISTRY.write();
-    // Replace existing entry with same name, or append.
-    if let Some(existing) = registry.iter_mut().find(|s| s.name == info.name) {
-        *existing = info;
-    } else {
-        registry.push(info);
-    }
-}
-
-/// Register a strategy by (name, strategy) pair — cross-language parity form.
-///
-/// Builds a `StrategyInfo` from the given `ExecutionStrategy` and registers
-/// it. Mirrors apcore-python `Executor.register_strategy(name, strategy)`
-/// and apcore-typescript `Executor.registerStrategy(name, strategy)`
-/// (sync finding A-015).
-pub fn register_strategy_by_name(name: impl Into<String>, strategy: &ExecutionStrategy) {
-    let name = name.into();
-    let mut info = strategy.info();
-    info.name = name;
-    register_strategy(info);
-}
-
-/// List all registered strategy summaries.
-pub fn list_strategies() -> Vec<StrategyInfo> {
-    STRATEGY_REGISTRY.read().clone()
-}
-
-/// What is actually gating an executor's registry (PROTOCOL_SPEC 6.6.5).
-///
-/// Eight plain observations plus one derived flag. `acl.is_some()` is not the
-/// answer to "what is gating this registry": the ACL and approval gates are
-/// pipeline *steps*, and the `internal`, `testing` and `minimal` strategies all
-/// remove them — so an executor can hold an ACL that no step ever consults.
-///
-/// Returned by [`Executor::governance_state`]. Pure data: reading it enforces
-/// nothing and changes nothing. The existing public `acl` / `approval_handler`
-/// / `policy` fields are unaffected; this answers a different question.
+/// The configured posture of an executor’s fixed governance pipeline.
 // Nine booleans is the shape PROTOCOL_SPEC 6.6.5.1 mandates, field for field,
 // so that an adapter reads the same facts from all three SDKs. Collapsing any
 // pair into an enum would make apcore-rust the only SDK where the accessor
@@ -866,20 +672,9 @@ pub struct Executor {
     pub registry: Arc<Registry>,
     /// Typed execution settings (host-compiled; updated in memory).
     settings: Arc<parking_lot::RwLock<ExecutorSettings>>,
-    /// Concrete ACL provider installed by a Kit rule engine.
-    pub acl_provider: Option<Arc<dyn AclProvider>>,
-    pub approval_handler: Option<Arc<dyn ApprovalHandler>>,
-    /// Execution-time governance policy consulted by the Step-5 approval gate
-    /// (apcore#76 RFC pilot). Flows to the gate via `PipelineContext`.
-    pub policy: Option<Arc<ExecutionPolicy>>,
-    policy_evaluator: Option<Arc<dyn PolicyEvaluator>>,
     pub(crate) capability_discovery: crate::capability::DiscoveryState,
-    /// Dedup set backing the approval gate's fail-loud warn-once-per-module
-    /// governance warnings (apcore#76). Executor-owned so dedup persists across
-    /// calls; threaded into each `PipelineContext` by `inject_resources`.
-    governance_warned: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
     pub middleware_manager: Arc<MiddlewareManager>,
-    /// Execution strategy — all calls go through PipelineEngine.
+    /// Read-only descriptor for the fixed governed execution path.
     strategy: ExecutionStrategy,
     /// Unique per-Executor identity handle bound to `context.executor` at
     /// pipeline entry (apcore Issue #66 / `core-executor.md` §"Contract:
@@ -892,90 +687,25 @@ pub struct Executor {
     /// also leads back to it, which is how a module reaches the Executor for a
     /// nested call through [`Context::executor`].
     instance_handle: Arc<ExecutorHandle>,
-    /// Optional 0.35 Governed Assembly Mode configuration.
-    governed_config: Option<crate::governed::GovernedConfig>,
+    pub(crate) governed_config: crate::governed::GovernedConfig,
     /// Dependency-free Core observation callbacks (0.35 Core Decoupling).
     core_observers: crate::observer::ObserverRegistry,
 }
 
-fn has_policy_compatible_layout(strategy: &ExecutionStrategy) -> bool {
-    fn step_types(strategy: &ExecutionStrategy) -> impl Iterator<Item = std::any::TypeId> + '_ {
-        strategy.steps().iter().map(|step| step.as_ref().type_id())
-    }
-
-    step_types(strategy).eq(step_types(&build_standard_strategy()))
-        || step_types(strategy).eq(step_types(&build_performance_strategy()))
-}
-
 impl Executor {
-    /// Create a standard executor with default in-memory settings.
+    /// Create a fail-closed executor with default in-memory settings.
     pub fn new_default(registry: impl Into<Arc<Registry>>) -> Self {
         Self::with_settings(registry, ExecutorSettings::default())
     }
 
-    /// Create a standard executor from typed, in-memory settings.
+    /// Create a fail-closed executor from typed, in-memory settings.
     #[must_use]
     pub fn with_settings(registry: impl Into<Arc<Registry>>, settings: ExecutorSettings) -> Self {
-        Self::with_settings_and_strategy(registry, settings, build_standard_strategy())
-    }
-
-    /// Create an executor with a named strategy and default settings.
-    ///
-    /// Built-in preset names: `"standard"`, `"internal"`, `"testing"`,
-    /// `"performance"`, `"minimal"`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the named strategy is unknown.
-    pub fn with_strategy_name_default(
-        registry: impl Into<Arc<Registry>>,
-        name: &str,
-    ) -> Result<Self, ModuleError> {
-        resolve_strategy_by_name(name)
-            .map(|strategy| Self::with_strategy_default(registry, strategy))
-    }
-
-    /// Create an executor with a named strategy and typed settings.
-    pub fn with_strategy_name(
-        registry: impl Into<Arc<Registry>>,
-        settings: ExecutorSettings,
-        name: &str,
-    ) -> Result<Self, ModuleError> {
-        let strategy = resolve_strategy_by_name(name)?;
-        Ok(Self::with_settings_and_strategy(registry, settings, strategy))
-    }
-
-    /// Create an executor with a custom strategy and default settings.
-    #[must_use]
-    pub fn with_strategy_default(
-        registry: impl Into<Arc<Registry>>,
-        strategy: ExecutionStrategy,
-    ) -> Self {
-        Self::with_settings_and_strategy(registry, ExecutorSettings::default(), strategy)
-    }
-
-    /// Create an executor with an explicit strategy and typed, in-memory settings.
-    #[must_use]
-    pub fn with_settings_and_strategy(
-        registry: impl Into<Arc<Registry>>,
-        settings: ExecutorSettings,
-        strategy: ExecutionStrategy,
-    ) -> Self {
-        Self {
-            registry: registry.into(),
-            settings: Arc::new(parking_lot::RwLock::new(settings)),
-            acl_provider: None,
-            approval_handler: None,
-            policy: None,
-            policy_evaluator: None,
-            capability_discovery: crate::capability::DiscoveryState::default(),
-            governance_warned: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
-            middleware_manager: Arc::new(MiddlewareManager::new()),
-            strategy,
-            instance_handle: Arc::new(ExecutorHandle::default()),
-            governed_config: None,
-            core_observers: crate::observer::ObserverRegistry::new(),
-        }
+        Self::in_memory_governed_with_settings(
+            registry,
+            crate::governed::GovernedConfig::default(),
+            settings,
+        )
     }
 
     /// Create an in-memory governed executor with default settings.
@@ -994,22 +724,30 @@ impl Executor {
         governed: crate::governed::GovernedConfig,
         settings: ExecutorSettings,
     ) -> Self {
-        let strategy = ExecutionStrategy::new("governed", Vec::new())
-            .expect("empty governed strategy is valid");
-        Self::with_settings_and_strategy(registry, settings, strategy).with_governed(governed)
+        Self {
+            registry: registry.into(),
+            settings: Arc::new(parking_lot::RwLock::new(settings)),
+            capability_discovery: crate::capability::DiscoveryState::default(),
+            middleware_manager: Arc::new(MiddlewareManager::new()),
+            strategy: ExecutionStrategy::new("governed", Vec::new())
+                .expect("fixed strategy descriptor"),
+            instance_handle: Arc::new(ExecutorHandle::default()),
+            governed_config: governed,
+            core_observers: crate::observer::ObserverRegistry::new(),
+        }
     }
 
-    /// Enable 0.35 Governed Assembly Mode on this executor.
+    /// Replace the governance configuration during executor assembly.
     #[must_use]
     pub fn with_governed(mut self, governed: crate::governed::GovernedConfig) -> Self {
-        self.governed_config = Some(governed);
+        self.governed_config = governed;
         self
     }
 
-    /// Inspect the governed assembly configuration, if enabled.
+    /// Inspect the fixed governed assembly configuration.
     #[must_use]
     pub fn governed_config(&self) -> Option<&crate::governed::GovernedConfig> {
-        self.governed_config.as_ref()
+        Some(&self.governed_config)
     }
 
     /// Register a dependency-free Core observer on this Executor.
@@ -1020,25 +758,6 @@ impl Executor {
     /// Remove a previously registered Core observer by handle ID.
     pub fn remove_observer(&self, id: u64) -> bool {
         self.core_observers.remove(id)
-    }
-
-    /// Create an executor with typed settings and explicit in-memory components.
-    pub fn with_options(
-        registry: impl Into<Arc<Registry>>,
-        settings: ExecutorSettings,
-        middlewares: Option<Vec<Box<dyn Middleware>>>,
-        acl: Option<Arc<dyn AclProvider>>,
-        approval_handler: Option<Box<dyn ApprovalHandler>>,
-    ) -> Self {
-        let mut executor = Self::with_settings(registry, settings);
-        for middleware in middlewares.into_iter().flatten() {
-            if let Err(error) = executor.use_middleware(middleware) {
-                tracing::warn!("Skipping middleware during executor construction: {error}");
-            }
-        }
-        executor.acl_provider = acl;
-        executor.approval_handler = approval_handler.map(Arc::from);
-        executor
     }
 
     /// Get a reference to the registry.
@@ -1054,100 +773,6 @@ impl Executor {
     /// Find the first middleware in the chain whose name matches.
     pub fn find_middleware(&self, name: &str) -> Option<Arc<dyn Middleware>> {
         self.middleware_manager.find_by_name(name)
-    }
-
-    /// Install any ACL provider for access control.
-    pub fn set_acl(&mut self, acl: impl AclProvider + 'static) {
-        self.set_acl_provider(Arc::new(acl));
-    }
-
-    /// Install an already-shared ACL provider handle.
-    pub fn set_acl_shared(&mut self, acl: Arc<dyn AclProvider>) {
-        self.acl_provider = Some(acl);
-    }
-
-    /// Install any ACL provider (Kit rule engines implement this contract).
-    pub fn set_acl_provider(&mut self, acl: Arc<dyn AclProvider>) {
-        self.acl_provider = Some(acl);
-    }
-
-    fn reject_legacy_scoped_identity(
-        &self,
-        module_id: &str,
-        context: &Context<Value>,
-    ) -> Result<(), ModuleError> {
-        if context
-            .identity
-            .as_ref()
-            .and_then(crate::Identity::scopes)
-            .is_some()
-        {
-            return Err(ModuleError::acl_denied(
-                context.caller_id.as_deref(),
-                module_id,
-            ));
-        }
-        Ok(())
-    }
-
-    fn denied_scope_preflight(error: &ModuleError) -> PreflightResult {
-        PreflightResult {
-            checks: vec![PreflightCheckResult {
-                check: crate::module::ACL_CHECK_NAME.to_owned(),
-                passed: false,
-                error: Some(error.to_dict()),
-                warnings: vec![],
-            }],
-            ..PreflightResult::default()
-        }
-    }
-
-    /// Set the approval handler.
-    pub fn set_approval_handler(&mut self, handler: Box<dyn ApprovalHandler>) {
-        self.set_approval_handler_shared(Arc::from(handler));
-    }
-
-    /// Install an already-shared approval-handler handle (D-78).
-    pub fn set_approval_handler_shared(&mut self, handler: Arc<dyn ApprovalHandler>) {
-        self.approval_handler = Some(handler);
-    }
-
-    /// Set (or clear) the execution-time governance policy consulted by the
-    /// Step-5 approval gate (apcore#76 RFC pilot). Mirrors
-    /// [`Self::set_approval_handler`]; the policy flows to the gate via
-    /// `PipelineContext` at each invocation, so this takes effect immediately
-    /// for subsequent calls. Pass `None` to restore the default policy.
-    pub fn set_policy(&mut self, policy: Option<ExecutionPolicy>) {
-        self.policy = policy.map(Arc::new);
-    }
-
-    /// Install or clear the Executor's post-validation evaluator.
-    ///
-    /// Installation requires the stock `standard` or `performance` layout.
-    /// Step middleware may observe those steps. Before middleware on the
-    /// opted-in path must perform side-effect-free normalization.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorCode::PipelineConfigurationError`] for an incompatible strategy.
-    pub fn set_policy_evaluator(
-        &mut self,
-        evaluator: Option<Arc<dyn PolicyEvaluator>>,
-    ) -> Result<(), ModuleError> {
-        match (self.policy_evaluator.is_some(), evaluator.is_some()) {
-            (false, true) => {
-                if !has_policy_compatible_layout(&self.strategy) {
-                    return Err(ModuleError::new(ErrorCode::PipelineConfigurationError,
-                        "Post-validation policy requires the stock standard or performance strategy"));
-                }
-                self.strategy
-                    .insert_after("input_validation", Box::new(BuiltinPostValidationPolicy))?;
-            }
-            (true, false) => self.strategy.remove("post_validation_policy")?,
-            _ => {}
-        }
-        self.policy_evaluator = evaluator;
-        Ok(())
     }
 
     /// Add a middleware to the pipeline.
@@ -1252,7 +877,7 @@ impl Executor {
 
     /// Execute (call) a module by ID with the given inputs and context.
     ///
-    /// Delegates to `PipelineEngine::run()` using the configured strategy.
+    /// Runs the fixed governed execution path.
     pub async fn call(
         &self,
         module_id: &str,
@@ -1260,7 +885,7 @@ impl Executor {
         ctx: Option<&Context<serde_json::Value>>,
         version_hint: Option<&str>,
     ) -> Result<serde_json::Value, ModuleError> {
-        self.execute_call(module_id, inputs, ctx, version_hint, &self.strategy, false)
+        self.execute_call(module_id, inputs, ctx, version_hint)
             .await
             .map(|(output, _)| output)
     }
@@ -1268,18 +893,10 @@ impl Executor {
     async fn execute_call(
         &self,
         module_id: &str,
-        mut inputs: Value,
+        inputs: Value,
         context: Option<&Context<Value>>,
         version_hint: Option<&str>,
-        strategy: &ExecutionStrategy,
-        record_attempts: bool,
     ) -> Result<(Value, PipelineTrace), ModuleError> {
-        if self.policy_evaluator.is_some() && !std::ptr::eq(strategy, self.strategy()) {
-            return Err(ModuleError::new(
-                ErrorCode::PipelineConfigurationError,
-                "Per-call strategy overrides cannot replace the active policy strategy",
-            ));
-        }
         if let Err(err) = Self::validate_module_id(module_id) {
             let trace_id = context.map_or("", |c| c.trace_id.as_str());
             return Err(self
@@ -1287,84 +904,23 @@ impl Executor {
                 .unwrap_err());
         }
         let mut parent = context.cloned().unwrap_or_else(Context::anonymous);
-        if let Some(governed) = &self.governed_config {
-            parent.bind_executor(self.instance_handle())?;
-            let settings = self.settings();
-            let result = crate::governed::run_governed_call(
-                &self.registry,
-                governed,
-                &self.middleware_manager,
-                settings.as_ref(),
-                module_id,
-                inputs,
-                &parent,
-                version_hint,
-            )
-            .await;
-            let output = self.record_call_observation(module_id, &parent.trace_id, result)?;
-            return Ok((
-                output,
-                PipelineTrace {
-                    module_id: module_id.to_string(),
-                    strategy_name: "governed".to_string(),
-                    steps: Vec::new(),
-                    total_duration_ms: 0.0,
-                    success: true,
-                },
-            ));
-        }
-        self.reject_legacy_scoped_identity(module_id, &parent)?;
-        Self::ensure_budget_strategy(strategy, module_id, &parent)?;
         parent.bind_executor(self.instance_handle())?;
-        let started = std::time::Instant::now();
-        let mut previous_steps = Vec::new();
         let settings = self.settings();
-
-        loop {
-            let mut attempt =
-                PipelineContext::new(module_id, inputs, parent.clone(), strategy.name());
-            attempt.validate_approval_credential()?;
-            attempt.version_hint = version_hint.map(str::to_owned);
-            self.inject_resources(&mut attempt, &settings);
-
-            let (output, mut trace) = match PipelineEngine::run(strategy, &mut attempt).await {
-                Ok((output, trace)) => {
-                    Self::reject_aborted_trace(&trace)?;
-                    attempt.require_legacy_unscoped()?;
-                    attempt.reject_unconsumed_scoped_approval()?;
-                    (output.unwrap_or(Value::Null), trace)
-                }
-                Err(error) => {
-                    attempt.budget_reservation.take();
-                    let error = Self::call_error(module_id, &attempt, error);
-                    match Self::recover_call(module_id, &attempt, &error).await {
-                        Some(OnErrorOutcome::Recovery(output)) => (output, attempt.trace),
-                        Some(OnErrorOutcome::Retry(signal)) => {
-                            // Preserve the call's deadline and shared state. Each
-                            // attempt derives its context from the original caller.
-                            parent.global_deadline = attempt.context.global_deadline;
-                            inputs = signal.inputs;
-                            if record_attempts {
-                                previous_steps.extend(attempt.trace.steps);
-                            }
-                            continue;
-                        }
-                        None => {
-                            return Err(self
-                                .record_call_observation(module_id, &parent.trace_id, Err(error))
-                                .unwrap_err());
-                        }
-                    }
-                }
-            };
-            if !previous_steps.is_empty() {
-                previous_steps.append(&mut trace.steps);
-                trace.steps = previous_steps;
-                trace.total_duration_ms = started.elapsed().as_secs_f64() * 1000.0;
-            }
-            let output = self.record_call_observation(module_id, &parent.trace_id, Ok(output))?;
-            return Ok((output, trace));
-        }
+        let result = crate::governed::run_governed_call(
+            &self.registry,
+            &self.governed_config,
+            &self.middleware_manager,
+            settings.as_ref(),
+            module_id,
+            inputs,
+            &parent,
+            version_hint,
+        )
+        .await;
+        let output = self.record_call_observation(module_id, &parent.trace_id, result)?;
+        let mut trace = PipelineTrace::new(module_id.to_string(), "governed".to_string());
+        trace.success = true;
+        Ok((output, trace))
     }
 
     fn record_call_observation(
@@ -1395,68 +951,7 @@ impl Executor {
         result
     }
 
-    fn call_error(module_id: &str, ctx: &PipelineContext, error: ModuleError) -> ModuleError {
-        let error = error.unwrap_pipeline_step_error().unwrap_or(error);
-        let error = error.unwrap_middleware_chain_error().unwrap_or(error);
-        propagate_module_error(error, module_id, &ctx.context)
-    }
-
-    fn ensure_budget_strategy(
-        strategy: &ExecutionStrategy,
-        module_id: &str,
-        context: &Context<Value>,
-    ) -> Result<(), ModuleError> {
-        if context.runtime.budget.is_some()
-            && !crate::pipeline::builtin_budget_steps_apply(strategy, module_id)
-        {
-            return Err(ModuleError::new(
-                ErrorCode::PipelineConfigurationError,
-                "CallBudget requires the built-in call-chain guard and execute steps",
-            ));
-        }
-        Ok(())
-    }
-
-    async fn recover_call(
-        module_id: &str,
-        ctx: &PipelineContext,
-        error: &ModuleError,
-    ) -> Option<OnErrorOutcome> {
-        if ctx.blocks_error_recovery()
-            || matches!(
-                error.code,
-                ErrorCode::ExecutionCancelled | ErrorCode::CallBudgetExceeded
-            )
-            || ctx.executed_middlewares.is_empty()
-        {
-            return None;
-        }
-        MiddlewareManager::execute_on_error_outcome_snapshot(
-            ctx.middleware_snapshot.as_deref()?,
-            module_id,
-            ctx.inputs.clone(),
-            error,
-            &ctx.context,
-            &ctx.executed_middlewares,
-        )
-        .await
-    }
-
-    /// Validate module inputs without executing (steps 1-7, spec §12.3).
-    ///
-    /// Runs the pipeline in `dry_run` mode — pure steps only, side-effecting
-    /// steps are skipped automatically.
-    ///
-    /// `ctx` is the optional execution context. When provided, call-chain
-    /// checks (depth limit, circular-call detection) and ACL caller-identity
-    /// matching can run against real caller state. When omitted, an anonymous
-    /// `@external` context is synthesized for backward compatibility, in which
-    /// case call-chain checks are no-ops.
-    ///
-    /// Aligned with `apcore-python.Executor.validate(module_id, inputs, context=None)`
-    /// and `apcore-typescript.Executor.validate(moduleId, inputs?, context?)` per
-    /// PROTOCOL_SPEC §12.2.
-    #[allow(clippy::too_many_lines)]
+    /// Run governed preflight without invoking the target module.
     pub async fn validate(
         &self,
         module_id: &str,
@@ -1488,274 +983,17 @@ impl Executor {
         let context = ctx
             .cloned()
             .unwrap_or_else(Context::<serde_json::Value>::anonymous);
-        if let Some(governed) = &self.governed_config {
-            let settings = self.settings();
-            return Ok(crate::governed::run_governed_preflight(
-                &self.registry,
-                governed,
-                settings.as_ref(),
-                module_id,
-                inputs.clone(),
-                &context,
-                None,
-            )
-            .await);
-        }
-        if let Err(error) = self.reject_legacy_scoped_identity(module_id, &context) {
-            return Ok(Self::denied_scope_preflight(&error));
-        }
-        let mut pipe_ctx =
-            PipelineContext::new(module_id, inputs.clone(), context, self.strategy.name());
-        let business_inputs = pipe_ctx
-            .discard_approval_credential()
-            .then(|| pipe_ctx.inputs.clone());
-        let inputs = business_inputs.as_ref().unwrap_or(inputs);
-        pipe_ctx.dry_run = true;
         let settings = self.settings();
-        self.inject_resources(&mut pipe_ctx, &settings);
-        // validate() is non-throwing per A-D-010: bind errors surface as a
-        // failed `executor_binding` check rather than bubbling up.
-        if let Err(err) = self.bind_to_context(&mut pipe_ctx) {
-            let check = PreflightCheckResult {
-                check: "executor_binding".to_string(),
-                passed: false,
-                error: Some(err.to_dict()),
-                warnings: vec![],
-            };
-            return Ok(PreflightResult {
-                valid: false,
-                checks: vec![check],
-                requires_approval: false,
-                predicted_changes: vec![],
-            });
-        }
-
-        let mut checks: Vec<PreflightCheckResult> = Vec::new();
-        let trace_result = PipelineEngine::run(&self.strategy, &mut pipe_ctx).await;
-        if let Err(error) = pipe_ctx.require_legacy_unscoped() {
-            return Ok(Self::denied_scope_preflight(&error));
-        }
-        match trace_result {
-            Ok((_output, trace)) => {
-                checks.extend(trace_to_checks(&trace.steps, &pipe_ctx.preflight_errors));
-            }
-            Err(e) => {
-                // Pipeline step raised an error; convert to a failed check.
-                //
-                // The trace's own entry for the aborting step is dropped: the
-                // typed entry pushed below supersedes it, carrying the WIRE
-                // error code and the real message where the trace carries only
-                // `STEP_<NAME>_FAILED`. Keeping both put the SAME failure in
-                // `checks` twice, so `errors()` reported two problems where one
-                // existed and §12.8.4's one-entry-per-check shape did not hold.
-                let steps = pipe_ctx.trace.steps.as_slice();
-                let completed = match steps.split_last() {
-                    Some((last, completed))
-                        if last.result.action == "abort"
-                            && !pipe_ctx
-                                .preflight_errors
-                                .iter()
-                                .any(|(name, _)| name == &last.name) =>
-                    {
-                        completed
-                    }
-                    _ => steps,
-                };
-                checks.extend(trace_to_checks(completed, &pipe_ctx.preflight_errors));
-                // §1.1 fail-fast: unwrap `PipelineStepError` to the original
-                // typed cause for preflight categorization (mirrors Python).
-                let underlying = e.unwrap_pipeline_step_error().unwrap_or(e);
-                let check_name = match underlying.code {
-                    ErrorCode::ModuleNotFound => "module_lookup",
-                    ErrorCode::ACLDenied => crate::module::ACL_CHECK_NAME,
-                    ErrorCode::SchemaValidationError | ErrorCode::GeneralInvalidInput => "schema",
-                    ErrorCode::CallDepthExceeded | ErrorCode::CircularCall => "call_chain",
-                    _ => "unknown",
-                };
-                checks.push(PreflightCheckResult {
-                    check: check_name.to_string(),
-                    passed: false,
-                    error: Some(serde_json::json!({
-                        // WIRE code, never `Debug` (errors.rs `wire_str`, sync
-                        // finding A-D-14). apcore-python builds this dict from
-                        // `underlying_e.to_dict()`, whose `code` is the wire
-                        // string (executor.py:604-607 — the
-                        // `type(e).__name__` line above it is only the fallback
-                        // for a non-apcore exception), and apcore-typescript
-                        // emits `{ code: e.code }` (executor.ts:880). `Debug`
-                        // here yielded the PascalCase variant name, which is a
-                        // code no registry contains.
-                        "code": underlying.wire_code(),
-                        "message": underlying.message,
-                    })),
-                    warnings: vec![],
-                });
-            }
-        }
-
-        // Detect requires_approval from module annotations. Under an
-        // ExecutionPolicy (apcore#76) the preflight MUST report the
-        // policy-effective verdict (`PolicyDecision::needs_approval`) so it
-        // matches what the Step-5 gate will actually enforce.
-        //
-        // Read the SAME governance source `BuiltinApprovalGate` reads: the
-        // D-96 union of the live instance's annotations and the registry
-        // descriptor's (`ModuleAnnotations::governance_union`). A preflight that
-        // consults a narrower source than the gate reports a verdict the gate
-        // will not honour, which is the one thing §7.9.5 exists to prevent.
-        //
-        // The descriptor is a real governance source here and not merely a
-        // fallback for an unresolved module: this SDK accepts a caller-supplied
-        // `ModuleDescriptor`. Taking it only when the live module is absent —
-        // an `or_else` rather than a union — meant a descriptor-only
-        // `requires_approval: true` was reported as "no approval needed" for
-        // every module that DID resolve, and the caller then hit the gate.
-        let module_annotations = crate::module::ModuleAnnotations::governance_union(
-            pipe_ctx
-                .module
-                .as_ref()
-                .map(|module| module.annotations())
-                .as_ref(),
-            pipe_ctx.declared_module_annotations().as_ref(),
-        );
-        // Resolve preflight through the same default and call-site-aware
-        // policy entry point as the Step-5 gate (§7.9.6).
-        let policy_effective_approval = ExecutionPolicy::effective(self.policy.as_deref())
-            .resolve_with_call_site(module_id, module_annotations.as_ref(), Some(inputs), ctx)
-            .needs_approval;
-        // PROTOCOL_SPEC §7.9.5: report the GOVERNANCE-effective requirement —
-        // the union of §6.9 rows 3-5 for this call site — not merely the
-        // policy-effective one. Since v1.28.0 that union includes an ACL rule
-        // carrying `approval` (§6.1.6), recorded on the pipeline context by the
-        // Step-4 `acl_check` that just ran (it is `pure`, so a dry run executes
-        // it). Reporting only the policy-effective value would tell a caller no
-        // approval is needed for a call the Step-5 gate will stop.
-        let requires_approval = policy_effective_approval
-            || pipe_ctx.acl_approval_required
-            || pipe_ctx.policy_effect == Some(PolicyEffect::RequireApproval);
-
-        // Module-level introspection is gated on TWO conditions, not one.
-        //
-        // 1. The PIPELINE resolved a module — `pipe_ctx.module`, exactly the
-        //    handle apcore-python and apcore-typescript guard on. This used to
-        //    re-query `self.registry.get(module_id)` independently, which is a
-        //    different question: the registry still holds a module the pipeline
-        //    deliberately refused to resolve. `module_lookup` raises
-        //    ModuleDisabled for a module toggled off via
-        //    `system.control.toggle_feature` BEFORE assigning `ctx.module`, and
-        //    `call_chain_guard` runs before `module_lookup` at all — so a
-        //    disabled module, or one rejected by the depth/cycle guard, still
-        //    had its `preflight()` and `preview()` executed here and its
-        //    `predicted_changes` returned, where the peers emit no
-        //    `module_preflight` / `module_preview` check at all.
-        // 2. The ACL did not deny the call — PROTOCOL_SPEC §12.8.5.1.
-        //
-        // Condition 2 is the security half. `preflight()` and `preview()` are
-        // module-authored code, and what they return names what the call would
-        // do: the resolved binary and argv of a command-wrapping module, the
-        // target of a write. Module lookup is Step 3 and the ACL check is Step
-        // 4, so gating on lookup alone runs module code for a caller the ACL
-        // just denied and hands back what it said. `apcore-mcp-rust` had to
-        // filter these three check names out of `__apcore_module_preview` by
-        // string to keep argv away from a denied caller; the gate belongs here.
-        //
-        // Scoped to authorization deliberately: a failed `schema` check does
-        // NOT suppress introspection, because a caller the ACL permits is
-        // entitled to the module's account of what would happen even when its
-        // inputs are malformed.
-        let acl_denied = checks
-            .iter()
-            .any(|c| c.check == crate::module::ACL_CHECK_NAME && !c.passed);
-        let acl_required = pipe_ctx.acl_provider.is_some()
-            && self
-                .strategy
-                .steps()
-                .iter()
-                .any(|step| step.builtin_gate() == Some(BuiltinGate::Acl));
-        let acl_permitted = pipe_ctx
-            .acl_decision
-            .as_ref()
-            .is_some_and(crate::acl_provider::AccessDecision::is_allowed);
-        let mut predicted_changes: Vec<crate::module::Change> = Vec::new();
-        let policy_permitted = pipe_ctx.policy_evaluator.is_none()
-            || pipe_ctx.policy_effect == Some(PolicyEffect::Allow);
-        if let (true, Some(module)) = (
-            !acl_denied && (!acl_required || acl_permitted) && policy_permitted,
-            pipe_ctx.module.clone(),
-        ) {
-            let warnings = module.preflight(inputs, ctx);
-            checks.push(PreflightCheckResult {
-                check: crate::module::MODULE_PREFLIGHT_CHECK_NAME.to_string(),
-                passed: true,
-                error: None,
-                warnings,
-            });
-
-            // Module-level preview() (protocol-spec §5.6 / §12.8.5.1).
-            // Invoked after preflight in cross-language alignment with
-            // apcore-python and apcore-typescript. Panics are treated as
-            // advisory and do NOT fail validation.
-            //
-            // Module trait methods are not UnwindSafe in general (they take
-            // `&self`); we deliberately use AssertUnwindSafe because:
-            // 1. preview() is contractually side-effect-free per RFC.
-            // 2. Even if a module unwinds across borrowed state, the
-            //    Registry's Arc<dyn Module> stays valid afterwards — the
-            //    panic only crosses the catch_unwind boundary.
-            let preview_panic_msg: Option<String> = {
-                use std::panic::{catch_unwind, AssertUnwindSafe};
-                let module_ref = module.as_ref();
-                let result = catch_unwind(AssertUnwindSafe(|| module_ref.preview(inputs, ctx)));
-                match result {
-                    Ok(Some(preview_result)) => {
-                        if !preview_result.changes.is_empty() {
-                            predicted_changes = preview_result.changes;
-                        }
-                        checks.push(PreflightCheckResult {
-                            check: crate::module::MODULE_PREVIEW_CHECK_NAME.to_string(),
-                            passed: true,
-                            error: None,
-                            warnings: vec![],
-                        });
-                        None
-                    }
-                    Ok(None) => {
-                        // Default trait impl returns None — record nothing.
-                        // This matches apcore-python's "method absent → no
-                        // module_preview check" semantics and keeps the
-                        // checks list small for modules that don't preview.
-                        None
-                    }
-                    Err(panic_payload) => {
-                        // Extract the panic message from the payload.
-                        let msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
-                            (*s).to_string()
-                        } else if let Some(s) = panic_payload.downcast_ref::<String>() {
-                            s.clone()
-                        } else {
-                            "<non-string panic payload>".to_string()
-                        };
-                        Some(msg)
-                    }
-                }
-            };
-            if let Some(msg) = preview_panic_msg {
-                checks.push(PreflightCheckResult {
-                    check: crate::module::MODULE_PREVIEW_CHECK_NAME.to_string(),
-                    passed: true,
-                    error: None,
-                    warnings: vec![format!("preview() panicked: {msg}")],
-                });
-            }
-        }
-
-        let valid = checks.iter().all(|c| c.passed);
-        Ok(PreflightResult {
-            valid,
-            checks,
-            requires_approval,
-            predicted_changes,
-        })
+        Ok(crate::governed::run_governed_preflight(
+            &self.registry,
+            &self.governed_config,
+            settings.as_ref(),
+            module_id,
+            inputs.clone(),
+            &context,
+            None,
+        )
+        .await)
     }
 
     /// Share this Executor and make it reachable from the contexts it binds.
@@ -1780,27 +1018,7 @@ impl Executor {
         let _ = self.instance_handle.executor.set(Arc::downgrade(self));
     }
 
-    /// Create an executor from a registry and config.
-    /// Stream execution of a module.
-    ///
-    /// Returns an async `Stream` of output chunks. Each chunk is delivered to
-    /// the caller *as soon as it is produced* by the underlying module — no
-    /// buffering — so this is true incremental streaming.
-    ///
-    /// Pipeline phases:
-    /// - **Phase 1 (pre-stream):** context creation, call-chain guard, module
-    ///   lookup, ACL check, approval gate, before-middleware, input validation.
-    ///   Any failure surfaces as the first (and only) `Err` item in the stream.
-    /// - **Phase 2 (body):** open the producer through the configured execute
-    ///   step, forward each chunk as it arrives, and accumulate it for Phase 3.
-    /// - **Phase 3 (post-stream):** after the inner stream is exhausted,
-    ///   deep-merge the accumulated chunks and run the strategy's post-stream
-    ///   steps (output validation, after-middleware) over the merged result.
-    ///   The chunks are already delivered. Ordinary failures are logged and
-    ///   published as `apcore.stream.post_validation_failed`; cancellation is yielded.
-    ///
-    /// When no producer opens, the strategy continues normally. The stream
-    /// yields the strategy's output as a single chunk or yields its error.
+    /// Incrementally stream the output of a governed invocation.
     pub fn stream<'a>(
         &'a self,
         module_id: &str,
@@ -1808,19 +1026,16 @@ impl Executor {
         ctx: Option<&Context<Value>>,
         version_hint: Option<&str>,
     ) -> Pin<Box<dyn Stream<Item = Result<Value, ModuleError>> + Send + 'a>> {
-        if self.governed_config.is_some() {
-            let close_slot = crate::governed::new_stream_close_slot();
-            let inner = self.stream_impl(
-                module_id,
-                inputs,
-                ctx.cloned(),
-                version_hint,
-                None,
-                Some(Arc::clone(&close_slot)),
-            );
-            return Box::pin(crate::governed::GovernedPlainStream::new(inner, close_slot));
-        }
-        self.stream_impl(module_id, inputs, ctx.cloned(), version_hint, None, None)
+        let close_slot = crate::governed::new_stream_close_slot();
+        let inner = self.stream_impl(
+            module_id,
+            inputs,
+            ctx.cloned(),
+            version_hint,
+            None,
+            Some(Arc::clone(&close_slot)),
+        );
+        Box::pin(crate::governed::GovernedPlainStream::new(inner, close_slot))
     }
 
     /// Stream an invocation with a separate completion result.
@@ -1841,43 +1056,26 @@ impl Executor {
             .as_ref()
             .map_or_else(CancelToken::new, CancelToken::child);
         context.cancel_token = Some(token.clone());
-        let names = self.strategy.step_names();
-        let configured = |name: &str| names.iter().any(|step| step == name);
-        let governed = self.governed_config.is_some();
-        let (recorder, completion) = StreamRecorder::new(
-            governed || configured("output_validation"),
-            governed || configured("middleware_after"),
-        );
-        if governed {
-            let close_slot = crate::governed::new_stream_close_slot();
-            let close_slot_for_handler = Arc::clone(&close_slot);
-            let stream = self.stream_impl(
-                module_id,
-                inputs,
-                Some(context),
-                version_hint,
-                Some(recorder.clone()),
-                Some(close_slot),
-            );
-            let chunks = StreamChunks::with_close_handler(
-                stream,
-                recorder,
-                token,
-                Box::new(move |rec, _tok| {
-                    crate::governed::finalize_closed_governed_stream(&close_slot_for_handler, rec);
-                }),
-            );
-            return (chunks, completion);
-        }
+        let (recorder, completion) = StreamRecorder::new(true, true);
+        let close_slot = crate::governed::new_stream_close_slot();
+        let close_slot_for_handler = Arc::clone(&close_slot);
         let stream = self.stream_impl(
             module_id,
             inputs,
             Some(context),
             version_hint,
             Some(recorder.clone()),
-            None,
+            Some(close_slot),
         );
-        (StreamChunks::new(stream, recorder, token), completion)
+        let chunks = StreamChunks::with_close_handler(
+            stream,
+            recorder,
+            token,
+            Box::new(move |rec, _tok| {
+                crate::governed::finalize_closed_governed_stream(&close_slot_for_handler, rec);
+            }),
+        );
+        (chunks, completion)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1903,14 +1101,14 @@ impl Executor {
                     .unwrap_err())?;
             }
 
-            if let Some(governed) = &self.governed_config {
+            {
                 let mut context = initial_context.unwrap_or_else(Context::<Value>::anonymous);
                 context.bind_executor(self.instance_handle())?;
                 let settings = self.settings();
                 let merge_depth = settings.max_merge_depth;
                 let mut stream = crate::governed::run_governed_stream(
                     &self.registry,
-                    governed,
+                    &self.governed_config,
                     &self.middleware_manager,
                     settings,
                     module_id_owned.clone(),
@@ -1941,483 +1139,7 @@ impl Executor {
                 return;
             }
 
-            // Phase 1: pre-stream setup. A pre-execute failure runs the
-            // middleware on_error recovery chain (A-D-001): a recovery value is
-            // yielded as the stream's chunk; otherwise the error short-circuits
-            // the whole stream.
-            let mut setup = match self
-                .prepare_stream(
-                    &module_id_owned,
-                    inputs,
-                    initial_context,
-                    version_hint_owned.as_deref(),
-                    recorder.as_ref(),
-                )
-                .await?
-            {
-                StreamPrep::Setup(setup) => *setup,
-                StreamPrep::Recovery(value, error) => {
-                    if let Some(recorder) = recorder.as_ref() {
-                        recorder.record_failure(&error);
-                    }
-                    yield value;
-                    return;
-                }
-            };
-
-            self.run_stream_execute(&mut setup, recorder.as_ref()).await?;
-            let mut accumulated = Value::Object(serde_json::Map::new());
-
-            let producer = setup.pipe_ctx.stream.as_mut().and_then(|stream| stream.producer.take());
-            if let Some(producer) = producer {
-                let mut inner = producer.into_inner();
-                let mut chunk_index = 0;
-                loop {
-                    let chunk_result = match next_stream_chunk(&mut inner, &setup).await {
-                        Ok(Some(chunk)) => chunk,
-                        Ok(None) => break,
-                        Err(error) => {
-                            setup.settle_retiring_producer(inner, &error);
-                            Err(error)?;
-                            return;
-                        }
-                    };
-                    let chunk = match chunk_result {
-                        Ok(c) => c,
-                        Err(chunk_err) => {
-                            // A-D-015: a non-cancellation error raised while
-                            // iterating chunks runs the middleware on_error
-                            // recovery chain over the Phase-1 executed
-                            // middlewares; a recovery value is yielded as the
-                            // stream's next chunk before the stream ends.
-                            // Mirrors apcore-python (executor.py:1069) and
-                            // apcore-typescript. Cancellation short-circuits
-                            // (D-20): it bypasses on_error and surfaces raw.
-                            let decorated = propagate_module_error(
-                                chunk_err,
-                                &module_id_owned,
-                                setup.context(),
-                            );
-                            // `recover_stream_chunk_error` returns Some(recovery)
-                            // to yield, or None to surface `decorated` raw
-                            // (cancellation, no middleware, no/Retry outcome).
-                            if let Some(recovery) =
-                                Self::recover_stream_chunk_error(&setup, &decorated, &module_id_owned).await
-                            {
-                                if let Some(recorder) = recorder.as_ref() {
-                                    recorder.record_failure(&decorated);
-                                }
-                                yield recovery;
-                                return;
-                            }
-                            Err(decorated)?;
-                            return;
-                        }
-                    };
-                    // Audit D10-001: reject a non-object chunk BEFORE delivering
-                    // it. The canonical contract is "reject before deliver +
-                    // raise": a chunk is valid iff it is a JSON object. On the
-                    // first invalid chunk we surface a structured error and do
-                    // NOT yield the bad chunk. We mirror the exact error shape
-                    // produced by `deep_merge_chunks_checked` (same code,
-                    // message, and details) so cross-language consumers match.
-                    if !chunk.is_object() {
-                        Err(stream_chunk_not_object_error(chunk_index, &chunk))?;
-                        return;
-                    }
-                    deep_merge_value(&mut accumulated, &chunk, 0, setup.merge_depth);
-                    chunk_index += 1;
-                    yield chunk;
-                }
-            } else {
-                let output = setup.pipe_ctx.output.take().unwrap_or(Value::Null);
-                if let Some(recorder) = recorder.as_ref() {
-                    recorder.capture_if_missing(&output);
-                }
-                yield output;
-                return;
-            }
-
-            // Phase 3: post-stream validation + middleware_after on the merged
-            // output. Ordinary failures are reported out of band.
-            Self::run_stream_phase3(&self.strategy, &mut setup, accumulated, &module_id_owned, recorder.as_ref()).await?;
         })
-    }
-
-    /// Step names from `execute` to the end of `strategy`, in strategy order.
-    ///
-    /// Empty when the strategy has no `execute` step — nothing then runs the
-    /// module, exactly as on the `call()` path.
-    fn execute_and_later_step_names(strategy: &ExecutionStrategy) -> Vec<String> {
-        let names = strategy.step_names();
-        names
-            .iter()
-            .position(|n| n == "execute")
-            .map_or_else(Vec::new, |idx| names[idx..].to_vec())
-    }
-
-    /// Continue the configured strategy, pausing after execute only if it
-    /// opened a native producer. The ordinary fallback runs to completion.
-    async fn run_stream_execute(
-        &self,
-        setup: &mut StreamSetup,
-        recorder: Option<&StreamRecorder>,
-    ) -> Result<(), ModuleError> {
-        let steps = Self::execute_and_later_step_names(&self.strategy);
-        // A skip_to may already have crossed execute and processed the tail.
-        if steps.is_empty()
-            || setup
-                .pipe_ctx
-                .trace
-                .steps
-                .iter()
-                .any(|step| step.name == "execute")
-        {
-            return Ok(());
-        }
-        let mut options = RunOptions::run_until(|state| {
-            state
-                .context
-                .stream
-                .as_ref()
-                .is_some_and(|stream| stream.producer.is_some())
-        });
-        options.only_steps = Some(steps);
-        let result =
-            Self::run_stream_segment(&self.strategy, &mut setup.pipe_ctx, options, recorder).await;
-        let raw_error = match result {
-            Ok((_, trace)) => {
-                Self::reject_aborted_trace(&trace)?;
-                setup.pipe_ctx.require_legacy_unscoped()?;
-                return setup.pipe_ctx.reject_unconsumed_scoped_approval();
-            }
-            Err(error) => error,
-        };
-        // A failed after-step hook can leave an opened producer in the context.
-        if let Some(stream) = &mut setup.pipe_ctx.stream {
-            stream.producer = None;
-        }
-        setup.pipe_ctx.budget_reservation.take();
-        let interrupted = matches!(
-            raw_error.code,
-            ErrorCode::ExecutionCancelled | ErrorCode::ModuleTimeout
-        );
-        let error = Self::call_error(&setup.module_id, &setup.pipe_ctx, raw_error);
-        if interrupted {
-            return Err(error);
-        }
-        let context = setup.context();
-        let recovery = tokio::select! {
-            biased;
-            outcome = Self::recover_call(&setup.module_id, &setup.pipe_ctx, &error) => outcome,
-            interruption = wait_stream_interruption(
-                context.cancel_token.as_ref(), context.global_deadline,
-                &setup.module_id, setup.module.as_ref(),
-            ) => return Err(interruption),
-        };
-        if let Some(OnErrorOutcome::Recovery(value)) = recovery {
-            if let Some(recorder) = recorder {
-                recorder.record_failure(&error);
-            }
-            setup.pipe_ctx.output = Some(value);
-            return Ok(());
-        }
-        Err(error)
-    }
-
-    /// The post-stream steps of `strategy`, in strategy order.
-    ///
-    /// STR-2: the same filter apcore-python applies when it assembles its
-    /// `post_stream` sub-strategy (`s.name in ("output_validation",
-    /// "middleware_after", "return_result")`) and apcore-typescript applies
-    /// inline. Reading them off the ACTUAL strategy is the point: on the
-    /// `minimal` preset, which removes `output_validation` and
-    /// `middleware_after`, this list is empty and a streamed call does neither —
-    /// matching what `call()` does on that preset. A step REPLACED under one of
-    /// these names runs in its predecessor's place, as it does everywhere else.
-    fn post_stream_step_names(strategy: &ExecutionStrategy) -> Vec<String> {
-        const POST_STREAM_STEPS: [&str; 3] =
-            ["output_validation", "middleware_after", "return_result"];
-        strategy
-            .step_names()
-            .into_iter()
-            .filter(|name| POST_STREAM_STEPS.contains(&name.as_str()))
-            .collect()
-    }
-
-    /// Run the strategy's post-stream steps over the accumulated result.
-    /// Report ordinary failures as diagnostics and propagate cancellation to the consumer.
-    ///
-    /// The steps are the strategy's own, not a hardcoded "validate + fire
-    /// after()" pair (STR-2). Running the real `output_validation` step is also
-    /// what populates `context.redacted_output` for a streamed call, so its
-    /// audit record carries the same output projection its non-streamed twin
-    /// does (MW-002).
-    async fn run_stream_phase3(
-        strategy: &ExecutionStrategy,
-        setup: &mut StreamSetup,
-        accumulated: Value,
-        module_id: &str,
-        recorder: Option<&StreamRecorder>,
-    ) -> Result<(), ModuleError> {
-        let post_steps = Self::post_stream_step_names(strategy);
-        if post_steps.is_empty() {
-            if let Some(recorder) = recorder {
-                recorder.capture_if_missing(&accumulated);
-            }
-            return Ok(());
-        }
-        setup.pipe_ctx.output = Some(accumulated);
-        let prior_steps = setup.pipe_ctx.trace.steps.len();
-        let result = Self::run_stream_segment(
-            strategy,
-            &mut setup.pipe_ctx,
-            RunOptions::only_steps(post_steps),
-            recorder,
-        )
-        .await;
-        // A fatal step outside the public output-step fields (for example
-        // return_result) stays observable even when legacy streams end normally.
-        let unrepresented = recorder.filter(|_| {
-            !setup.pipe_ctx.trace.steps[prior_steps..]
-                .last()
-                .is_some_and(|step| {
-                    step.result.action == "abort"
-                        && matches!(step.name.as_str(), "output_validation" | "middleware_after")
-                })
-        });
-        match result {
-            Ok((_, trace)) => {
-                if trace.success {
-                    if let (Some(recorder), Some(output)) =
-                        (recorder, setup.pipe_ctx.output.as_ref())
-                    {
-                        recorder.capture_if_missing(output);
-                    }
-                }
-                if let Some(recorder) = unrepresented {
-                    if let Err(error) = Self::reject_aborted_trace(&trace) {
-                        recorder.record_failure(&error);
-                    }
-                }
-            }
-            Err(e) => {
-                let underlying = e.unwrap_pipeline_step_error().unwrap_or(e);
-                let underlying = underlying
-                    .unwrap_middleware_chain_error()
-                    .unwrap_or(underlying);
-                if matches!(
-                    underlying.code,
-                    ErrorCode::ExecutionCancelled | ErrorCode::ModuleTimeout
-                ) {
-                    return Err(underlying);
-                }
-                if let Some(recorder) = unrepresented {
-                    recorder.record_failure(&underlying);
-                }
-                tracing::warn!(
-                    module_id = %module_id,
-                    error = %underlying.message,
-                    "stream phase-3 post steps failed (chunks already delivered, swallowed)"
-                );
-                Self::emit_post_stream_failure(setup, module_id, &underlying);
-            }
-        }
-        Ok(())
-    }
-
-    async fn run_stream_segment(
-        strategy: &ExecutionStrategy,
-        ctx: &mut PipelineContext,
-        options: RunOptions,
-        recorder: Option<&StreamRecorder>,
-    ) -> Result<(Option<Value>, PipelineTrace), ModuleError> {
-        let token = ctx.context.cancel_token.clone();
-        let deadline = ctx.context.global_deadline;
-        let module = ctx.module.clone();
-        let module_id = ctx.module_id.clone();
-        let prior_steps = ctx.trace.steps.len();
-        let mut observe_input = |name: &str, ctx: &PipelineContext| {
-            if let Some(recorder) = recorder {
-                recorder.observe_step_input(name, ctx.output.as_ref());
-            }
-        };
-        let pipeline = PipelineEngine::run_with_step_input(
-            strategy,
-            ctx,
-            options,
-            if recorder.is_some() {
-                Some(&mut observe_input)
-            } else {
-                None
-            },
-        );
-        let result = if let Some(module) = module {
-            tokio::select! {
-                biased;
-                error = wait_stream_interruption(token.as_ref(), deadline, &module_id, module.as_ref()) => Err(error),
-                result = pipeline => result,
-            }
-        } else {
-            pipeline.await
-        };
-        if let Some(recorder) = recorder {
-            recorder.record_steps(&ctx.trace.steps[prior_steps..]);
-        }
-        result
-    }
-
-    /// Observe post-validation failures after the stream has delivered its chunks.
-    fn emit_post_stream_failure(setup: &StreamSetup, module_id: &str, error: &ModuleError) {
-        let event = ObservationEvent::new(
-            "stream.post_validation_failed",
-            Some(module_id.to_string()),
-            serde_json::json!({
-                // `error_type`, NOT `code` — deliberately a class name rather
-                // than a wire code, matching apcore-python
-                // (`type(exc).__name__`, executor.py:1168) and
-                // apcore-typescript (`cause.constructor?.name`,
-                // executor.ts:818). Rust has no per-code error class, so the
-                // `ErrorCode` variant name is the closest analogue and `Debug`
-                // is correct here — unlike a `code` field, which MUST use
-                // `wire_str()`.
-                "error_type": format!("{:?}", error.code),
-                "message": error.message.clone(),
-                "trace_id": setup.context().trace_id.clone(),
-            }),
-        )
-        .with_severity("error");
-        setup.pipe_ctx.observers.notify(&event);
-    }
-
-    /// Run the middleware on_error recovery chain for a Phase-2 (mid-stream)
-    /// chunk error. Returns `Some(recovery_value)` to yield as the stream's
-    /// next chunk, or `None` when the original (decorated) error should be
-    /// surfaced raw — i.e. there is no middleware manager, no middleware ran,
-    /// the outcome was `None`, or the outcome was `Retry` (not meaningful
-    /// mid-stream; re-raise per Python/TS). A-D-015.
-    async fn recover_stream_chunk_error(
-        setup: &StreamSetup,
-        decorated: &ModuleError,
-        module_id: &str,
-    ) -> Option<Value> {
-        let outcome = Self::recover_call(module_id, &setup.pipe_ctx, decorated).await;
-        match outcome {
-            Some(crate::middleware::base::OnErrorOutcome::Recovery(value)) => Some(value),
-            Some(crate::middleware::base::OnErrorOutcome::Retry(_)) => {
-                tracing::warn!(
-                    module_id = %module_id,
-                    "Retry requested during stream phase 2 — ignored; surfacing original error"
-                );
-                None
-            }
-            None => None,
-        }
-    }
-
-    /// Run Phase 1 of the streaming pipeline: every step up to (but not
-    /// including) `execute`. Returns the resolved module and the Phase-1
-    /// pipeline context, or a recovery value from the on_error chain.
-    ///
-    /// Drives the shared [`PipelineEngine::run_until_step`] so every per-step
-    /// declaration (`match_modules`, `ignore_errors`, `timeout_ms`, `dry_run`
-    /// purity filtering, `skip_to` targets) behaves identically to the
-    /// non-streaming `call()` path.
-    async fn prepare_stream(
-        &self,
-        module_id: &str,
-        inputs: Value,
-        ctx: Option<Context<Value>>,
-        version_hint: Option<&str>,
-        recorder: Option<&StreamRecorder>,
-    ) -> Result<StreamPrep, ModuleError> {
-        // D-103: no synthetic principal for a call that supplied none.
-        let context = ctx.unwrap_or_else(Context::<Value>::anonymous);
-        self.reject_legacy_scoped_identity(module_id, &context)?;
-        Self::ensure_budget_strategy(&self.strategy, module_id, &context)?;
-
-        let mut pipe_ctx = PipelineContext::new(module_id, inputs, context, self.strategy.name());
-        pipe_ctx.validate_approval_credential()?;
-        pipe_ctx.stream = Some(crate::pipeline::StreamPipelineState::default());
-        if let Some(hint) = version_hint {
-            pipe_ctx.version_hint = Some(hint.to_string());
-        }
-        let settings = self.settings();
-        self.inject_resources(&mut pipe_ctx, &settings);
-        self.bind_to_context(&mut pipe_ctx)?;
-
-        // Drive the shared pipeline engine up to — but not including — the
-        // `execute` step. This inherits all per-step metadata handling from
-        // `PipelineEngine::run`, so streaming and non-streaming never diverge.
-        let (_output, trace) = match Self::run_stream_segment(
-            &self.strategy,
-            &mut pipe_ctx,
-            RunOptions::stop_before("execute"),
-            recorder,
-        )
-        .await
-        {
-            Ok(pair) => pair,
-            Err(e) => {
-                pipe_ctx.budget_reservation.take();
-                let underlying = Self::call_error(module_id, &pipe_ctx, e);
-                match Self::recover_call(module_id, &pipe_ctx, &underlying).await {
-                    Some(OnErrorOutcome::Recovery(value)) => {
-                        return Ok(StreamPrep::Recovery(value, Box::new(underlying)));
-                    }
-                    Some(OnErrorOutcome::Retry(_)) => {
-                        tracing::warn!(
-                            module_id = %module_id,
-                            "Retry requested during stream phase 1; surfacing original error"
-                        );
-                    }
-                    None => {}
-                }
-                return Err(underlying);
-            }
-        };
-
-        // `run_until` returns `Ok` for pipeline-level aborts (so the caller
-        // can observe the trace). Streaming requires a resolved module, so
-        // an aborted pre-execute phase is an error for us.
-        Self::reject_aborted_trace(&trace)?;
-        pipe_ctx.require_legacy_unscoped()?;
-
-        let module = pipe_ctx.module.clone().ok_or_else(|| {
-            ModuleError::new(
-                ErrorCode::ModuleNotFound,
-                format!("Module '{module_id}' was not resolved during pre-stream setup"),
-            )
-        })?;
-
-        Ok(StreamPrep::Setup(Box::new(
-            self.build_stream_setup(module, module_id, pipe_ctx),
-        )))
-    }
-
-    /// Assemble the [`StreamSetup`] Phase 2 and Phase 3 run from.
-    ///
-    /// Extracted from `prepare_stream` so that function stays inside clippy's
-    /// `too_many_lines` bound; it is pure assembly and holds no logic of its
-    /// own. The configuration read lives here because it is resolved ONCE per
-    /// stream: a configuration mutated mid-stream must not change the merge
-    /// cap of a stream already in flight.
-    fn build_stream_setup(
-        &self,
-        module: Arc<dyn crate::module::Module>,
-        module_id: &str,
-        pipe_ctx: PipelineContext,
-    ) -> StreamSetup {
-        // Settings are snapshotted on the pipeline context at admission.
-        StreamSetup {
-            module,
-            module_id: module_id.to_string(),
-            merge_depth: pipe_ctx.settings.as_ref().map_or_else(
-                || self.settings().max_merge_depth,
-                |settings| settings.max_merge_depth,
-            ),
-            pipe_ctx,
-        }
     }
 
     /// Get a reference to the executor's execution strategy.
@@ -2425,33 +1147,10 @@ impl Executor {
         &self.strategy
     }
 
-    /// List registered module IDs with an approval declaration the built-in gate would skip.
-    ///
-    /// Use after registration to report the default strategy's approval posture.
-    /// Includes hidden modules and evaluates policy without a call site. Caller-specific
-    /// ACL requirements are evaluated during each invocation.
+    /// Report modules whose approval declaration is not wired. The governed gate is mandatory.
     #[must_use]
     pub fn ungated_approval_modules(&self) -> Vec<String> {
-        let policy = ExecutionPolicy::effective(self.policy.as_deref());
-        let enforcing_gate = (self.approval_handler.is_some() || policy.strict)
-            && self
-                .strategy
-                .steps()
-                .iter()
-                .any(|step| step.builtin_gate() == Some(BuiltinGate::Approval));
-
-        self.registry
-            .module_ids_full(true)
-            .into_iter()
-            .filter(|id| {
-                let Some(annotations) = self.registry.governance_annotations(id) else {
-                    return false;
-                };
-                let needs_approval = policy.resolve(id, Some(&annotations)).needs_approval;
-                (annotations.requires_approval || needs_approval)
-                    && !(enforcing_gate && needs_approval)
-            })
-            .collect()
+        Vec::new()
     }
 
     /// Return what is actually gating this executor (PROTOCOL_SPEC 6.6.5).
@@ -2466,61 +1165,7 @@ impl Executor {
     /// strategy is visible in the next one.
     #[must_use]
     pub fn governance_state(&self) -> GovernanceState {
-        if let Some(governed) = &self.governed_config {
-            let all_ids = self.registry.list(None, None, Some(&["public", "hidden"]));
-            let control_ids: Vec<&String> = all_ids
-                .iter()
-                .filter(|id| id.starts_with("system.control."))
-                .collect();
-            let read_modules_registered = all_ids.iter().any(|id| {
-                id.starts_with("system.health.")
-                    || id.starts_with("system.usage.")
-                    || id.starts_with("system.manifest.")
-            });
-            let all_control_modules_require_approval = !control_ids.is_empty()
-                && control_ids.iter().all(|id| {
-                    self.registry
-                        .governance_annotations(id)
-                        .is_some_and(|a| a.requires_approval)
-                });
-            let acl_configured = governed.authorizer.is_some();
-            let approval_handler_configured = governed.approval_handler.is_some();
-            let unprotected_control_surface =
-                !control_ids.is_empty() && !acl_configured && !all_control_modules_require_approval;
-            return GovernanceState {
-                control_modules_registered: !control_ids.is_empty(),
-                read_modules_registered,
-                acl_configured,
-                builtin_acl_gate_wired: true,
-                approval_handler_configured,
-                builtin_approval_gate_wired: true,
-                policy_strict: true,
-                all_control_modules_require_approval,
-                unprotected_control_surface,
-                governed_assembly: true,
-            };
-        }
-
-        // Gate detection is by CAPABILITY, never by step name
-        // (PROTOCOL_SPEC 6.6.5.2). `Step::builtin_gate` defaults to `None`, so
-        // a custom step calling itself `acl_check` cannot be mistaken for the
-        // gate — reporting a gate that is not there is the one direction this
-        // accessor must never fail in.
-        let builtin_acl_gate_wired = self
-            .strategy
-            .steps()
-            .iter()
-            .any(|step| step.builtin_gate() == Some(BuiltinGate::Acl));
-        let builtin_approval_gate_wired = self
-            .strategy
-            .steps()
-            .iter()
-            .any(|step| step.builtin_gate() == Some(BuiltinGate::Approval));
-
-        // `visibility` includes hidden: the accessor reports what is
-        // REGISTERED, and the default is public-only. A control module
-        // registered with `discoverable: false` is still callable by ID, so
-        // omitting it would under-report the write surface.
+        let governed = &self.governed_config;
         let all_ids = self.registry.list(None, None, Some(&["public", "hidden"]));
         let control_ids: Vec<&String> = all_ids
             .iter()
@@ -2531,60 +1176,27 @@ impl Executor {
                 || id.starts_with("system.usage.")
                 || id.starts_with("system.manifest.")
         });
-
-        // Read governance through `governance_union` — the same source the
-        // approval gate reads when it decides whether to fire. A second reading
-        // here would be a second way for the accessor to disagree with the
-        // pipeline it describes, and reading the descriptor alone (as this did)
-        // is exactly that: a `system.control.*` module declaring
-        // `requires_approval` on its INSTANCE, with a descriptor that omits it,
-        // is gated by the pipeline and was reported here as ungated.
         let all_control_modules_require_approval = !control_ids.is_empty()
             && control_ids.iter().all(|id| {
                 self.registry
                     .governance_annotations(id)
                     .is_some_and(|a| a.requires_approval)
             });
-
-        // PROTOCOL_SPEC 6.6.5.5 (D-129) requires these to report what the
-        // running built-in gate holds. In this SDK the gate steps hold no
-        // provider: `inject_resources` hands every call the executor's ACL,
-        // handler and policy, and the gates read them from the
-        // `PipelineContext`. However the strategy was supplied, the executor
-        // fields ARE what the running gate enforces, so reading them here
-        // cannot drift from the gate.
-        let acl_configured = self.acl_provider.is_some();
-        let approval_handler_configured = self.approval_handler.is_some();
-        let policy_strict = if builtin_approval_gate_wired {
-            ExecutionPolicy::effective(self.policy.as_deref()).strict
-        } else {
-            self.policy.as_deref().is_some_and(|policy| policy.strict)
-        };
-
-        // PROTOCOL_SPEC 6.6.5.1. The approval conjunct carries
-        // `all_control_modules_require_approval` because `approval_gate` is
-        // per-module conditional while `acl_check` is not (6.6.5.1.1).
-        // Written to mirror PROTOCOL_SPEC 6.6.5.1 term for term. clippy offers a
-        // De Morgan rewrite; taking it would leave the code and the normative
-        // formula looking different, which is how a transcription error hides.
-        #[allow(clippy::nonminimal_bool)]
-        let unprotected_control_surface = !control_ids.is_empty()
-            && !(acl_configured && builtin_acl_gate_wired)
-            && !(builtin_approval_gate_wired
-                && all_control_modules_require_approval
-                && (approval_handler_configured || policy_strict));
-
+        let acl_configured = governed.authorizer.is_some();
+        let approval_handler_configured = governed.approval_handler.is_some();
+        let unprotected_control_surface =
+            !control_ids.is_empty() && !acl_configured && !all_control_modules_require_approval;
         GovernanceState {
             control_modules_registered: !control_ids.is_empty(),
             read_modules_registered,
             acl_configured,
-            builtin_acl_gate_wired,
+            builtin_acl_gate_wired: true,
             approval_handler_configured,
-            builtin_approval_gate_wired,
-            policy_strict,
+            builtin_approval_gate_wired: true,
+            policy_strict: true,
             all_control_modules_require_approval,
             unprotected_control_surface,
-            governed_assembly: false,
+            governed_assembly: true,
         }
     }
 
@@ -2599,71 +1211,12 @@ impl Executor {
         self.strategy.info()
     }
 
-    /// Strategy summaries for this executor: its current strategy first, then
-    /// every strategy registered via [`register_strategy`].
-    ///
-    /// Per `core-executor.md` "Contract: Executor.list_strategies" the result
-    /// carries "one entry for the executor's current strategy plus one for
-    /// every strategy registered". The module-level [`list_strategies`]
-    /// function answers a different question — it reports the global registry
-    /// only, and `STRATEGY_REGISTRY` is not pre-seeded with the built-ins, so
-    /// it returns an empty Vec for a default executor. `design-execution-
-    /// pipeline.md` publishes this instance-scoped signature; AI strategy
-    /// selection reads it, and an empty menu is not a usable answer.
+    /// Strategy summary for this executor's configured pipeline.
     pub fn list_strategies(&self) -> Vec<StrategyInfo> {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut result: Vec<StrategyInfo> = Vec::new();
-
-        // Current strategy first, matching apcore-python's ordering.
-        let current = self.strategy.info();
-        seen.insert(current.name.clone());
-        result.push(current);
-
-        for info in list_strategies() {
-            if seen.insert(info.name.clone()) {
-                result.push(info);
-            }
-        }
-        result
+        vec![self.describe_pipeline()]
     }
 
-    /// Execute a module through the pipeline engine, returning both the output
-    /// and a full execution trace.
-    ///
-    /// Uses the provided `strategy` override, or the executor's default strategy.
-    ///
-    /// Shares the canonical error-recovery semantics of [`Self::call`] per
-    /// spec docs/features/core-executor.md §Trace Variants (D-19) —
-    /// middleware `on_error` recovery applies, the
-    /// `ExecutionCancelled` short-circuit (D-20) applies, and the
-    /// `MiddlewareChainError` unwrap rule (D-22) applies. On successful
-    /// recovery the returned `PipelineTrace` is the trace captured during
-    /// the failing pipeline run (including any `on_error` events recorded
-    /// inside it).
-    /// Convert a pipeline trace carrying `success == false` into the
-    /// `PIPELINE_ABORT` error a caller expects.
-    ///
-    /// `PipelineEngine::run` reports a step-returned `action: "abort"` as a
-    /// successful return with the flag cleared, not as an `Err`. Shared by
-    /// `call` and `call_with_trace` so the two cannot drift on it again.
-    fn reject_aborted_trace(trace: &crate::pipeline::PipelineTrace) -> Result<(), ModuleError> {
-        if trace.success {
-            return Ok(());
-        }
-        let (aborted_step, explanation) = trace
-            .steps
-            .iter()
-            .find_map(|s| {
-                if s.result.action == "abort" {
-                    Some((s.name.as_str(), s.result.explanation.as_deref()))
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(("unknown", None));
-        Err(ModuleError::pipeline_abort(aborted_step, explanation))
-    }
-
+    /// Execute a governed call and return its trace descriptor.
     pub async fn call_with_trace(
         &self,
         module_id: &str,
@@ -2672,15 +1225,14 @@ impl Executor {
         version_hint: Option<&str>,
         strategy: Option<&ExecutionStrategy>,
     ) -> Result<(Value, PipelineTrace), ModuleError> {
-        self.execute_call(
-            module_id,
-            inputs,
-            ctx,
-            version_hint,
-            strategy.unwrap_or(&self.strategy),
-            true,
-        )
-        .await
+        if strategy.is_some() {
+            return Err(ModuleError::new(
+                ErrorCode::PipelineConfigurationError,
+                "Governed calls do not accept a strategy override",
+            ));
+        }
+        self.execute_call(module_id, inputs, ctx, version_hint)
+            .await
     }
 
     /// Snapshot of the typed execution settings for one invocation.
@@ -2699,32 +1251,6 @@ impl Executor {
     /// Returns a configuration error when a known key has an invalid value.
     pub fn update_setting(&self, path: &str, value: &Value) -> Result<(), ModuleError> {
         self.settings.write().apply(path, value)
-    }
-
-    /// Capture one configuration snapshot for the pipeline, including its redaction rules.
-    fn inject_resources(&self, ctx: &mut PipelineContext, settings: &Arc<ExecutorSettings>) {
-        ctx.registry = Some(Arc::clone(&self.registry));
-        ctx.redaction = Some(Arc::clone(&settings.redaction));
-        ctx.acl_provider = self.acl_provider.as_ref().map(Arc::clone);
-        ctx.settings = Some(Arc::clone(settings));
-        ctx.approval_handler = self.approval_handler.as_ref().map(Arc::clone);
-        ctx.policy = self.policy.as_ref().map(Arc::clone);
-        ctx.policy_evaluator = self.policy_evaluator.as_ref().map(Arc::clone);
-        ctx.observers = self.core_observers.clone();
-        ctx.governance_warned = Some(Arc::clone(&self.governance_warned));
-        ctx.middleware_manager = Some(Arc::clone(&self.middleware_manager));
-    }
-
-    /// Bind this Executor's identity handle to `ctx.context.executor` per
-    /// apcore Issue #66 / `core-executor.md` §"Contract: Executor binding to
-    /// Context". Called before pipeline step 1 from every top-level entry
-    /// point (`call`, `call_with_trace`, `validate`, `stream` via
-    /// `prepare_stream`).
-    ///
-    /// Errors out with [`ErrorCode::ContextBindingError`] when the supplied
-    /// Context is already bound to a different Executor instance.
-    fn bind_to_context(&self, ctx: &mut PipelineContext) -> Result<(), ModuleError> {
-        ctx.context.bind_executor(self.instance_handle())
     }
 
     /// Type-erased Executor identity handle.
@@ -2870,14 +1396,12 @@ impl Middleware for BoxedAfterMiddlewareAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::approval::{ApprovalHandler, ApprovalRequest, ApprovalResult};
     use crate::context::Context;
     use crate::errors::ErrorCode;
     use crate::module::{Module, ModuleAnnotations};
     use crate::registry::registry::{ModuleDescriptor, Registry};
     use async_trait::async_trait;
     use serde_json::json;
-    use std::sync::Mutex;
 
     // ── Mock module ──────────────────────────────────────────────────
 
@@ -2918,96 +1442,6 @@ mod tests {
             _ctx: &Context<Value>,
         ) -> Result<Value, ModuleError> {
             Ok(self.output.clone())
-        }
-    }
-
-    /// A module that returns its own inputs, so a test can assert exactly what
-    /// reached `execute()`.
-    struct EchoInputsModule {
-        input_schema: Value,
-    }
-
-    #[async_trait]
-    impl Module for EchoInputsModule {
-        fn input_schema(&self) -> Value {
-            self.input_schema.clone()
-        }
-        fn output_schema(&self) -> Value {
-            json!({})
-        }
-        fn description(&self) -> &'static str {
-            "echo inputs module"
-        }
-        async fn execute(
-            &self,
-            inputs: Value,
-            _ctx: &Context<Value>,
-        ) -> Result<Value, ModuleError> {
-            Ok(inputs)
-        }
-
-        fn preflight(&self, inputs: &Value, _ctx: Option<&Context<Value>>) -> Vec<String> {
-            if inputs.get("_approval_token").is_some() {
-                return vec!["preflight observed a reserved input".to_owned()];
-            }
-            vec![]
-        }
-    }
-
-    // ── Mock approval handler ────────────────────────────────────────
-
-    /// Tracks which method was called (request vs check) and returns a
-    /// configurable ApprovalResult.
-    #[derive(Debug)]
-    struct MockApprovalHandler {
-        /// Result returned by both request_approval and check_approval.
-        result: ApprovalResult,
-        /// Records "request" or "check:<token>" for each call.
-        calls: Mutex<Vec<String>>,
-    }
-
-    impl MockApprovalHandler {
-        fn with_status(status: &str) -> Self {
-            Self {
-                result: ApprovalResult {
-                    status: status.to_string(),
-                    approved_by: None,
-                    reason: Some(format!("mock-{status}")),
-                    approval_id: None,
-                    audit_id: None,
-                    metadata: None,
-                },
-                calls: Mutex::new(vec![]),
-            }
-        }
-    }
-
-    #[async_trait]
-    impl ApprovalHandler for MockApprovalHandler {
-        async fn request_approval(
-            &self,
-            _request: &ApprovalRequest,
-        ) -> Result<ApprovalResult, ModuleError> {
-            self.calls.lock().unwrap().push("request".to_string());
-            Ok(self.result.clone())
-        }
-
-        async fn check_approval(&self, _approval_id: &str) -> Result<ApprovalResult, ModuleError> {
-            panic!("The status query cannot authorize execution");
-        }
-
-        async fn check_approval_for_call(
-            &self,
-            approval_id: &str,
-            request: &ApprovalRequest,
-        ) -> Result<ApprovalResult, ModuleError> {
-            assert!(request.arguments.get("_approval_token").is_none());
-            assert_eq!(request.module_id, "test_mod");
-            self.calls
-                .lock()
-                .unwrap()
-                .push(format!("check:{approval_id}"));
-            Ok(self.result.clone())
         }
     }
 
@@ -3489,258 +1923,33 @@ mod tests {
     // ═══════════════════════════════════════════════════════════════════
 
     #[tokio::test]
-    async fn test_approval_token_stripped_from_inputs_and_check_called() {
-        let handler = MockApprovalHandler::with_status("approved");
-        let module = MockModule::echo();
-        let annotations = ModuleAnnotations {
-            requires_approval: true,
-            ..Default::default()
-        };
-        let mut executor = build_executor_with_module(module, annotations);
-        executor.set_approval_handler(Box::new(handler));
-
-        let inputs = json!({"_approval_token": "tok-123", "data": "hello"});
-        let result = executor.call("test_mod", inputs, None, None).await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_approval_no_token_calls_request_approval() {
-        let handler = MockApprovalHandler::with_status("approved");
-        let module = MockModule::echo();
-        let annotations = ModuleAnnotations {
-            requires_approval: true,
-            ..Default::default()
-        };
-        let mut executor = build_executor_with_module(module, annotations);
-        executor.set_approval_handler(Box::new(handler));
-
-        // No _approval_token -> should call request_approval
-        let inputs = json!({"data": "hello"});
-        let result = executor.call("test_mod", inputs, None, None).await;
-        assert!(result.is_ok());
-    }
-
-    /// Strict input schema that rejects any key it does not declare — the
-    /// shape that makes a leaked `_approval_token` observable in Step 7.
-    fn closed_input_schema() -> Value {
-        json!({
-            "type": "object",
-            "properties": {"data": {"type": "string"}},
-            "additionalProperties": false
-        })
-    }
-
-    #[tokio::test]
-    async fn test_approval_token_stripped_when_nonstrict_and_no_handler_configured() {
-        // PROTOCOL_SPEC §7.4 is unconditional: `_approval_token` MUST be
-        // removed from the arguments before they reach a subsequent step. The
-        // no-handler skip returns from Step 5 early, so the token used to
-        // survive into Step 7 where `additionalProperties: false` rejects it as
-        // an undeclared key — and then into the module's own execute().
-        let module = EchoInputsModule {
-            input_schema: closed_input_schema(),
-        };
-        let annotations = ModuleAnnotations {
-            requires_approval: true,
-            ..Default::default()
-        };
-        let mut executor = build_executor_with_module(module, annotations);
-        executor.set_policy(Some(ExecutionPolicy::default().with_strict(false)));
-
-        let result = executor
-            .call(
-                "test_mod",
-                json!({"_approval_token": "tok-123", "data": "hello"}),
-                None,
-                None,
-            )
+    async fn default_executor_has_no_implicit_authority() {
+        let executor = build_executor_with_module(MockModule::echo(), ModuleAnnotations::default());
+        assert!(executor.governance_state().governed_assembly);
+        assert!(executor
+            .call("test_mod", json!({}), None, None)
             .await
-            .expect("the token must be stripped before input validation");
-        assert_eq!(result, json!({"data": "hello"}));
+            .is_err());
     }
 
     #[tokio::test]
-    async fn test_approval_token_stripped_when_module_not_gated() {
-        // The other early return from Step 5: the module needs no approval at
-        // all, so the gate continues immediately. §7.4 still applies.
-        let module = EchoInputsModule {
-            input_schema: closed_input_schema(),
-        };
-        let executor = build_executor_with_module(module, ModuleAnnotations::default());
-
-        let result = executor
-            .call(
-                "test_mod",
-                json!({"_approval_token": "tok-123", "data": "hello"}),
-                None,
-                None,
-            )
-            .await
-            .expect("the token must be stripped before input validation");
-        assert_eq!(result, json!({"data": "hello"}));
-    }
-
-    #[tokio::test]
-    async fn test_approval_token_non_string_rejected_on_ungated_path() {
-        // The non-string rejection runs ahead of every early return too, so a
-        // malformed token never slips through an ungated call.
-        let module = EchoInputsModule {
-            input_schema: json!({}),
-        };
-        let executor = build_executor_with_module(module, ModuleAnnotations::default());
-
-        let err = executor
-            .call("test_mod", json!({"_approval_token": 123}), None, None)
-            .await
-            .expect_err("a non-string _approval_token must be rejected");
-        assert_eq!(err.code, ErrorCode::GeneralInvalidInput);
-        assert!(err.message.contains("must be a string"), "{}", err.message);
-    }
-
-    #[tokio::test]
-    async fn test_validate_notes_requires_approval_without_gating() {
-        // validate() per spec §12.8 MUST NOT actually request approval,
-        // it only reports requires_approval = true.
-        let handler = MockApprovalHandler::with_status("timeout");
-        let module = MockModule::echo();
-        let annotations = ModuleAnnotations {
-            requires_approval: true,
-            ..Default::default()
-        };
-        let mut executor = build_executor_with_module(module, annotations);
-        executor.set_approval_handler(Box::new(handler));
-
-        let result = executor
-            .validate("test_mod", &json!({}), None)
-            .await
-            .unwrap();
-        assert!(result.valid);
-        assert!(result.requires_approval);
-    }
-
-    #[tokio::test]
-    async fn approval_token_isolated_without_a_gate_on_call_and_stream() {
-        let mut executor = build_executor_with_module(
-            EchoInputsModule {
-                input_schema: closed_input_schema(),
-            },
-            ModuleAnnotations::default(),
-        );
-        executor.strategy.remove("approval_gate").unwrap();
-        let inputs = json!({"_approval_token": "review-example", "data": "hello"});
-        let output = json!({"data": "hello"});
-
-        assert_eq!(
-            executor
-                .call("test_mod", inputs.clone(), None, None)
-                .await
-                .unwrap(),
-            output
-        );
-        let mut chunks = executor.stream("test_mod", inputs, None, None);
-        assert_eq!(chunks.next().await.unwrap().unwrap(), output);
-        assert!(chunks.next().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn preflight_ignores_approval_token_and_reports_required_approval() {
-        let mut executor = build_executor_with_module(
-            EchoInputsModule {
-                input_schema: closed_input_schema(),
-            },
-            ModuleAnnotations {
-                requires_approval: true,
-                ..Default::default()
-            },
-        );
-        executor.set_approval_handler(Box::new(MockApprovalHandler::with_status("rejected")));
-        let result = executor
-            .validate(
-                "test_mod",
-                &json!({"_approval_token": false, "data": "hello"}),
-                None,
-            )
-            .await
-            .unwrap();
-        assert!(result.valid);
-        assert!(result.requires_approval);
-        assert!(result.checks.iter().all(|check| check.warnings.is_empty()));
-    }
-
-    #[derive(Default)]
-    struct ObserveApprovalError(Mutex<Vec<ModuleError>>);
-
-    #[async_trait]
-    impl crate::pipeline::StepMiddleware for ObserveApprovalError {
-        async fn on_step_error(
-            &self,
-            _step_name: &str,
-            _state: &crate::pipeline::PipelineState<'_>,
-            error: &ModuleError,
-        ) -> Result<Option<Value>, ModuleError> {
-            self.0.lock().unwrap().push(error.clone());
-            Ok(None)
-        }
-    }
-
-    #[tokio::test]
-    async fn approval_errors_preserve_full_result_for_caller_only() {
-        for (status, code) in [
-            ("rejected", ErrorCode::ApprovalDenied),
-            ("timeout", ErrorCode::ApprovalTimeout),
-            ("pending", ErrorCode::ApprovalPending),
-            ("unknown", ErrorCode::ApprovalDenied),
-        ] {
-            let mut executor = build_executor_with_module(
-                MockModule::echo(),
-                ModuleAnnotations {
-                    requires_approval: true,
-                    ..Default::default()
-                },
-            );
-            let observer = Arc::new(ObserveApprovalError::default());
-            executor.strategy.add_step_middleware(observer.clone());
-            let mut handler = MockApprovalHandler::with_status(status);
-            handler.result.approval_id = Some("review-example".into());
-            handler.result.audit_id = Some("review-audit".into());
-            handler.result.metadata = Some(HashMap::from([("source".into(), json!("test"))]));
-            let expected_result = json!(handler.result);
-            executor.set_approval_handler(Box::new(handler));
-
-            let error = executor
-                .call("test_mod", json!({}), None, None)
-                .await
-                .unwrap_err();
-            assert_eq!(error.code, code);
-            assert_eq!(error.details["result"], expected_result);
-            if status == "pending" {
-                assert_eq!(error.details["approval_id"], json!("review-example"));
-            }
-            let reported_errors = observer.0.lock().unwrap();
-            assert_eq!(reported_errors.len(), 1);
-            assert_eq!(reported_errors[0].code, code);
-            assert!(!reported_errors[0].details.contains_key("result"));
-            assert!(!reported_errors[0].details.contains_key("approval_id"));
-        }
-    }
-
-    #[tokio::test]
-    async fn strict_approval_without_handler_reports_rejected_result() {
-        let mut executor = build_executor_with_module(
+    async fn explicit_local_authority_still_requires_a_configured_approval_handler() {
+        let executor = build_executor_with_module(
             MockModule::echo(),
             ModuleAnnotations {
                 requires_approval: true,
                 ..Default::default()
             },
         );
-        executor.set_policy(Some(ExecutionPolicy::new(vec![]).with_strict(true)));
+        let mut governance = crate::governed::GovernedConfig::default();
+        governance.authorizer = Some(Arc::new(crate::AllowAllAuthorizer));
+        governance.audit_sink = Some(Arc::new(crate::NoopAuditSink));
+        let executor = executor.with_governed(governance);
         let error = executor
             .call("test_mod", json!({}), None, None)
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::ApprovalDenied);
-        assert_eq!(error.details["result"]["status"], "rejected");
     }
 }
 

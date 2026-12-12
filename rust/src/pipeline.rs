@@ -10,17 +10,17 @@ use crate::acl_provider::AclProvider;
 use crate::approval::ApprovalHandler;
 use crate::context::Context;
 use crate::errors::{ErrorCode, ModuleError};
-use crate::observer::ObserverRegistry;
 use crate::middleware::manager::MiddlewareManager;
 use crate::module::Module;
+use crate::observer::ObserverRegistry;
 use crate::policy::ExecutionPolicy;
 use crate::registry::registry::Registry;
 use crate::utils::helpers::match_pattern;
 use crate::utils::redaction::RedactionConfig;
 
 mod options;
+pub(crate) use options::wrap_step;
 pub use options::StepOverrides;
-pub(crate) use options::{builtin_budget_steps_apply, builtin_context_creation_applies, wrap_step};
 
 /// Predicate evaluated by [`PipelineEngine`] after each step completes.
 /// Returning `true` halts the pipeline; subsequent steps are not executed.
@@ -285,6 +285,7 @@ pub(crate) struct StreamPipelineState {
 /// - **Tier 1** (direct fields): pipeline-essential data written by built-in steps.
 /// - **Tier 2** (`context.data`): extension state written by middleware/custom steps
 ///   via `ContextKey`.
+#[allow(clippy::struct_excessive_bools)]
 pub struct PipelineContext {
     /// Module being invoked.
     pub module_id: String,
@@ -403,7 +404,11 @@ impl PipelineContext {
         let approval_credential = inputs
             .as_object_mut()
             .and_then(|object| object.remove(crate::policy::APPROVAL_TOKEN_KEY));
-        let started_scoped = context.identity.as_ref().and_then(crate::Identity::scopes).is_some();
+        let started_scoped = context
+            .identity
+            .as_ref()
+            .and_then(crate::Identity::scopes)
+            .is_some();
         let call_budget = context.runtime.budget.clone();
         Self {
             trace: PipelineTrace::new(module_id.clone(), strategy_name.clone()),
@@ -497,10 +502,6 @@ impl PipelineContext {
         })
     }
 
-    pub(crate) fn discard_approval_credential(&mut self) -> bool {
-        self.approval_credential.take().is_some()
-    }
-
     pub(crate) fn has_approval_credential(&self) -> bool {
         self.approval_credential.is_some()
     }
@@ -527,9 +528,17 @@ impl PipelineContext {
     }
 
     pub(crate) fn require_legacy_unscoped(&self) -> Result<(), ModuleError> {
-        let scoped = self.context.identity.as_ref().and_then(crate::Identity::scopes).is_some();
+        let scoped = self
+            .context
+            .identity
+            .as_ref()
+            .and_then(crate::Identity::scopes)
+            .is_some();
         if self.started_scoped || scoped {
-            return Err(ModuleError::acl_denied(self.context.caller_id.as_deref(), &self.module_id));
+            return Err(ModuleError::acl_denied(
+                self.context.caller_id.as_deref(),
+                &self.module_id,
+            ));
         }
         Ok(())
     }

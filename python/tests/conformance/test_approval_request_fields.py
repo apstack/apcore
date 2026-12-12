@@ -33,7 +33,9 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, ConfigDict
 
-from apcore.approval import ApprovalRequest, ApprovalResult, CallbackApprovalHandler
+from apcore.approval import ApprovalRequest, ApprovalResult, InMemoryGovernedApprovalHandler
+from apcore.audit import NoopAuditSink
+from apcore.authorizer import AllowAllAuthorizer
 from apcore.context import Context
 from apcore.executor import Executor
 from apcore.module import ModuleAnnotations
@@ -60,7 +62,7 @@ class _GatedModule:
     output_schema = _Permissive
     annotations = ModuleAnnotations(requires_approval=True)
     description = "gated target for the D-03 caller_id/action contract"
-    tags: list[str] = []
+    tags: list[str] = ["reports"]
 
     def execute(self, inputs: dict[str, Any], context: Context) -> dict[str, Any]:
         return {"status": "executed"}
@@ -93,16 +95,22 @@ def test_approval_request_fields(case: dict[str, Any]) -> None:
 
     captured: list[ApprovalRequest] = []
 
-    async def _record(request: ApprovalRequest) -> ApprovalResult:
-        captured.append(request)
-        return ApprovalResult(status="approved", approved_by="recorder")
+    class RecordingHandler(InMemoryGovernedApprovalHandler):
+        async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
+            captured.append(request)
+            return await super().request_approval(request)
 
     target_id = case["target_id"]
     caller_id = case["caller_id"]
 
     registry = Registry()
     registry.register(target_id, _GatedModule())
-    executor = Executor(registry=registry, approval_handler=CallbackApprovalHandler(_record))
+    executor = Executor(
+        registry=registry,
+        authorizer=AllowAllAuthorizer(),
+        audit_sink=NoopAuditSink(),
+        governed_approval_handler=RecordingHandler(),
+    )
 
     if caller_id is None:
         # Top-level: a fresh Context that never passed through child().
@@ -113,6 +121,9 @@ def test_approval_request_fields(case: dict[str, Any]) -> None:
 
     assert len(captured) == 1, f"[{FIXTURE} :: {case['id']}] the gate must reach the handler exactly once"
     request = captured[0]
+    assert request.description == _GatedModule.description
+    assert request.tags == ["reports"]
+    assert request.annotations.requires_approval is True
 
     assert (
         request.caller_id == case["expected_request_caller_id"]

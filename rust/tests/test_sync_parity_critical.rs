@@ -6,6 +6,7 @@
 
 #![allow(clippy::pedantic, clippy::all)]
 
+use crate::governed_client;
 
 use apcore::errors::ErrorCode;
 use apcore::schema::InMemoryRefResolver;
@@ -112,7 +113,7 @@ mod c3 {
         }
     }
 
-    async fn chain_under_preset(preset: &str) -> Vec<String> {
+    async fn governed_call_chain() -> Vec<String> {
         let registry = Registry::new();
         let seen = Arc::new(Mutex::new(Vec::new()));
         registry
@@ -124,12 +125,7 @@ mod c3 {
             )
             .unwrap();
 
-        let executor = apcore::executor::Executor::with_strategy_name(
-            Arc::new(registry),
-            apcore::executor::ExecutorSettings::default(),
-            preset,
-        )
-        .unwrap();
+        let executor = super::governed_client::governed_executor(registry);
 
         let identity = Identity::new("u1".into(), "user".into(), vec![], HashMap::new());
         let ctx: Context<serde_json::Value> = Context::new(identity);
@@ -141,21 +137,9 @@ mod c3 {
         out
     }
 
-    /// `call_chain_guard` is removable and IS removed by the `testing` and
-    /// `minimal` presets. Deriving the child context there meant `call_chain`
-    /// never grew under those presets, resetting depth limits, circular-call
-    /// detection and frequency throttling. apcore-python and apcore-typescript
-    /// derive it in the non-removable `context_creation` step.
     #[tokio::test]
-    async fn c3_call_chain_grows_under_every_preset() {
-        for preset in ["standard", "internal", "testing", "performance", "minimal"] {
-            let chain = chain_under_preset(preset).await;
-            assert_eq!(
-                chain,
-                vec!["executor.probe.chain".to_string()],
-                "preset '{preset}' must derive the child context (call_chain must contain the target)"
-            );
-        }
+    async fn c3_governed_call_derives_its_child_context() {
+        assert_eq!(governed_call_chain().await, ["executor.probe.chain"]);
     }
 }
 

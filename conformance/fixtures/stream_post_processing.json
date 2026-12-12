@@ -1,16 +1,16 @@
 {
   "profile": "core",
-  "description": "Cancellation from stream post-processing reaches the consumer after the last data chunk (D-20). Ordinary post-processing failures still end the iterator and emit a diagnostic.",
+  "description": "A stream's post-audit observer failure leaves the completed execution outcome intact. The completion reports the observer failure as ignored.",
   "test_cases": [
     {
-      "id": "after_middleware_cancellation_reaches_consumer",
+      "id": "after_observer_cancellation_preserves_completion",
       "input": { "chunks": [{"value": 1}], "after_error_code": "EXECUTION_CANCELLED" },
-      "expected": { "chunks": [{"value": 1}], "error_code": "EXECUTION_CANCELLED", "on_error_calls": 0, "post_failure_events": 0 }
+      "expected": { "chunks": [{"value": 1}], "error_code": null, "on_error_calls": 0, "middleware_after": { "status": "failed", "disposition": "ignored" } }
     },
     {
-      "id": "ordinary_after_middleware_failure_is_reported",
+      "id": "after_observer_error_preserves_completion",
       "input": { "chunks": [{"value": 1}], "after_error_code": "MODULE_EXECUTE_ERROR" },
-      "expected": { "chunks": [{"value": 1}], "error_code": null, "on_error_calls": 0, "post_failure_events": 1 }
+      "expected": { "chunks": [{"value": 1}], "error_code": null, "on_error_calls": 0, "middleware_after": { "status": "failed", "disposition": "ignored" } }
     }
   ]
 }

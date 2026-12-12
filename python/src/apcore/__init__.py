@@ -23,7 +23,6 @@ from apcore.approval import (
     CallbackApprovalHandler,
     GovernedApprovalHandler,
     InMemoryGovernedApprovalHandler,
-    ScopedApprovalHandler,
 )
 from apcore.artifacts import ArtifactContent, ArtifactRef, ArtifactStore, read_artifact
 from apcore.audit import (
@@ -526,7 +525,6 @@ __all__ = [
     "Registry",
     "SchemaExporter",
     "SchemaValidator",
-    "ScopedApprovalHandler",
     "ShutdownOptions",
     "StreamCompletion",
     "StreamExecution",

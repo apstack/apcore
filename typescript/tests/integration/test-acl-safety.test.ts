@@ -1,3 +1,5 @@
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../../src/audit.js';
 import { legacyExecutorSettings } from '../fixtures/node-host.js';
 import { describe, it, expect } from 'vitest';
 import { v4 as uuidv4 } from 'uuid';
@@ -42,7 +44,7 @@ describe('Safety Checks', () => {
     }));
 
     const config = new Config({ executor: { max_call_depth: 3 } });
-    const executor = new Executor({ registry, settings: legacyExecutorSettings(config) });
+    const executor = new Executor({ registry, settings: legacyExecutorSettings(config), authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     await expect(executor.call('mod.recursive', { depth: 10 })).rejects.toThrow(CallDepthExceededError);
   });
@@ -72,7 +74,7 @@ describe('Safety Checks', () => {
       description: 'Module B',
     }));
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     await expect(executor.call('mod.a', {})).rejects.toThrow(CircularCallError);
   });
@@ -95,7 +97,7 @@ describe('Safety Checks', () => {
     }));
 
     const config = new Config({ executor: { max_module_repeat: 2 } });
-    const executor = new Executor({ registry, settings: legacyExecutorSettings(config) });
+    const executor = new Executor({ registry, settings: legacyExecutorSettings(config), authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     await expect(executor.call('mod.freq', { count: 5 })).rejects.toThrow(CallFrequencyExceededError);
   });

@@ -3,7 +3,7 @@
 //! An [`ExecutionPolicy`] lets a platform operator override a module's
 //! governance annotations (`requires_approval`, `destructive`) at execution
 //! time, without touching the module's source or its registration. It attaches
-//! to the [`Executor`] and is consulted by the approval gate (pipeline step 5).
+//! to the governed [`Executor`] and is consulted during approval evaluation.
 //!
 //! This example shows the three controls, in the order an operator meets them:
 //!
@@ -13,8 +13,7 @@
 //! 2. `gate_destructive` — gate anything annotated `destructive: true`, even
 //!    when no rule names it. This closes the #76 footgun where a module is
 //!    `destructive: true` but `requires_approval: false`.
-//! 3. `strict` — fail CLOSED when approval is required but no
-//!    `ApprovalHandler` is configured, instead of warning and proceeding.
+//! 3. Fail-closed execution when approval is required and no handler is configured.
 //!
 //! Cross-language parity: apcore-python `examples/execution_policy.py` and
 //! apcore-typescript `examples/execution-policy.ts`.
@@ -24,13 +23,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use apcore::approval::{ApprovalHandler, ApprovalRequest, ApprovalResult};
+use apcore::approval::InMemoryGovernedApprovalHandler;
 use apcore::context::{Context, Identity};
 use apcore::errors::ModuleError;
 use apcore::executor::Executor;
 use apcore::module::{Module, ModuleAnnotations};
 use apcore::registry::registry::{ModuleDescriptor, Registry, DEFAULT_MODULE_VERSION};
-use apcore::{ExecutionPolicy, PolicyRule};
+use apcore::{AllowAllAuthorizer, ExecutionPolicy, GovernedConfig, NoopAuditSink, PolicyRule};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
@@ -75,36 +74,6 @@ fn descriptor(module_id: &str, requires_approval: bool, destructive: bool) -> Mo
         sunset_date: None,
         dependencies: vec![],
         enabled: true,
-    }
-}
-
-/// Approval handler that prints what the gate asked for, then approves.
-///
-/// The `ApprovalRequest` carries the *effective* annotations — i.e. after the
-/// policy has been applied — so the handler sees the platform's decision, not
-/// the module author's declaration.
-#[derive(Debug)]
-struct PrintingApprovalHandler;
-
-#[async_trait]
-impl ApprovalHandler for PrintingApprovalHandler {
-    async fn request_approval(
-        &self,
-        request: &ApprovalRequest,
-    ) -> Result<ApprovalResult, ModuleError> {
-        println!(
-            "    -> approval requested for '{}' (destructive={})",
-            request.module_id, request.annotations.destructive
-        );
-        let mut result = ApprovalResult::default();
-        result.status = "approved".to_string();
-        Ok(result)
-    }
-
-    async fn check_approval(&self, _request_id: &str) -> Result<ApprovalResult, ModuleError> {
-        let mut result = ApprovalResult::default();
-        result.status = "approved".to_string();
-        Ok(result)
     }
 }
 
@@ -155,9 +124,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Fail closed if approval is required and no handler is configured.
     .with_strict(true);
 
-    let mut executor = Executor::new_default(Arc::clone(&registry));
-    executor.set_policy(Some(policy));
-    executor.set_approval_handler(Box::new(PrintingApprovalHandler));
+    let mut governance = GovernedConfig::default();
+    governance.authorizer = Some(Arc::new(AllowAllAuthorizer));
+    governance.audit_sink = Some(Arc::new(NoopAuditSink));
+    governance.policy = Some(Arc::new(policy));
+    governance.approval_handler = Some(Arc::new(InMemoryGovernedApprovalHandler::new("approved")));
+    let executor = Executor::in_memory_governed(Arc::clone(&registry), governance.clone());
 
     let ctx = context();
     for module_id in [
@@ -172,17 +144,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("    result: {output}");
     }
 
-    // `strict = true` with NO approval handler fails closed rather than
-    // silently proceeding — a misconfigured governance control must never
-    // read as "allow".
-    let mut unguarded = Executor::new_default(Arc::clone(&registry));
-    unguarded.set_policy(Some(
-        ExecutionPolicy::new(vec![PolicyRule::new("executor.payments.*")?
-            .with_requires_approval(true)
-            .with_reason("PCI scope")])
-        .with_strict(true),
-    ));
-    println!("calling executor.payments.refund with strict policy and no approval handler");
+    governance.approval_handler = None;
+    let unguarded = Executor::in_memory_governed(registry, governance);
+    println!("calling executor.payments.refund without an approval handler");
     match unguarded
         .call("executor.payments.refund", json!({}), Some(&ctx), None)
         .await

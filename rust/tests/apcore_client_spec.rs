@@ -27,8 +27,7 @@
 //     missing module (parity with Python/TS).
 //   * start()/stop() do not exist on the Rust APCore — #[ignore] gaps.
 
-#[path = "legacy_client.rs"]
-mod legacy_client;
+use crate::governed_client;
 
 use std::sync::Arc;
 
@@ -122,14 +121,12 @@ impl Module for RaiserModule {
 
 /// Build a zero-config client with a single `math.add` module registered.
 fn client_with_module() -> APCore {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     client
         .register("math.add", Box::new(AddModule))
         .expect("register math.add");
     client
 }
-
-
 
 /// No-op class-based middleware with a configurable priority.
 #[derive(Debug)]
@@ -226,7 +223,7 @@ async fn call_error_module_not_found() {
 // clause: apcore_client.call.error.SCHEMA_VALIDATION_ERROR
 #[tokio::test]
 async fn call_error_schema_validation_error() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     client
         .register("math.strict", Box::new(AddModule))
         .expect("register math.strict");
@@ -245,7 +242,7 @@ async fn call_error_schema_validation_error() {
 // clause: apcore_client.call.error.handler_propagates
 #[tokio::test]
 async fn call_error_handler_propagates() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     client
         .register("util.raiser", Box::new(RaiserModule))
         .expect("register util.raiser");
@@ -316,7 +313,7 @@ async fn call_property_idempotent_false() {
             Ok(json!({"n": v}))
         }
     }
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     client
         .register(
             "util.counter",
@@ -350,14 +347,14 @@ async fn call_property_idempotent_false() {
 async fn start_error_config_invalid() {
     // The Rust APCore exposes no start() method (lifecycle is implicit at
     // construction). Recorded as a cross-language gap.
-    let _ = legacy_client::legacy_client();
+    let _ = governed_client::governed_client();
 }
 
 // clause: apcore_client.start.property.idempotent_false
 #[tokio::test]
 #[ignore = "apcore_client.start.property.idempotent_false: missing symbol APCore::start (contract gap)"]
 async fn start_property_idempotent_false() {
-    let _ = legacy_client::legacy_client();
+    let _ = governed_client::governed_client();
 }
 
 // ===========================================================================
@@ -368,7 +365,7 @@ async fn start_property_idempotent_false() {
 #[tokio::test]
 #[ignore = "apcore_client.stop.property.idempotent_true: missing symbol APCore::stop (contract gap)"]
 async fn stop_property_idempotent_true() {
-    let _ = legacy_client::legacy_client();
+    let _ = governed_client::governed_client();
 }
 
 // ===========================================================================
@@ -555,10 +552,21 @@ async fn validate_returns_preflight_result() {
         .validate("math.add", &inputs, None)
         .await
         .expect("validate succeeds");
-    // DIVERGENCE: Python's PreflightResult carries 7 checks; the Rust pipeline
-    // emits 8 preflight checks (extra step vs the Python clause). Assert the
-    // REAL Rust count, and the structural shape (valid/requires_approval/errors).
-    assert_eq!(result.checks.len(), 8);
+    let checks: Vec<_> = result
+        .checks
+        .iter()
+        .map(|check| check.check.as_str())
+        .collect();
+    assert_eq!(
+        checks,
+        [
+            "module_id",
+            "module_lookup",
+            "acl",
+            "schema",
+            "module_preflight"
+        ]
+    );
     let _: bool = result.requires_approval;
     let _: bool = result.valid;
     // errors() aggregates failing checks; an all-pass result has none.
@@ -656,7 +664,7 @@ async fn init_property_async_false() {
 async fn module_input_id_invalid_pattern() {
     // Rust has no decorator; register() is the registration surface. A
     // malformed id is rejected at registration.
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     let err = client
         .register("Bad ID With Spaces", Box::new(EchoModule))
         .expect_err("malformed id must be rejected");
@@ -673,7 +681,7 @@ async fn module_input_id_invalid_pattern() {
 // clause: apcore_client.module.error.duplicate
 #[tokio::test]
 async fn module_error_duplicate() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     client
         .register("dup.module", Box::new(EchoModule))
         .expect("first register succeeds");
@@ -697,7 +705,7 @@ async fn module_error_duplicate() {
 #[tokio::test]
 async fn module_returns_original_function() {
     // Rust register() returns Ok(()) and the module becomes callable.
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     client
         .register("math.ret", Box::new(AddModule))
         .expect("register math.ret");
@@ -712,7 +720,7 @@ async fn module_returns_original_function() {
 #[tokio::test]
 async fn module_property_idempotent_false() {
     // First registration succeeds; module count increments by exactly one.
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     let before = client.list_modules(None, None).len();
     client
         .register("once.module", Box::new(EchoModule))
@@ -728,7 +736,7 @@ async fn module_property_idempotent_false() {
 // clause: apcore_client.register.input.module_id.invalid_pattern
 #[tokio::test]
 async fn register_input_module_id_invalid_pattern() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     let err = client
         .register("Bad Id!!", Box::new(AddModule))
         .expect_err("malformed module_id must error");
@@ -746,7 +754,7 @@ async fn register_input_module_id_invalid_pattern() {
 #[tokio::test]
 async fn register_error_invalid_module_id() {
     // Registering twice under the same id errors on the second.
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     client
         .register("math.copy", Box::new(AddModule))
         .expect("first register succeeds");
@@ -770,7 +778,7 @@ async fn register_error_invalid_module_id() {
 #[tokio::test]
 async fn register_returns_none() {
     // register() returns Ok(()) (the unit type) and the module is present.
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     let ret = client.register("math.target", Box::new(AddModule));
     assert!(ret.is_ok(), "register returns Ok(())");
     assert!(client
@@ -781,7 +789,7 @@ async fn register_returns_none() {
 // clause: apcore_client.register.property.thread_safe
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn register_property_thread_safe() {
-    let client = Arc::new(legacy_client::legacy_client());
+    let client = Arc::new(governed_client::governed_client());
     let mut handles = Vec::new();
     for i in 0..10 {
         let c = Arc::clone(&client);
@@ -809,7 +817,7 @@ async fn register_property_thread_safe() {
 // clause: apcore_client.list_modules.returns.sorted
 #[tokio::test]
 async fn list_modules_returns_sorted() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     for mid in ["c.three", "a.one", "b.two"] {
         client
             .register(mid, Box::new(EchoModule))
@@ -827,7 +835,7 @@ async fn list_modules_returns_sorted() {
 // clause: apcore_client.list_modules.input.prefix
 #[tokio::test]
 async fn list_modules_input_prefix() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     for mid in ["math.add", "math.sub", "text.upper"] {
         client
             .register(mid, Box::new(EchoModule))
@@ -875,7 +883,7 @@ async fn list_modules_property_idempotent() {
 #[tokio::test]
 async fn describe_error_module_not_found() {
     use apcore::errors::ErrorCode;
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     let err = client
         .describe("not.registered")
         .expect_err("describe on a missing module must error");
@@ -922,7 +930,7 @@ async fn describe_property_idempotent() {
 async fn use_error_priority_exceeds_1000() {
     // Rust use_middleware() returns Err(ModuleError) for priority > 1000
     // (not a panic / ValueError).
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     let err = client
         .use_middleware(Box::new(NoopMiddleware {
             name: "too-high".to_string(),
@@ -936,7 +944,7 @@ async fn use_error_priority_exceeds_1000() {
 #[tokio::test]
 async fn use_returns_self() {
     // use_middleware() returns &Self so calls chain.
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     let chained = client
         .use_middleware(Box::new(NoopMiddleware {
             name: "a".to_string(),
@@ -955,7 +963,7 @@ async fn use_returns_self() {
 async fn use_property_idempotent_false() {
     // Adding two middlewares (Rust matches by name on removal) then removing
     // by name strips them; a never-added name returns false.
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     client
         .use_middleware(Box::new(NoopMiddleware {
             name: "dup-mw".to_string(),
@@ -1041,16 +1049,15 @@ impl Module for OrderedModule {
 // clause: apcore_client.use_before.returns.self
 #[tokio::test]
 async fn use_before_returns_self() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let ret = client.use_before(Box::new(OrderBefore { log }));
     assert!(ret.is_ok(), "use_before returns Ok(&Self) for chaining");
 }
 
-// clause: apcore_client.use_before.side_effect.1.before_execute
 #[tokio::test]
-async fn use_before_side_effect_1_before_execute() {
-    let client = legacy_client::legacy_client();
+async fn governed_entry_does_not_run_before_middleware() {
+    let client = governed_client::governed_client();
     let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
     client
         .register(
@@ -1069,42 +1076,7 @@ async fn use_before_side_effect_1_before_execute() {
         .call("ord.mod", json!({}), None, None)
         .await
         .expect("call");
-    assert_eq!(
-        *log.lock(),
-        vec!["before".to_string(), "execute".to_string()]
-    );
-}
-
-// clause: apcore_client.use_before.property.idempotent_false
-#[tokio::test]
-async fn use_before_property_idempotent_false() {
-    // Registering two before-middlewares fires both per execution.
-    let client = legacy_client::legacy_client();
-    let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    client
-        .register(
-            "ord.dup",
-            Box::new(OrderedModule {
-                log: Arc::clone(&log),
-            }),
-        )
-        .expect("register ord.dup");
-    client
-        .use_before(Box::new(OrderBefore {
-            log: Arc::clone(&log),
-        }))
-        .expect("register before 1");
-    client
-        .use_before(Box::new(OrderBefore {
-            log: Arc::clone(&log),
-        }))
-        .expect("register before 2");
-    client
-        .call("ord.dup", json!({}), None, None)
-        .await
-        .expect("call");
-    let befores = log.lock().iter().filter(|e| *e == "before").count();
-    assert_eq!(befores, 2, "two before-middlewares fire twice");
+    assert_eq!(*log.lock(), ["execute"]);
 }
 
 // ===========================================================================
@@ -1114,7 +1086,7 @@ async fn use_before_property_idempotent_false() {
 // clause: apcore_client.use_after.returns.self
 #[tokio::test]
 async fn use_after_returns_self() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let ret = client.use_after(Box::new(OrderAfter { log }));
     assert!(ret.is_ok(), "use_after returns Ok(&Self) for chaining");
@@ -1123,7 +1095,7 @@ async fn use_after_returns_self() {
 // clause: apcore_client.use_after.side_effect.1.after_execute
 #[tokio::test]
 async fn use_after_side_effect_1_after_execute() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
     client
         .register(
@@ -1151,7 +1123,7 @@ async fn use_after_side_effect_1_after_execute() {
 // clause: apcore_client.use_after.property.idempotent_false
 #[tokio::test]
 async fn use_after_property_idempotent_false() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
     client
         .register(
@@ -1186,7 +1158,7 @@ async fn use_after_property_idempotent_false() {
 // clause: apcore_client.remove.returns.true_when_present
 #[tokio::test]
 async fn remove_returns_true_when_present() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     let mw = NoopMiddleware {
         name: "removable".to_string(),
         priority: 0,
@@ -1203,7 +1175,7 @@ async fn remove_returns_true_when_present() {
 // clause: apcore_client.remove.returns.false_when_absent
 #[tokio::test]
 async fn remove_returns_false_when_absent() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     let mw = NoopMiddleware {
         name: "never-added".to_string(),
         priority: 0,
@@ -1217,7 +1189,7 @@ async fn remove_returns_false_when_absent() {
 // clause: apcore_client.remove.property.idempotent_true
 #[tokio::test]
 async fn remove_property_idempotent_true() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     let mw = NoopMiddleware {
         name: "idem".to_string(),
         priority: 0,

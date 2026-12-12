@@ -25,6 +25,7 @@ from apcore import (
     ModuleTimeoutError,
 )
 from apcore.audit import AuditAck, AuditRecord
+from apcore.clock import FakeClock
 from apcore.errors import AuditPostCommitError
 from apcore.middleware import Middleware
 from conformance.canonical_fixtures import load_fixture
@@ -296,6 +297,38 @@ async def test_stream_factory_cannot_hold_first_pull_past_global_deadline() -> N
         await execution.aclose()
         await asyncio.gather(pull, return_exceptions=True)
         await execution._wait_for_cleanup()
+    assert client.registry.active_leases(generation) == 0
+
+
+async def test_stream_suppresses_a_ready_chunk_at_the_deadline() -> None:
+    clock = FakeClock(100)
+    finalized = asyncio.Event()
+    audit = InMemoryAuditSink()
+
+    class ReadyStream(_NativeModule):
+        resources = {"timeout": 20}
+
+        async def stream(self, inputs, context):
+            try:
+                yield {"value": 1}
+                clock.advance(20)
+                yield {"value": 2}
+            finally:
+                finalized.set()
+
+    client = _client(audit=audit)
+    client.register("fixture.ready", ReadyStream({"validation": "pass"}))
+    generation = client.registry.current_generation_handle("fixture.ready")
+    execution = client.stream_with_completion("fixture.ready", context=Context.create(clock=clock))
+    assert await anext(execution.chunks) == {"value": 1}
+    with pytest.raises(ModuleTimeoutError):
+        await anext(execution.chunks)
+    completion = await execution.completion()
+    assert completion.reason == "timed_out"
+    assert completion.audit_status == "recorded"
+    assert [record.error_code for record in audit.records] == [None, "MODULE_TIMEOUT"]
+    await asyncio.wait_for(finalized.wait(), 1)
+    await execution._wait_for_cleanup()
     assert client.registry.active_leases(generation) == 0
 
 

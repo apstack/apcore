@@ -1,21 +1,14 @@
-"""Core reads a host-compiled pipeline only through an explicit strategy."""
+"""Standalone pipeline configuration cannot alter governed Core assembly."""
 
-from apcore.builtin_steps import BuiltinApprovalGate, build_standard_strategy
+import pytest
+
+from apcore.builtin_steps import build_standard_strategy
 from apcore.executor import Executor
-from apcore.policy import ExecutionPolicy
 from apcore.registry import Registry
 
 
-def test_an_explicit_strategy_keeps_the_governance_wiring() -> None:
+def test_a_host_pipeline_cannot_replace_the_governed_pipeline() -> None:
     registry = Registry()
     strategy = build_standard_strategy(registry=registry)
-    policy = ExecutionPolicy()
-
-    executor = Executor(
-        registry,
-        strategy=strategy,
-        policy=policy,
-    )
-
-    gate = next(step for step in executor.current_strategy.steps if isinstance(step, BuiltinApprovalGate))
-    assert gate._policy is policy
+    with pytest.raises(TypeError, match="strategy"):
+        Executor(registry, strategy=strategy)

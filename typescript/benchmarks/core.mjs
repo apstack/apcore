@@ -34,6 +34,7 @@ class ApprovalEchoModule extends EchoModule {
 
 class StreamEchoModule {
   [STREAMING_MARKER] = true;
+  produced = 0;
   description = 'benchmark stream echo';
   inputSchema = { type: 'object' };
   outputSchema = { type: 'object' };
@@ -43,6 +44,7 @@ class StreamEchoModule {
   }
   async *stream(_inputs, _context) {
     for (let index = 0; index < STREAM_CHUNKS; index++) {
+      this.produced++;
       yield { index };
     }
   }
@@ -121,26 +123,36 @@ async function runAuditFailure(executor, iterations, warmup) {
   return { ...stats(samples), error_codes: [...codes].sort() };
 }
 
-async function runStreamSlow(executor, iterations) {
+async function runStreamSlow(executor, module, iterations) {
   const consume = async () => {
     const started = performance.now();
+    const producedAtStart = module.produced;
     let chunks = 0;
+    let peak = 0;
     for await (const _chunk of executor.stream('bench.stream', {}, null)) {
-      await new Promise((resolve) => setTimeout(resolve, 1));
       chunks += 1;
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      peak = Math.max(peak, module.produced - producedAtStart - chunks);
     }
-    return performance.now() - started;
+    if (chunks !== STREAM_CHUNKS) throw new Error(`expected ${STREAM_CHUNKS} stream chunks, received ${chunks}`);
+    return [performance.now() - started, peak];
   };
   for (let i = 0; i < Math.min(10, iterations); i++) await consume();
   const samples = [];
+  let peak = 0;
   const wallStart = performance.now();
-  for (let i = 0; i < iterations; i++) samples.push((await consume()) * 1_000);
+  for (let i = 0; i < iterations; i++) {
+    const [elapsed, runPeak] = await consume();
+    samples.push(elapsed * 1_000);
+    peak = Math.max(peak, runPeak);
+  }
   const wallMs = performance.now() - wallStart;
   return {
     ...stats(samples),
     iterations,
     chunks_per_stream: STREAM_CHUNKS,
     chunks_per_second: (iterations * STREAM_CHUNKS) / (wallMs / 1_000),
+    peak_unconsumed_chunks: peak,
   };
 }
 
@@ -185,9 +197,9 @@ const warmup = Number(args[args.indexOf('--warmup') + 1]) || 2000;
 const registry = new Registry();
 registry.register('bench.echo', new EchoModule());
 registry.register('bench.approval', new ApprovalEchoModule());
-registry.register('bench.stream', new StreamEchoModule());
+const streamModule = new StreamEchoModule();
+registry.register('bench.stream', streamModule);
 
-const standard = new Executor({ registry });
 const governed = new Executor({
   registry,
   governed: true,
@@ -214,11 +226,10 @@ const result = {
   platform: process.platform,
   iterations,
   warmup,
-  standard: await run(standard, iterations, warmup),
   governed: await run(governed, iterations, warmup),
   approval: await runApproval(approval, iterations, warmup),
   audit_failure: await runAuditFailure(auditFailure, iterations, warmup),
   stream: await runStream(governed, iterations, warmup),
-  stream_slow: await runStreamSlow(governed, Math.min(200, Math.max(20, iterations))),
+  stream_slow: await runStreamSlow(governed, streamModule, Math.min(200, Math.max(20, iterations))),
 };
 console.log(JSON.stringify(result, null, 2));

@@ -1,4 +1,4 @@
-"""Small deterministic PDP fixture for tests of Core's legacy provider seam."""
+"""Small deterministic PDP fixture for Core tests."""
 
 from __future__ import annotations
 
@@ -7,7 +7,10 @@ from fnmatch import fnmatchcase
 from typing import Any
 
 from apcore.acl_provider import VisibilityDecision
+from apcore.authorizer import AccessDecision, AuthorizationRequest
+from apcore.authorizer import VisibilityDecision as GovernedVisibilityDecision
 from apcore.context import Context
+from apcore.registry.types import ModuleDescriptor
 
 
 @dataclass(frozen=True)
@@ -45,11 +48,17 @@ class MemoryAclProvider:
             if not any(fnmatchcase(target_id, pattern) for pattern in rule.targets):
                 continue
             conditions = rule.conditions or {}
-            if "identity_types" in conditions and (identity is None or identity.type not in conditions["identity_types"]):
+            if "identity_types" in conditions and (
+                identity is None or identity.type not in conditions["identity_types"]
+            ):
                 continue
-            if "roles" in conditions and (identity is None or not set(identity.roles).intersection(conditions["roles"])):
+            if "roles" in conditions and (
+                identity is None or not set(identity.roles).intersection(conditions["roles"])
+            ):
                 continue
-            if "max_call_depth" in conditions and (context is None or len(context.call_chain) > conditions["max_call_depth"]):
+            if "max_call_depth" in conditions and (
+                context is None or len(context.call_chain) > conditions["max_call_depth"]
+            ):
                 continue
             yield rule
 
@@ -71,3 +80,29 @@ class MemoryAclProvider:
                 continue
             return VisibilityDecision(rule.effect == "allow", rule.approval == "required", conditional)
         return VisibilityDecision(self.default_effect == "allow", approval_conditional=conditional)
+
+    async def authorize(self, request: AuthorizationRequest) -> AccessDecision:
+        if request.phase == "pre_execute":
+            decision = self.check_visibility(request.module_id, None, request.context)
+            match decision.access_hint:
+                case "conditional":
+                    return AccessDecision(verdict="allow_conditional")
+                case "requires_approval":
+                    return AccessDecision(verdict="require_approval")
+            return AccessDecision(verdict="allow" if decision.visible else "deny")
+        access = self.check_access(request.caller_id, request.module_id, request.context)
+        if access.access != "allow":
+            return AccessDecision(verdict="deny")
+        return AccessDecision(verdict="require_approval" if access.approval_required else "allow")
+
+    def check_visibility(
+        self, module_id: str, descriptor: ModuleDescriptor | None, context: Context
+    ) -> GovernedVisibilityDecision:
+        decision = self.evaluate_visibility(context.caller_id, module_id, context)
+        if not decision.visible:
+            return GovernedVisibilityDecision(False, "denied")
+        if decision.approval_conditional:
+            return GovernedVisibilityDecision(True, "conditional")
+        if decision.approval_required:
+            return GovernedVisibilityDecision(True, "requires_approval")
+        return GovernedVisibilityDecision(True, "allowed")

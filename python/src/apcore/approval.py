@@ -22,7 +22,6 @@ __all__ = [
     "ApprovalRequest",
     "ApprovalResult",
     "ApprovalHandler",
-    "ScopedApprovalHandler",
     "ApprovalBinding",
     "ApprovalVerification",
     "ApprovalConsumeResult",
@@ -119,21 +118,6 @@ class ApprovalHandler(Protocol):
 
         Default implementations SHOULD return rejected.
         """
-        ...
-
-
-@runtime_checkable
-class ScopedApprovalHandler(ApprovalHandler, Protocol):
-    """An approval handler that supports resuming a specific invocation.
-
-    Set ``supports_final_scope = True`` when issuance and resumption verify
-    the version and canonical argument digest as well as the existing scope.
-    Set ``supports_authority_scope = True`` when issuance and resumption
-    also bind the authority key before consuming the approval.
-    """
-
-    async def check_approval_for_call(self, approval_id: str, request: ApprovalRequest) -> ApprovalResult:
-        """Validate the current call's identity, target and arguments, then consume the approval."""
         ...
 
 

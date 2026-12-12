@@ -552,7 +552,7 @@ async fn shutdown_rejects_late_slot_replacement_without_publication() {
             json!({"type": "object"})
         }
 
-        fn description(&self) -> &str {
+        fn description(&self) -> &'static str {
             "Candidate that starts shutdown during validation"
         }
 

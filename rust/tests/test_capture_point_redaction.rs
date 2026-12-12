@@ -19,10 +19,10 @@
 use apcore::context::{Context, Identity};
 use apcore::errors::ModuleError;
 use apcore::executor::{Executor, ExecutorSettings};
-use apcore::utils::redaction::RedactionConfig;
 use apcore::middleware::base::Middleware;
 use apcore::module::Module;
 use apcore::registry::{ModuleDescriptor, Registry};
+use apcore::utils::redaction::RedactionConfig;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -31,6 +31,13 @@ use std::sync::Arc;
 
 const SECRET: &str = "sk-abcdef123456";
 const MODULE_ID: &str = "executor.test.echo";
+
+fn trusted_executor(registry: impl Into<Arc<Registry>>, settings: ExecutorSettings) -> Executor {
+    let mut governance = apcore::GovernedConfig::default();
+    governance.authorizer = Some(Arc::new(apcore::AllowAllAuthorizer));
+    governance.audit_sink = Some(Arc::new(apcore::NoopAuditSink));
+    Executor::in_memory_governed_with_settings(registry, governance, settings)
+}
 
 /// Echoes `note` back, so the OUTPUT capture point has something to redact.
 #[derive(Debug)]
@@ -81,14 +88,12 @@ impl Module for SensitiveOutput {
 }
 
 #[tokio::test]
-async fn output_capture_redacts_schema_sensitive_fields_when_validation_is_removed() {
+async fn output_capture_redacts_schema_sensitive_fields() {
     let registry = Registry::new();
     registry
         .register_module(MODULE_ID, Box::new(SensitiveOutput))
         .unwrap();
-    let mut strategy = apcore::build_standard_strategy();
-    strategy.remove("output_validation").unwrap();
-    let executor = Executor::with_strategy_default(registry, strategy);
+    let executor = trusted_executor(registry, ExecutorSettings::default());
     let seen = Arc::new(Capture::default());
     executor
         .use_middleware(Box::new(CaptureHandle(seen.clone())))
@@ -175,9 +180,12 @@ async fn run(redaction: RedactionConfig) -> Arc<Capture> {
     let d = descriptor(MODULE_ID, module.input_schema(), module.output_schema());
     registry.register(MODULE_ID, Box::new(Echo), d).unwrap();
 
-    let executor = Executor::with_settings(
+    let executor = trusted_executor(
         registry,
-        ExecutorSettings { redaction: Arc::new(redaction), ..ExecutorSettings::default() },
+        ExecutorSettings {
+            redaction: Arc::new(redaction),
+            ..ExecutorSettings::default()
+        },
     );
     let seen = Arc::new(Capture::default());
     executor
@@ -246,7 +254,9 @@ impl Middleware for CaptureHandle {
 }
 
 fn value_rule() -> RedactionConfig {
-    RedactionConfig::builder().value_patterns(["sk-[A-Za-z0-9]{6,}"]).build()
+    RedactionConfig::builder()
+        .value_patterns(["sk-[A-Za-z0-9]{6,}"])
+        .build()
 }
 
 #[tokio::test]
@@ -279,7 +289,10 @@ async fn a_configured_sensitive_key_redacts_the_captured_input() {
 
 #[tokio::test]
 async fn a_configured_replacement_token_is_used() {
-    let seen = run(RedactionConfig::builder().sensitive_keys(["label"]).replacement("<<GONE>>").build())
+    let seen = run(RedactionConfig::builder()
+        .sensitive_keys(["label"])
+        .replacement("<<GONE>>")
+        .build())
     .await;
     assert_eq!(
         seen.inputs.lock().clone().unwrap()["label"],
@@ -290,7 +303,9 @@ async fn a_configured_replacement_token_is_used() {
 #[tokio::test]
 async fn a_non_string_value_is_still_not_tested() {
     // §10.6.1 requirement 2 holds at this surface too, not only at logging.
-    let seen = run(RedactionConfig::builder().value_patterns(["[0-9]+"]).build())
+    let seen = run(RedactionConfig::builder()
+        .value_patterns(["[0-9]+"])
+        .build())
     .await;
     assert_eq!(seen.inputs.lock().clone().unwrap()["amount"], json!(42));
 }
@@ -343,7 +358,7 @@ async fn with_no_redaction_configured_the_default_list_applies() {
         .register("executor.test.secret", Box::new(Secret), d)
         .unwrap();
 
-    let executor = Executor::new_default(registry);
+    let executor = trusted_executor(registry, ExecutorSettings::default());
     let seen = Arc::new(Capture::default());
     executor
         .use_middleware(Box::new(CaptureHandle(Arc::clone(&seen))))

@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from apcore import AllowAllAuthorizer, NoopAuditSink
 from apcore.cancel import ExecutionCancelledError
 from apcore.context import Context
 from apcore.executor import Executor
@@ -62,7 +63,7 @@ def _build() -> tuple[Executor, _RecoveringRecorderMiddleware]:
     reg = Registry()
     reg.register("test.cancelling", _CancellingModule())
     mw = _RecoveringRecorderMiddleware()
-    executor = Executor(registry=reg, middlewares=[mw])
+    executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg, middlewares=[mw])
     return executor, mw
 
 

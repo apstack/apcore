@@ -1,3 +1,5 @@
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../../src/audit.js';
 import { describe, it, expect } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Context } from '../../src/context.js';
@@ -18,7 +20,7 @@ function createEchoModule(): FunctionModule {
 }
 
 describe('Middleware Chain', () => {
-  it('before middlewares run in order, after in reverse', async () => {
+  it('runs normalizers in order and observers in reverse', async () => {
     const registry = new Registry();
     registry.register('echo', createEchoModule());
 
@@ -33,51 +35,57 @@ describe('Middleware Chain', () => {
       override after() { order.push('after-2'); return null; }
     }
 
-    const executor = new Executor({ registry, middlewares: [new MW1(), new MW2()] });
+    const executor = new Executor({
+      registry,
+      middlewares: [new MW1(), new MW2()],
+      authorizer: new LocalTestAuthorizer(),
+      auditSink: new LocalTestAuditSink(),
+      normalizers: [
+        (_moduleId, inputs) => { order.push('normalize-1'); return inputs; },
+        (_moduleId, inputs) => { order.push('normalize-2'); return inputs; },
+      ],
+    });
     await executor.call('echo', { x: 'test' });
 
-    expect(order).toEqual(['before-1', 'before-2', 'after-2', 'after-1']);
+    expect(order).toEqual(['normalize-1', 'normalize-2', 'after-2', 'after-1']);
   });
 
-  it('before middleware can transform inputs', async () => {
+  it('input normalizers can transform inputs before schema validation', async () => {
     const registry = new Registry();
     registry.register('echo', createEchoModule());
 
-    class InputTransform extends Middleware {
-      override before(
-        _moduleId: string,
-        _inputs: Record<string, unknown>,
-        _context: Context,
-      ): Record<string, unknown> {
-        return { x: 'transformed' };
-      }
-    }
-
-    const executor = new Executor({ registry, middlewares: [new InputTransform()] });
-    const result = await executor.call('echo', { x: 'original' });
-    expect(result['value']).toBe('transformed');
+    const executor = new Executor({
+      registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink(),
+      normalizers: [(_moduleId, inputs) => ({ x: String(inputs['x']) })],
+    });
+    const result = await executor.call('echo', { x: 42 });
+    expect(result['value']).toBe('42');
   });
 
-  it('after middleware can transform output', async () => {
+  it('after middleware receives detached output after the result settles', async () => {
     const registry = new Registry();
     registry.register('echo', createEchoModule());
 
+    const seen: Record<string, unknown>[] = [];
     class Transform extends Middleware {
       override after(
         _moduleId: string,
         _inputs: Record<string, unknown>,
         output: Record<string, unknown>,
       ): Record<string, unknown> {
-        return { value: `transformed-${output['value']}` };
+        seen.push({ ...output });
+        output['value'] = 'mutated';
+        return { value: 'replaced' };
       }
     }
 
-    const executor = new Executor({ registry, middlewares: [new Transform()] });
+    const executor = new Executor({ registry, middlewares: [new Transform()], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const result = await executor.call('echo', { x: 'hello' });
-    expect(result['value']).toBe('transformed-hello');
+    expect(result['value']).toBe('hello');
+    expect(seen).toEqual([{ value: 'hello' }]);
   });
 
-  it('adapter middlewares work', async () => {
+  it('invokes the after adapter as an observer', async () => {
     const registry = new Registry();
     registry.register('echo', createEchoModule());
 
@@ -91,10 +99,10 @@ describe('Middleware Chain', () => {
       return null;
     });
 
-    const executor = new Executor({ registry, middlewares: [beforeMw, afterMw] });
+    const executor = new Executor({ registry, middlewares: [beforeMw, afterMw], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await executor.call('echo', { x: 'test' });
 
-    expect(calls).toEqual(['before-adapter', 'after-adapter']);
+    expect(calls).toEqual(['after-adapter']);
   });
 
   it('use/remove middleware at runtime', async () => {
@@ -103,10 +111,10 @@ describe('Middleware Chain', () => {
 
     const calls: string[] = [];
     class Tracker extends Middleware {
-      override before() { calls.push('tracked'); return null; }
+      override after() { calls.push('tracked'); return null; }
     }
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const mw = new Tracker();
     executor.use(mw);
 

@@ -22,7 +22,10 @@ fn schema_redaction_walks_combinator_branches() {
     let fixture: Value = serde_json::from_str(&raw).expect("parse redaction fixture");
     let cases = fixture["test_cases"].as_array().expect("fixture cases");
     assert_eq!(
-        cases.iter().filter(|case| case.get("schema").is_some()).count(),
+        cases
+            .iter()
+            .filter(|case| case.get("schema").is_some())
+            .count(),
         SCHEMA_CASES.len(),
     );
     for id in SCHEMA_CASES {

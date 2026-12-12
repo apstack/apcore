@@ -12,7 +12,7 @@ import { ContextBindingError, InvalidInputError } from './errors.js';
 import { addCallCleanup, copyObservationState, governedDuration } from './execution-lifetime.js';
 import type { TraceParent } from './trace-context.js';
 
-import { hasScopeCeiling, identityFromWire, identityToWire, type Identity } from './identity.js';
+import { detachIdentity, hasScopeCeiling, identityFromWire, identityToWire, type Identity } from './identity.js';
 
 export { Identity, createIdentity } from './identity.js';
 export type { IdentityOptions } from './identity.js';
@@ -43,6 +43,8 @@ export class Context<T = null> {
   readonly globalDeadline: number | null;
   readonly idempotencyKey: string | null;
   readonly clock: Clock | null;
+  /** @internal Fixed in the clock domain of the active governed invocation. */
+  private _governedDeadlineMs: number | null = null;
   private _progressReporter: ProgressReporter | null = null;
   private _elicitationHandler: ElicitationHandler | null = null;
   /** One notice per process: this accessor can be hit once per module call. */
@@ -202,6 +204,18 @@ export class Context<T = null> {
     return this._derive({ globalDeadline });
   }
 
+  /** @internal Return the bound monotonic deadline, if any. */
+  _getGovernedDeadlineMs(): number | null {
+    return this._governedDeadlineMs;
+  }
+
+  /** @internal Bind an invocation's clock and deadline without changing the caller's context. */
+  _withGovernedDeadline(clock: Clock, deadlineMs: number | null, globalDeadline: number | null): Context<T> {
+    const bound = this._derive({ clock, globalDeadline });
+    bound._governedDeadlineMs = deadlineMs;
+    return bound;
+  }
+
   /**
    * @internal SDK-only. Returns a new Context with `cancelToken` bound.
    *
@@ -322,17 +336,24 @@ export class Context<T = null> {
     return this._derive({ clock });
   }
 
+  /** @internal Give each preflight hook its own invocation binding. */
+  _forPreflightHook(): Context<T> {
+    return this._derive({ identity: detachIdentity(this.identity) });
+  }
+
   private _derive({
     executor = this.executor,
     cancelToken = this.cancelToken,
     globalDeadline = this.globalDeadline,
     idempotencyKey = this.idempotencyKey,
+    identity = this.identity,
     clock = this.clock,
   }: {
     executor?: unknown;
     cancelToken?: CancelToken | null;
     globalDeadline?: number | null;
     idempotencyKey?: string | null;
+    identity?: Identity | null;
     clock?: Clock | null;
   } = {}): Context<T> {
     const bound = new Context<T>(
@@ -340,7 +361,7 @@ export class Context<T = null> {
       this.callerId,
       [...this.callChain],
       executor,
-      this.identity,
+      identity,
       this.redactedInputs,
       this.data,
       cancelToken,
@@ -350,6 +371,7 @@ export class Context<T = null> {
       idempotencyKey,
       clock,
     );
+    bound._governedDeadlineMs = this._governedDeadlineMs;
     this._inheritCapabilities(bound);
     inheritBudget(this, bound, true);
     copyObservationState(this, bound);
@@ -509,6 +531,7 @@ export class Context<T = null> {
       null,
       this.clock,
     );
+    child._governedDeadlineMs = this._governedDeadlineMs;
     this._inheritCapabilities(child);
     inheritBudget(this, child, false);
     return child;

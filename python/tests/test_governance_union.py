@@ -29,8 +29,10 @@ from typing import Any
 
 import pytest
 
+from apcore import AllowAllAuthorizer, NoopAuditSink
 from apcore.approval import ApprovalHandler, ApprovalResult
-from apcore.executor import Executor, ExecutorSettings
+from approval_provider_fixture import RequestOnlyApproval
+from apcore.executor import Executor
 from apcore.module import ModuleAnnotations
 from apcore.registry import Registry
 
@@ -75,10 +77,12 @@ class CountingHandler(ApprovalHandler):
 
 
 def _executor(registry: Registry, handler: ApprovalHandler | None = None) -> Executor:
-    ex = Executor(registry=registry, settings=ExecutorSettings())
-    if handler is not None:
-        ex.set_approval_handler(handler)
-    return ex
+    return Executor(
+        registry,
+        authorizer=AllowAllAuthorizer(),
+        audit_sink=NoopAuditSink(),
+        governed_approval_handler=RequestOnlyApproval(handler.request_approval) if handler is not None else None,
+    )
 
 
 class TestMetadataDeclaredGovernanceIsEnforced:
@@ -124,9 +128,9 @@ class TestMetadataDeclaredGovernanceIsEnforced:
 
         report = _executor(registry).validate(MODULE_ID, {})
 
-        assert (
-            report.requires_approval is True
-        ), "reporting False here sends the caller into a gate it was told would not fire"
+        assert report.requires_approval is True, (
+            "reporting False here sends the caller into a gate it was told would not fire"
+        )
 
     def test_governance_state_reads_a_metadata_declared_requirement(self) -> None:
         """A serve-time adapter may refuse to start over this flag."""
@@ -138,6 +142,7 @@ class TestMetadataDeclaredGovernanceIsEnforced:
         registry._module_meta["system.control.probe"]["annotations"] = ModuleAnnotations(requires_approval=True)
 
         assert _executor(registry).governance_state().all_control_modules_require_approval is True
+
 
 class TestTheUnionIsAUnion:
     """Both directions, so the fix cannot be read as 'the descriptor wins'."""

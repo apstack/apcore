@@ -291,8 +291,16 @@ asyncio.run(main())
 
 
 async def test_forced_removal_keeps_late_cleanup_visible_to_shutdown_owner() -> None:
+    class SlowCleanupModule(RecordingModule):
+        async def execute(self, inputs: dict[str, Any], context: Context) -> dict[str, Any]:
+            try:
+                return await super().execute(inputs, context)
+            except asyncio.CancelledError:
+                await self.finish.wait()
+                raise
+
     client = _client()
-    old = RecordingModule()
+    old = SlowCleanupModule()
     client.register("fixture.held", old)
     active = asyncio.create_task(client.call_async("fixture.held", {"hold": True}))
     try:

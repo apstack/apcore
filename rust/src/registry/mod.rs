@@ -11,10 +11,10 @@ pub mod version;
 
 pub use metadata::{merge_module_metadata, parse_dependencies};
 pub use registry::{
-    module_id_pattern, registry_events, DependencyInfo,
-    GenerationHandle, GenerationLease, ModuleDescriptor, ModuleValidator, OwnedReload, Registry,
-    RegistryEvents, SlotReloadReservation, DEFAULT_MODULE_VERSION, MAX_MODULE_ID_LENGTH,
-    MODULE_ID_PATTERN, REGISTRY_EVENTS, RESERVED_WORDS,
+    module_id_pattern, registry_events, DependencyInfo, GenerationHandle, GenerationLease,
+    ModuleDescriptor, ModuleValidator, OwnedReload, Registry, RegistryEvents,
+    SlotReloadReservation, DEFAULT_MODULE_VERSION, MAX_MODULE_ID_LENGTH, MODULE_ID_PATTERN,
+    REGISTRY_EVENTS, RESERVED_WORDS,
 };
 pub use types::DepInfo;
 pub use validation::{

@@ -8,6 +8,8 @@
  *   2. Sibling ../apcore/ directory (standard workspace layout & CI)
  */
 
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -55,7 +57,7 @@ import {
   annotationsFromJSON,
 } from '../src/module.js';
 import { BuiltinApprovalGate, buildStandardStrategy } from '../src/builtin-steps.js';
-import { AutoApproveHandler, type ApprovalResult } from '../src/approval.js';
+import { AutoApproveHandler, InMemoryGovernedApprovalHandler, type ApprovalResult } from '../src/approval.js';
 import { parseDependencies } from '../src/registry/metadata-pure.js';
 import { ModuleIdConflictError } from '../src/errors.js';
 import {
@@ -813,6 +815,39 @@ describe('apcore Conformance Suite (TypeScript)', () => {
 
     approvalFixture.test_cases.forEach((tc: any) => {
       it(tc.id, async () => {
+        if (tc.resume?.scoped_handler) {
+          const registry = new Registry();
+          const moduleId = 'test.module';
+          const execute = vi.fn((args: Record<string, unknown>) => args);
+          await registry.register(moduleId, {
+            inputSchema: { type: 'object' },
+            outputSchema: { type: 'object' },
+            description: 'Approval resume fixture',
+            annotations: createAnnotations({ requiresApproval: declaredRequiresApproval(tc) }),
+            execute,
+          });
+          const approval = new InMemoryGovernedApprovalHandler('pending');
+          const request = vi.spyOn(approval, 'requestApproval');
+          const verify = vi.spyOn(approval, 'verifyApproval');
+          const executor = new Executor({
+            registry,
+            authorizer: new AllowAllAuthorizer(),
+            auditSink: new InMemoryAuditSink(),
+            governedApprovalHandler: approval,
+          });
+          await expect(executor.call(moduleId, tc.resume.arguments)).rejects.toMatchObject({ code: 'APPROVAL_PENDING' });
+          const binding = request.mock.lastCall?.[0].binding;
+          expect(binding).toBeDefined();
+          approval.issueGrant(tc.resume.credential, binding!);
+          const output = await executor.call(moduleId, { ...tc.resume.arguments, _approval_token: tc.resume.credential });
+          expect(tc.expected.outcome).toBe('proceed');
+          expect(output).toEqual(tc.expected.resume_arguments);
+          expect(execute.mock.lastCall?.[0]).toEqual(tc.expected.resume_arguments);
+          expect(verify).toHaveBeenCalledWith(tc.resume.credential, binding, expect.any(Number));
+          expect(verify.mock.calls.length > 0).toBe(tc.expected.gate_invoked);
+          return;
+        }
+
         // Build a mock handler whenever the fixture says one is configured.
         // (It used to be built only when `approval_result` was also present,
         // which made `skip_when_approval_not_required` — handler configured,
@@ -820,7 +855,6 @@ describe('apcore Conformance Suite (TypeScript)', () => {
         // all, i.e. it tested the wrong skip branch.)
         let handler: any = null;
         let handlerCalls = 0;
-        let resumeArguments: Record<string, unknown> | null = null;
         if (tc.approval_handler_configured) {
           const raw = tc.approval_result ?? { status: 'approved' };
           const result: ApprovalResult = {
@@ -840,15 +874,6 @@ describe('apcore Conformance Suite (TypeScript)', () => {
               return result;
             },
           };
-          if (tc.resume?.scoped_handler) {
-            handler.checkApprovalForCall = async (credential: string, request: { moduleId: string; arguments: Record<string, unknown> }) => {
-              expect(credential).toBe(tc.resume.credential);
-              expect(request.moduleId).toBe('test.module');
-              resumeArguments = request.arguments;
-              handlerCalls += 1;
-              return result;
-            };
-          }
         }
 
         const policy = tc.execution_policy ? ExecutionPolicy.fromObject(tc.execution_policy) : null;
@@ -904,7 +929,6 @@ describe('apcore Conformance Suite (TypeScript)', () => {
         // Whether the gate actually consulted the handler — the discriminator
         // for both skip cases, which otherwise look identical to "proceed".
         expect(handlerCalls > 0).toBe(tc.expected.gate_invoked);
-        if ('resume_arguments' in tc.expected) expect(resumeArguments).toEqual(tc.expected.resume_arguments);
       });
     });
   });
@@ -1292,15 +1316,15 @@ describe('apcore Conformance Suite (TypeScript)', () => {
             return { action: 'continue' };
           },
         });
-        const executor = new Executor({ registry, strategy });
+        const result = new PipelineEngine().run(strategy, { moduleId, inputs: {}, context: Context.create() });
         if ('call_error_code' in tc.expected) {
-          await expect(executor.call(moduleId, {})).rejects.toMatchObject({
-            code: tc.expected.call_error_code,
+          await expect(result).rejects.toMatchObject({
+            cause: expect.objectContaining({ code: tc.expected.call_error_code }),
           });
           expect(completed).toBe(false);
         } else if ('call_succeeds' in tc.expected) {
-          const result = await executor.call(moduleId, {});
-          expect(result).toEqual({});
+          const [output] = await result;
+          expect(output).toEqual({});
           expect(completed).toBe(tc.expected.call_succeeds);
         } else {
           throw new Error(`Unhandled timeout expectation in ${tc.id}`);
@@ -1352,7 +1376,7 @@ describe('apcore Conformance Suite (TypeScript)', () => {
       const tc = middlewareLifecycleFixture.test_cases.find(
         (t: any) => t.id === 'remove_clears_the_duplicate_identity_entry',
       );
-      const executor: any = new Executor({ registry: new Registry() });
+      const executor: any = new Executor({ registry: new Registry(), authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
       const mw = { name: tc.input.middleware_name, before: async () => null };
 
       executor.use(mw);
@@ -1378,7 +1402,7 @@ describe('apcore Conformance Suite (TypeScript)', () => {
       const tc = middlewareLifecycleFixture.test_cases.find(
         (t: any) => t.id === 'use_twice_still_warns_about_the_duplicate',
       );
-      const executor: any = new Executor({ registry: new Registry() });
+      const executor: any = new Executor({ registry: new Registry(), authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
       const mw = { name: tc.input.middleware_name, before: async () => null };
 
       executor.use(mw);
@@ -1805,7 +1829,7 @@ describe('apcore Conformance Suite (TypeScript)', () => {
           }),
         );
       }
-      return { executor: new Executor({ registry }), executorsSeen: () => [...seen] };
+      return { executor: new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() }), executorsSeen: () => [...seen] };
     }
 
     fixture.test_cases.forEach((tc: any) => {

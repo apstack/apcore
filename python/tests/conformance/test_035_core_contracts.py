@@ -52,6 +52,38 @@ PERCEPTION_FIXTURE = "perception_pure_memory.json"
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("idempotent", [False, True])
+async def test_dispatched_timeout_obeys_module_idempotence(idempotent: bool) -> None:
+    started = asyncio.Event()
+
+    class PendingModule:
+        description = "Wait for the execution timeout"
+        input_schema = {"type": "object"}
+        output_schema = {"type": "object"}
+        annotations = ModuleAnnotations(idempotent=idempotent)
+
+        async def execute(self, _inputs: dict[str, Any], _context: Context) -> dict[str, Any]:
+            started.set()
+            await asyncio.Future()
+            return {}
+
+    registry = Registry()
+    registry.register("test.timeout", PendingModule())
+    clock = FakeClock(0)
+    executor = Executor(
+        registry, clock=clock, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(),
+        settings=ExecutorSettings(global_timeout_ms=100),
+    )
+    task = asyncio.create_task(executor.call_async("test.timeout", {}))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    clock.advance(100)
+    with pytest.raises(ModuleError) as failure:
+        await asyncio.wait_for(task, timeout=1)
+    assert failure.value.code == "MODULE_TIMEOUT"
+    assert failure.value.retryable is idempotent
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", load_fixture(TWO_PHASE_FIXTURE)["test_cases"], ids=case_ids(TWO_PHASE_FIXTURE))
 async def test_two_phase_authorization(case: dict[str, Any]) -> None:
     expected = case["expected"]

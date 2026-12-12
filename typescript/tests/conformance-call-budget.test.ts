@@ -1,3 +1,5 @@
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Type } from '@sinclair/typebox';
@@ -22,7 +24,7 @@ const fixture = JSON.parse(readFileSync(join(findFixturesRoot(), 'call_budget.js
 describe('call_budget.json', () => {
   it.each(fixture.test_cases)('$id', async testCase => {
     const registry = new Registry();
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await registry.register(testCase.module_id, {
       description: 'Settle the actual cost when supplied',
       inputSchema: Type.Object({ actual_cost: Type.Optional(Type.Integer({ minimum: 0 })) }),

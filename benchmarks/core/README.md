@@ -8,14 +8,13 @@ machinery around it.
 
 | Scenario | Executor | What it measures |
 |---|---|---|
-| `standard` | `Executor` with the default standard strategy | 11-step legacy pipeline |
 | `governed` | `in_memory_governed` + `AllowAllAuthorizer` + `NoopAuditSink` | Governed Assembly call path |
 | `approval` | governed + `InMemoryGovernedApprovalHandler("approved")` | Approval gate + governed audit |
 | `audit_failure` | governed + a sink that returns `acknowledged: false` | Fail-closed pre-dispatch abort (`AUDIT_RESERVATION_FAILED`) |
 | `stream` | governed + a 32-chunk `stream()` module | First-chunk latency, total stream time, chunks/second |
+| `stream_slow` | governed + the same module and a 1 ms per-chunk consumer | Elapsed time and peak chunks produced ahead of consumption |
 
-No ACL, external audit sink, or slow consumer is configured. Those are host
-concerns and are measured in the host repositories.
+The module, policy and audit fixtures run in memory. Host-level checks measure production policy, durable audit, and network transport.
 
 ## Run
 
@@ -43,7 +42,9 @@ Environment:
 - 10,000 iterations, 1,000 warmup
 - Core branch `refocus/0.35-integration`, after the host migrations
 
-### Call path (µs)
+### Historical call path (µs)
+
+The rows marked `standard` were measured on the former compatibility path before its removal.
 
 | SDK | Scenario | p50 | p95 | p99 | mean |
 |---|---|---:|---:|---:|---:|
@@ -70,9 +71,9 @@ Environment:
 
 ### Streaming with a slow consumer (1 ms per chunk, 32 chunks)
 
-A pull-based consumer awaits 1 ms per chunk. The total stays close to the
-consumer's own bound instead of collapsing to the fast-stream time, which is
-the observable backpressure guarantee.
+A pull-based consumer awaits 1 ms per chunk. These historical timings measure
+the paced consumption rate. Current runs also count chunks produced ahead of
+the consumer while it is paused, reported as `peak_unconsumed_chunks`.
 
 | SDK | Total p50 | Total p95 | Total p99 | Chunks/s |
 |---|---:|---:|---:|---:|
@@ -90,7 +91,6 @@ Process maximum RSS under the same environment (1,000 iterations, `/usr/bin/time
 
 ## Interpretation
 
-- TypeScript has the lowest per-call cost in this harness.
 - Python's synchronous bridge dominates the 270–420 µs range; it is not a
   like-for-like comparison with the async-only TS/Rust paths.
 - Rust's governed path is faster than its standard 11-step path in this harness;
@@ -101,9 +101,8 @@ Process maximum RSS under the same environment (1,000 iterations, `/usr/bin/time
   extra round trip and is measured by the host, not here.
 - `audit_failure` measures the fail-closed abort path, not a successful call.
   All three SDKs report `AUDIT_RESERVATION_FAILED`.
-- The fast stream measures the governed stream path and chunk overhead. The
-  1 ms-per-chunk run is the backpressure check: the total tracks the consumer's
-  bound rather than the fast-path time.
+- Use `stream` for chunk overhead. In `stream_slow`, the producer counter
+  measures run-ahead in this pull pipeline and elapsed time measures the pace.
 - These are **call-path baselines**, not a claim about business throughput. The
   module does no work.
 - Memory numbers include each runtime's baseline (interpreter/JIT/runtime), not

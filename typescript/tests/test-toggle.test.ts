@@ -1,3 +1,5 @@
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, it, expect, beforeEach } from 'vitest';
 import { ModuleDisabledError } from '../src/errors.js';
 import { Registry } from '../src/registry/registry.js';
@@ -10,7 +12,7 @@ describe('ToggleGate enforcement via Executor.call', () => {
   beforeEach(() => {
     reg = new Registry();
     reg.registerInternal('test.toggled', { execute: () => ({ ok: true }) });
-    executor = new Executor({ registry: reg });
+    executor = new Executor({ registry: reg, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
   });
 
   it('throws ModuleDisabledError when a disabled module is called via the standard strategy', async () => {

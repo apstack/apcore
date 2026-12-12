@@ -12,7 +12,6 @@ use async_trait::async_trait;
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
 
-mod access_provider;
 mod call_budget;
 mod capability_discovery;
 mod conformance_035_core_contracts;
@@ -20,6 +19,7 @@ mod conformance_035_core_contracts;
 mod conformance_env;
 mod core_decoupling_035;
 mod durable_input_spec;
+mod governed_client;
 mod post_validation_policy;
 mod realtime_context;
 
@@ -168,11 +168,10 @@ fn governance_client(input: &Value) -> APCore {
 }
 
 #[test]
-fn a_custom_strategy_without_the_builtin_gate_reports_that_boundary() {
-    use apcore::build_minimal_strategy;
-
-    let executor = Executor::with_strategy_default(Registry::new(), build_minimal_strategy());
+fn a_bare_executor_keeps_the_governed_gates_wired() {
+    let executor = Executor::new_default(Registry::new());
     let state = executor.governance_state();
-    assert!(!state.policy_strict);
-    assert!(!state.builtin_approval_gate_wired);
+    assert!(state.policy_strict);
+    assert!(state.builtin_approval_gate_wired);
+    assert!(!state.approval_handler_configured);
 }

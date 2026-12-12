@@ -1,7 +1,6 @@
 // APCore Protocol — Configurable redaction rules
 // Spec reference: observability.md §1.5 Configurable Redaction Rules
 
-
 use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
 
@@ -270,7 +269,10 @@ impl RedactionConfig {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.value_patterns = Self::builder().value_patterns(patterns).try_build()?.value_patterns;
+        self.value_patterns = Self::builder()
+            .value_patterns(patterns)
+            .try_build()?
+            .value_patterns;
         Ok(self)
     }
 }

@@ -84,7 +84,6 @@ async fn scoped_delegation_conformance() {
             expected["subject_id"],
             "{id}"
         );
-
     }
 }
 
@@ -108,8 +107,6 @@ fn scoped_owner_is_stable_across_scope_refresh_but_authority_changes() {
     assert_eq!(None, actor.authority_key());
     assert!(subject.delegate(actor, vec![" read".into()]).is_err());
 }
-
-
 
 // ---------------------------------------------------------------------------
 // Helpers

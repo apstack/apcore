@@ -9,14 +9,15 @@
 //! Cross-references: apcore protocol-spec §5.6 / §12.8.5.1 (preview) and
 //! §2.5.1 (the `ephemeral.*` namespace).
 
+use crate::governed_client;
+
 use apcore::context::{Context, Identity};
 use apcore::errors::ModuleError;
-use apcore::executor::Executor;
+use apcore::executor::ExecutorSettings;
 use apcore::module::{Change, Module, ModuleAnnotations, PreviewResult};
 use apcore::registry::registry::{
     is_ephemeral_module_id, ModuleDescriptor, Registry, EPHEMERAL_NAMESPACE_PREFIX,
 };
-use apcore::executor::ExecutorSettings;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -198,7 +199,10 @@ async fn test_executor_validate_default_preview_returns_empty_predicted_changes(
         )
         .unwrap();
 
-    let exec = Executor::with_settings(Arc::new(registry), ExecutorSettings::default());
+    let exec = governed_client::governed_executor_with_settings(
+        Arc::new(registry),
+        ExecutorSettings::default(),
+    );
     let ctx = external_ctx();
     let result = exec
         .validate("math.plain", &json!({}), Some(&ctx))
@@ -227,7 +231,10 @@ async fn test_executor_validate_invokes_preview_and_populates_predicted_changes(
         )
         .unwrap();
 
-    let exec = Executor::with_settings(Arc::new(registry), ExecutorSettings::default());
+    let exec = governed_client::governed_executor_with_settings(
+        Arc::new(registry),
+        ExecutorSettings::default(),
+    );
     let ctx = external_ctx();
     let result = exec
         .validate("math.previewing", &json!({}), Some(&ctx))
@@ -262,7 +269,10 @@ async fn test_executor_validate_swallows_preview_panic_as_advisory() {
         )
         .unwrap();
 
-    let exec = Executor::with_settings(Arc::new(registry), ExecutorSettings::default());
+    let exec = governed_client::governed_executor_with_settings(
+        Arc::new(registry),
+        ExecutorSettings::default(),
+    );
     let ctx = external_ctx();
     let result = exec
         .validate("math.panicky", &json!({}), Some(&ctx))

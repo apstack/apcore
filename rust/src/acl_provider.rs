@@ -5,8 +5,8 @@
 
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use crate::context::Context;
+use serde::{Deserialize, Serialize};
 
 /// Provider used by the built-in ACL step and capability discovery.
 #[async_trait::async_trait]

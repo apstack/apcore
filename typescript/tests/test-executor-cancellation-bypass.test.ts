@@ -2,19 +2,17 @@
  * Regression tests for D-20 cancellation bypass (A-D-003 / A-D-004) and
  * D-19 versionHint forwarding through callWithTrace (A-D-005).
  *
- * D-20: a cancellation raised mid-pipeline MUST bypass the on_error middleware
- * chain even when the pipeline engine wrapped it in a PipelineStepError. The
- * pre-fix code only short-circuited a *bare* ExecutionCancelledError, so a
- * step-wrapped cancellation fell into executeOnError and could be "recovered".
+ * D-20 requires a cancelled invocation to bypass the on_error observers.
  */
 
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { InMemoryAuditSink, NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, expect, it, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Executor } from '../src/executor.js';
 import { Registry } from '../src/registry/registry.js';
 import { Middleware } from '../src/middleware/base.js';
 import { ExecutionCancelledError } from '../src/cancel.js';
-import { ExecutionStrategy, type PipelineContext, type StepResult } from '../src/pipeline.js';
 
 class AlwaysRecoverMiddleware extends Middleware {
   recovered = false;
@@ -39,10 +37,10 @@ function makeCancellingRegistry(id: string): Registry {
 }
 
 describe('D-20 cancellation bypasses on_error (A-D-003 call)', () => {
-  it('does not trigger onError recovery for a step-wrapped cancellation', async () => {
+  it('does not notify error observers when the module cancels', async () => {
     const reg = makeCancellingRegistry('test.cancel');
     const mw = new AlwaysRecoverMiddleware();
-    const exec = new Executor({ registry: reg });
+    const exec = new Executor({ registry: reg, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     exec.use(mw);
 
     await expect(exec.call('test.cancel', {})).rejects.toBeInstanceOf(ExecutionCancelledError);
@@ -51,10 +49,10 @@ describe('D-20 cancellation bypasses on_error (A-D-003 call)', () => {
 });
 
 describe('D-20 cancellation bypasses on_error (A-D-004 stream)', () => {
-  it('does not trigger onError recovery for a step-wrapped cancellation in stream', async () => {
+  it('does not notify error observers when unary fallback cancels', async () => {
     const reg = makeCancellingRegistry('test.cancel.stream');
     const mw = new AlwaysRecoverMiddleware();
-    const exec = new Executor({ registry: reg });
+    const exec = new Executor({ registry: reg, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     exec.use(mw);
 
     await expect(async () => {
@@ -68,10 +66,10 @@ describe('D-20 cancellation bypasses on_error (A-D-004 stream)', () => {
 });
 
 describe('D-20 cancellation bypasses on_error (callWithTrace)', () => {
-  it('does not trigger onError recovery for a step-wrapped cancellation', async () => {
+  it('does not notify error observers when the traced module cancels', async () => {
     const reg = makeCancellingRegistry('test.cancel.trace');
     const mw = new AlwaysRecoverMiddleware();
-    const exec = new Executor({ registry: reg });
+    const exec = new Executor({ registry: reg, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     exec.use(mw);
 
     await expect(exec.callWithTrace('test.cancel.trace', {})).rejects.toBeInstanceOf(
@@ -81,45 +79,42 @@ describe('D-20 cancellation bypasses on_error (callWithTrace)', () => {
   });
 });
 
-describe('callWithTrace forwards versionHint into the pipeline context (A-D-005)', () => {
-  it('warns only once when call and stream receive an unresolved version hint', async () => {
+describe('governed executor version selection (A-D-005)', () => {
+  it('rejects unavailable version hints in call and stream', async () => {
     const registry = new Registry();
+    const execute = vi.fn(() => ({}));
     await registry.register('module.versioned', {
       description: 'Fixture module',
       inputSchema: Type.Object({}),
       outputSchema: Type.Object({}),
-      execute: () => ({}),
+      execute,
     });
-    const executor = new Executor({ registry });
-    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      await expect(executor.call('module.versioned', {}, null, '^2.0.0')).resolves.toEqual({});
-      const stream = executor.stream('module.versioned', {}, null, '^3.0.0');
-      await expect(stream.next()).resolves.toEqual({ done: false, value: {} });
-      await stream.return(undefined);
-      const versionWarnings = warning.mock.calls.filter(([line]) => String(line).includes('version hint'));
-      expect(versionWarnings).toHaveLength(1);
-    } finally {
-      warning.mockRestore();
-    }
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
+    await expect(executor.call('module.versioned', {}, null, '2.0.0'))
+      .rejects.toMatchObject({ code: 'MODULE_NOT_FOUND' });
+    const stream = executor.stream('module.versioned', {}, null, '3.0.0');
+    await expect(stream.next()).rejects.toMatchObject({ code: 'MODULE_NOT_FOUND' });
+    expect(execute).not.toHaveBeenCalled();
   });
-  it('exposes the versionHint argument on PipelineContext', async () => {
-    let captured: string | null | undefined = '__unset__';
-    const captureStep = {
-      name: 'capture-version-hint',
-      description: 'Captures versionHint from context for assertion',
-      removable: false,
-      replaceable: false,
-      execute: async (ctx: PipelineContext): Promise<StepResult> => {
-        captured = ctx.versionHint;
-        ctx.output = {};
-        return { action: 'continue' };
-      },
-    };
-    const strategy = new ExecutionStrategy('capture-only', [captureStep]);
-    const exec = new Executor({ registry: new Registry() });
+  it('uses and audits the exact selected registration during a traced call', async () => {
+    const registry = new Registry();
+    const moduleId = 'module.versioned';
+    const registration = (version: string) => ({
+      description: 'Fixture module',
+      inputSchema: Type.Object({}),
+      outputSchema: Type.Object({ version: Type.String() }),
+      execute: () => ({ version }),
+    });
+    await registry.register(moduleId, registration('1.0.0'), '1.0.0');
+    await registry.registerVersionSlot(moduleId, registration('2.0.0'), '2.0.0');
+    const auditSink = new InMemoryAuditSink();
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink });
 
-    await exec.callWithTrace('any.module', {}, null, { strategy }, '^1.2.0');
-    expect(captured).toBe('^1.2.0');
+    const [output, trace] = await executor.callWithTrace(moduleId, {}, null, undefined, '2.0.0');
+    expect(output).toEqual({ version: '2.0.0' });
+    expect(trace.success).toBe(true);
+    expect(auditSink.records.map(({ phase, moduleVersion }) => [phase, moduleVersion])).toEqual([
+      ['intent', '2.0.0'], ['outcome', '2.0.0'],
+    ]);
   });
 });

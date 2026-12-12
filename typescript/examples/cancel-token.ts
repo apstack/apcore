@@ -1,10 +1,11 @@
 /**
  * Cooperative cancellation example — cancel a long-running module mid-flight.
  */
+import { AllowAllAuthorizer, NoopAuditSink } from 'apcore-js';
 import { Type } from '@sinclair/typebox';
 import { APCore, CancelToken, Context, ExecutionCancelledError } from 'apcore-js';
 
-const client = new APCore();
+const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
 
 // Register a slow module that checks for cancellation
 client.module({

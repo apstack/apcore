@@ -9,6 +9,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from apcore.context import Context
+from apcore import AllowAllAuthorizer, NoopAuditSink
 from apcore.executor import Executor
 from apcore.middleware import Middleware
 from apcore.registry import Registry
@@ -150,7 +151,7 @@ def mock_registry(
 @pytest.fixture
 def executor(mock_registry: Registry) -> Executor:
     """Executor with mock registry and default settings."""
-    return Executor(registry=mock_registry)
+    return Executor(registry=mock_registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
 
 
 @pytest.fixture

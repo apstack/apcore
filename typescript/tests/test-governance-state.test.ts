@@ -1,37 +1,15 @@
-import { legacyExecutorSettings } from './fixtures/node-host.js';
-import { testAccessProvider } from './access-provider.js';
-import type { AclProvider } from '../src/acl-provider.js';
-/**
- * Executor.governanceState() — configured vs. actually wired.
- *
- * PROTOCOL_SPEC 6.6.5. The accessor exists because `acl != null` is not the
- * answer to "what is gating this registry": the gates are pipeline steps, and
- * the `internal` / `testing` / `minimal` presets remove them.
- */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { InMemoryGovernedApprovalHandler } from '../src/approval.js';
+import { AllowAllAuthorizer, DenyAllAuthorizer } from '../src/authorizer.js';
+import { Executor } from '../src/executor.js';
+import { ExecutionPolicy } from '../src/policy.js';
+import { Registry } from '../src/registry/registry.js';
 
-import { APCore, ExecutionPolicy, Executor } from './fixtures/node-host.js';
-import { ExecutionStrategy } from '../src/pipeline.js';
-import type { Step, StepResult, PipelineContext } from '../src/pipeline.js';
+const controlModule = 'system.control.fixture';
 
-const HOST_READ = ['system.manifest.fixture'];
-const HOST_CONTROL = [...HOST_READ, 'system.control.fixture'];
-
-function client(moduleIds: readonly string[] = []): APCore {
-  const core = new APCore();
-  for (const id of moduleIds) {
-    registerControlModule(core, id, id.startsWith('system.control.'));
-  }
-  return core;
-}
-
-function denyAll(): AclProvider {
-  return testAccessProvider('deny');
-}
-
-function registerControlModule(c: APCore, id: string, requiresApproval: boolean): void {
-  c.registry.registerInternal(id, {
-    description: 'test control module',
+function register(registry: Registry, id: string, requiresApproval = false): void {
+  registry.registerInternal(id, {
+    description: 'Test system module',
     annotations: { requiresApproval },
     inputSchema: { type: 'object' },
     outputSchema: { type: 'object' },
@@ -39,168 +17,73 @@ function registerControlModule(c: APCore, id: string, requiresApproval: boolean)
   });
 }
 
-describe('governanceState — registration observations', () => {
-  it('reports nothing when no system modules are registered', () => {
-    const state = client().executor.governanceState();
-    expect(state.controlModulesRegistered).toBe(false);
-    expect(state.readModulesRegistered).toBe(false);
-    expect(state.unprotectedControlSurface).toBe(false);
-  });
-
-  it('read modules only is not a control surface', () => {
-    // Six read-only modules and no ACL is an information-disclosure question,
-    // not a control-plane one. The flag must not fire where there is no write
-    // surface at all.
-    const state = client(HOST_READ).executor.governanceState();
-    expect(state.readModulesRegistered).toBe(true);
-    expect(state.controlModulesRegistered).toBe(false);
-    expect(state.unprotectedControlSurface).toBe(false);
-  });
-
-  it('control modules with no gates is the condition the flag exists for', () => {
-    const c = client(HOST_CONTROL);
-    const strategy = new ExecutionStrategy('explicitly-gateless', []);
-    const state = new Executor({ registry: c.registry, strategy }).governanceState();
-    expect(state.builtinApprovalGateWired).toBe(false);
-    expect(state.policyStrict).toBe(false);
-    expect(state.controlModulesRegistered).toBe(true);
-    expect(state.unprotectedControlSurface).toBe(true);
-  });
-});
-
-describe('governanceState — configured is not enforced', () => {
-  it('acl attached to a standard strategy is wired', () => {
-    const ex = client(HOST_CONTROL).executor;
-    ex.setAcl(denyAll());
-    const state = ex.governanceState();
-    expect(state.aclConfigured).toBe(true);
-    expect(state.builtinAclGateWired).toBe(true);
-    expect(state.unprotectedControlSurface).toBe(false);
-  });
-
-  it('acl attached to the internal strategy is NOT wired', () => {
-    const c = client(HOST_CONTROL);
-    const ex = new Executor({ registry: c.registry, settings: legacyExecutorSettings(c.config), strategy: 'internal' });
-    ex.setAcl(denyAll());
-    const state = ex.governanceState();
-    expect(state.aclConfigured).toBe(true);
-    expect(state.builtinAclGateWired).toBe(false);
-    // `acl != null` would report this as protected. It is not.
-    expect(state.unprotectedControlSurface).toBe(true);
-  });
-});
-
-describe('governanceState — gate detection is by type, not by name', () => {
-  it('a custom step named acl_check is not the built-in gate', () => {
-    // PROTOCOL_SPEC 6.6.5.2. A name test would set the flag here, and a false
-    // `builtinAclGateWired` is the one direction that must never happen: it
-    // reports a gate that is not there.
-    class LookalikeACLCheck implements Step {
-      readonly name = 'acl_check';
-      readonly description = 'looks like the ACL gate, consults no ACL';
-      readonly requires = [] as const;
-      readonly provides = [] as const;
-      readonly removable = true;
-      readonly replaceable = true;
-      async execute(_ctx: PipelineContext): Promise<StepResult> {
-        return { action: 'continue' };
-      }
+describe('governanceState', () => {
+  it('reports configured authorization and distinguishes explicit local trust from remote readiness', () => {
+    const registry = new Registry();
+    register(registry, controlModule);
+    const local = new Executor({ registry, authorizer: new AllowAllAuthorizer() });
+    const protectedExecutor = new Executor({ registry, authorizer: new DenyAllAuthorizer() });
+    for (const executor of [local, protectedExecutor]) {
+      expect(executor.governanceState()).toMatchObject({
+        aclConfigured: true, builtinAclGateWired: true, unprotectedControlSurface: false,
+      });
     }
-
-    const c = client(HOST_CONTROL);
-    const strategy = new ExecutionStrategy('lookalike', [new LookalikeACLCheck()]);
-    const ex = new Executor({ registry: c.registry, settings: legacyExecutorSettings(c.config), strategy });
-    ex.setAcl(denyAll());
-
-    const state = ex.governanceState();
-    expect(state.aclConfigured).toBe(true);
-    expect(state.builtinAclGateWired).toBe(false);
-    expect(state.unprotectedControlSurface).toBe(true);
-  });
-});
-
-describe('governanceState — the approval gate is per-module conditional', () => {
-  // PROTOCOL_SPEC 6.6.5.1.1. `acl_check` evaluates every call; `approval_gate`
-  // returns before consulting the handler when the module does not need
-  // approval, so a wired gate plus a handler gates nothing for an unannotated
-  // control module.
-
-  it('reads the approval annotation of host control modules', () => {
-    const state = client(HOST_CONTROL).executor.governanceState();
-    expect(state.allControlModulesRequireApproval).toBe(true);
+    expect(new Executor({ registry }).remoteGovernanceReady).toBe(false);
+    expect(local.remoteGovernanceReady).toBe(false);
+    expect(protectedExecutor.remoteGovernanceReady).toBe(true);
   });
 
-  it('an unannotated control module leaves the surface unprotected', () => {
-    const c = client(HOST_CONTROL);
-    registerControlModule(c, 'system.control.custom_thing', false);
-    const ex = c.executor;
-    ex.setApprovalHandler({
-      requestApproval: () => {
-        throw new Error('governanceState must not invoke the handler');
-      },
-      checkApproval: () => {
-        throw new Error('governanceState must not invoke the handler');
-      },
+  it('reports that an approval handler covers only control modules requiring approval', () => {
+    const registry = new Registry();
+    register(registry, controlModule, true);
+    const handler = new InMemoryGovernedApprovalHandler('rejected');
+    const requestApproval = vi.spyOn(handler, 'requestApproval');
+    const executor = new Executor({ registry, governedApprovalHandler: handler });
+    expect(executor.governanceState()).toMatchObject({
+      approvalHandlerConfigured: true,
+      builtinApprovalGateWired: true,
+      allControlModulesRequireApproval: true,
+      unprotectedControlSurface: false,
     });
-
-    const state = ex.governanceState();
-    expect(state.approvalHandlerConfigured).toBe(true);
-    expect(state.builtinApprovalGateWired).toBe(true);
-    expect(state.allControlModulesRequireApproval).toBe(false);
-    // The v1.15.0 formula answered false here — a gate that is not there.
-    expect(state.unprotectedControlSurface).toBe(true);
+    register(registry, 'system.control.review', false);
+    expect(executor.governanceState()).toMatchObject({
+      approvalHandlerConfigured: true,
+      builtinApprovalGateWired: true,
+      allControlModulesRequireApproval: false,
+      unprotectedControlSurface: true,
+    });
+    expect(requestApproval).not.toHaveBeenCalled();
   });
 
-  it('strict policy does not gate an unannotated module either', () => {
-    const c = client(HOST_CONTROL);
-    registerControlModule(c, 'system.control.custom_thing', false);
-    const ex = c.executor;
-    ex.setPolicy(new ExecutionPolicy([], { strict: true }));
-
-    const state = ex.governanceState();
+  it('reports a control module without declared approval regardless of old strict settings', () => {
+    const registry = new Registry();
+    register(registry, controlModule);
+    const policy = new ExecutionPolicy([], { strict: false });
+    const state = new Executor({ registry, policy }).governanceState();
     expect(state.policyStrict).toBe(true);
     expect(state.allControlModulesRequireApproval).toBe(false);
     expect(state.unprotectedControlSurface).toBe(true);
   });
 
-  it('all annotated with a handler attached is gated', () => {
-    const c = client(HOST_CONTROL);
-    registerControlModule(c, 'system.control.custom_thing', true);
-    const ex = c.executor;
-    ex.setApprovalHandler({
-      requestApproval: () => {
-        throw new Error('not invoked');
-      },
-      checkApproval: () => {
-        throw new Error('not invoked');
-      },
-    });
-
-    const state = ex.governanceState();
-    expect(state.allControlModulesRequireApproval).toBe(true);
-    expect(state.unprotectedControlSurface).toBe(false);
-  });
-});
-
-describe('governanceState — accessor contract', () => {
-  it('is a pure read', () => {
-    const ex = client(HOST_CONTROL).executor;
-    expect(ex.governanceState()).toEqual(ex.governanceState());
+  it('reads live registrations without calling configured providers', () => {
+    const registry = new Registry();
+    const authorizer = new DenyAllAuthorizer();
+    const authorize = vi.spyOn(authorizer, 'authorize');
+    const executor = new Executor({ registry, authorizer });
+    const before = executor.governanceState();
+    expect(executor.governanceState()).toEqual(before);
+    register(registry, controlModule, true);
+    const after = executor.governanceState();
+    expect(before.controlModulesRegistered).toBe(false);
+    expect(after.controlModulesRegistered).toBe(true);
+    expect(executor.governanceState()).toEqual(after);
+    expect(authorize).not.toHaveBeenCalled();
   });
 
-  it('is live, not cached', () => {
-    const ex = client(HOST_CONTROL).executor;
-    const before = ex.governanceState();
-    ex.setAcl(denyAll());
-    const after = ex.governanceState();
-    expect(before.aclConfigured).toBe(false);
-    expect(after.aclConfigured).toBe(true);
-  });
-
-  it('returns booleans only — no ACL, handler or policy leaks out', () => {
-    const state = client(HOST_CONTROL).executor.governanceState();
+  it('returns boolean observations without exposing configured providers', () => {
+    const state = new Executor({ registry: new Registry() }).governanceState();
     for (const [field, value] of Object.entries(state)) {
-      expect(typeof value, `${field}`).toBe('boolean');
+      expect(typeof value, field).toBe('boolean');
     }
   });
 });

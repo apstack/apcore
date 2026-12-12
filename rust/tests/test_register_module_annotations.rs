@@ -10,19 +10,24 @@
 //! SILENTLY BYPASSED — a security-relevant divergence from apcore-python /
 //! apcore-typescript, whose `register` paths derive annotations from the module.
 
+use crate::governed_client;
+use governed_client::governed_config;
+
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 
-use apcore::approval::AlwaysDenyHandler;
+use apcore::approval::InMemoryGovernedApprovalHandler;
+use apcore::authorizer::{
+    AccessDecision, AuthorizationPhase, AuthorizationRequest, Authorizer, VisibilityDecision,
+};
 use apcore::context::Context;
 use apcore::errors::{ErrorCode, ModuleError};
 use apcore::module::{Module, ModuleAnnotations};
 use apcore::registry::registry::{ModuleDescriptor, Registry};
-use apcore::acl_provider::AccessDecision;
-use apcore::{AclProvider, Executor, ExecutorSettings};
+use apcore::Executor;
 
 /// A sensitive tool that declares it requires approval via the trait method.
 #[derive(Debug)]
@@ -107,21 +112,25 @@ struct PauseAcl {
 }
 
 #[async_trait]
-impl AclProvider for PauseAcl {
-    fn as_any(&self) -> &dyn std::any::Any { self }
-
-    fn check_access(&self, _: Option<&str>, _: &str, _: Option<&Context<Value>>, _: Option<&Value>) -> AccessDecision {
-        AccessDecision::new("deny", false, None, "only the async fixture path grants")
+impl Authorizer for PauseAcl {
+    async fn authorize(
+        &self,
+        request: &AuthorizationRequest,
+    ) -> Result<AccessDecision, ModuleError> {
+        if request.phase == AuthorizationPhase::PreExecute {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
+        Ok(AccessDecision::allow())
     }
 
-    async fn check_access_async(&self, _: Option<&str>, _: &str, _: Option<&Context<Value>>, _: Option<&Value>) -> AccessDecision {
-        self.entered.notify_one();
-        self.resume.notified().await;
-        AccessDecision::new("allow", false, None, "fixture resumed")
-    }
-
-    fn evaluate_visibility(&self, _: Option<&str>, _: &str, _: Option<&Context<Value>>) -> Option<apcore::AccessHint> {
-        None
+    fn check_visibility(
+        &self,
+        _: &str,
+        _: &ModuleDescriptor,
+        _: &Context<Value>,
+    ) -> Result<VisibilityDecision, ModuleError> {
+        Ok(VisibilityDecision::denied("fixture denies discovery"))
     }
 }
 
@@ -129,7 +138,6 @@ impl AclProvider for PauseAcl {
 async fn invocation_keeps_its_descriptor_while_waiting_for_acl() {
     let condition = Arc::new(PauseAcl::default());
     let id = "test.versioned";
-    let acl: Arc<dyn AclProvider> = condition.clone();
     let registry = Arc::new(Registry::new());
     let descriptor: ModuleDescriptor = serde_json::from_value(json!({
         "module_id": id,
@@ -144,13 +152,10 @@ async fn invocation_keeps_its_descriptor_while_waiting_for_acl() {
     registry
         .register(id, Box::new(PlainModule), descriptor)
         .unwrap();
-    let executor = Executor::with_options(
-        registry.clone(),
-        ExecutorSettings::default(),
-        None,
-        Some(acl),
-        Some(Box::new(AlwaysDenyHandler)),
-    );
+    let mut config = governed_config();
+    config.authorizer = Some(condition.clone());
+    config.approval_handler = Some(Arc::new(InMemoryGovernedApprovalHandler::new("rejected")));
+    let executor = Executor::in_memory_governed(registry.clone(), config);
     let execution = executor.call(id, json!({}), None, None);
     let register_replacement = async {
         condition.entered.notified().await;
@@ -195,8 +200,9 @@ async fn approval_gate_fires_after_register_module() {
         .register_module("executor.crm.delete", Box::new(SensitiveModule))
         .expect("register_module");
 
-    let mut executor = Executor::with_settings(registry, ExecutorSettings::default());
-    executor.set_approval_handler(Box::new(AlwaysDenyHandler));
+    let mut config = governed_config();
+    config.approval_handler = Some(Arc::new(InMemoryGovernedApprovalHandler::new("rejected")));
+    let executor = Executor::in_memory_governed(registry, config);
 
     let result = executor
         .call("executor.crm.delete", json!({}), None, None)

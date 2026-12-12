@@ -6,9 +6,12 @@ import asyncio
 import threading
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from typing import Literal, TypeVar
+from typing import TYPE_CHECKING, Literal, TypeVar
 
 from apcore.errors import ModuleError
+
+if TYPE_CHECKING:
+    from apcore.clock import Clock
 
 __all__ = [
     "CancelReason",
@@ -176,7 +179,12 @@ class _AwaitDeadlineExpired(TimeoutError):
 
 
 async def _await_with_cancellation(
-    operation: Callable[[], Awaitable[R]], token: CancelToken | None, timeout: float | None
+    operation: Callable[[], Awaitable[R]],
+    token: CancelToken | None,
+    timeout: float | None,
+    *,
+    clock: Clock | None = None,
+    deadline_ms: int | None = None,
 ) -> R:
     """Bound an async operation independently of its cancellation cooperation."""
     if token is not None:
@@ -186,6 +194,11 @@ async def _await_with_cancellation(
     loop = asyncio.get_running_loop()
     expires_at = loop.time() + timeout if timeout is not None else None
     cancelled = loop.create_future()
+
+    def expired() -> bool:
+        return (expires_at is not None and loop.time() >= expires_at) or (
+            clock is not None and deadline_ms is not None and clock.monotonic_ms() >= deadline_ms
+        )
 
     def report_cancellation() -> None:
         if not cancelled.done():
@@ -198,25 +211,30 @@ async def _await_with_cancellation(
     async def run() -> R:
         if token is not None:
             token.check()
-        if expires_at is not None and loop.time() >= expires_at:
+        if expired():
             raise _AwaitDeadlineExpired()
         return await operation()
 
     unsubscribe = token._listen(signal_cancellation) if token is not None else None
     task = asyncio.create_task(run())
+    timer = asyncio.create_task(clock.sleep_until_ms(deadline_ms)) if clock is not None and deadline_ms is not None else None
+    waiters = (task, cancelled, timer) if timer is not None else (task, cancelled)
     try:
-        await asyncio.wait((task, cancelled), timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        await asyncio.wait(waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
         if token is not None:
             token.check()
         if cancelled.done():
             raise ExecutionCancelledError()
-        if expires_at is not None and (not task.done() or loop.time() >= expires_at):
+        if expired() or not task.done():
             raise _AwaitDeadlineExpired()
         return task.result()
     finally:
         if unsubscribe is not None:
             unsubscribe()
         cancelled.cancel()
+        if timer is not None:
+            timer.cancel()
+            timer.add_done_callback(_consume_task_result)
         if not task.done():
             task.cancel()
             task.add_done_callback(_consume_task_result)

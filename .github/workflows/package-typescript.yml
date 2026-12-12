@@ -142,6 +142,31 @@ jobs:
           if (!core.APCore || "Config" in core) throw new Error("invalid Core Profile exports");
           EOF
           node --conditions=browser --experimental-import-meta-resolve verify-browser.mjs
+          npm install --ignore-scripts --no-audit --no-fund esbuild@0.28.2
+          cat > core-browser-entry.mjs <<'EOF'
+          import { AllowAllAuthorizer, APCore, NoopAuditSink } from 'apcore-js';
+
+          async function run() {
+            const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
+            await client.register('browser.echo', {
+              description: 'Echo a browser input',
+              inputSchema: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'] },
+              outputSchema: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'] },
+              execute: (inputs) => inputs,
+            });
+            const result = await client.call('browser.echo', { value: 'installed-core' });
+            if (result.value !== 'installed-core') throw new Error('Unexpected Core browser call result');
+            document.body.dataset.core = 'passed';
+          }
+
+          run().catch(error => { document.body.textContent = String(error); });
+          EOF
+          ./node_modules/.bin/esbuild core-browser-entry.mjs --bundle --platform=browser --outfile=core-browser.js
+          printf '<!doctype html><body><script src="./core-browser.js"></script>\n' > core-browser.html
+          google-chrome --headless --no-sandbox --disable-gpu --user-data-dir="$temporary/chrome" \
+            --virtual-time-budget=5000 --dump-dom "file://$temporary/core-browser.html" > core-browser-result.html
+          cat core-browser-result.html
+          grep -F 'data-core="passed"' core-browser-result.html
           node --input-type=module -e 'import {accessSync} from "node:fs"; for (const entry of ["index", "core", "context-keys"]) accessSync(`node_modules/apcore-js/dist/${entry}.d.ts`);'
           npm install --ignore-scripts "${kit[0]}"
           node verify-no-yaml.mjs

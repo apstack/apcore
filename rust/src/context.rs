@@ -398,6 +398,7 @@ pub struct ContextRuntime {
     pub(crate) budget: Option<Arc<CallBudget>>,
     pub(crate) active_budget: Weak<BudgetPermit>,
     pub(crate) governed_duration_ms: Option<f64>,
+    pub(crate) governed_deadline_ms: Option<i64>,
     pub(crate) idempotency_key: Option<String>,
     pub(crate) audit_capture: Option<crate::audit::AuditDiagnosticCapture>,
     pub(crate) audit_intent_failure: Option<String>,

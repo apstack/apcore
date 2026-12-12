@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { APCore, CancelToken, Context, Executor, Middleware, Registry } from '../fixtures/node-host.js';
+import { CallbackAuthorizer } from '../../src/authorizer.js';
+import { APCore, CancelToken, Context, Executor, Registry } from '../fixtures/node-host.js';
 
 function gate() {
   let open!: () => void;
@@ -186,30 +187,34 @@ describe('module lifecycle through APCore', () => {
     expect(onUnload).toHaveBeenCalledOnce();
   });
 
-  it('rejects a call paused before execute even when the same module object was registered again', async () => {
-    const client = new APCore();
+  it('rejects a paused admission when the same module object is registered again', async () => {
     const entered = gate();
     const finish = gate();
     const execute = vi.fn(() => ({ called: true }));
     const module = moduleWith({ execute });
-    client.use(new class extends Middleware {
-      override async before(_id: string, inputs: Record<string, unknown>): Promise<null> {
-        if (inputs['hold'] === true) {
-          entered.open();
-          await finish.ready;
-        }
-        return null;
+    const authorizer = new CallbackAuthorizer(async request => {
+      if (request.phase === 'post_validation' && request.inputs?.['hold'] === true) {
+        entered.open();
+        await finish.ready;
       }
+      return { verdict: 'allow' };
     });
+    const client = new APCore({ authorizer });
     await client.register('probe.transient', module);
 
     const waiting = client.call('probe.transient', { hold: true });
     await entered.ready;
-    expect(client.registry.unregister('probe.transient')).toBe(true);
-    await client.register('probe.transient', module);
-    finish.open();
+    try {
+      expect(client.registry.unregister('probe.transient')).toBe(true);
+      await client.register('probe.transient', module);
+    } finally {
+      finish.open();
+    }
 
-    await expect(waiting).rejects.toMatchObject({ code: 'MODULE_NOT_FOUND' });
+    await expect(waiting).rejects.toMatchObject({
+      code: 'APPROVAL_DENIED',
+      message: expect.stringContaining('generation stale'),
+    });
     expect(execute).not.toHaveBeenCalled();
     await expect(client.call('probe.transient')).resolves.toEqual({ called: true });
   });

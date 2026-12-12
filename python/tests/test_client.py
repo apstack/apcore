@@ -213,7 +213,7 @@ class TestAPCoreConstruction:
             with pytest.raises(ModuleDisabledError):
                 client.call("test.toggle")
             with pytest.raises(ModuleDisabledError):
-                executor.call_with_trace("test.toggle", strategy="standard")
+                executor.call_with_trace("test.toggle")
             client.registry.enable("test.toggle")
             assert client.call("test.toggle") == {"result": 1}
         finally:

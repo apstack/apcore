@@ -23,9 +23,9 @@ use apcore::{
     canonical_args_digest, deadline_race_error_code, ApprovalBinding, ApprovalConsumeResult,
     ApprovalRequest, ApprovalResult, ApprovalVerification, AuditAck, AuditFailurePolicy,
     AuditPhase, AuditRecord, AuditSink, CancelReason, CancelToken, Context, ErrorCode,
-    ExecutionPolicy, Executor, FakeClock, GovernedApprovalHandler, GovernedConfig,
-    InMemoryAuditSink, InMemoryGovernedApprovalHandler, Middleware, Module, ModuleAnnotations,
-    ModuleError, Registry,
+    ExecutionPolicy, Executor, ExecutorSettings, FakeClock, GovernedApprovalHandler,
+    GovernedConfig, InMemoryAuditSink, InMemoryGovernedApprovalHandler, Middleware, Module,
+    ModuleAnnotations, ModuleError, Registry,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -71,6 +71,162 @@ impl Module for AuthzMod {
         self.preview_ran.store(true, Ordering::SeqCst);
         Some(apcore::PreviewResult::default())
     }
+}
+
+fn deadline_probe(clock: Arc<FakeClock>, authorizer: CallbackAuthorizer) -> Executor {
+    let registry = Registry::new();
+    let module = AuthzMod {
+        input_schema: json!({"type": "object"}),
+        starts: Arc::default(),
+        preview_ran: Arc::default(),
+    };
+    registry
+        .register_versioned("demo.deadline", Box::new(module), None, None)
+        .unwrap();
+    let mut config = GovernedConfig::default();
+    config.clock = Some(clock);
+    config.authorizer = Some(Arc::new(authorizer));
+    config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
+    Executor::in_memory_governed_with_settings(
+        registry,
+        config,
+        ExecutorSettings {
+            global_timeout: 100,
+            ..Default::default()
+        },
+    )
+}
+
+#[tokio::test]
+async fn test_dispatched_timeout_obeys_module_idempotence() {
+    struct PendingModule {
+        started: Arc<tokio::sync::Notify>,
+        idempotent: bool,
+    }
+
+    #[async_trait]
+    impl Module for PendingModule {
+        fn description(&self) -> &'static str {
+            "Wait for the execution timeout"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn output_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn annotations(&self) -> ModuleAnnotations {
+            ModuleAnnotations {
+                idempotent: self.idempotent,
+                ..Default::default()
+            }
+        }
+
+        async fn execute(
+            &self,
+            _inputs: Value,
+            _context: &Context<Value>,
+        ) -> Result<Value, ModuleError> {
+            self.started.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    for idempotent in [false, true] {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let clock = Arc::new(FakeClock::new(0, None));
+        let registry = Registry::new();
+        registry
+            .register_versioned(
+                "test.timeout",
+                Box::new(PendingModule {
+                    started: started.clone(),
+                    idempotent,
+                }),
+                None,
+                None,
+            )
+            .unwrap();
+        let mut config = GovernedConfig::default();
+        config.authorizer = Some(Arc::new(AllowAllAuthorizer));
+        config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
+        config.clock = Some(clock.clone());
+        let executor = Executor::in_memory_governed_with_settings(
+            registry,
+            config,
+            ExecutorSettings {
+                global_timeout: 100,
+                ..Default::default()
+            },
+        );
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(
+                executor.call("test.timeout", json!({}), None, None),
+                async {
+                    started.notified().await;
+                    clock.advance(100);
+                }
+            )
+        })
+        .await
+        .unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(error.code, ErrorCode::ModuleTimeout);
+        assert_eq!(error.retryable, Some(idempotent));
+    }
+}
+
+#[tokio::test]
+async fn test_governed_timeout_is_independent_of_wall_clock() {
+    let clock = Arc::new(FakeClock::new(500, Some(1_000_000)));
+    let authorizer = CallbackAuthorizer::new({
+        let clock = Arc::clone(&clock);
+        move |request| {
+            if request.phase == AuthorizationPhase::PreExecute {
+                clock.set_wall_utc_ms(Some(2_000_000));
+            }
+            async { Ok(AccessDecision::allow()) }
+        }
+    });
+    let executor = deadline_probe(clock, authorizer);
+
+    assert_eq!(
+        executor
+            .call("demo.deadline", json!({}), None, None)
+            .await
+            .unwrap(),
+        json!({"ok": true})
+    );
+}
+
+#[tokio::test]
+async fn test_governed_timeout_bounds_pending_authorization() {
+    let clock = Arc::new(FakeClock::new(500, Some(1_000_000)));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let authorizer = CallbackAuthorizer::new({
+        let entered = Arc::clone(&entered);
+        move |_| {
+            entered.notify_one();
+            std::future::pending::<Result<AccessDecision, ModuleError>>()
+        }
+    });
+    let executor = deadline_probe(Arc::clone(&clock), authorizer);
+    let err = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        let (result, ()) = tokio::join!(
+            executor.call("demo.deadline", json!({}), None, None),
+            async {
+                entered.notified().await;
+                clock.advance(100);
+            }
+        );
+        result.unwrap_err()
+    })
+    .await
+    .unwrap();
+    assert_eq!(err.code, ErrorCode::ModuleTimeout);
 }
 
 fn parse_verdict(s: &str) -> DecisionVerdict {
@@ -302,6 +458,9 @@ impl Module for ApprovalMod {
     fn description(&self) -> &'static str {
         "Approval binding module"
     }
+    fn tags(&self) -> Vec<String> {
+        vec!["reports".to_string()]
+    }
     fn input_schema(&self) -> Value {
         self.input_schema.clone()
     }
@@ -340,6 +499,12 @@ impl GovernedApprovalHandler for SpyApprovalHandler {
         &self,
         request: &ApprovalRequest,
     ) -> Result<ApprovalResult, ModuleError> {
+        assert_eq!(
+            request.description.as_deref(),
+            Some("Approval binding module")
+        );
+        assert_eq!(request.tags, ["reports"]);
+        assert!(request.annotations.requires_approval);
         self.approval_requests.fetch_add(1, Ordering::SeqCst);
         self.inner.request_approval(request).await
     }
@@ -424,6 +589,7 @@ async fn test_final_snapshot_approval_binding_fixture() {
             let mut desc: ModuleDescriptor = serde_json::from_value(json!({
                 "module_id": module_id,
                 "description": "Approval binding module",
+                "tags": ["reports"],
                 "input_schema": input_schema,
                 "output_schema": {"type": "object"},
                 "version": module_version
@@ -662,7 +828,7 @@ async fn audit_capture_is_local_to_each_call_with_shared_application_data() {
             Box::new(AuditMod {
                 input_schema: json!({"type": "object"}),
                 behavior: "success".into(),
-                starts: Default::default(),
+                starts: Arc::default(),
             }),
         )
         .unwrap();
@@ -672,7 +838,7 @@ async fn audit_capture_is_local_to_each_call_with_shared_application_data() {
     governance.audit_sink = Some(Arc::new(SpySink {
         intent_ack: false,
         outcome_ack: true,
-        order_log: Default::default(),
+        order_log: Arc::default(),
         recorded: records.clone(),
     }));
     governance.audit_failure_policy = AuditFailurePolicy::FailOpen;
@@ -1390,7 +1556,7 @@ fn test_perception_pure_memory_fixture() {
         let case_id = case["id"].as_str().unwrap();
         let expected = &case["expected"];
         match case["action"].as_str().unwrap() {
-            "error_history_replay" => continue, // Driven by test_observability_hardening_conformance.
+            "error_history_replay" => (), // Driven by test_observability_hardening_conformance.
             "error_history_evict" => {
                 let clk = Arc::new(FakeClock::new(100, None));
                 let hist = ErrorHistory::new(
@@ -1582,6 +1748,58 @@ impl apcore::StreamingModule for StreamDemoMod {
         };
         Box::pin(futures_util::stream::iter(chunks.into_iter().map(Ok)))
     }
+}
+
+#[tokio::test]
+async fn test_governed_stream_preserves_module_stream_hook() {
+    use futures_util::StreamExt;
+
+    struct UntypedStream;
+
+    #[async_trait]
+    impl Module for UntypedStream {
+        fn description(&self) -> &'static str {
+            "Module with a legacy stream hook"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn output_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        async fn execute(
+            &self,
+            _inputs: Value,
+            _ctx: &Context<Value>,
+        ) -> Result<Value, ModuleError> {
+            panic!("streaming entry must use Module::stream")
+        }
+
+        fn stream(&self, _inputs: Value, _ctx: &Context<Value>) -> Option<apcore::ChunkStream> {
+            Some(Box::pin(futures_util::stream::iter([
+                Ok(json!({"part": 1})),
+                Ok(json!({"part": 2})),
+            ])))
+        }
+    }
+
+    let registry = Registry::new();
+    registry
+        .register_versioned("demo.untyped_stream", Box::new(UntypedStream), None, None)
+        .unwrap();
+    let mut config = GovernedConfig::default();
+    config.authorizer = Some(Arc::new(AllowAllAuthorizer));
+    config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
+    let executor = Executor::in_memory_governed(registry, config);
+    let chunks: Vec<_> = executor
+        .stream("demo.untyped_stream", json!({}), None, None)
+        .collect()
+        .await;
+    let values = chunks.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(values, [json!({"part": 1}), json!({"part": 2})]);
 }
 
 #[tokio::test]
@@ -2006,8 +2224,14 @@ async fn test_governed_public_paths_and_hardening() {
     let completion = completion_handle.await;
     assert_eq!(collected.len(), 2);
     assert_eq!(completion.reason, apcore::StreamEndReason::Completed);
-    assert_eq!(completion.output_validation, apcore::StreamStepOutcome::Passed);
-    assert_eq!(completion.middleware_after, apcore::StreamStepOutcome::Passed);
+    assert_eq!(
+        completion.output_validation,
+        apcore::StreamStepOutcome::Passed
+    );
+    assert_eq!(
+        completion.middleware_after,
+        apcore::StreamStepOutcome::Passed
+    );
     assert_eq!(
         allow_sink
             .records()
@@ -2361,9 +2585,10 @@ async fn governed_usage_timing_isolates_siblings_while_audit_settles() {
         sink.release.notify_one();
         result
     };
-    let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        tokio::join!(first, sibling)
-    })
+    let (first, second) = Box::pin(tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        async { tokio::join!(first, sibling) },
+    ))
     .await
     .unwrap();
     first.unwrap();

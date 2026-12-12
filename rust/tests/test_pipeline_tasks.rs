@@ -1,13 +1,13 @@
 // Integration tests for pipeline tasks:
 // executor-refactor, preset-strategies, call-with-trace, introspection
 
-use apcore::executor::ExecutorSettings;
 use apcore::errors::ModuleError;
-use apcore::pipeline::{ExecutionStrategy, PipelineContext, Step, StepResult};
+use apcore::executor::ExecutorSettings;
+use apcore::pipeline::{ExecutionStrategy, PipelineContext, PipelineEngine, Step, StepResult};
 use apcore::registry::registry::Registry;
 use apcore::{
     build_internal_strategy, build_performance_strategy, build_standard_strategy,
-    build_testing_strategy, list_strategies, register_strategy, Executor,
+    build_testing_strategy, Executor,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -44,30 +44,6 @@ impl Step for OutputStep {
         ctx.output = Some(self.output.clone());
         Ok(StepResult::continue_step())
     }
-}
-
-// ---------------------------------------------------------------------------
-// Task 1: executor-refactor — with_strategy stores strategy
-// ---------------------------------------------------------------------------
-
-#[test]
-fn test_executor_with_strategy_stores_strategy() {
-    let registry = Registry::new();
-    let config = ExecutorSettings::default();
-    let strategy = build_testing_strategy();
-
-    let executor = Executor::with_settings_and_strategy(registry, config, strategy);
-
-    let stored = executor.strategy();
-    assert_eq!(stored.name(), "testing");
-}
-
-#[test]
-fn test_executor_new_has_standard_strategy() {
-    let registry = Registry::new();
-    let config = ExecutorSettings::default();
-    let executor = Executor::with_settings(registry, config);
-    assert_eq!(executor.strategy().name(), "standard");
 }
 
 // ---------------------------------------------------------------------------
@@ -117,165 +93,59 @@ fn test_preset_performance_strategy() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn test_call_with_trace_returns_output_and_trace() {
-    let registry = Registry::new();
-    let config = ExecutorSettings::default();
-
+async fn custom_steps_run_in_the_standalone_pipeline_engine() {
     let strategy = ExecutionStrategy::new(
         "simple",
         vec![Box::new(OutputStep::new(serde_json::json!({"result": 42})))],
     )
     .unwrap();
-
-    let executor = Executor::with_settings_and_strategy(registry, config, strategy);
-    let (output, trace) = executor
-        .call_with_trace("test_mod", serde_json::json!({}), None, None, None)
-        .await
-        .unwrap();
-
-    assert_eq!(output, serde_json::json!({"result": 42}));
+    let inputs = serde_json::json!({});
+    let mut context = PipelineContext::new(
+        "test_mod",
+        inputs.clone(),
+        apcore::Context::anonymous(),
+        strategy.name(),
+    );
+    let (output, trace) = PipelineEngine::run(&strategy, &mut context).await.unwrap();
+    assert_eq!(output, Some(serde_json::json!({"result": 42})));
     assert!(trace.success);
-    assert_eq!(trace.steps.len(), 1);
     assert_eq!(trace.steps[0].name, "output_step");
     assert_eq!(trace.strategy_name, "simple");
-}
 
-// Sync finding A-D-005 (D-19): call_with_trace accepts and forwards
-// version_hint like call(), so the trace variant shares call()'s
-// version-negotiation semantics.
-#[tokio::test]
-async fn test_call_with_trace_accepts_version_hint() {
-    let registry = Registry::new();
-    let config = ExecutorSettings::default();
-
-    let strategy = ExecutionStrategy::new(
-        "simple",
-        vec![Box::new(OutputStep::new(serde_json::json!({"result": 7})))],
-    )
-    .unwrap();
-
-    let executor = Executor::with_settings_and_strategy(registry, config, strategy);
-    let (output, trace) = executor
-        .call_with_trace("test_mod", serde_json::json!({}), None, Some("1.0.0"), None)
+    let executor = Executor::new_default(Registry::new());
+    let error = executor
+        .call_with_trace("test_mod", inputs, None, None, Some(&strategy))
         .await
-        .unwrap();
-
-    assert_eq!(output, serde_json::json!({"result": 7}));
-    assert!(trace.success);
+        .unwrap_err();
+    assert_eq!(error.code, apcore::ErrorCode::PipelineConfigurationError);
 }
 
 #[tokio::test]
-async fn test_call_with_trace_strategy_override() {
-    let registry = Registry::new();
-    let config = ExecutorSettings::default();
-
-    let default_strategy = ExecutionStrategy::new(
-        "default",
-        vec![Box::new(OutputStep::new(
-            serde_json::json!({"from": "default"}),
-        ))],
-    )
-    .unwrap();
-
-    let override_strategy = ExecutionStrategy::new(
-        "override",
-        vec![Box::new(OutputStep::new(
-            serde_json::json!({"from": "override"}),
-        ))],
-    )
-    .unwrap();
-
-    let executor = Executor::with_settings_and_strategy(registry, config, default_strategy);
-
-    // Override should take precedence
-    let (output, trace) = executor
+async fn trace_calls_share_governed_module_lookup() {
+    let executor = Executor::with_settings(Registry::new(), ExecutorSettings::default());
+    let result = executor
         .call_with_trace(
-            "mod",
+            "nonexistent",
             serde_json::json!({}),
             None,
+            Some("1.0.0"),
             None,
-            Some(&override_strategy),
         )
-        .await
-        .unwrap();
-
-    assert_eq!(output, serde_json::json!({"from": "override"}));
-    assert_eq!(trace.strategy_name, "override");
-}
-
-#[tokio::test]
-async fn test_call_with_trace_no_override_uses_default_strategy() {
-    let registry = Registry::new();
-    let config = ExecutorSettings::default();
-    let executor = Executor::with_settings(registry, config);
-
-    // Passing None for strategy uses the executor's default strategy.
-    // Module lookup will fail since the registry is empty, but the
-    // strategy itself is always available.
-    let result = executor
-        .call_with_trace("nonexistent", serde_json::json!({}), None, None, None)
         .await;
-
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert_eq!(err.code, apcore::errors::ErrorCode::ModuleNotFound);
-}
-
-// ---------------------------------------------------------------------------
-// Task 4: introspection — register_strategy, list_strategies, describe_pipeline
-// ---------------------------------------------------------------------------
-
-#[test]
-fn test_register_and_list_strategies() {
-    let strategy = build_internal_strategy();
-    let info = strategy.info();
-    assert_eq!(info.name, "internal");
-    assert_eq!(info.step_count, 9);
-
-    register_strategy(info);
-
-    let all = list_strategies();
-    assert!(
-        all.iter().any(|s| s.name == "internal"),
-        "internal strategy should be in the registry"
-    );
+    let error = result.unwrap_err();
+    assert_eq!(error.code, apcore::ErrorCode::ModuleNotFound);
 }
 
 #[test]
-fn test_executor_list_strategies_includes_the_current_strategy() {
-    // The module-level `list_strategies()` reports the global registry, which
-    // is not pre-seeded with the built-ins — so before this fix a default
-    // executor answered the AI-strategy-selection query with an empty menu.
-    // `core-executor.md` requires "the executor's current strategy plus one
-    // for every strategy registered".
-    let registry = Registry::new();
-    let config = ExecutorSettings::default();
-    let executor = Executor::with_settings(registry, config);
-
-    let all = executor.list_strategies();
-    assert!(
-        !all.is_empty(),
-        "a default executor must report at least its own strategy"
-    );
-    assert_eq!(
-        all[0].name,
-        executor.strategy().info().name,
-        "the current strategy must come first"
-    );
-
-    // A registered strategy joins it, without displacing the current one.
-    register_strategy(build_internal_strategy().info());
-    let all = executor.list_strategies();
-    assert_eq!(all[0].name, executor.strategy().info().name);
-    assert!(all.iter().any(|s| s.name == "internal"));
-
-    // Names are unique — the current strategy is not repeated when it is also
-    // present in the registry.
-    let mut names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
-    let before = names.len();
-    names.sort_unstable();
-    names.dedup();
-    assert_eq!(before, names.len(), "strategy names must be deduped");
+fn strategy_introspection_is_executor_local() {
+    let first = Executor::new_default(Registry::new());
+    let second = Executor::with_settings(Registry::new(), ExecutorSettings::default());
+    for executor in [&first, &second] {
+        let strategies = executor.list_strategies();
+        assert_eq!(strategies.len(), 1);
+        assert_eq!(strategies[0].name, "governed");
+        assert_eq!(strategies[0].name, executor.describe_pipeline().name);
+    }
 }
 
 #[test]

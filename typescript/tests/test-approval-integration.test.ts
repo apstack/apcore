@@ -1,4 +1,5 @@
-import { ExecutionPolicy } from '../src/policy.js';
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
 /**
  * Integration tests for the approval system through the full executor pipeline.
  */
@@ -6,12 +7,10 @@ import { ExecutionPolicy } from '../src/policy.js';
 import { describe, expect, it, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import {
-  AutoApproveHandler,
-  CallbackApprovalHandler,
   createApprovalResult,
   InMemoryGovernedApprovalHandler,
 } from '../src/approval.js';
-import type { ApprovalHandler, ApprovalRequest, ApprovalResult } from '../src/approval.js';
+import type { ApprovalRequest } from '../src/approval.js';
 import { InMemoryAuditSink } from '../src/audit.js';
 import { AllowAllAuthorizer, DenyAllAuthorizer } from '../src/authorizer.js';
 import { Context, createIdentity } from '../src/context.js';
@@ -116,7 +115,6 @@ function governedExecutor(
 ): Executor {
   return new Executor({
     registry,
-    governed: true,
     authorizer: new AllowAllAuthorizer(),
     auditSink: new InMemoryAuditSink(),
     governedApprovalHandler,
@@ -254,40 +252,35 @@ describe('ApprovalCallback', () => {
 describe('ApprovalPhaseB', () => {
   it('validates the resume request through the scoped handler', async () => {
     const registry = await createTestRegistry();
-    let pendingArgs: Record<string, unknown> | null = null;
-    const handler: ApprovalHandler = {
-      async requestApproval(request: ApprovalRequest) {
-        pendingArgs = { ...request.arguments };
-        return createApprovalResult({ status: 'pending', approvalId: 'test-resume-credential' });
-      },
-      async checkApproval() {
-        throw new Error('The status query cannot authorize execution');
-      },
-      async checkApprovalForCall(approvalId: string, request: ApprovalRequest) {
-        expect(request.moduleId).toBe('admin.delete_user');
-        expect(request.context.identity?.id).toBe('operator');
-        expect(request.arguments).toEqual(pendingArgs);
-        expect(approvalId).toBe('test-resume-credential');
-        pendingArgs = null;
-        return createApprovalResult({ status: 'approved', approvedBy: 'reviewer' });
-      },
-    };
-
-    const executor = new Executor({ registry, approvalHandler: handler });
+    const handler = new InMemoryGovernedApprovalHandler('pending');
+    const requestApproval = vi.spyOn(handler, 'requestApproval');
+    const verifyApproval = vi.spyOn(handler, 'verifyApproval');
+    const consumeApproval = vi.spyOn(handler, 'consumeApproval');
+    const executor = governedExecutor(registry, handler);
     const context = Context.create(createIdentity('operator', 'user'));
-    await expect(executor.call('admin.delete_user', { user_id: '123' }, context)).rejects.toMatchObject({
-      approvalId: 'test-resume-credential',
-    });
+    await expect(executor.call('admin.delete_user', { user_id: '123' }, context)).rejects.toBeInstanceOf(ApprovalPendingError);
+    expect(requestApproval).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      moduleId: 'admin.delete_user',
+      context: expect.objectContaining({ identity: expect.objectContaining({ id: 'operator' }) }),
+      arguments: { user_id: '123' },
+    }));
+    const binding = requestApproval.mock.calls[0][0].binding!;
+    const credential = handler.lastIssuedCredential!;
+    expect(credential).toEqual(expect.any(String));
+    handler.issueGrant(credential, binding);
+
     const result = await executor.call('admin.delete_user', {
       user_id: '123',
-      _approval_token: 'test-resume-credential',
+      _approval_token: credential,
     }, context);
     expect(result['deleted']).toBe(true);
-    expect(pendingArgs).toBeNull();
+    expect(verifyApproval).toHaveBeenCalledExactlyOnceWith(credential, binding, expect.any(Number));
+    expect(consumeApproval).toHaveBeenCalledOnce();
   });
 
-  it('keeps synchronous approval working for a status-only handler', async () => {
-    const executor = new Executor({ registry: await createTestRegistry(), approvalHandler: new AutoApproveHandler() });
+  it('keeps inline approval independent of credential verification', async () => {
+    const handler = new InMemoryGovernedApprovalHandler('approved');
+    const executor = governedExecutor(await createTestRegistry(), handler);
     await expect(executor.call('admin.delete_user', { user_id: '123' })).resolves.toMatchObject({ deleted: true });
     await expect(executor.call('admin.delete_user', {
       user_id: '123', _approval_token: 'test-resume-credential',
@@ -357,12 +350,12 @@ describe('_approval_token versus additionalProperties: false', () => {
     return registry;
   }
 
-  async function issueStrictGrant(registry: Registry): Promise<InMemoryGovernedApprovalHandler> {
+  async function issueStrictGrant(registry: Registry, moduleId = 'probe.strict'): Promise<InMemoryGovernedApprovalHandler> {
     const handler = new InMemoryGovernedApprovalHandler('rejected');
-    const handle = registry.currentGenerationHandle('probe.strict');
+    const handle = registry.currentGenerationHandle(moduleId);
     handler.issueGrant('tok', {
       registryNamespace: registry.registryNamespace,
-      resolvedModuleId: 'probe.strict',
+      resolvedModuleId: moduleId,
       moduleVersion: '1.0.0',
       versionSlot: handle.versionSlot,
       registrationGeneration: handle.generation,
@@ -387,14 +380,15 @@ describe('_approval_token versus additionalProperties: false', () => {
     expect(seen).toEqual([{ a: 'x' }]);
   });
 
-  it('is stripped when approval is required but no handler is configured', async () => {
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  it('requires a governed handler when the call supplies a credential', async () => {
     const seen: Record<string, unknown>[] = [];
-    const executor = new Executor({ registry: await buildRegistry(true, seen), policy: new ExecutionPolicy([], { strict: false }) });
-    const result = await executor.call('probe.strict', { a: 'x', _approval_token: 'tok' });
-    warnSpy.mockRestore();
-    expect(result['ok']).toBe('x');
-    expect(seen[0]).not.toHaveProperty('_approval_token');
+    const executor = new Executor({
+      registry: await buildRegistry(true, seen),
+      authorizer: new LocalTestAuthorizer(),
+      auditSink: new LocalTestAuditSink(),
+    });
+    await expect(executor.call('probe.strict', { a: 'x', _approval_token: 'tok' })).rejects.toThrow(ApprovalDeniedError);
+    expect(seen).toEqual([]);
   });
 
   it('leaves the caller-supplied inputs object untouched', async () => {
@@ -405,7 +399,7 @@ describe('_approval_token versus additionalProperties: false', () => {
     expect(inputs['_approval_token']).toBe('tok');
   });
 
-  it('keeps the credential out of unary and native stream inputs when the gate is absent', async () => {
+  it('keeps a bound credential out of unary and native stream inputs without a declared approval requirement', async () => {
     const registry = new Registry();
     await registry.register('probe.streaming', {
       [STREAMING_MARKER]: true,
@@ -417,29 +411,24 @@ describe('_approval_token versus additionalProperties: false', () => {
         yield inputs;
       },
     });
-    const executor = new Executor({ registry });
-    executor.currentStrategy.remove('approval_gate');
-    const inspectedInputs = vi.fn();
-    executor.addStepMiddleware({ beforeStep: (_, state) => inspectedInputs({ ...state.context.inputs }) });
-    const inputs = { a: 'x', _approval_token: 'sample-credential' };
+    const unary = governedExecutor(registry, await issueStrictGrant(registry, 'probe.streaming'));
+    const streaming = governedExecutor(registry, await issueStrictGrant(registry, 'probe.streaming'));
+    const inputs = { a: 'x', _approval_token: 'tok' };
 
-    await expect(executor.callAsync('probe.streaming', inputs)).resolves.toEqual({ a: 'x' });
-    const stream = executor.streamWithCompletion('probe.streaming', inputs);
+    await expect(unary.callAsync('probe.streaming', inputs)).resolves.toEqual({ a: 'x' });
+    const stream = streaming.streamWithCompletion('probe.streaming', inputs);
     expect(await stream.chunks.next()).toEqual({ value: { a: 'x' }, done: false });
     expect(await stream.chunks.next()).toMatchObject({ done: true });
     await expect(stream.completion).resolves.toMatchObject({ reason: 'completed', output: { a: 'x' } });
 
-    expect(inspectedInputs).toHaveBeenCalled();
-    for (const [argumentsSeen] of inspectedInputs.mock.calls) expect(argumentsSeen).toEqual({ a: 'x' });
-    expect(inputs._approval_token).toBe('sample-credential');
+    expect(inputs._approval_token).toBe('tok');
   });
 
-  it('rejects malformed credentials on real calls with no gate', async () => {
-    const executor = new Executor({ registry: await buildRegistry(false, []) });
-    executor.currentStrategy.remove('approval_gate');
+  it('rejects malformed credentials without a declared approval requirement', async () => {
+    const executor = new Executor({ registry: await buildRegistry(false, []), authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await expect(executor.call('probe.strict', { a: 'x', _approval_token: 42 })).rejects.toMatchObject({
       code: 'GENERAL_INVALID_INPUT',
-      message: expect.stringContaining('_approval_token must be a string'),
+      message: expect.stringContaining('_approval_token must be a non-empty string'),
     });
   });
 
@@ -470,8 +459,9 @@ describe('_approval_token versus additionalProperties: false', () => {
     expect(consumeApproval).not.toHaveBeenCalled();
   });
 
-  it('gives approval a detached snapshot before trusted middleware rewrites nested inputs', async () => {
-    const requestApproval = vi.fn(async (_request: ApprovalRequest) => createApprovalResult({ status: 'approved' }));
+  it('gives approval and execution the same detached normalized snapshot', async () => {
+    const handler = new InMemoryGovernedApprovalHandler('approved');
+    const requestApproval = vi.spyOn(handler, 'requestApproval');
     const registry = new Registry();
     await registry.register('probe.snapshot', {
       description: 'Echo a nested value',
@@ -482,17 +472,18 @@ describe('_approval_token versus additionalProperties: false', () => {
     });
     const executor = new Executor({
       registry,
-      approvalHandler: new CallbackApprovalHandler(requestApproval),
-    });
-    executor.useBefore((_moduleId, inputs) => {
-      (inputs.message as { text: string }).text = 'normalized';
-      return null;
+      authorizer: new LocalTestAuthorizer(),
+      auditSink: new LocalTestAuditSink(),
+      governedApprovalHandler: handler,
+      normalizers: [(_moduleId, inputs) => ({ ...inputs, message: { text: 'normalized' } })],
     });
 
-    await expect(executor.call('probe.snapshot', { message: { text: 'caller value' } })).resolves.toEqual({
+    const original = { message: { text: 'caller value' } };
+    await expect(executor.call('probe.snapshot', original)).resolves.toEqual({
       message: { text: 'normalized' },
     });
+    expect(original).toEqual({ message: { text: 'caller value' } });
     expect(requestApproval).toHaveBeenCalledOnce();
-    expect(requestApproval.mock.calls[0][0].arguments).toEqual({ message: { text: 'caller value' } });
+    expect(requestApproval.mock.calls[0][0].arguments).toEqual({ message: { text: 'normalized' } });
   });
 });

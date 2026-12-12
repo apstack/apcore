@@ -29,8 +29,10 @@ import { describe, expect, it } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { Type } from '@sinclair/typebox';
-import { CallbackApprovalHandler, createApprovalResult } from '../src/approval.js';
+import { InMemoryGovernedApprovalHandler } from '../src/approval.js';
 import type { ApprovalRequest } from '../src/approval.js';
+import { NoopAuditSink } from '../src/audit.js';
+import { AllowAllAuthorizer } from '../src/authorizer.js';
 import { Context } from '../src/context.js';
 import { FunctionModule } from '../src/decorator.js';
 import { Executor } from '../src/executor.js';
@@ -95,15 +97,22 @@ describe('Conformance: ApprovalRequest.callerId / .action (D-03)', () => {
   fixture.test_cases.forEach((tc) => {
     it(tc.id, async () => {
       const captured: ApprovalRequest[] = [];
-      const handler = new CallbackApprovalHandler(async (request: ApprovalRequest) => {
-        captured.push(request);
-        return createApprovalResult({ status: 'approved', approvedBy: 'recorder' });
-      });
+      class RecordingApproval extends InMemoryGovernedApprovalHandler {
+        async requestApproval(request: ApprovalRequest) {
+          captured.push(request);
+          return super.requestApproval(request);
+        }
+      }
 
       const registry = new Registry();
       registry.register(tc.target_id, gatedModule(tc.target_id));
 
-      const executor = new Executor({ registry, approvalHandler: handler });
+      const executor = new Executor({
+        registry,
+        authorizer: new AllowAllAuthorizer(),
+        auditSink: new NoopAuditSink(),
+        governedApprovalHandler: new RecordingApproval('approved'),
+      });
 
       if (tc.caller_id === null) {
         // Top-level: a fresh Context that never passed through child().

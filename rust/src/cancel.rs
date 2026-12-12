@@ -15,7 +15,6 @@ struct ExecutionState {
     active: Mutex<HashMap<u64, ExecutionRecord>>,
     changed: tokio::sync::Notify,
     cancelled: tokio::sync::Notify,
-    retirement_requested: AtomicBool,
     timeout_error: OnceLock<Box<ModuleError>>,
     middleware_timings: Mutex<HashMap<usize, std::time::Instant>>,
     abort_requested: AtomicBool,
@@ -203,6 +202,7 @@ pub struct CancelToken {
     reason: Arc<Mutex<Option<CancelReason>>>,
     parent: Option<Arc<CancelToken>>,
     executions: Arc<ExecutionState>,
+    cancellation_observed: Option<Arc<AtomicBool>>,
 }
 
 /// Non-owning identity of an invocation's cancellation scope.
@@ -232,6 +232,7 @@ impl CancelToken {
             reason: Arc::new(Mutex::new(None)),
             parent: None,
             executions: Arc::new(ExecutionState::default()),
+            cancellation_observed: None,
         }
     }
 
@@ -265,6 +266,7 @@ impl CancelToken {
             reason: Arc::new(Mutex::new(None)),
             parent: Some(Arc::new(self.clone())),
             executions: Arc::new(ExecutionState::default()),
+            cancellation_observed: None,
         }
     }
 
@@ -322,16 +324,7 @@ impl CancelToken {
 
     /// Cancel the call directly admitted to a retiring registration.
     pub(crate) fn cancel_for_retirement(&self) {
-        if !self.is_cancelled() {
-            self.executions
-                .retirement_requested
-                .store(true, Ordering::Release);
-            self.cancel();
-        }
-    }
-
-    pub(crate) fn retirement_requested(&self) -> bool {
-        self.executions.retirement_requested.load(Ordering::Acquire)
+        self.cancel();
     }
 
     /// Publish the call's timeout before signalling its cooperative cancellation.
@@ -345,6 +338,15 @@ impl CancelToken {
         self.executions.timeout_error.get().map(Box::as_ref)
     }
 
+    /// Return a view of this invocation's token that records module-side
+    /// observation without capturing the runtime's own cancellation checks.
+    pub(crate) fn observe_cancellation(&self) -> (Self, Arc<AtomicBool>) {
+        let observed = Arc::new(AtomicBool::new(false));
+        let mut token = self.clone();
+        token.cancellation_observed = Some(Arc::clone(&observed));
+        (token, observed)
+    }
+
     /// Wait until this invocation or one of its parents is cancelled.
     /// Wait for a cooperative cancellation signal from this token or its parent.
     pub async fn cancelled(&self) {
@@ -355,6 +357,9 @@ impl CancelToken {
         // Register with each ancestor before rechecking the flag.
         if !self.is_cancelled() {
             futures_util::future::select_all(notifications).await;
+            if let Some(observed) = &self.cancellation_observed {
+                observed.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -503,6 +508,9 @@ impl CancelToken {
         let mut token = self;
         loop {
             if token.cancelled.load(Ordering::SeqCst) {
+                if let Some(observed) = &self.cancellation_observed {
+                    observed.store(true, Ordering::Release);
+                }
                 return true;
             }
             match token.parent.as_deref() {

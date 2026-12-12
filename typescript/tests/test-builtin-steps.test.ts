@@ -78,7 +78,6 @@ function makeMockApprovalHandler(result: ApprovalResult): ApprovalHandler {
   return {
     requestApproval: vi.fn().mockResolvedValue(result),
     checkApproval: vi.fn().mockResolvedValue(result),
-    checkApprovalForCall: vi.fn().mockResolvedValue(result),
   };
 }
 
@@ -312,7 +311,7 @@ describe('BuiltinApprovalGate', () => {
     await expect(step.execute(pctx)).rejects.toThrow(/pending/i);
   });
 
-  it('strips _approval_token from inputs and uses scoped approval', async () => {
+  it('strips the resume credential and rejects resumption in the standalone gate', async () => {
     const handler = makeMockApprovalHandler(createApprovalResult({ status: 'approved', approvedBy: 'admin' }));
     const step = new BuiltinApprovalGate(handler);
     const mod = makeModule({ annotations: { requiresApproval: true } });
@@ -320,12 +319,9 @@ describe('BuiltinApprovalGate', () => {
       module: mod,
       inputs: { key: 'value', _approval_token: 'tok123' },
     });
-    const result = await step.execute(pctx);
-    expect(result.action).toBe('continue');
+    await expect(step.execute(pctx)).rejects.toMatchObject({ code: 'APPROVAL_DENIED' });
     expect(handler.checkApproval).not.toHaveBeenCalled();
-    expect(handler.checkApprovalForCall).toHaveBeenCalledWith('tok123', expect.objectContaining({
-      arguments: { key: 'value' },
-    }));
+    expect(handler.requestApproval).not.toHaveBeenCalled();
     expect(pctx.inputs).not.toHaveProperty('_approval_token');
   });
 
@@ -683,21 +679,6 @@ describe('BuiltinReturnResult', () => {
 // ---------------------------------------------------------------------------
 
 describe('buildStandardStrategy', () => {
-  it('creates an ExecutionStrategy with 11 steps', () => {
-    const reg = makeRegistry();
-    const mm = new MiddlewareManager();
-    const strategy = buildStandardStrategy({
-      settings: null,
-      registry: reg,
-      acl: null,
-      approvalHandler: null,
-      middlewareManager: mm,
-    });
-    expect(strategy.name).toBe('standard');
-    // PROTOCOL_SPEC §5 11-step pipeline; toggle check inlined into module_lookup (sync A-D-011)
-    expect(strategy.steps).toHaveLength(11);
-  });
-
   it('has steps in the correct order', () => {
     const reg = makeRegistry();
     const mm = new MiddlewareManager();
@@ -708,6 +689,7 @@ describe('buildStandardStrategy', () => {
       approvalHandler: null,
       middlewareManager: mm,
     });
+    expect(strategy.name).toBe('standard');
     const names = strategy.stepNames();
     // PROTOCOL_SPEC §5 11-step pipeline (sync A-D-011)
     expect(names).toEqual([

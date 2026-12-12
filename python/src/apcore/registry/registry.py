@@ -2707,11 +2707,11 @@ class Registry:
                         _check_node(v, f"{path}.{defs_key}.{k}", depth + 1)
 
         _check_node(schema, label)
-        try:
-            from jsonschema import Draft202012Validator, SchemaError as _SchemaError
+        from jsonschema import Draft202012Validator, SchemaError
 
+        try:
             Draft202012Validator.check_schema(schema)
-        except _SchemaError as exc:
+        except SchemaError as exc:
             raise InvalidInputError(
                 message=f"Replacement module '{module_id}' has invalid {label}: {exc.message}"
             ) from exc

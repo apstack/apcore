@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use apcore::{
-    APCore, ApprovalHandler, ApprovalRequest, ApprovalResult, Context, ErrorCode, Executor,
-    ModuleError, ModulePack, PolicyEffect, PolicyEvaluationRequest, PolicyEvaluator, PolicyVerdict,
-    Registry, TypedHandle,
+    APCore, AllowAllAuthorizer, ApprovalBinding, ApprovalConsumeResult, ApprovalRequest,
+    ApprovalResult, ApprovalVerification, AuthorizationDecision, AuthorizationPhase,
+    CallbackAuthorizer, Context, ErrorCode, Executor, GovernedApprovalHandler, GovernedConfig,
+    ModuleError, ModulePack, NoopAuditSink, Registry, TypedHandle,
 };
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -18,9 +19,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::{layer::Context as SubscriberContext, prelude::*};
-
-#[path = "access_provider.rs"]
-mod access_provider;
 
 const SCHEMA_DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 static STARTS: AtomicUsize = AtomicUsize::new(0);
@@ -181,7 +179,7 @@ async fn echo_default(input: self::DefaultedInput) -> Result<self::DefaultedInpu
 #[tokio::test]
 async fn governed_authorization_reviews_the_validated_serde_representation() {
     use apcore::audit::InMemoryAuditSink;
-    use apcore::authorizer::{AccessDecision, AuthorizationPhase, CallbackAuthorizer};
+    use apcore::authorizer::{AuthorizationPhase, CallbackAuthorizer};
     use apcore::GovernedClientOptions;
 
     let mut options = GovernedClientOptions::default();
@@ -190,7 +188,7 @@ async fn governed_authorization_reviews_the_validated_serde_representation() {
         if request.phase == AuthorizationPhase::PostValidation {
             assert_eq!(request.inputs, Some(json!({"archived": false})));
         }
-        async { Ok(AccessDecision::allow()) }
+        async { Ok(AuthorizationDecision::allow()) }
     })));
     let client = APCore::in_memory_governed(options);
     echo_default::DECLARATION.register(&client).unwrap();
@@ -274,25 +272,7 @@ struct Gate {
 }
 
 #[async_trait]
-impl PolicyEvaluator for Gate {
-    async fn evaluate(
-        &self,
-        request: &PolicyEvaluationRequest,
-    ) -> Result<PolicyVerdict, ModuleError> {
-        self.policy.lock().unwrap().push(request.arguments.clone());
-        Ok(PolicyVerdict {
-            decision: if request.arguments["name"] == "denied" {
-                PolicyEffect::Deny
-            } else {
-                PolicyEffect::Allow
-            },
-            rule_id: None,
-        })
-    }
-}
-
-#[async_trait]
-impl ApprovalHandler for Gate {
+impl GovernedApprovalHandler for Gate {
     async fn request_approval(
         &self,
         request: &ApprovalRequest,
@@ -301,17 +281,53 @@ impl ApprovalHandler for Gate {
         Ok(ApprovalResult::approved("reviewer"))
     }
 
-    async fn check_approval(&self, _: &str) -> Result<ApprovalResult, ModuleError> {
-        panic!("an immediate grant must not query a token");
+    async fn verify_approval(
+        &self,
+        _: &str,
+        _: &ApprovalBinding,
+        _: i64,
+    ) -> Result<ApprovalVerification, ModuleError> {
+        panic!("an immediate grant must not verify a token");
+    }
+
+    async fn consume_approval(
+        &self,
+        _: &str,
+        _: &ApprovalBinding,
+        _: i64,
+    ) -> Result<ApprovalConsumeResult, ModuleError> {
+        panic!("an immediate grant must not consume a token");
     }
 }
 
 fn client_with_gate(gate: Arc<Gate>, hosted: bool) -> APCore {
-    let mut executor = Executor::new_default(Registry::new());
-    if hosted {
-        executor.set_policy_evaluator(Some(gate.clone())).unwrap();
-    }
-    executor.set_approval_handler_shared(gate);
+    let mut governance = GovernedConfig::default();
+    governance.audit_sink = Some(Arc::new(NoopAuditSink));
+    governance.authorizer = Some(if hosted {
+        let gate = gate.clone();
+        Arc::new(CallbackAuthorizer::new(move |request| {
+            let arguments = match request.phase {
+                AuthorizationPhase::PreExecute | AuthorizationPhase::Visibility => None,
+                AuthorizationPhase::PostValidation => request.inputs.clone(),
+            }
+            .filter(|_| request.module_id == "demo.typed");
+            let gate = gate.clone();
+            async move {
+                if let Some(arguments) = arguments {
+                    let rejected = arguments["name"] == "denied";
+                    gate.policy.lock().unwrap().push(arguments);
+                    if rejected {
+                        return Ok(AuthorizationDecision::deny("invalid name"));
+                    }
+                }
+                Ok(AuthorizationDecision::allow())
+            }
+        }))
+    } else {
+        Arc::new(AllowAllAuthorizer)
+    });
+    governance.approval_handler = Some(gate);
+    let executor = Executor::in_memory_governed(Registry::new(), governance);
     let client = APCore::with_executor(executor);
     PACK.register(&client).unwrap();
     client
@@ -366,9 +382,7 @@ async fn registration_preserves_descriptor_and_builtin_call_guards() {
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::ApprovalDenied);
-    let mut executor = Executor::new_default(Registry::new());
-    executor.set_acl(access_provider::TestAccessProvider::new("deny", false));
-    let denied = APCore::with_executor(executor);
+    let denied = APCore::with_executor(Executor::new_default(Registry::new()));
     declared::DECLARATION.register(&denied).unwrap();
     let err = declared::HANDLE
         .invoke(&denied, typed(), None)
@@ -384,16 +398,16 @@ fn malformed_input() -> Value {
 }
 
 #[tokio::test]
-async fn legacy_approval_still_runs_before_input_validation() {
-    let legacy = Arc::new(Gate::default());
-    let client = client_with_gate(legacy.clone(), false);
+async fn input_validation_precedes_approval() {
+    let gate = Arc::new(Gate::default());
+    let client = client_with_gate(gate.clone(), false);
     let invalid = malformed_input();
     let err = client
         .call("demo.typed", invalid.clone(), None, None)
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::SchemaValidationError);
-    assert_eq!(legacy.approvals.lock().unwrap()[0].arguments, invalid);
+    assert!(gate.approvals.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -416,7 +430,7 @@ async fn normalizes_typed_input_before_hosted_policy_and_final_approval() {
         .invoke(&client, rejected, None)
         .await
         .unwrap_err();
-    assert_eq!(err.code, ErrorCode::PolicyDenied);
+    assert_eq!(err.code, ErrorCode::ACLDenied);
     assert!(gate.approvals.lock().unwrap().is_empty());
     assert_eq!(STARTS.load(Ordering::Relaxed), 0);
 

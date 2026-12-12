@@ -158,7 +158,7 @@ impl InMemoryRefResolver {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn resolve_ref(
         &self,
         ref_string: &str,

@@ -22,6 +22,8 @@
 //
 // Conventions copied from tests/core_executor_spec.rs and tests/test_true_streaming.rs.
 
+use crate::governed_client;
+
 use std::sync::{Arc, Mutex};
 
 use apcore::context::{Context, Identity};
@@ -111,7 +113,7 @@ impl Module for NestedMergeModule {
     fn stream(&self, _inputs: Value, _ctx: &Context<Value>) -> Option<ChunkStream> {
         Some(Box::pin(stream! {
             yield Ok(json!({ "content": "Hello", "metadata": { "tokens": 1 } }));
-            yield Ok(json!({ "content": " world", "metadata": { "tokens": 1, "model": "gpt-4" } }));
+            yield Ok(json!({ "content": " world", "metadata": { "tokens": apcore::executor::REDACTED_VALUE, "model": "gpt-4" } }));
         }))
     }
 }
@@ -325,7 +327,7 @@ fn make_executor(module_id: &str, module: Box<dyn Module>) -> Executor {
     let reg = Registry::new();
     reg.register_module(module_id, module)
         .expect("register module");
-    Executor::with_settings(reg, ExecutorSettings::default())
+    governed_client::governed_executor_with_settings(reg, ExecutorSettings::default())
 }
 
 /// A context whose `caller_id` is set so `BuiltinContextCreation` does not
@@ -679,7 +681,7 @@ async fn stream_side_effect_deep_merge_accumulation() {
         merged,
         json!({
             "content": " world",
-            "metadata": { "tokens": 1, "model": "gpt-4" }
+            "metadata": { "tokens": apcore::executor::REDACTED_VALUE, "model": "gpt-4" }
         })
     );
 }
@@ -699,9 +701,7 @@ async fn stream_side_effect_fallback_single_chunk() {
 // clause: streaming.stream.side_effect.after_middleware_post_accumulation
 #[tokio::test]
 async fn stream_side_effect_after_middleware_post_accumulation() {
-    // Phase 3: output validation + after-middleware MUST run on the accumulated
-    // output AFTER all chunks are emitted — before runs first, after runs last,
-    // and after receives the merged output.
+    // The after observer runs once after accumulation and receives the redacted output.
     let order = Arc::new(Mutex::new(Vec::<String>::new()));
     let captured = Arc::new(Mutex::new(None));
     let ex = make_executor("merge", Box::new(NestedMergeModule));
@@ -714,13 +714,16 @@ async fn stream_side_effect_after_middleware_post_accumulation() {
     let (chunks, err) = drain(ex.stream("merge", json!({}), Some(&ctx), None)).await;
     assert!(err.is_none());
     assert_eq!(chunks.len(), 2);
-    assert_eq!(*order.lock().unwrap(), vec!["before", "after"]);
+    assert_eq!(*order.lock().unwrap(), vec!["after"]);
     let merged = captured
         .lock()
         .unwrap()
         .clone()
         .expect("after captured merged output");
-    assert_eq!(merged["metadata"], json!({ "tokens": 1, "model": "gpt-4" }));
+    assert_eq!(
+        merged["metadata"],
+        json!({ "tokens": apcore::executor::REDACTED_VALUE, "model": "gpt-4" })
+    );
 }
 
 // clause: streaming.stream.side_effect.deep_merge_depth_capped
@@ -835,21 +838,13 @@ impl Middleware for RecoveryMiddleware {
 }
 
 #[tokio::test]
-async fn stream_phase2_error_runs_on_error_recovery_and_yields_recovery_value() {
+async fn stream_producer_failure_remains_terminal_after_error_observation() {
     let ex = make_executor("err.mid", Box::new(ErrorMidStreamModule));
     ex.use_middleware(Box::new(RecoveryMiddleware))
         .expect("add middleware");
     let ctx = external_context();
     let (chunks, err) = drain(ex.stream("err.mid", json!({}), Some(&ctx), None)).await;
 
-    // The recovery value is yielded; no Err item surfaces.
-    assert!(
-        err.is_none(),
-        "Phase-2 error must be recovered, not surfaced as a stream Err: {err:?}"
-    );
-    assert_eq!(
-        chunks,
-        vec![json!({ "partial": "first" }), json!({ "recovered": true })],
-        "first chunk then the on_error recovery value"
-    );
+    assert_eq!(err.unwrap().code, ErrorCode::ModuleExecuteError);
+    assert_eq!(chunks, [json!({"partial": "first"})]);
 }

@@ -6,6 +6,8 @@
  * when present, further clamps the effective timeout — it never extends it.
  */
 
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, expect, it, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Executor } from '../src/executor.js';
@@ -35,7 +37,7 @@ describe('BuiltinExecute per-module timeout (D-11)', () => {
     });
 
     const settings = { defaultTimeoutMs: 5000 };
-    const exec = new Executor({ registry: reg, settings });
+    const exec = new Executor({ registry: reg, settings, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await expect(exec.call('slow.mod', {})).rejects.toBeInstanceOf(ModuleTimeoutError);
   });
 
@@ -54,7 +56,7 @@ describe('BuiltinExecute per-module timeout (D-11)', () => {
     });
 
     const settings = { defaultTimeoutMs: 5000 };
-    const exec = new Executor({ registry: reg, settings });
+    const exec = new Executor({ registry: reg, settings, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await expect(exec.call('slow.ann', {})).rejects.toBeInstanceOf(ModuleTimeoutError);
   });
 
@@ -72,7 +74,7 @@ describe('BuiltinExecute per-module timeout (D-11)', () => {
     });
 
     const settings = { defaultTimeoutMs: 5000 };
-    const exec = new Executor({ registry: reg, settings });
+    const exec = new Executor({ registry: reg, settings, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const result = await exec.call('fast.mod', {});
     expect(result).toEqual({ ok: true });
   });
@@ -93,7 +95,7 @@ describe('BuiltinExecute per-module timeout (D-11)', () => {
 
     // global_timeout 50ms — much tighter than module timeout 10s
     const settings = { defaultTimeoutMs: 5000, globalTimeoutMs: 50 };
-    const exec = new Executor({ registry: reg, settings });
+    const exec = new Executor({ registry: reg, settings, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await expect(exec.call('slow.global', {})).rejects.toBeInstanceOf(ModuleTimeoutError);
   });
 
@@ -112,7 +114,7 @@ describe('BuiltinExecute per-module timeout (D-11)', () => {
           return {};
         },
       });
-      const executor = new Executor({ registry });
+      const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
       await expect(executor.call('slow.invalid_budget', {})).rejects.toMatchObject({
         code: 'MODULE_TIMEOUT',
         details: { timeoutMs: 15 },
@@ -135,7 +137,7 @@ describe('BuiltinExecute per-module timeout (D-11)', () => {
     });
     const executor = new Executor({
       registry,
-      settings: { defaultTimeoutMs: 5 },
+      settings: { defaultTimeoutMs: 5 }, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink(),
     });
     await expect(executor.call('slow.unlimited', {})).resolves.toEqual({});
     expect(execute).toHaveBeenCalledOnce();
@@ -153,7 +155,7 @@ describe('BuiltinExecute per-module timeout (D-11)', () => {
     });
 
     const settings = { defaultTimeoutMs: 5000 };
-    const exec = new Executor({ registry: reg, settings });
+    const exec = new Executor({ registry: reg, settings, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     const error = await exec.call('neg.mod', {}).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(InvalidInputError);
@@ -232,7 +234,7 @@ describe('MODULE_TIMEOUT retry safety', () => {
         return { ok: true };
       },
     });
-    const exec = new Executor({ registry: reg, settings: { defaultTimeoutMs: 5000 } });
+    const exec = new Executor({ registry: reg, settings: { defaultTimeoutMs: 5000 }, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const failure: unknown = await exec.call('slow.side_effect', {}).catch((e: unknown) => e);
     expect(failure).toBeInstanceOf(ModuleTimeoutError);
     expect((failure as ModuleTimeoutError).retryable).toBe(false);
@@ -252,7 +254,7 @@ describe('MODULE_TIMEOUT retry safety', () => {
         return { ok: true };
       },
     });
-    const exec = new Executor({ registry: reg, settings: { defaultTimeoutMs: 5000 } });
+    const exec = new Executor({ registry: reg, settings: { defaultTimeoutMs: 5000 }, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const failure: unknown = await exec.call('slow.idempotent', {}).catch((e: unknown) => e);
     expect(failure).toBeInstanceOf(ModuleTimeoutError);
     expect((failure as ModuleTimeoutError).retryable).toBe(true);

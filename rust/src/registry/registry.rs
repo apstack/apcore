@@ -10,9 +10,9 @@ use std::sync::{
     Arc, OnceLock, Weak,
 };
 
+use self::async_lifecycle::HookScope;
 use crate::cancel::CancelToken;
 use crate::errors::{ErrorCode, ModuleError};
-use crate::observer::{ObservationEvent, ObserverRegistry};
 use crate::lifecycle::{
     invalid_lifecycle_input, lifecycle_runtime, lifecycle_worker, DrainContext, DrainReasonKind,
     DrainTimeoutPolicy, LifecycleFailure, LifecycleHook, LifecycleKind, LifecycleOperation,
@@ -22,10 +22,10 @@ use crate::lifecycle::{
 use crate::module::{
     Module, ModuleAnnotations, ModuleExample, ValidationErrorDetail, ValidationResult,
 };
-use crate::registry::validation::{detect_id_conflicts, ConflictSeverity, ConflictType};
+use crate::observer::{ObservationEvent, ObserverRegistry};
 use crate::registry::metadata::parse_dependencies;
 use crate::registry::types::DepInfo;
-use self::async_lifecycle::HookScope;
+use crate::registry::validation::{detect_id_conflicts, ConflictSeverity, ConflictType};
 use futures_util::FutureExt;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -704,7 +704,6 @@ impl DrainGuard<'_> {
         }
         modules
     }
-
 }
 
 impl Drop for DrainGuard<'_> {
@@ -822,7 +821,9 @@ impl RegistryCore {
         let primary = self.modules.remove(name)?;
         self.output_generations.remove(name);
         // INVARIANT: publication installs the module and its descriptor under the same lock.
-        self.descriptors.remove(name).expect("registered module has descriptor");
+        self.descriptors
+            .remove(name)
+            .expect("registered module has descriptor");
         self.lowercase_map.remove(&name.to_lowercase());
         self.schema_cache.remove(name);
         let mut older_versions = self.versions.remove(name).unwrap_or_default();
@@ -1206,7 +1207,8 @@ impl Registry {
                     "error_message": error.message,
                     "timestamp": chrono::Utc::now().to_rfc3339(),
                 }),
-            ).with_severity("error"),
+            )
+            .with_severity("error"),
         );
     }
 
@@ -1233,8 +1235,14 @@ impl Registry {
         module: &dyn Module,
         context: Option<&crate::Context<serde_json::Value>>,
     ) {
-        self.core_observers.notify(&Self::registration_observation("register", name, context));
-        run_module_callbacks("register", name, module, self.snapshot_callbacks("register"));
+        self.core_observers
+            .notify(&Self::registration_observation("register", name, context));
+        run_module_callbacks(
+            "register",
+            name,
+            module,
+            self.snapshot_callbacks("register"),
+        );
     }
 
     /// Register a module with an explicit `ModuleDescriptor`.
@@ -2299,7 +2307,11 @@ impl Registry {
         } else {
             serde_json::json!({})
         };
-        ObservationEvent::new(format!("registry.{event_type}"), Some(name.to_owned()), payload)
+        ObservationEvent::new(
+            format!("registry.{event_type}"),
+            Some(name.to_owned()),
+            payload,
+        )
     }
 
     /// Apply a closure to every registered module.
@@ -2849,12 +2861,10 @@ impl Registry {
         module_id: &str,
         version_slot: Option<&str>,
     ) -> Result<(String, String), ModuleError> {
-        let desc = core.descriptors.get(module_id).ok_or_else(|| {
-            ModuleError::new(
-                crate::errors::ErrorCode::ModuleNotFound,
-                format!("Module '{module_id}' not found"),
-            )
-        })?;
+        let desc = core
+            .descriptors
+            .get(module_id)
+            .ok_or_else(|| ModuleError::module_not_found(module_id))?;
         match version_slot {
             Some(slot) => {
                 if let Some(entries) = core.versions.get(module_id) {
@@ -2865,10 +2875,9 @@ impl Registry {
                 if desc.version == slot {
                     return Ok((module_id.to_string(), slot.to_string()));
                 }
-                Err(ModuleError::new(
-                    crate::errors::ErrorCode::ModuleNotFound,
-                    format!("Module '{module_id}' version slot '{slot}' not found"),
-                ))
+                let mut error = ModuleError::module_not_found(module_id);
+                error.message = format!("Module '{module_id}' version slot '{slot}' not found");
+                Err(error)
             }
             None => Ok((module_id.to_string(), desc.version.clone())),
         }
@@ -3433,7 +3442,7 @@ impl Registry {
     }
 
     /// Validate candidate module and atomically publish `new_module` + updated descriptor BEFORE reopening admissions.
-    #[allow(clippy::needless_pass_by_value)]
+    #[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
     pub fn commit_replace(
         &self,
         reservation: SlotReloadReservation,
@@ -3710,10 +3719,7 @@ impl RemovalResources {
                 !guard.references.wait_for_drain(grace_deadline).await
             }
         };
-        DrainResult {
-            hook_error,
-            force,
-        }
+        DrainResult { hook_error, force }
     }
 
     fn drain_timeout(
@@ -3769,7 +3775,8 @@ impl RemovalResources {
             let Some(drainable) = module.as_drainable() else {
                 continue;
             };
-            operation.update(|report| report.modules[index].active_hook = Some(LifecycleHook::OnDrain));
+            operation
+                .update(|report| report.modules[index].active_hook = Some(LifecycleHook::OnDrain));
             let future = drainable.on_drain(context);
             let result = LIFECYCLE_CALLBACK
                 .scope(

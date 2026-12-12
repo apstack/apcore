@@ -1,5 +1,8 @@
 //! Approval decisions carry audit metadata through the Core observer.
 
+use crate::governed_client;
+use governed_client::governed_config;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -107,10 +110,8 @@ async fn test_approval_gate_emits_approval_decision_observation() {
 
 #[tokio::test]
 async fn pending_approval_publishes_only_the_audit_identifier() {
-    use apcore::{
-        ApprovalRequest, ApprovalResult, CallbackApprovalHandler, ErrorCode, Executor,
-        ExecutorSettings,
-    };
+    use apcore::audit::{AuditApprovalStatus, AuditPhase, InMemoryAuditSink};
+    use apcore::{ErrorCode, Executor, InMemoryGovernedApprovalHandler};
 
     let registry = Arc::new(Registry::new());
     let module_id = "needs.approval";
@@ -122,38 +123,27 @@ async fn pending_approval_publishes_only_the_audit_identifier() {
         )
         .unwrap();
     let ctx = Context::<Value>::anonymous();
-    let observed = Arc::new(Mutex::new(Vec::new()));
-    let captured = Arc::clone(&observed);
-    let mut executor = Executor::with_settings(registry, ExecutorSettings::default());
-    executor.set_approval_handler(Box::new(CallbackApprovalHandler::new_sync(
-        |_request: &ApprovalRequest| {
-            let mut result = ApprovalResult::default();
-            result.status = "pending".to_owned();
-            result.approval_id = Some("test-resume-credential".to_owned());
-            result.audit_id = Some("review-correlation".to_owned());
-            Ok(result)
-        },
-    )));
-
-    executor.add_observer(Arc::new(move |event| {
-        if event.event_type == "approval.decision" {
-            captured.lock().unwrap().push(event.payload.clone());
-        }
-    }));
+    let audit = Arc::new(InMemoryAuditSink::default());
+    let approval = Arc::new(InMemoryGovernedApprovalHandler::new("pending"));
+    let mut config = governed_config();
+    config.approval_handler = Some(approval.clone());
+    config.audit_sink = Some(audit.clone());
+    let executor = Executor::in_memory_governed(registry, config);
 
     let error = executor
         .call(module_id, json!({}), Some(&ctx), None)
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::ApprovalPending);
-    assert_eq!(
-        error.details["approval_id"],
-        json!("test-resume-credential")
-    );
-    let events = observed.lock().unwrap();
-    let [event] = events.as_slice() else {
-        panic!("expected one approval decision");
+    let token = approval.last_issued_credential().unwrap();
+    let records = audit.records();
+    let [record] = records.as_slice() else {
+        panic!("expected one pending outcome record: {records:?}");
     };
-    assert_eq!(event["approval_id"], json!("review-correlation"));
-    assert!(!event.to_string().contains("test-resume-credential"));
+    assert_eq!(record.phase, AuditPhase::Outcome);
+    assert_eq!(record.approval_status, AuditApprovalStatus::Pending);
+    let public_id = record.approval_correlation_id.as_ref().unwrap();
+    assert_eq!(error.details["audit_id"], json!(public_id));
+    assert!(!error.to_dict().to_string().contains(&token));
+    assert!(!serde_json::to_string(record).unwrap().contains(&token));
 }

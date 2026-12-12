@@ -76,7 +76,11 @@ fn test_all_error_codes_defined() {
         ErrorCode::ErrorCodeCollision,
         ErrorCode::DependencyNotFound,
     ];
-    assert_eq!(codes.len(), 36, "Bridge sample includes 36 Core enum variants");
+    assert_eq!(
+        codes.len(),
+        36,
+        "Bridge sample includes 36 Core enum variants"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -201,8 +205,8 @@ fn test_retryable_for_code_transcribes_the_spec_8_6_table() {
 #[test]
 fn test_every_config_error_code_is_non_retryable() {
     let mut checked = 0_usize;
-    for &code in apcore::errors::official_layer_reserved_codes("config")
-        .expect("config official codes")
+    for &code in
+        apcore::errors::official_layer_reserved_codes("config").expect("config official codes")
     {
         checked += 1;
         assert_eq!(

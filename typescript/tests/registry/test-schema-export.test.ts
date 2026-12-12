@@ -1,3 +1,5 @@
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../../src/audit.js';
 import { describe, it, expect } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
@@ -84,7 +86,7 @@ describe('schema snapshots', () => {
 
     expect(Value.Check(schema, { prompt: 'hi' })).toBe(false);
     expect(original.properties.prompt.minLength).toBe(1);
-    await expect(new Executor({ registry }).call(id, { prompt: 'hi' })).resolves.toEqual({ text: 'hello' });
+    await expect(new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() }).call(id, { prompt: 'hi' })).resolves.toEqual({ text: 'hello' });
   });
 
   it('keeps strict conversions and their result mutations separate from the original schemas', () => {

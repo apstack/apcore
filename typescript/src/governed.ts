@@ -33,7 +33,7 @@ import type {
   DecisionVerdict,
 } from './authorizer.js';
 import { readModuleTimeoutMs } from './builtin-steps.js';
-import { awaitExecution, CancelToken, deadlineRaceErrorCode, ExecutionCancelledError } from './cancel.js';
+import { awaitContextOperation, awaitExecution, CancelToken, deadlineRaceErrorCode, ExecutionCancelledError } from './cancel.js';
 import { reserveGovernedBudget } from './call-budget.js';
 import { type Clock, SystemClock } from './clock.js';
 import type { Context } from './context.js';
@@ -61,6 +61,7 @@ import {
   type Change,
   createPreflightResult,
   DEFAULT_ANNOTATIONS,
+  type Module,
   type ModuleAnnotations,
   type PreflightCheckResult,
   type PreflightResult,
@@ -69,10 +70,13 @@ import {
 import { ExecutionPolicy } from './policy.js';
 import { snapshotJsonObject } from './policy-evaluation.js';
 import type { GenerationHandle, GenerationLease, Registry } from './registry/registry.js';
+import type { ModuleDescriptor } from './registry/types.js';
 import { governanceUnion } from './schema/annotations.js';
 import { jsonSchemaToTypeBox } from './schema/loader-pure.js';
 import { declarationOf, validateStandard } from './schema/standard.js';
 import { SchemaValidator } from './schema/validator.js';
+import { isStreamingModule } from './streaming.js';
+import { normalizeModuleObject } from './utils/module-output.js';
 import type { StreamAuditMetadata } from './stream-completion.js';
 import { guardCallChain } from './utils/call-chain.js';
 import { propagateError } from './utils/error-propagation.js';
@@ -220,22 +224,43 @@ function monotonicDeadlineMs(deadlineEpochS: number, clock: Clock): number {
 }
 
 function applyGlobalTimeout(context: Context, clock: Clock, timeoutMs: number): Context {
-  if (context.globalDeadline !== null || timeoutMs <= 0) return context;
-  const now = clock.wallUtcMs() ?? clock.monotonicMs();
-  return context._withGlobalDeadline((now + timeoutMs) / 1000);
+  const inherited = context._getGovernedDeadlineMs();
+  if (inherited !== null) return context;
+  if (context.globalDeadline !== null) {
+    const deadline = monotonicDeadlineMs(context.globalDeadline, clock);
+    return context._withGovernedDeadline(clock, deadline, context.globalDeadline);
+  }
+  if (timeoutMs <= 0) return context._withGovernedDeadline(clock, null, null);
+  const now = clock.monotonicMs();
+  const epochNow = clock.wallUtcMs() ?? now;
+  return context._withGovernedDeadline(clock, now + timeoutMs, (epochNow + timeoutMs) / 1000);
 }
 
-function executionDeadlineMs(context: Context, clock: Clock, timeoutMs: number): number | null {
-  const globalDeadline = context.globalDeadline === null ? null : monotonicDeadlineMs(context.globalDeadline, clock);
-  if (timeoutMs <= 0) return globalDeadline;
-  const moduleDeadline = clock.monotonicMs() + timeoutMs;
-  return globalDeadline === null ? moduleDeadline : Math.min(moduleDeadline, globalDeadline);
+function executionDeadline(context: Context, clock: Clock, timeoutMs: number): {
+  deadlineMs: number | null;
+  budgetMs: number;
+} {
+  const globalDeadline = context._getGovernedDeadlineMs();
+  const now = clock.monotonicMs();
+  const moduleDeadline = timeoutMs > 0 ? now + timeoutMs : null;
+  if (globalDeadline !== null && (moduleDeadline === null || globalDeadline < moduleDeadline)) {
+    return { deadlineMs: globalDeadline, budgetMs: Math.max(0, globalDeadline - now) };
+  }
+  return { deadlineMs: moduleDeadline, budgetMs: timeoutMs };
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
+}
+
+function normalizeUnaryOutput(moduleId: string, value: unknown): Record<string, unknown> {
+  const output = normalizeModuleObject(value);
+  if (output === null) {
+    throw new ModuleExecuteError(moduleId, value == null ? 'Return value cannot be None' : 'Return value must be Map');
+  }
+  return output;
 }
 
 const FORBIDDEN_MERGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -307,22 +332,25 @@ function validateAgainstSchema(
   if (!result.valid) {
     throw new SchemaValidationError(
       result.errors.map((e) => e.message).join('; ') || `${label} schema validation failed`,
-      result.errors.map((e) => ({ path: e.path, message: e.message, keyword: e.constraint ?? 'type' })),
+      result.errors.map(({ path, message, keyword, constraint }) => ({ path, message, keyword: keyword ?? constraint ?? 'type' })),
+      undefined,
+      result.errorCode ?? undefined,
     );
   }
   return data;
 }
 
-function safeCorrelationId(
-  cid: string | null | undefined,
+function publicApprovalText(
+  value: string | null | undefined,
   credential: string | null,
   handler: GovernedApprovalHandler | null,
 ): string | null {
-  if (cid == null) return null;
-  if (credential !== null && cid === credential) return null;
-  const issued = (handler as unknown as { lastIssuedCredential?: unknown } | null)?.lastIssuedCredential;
-  if (typeof issued === 'string' && issued.length > 0 && cid === issued) return null;
-  return cid;
+  if (typeof value !== 'string' || value.length === 0) return null;
+  const issued = (handler as { lastIssuedCredential?: unknown } | null)?.lastIssuedCredential;
+  const containsCredential = [credential, issued].some(
+    secret => typeof secret === 'string' && secret.length > 0 && value.includes(secret),
+  );
+  return containsCredential ? null : value;
 }
 
 async function emitAudit(
@@ -334,8 +362,8 @@ async function emitAudit(
 ): Promise<boolean> {
   if (!sink) return false;
   let dlMs: number | null = null;
-  if (context && clock && context.globalDeadline !== null) {
-    const rawDl = monotonicDeadlineMs(context.globalDeadline, clock);
+  const rawDl = context?._getGovernedDeadlineMs() ?? null;
+  if (clock && rawDl !== null) {
     const now = clock.monotonicMs();
     if (strictDeadline) {
       if (now >= rawDl) return false;
@@ -392,6 +420,7 @@ async function emitAudit(
 async function authorizePhase(
   authorizer: Authorizer | null,
   request: AuthorizationRequest,
+  clock: Clock,
 ): Promise<AccessDecision> {
   if (!authorizer) {
     return Object.freeze({
@@ -399,15 +428,44 @@ async function authorizePhase(
       reason: 'No Authorizer configured (fail-closed)',
     });
   }
-  let decision: AccessDecision;
+  const context = request.context;
+  const token = context.cancelToken;
+  const deadline = context._getGovernedDeadlineMs();
+  const timeoutMs = deadline === null ? 0 : Math.max(0, deadline - clock.monotonicMs());
+  const checkInterruption = (): void => {
+    if (deadline !== null && clock.monotonicMs() >= deadline) {
+      token?.cancel('timeout');
+      throw buildDeadlineRaceError(request.moduleId, context, timeoutMs);
+    }
+    if (token?.isCancelled) throw buildDeadlineRaceError(request.moduleId, context, timeoutMs);
+  };
+  checkInterruption();
+  const timer = new AbortController();
+  let onAbort: (() => void) | undefined;
+  let decision: AccessDecision | undefined;
   try {
-    decision = await authorizer.authorize(request);
-  } catch (err) {
-    throw new PolicyEvaluationError(
-      request.moduleId,
-      `Authorizer failed: ${err instanceof Error ? err.message : String(err)}`,
-    );
+    const waits: Array<Promise<AccessDecision | undefined>> = [
+      Promise.resolve().then(() => {
+        checkInterruption();
+        return authorizer.authorize(request);
+      }),
+    ];
+    if (token) {
+      waits.push(new Promise<undefined>((resolve) => {
+        onAbort = () => resolve(undefined);
+        token.signal.addEventListener('abort', onAbort, { once: true });
+      }));
+    }
+    if (deadline !== null) waits.push(clock.sleepUntilMs(deadline, timer.signal).then(() => undefined));
+    decision = await Promise.race(waits);
+  } catch {
+    checkInterruption();
+    throw new PolicyEvaluationError(request.moduleId);
+  } finally {
+    timer.abort();
+    if (onAbort) token?.signal.removeEventListener('abort', onAbort);
   }
+  checkInterruption();
   const validSet = request.phase === 'pre_execute' ? VALID_PHASE1_VERDICTS : VALID_PHASE2_VERDICTS;
   if (!decision || typeof decision !== 'object' || !validSet.has(decision.verdict)) {
     throw new PolicyEvaluationError(
@@ -475,29 +533,32 @@ function makeAuditRecord(params: {
   });
 }
 
-function buildDeadlineRaceError(moduleId: string, context: Context, timeoutMs: number): Error {
+function buildDeadlineRaceError(moduleId: string, context: Context, timeoutMs: number, retryable = false): ModuleError {
   const reason = context.cancelToken?.reason ?? null;
   const code = deadlineRaceErrorCode(reason);
   if (code === 'CALL_BUDGET_EXCEEDED') {
     return new CallBudgetExceededError('calls');
   }
   if (code === 'MODULE_TIMEOUT') {
-    return new ModuleTimeoutError(moduleId, timeoutMs);
+    return new ModuleTimeoutError(moduleId, timeoutMs, { retryable });
   }
   return new ExecutionCancelledError('Execution was cancelled', reason);
 }
 
-function normalizeExecutionError(err: unknown, moduleId: string, context: Context, timeoutMs: number): Error {
+function normalizeExecutionError(
+  err: unknown, moduleId: string, context: Context, timeoutMs: number, retryable: boolean,
+): Error {
   if (context.cancelToken?.isCancelled && (
     err instanceof ExecutionCancelledError || (err instanceof Error && err.name === 'AbortError')
   )) {
-    return buildDeadlineRaceError(moduleId, context, timeoutMs);
+    return buildDeadlineRaceError(moduleId, context, timeoutMs, retryable);
   }
   return err instanceof Error ? err : new Error(String(err));
 }
 
 interface Steps1To6Result {
   mod: Record<string, unknown>;
+  descriptor: ModuleDescriptor | null;
   mergedAnn: ModuleAnnotations;
   handle: GenerationHandle;
   snapshot: InvocationSnapshot;
@@ -526,6 +587,7 @@ async function admitSteps1To6(params: {
   maxCallDepth?: number;
   maxModuleRepeat?: number;
   declaration?: BoundDeclaration;
+  onPreAdmission?: (decision: AccessDecision) => void;
 }): Promise<Steps1To6Result> {
   const { registry, config, redactFn, moduleId, inputs, context, versionHint, attemptId, startMs, clock } = params;
 
@@ -568,7 +630,7 @@ async function admitSteps1To6(params: {
   }
 
   // Step 2: Atomic coherent (module, descriptor, handle) resolution (do NOT disclose MODULE_DISABLED before auth).
-  let resolved: { module: unknown; descriptor: import('./registry/types.js').ModuleDescriptor | null; handle: GenerationHandle };
+  let resolved: { module: unknown; descriptor: ModuleDescriptor | null; handle: GenerationHandle };
   try {
     resolved = registry.resolveSlotSnapshot(moduleId, versionHint);
     assertCurrentDeclaration(moduleId, resolved.module, params.declaration);
@@ -626,7 +688,7 @@ async function admitSteps1To6(params: {
   });
   let p1Decision: AccessDecision;
   try {
-    p1Decision = await authorizePhase(config.authorizer, p1Req);
+    p1Decision = await authorizePhase(config.authorizer, p1Req, clock);
   } catch (err) {
     await emitAudit(
       config.auditSink,
@@ -722,6 +784,8 @@ async function admitSteps1To6(params: {
     throw new ModuleDisabledError(moduleId);
   }
 
+  params.onPreAdmission?.(p1Decision);
+
   // Step 4: Declared pure input normalization (never sees credential).
   let normalized = businessInputs;
   for (const normalizer of config.normalizers) {
@@ -736,7 +800,7 @@ async function admitSteps1To6(params: {
   let validated = validateAgainstSchema(inputSchema, normalized, 'Input');
   const adapter = declarationOf(mod);
   if (adapter !== undefined) {
-    const deadline = context.globalDeadline === null ? null : monotonicDeadlineMs(context.globalDeadline, clock);
+    const deadline = context._getGovernedDeadlineMs();
     const remainingMs = deadline === null ? 0 : deadline - clock.monotonicMs();
     context.cancelToken?.check();
     if (deadline !== null && remainingMs <= 0) throw new ModuleTimeoutError(moduleId, 0);
@@ -789,7 +853,10 @@ async function admitSteps1To6(params: {
   });
   let p2Decision: AccessDecision;
   try {
-    p2Decision = await authorizePhase(config.authorizer, p2Req);
+    p2Decision = await authorizePhase(config.authorizer, p2Req, clock);
+    if (context.callerId !== snapshot.callerId || identityProjection(context) !== snapshot.identityProjection) {
+      throw new PolicyEvaluationError(moduleId, 'Admission principal mutated during post-validation authorization');
+    }
   } catch (err) {
     await emitAudit(
       config.auditSink,
@@ -851,12 +918,14 @@ async function admitSteps1To6(params: {
     throw new ACLDeniedError(context.callerId, moduleId);
   }
 
+  assertCurrentDeclaration(moduleId, mod, params.declaration);
+
   // Deferred MODULE_DISABLED check after allow_conditional passes Step 6.
   if (!registry.isEnabled(moduleId, handle.versionSlot)) {
     throw new ModuleDisabledError(moduleId);
   }
 
-  return { mod, mergedAnn, handle, snapshot, p1Decision, p2Decision, credential };
+  return { mod, descriptor: resolved.descriptor, mergedAnn, handle, snapshot, p1Decision, p2Decision, credential };
 }
 
 interface Steps7And8Result {
@@ -869,6 +938,7 @@ async function admitSteps7And8(params: {
   registry: Registry;
   config: GovernedConfig;
   moduleId: string;
+  descriptor: ModuleDescriptor | null;
   mergedAnn: ModuleAnnotations;
   handle: GenerationHandle;
   snapshot: InvocationSnapshot;
@@ -885,6 +955,7 @@ async function admitSteps7And8(params: {
     registry,
     config,
     moduleId,
+    descriptor,
     mergedAnn,
     handle,
     snapshot,
@@ -928,8 +999,52 @@ async function admitSteps7And8(params: {
   let approvalCorrelationId: string | null = null;
   let approvalStatus: AuditApprovalStatus = 'not_required';
 
+  async function awaitApproval<T>(start: () => Promise<T>): Promise<T> {
+    try {
+      return await awaitContextOperation(start, context, moduleId, false);
+    } catch {
+      const deadline = context._getGovernedDeadlineMs();
+      if (deadline !== null && clock.monotonicMs() >= deadline) context.cancelToken?.cancel('timeout');
+      const interrupted = context.cancelToken?.isCancelled === true;
+      const error = interrupted
+        ? buildDeadlineRaceError(moduleId, context, 0)
+        : new ApprovalDeniedError(createApprovalResult({
+          status: 'rejected', reason: 'Approval provider failed',
+        }), moduleId);
+      await emitAudit(
+        config.auditSink,
+        makeAuditRecord({
+          attemptId,
+          phase: 'outcome',
+          context,
+          moduleId,
+          handle,
+          moduleVersion: snapshot.moduleVersion,
+          canonicalDigest: snapshot.canonicalArgsDigest,
+          redactedInputs: snapshot.redactedInputs,
+          redactedOutput: null,
+          authVerdict: p2Decision.verdict,
+          authRuleId: p2Decision.ruleId ?? p1Decision.ruleId ?? null,
+          authPhase: 'post_validation',
+          approvalStatus: interrupted ? approvalStatus : 'rejected',
+          approvalCorrelationId,
+          executionState: 'not_executed',
+          outcome: error instanceof ExecutionCancelledError ? 'cancelled' : 'error',
+          errorCode: error.code,
+          startMs,
+          clock,
+        }),
+        context,
+        clock,
+        false,
+      );
+      throw error;
+    }
+  }
+
   if (credential !== null) {
-    if (!config.approvalHandler) {
+    const handler = config.approvalHandler;
+    if (!handler) {
       await emitAudit(
         config.auditSink,
         makeAuditRecord({
@@ -965,8 +1080,8 @@ async function admitSteps7And8(params: {
         moduleId,
       );
     }
-    const ver = await config.approvalHandler.verifyApproval(credential, binding, clock.monotonicMs());
-    approvalCorrelationId = safeCorrelationId(ver.approvalCorrelationId, credential, config.approvalHandler);
+    const ver = await awaitApproval(() => handler.verifyApproval(credential, binding, clock.monotonicMs()));
+    approvalCorrelationId = publicApprovalText(ver.approvalCorrelationId, credential, config.approvalHandler);
     if (!ver.valid) {
       await emitAudit(
         config.auditSink,
@@ -998,7 +1113,7 @@ async function admitSteps7And8(params: {
       throw new ApprovalDeniedError(
         createApprovalResult({
           status: 'rejected',
-          reason: ver.reason ?? `Approval ${ver.status}`,
+          reason: publicApprovalText(ver.reason, credential, handler) ?? 'Approval credential could not be verified',
         }),
         moduleId,
       );
@@ -1045,7 +1160,9 @@ async function admitSteps7And8(params: {
       moduleId,
       arguments: deepClone(snapshot.redactedInputs),
       context,
-      annotations: mergedAnn,
+      annotations: { ...mergedAnn, requiresApproval: true },
+      description: descriptor?.description,
+      tags: descriptor?.tags,
       callerId: context.callerId,
       action: moduleId,
       moduleVersion: snapshot.moduleVersion,
@@ -1053,8 +1170,9 @@ async function admitSteps7And8(params: {
       ...(snapshot.identityProjection !== null ? { authorityKey: snapshot.identityProjection } : {}),
       binding,
     });
-    const res = await config.approvalHandler.requestApproval(req);
-    approvalCorrelationId = safeCorrelationId(
+    const handler = config.approvalHandler;
+    const res = await awaitApproval(() => handler.requestApproval(req));
+    approvalCorrelationId = publicApprovalText(
       res.auditId,
       res.approvalId ?? credential,
       config.approvalHandler,
@@ -1123,7 +1241,10 @@ async function admitSteps7And8(params: {
         clock,
         false,
       );
-      throw new ApprovalTimeoutError(res, moduleId);
+      throw new ApprovalTimeoutError(createApprovalResult({
+        status: 'timeout',
+        auditId: approvalCorrelationId ?? undefined,
+      }), moduleId);
     } else {
       await emitAudit(
         config.auditSink,
@@ -1152,46 +1273,53 @@ async function admitSteps7And8(params: {
         clock,
         false,
       );
-      throw new ApprovalDeniedError(res, moduleId);
+      throw new ApprovalDeniedError(createApprovalResult({
+        status: 'rejected',
+        auditId: approvalCorrelationId ?? undefined,
+        reason: publicApprovalText(res.reason, res.approvalId, handler),
+      }), moduleId);
     }
   }
 
-  // Fail fast with MODULE_TIMEOUT before Step 8 intent reservation if deadline already expired.
-  if (context.globalDeadline !== null) {
-    const dlPre = monotonicDeadlineMs(context.globalDeadline, clock);
-    if (clock.monotonicMs() >= dlPre) {
+  async function assertAdmissionActive(): Promise<void> {
+    const deadline = context._getGovernedDeadlineMs();
+    if (deadline !== null && clock.monotonicMs() >= deadline) {
       context.cancelToken?.cancel('timeout');
-      const dlErr = buildDeadlineRaceError(moduleId, context, 0);
-      await emitAudit(
-        config.auditSink,
-        makeAuditRecord({
-          attemptId,
-          phase: 'outcome',
-          context,
-          moduleId,
-          handle,
-          moduleVersion: snapshot.moduleVersion,
-          canonicalDigest: snapshot.canonicalArgsDigest,
-          redactedInputs: snapshot.redactedInputs,
-          redactedOutput: null,
-          authVerdict: p2Decision.verdict,
-          authRuleId: p2Decision.ruleId ?? p1Decision.ruleId ?? null,
-          authPhase: 'post_validation',
-          approvalStatus,
-          approvalCorrelationId,
-          executionState: 'not_executed',
-          outcome: dlErr instanceof ExecutionCancelledError ? 'cancelled' : 'error',
-          errorCode: dlErr instanceof ModuleError ? dlErr.code : 'MODULE_TIMEOUT',
-          startMs,
-          clock,
-        }),
-        context,
-        clock,
-        false,
-      );
-      throw dlErr;
     }
+    if (!context.cancelToken?.isCancelled) return;
+
+    const error = buildDeadlineRaceError(moduleId, context, 0);
+    await emitAudit(
+      config.auditSink,
+      makeAuditRecord({
+        attemptId,
+        phase: 'outcome',
+        context,
+        moduleId,
+        handle,
+        moduleVersion: snapshot.moduleVersion,
+        canonicalDigest: snapshot.canonicalArgsDigest,
+        redactedInputs: snapshot.redactedInputs,
+        redactedOutput: null,
+        authVerdict: p2Decision.verdict,
+        authRuleId: p2Decision.ruleId ?? p1Decision.ruleId ?? null,
+        authPhase: 'post_validation',
+        approvalStatus,
+        approvalCorrelationId,
+        executionState: 'not_executed',
+        outcome: error instanceof ExecutionCancelledError ? 'cancelled' : 'error',
+        errorCode: error.code,
+        startMs,
+        clock,
+      }),
+      context,
+      clock,
+      false,
+    );
+    throw error;
   }
+
+  await assertAdmissionActive();
 
   // Step 8: Pre-Dispatch Audit Reservation & Serialized Atomic Admission Commit.
   const intentRecord = makeAuditRecord({
@@ -1218,6 +1346,7 @@ async function admitSteps7And8(params: {
 
   if (config.auditFailurePolicy === 'fail_closed') {
     const acked = await emitAudit(config.auditSink, intentRecord, context, clock, true);
+    await assertAdmissionActive();
     if (!acked) {
       await emitAudit(
         config.auditSink,
@@ -1264,6 +1393,7 @@ async function admitSteps7And8(params: {
     }
   } else if (config.auditSink !== null) {
     const acked = await emitAudit(config.auditSink, intentRecord, context, clock, true);
+    await assertAdmissionActive();
     if (!acked) {
       markAuditIntentFailure(context, intentRecord.auditId);
       recordDiagnostic(
@@ -1287,50 +1417,13 @@ async function admitSteps7And8(params: {
   // Serialize admission commit + consumeApproval + lease acquisition per slot.
   const slotKey = `${handle.moduleId}:${handle.versionSlot}`;
   const lease = await withSlotLock(config, slotKey, async () => {
-    if (context.cancelToken?.isCancelled) {
-      await emitAudit(
-        config.auditSink,
-        makeAuditRecord({
-          attemptId,
-          phase: 'outcome',
-          context,
-          moduleId,
-          handle,
-          moduleVersion: snapshot.moduleVersion,
-          canonicalDigest: snapshot.canonicalArgsDigest,
-          redactedInputs: snapshot.redactedInputs,
-          redactedOutput: null,
-          authVerdict: p2Decision.verdict,
-          authRuleId: p2Decision.ruleId ?? p1Decision.ruleId ?? null,
-          authPhase: 'post_validation',
-          approvalStatus,
-          approvalCorrelationId,
-          executionState: 'not_executed',
-          outcome: 'cancelled',
-          errorCode: 'EXECUTION_CANCELLED',
-          startMs,
-          clock,
-        }),
-        context,
-        clock,
-        false,
-      );
-      context.cancelToken.check();
-    }
+    await assertAdmissionActive();
 
     if (
       context.callerId !== snapshot.callerId ||
       identityProjection(context) !== snapshot.identityProjection
     ) {
       throw new PolicyEvaluationError(moduleId, 'Admission context mutated before Step 8 commit');
-    }
-
-    if (context.globalDeadline !== null) {
-      const dlCheck = monotonicDeadlineMs(context.globalDeadline, clock);
-      if (clock.monotonicMs() >= dlCheck) {
-        context.cancelToken?.cancel('timeout');
-        throw buildDeadlineRaceError(moduleId, context, 0);
-      }
     }
 
     const makeStep8Denied = (reason: string): ApprovalDeniedError => {
@@ -1389,7 +1482,7 @@ async function admitSteps7And8(params: {
           const racers: Array<Promise<{ kind: 'ok'; res: Awaited<typeof consumePromise> } | { kind: 'abort' }>> = [
             consumePromise.then((res) => ({ kind: 'ok' as const, res })),
           ];
-          const dlMs = context.globalDeadline === null ? null : monotonicDeadlineMs(context.globalDeadline, clock);
+          const dlMs = context._getGovernedDeadlineMs();
           if (dlMs !== null && clock.monotonicMs() >= dlMs) {
             void racers[0]!.catch(() => {});
             throw new Error('deadline expired before approval consumption');
@@ -1472,7 +1565,7 @@ async function admitSteps7And8(params: {
               authPhase: 'post_validation',
               approvalStatus: 'rejected',
               approvalCorrelationId:
-                safeCorrelationId(consumed?.approvalCorrelationId, credential, config.approvalHandler) ??
+                publicApprovalText(consumed?.approvalCorrelationId, credential, config.approvalHandler) ??
                 approvalCorrelationId,
               executionState: 'not_executed',
               outcome: 'error',
@@ -1485,10 +1578,11 @@ async function admitSteps7And8(params: {
             false,
           );
           throw makeStep8Denied(
-            consumed?.reason ?? `Approval consume failed (${consumed?.status ?? 'rejected'})`,
+            publicApprovalText(consumed?.reason, credential, config.approvalHandler) ??
+              'Approval consumption was not confirmed',
           );
         }
-        const safeCid = safeCorrelationId(consumed.approvalCorrelationId, credential, config.approvalHandler);
+        const safeCid = publicApprovalText(consumed.approvalCorrelationId, credential, config.approvalHandler);
         if (safeCid != null) {
           approvalCorrelationId = safeCid;
         }
@@ -1578,7 +1672,7 @@ async function awaitStreamObserver(
   // Once audit is settled, a deadline or parent cancellation can interrupt
   // the observer without cancelling the settled invocation itself.
   const token = new CancelToken(context.cancelToken);
-  const deadline = context.globalDeadline === null ? null : monotonicDeadlineMs(context.globalDeadline, clock);
+  const deadline = context._getGovernedDeadlineMs();
   const deadlineWait = new AbortController();
   if (deadline !== null) {
     void clock.sleepUntilMs(deadline, deadlineWait.signal)
@@ -1810,6 +1904,9 @@ async function settleOutcome(params: {
     : hook;
   if (finalError !== null) {
     const error = propagateError(finalError, moduleId, context);
+    if (moduleOutcome === 'cancelled') {
+      return { output: null, error };
+    }
     for (const mw of [...activeMws].reverse()) {
       try {
         await awaitObserver(mw.onError(moduleId, deepClone(snapshot.redactedInputs), error, context));
@@ -1928,6 +2025,7 @@ export async function runGovernedCall(params: {
         registry,
         config,
         moduleId,
+        descriptor: steps1To6.descriptor,
         mergedAnn: steps1To6.mergedAnn,
         handle: steps1To6.handle,
         snapshot: steps1To6.snapshot,
@@ -1946,6 +2044,7 @@ export async function runGovernedCall(params: {
 
     const { mod, handle, snapshot, p1Decision, p2Decision } = steps1To6;
     const { approvalStatus, approvalCorrelationId, lease } = steps7And8;
+    const retryable = steps1To6.mergedAnn.idempotent === true;
 
     let executionState: ExecutionState = 'not_executed';
     let moduleOutcome: ModuleOutcome = 'unknown';
@@ -1956,11 +2055,11 @@ export async function runGovernedCall(params: {
 
     try {
       // Check already-expired deadline BEFORE dispatch so expired calls never execute.
-      const deadlineMs = executionDeadlineMs(execCtx, clock, timeoutMs);
+      const { deadlineMs, budgetMs } = executionDeadline(execCtx, clock, timeoutMs);
       if (deadlineMs !== null && clock.monotonicMs() >= deadlineMs) {
         budget?.release();
         execCtx.cancelToken?.cancel('timeout');
-        const dlErr = buildDeadlineRaceError(moduleId, execCtx, Math.max(0, deadlineMs - startMs));
+        const dlErr = buildDeadlineRaceError(moduleId, execCtx, budgetMs);
         const settled = await settleOutcome({
           config,
           middlewareManager,
@@ -2012,16 +2111,16 @@ export async function runGovernedCall(params: {
           ]).finally(() => deadlineWait.abort());
           if (raceResult.kind === 'timeout' && !settled) {
             execCtx.cancelToken?.cancel('timeout');
-            throw buildDeadlineRaceError(moduleId, execCtx, Math.max(0, deadlineMs - startMs));
+            throw buildDeadlineRaceError(moduleId, execCtx, budgetMs, retryable);
           }
-          moduleOutput = raceResult.kind === 'ok' ? raceResult.value : null;
+          if (raceResult.kind === 'ok') moduleOutput = normalizeUnaryOutput(moduleId, raceResult.value);
         } else {
-          moduleOutput = await completion;
+          moduleOutput = normalizeUnaryOutput(moduleId, await completion);
         }
         executionState = 'executed';
         moduleOutcome = 'ok';
       } catch (err) {
-        moduleError = normalizeExecutionError(err, moduleId, execCtx, Math.max(0, (deadlineMs ?? startMs) - startMs));
+        moduleError = normalizeExecutionError(err, moduleId, execCtx, budgetMs, retryable);
         if (moduleError instanceof ExecutionCancelledError) {
           executionState = 'unknown';
           moduleOutcome = 'cancelled';
@@ -2100,6 +2199,7 @@ export async function runGovernedPreflight(params: {
     params.globalTimeoutMs ?? 0,
   );
   const checks: PreflightCheckResult[] = [{ check: 'module_id', passed: true }];
+  let preAdmissionGranted = false;
 
   try {
     const { mod, mergedAnn, snapshot, p1Decision, p2Decision } = await admitSteps1To6({
@@ -2116,9 +2216,15 @@ export async function runGovernedPreflight(params: {
       maxCallDepth: params.maxCallDepth,
       maxModuleRepeat: params.maxModuleRepeat,
       declaration: params.declaration,
+      onPreAdmission: (decision) => {
+        preAdmissionGranted = decision.verdict !== 'allow_conditional';
+      },
     });
-    checks.push({ check: 'acl', passed: true });
-    checks.push({ check: 'schema', passed: true });
+    checks.push(
+      { check: 'module_lookup', passed: true },
+      { check: 'acl', passed: true },
+      { check: 'schema', passed: true },
+    );
 
     const effectivePolicy = config.policy ?? new ExecutionPolicy();
     const policyReq = Boolean(
@@ -2139,7 +2245,7 @@ export async function runGovernedPreflight(params: {
     const preflightFn = mod['preflight'];
     if (typeof preflightFn === 'function') {
       try {
-        const warnings = await preflightFn.call(mod, deepClone(snapshot.inputs), execCtx);
+        const warnings = await preflightFn.call(mod, deepClone(snapshot.inputs), execCtx._forPreflightHook());
         checks.push({
           check: 'module_preflight',
           passed: true,
@@ -2160,7 +2266,7 @@ export async function runGovernedPreflight(params: {
     const previewFn = mod['preview'];
     if (typeof previewFn === 'function') {
       try {
-        const previewRes = (await previewFn.call(mod, deepClone(snapshot.inputs), execCtx)) as
+        const previewRes = (await previewFn.call(mod, deepClone(snapshot.inputs), execCtx._forPreflightHook())) as
           | PreviewResult
           | null
           | undefined;
@@ -2183,6 +2289,9 @@ export async function runGovernedPreflight(params: {
     return createPreflightResult(checks, requiresApproval, predictedChanges);
   } catch (err) {
     if (err instanceof ModuleError) {
+      if (err instanceof SchemaValidationError && preAdmissionGranted) {
+        checks.push({ check: 'module_lookup', passed: true }, { check: 'acl', passed: true });
+      }
       const checkName =
         err.code === 'ACL_DENIED' || err.code === 'POLICY_EVALUATION_ERROR'
           ? 'acl'
@@ -2284,6 +2393,7 @@ export async function* runGovernedStream(params: {
         registry,
         config,
         moduleId,
+        descriptor: steps1To6.descriptor,
         mergedAnn: steps1To6.mergedAnn,
         handle: steps1To6.handle,
         snapshot: steps1To6.snapshot,
@@ -2305,11 +2415,12 @@ export async function* runGovernedStream(params: {
     const { approvalStatus, approvalCorrelationId, lease } = steps7And8;
 
     let executionState: ExecutionState = 'unknown';
+    const retryable = steps1To6.mergedAnn.idempotent === true;
     let moduleOutcome: ModuleOutcome = 'unknown';
     let moduleError: Error | null = null;
     const accumulated: Record<string, unknown> = {};
     const streamFn = mod['stream'];
-    const isNativeStream = typeof streamFn === 'function';
+    const isNativeStream = isStreamingModule(mod as unknown as Module);
     let fallbackOutput: Record<string, unknown> | null = null;
     let settledError: Error | null = null;
     let finishedNormally = false;
@@ -2318,11 +2429,11 @@ export async function* runGovernedStream(params: {
     let execStartMs = clock.monotonicMs();
 
     try {
-      const deadlineMs = executionDeadlineMs(execCtx, clock, timeoutMs);
+      const { deadlineMs, budgetMs } = executionDeadline(execCtx, clock, timeoutMs);
       if (deadlineMs !== null && clock.monotonicMs() >= deadlineMs) {
         budget?.release();
         execCtx.cancelToken?.cancel('timeout');
-        const dlErr = buildDeadlineRaceError(moduleId, execCtx, Math.max(0, deadlineMs - startMs));
+        const dlErr = buildDeadlineRaceError(moduleId, execCtx, budgetMs);
         moduleError = dlErr;
         executionState = 'not_executed';
         moduleOutcome = dlErr instanceof ExecutionCancelledError ? 'cancelled' : 'error';
@@ -2342,82 +2453,62 @@ export async function* runGovernedStream(params: {
             let pendingNextPromise: Promise<unknown> | null = null;
             try {
               while (true) {
-                const nextPromise = iter.next();
-                let iterResult: IteratorResult<Record<string, unknown>>;
-                if (deadlineMs !== null || execCtx.cancelToken !== null) {
-                  if (execCtx.cancelToken?.isCancelled) {
-                    pullTimedOutOrCancelled = true;
-                    pendingNextPromise = nextPromise.then(
-                      () => {},
-                      () => {},
-                    );
-                    throw buildDeadlineRaceError(
-                      moduleId,
-                      execCtx,
-                      Math.max(0, deadlineMs !== null ? deadlineMs - startMs : 0),
-                    );
-                  }
-                  let gotNext = false;
-                  const nextRacer = nextPromise.then((r) => {
-                    gotNext = true;
-                    return { kind: 'ok' as const, r };
-                  });
-                  const racers: Array<
-                    Promise<
-                      | { kind: 'ok'; r: IteratorResult<Record<string, unknown>> }
-                      | { kind: 'timeout' }
-                      | { kind: 'cancelled' }
-                    >
-                  > = [nextRacer];
-                  let onAbort: (() => void) | null = null;
-                  if (execCtx.cancelToken !== null) {
-                    racers.push(
-                      new Promise<{ kind: 'cancelled' }>((resolve) => {
-                        onAbort = () => resolve({ kind: 'cancelled' });
-                        execCtx.cancelToken!.signal.addEventListener('abort', onAbort, { once: true });
-                      }),
-                    );
-                  }
-                  const deadlineWait = deadlineMs === null ? null : new AbortController();
-                  let raced;
-                  try {
-                    if (deadlineMs !== null) {
-                      racers.push(clock.sleepUntilMs(deadlineMs, deadlineWait?.signal).then(() => ({ kind: 'timeout' as const })));
-                    }
-                    raced = await Promise.race(racers);
-                  } finally {
-                    deadlineWait?.abort();
-                    if (onAbort !== null && execCtx.cancelToken !== null) {
-                      execCtx.cancelToken.signal.removeEventListener('abort', onAbort);
-                    }
-                  }
-                  if (raced.kind !== 'ok' && !gotNext) {
-                    pullTimedOutOrCancelled = true;
-                    nextRacer.catch(() => {});
-                    pendingNextPromise = nextPromise.then(
-                      () => {},
-                      () => {},
-                    );
-                    if (raced.kind === 'timeout' && execCtx.cancelToken && !execCtx.cancelToken.isCancelled) {
-                      execCtx.cancelToken.cancel('timeout');
-                    }
-                    throw buildDeadlineRaceError(
-                      moduleId,
-                      execCtx,
-                      Math.max(0, deadlineMs !== null ? deadlineMs - startMs : 0),
-                    );
-                  }
-                  iterResult = raced.kind === 'ok' ? raced.r : { done: true, value: undefined };
-                } else {
-                  iterResult = await nextPromise;
+                const deadlineExpired = deadlineMs !== null && clock.monotonicMs() >= deadlineMs;
+                if (deadlineExpired || derivedToken.isCancelled) {
+                  pullTimedOutOrCancelled = true;
+                  if (deadlineExpired) derivedToken.cancel('timeout');
+                  throw buildDeadlineRaceError(moduleId, execCtx, budgetMs, retryable);
                 }
+                const nextPromise = iter.next();
+                if (derivedToken.isCancelled) {
+                  pullTimedOutOrCancelled = true;
+                  pendingNextPromise = nextPromise.then(() => {}, () => {});
+                  throw buildDeadlineRaceError(moduleId, execCtx, budgetMs, retryable);
+                }
+                let gotNext = false;
+                const nextRacer = nextPromise.then((result) => {
+                  gotNext = true;
+                  return { kind: 'ok' as const, result };
+                });
+                let onAbort!: () => void;
+                const cancelled = new Promise<{ kind: 'cancelled' }>((resolve) => {
+                  onAbort = () => resolve({ kind: 'cancelled' });
+                  derivedToken.signal.addEventListener('abort', onAbort, { once: true });
+                });
+                const deadlineWait = deadlineMs === null ? null : new AbortController();
+                const racers: Array<Promise<
+                  | { kind: 'ok'; result: IteratorResult<Record<string, unknown>> }
+                  | { kind: 'timeout' }
+                  | { kind: 'cancelled' }
+                >> = [nextRacer, cancelled];
+                let raced;
+                try {
+                  if (deadlineMs !== null) {
+                    racers.push(clock.sleepUntilMs(deadlineMs, deadlineWait?.signal).then(() => ({ kind: 'timeout' as const })));
+                  }
+                  raced = await Promise.race(racers);
+                } finally {
+                  deadlineWait?.abort();
+                  derivedToken.signal.removeEventListener('abort', onAbort);
+                }
+                if (raced.kind !== 'ok' && !gotNext) {
+                  nextRacer.catch(() => {});
+                  pullTimedOutOrCancelled = true;
+                  pendingNextPromise = nextPromise.then(() => {}, () => {});
+                  if (raced.kind === 'timeout' && !derivedToken.isCancelled) derivedToken.cancel('timeout');
+                  throw buildDeadlineRaceError(moduleId, execCtx, budgetMs, retryable);
+                }
+                const iterResult = raced.kind === 'ok' ? raced.result : { done: true, value: undefined };
                 if (iterResult.done) break;
-                const chunk = iterResult.value;
-                execCtx.cancelToken?.check();
-                if (!isPlainRecord(chunk)) {
+                const chunk = normalizeModuleObject(iterResult.value);
+                derivedToken.check();
+                if (chunk === null) {
+                  const value = iterResult.value;
+                  const type = value === null ? 'null' : Array.isArray(value) ? 'array' :
+                    typeof value === 'boolean' ? 'bool' : typeof value;
                   throw new InvalidInputError(
                     `Streaming chunk at index ${chunkIndex} is not a JSON object`,
-                    { details: { code: 'STREAM_CHUNK_NOT_OBJECT', chunk_index: chunkIndex } },
+                    { details: { code: 'STREAM_CHUNK_NOT_OBJECT', chunk_index: chunkIndex, actual_type: type } },
                   );
                 }
                 deepMergeChunk(accumulated, chunk, 0, params.mergeDepthCap);
@@ -2468,83 +2559,48 @@ export async function* runGovernedStream(params: {
               ctx: Context,
             ) => Record<string, unknown> | Promise<Record<string, unknown>>;
             const execPromise = Promise.resolve(executeFn.call(mod, deepClone(snapshot.inputs), execCtx));
-            let out: Record<string, unknown>;
-            if (deadlineMs !== null || execCtx.cancelToken !== null) {
-              if (execCtx.cancelToken?.isCancelled) {
-                pendingReturnCleanup = execPromise.then(
-                  () => {},
-                  () => {},
-                );
-                throw buildDeadlineRaceError(
-                  moduleId,
-                  execCtx,
-                  Math.max(0, deadlineMs !== null ? deadlineMs - startMs : 0),
-                );
-              }
-              const fbExecRacer = execPromise.then((val) => ({ kind: 'ok' as const, val }));
-              const fbRacers: Array<
-                Promise<
-                  | { kind: 'ok'; val: Record<string, unknown> }
-                  | { kind: 'timeout' }
-                  | { kind: 'cancelled' }
-                >
-              > = [fbExecRacer];
-              let onFbAbort: (() => void) | null = null;
-              if (execCtx.cancelToken !== null) {
-                fbRacers.push(
-                  new Promise<{ kind: 'cancelled' }>((resolve) => {
-                    onFbAbort = () => resolve({ kind: 'cancelled' });
-                    execCtx.cancelToken!.signal.addEventListener('abort', onFbAbort, { once: true });
-                  }),
-                );
-              }
-              const deadlineWait = deadlineMs === null ? null : new AbortController();
-              let fbRaced;
-              try {
-                if (deadlineMs !== null) {
-                  fbRacers.push(clock.sleepUntilMs(deadlineMs, deadlineWait?.signal).then(() => ({ kind: 'timeout' as const })));
-                }
-                fbRaced = await Promise.race(fbRacers);
-              } finally {
-                deadlineWait?.abort();
-                if (onFbAbort !== null && execCtx.cancelToken !== null) {
-                  execCtx.cancelToken.signal.removeEventListener('abort', onFbAbort);
-                }
-              }
-              if (fbRaced.kind !== 'ok') {
-                // Suppress unhandled rejection on the losing racer & pin GenerationLease until execute() settles.
-                fbExecRacer.catch(() => {});
-                pendingReturnCleanup = execPromise.then(
-                  () => {},
-                  () => {},
-                );
-                if (fbRaced.kind === 'timeout' && execCtx.cancelToken && !execCtx.cancelToken.isCancelled) {
-                  execCtx.cancelToken.cancel('timeout');
-                }
-                throw buildDeadlineRaceError(
-                  moduleId,
-                  execCtx,
-                  Math.max(0, deadlineMs !== null ? deadlineMs - startMs : 0),
-                );
-              }
-              out = fbRaced.val;
-            } else {
-              out = await execPromise;
+            if (derivedToken.isCancelled) {
+              pendingReturnCleanup = execPromise.then(() => {}, () => {});
+              throw buildDeadlineRaceError(moduleId, execCtx, budgetMs, retryable);
             }
-            if (!isPlainRecord(out)) {
-              throw new InvalidInputError(
-                'Streaming fallback output is not a JSON object',
-                { details: { code: 'STREAM_CHUNK_NOT_OBJECT', chunk_index: 0 } },
-              );
+            const execution = execPromise.then((value) => ({ kind: 'ok' as const, value }));
+            let onAbort!: () => void;
+            const cancelled = new Promise<{ kind: 'cancelled' }>((resolve) => {
+              onAbort = () => resolve({ kind: 'cancelled' });
+              derivedToken.signal.addEventListener('abort', onAbort, { once: true });
+            });
+            const deadlineWait = deadlineMs === null ? null : new AbortController();
+            const racers: Array<Promise<
+              | { kind: 'ok'; value: Record<string, unknown> }
+              | { kind: 'timeout' }
+              | { kind: 'cancelled' }
+            >> = [execution, cancelled];
+            let raced;
+            try {
+              if (deadlineMs !== null) {
+                racers.push(clock.sleepUntilMs(deadlineMs, deadlineWait?.signal).then(() => ({ kind: 'timeout' as const })));
+              }
+              raced = await Promise.race(racers);
+            } finally {
+              deadlineWait?.abort();
+              derivedToken.signal.removeEventListener('abort', onAbort);
             }
-            deepMergeChunk(accumulated, out, 0, params.mergeDepthCap);
+            if (raced.kind !== 'ok') {
+              // Keep the generation lease until the original execution settles.
+              execution.catch(() => {});
+              pendingReturnCleanup = execPromise.then(() => {}, () => {});
+              if (raced.kind === 'timeout' && !derivedToken.isCancelled) derivedToken.cancel('timeout');
+              throw buildDeadlineRaceError(moduleId, execCtx, budgetMs, retryable);
+            }
+            deepMergeChunk(accumulated, normalizeUnaryOutput(moduleId, raced.value), 0, params.mergeDepthCap);
           }
+          if (moduleError !== null) throw moduleError;
           executionState = 'executed';
           moduleOutcome = 'ok';
           finishedNormally = true;
         } catch (err) {
           finishedNormally = true;
-          moduleError = normalizeExecutionError(err, moduleId, execCtx, Math.max(0, (deadlineMs ?? startMs) - startMs));
+          moduleError = normalizeExecutionError(err, moduleId, execCtx, budgetMs, retryable);
           if (moduleError instanceof ExecutionCancelledError) {
             executionState = 'unknown';
             moduleOutcome = 'cancelled';

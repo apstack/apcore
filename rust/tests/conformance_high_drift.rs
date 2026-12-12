@@ -10,7 +10,9 @@
 //!     fingerprint-based dedup in `ErrorHistory`.
 use serde_json::Value;
 
-use apcore::perception::error_history::{compute_error_fingerprint as compute_fingerprint, ErrorHistory};
+use apcore::perception::error_history::{
+    compute_error_fingerprint as compute_fingerprint, ErrorHistory,
+};
 use apcore::utils::redaction::{RedactionConfig, DEFAULT_SENSITIVE_KEYS};
 
 // ---------------------------------------------------------------------------

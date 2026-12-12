@@ -41,6 +41,54 @@ import { Middleware } from '../src/middleware/index.js';
 import type { ModuleDescriptor } from '../src/registry/types.js';
 import { findFixturesRoot } from './spec-repo.js';
 
+describe('governed authorization deadline', () => {
+  async function setup(clock: FakeClock, authorizer: CallbackAuthorizer): Promise<Executor> {
+    const registry = new Registry();
+    await registry.register('demo.deadline', {
+      description: 'Deadline probe',
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      execute: () => ({ ok: true }),
+    });
+    return new Executor({
+      registry,
+      governed: true,
+      authorizer,
+      auditSink: new InMemoryAuditSink(),
+      clock,
+      settings: { globalTimeoutMs: 100 },
+    });
+  }
+
+  it('keeps the configured timeout independent of wall clock changes', async () => {
+    const clock = new FakeClock(500, 1_000_000);
+    const authorizer = new CallbackAuthorizer(({ phase }) => {
+      if (phase === 'pre_execute') clock.setWallUtcMs(2_000_000);
+      return { verdict: 'allow' };
+    });
+    const executor = await setup(clock, authorizer);
+
+    await expect(executor.call('demo.deadline', {})).resolves.toEqual({ ok: true });
+  });
+
+  it('interrupts a pending authorization at the monotonic deadline', async () => {
+    const clock = new FakeClock(500, 1_000_000);
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const authorizer = new CallbackAuthorizer(async () => {
+      entered();
+      return await new Promise<never>(() => {});
+    });
+    const executor = await setup(clock, authorizer);
+    const pending = executor.call('demo.deadline', {});
+    const rejected = expect(pending).rejects.toMatchObject({ code: 'MODULE_TIMEOUT' });
+
+    await started;
+    clock.advance(100);
+    await rejected;
+  }, 1000);
+});
+
 describe('governed compiled schemas', () => {
   it.each(['input', 'output'])('enforces patterns in compiled TypeBox %s schemas', async (direction) => {
     const compiledSchema = jsonSchemaToTypeBox({
@@ -651,6 +699,66 @@ describe('registry_generation_replace.json', () => {
     execute() {
       return { tag };
     },
+  });
+
+  const invalidSchemas: Array<[string, Record<string, unknown>]> = [
+    ['inputSchema.properties.x.type', { properties: { x: { type: 'unknown' } } }],
+    ['inputSchema.maximum', { maximum: Infinity }],
+    ['inputSchema.multipleOf', { multipleOf: 0 }],
+    ['inputSchema.maxItems', { maxItems: 1.5 }],
+    ['inputSchema.patternProperties', { patternProperties: { '[': true } }],
+    ['inputSchema.$defs.leaf', { $defs: { leaf: [] } }],
+  ];
+
+  it.each(invalidSchemas)('leaves the selected slot unchanged for an invalid %s (%j)', async (field, schema) => {
+    const registry = new Registry();
+    const original = makeMod('original');
+    await registry.register(moduleId, original);
+    const handle = registry.currentGenerationHandle(moduleId);
+    const reservation = registry.beginReload(moduleId);
+    try {
+      expect(() => registry.commitReplace(reservation, { ...makeMod('candidate'), inputSchema: schema }))
+        .toThrow(expect.objectContaining({ code: 'GENERAL_INVALID_INPUT', message: expect.stringContaining(field) }));
+      expect(registry.currentGenerationHandle(moduleId)).toEqual(handle);
+      expect(registry.get(moduleId)).toBe(original);
+    } finally {
+      registry.abortReload(reservation);
+    }
+    expect(registry.admissionsOpen(handle)).toBe(true);
+  });
+
+  it('publishes a replacement with nested JSON Schema applicators and preserves other version slots', async () => {
+    const registry = new Registry();
+    const original = makeMod('original');
+    await registry.register(moduleId, original, '1.0.0');
+    await registry.registerVersionSlot(moduleId, makeMod('selected'), '2.0.0');
+    const reservation = registry.beginReload(moduleId, '2.0.0');
+    const candidate = {
+      ...makeMod('candidate'),
+      inputSchema: {
+        type: 'object',
+        properties: {
+          names: {
+            type: 'array',
+            items: { type: 'string', minLength: 1, pattern: '^a' },
+            contains: { enum: ['alpha'] },
+            minContains: 1,
+            maxContains: 2,
+            uniqueItems: true,
+          },
+          count: { type: ['integer', 'null'], minimum: 2, multipleOf: 2 },
+        },
+        dependentRequired: { count: ['names'] },
+        patternProperties: { '^x-': { type: 'boolean' } },
+        dependentSchemas: { count: { required: ['names'] } },
+        not: { required: ['disabled'] },
+        additionalProperties: false,
+        $defs: { flag: { oneOf: [{ type: 'boolean' }, { type: 'null' }] } },
+      },
+    };
+    expect(registry.commitReplace(reservation, candidate).generation).toBe(reservation.handle.generation + 1);
+    expect(registry.getSlotModule(moduleId, '1.0.0')).toBe(original);
+    expect(registry.getSlotModule(moduleId, '2.0.0')).toBe(candidate);
   });
 
   for (const tc of fixture.test_cases) {

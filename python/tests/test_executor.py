@@ -7,9 +7,10 @@ import time
 from typing import Any
 
 import pytest
+from acl_provider_fixture import MemoryAclProvider, ProviderRule
 from pydantic import BaseModel, Field
 
-from acl_provider_fixture import MemoryAclProvider, ProviderRule
+from apcore import AllowAllAuthorizer, NoopAuditSink
 from apcore.context import Context
 from apcore.errors import (
     ACLDeniedError,
@@ -25,7 +26,6 @@ from apcore.errors import (
 from apcore.executor import Executor, ExecutorSettings
 from apcore.middleware import Middleware
 from apcore.registry import Registry
-
 
 # === Test Schemas ===
 
@@ -81,7 +81,13 @@ def _make_executor(
     reg = Registry()
     if module is not None:
         reg.register(module_id, module)
-    return Executor(registry=reg, acl=acl, settings=settings, middlewares=middlewares)
+    return Executor(
+        audit_sink=NoopAuditSink(),
+        registry=reg,
+        authorizer=acl if acl is not None else AllowAllAuthorizer(),
+        settings=settings,
+        middlewares=middlewares,
+    )
 
 
 # === Constructor Tests ===
@@ -93,7 +99,7 @@ class TestExecutorInit:
     def test_init_registry_only(self) -> None:
         """Executor(registry) initializes with defaults."""
         reg = Registry()
-        ex = Executor(registry=reg)
+        ex = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg)
         assert ex.registry is reg
         assert ex._settings.default_timeout_ms == 30000
         assert ex._settings.global_timeout_ms == 60000
@@ -106,30 +112,32 @@ class TestExecutorInit:
         mw1 = Middleware()
         mw2 = Middleware()
         reg = Registry()
-        ex = Executor(registry=reg, middlewares=[mw1, mw2])
+        ex = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg, middlewares=[mw1, mw2])
         assert len(ex.middlewares) == 2
 
-    def test_init_with_acl(self) -> None:
-        """Executor with ACL stores it for use in call()."""
+    def test_init_with_authorizer(self) -> None:
+        """Executor reports the authorizer wired at assembly."""
         reg = Registry()
         acl = MemoryAclProvider(rules=[], default_effect="allow")
-        ex = Executor(registry=reg, acl=acl)
-        assert ex._acl_provider is acl
+        ex = Executor(audit_sink=NoopAuditSink(), registry=reg, authorizer=acl)
+        assert ex.governance_state().acl_configured
 
     def test_init_with_settings(self) -> None:
         """Executor accepts explicit settings."""
         config = ExecutorSettings(default_timeout_ms=5000, max_call_depth=10)
         reg = Registry()
-        ex = Executor(registry=reg, settings=config)
+        ex = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg, settings=config)
         assert ex._settings.default_timeout_ms == 5000
         assert ex._settings.max_call_depth == 10
         assert ex._settings.global_timeout_ms == 60000  # not in config, uses default
 
     def test_settings_override_defaults(self) -> None:
         """Explicit settings override defaults."""
-        config = ExecutorSettings(default_timeout_ms=5000, global_timeout_ms=10000, max_call_depth=16, max_module_repeat=5)
+        config = ExecutorSettings(
+            default_timeout_ms=5000, global_timeout_ms=10000, max_call_depth=16, max_module_repeat=5
+        )
         reg = Registry()
-        ex = Executor(registry=reg, settings=config)
+        ex = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg, settings=config)
         assert ex._settings.default_timeout_ms == 5000
         assert ex._settings.global_timeout_ms == 10000
         assert ex._settings.max_call_depth == 16
@@ -264,8 +272,8 @@ class TestCallFlow:
         assert ctx.redacted_inputs["username"] == "alice"
         assert ctx.redacted_inputs["password"] == "***REDACTED***"
 
-    def test_middleware_before_called(self) -> None:
-        """Step 6: Middleware before chain is called."""
+    def test_legacy_before_middleware_is_not_run(self) -> None:
+        """Execution does not run the legacy transformation hook."""
         mod = MockModule()
         before_calls: list[str] = []
 
@@ -276,17 +284,17 @@ class TestCallFlow:
 
         ex = _make_executor(module=mod, middlewares=[TrackBefore()])
         ex.call("test.module", {"name": "Alice"})
-        assert before_calls == ["test.module"]
+        assert before_calls == []
 
-    def test_middleware_before_modifies_inputs(self) -> None:
-        """Step 6: Middleware before can modify inputs."""
+    def test_normalizer_modifies_inputs(self) -> None:
         mod = MockModule()
+        registry = Registry()
+        registry.register("test.module", mod)
 
-        class ModifyBefore(Middleware):
-            def before(self, module_id: str, inputs: dict[str, Any], context: Context) -> dict[str, Any] | None:
-                return {**inputs, "name": "Modified"}
+        def normalize(module_id: str, inputs: dict[str, Any], context: Context) -> dict[str, Any]:
+            return {**inputs, "name": "Modified"}
 
-        ex = _make_executor(module=mod, middlewares=[ModifyBefore()])
+        ex = Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), normalizers=[normalize])
         ex.call("test.module", {"name": "Alice"})
         assert mod.execute_calls[0][0]["name"] == "Modified"
 
@@ -380,8 +388,8 @@ class TestCallErrorHandling:
             ex.call("test.module", {"name": "Alice"})
         assert len(on_error_calls) == 1
 
-    def test_on_error_recovery(self) -> None:
-        """on_error recovery dict used as return value."""
+    def test_on_error_return_value_cannot_recover(self) -> None:
+        """An on_error observer cannot recover a failed attempt."""
         mod = MockModule(side_effect=RuntimeError("boom"))
 
         class RecoveryHandler(Middleware):
@@ -395,8 +403,8 @@ class TestCallErrorHandling:
                 return {"greeting": "recovered"}
 
         ex = _make_executor(module=mod, middlewares=[RecoveryHandler()])
-        result = ex.call("test.module", {"name": "Alice"})
-        assert result == {"greeting": "recovered"}
+        with pytest.raises(ModuleExecuteError, match="boom"):
+            ex.call("test.module", {"name": "Alice"})
 
     def test_on_error_no_recovery(self) -> None:
         """on_error returns None -> original exception re-raised."""
@@ -416,8 +424,8 @@ class TestCallErrorHandling:
         with pytest.raises(ModuleExecuteError, match="boom"):
             ex.call("test.module", {"name": "Alice"})
 
-    def test_middleware_chain_error(self) -> None:
-        """MiddlewareChainError extracts executed_middlewares for on_error."""
+    def test_unused_before_hook_cannot_interrupt_execution(self) -> None:
+        """A retired before hook cannot interrupt the governed pipeline."""
         mod = MockModule()
         on_error_calls: list[str] = []
 
@@ -436,9 +444,8 @@ class TestCallErrorHandling:
                 return None
 
         ex = _make_executor(module=mod, middlewares=[FailBefore()])
-        with pytest.raises(ModuleExecuteError, match="before failed"):
-            ex.call("test.module", {"name": "Alice"})
-        assert len(on_error_calls) == 1
+        assert ex.call("test.module", {"name": "Alice"}) == {"greeting": "hello"}
+        assert on_error_calls == []
 
 
 # === Edge Cases Tests ===
@@ -600,7 +607,7 @@ class TestValidate:
         assert preflight_checks[0].passed is True
         assert len(preflight_checks[0].warnings) == 1
         assert "RuntimeError" in preflight_checks[0].warnings[0]
-        assert "connection refused" in preflight_checks[0].warnings[0]
+        assert "preflight() raised RuntimeError" in preflight_checks[0].warnings[0]
 
     # === Module.preview() integration (PROTOCOL_SPEC §5.6 / §12.8) ===
 
@@ -695,7 +702,7 @@ class TestValidate:
         assert preview_checks[0].passed is True
         assert len(preview_checks[0].warnings) == 1
         assert "RuntimeError" in preview_checks[0].warnings[0]
-        assert "preview backend unreachable" in preview_checks[0].warnings[0]
+        assert "preview() raised RuntimeError" in preview_checks[0].warnings[0]
 
 
 class TestChangeExtensionKeys:
@@ -715,8 +722,9 @@ class TestChangeExtensionKeys:
         assert dumped["x-priority"] == 5
 
     def test_change_rejects_unknown_non_x_keys(self) -> None:
-        from apcore.module import Change
         from pydantic import ValidationError
+
+        from apcore.module import Change
 
         with pytest.raises(ValidationError) as exc_info:
             Change(

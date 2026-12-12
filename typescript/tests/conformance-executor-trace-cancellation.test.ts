@@ -13,6 +13,8 @@
  * cancellation.
  */
 
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { InMemoryAuditSink } from '../src/audit.js';
 import { describe, it, expect } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -55,7 +57,8 @@ describe('Conformance: callWithTrace cancellation bypasses on_error (A-D-001)', 
       });
 
       const mw = new RecordingRecoverMiddleware();
-      const executor = new Executor({ registry });
+      const auditSink = new InMemoryAuditSink();
+      const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink });
       executor.use(mw);
 
       let thrown: unknown = null;
@@ -71,6 +74,9 @@ describe('Conformance: callWithTrace cancellation bypasses on_error (A-D-001)', 
 
       // (2) the recording on_error middleware was NOT invoked (bypassed).
       expect(mw.onErrorInvoked).toBe(tc.expected_on_error_invoked);
+      expect(auditSink.records.at(-1)).toMatchObject({
+        phase: 'outcome', outcome: 'cancelled', errorCode: tc.expected_error,
+      });
     });
   });
 });

@@ -1,3 +1,5 @@
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../../src/audit.js';
 import { describe, expect, it } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Context } from '../../src/context.js';
@@ -21,7 +23,7 @@ describe('Executor context binding', () => {
       description: 'Captures executor from context',
     }));
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const ctx = Context.create();
     expect(ctx.executor).toBeNull();
 
@@ -40,7 +42,7 @@ describe('Executor context binding', () => {
       description: 'noop',
     }));
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const ctx = Context.create();
 
     // Three calls on the same Context + Executor MUST NOT raise.
@@ -50,8 +52,8 @@ describe('Executor context binding', () => {
   });
 
   it('cross-executor rebind raises ContextBindingError (Issue #66)', () => {
-    const executorA = new Executor({ registry: new Registry() });
-    const executorB = new Executor({ registry: new Registry() });
+    const executorA = new Executor({ registry: new Registry(), authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
+    const executorB = new Executor({ registry: new Registry(), authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     // Manually bind to A using the internal helper, then try B.
     const ctx = Context.create()._withExecutor(executorA);

@@ -18,12 +18,12 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from copy import copy, deepcopy
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 import pydantic
 
 from apcore._post_validation_policy import _evaluate_policy, _PolicyInvocation, _safe_rule_id
-from apcore.approval import ApprovalRequest, ApprovalResult, ScopedApprovalHandler
+from apcore.approval import ApprovalRequest, ApprovalResult
 from apcore.observer import ObservationEvent, Observer
 from apcore.call_budget import _CallReservation
 from apcore.cancel import CancelToken, ExecutionCancelledError
@@ -578,10 +578,6 @@ class BuiltinACLCheck(_GovernanceGateFields):
         self._acl = acl
         self._observer: Observer | None = None
 
-    def set_acl(self, acl: Any | None) -> None:
-        """Replace the ACL provider used by this step at runtime."""
-        self._acl = acl
-
     def set_observer(self, observer: Observer) -> None:
         self._observer = observer
 
@@ -690,12 +686,6 @@ class BuiltinACLCheck(_GovernanceGateFields):
 # ---------------------------------------------------------------------------
 # Step 5: Approval Gate
 # ---------------------------------------------------------------------------
-
-
-def _supports_authority_scope(handler: Any, authority_key: str | None) -> bool:
-    return authority_key is None or (
-        isinstance(handler, ScopedApprovalHandler) and getattr(handler, "supports_authority_scope", False) is True
-    )
 
 
 class BuiltinApprovalGate(_GovernanceGateFields):
@@ -833,9 +823,8 @@ class BuiltinApprovalGate(_GovernanceGateFields):
             ctx._policy_annotations = self._effective_annotations(governance, decision, required)
             return StepResult(action="continue")
 
-        identity = getattr(ctx.context, "identity", None)
-        if approval_token is not None and not required and getattr(identity, "scopes", None) is not None:
-            result = ApprovalResult(status="rejected", reason="No approval applies to the current scoped invocation")
+        if approval_token is not None:
+            result = ApprovalResult(status="rejected", reason="Approval resumption requires Governed Assembly")
             return self._finish_approval(ctx, result, approval_token)
 
         if not required:
@@ -852,15 +841,9 @@ class BuiltinApprovalGate(_GovernanceGateFields):
             return StepResult(action="continue")
 
         request = self._request(ctx, self._effective_annotations(governance, decision, required), ctx.inputs)
-        supports_scope = _supports_authority_scope(self._handler, request.authority_key)
-        if approval_token is None:
-            result = await self._handler.request_approval(request)
-        elif supports_scope and isinstance(self._handler, ScopedApprovalHandler):
-            result = await self._handler.check_approval_for_call(approval_token, request)
-        else:
-            result = ApprovalResult(status="rejected", reason="The approval handler does not support scoped resumption")
-        if result.status == "pending" and not supports_scope:
-            result = ApprovalResult(status="rejected", reason="The approval handler does not bind scoped authority")
+        result = await self._handler.request_approval(request)
+        if result.status == "pending":
+            result = ApprovalResult(status="rejected", reason="Pending approval requires Governed Assembly")
         return self._finish_approval(ctx, result, approval_token)
 
     @staticmethod
@@ -898,13 +881,8 @@ class BuiltinApprovalGate(_GovernanceGateFields):
         if not annotations.requires_approval and approval_token is None:
             return
         handler = self._handler
-        supports_final_scope = (
-            isinstance(handler, ScopedApprovalHandler)
-            and getattr(handler, "supports_final_scope", False) is True
-            and _supports_authority_scope(handler, invocation.authority_key)
-        )
-        if handler is None or (approval_token is not None and not supports_final_scope):
-            result = ApprovalResult("rejected", reason="Final approval requires a compatible handler")
+        if handler is None or approval_token is not None:
+            result = ApprovalResult("rejected", reason="Approval resumption requires Governed Assembly")
             self._finish_approval(ctx, result, approval_token)
             return
 
@@ -912,50 +890,22 @@ class BuiltinApprovalGate(_GovernanceGateFields):
             ctx, dataclasses.replace(annotations, requires_approval=True), invocation.checked_arguments(ctx), invocation
         )
         try:
-            if approval_token is not None:
-                result = await handler.check_approval_for_call(approval_token, request)
-            else:
-                result = await handler.request_approval(request)
+            result = await handler.request_approval(request)
         except ExecutionCancelledError:
             raise
         except Exception:
             result = ApprovalResult("rejected")
-        if not isinstance(result, ApprovalResult):
-            result = ApprovalResult("rejected")
-        status = self._final_status(result)
-        if status == "pending" and not supports_final_scope:
-            result = ApprovalResult("rejected", reason="Final approval requires a compatible handler")
-        elif not self._safe_pending(result, status, invocation.digest):
-            # Approval providers can see sensitive arguments. Keep their
-            # arbitrary diagnostics out of the invocation trace and audit.
+        if isinstance(result, ApprovalResult) and result.status in ("approved", "rejected", "timeout"):
+            # Provider diagnostics can carry sensitive inputs.
             result = ApprovalResult(
-                status=status,
-                approval_id=result.approval_id if status == "pending" else None,
+                status=result.status,
                 audit_id=result.audit_id
                 if isinstance(result.audit_id, str) and result.audit_id != invocation.digest
                 else None,
             )
+        else:
+            result = ApprovalResult("rejected")
         self._finish_approval(ctx, result, approval_token)
-
-    @staticmethod
-    def _final_status(result: ApprovalResult) -> Literal["approved", "rejected", "timeout", "pending"]:
-        if result.status in ("approved", "rejected", "timeout"):
-            return result.status
-        if result.status == "pending" and isinstance(result.approval_id, str) and result.approval_id:
-            return "pending"
-        return "rejected"
-
-    @staticmethod
-    def _safe_pending(result: ApprovalResult, status: str, digest: str | None) -> bool:
-        # Transports can correlate the pending result by identity. Preserve it
-        # only when the handler has already stripped untrusted diagnostics.
-        return (
-            status == "pending"
-            and result.reason is None
-            and result.approved_by is None
-            and result.metadata is None
-            and (result.audit_id is None or isinstance(result.audit_id, str) and result.audit_id != digest)
-        )
 
     def _finish_approval(self, ctx: PipelineContext, result: ApprovalResult, approval_token: str | None) -> StepResult:
         self._emit_audit(result, ctx.module_id, ctx.context, approval_token)

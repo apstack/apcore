@@ -407,7 +407,6 @@ assert not set(sys.modules).intersection({
         "Registry",
         "SchemaExporter",
         "SchemaValidator",
-        "ScopedApprovalHandler",
         "ShutdownOptions",
         "StreamCompletion",
         "StreamExecution",

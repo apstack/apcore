@@ -7,7 +7,6 @@ from typing import Any
 
 import pytest
 
-from apcore.context import Context
 from apcore.executor import Executor, ExecutorSettings
 from apcore.registry import Registry
 

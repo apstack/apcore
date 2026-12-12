@@ -1,3 +1,5 @@
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, expect, it } from 'vitest';
 import { Executor, redactSensitive } from '../src/executor.js';
 import { Registry } from '../src/registry/registry.js';
@@ -20,7 +22,7 @@ describe('local JSON Schema references preserve sensitive redaction', () => {
       outputSchema: { type: 'object' },
       execute: () => { calls++; return {}; },
     });
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await expect(executor.call('demo.missing_schema', { value: 'sample' }))
       .rejects.toMatchObject({ code: 'SCHEMA_NOT_FOUND' });
     expect(calls).toBe(0);
@@ -47,7 +49,7 @@ describe('local JSON Schema references preserve sensitive redaction', () => {
         capture = [context.redactedInputs, context.redactedOutput];
         return null;
       }
-    }] });
+    }], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await expect(executor.call('demo.echo', input)).resolves.toEqual(input);
     const redacted = { value: replacement, public: 'public-value' };
     expect(capture).toEqual([redacted, redacted]);

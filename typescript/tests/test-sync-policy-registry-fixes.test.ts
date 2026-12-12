@@ -21,7 +21,8 @@ import {
   StreamingInterfaceError,
 } from '../src/errors.js';
 import { MiddlewareManager } from '../src/middleware/manager.js';
-import { Executor } from '../src/executor.js';
+import { Context } from '../src/context.js';
+import { PipelineEngine } from '../src/pipeline.js';
 import { buildMinimalStrategy } from '../src/builtin-steps.js';
 
 // ---------------------------------------------------------------------------
@@ -163,6 +164,20 @@ describe('W5: registration reserves the ID while onLoad runs', () => {
 // W9 — Registry state in the minimal preset
 // ---------------------------------------------------------------------------
 
+function minimalStrategy(registry: Registry) {
+  return buildMinimalStrategy({
+    registry,
+    settings: null,
+    middlewareManager: new MiddlewareManager(),
+    acl: null,
+    approvalHandler: null,
+  });
+}
+
+function runMinimal(registry: Registry, moduleId: string) {
+  return new PipelineEngine().run(minimalStrategy(registry), { moduleId, inputs: {}, context: Context.create() });
+}
+
 describe('W9: buildMinimalStrategy honors Registry state', () => {
   it('blocks a module disabled in the Registry', async () => {
     const registry = new Registry();
@@ -170,8 +185,7 @@ describe('W9: buildMinimalStrategy honors Registry state', () => {
 
     registry.disable('svc.toggled');
 
-    const executor = new Executor({ registry, strategy: 'minimal' });
-    await expect(executor.call('svc.toggled', {})).rejects.toThrow(ModuleDisabledError);
+    await expect(runMinimal(registry, 'svc.toggled')).rejects.toMatchObject({ cause: expect.any(ModuleDisabledError) });
   });
 
   it('isolates the enabled state of independent Registries', async () => {
@@ -182,22 +196,14 @@ describe('W9: buildMinimalStrategy honors Registry state', () => {
     await second.register('svc.isolated', module);
     first.disable('svc.isolated');
 
-    const a = new Executor({ registry: first, strategy: 'minimal' });
-    const b = new Executor({ registry: second, strategy: 'minimal' });
-
-    await expect(a.call('svc.isolated', {})).rejects.toThrow(ModuleDisabledError);
-    await expect(b.call('svc.isolated', {})).resolves.toEqual({ ok: true });
+    await expect(runMinimal(first, 'svc.isolated')).rejects.toMatchObject({ cause: expect.any(ModuleDisabledError) });
+    const [output] = await runMinimal(second, 'svc.isolated');
+    expect(output).toEqual({ ok: true });
   });
 
   it('includes the Registry lookup in the minimal preset factory', () => {
     const registry = new Registry();
-    const strategy = buildMinimalStrategy({
-      registry,
-      settings: null,
-      middlewareManager: new MiddlewareManager(),
-      acl: null,
-      approvalHandler: null,
-    });
+    const strategy = minimalStrategy(registry);
     expect(strategy.stepNames()).toContain('module_lookup');
   });
 });

@@ -1,8 +1,10 @@
 //! Cross-language coverage for the JSON representation of typed module results.
 
+use crate::governed_client;
+
 use apcore::{
-    APCore, TypedModuleOptions, ChunkStream, ExecutorSettings, Context, ErrorCode, Executor, FunctionModule,
-    Module, ModuleAnnotations, ModuleError, Registry, StreamingModule,
+    APCore, ChunkStream, Context, ErrorCode, ExecutorSettings, FunctionModule, Module,
+    ModuleAnnotations, ModuleError, Registry, StreamingModule, TypedModuleOptions,
 };
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
@@ -83,13 +85,17 @@ async fn typed_module_outputs() {
         let output: Output = serde_json::from_value(case["input"].clone()).expect("typed fixture");
         let typed_output = output.clone();
         let mut client = APCore::in_memory();
-        client.typed_module::<Input, Output>(
-            "test.wrapped", "Return a typed object", TypedModuleOptions::default(),
-            move |_, _| {
-                let output = typed_output.clone();
-                Box::pin(async move { Ok(output) })
-            },
-        ).unwrap();
+        client
+            .typed_module::<Input, Output>(
+                "test.wrapped",
+                "Return a typed object",
+                TypedModuleOptions::default(),
+                move |_, _| {
+                    let output = typed_output.clone();
+                    Box::pin(async move { Ok(output) })
+                },
+            )
+            .unwrap();
         let registry = client.registry_arc();
         let native = |streaming| {
             Box::new(NativeModule {
@@ -103,7 +109,8 @@ async fn typed_module_outputs() {
         registry
             .register_module("test.streaming", native(true))
             .unwrap();
-        let executor = Executor::with_settings(registry, ExecutorSettings::default());
+        let executor =
+            governed_client::governed_executor_with_settings(registry, ExecutorSettings::default());
 
         for module_id in ["test.class", "test.wrapped", "test.streaming"] {
             let result = executor
@@ -145,7 +152,8 @@ async fn execute_rejects_a_non_map_result() {
     registry
         .register_module(module_id, Box::new(invalid))
         .unwrap();
-    let executor = Executor::with_settings(registry, ExecutorSettings::default());
+    let executor =
+        governed_client::governed_executor_with_settings(registry, ExecutorSettings::default());
 
     let result = executor.call(module_id, json!({}), None, None).await;
     assert_eq!(result.unwrap_err().code, ErrorCode::ModuleExecuteError);

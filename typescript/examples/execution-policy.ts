@@ -30,7 +30,8 @@ import { Type } from '@sinclair/typebox';
 import {
   APCore,
   ApprovalDeniedError,
-  CallbackApprovalHandler,
+  AllowAllAuthorizer,
+  NoopAuditSink,
   Context,
   ExecutionPolicy,
   PolicyRule,
@@ -38,7 +39,7 @@ import {
   createApprovalResult,
   createIdentity,
 } from 'apcore-js';
-import type { ApprovalHandler, ApprovalRequest, ApprovalResult } from 'apcore-js';
+import type { ApprovalRequest, ApprovalResult } from 'apcore-js';
 
 // ---------------------------------------------------------------------------
 // 1. A declarative governance policy, as an operator would write it in YAML and
@@ -73,7 +74,16 @@ const policy = new ExecutionPolicy(
 // 2. Register tools that are NAIVE about governance — none declares
 //    requiresApproval. The policy governs them from the outside.
 // ---------------------------------------------------------------------------
-const client = new APCore({ policy });
+const options = { policy, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() };
+const client = new APCore({
+  ...options,
+  approvalHandler: {
+    requestApproval: review,
+    verifyApproval: async () => ({ valid: false, status: 'rejected' }),
+    consumeApproval: async () => ({ consumed: false, status: 'rejected' }),
+  },
+});
+const withoutHandler = new APCore({ ...options, registry: client.registry });
 
 client.module({
   id: 'orders.list_orders',
@@ -104,7 +114,7 @@ client.module({
 // ---------------------------------------------------------------------------
 // 3. A reviewer that approves only when the caller passed confirmed=true.
 // ---------------------------------------------------------------------------
-const review = async (request: ApprovalRequest): Promise<ApprovalResult> => {
+async function review(request: ApprovalRequest): Promise<ApprovalResult> {
   const approver = request.context.identity?.id ?? 'anonymous';
   if (request.arguments['confirmed'] === true) {
     return createApprovalResult({ status: 'approved', approvedBy: approver });
@@ -114,22 +124,18 @@ const review = async (request: ApprovalRequest): Promise<ApprovalResult> => {
     approvedBy: approver,
     reason: 'caller did not confirm',
   });
-};
+}
 
-/** Call `target`, optionally with the approval handler wired, for display. */
+/** Call `target` with the configured governance policy. */
 async function attempt(
   target: string,
   inputs: Record<string, unknown>,
   withHandler: boolean,
 ): Promise<[boolean, string]> {
-  // setPolicy / setApprovalHandler are runtime setters — here we swap the
-  // handler in/out to contrast strict fail-closed (no handler) vs. review.
-  client.executor.setApprovalHandler(
-    withHandler ? new CallbackApprovalHandler(review) : (null as unknown as ApprovalHandler),
-  );
+  const executor = withHandler ? client : withoutHandler;
   const ctx = Context.create(createIdentity('alice', 'user', ['operator']));
   try {
-    return [true, JSON.stringify(await client.call(target, inputs, ctx))];
+    return [true, JSON.stringify(await executor.call(target, inputs, ctx))];
   } catch (e) {
     if (e instanceof ApprovalDeniedError) return [false, `ApprovalDeniedError: ${e.reason}`];
     throw e;

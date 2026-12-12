@@ -4,13 +4,11 @@
 
 import type { GovernanceProjection } from './acl-provider.js';
 import type { Context } from './context.js';
-import { isDeclarationAdmissionError } from './declaration-invocation.js';
 import { isBudgetControlError } from './call-budget.js';
 import { ModuleError, ModuleTimeoutError } from './errors.js';
 import type { ErrorOptions } from './errors.js';
 import { MiddlewareChainError } from './middleware/manager.js';
 import { matchPattern } from './utils/pattern.js';
-import { policyInvocationOf } from './policy-evaluation.js';
 import { StandardValidationError } from './schema/standard.js';
 import { isScopedAdmissionError } from './scoped-invocation.js';
 
@@ -1069,8 +1067,7 @@ export class PipelineEngine {
   ): AsyncGenerator<void, PipelineOutcome, void> {
     const pipelineStart = performance.now();
     const steps = strategy.steps;
-    const policyInvocation = policyInvocationOf(ctx);
-    const isDryRun = () => policyInvocation?.preflight ?? ctx.dryRun === true;
+    const isDryRun = () => ctx.dryRun === true;
     const trace: PipelineTrace = {
       moduleId: ctx.moduleId,
       strategyName: strategy.name,
@@ -1085,7 +1082,7 @@ export class PipelineEngine {
     let paused = false;
     const completedStep = (stepName: string): boolean => {
       stepOutputs[stepName] = ctx.output != null ? { ...ctx.output } : null;
-      if (policyInvocation || !ctx.runUntil?.({ stepName, outputs: stepOutputs, context: ctx })) return false;
+      if (!ctx.runUntil?.({ stepName, outputs: stepOutputs, context: ctx })) return false;
       trace.totalDurationMs = performance.now() - pipelineStart;
       trace.success = true;
       return true;
@@ -1263,9 +1260,7 @@ export class PipelineEngine {
 
         // 3 b onStepError hooks: reverse registration order (onion model),
         //     first non-null recovery wins and short-circuits the rest (§2.2).
-        const isGovernanceGate = governanceGateOf(step) !== null || isScopedAdmissionError(cause) ||
-          isDeclarationAdmissionError(ctx, cause) || isBudgetControlError(cause) ||
-          (policyInvocation !== undefined && !policyInvocation.dispatched);
+        const isGovernanceGate = governanceGateOf(step) !== null || isScopedAdmissionError(cause) || isBudgetControlError(cause);
         const observedCancellation = observeStep !== undefined &&
           cause instanceof ModuleError && cause.code === 'EXECUTION_CANCELLED';
         let recovery: unknown;
@@ -1386,7 +1381,6 @@ export class PipelineEngine {
           trace,
         );
       } else if (result.action === 'skip_to') {
-        if (policyInvocation) throw new ConfigurationError('A policy-enabled pipeline cannot skip steps.');
         const target = result.skipTo ?? '';
         // The strategy may be edited by the host while an invocation is paused.
         const targetIdx = steps === strategy.steps

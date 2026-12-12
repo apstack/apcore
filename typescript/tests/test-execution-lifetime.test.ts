@@ -1,3 +1,5 @@
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, expect, it } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { CancelToken } from '../src/cancel.js';
@@ -33,7 +35,7 @@ function cancellationFixture() {
       return {};
     },
   });
-  return { executor: Executor.fromRegistry(registry), started, cleanup, state };
+  return { executor: Executor.fromRegistry(registry, { authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() }), started, cleanup, state };
 }
 
 describe('execution lifetime after prompt cancellation', () => {

@@ -12,14 +12,15 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use apcore::build_standard_strategy;
 use apcore::context::{Context, Identity};
 use apcore::errors::ModuleError;
 use apcore::module::Module;
 use apcore::pipeline::{
-    ExecutionStrategy, PipelineContext, PipelineState, Step, StepMiddleware, StepResult,
+    ExecutionStrategy, PipelineContext, PipelineEngine, PipelineState, Step, StepMiddleware,
+    StepResult,
 };
 use apcore::registry::registry::Registry;
-use apcore::{build_standard_strategy, Executor};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -270,6 +271,20 @@ fn print_steps(strategy: &ExecutionStrategy, show_custom: bool) {
     }
 }
 
+#[allow(clippy::result_large_err)]
+async fn run_strategy(
+    strategy: &ExecutionStrategy,
+    registry: Arc<Registry>,
+    context: &Context<Value>,
+    inputs: Value,
+) -> Result<Value, ModuleError> {
+    let mut call = PipelineContext::new("math.add", inputs, context.clone(), strategy.name());
+    call.registry = Some(registry);
+    call.settings = Some(Arc::new(apcore::ExecutorSettings::default()));
+    let (result, _) = PipelineEngine::run(strategy, &mut call).await?;
+    Ok(result.unwrap_or(Value::Null))
+}
+
 #[tokio::main]
 // `ModuleError` is large by design; boxing it in an example `main` adds noise without value.
 #[allow(clippy::result_large_err)]
@@ -292,13 +307,10 @@ async fn main() -> Result<(), ModuleError> {
     print_steps(&strategy0, false);
 
     // ── Section 2: Middleware tracing ──────────────────────────────────
-    banner("Section 2: Middleware tracing — one call through 11 steps");
+    banner("Section 2: Middleware tracing — one standalone run through 11 steps");
     let mut strategy = build_standard_strategy();
     strategy.add_step_middleware(Arc::new(TracingMiddleware::new()));
-    let executor = Executor::with_strategy_default(registry.clone(), strategy);
-    let result = executor
-        .call("math.add", json!({"a": 10, "b": 5}), Some(&ctx), None)
-        .await?;
+    let result = run_strategy(&strategy, registry.clone(), &ctx, json!({"a": 10, "b": 5})).await?;
     println!("result: {result}");
 
     // ── Section 3a: insert_after ───────────────────────────────────────
@@ -317,10 +329,7 @@ async fn main() -> Result<(), ModuleError> {
     );
     print_steps(&strategy, true);
     println!("\ncalling with the inserted audit step:");
-    let executor = Executor::with_strategy_default(registry.clone(), strategy);
-    executor
-        .call("math.add", json!({"a": 2, "b": 3}), Some(&ctx), None)
-        .await?;
+    run_strategy(&strategy, registry.clone(), &ctx, json!({"a": 2, "b": 3})).await?;
 
     // ── Section 3b: replace ────────────────────────────────────────────
     let mut strategy = build_standard_strategy();
@@ -337,10 +346,7 @@ async fn main() -> Result<(), ModuleError> {
         strategy.steps().len()
     );
     println!("\ncalling with the quiet replacement:");
-    let executor = Executor::with_strategy_default(registry, strategy);
-    executor
-        .call("math.add", json!({"a": 7, "b": 9}), Some(&ctx), None)
-        .await?;
+    run_strategy(&strategy, registry, &ctx, json!({"a": 7, "b": 9})).await?;
 
     Ok(())
 }

@@ -1,4 +1,6 @@
 /** Issue #123 regression guards beyond the shared fixture cases. */
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { Type } from '@sinclair/typebox';
@@ -80,7 +82,7 @@ describe('D-133 timeout owns an abort-listener race', () => {
       const parent = new CancelToken();
       const added = vi.spyOn(parent.signal, 'addEventListener');
       const removed = vi.spyOn(parent.signal, 'removeEventListener');
-      const executor = new Executor({ registry });
+      const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
       const context = Context.create(null, null, parent);
       await expect(executor.call('demo.probe', { value: 'valid' }, context)).resolves.toEqual({});
       await expect(executor.call('demo.probe', {}, context)).rejects.toMatchObject({ code: 'SCHEMA_VALIDATION_ERROR' });
@@ -101,18 +103,24 @@ describe('D-133 timeout owns an abort-listener race', () => {
     const registry = new Registry();
     const application = new CancelToken();
     let seen: Context | undefined;
+    const resumed = vi.fn();
     try {
       await registry.register('slow.stream', {
         description: 'Streaming deadline', inputSchema: Type.Object({}), outputSchema: Type.Object({}), execute: () => ({}),
-        async *stream(_inputs: Record<string, unknown>, context: Context) { seen = context; yield {}; },
+        async *stream(_inputs: Record<string, unknown>, context: Context) {
+          seen = context;
+          yield {};
+          resumed();
+        },
       });
       const context = Context.create<null>(null, null, application, undefined, undefined, Date.now() / 1000 + 1);
-      const stream = new Executor({ registry }).stream('slow.stream', {}, context);
+      const stream = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() }).stream('slow.stream', {}, context);
       await expect(stream.next()).resolves.toEqual({ done: false, value: {} });
       await vi.advanceTimersByTimeAsync(1000);
       await expect(stream.next()).rejects.toMatchObject({ code: 'MODULE_TIMEOUT' });
       expect(seen?.cancelToken?.isCancelled).toBe(true);
       expect(application.isCancelled).toBe(false);
+      expect(resumed).not.toHaveBeenCalled();
       await application.drain();
     } finally {
       vi.useRealTimers();
@@ -132,7 +140,7 @@ describe('D-133 timeout owns an abort-listener race', () => {
           }, { once: true }));
         },
       });
-      await expect(new Executor({ registry }).call('slow.abort_listener', {})).rejects.toMatchObject({ code: 'MODULE_TIMEOUT' });
+      await expect(new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() }).call('slow.abort_listener', {})).rejects.toMatchObject({ code: 'MODULE_TIMEOUT' });
       expect(seen?.cancelToken?.isCancelled).toBe(true);
     });
   }

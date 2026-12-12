@@ -6,8 +6,7 @@
 //! APIs that neither of those cover: plain construction, register + call, error
 //! propagation for unknown modules, and `list_modules` filtering.
 
-#[path = "legacy_client.rs"]
-mod legacy_client;
+use crate::governed_client;
 
 use std::sync::{Arc, Mutex};
 
@@ -45,7 +44,7 @@ async fn test_apcore_new_returns_usable_client() {
 
 #[tokio::test]
 async fn test_apcore_register_and_call_round_trip() {
-    let apcore = legacy_client::legacy_client();
+    let apcore = governed_client::governed_client();
 
     apcore
         .register("demo.echo", Box::new(Echo))
@@ -71,7 +70,7 @@ async fn test_apcore_registers_and_validates_typed_function_modules() {
         message: String,
     }
 
-    let mut client = legacy_client::legacy_client();
+    let mut client = governed_client::governed_client();
     client
         .typed_module(
             "demo.greet",
@@ -113,7 +112,7 @@ async fn test_apcore_registers_and_validates_typed_function_modules() {
 
 #[tokio::test]
 async fn test_apcore_call_unknown_module_returns_not_found() {
-    let apcore = legacy_client::legacy_client();
+    let apcore = governed_client::governed_client();
 
     let err = apcore
         .call("does.not.exist", json!({}), None, None)
@@ -125,7 +124,7 @@ async fn test_apcore_call_unknown_module_returns_not_found() {
 
 #[tokio::test]
 async fn test_apcore_register_duplicate_fails() {
-    let apcore = legacy_client::legacy_client();
+    let apcore = governed_client::governed_client();
 
     apcore
         .register("demo.dup", Box::new(Echo))
@@ -152,7 +151,7 @@ async fn test_apcore_register_duplicate_fails() {
 
 #[tokio::test]
 async fn test_apcore_list_modules_prefix_filter() {
-    let apcore = legacy_client::legacy_client();
+    let apcore = governed_client::governed_client();
 
     apcore
         .register("demo.first", Box::new(Echo))
@@ -312,7 +311,7 @@ async fn test_registry_owned_batch_reports_unload_failure_and_continues() {
 async fn test_managed_shutdown_rejects_wait_from_its_unload_hook() {
     use futures_util::FutureExt;
 
-    let client = Arc::new(legacy_client::legacy_client());
+    let client = Arc::new(governed_client::governed_client());
     let owner = Arc::downgrade(&client);
     client
         .register(
@@ -346,7 +345,7 @@ async fn test_managed_shutdown_rejects_wait_from_its_unload_hook() {
 
 #[test]
 fn test_missing_runtime_fails_before_admission_changes() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     client.register("demo.echo", Box::new(Echo)).unwrap();
     assert_eq!(
         client.start_shutdown(None).unwrap_err().code,
@@ -365,7 +364,7 @@ fn test_missing_runtime_fails_before_admission_changes() {
 
 #[tokio::test]
 async fn test_managed_batch_validates_all_ids_and_honors_zero_operation_budget() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     client.register("demo.echo", Box::new(Echo)).unwrap();
     let invalid = client
         .start_unregister_many(["demo.echo", "bad/id"], None)
@@ -401,7 +400,7 @@ async fn test_managed_batch_validates_all_ids_and_honors_zero_operation_budget()
 
 #[tokio::test]
 async fn test_registry_callback_panics_do_not_interrupt_registration_or_shutdown() {
-    let client = legacy_client::legacy_client();
+    let client = governed_client::governed_client();
     let observed = Arc::new(Mutex::new(Vec::new()));
     for event in ["register", "unregister"] {
         client
@@ -438,7 +437,7 @@ async fn test_registry_callback_panics_do_not_interrupt_registration_or_shutdown
 async fn test_ordinary_unregister_drains_active_invocation() {
     use std::sync::atomic::Ordering::SeqCst;
 
-    let client = Arc::new(legacy_client::legacy_client());
+    let client = Arc::new(governed_client::governed_client());
     let module = LifecycleModule::default();
     let state = Arc::clone(&module.state);
     let id = "demo.lifecycle";
@@ -469,7 +468,7 @@ async fn test_unregister_hooks_run_for_every_version() {
     use std::sync::atomic::Ordering::SeqCst;
 
     for safe in [false, true] {
-        let client = legacy_client::legacy_client();
+        let client = governed_client::governed_client();
         let low = LifecycleModule::default();
         let high = LifecycleModule::default();
         let low_state = Arc::clone(&low.state);
@@ -503,7 +502,7 @@ async fn test_unregister_hooks_run_for_every_version() {
 async fn test_shutdown_callers_wait_for_detached_generation() {
     use std::sync::atomic::Ordering::SeqCst;
 
-    let client = Arc::new(legacy_client::legacy_client());
+    let client = Arc::new(governed_client::governed_client());
     let module = LifecycleModule::default();
     let state = Arc::clone(&module.state);
     let id = "demo.lifecycle";
@@ -595,7 +594,7 @@ async fn assert_shutdown_waits_for_unpublished_cleanup(panic_on_unload: bool) {
 
     let timeout = Duration::from_secs(2);
 
-    let client = Arc::new(legacy_client::legacy_client());
+    let client = Arc::new(governed_client::governed_client());
     let (finish_loading, loading_gate) = channel();
     let (finish_unloading, unloading_gate) = channel();
     let load_started = Arc::new(tokio::sync::Notify::new());

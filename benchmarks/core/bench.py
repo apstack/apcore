@@ -59,6 +59,9 @@ class StreamEchoModule:
     output_schema = None
     annotations = ModuleAnnotations(streaming=True)
 
+    def __init__(self) -> None:
+        self.produced = 0
+
     async def execute(self, inputs, context):  # noqa: ANN001, ANN201
         del inputs, context
         return {"count": STREAM_CHUNKS}
@@ -66,6 +69,7 @@ class StreamEchoModule:
     async def stream(self, inputs, context):  # noqa: ANN001, ANN201
         del inputs, context
         for index in range(STREAM_CHUNKS):
+            self.produced += 1
             yield {"index": index}
 
 
@@ -151,27 +155,37 @@ def run_audit_failure(executor: Executor, iterations: int, warmup: int) -> dict[
     return result
 
 
-async def run_stream_slow(executor: Executor, iterations: int) -> dict[str, float]:
-    """Pull-based backpressure: a 1 ms consumer per chunk."""
+async def run_stream_slow(executor: Executor, module: StreamEchoModule, iterations: int) -> dict[str, float]:
+    """Measure production ahead of a consumer sleeping 1 ms per chunk."""
 
-    async def consume() -> int:
+    async def consume() -> tuple[int, int]:
         started = time.perf_counter_ns()
+        produced_at_start = module.produced
+        consumed = peak = 0
         async for _chunk in executor.stream("bench.stream", {}, None):
+            consumed += 1
             await asyncio.sleep(0.001)
-        return time.perf_counter_ns() - started
+            peak = max(peak, module.produced - produced_at_start - consumed)
+        if consumed != STREAM_CHUNKS:
+            raise AssertionError(f"expected {STREAM_CHUNKS} stream chunks, received {consumed}")
+        return time.perf_counter_ns() - started, peak
 
     for _ in range(min(10, iterations)):
         await consume()
 
     samples: list[int] = []
+    peak = 0
     wall_start = time.perf_counter_ns()
     for _ in range(iterations):
-        samples.append(await consume())
+        elapsed, run_peak = await consume()
+        samples.append(elapsed)
+        peak = max(peak, run_peak)
     wall_ns = time.perf_counter_ns() - wall_start
     total = stats(samples)
     total["iterations"] = iterations
     total["chunks_per_stream"] = STREAM_CHUNKS
     total["chunks_per_second"] = (iterations * STREAM_CHUNKS) / (wall_ns / 1_000_000_000)
+    total["peak_unconsumed_chunks"] = peak
     return total
 
 
@@ -217,9 +231,9 @@ async def main_async() -> None:
     registry = Registry()
     registry.register("bench.echo", EchoModule())
     registry.register("bench.approval", ApprovalEchoModule())
-    registry.register("bench.stream", StreamEchoModule())
+    stream_module = StreamEchoModule()
+    registry.register("bench.stream", stream_module)
 
-    standard = Executor(registry=registry)
     governed = Executor(
         registry=registry,
         governed=True,
@@ -246,18 +260,16 @@ async def main_async() -> None:
         "platform": platform.platform(),
         "iterations": args.iterations,
         "warmup": args.warmup,
-        "standard": run(standard, args.iterations, args.warmup),
         "governed": run(governed, args.iterations, args.warmup),
         "approval": run_approval(approval, args.iterations, args.warmup),
         "audit_failure": run_audit_failure(audit_failure, args.iterations, args.warmup),
         "stream": await run_stream(governed, args.iterations, args.warmup),
-        "stream_slow": await run_stream_slow(governed, min(200, max(20, args.iterations))),
+        "stream_slow": await run_stream_slow(governed, stream_module, min(200, max(20, args.iterations))),
     }
     if args.json:
         print(json.dumps(result, indent=2))
     else:
         for scenario in (
-            "standard",
             "governed",
             "approval",
             "audit_failure",
@@ -270,6 +282,7 @@ async def main_async() -> None:
                 f"p95={row['p95_us']:.2f}us p99={row['p99_us']:.2f}us "
                 f"mean={row['mean_us']:.2f}us"
             )
+        print(f"stream_slow peak_unconsumed_chunks={result['stream_slow']['peak_unconsumed_chunks']}")
 
 
 def main() -> None:

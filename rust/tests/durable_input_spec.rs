@@ -135,7 +135,7 @@ fn identity(scopes: &[&str]) -> Identity {
         "alice".into(),
         "user".into(),
         vec!["dispatcher".into()],
-        Default::default(),
+        std::collections::HashMap::new(),
     )
     .with_authority(
         Some(scopes.iter().map(|s| (*s).to_owned()).collect()),
@@ -388,16 +388,16 @@ async fn governed_pipeline_rechecks_current_authority_resume_and_scoped_approval
         .await
         .unwrap_err();
     assert_eq!(denied.code, ErrorCode::ApprovalDenied);
-    let mut approved = inputs.clone();
-    approved["_approval_token"] = json!(CREDENTIAL);
+    let mut approved_inputs = inputs.clone();
+    approved_inputs["_approval_token"] = json!(CREDENTIAL);
     let output = executor
-        .call(MODULE_ID, approved.clone(), Some(&context), None)
+        .call(MODULE_ID, approved_inputs.clone(), Some(&context), None)
         .await
         .unwrap();
     assert_eq!(output, json!({"calls": 1, "received": inputs}));
     assert_eq!(approver.checks.load(Ordering::Relaxed), 2);
     let denied = executor
-        .call(MODULE_ID, approved, Some(&context), None)
+        .call(MODULE_ID, approved_inputs, Some(&context), None)
         .await
         .unwrap_err();
     assert_eq!(denied.code, ErrorCode::ApprovalDenied);

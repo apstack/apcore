@@ -1,13 +1,12 @@
-#[path = "governed_client.rs"]
-mod governed_client;
+use crate::governed_client;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use apcore::{
-    CancelToken, Context, ElicitationHandler, ElicitationResult, ErrorCode, Module,
-    ModuleError, ProgressReporter,
+    CancelToken, Context, ElicitationHandler, ElicitationResult, ErrorCode, Module, ModuleError,
+    ProgressReporter,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};

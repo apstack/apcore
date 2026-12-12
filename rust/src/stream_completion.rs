@@ -14,7 +14,6 @@ use tokio::sync::oneshot;
 use crate::audit::{AuditStatus, ExecutionState, ModuleOutcome};
 use crate::cancel::CancelToken;
 use crate::errors::{ErrorCode, ModuleError};
-use crate::pipeline::StepTrace;
 
 /// Why a streaming execution ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -85,25 +84,6 @@ impl StreamStepOutcome {
                 StreamSkipReason::NotConfigured
             },
         }
-    }
-
-    fn from_trace(step: &StepTrace) -> Self {
-        let disposition = match step.skip_reason.as_deref() {
-            Some("error_ignored") => StreamFailureDisposition::Ignored,
-            Some("error_recovered") => StreamFailureDisposition::Recovered,
-            _ if step.skipped => {
-                return Self::Skipped {
-                    reason: if step.skip_reason.as_deref() == Some("no_match") {
-                        StreamSkipReason::NoMatch
-                    } else {
-                        StreamSkipReason::StrategySkipped
-                    },
-                };
-            }
-            _ if step.result.action == "abort" => StreamFailureDisposition::Unhandled,
-            _ => return Self::Passed,
-        };
-        Self::Failed { disposition }
     }
 }
 
@@ -224,19 +204,6 @@ pub struct StreamChunks<'a> {
 }
 
 impl<'a> StreamChunks<'a> {
-    pub(crate) fn new(
-        source: ChunkSource<'a>,
-        recorder: StreamRecorder,
-        token: CancelToken,
-    ) -> Self {
-        Self {
-            source: Some(source),
-            recorder,
-            token,
-            on_close: None,
-        }
-    }
-
     pub(crate) fn with_close_handler(
         source: ChunkSource<'a>,
         recorder: StreamRecorder,
@@ -347,20 +314,6 @@ impl StreamRecorder {
         )
     }
 
-    pub(crate) fn observe_step_input(&self, name: &str, output: Option<&Value>) {
-        if !matches!(
-            name,
-            "output_validation" | "middleware_after" | "return_result"
-        ) {
-            return;
-        }
-        let mut state = self.0.lock();
-        if name == "output_validation" || !state.boundary_captured {
-            state.result.output = output.filter(|value| value.is_object()).cloned();
-            state.boundary_captured = true;
-        }
-    }
-
     pub(crate) fn capture_if_missing(&self, output: &Value) {
         let mut state = self.0.lock();
         if !state.boundary_captured && state.result.output.is_none() && output.is_object() {
@@ -404,21 +357,6 @@ impl StreamRecorder {
         };
     }
 
-    pub(crate) fn record_steps(&self, steps: &[StepTrace]) {
-        let mut state = self.0.lock();
-        for step in steps {
-            match step.name.as_str() {
-                "output_validation" => {
-                    state.result.output_validation = StreamStepOutcome::from_trace(step);
-                }
-                "middleware_after" => {
-                    state.result.middleware_after = StreamStepOutcome::from_trace(step);
-                }
-                _ => {}
-            }
-        }
-    }
-
     pub(crate) fn record_audit_metadata(&self, meta: StreamAuditMetadata) {
         let mut state = self.0.lock();
         state.result.execution_state = Some(meta.execution_state);
@@ -431,10 +369,6 @@ impl StreamRecorder {
         state.result.module_outcome = Some(meta.module_outcome);
         state.result.module_error_code = meta.module_error_code;
         state.result.retryable = meta.retryable;
-    }
-
-    pub(crate) fn record_failure(&self, error: &ModuleError) {
-        self.finish(StreamEndReason::Failed, Some(error));
     }
 
     pub(crate) fn finish_with(&self, reason: StreamEndReason, error: Option<&ModuleError>) {

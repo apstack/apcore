@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Context, createAnnotations, createIdentity, Executor, Registry, STREAMING_MARKER } from '../src/index.js';
-import { testAccessProvider } from './access-provider.js';
 
 const moduleId = 'delegation.target';
 
@@ -73,16 +72,16 @@ describe('scoped identity delegation', () => {
     expect(() => Context.fromJSON({ identity: cycle })).toThrow();
   });
 
-  it('requires governed assembly for scoped calls and discovery', async () => {
+  it('withholds scoped calls and discovery without a configured authorizer', async () => {
     const { registry, execute, preview, stream } = await setup();
     const context = actorContext();
-    const legacy = new Executor({ registry, acl: testAccessProvider('allow') });
-    expect(legacy.listCallable(context).items).toEqual([]);
-    expect(legacy.getCallableDefinition(moduleId, context)).toBeNull();
-    const preflight = await legacy.validate(moduleId, {}, context);
+    const executor = new Executor({ registry });
+    expect(executor.listCallable(context).items).toEqual([]);
+    expect(executor.getCallableDefinition(moduleId, context)).toBeNull();
+    const preflight = await executor.validate(moduleId, {}, context);
     expect(preflight.valid).toBe(false);
-    await expect(legacy.call(moduleId, {}, context)).rejects.toMatchObject({ code: 'ACL_DENIED' });
-    await expect(collect(legacy.stream(moduleId, {}, context))).rejects.toMatchObject({ code: 'ACL_DENIED' });
+    await expect(executor.call(moduleId, {}, context)).rejects.toMatchObject({ code: 'ACL_DENIED' });
+    await expect(collect(executor.stream(moduleId, {}, context))).rejects.toMatchObject({ code: 'ACL_DENIED' });
     expect(execute).not.toHaveBeenCalled();
     expect(preview).not.toHaveBeenCalled();
     expect(stream).not.toHaveBeenCalled();

@@ -6,24 +6,13 @@ from typing import Any
 
 import pytest
 
-from apcore import ApprovalRequest, ApprovalResult, Context, Executor, ModuleAnnotations, Registry
+from apcore import ApprovalRequest, ApprovalResult, Context, Executor, ModuleAnnotations, NoopAuditSink, Registry
+from apcore.approval import ApprovalBinding, ApprovalVerification, InMemoryGovernedApprovalHandler
+from apcore.authorizer import AccessDecision, AuthorizationRequest, CallbackAuthorizer
 from apcore.errors import ApprovalPendingError, ModuleError
-from apcore.middleware import Middleware
-from apcore.policy import PolicyEvaluationRequest, PolicyVerdict
 from conformance.canonical_fixtures import case_ids, load_fixture
 
 FIXTURE = "post_validation_policy.json"
-
-
-def _scope(request: ApprovalRequest) -> tuple[object, ...]:
-    identity = request.context.identity
-    return (
-        (identity.type, identity.id) if identity else None,
-        request.caller_id,
-        request.module_id,
-        request.module_version,
-        request.canonical_args_digest,
-    )
 
 
 @pytest.mark.asyncio
@@ -36,8 +25,6 @@ async def test_post_validation_policy(case: dict[str, Any]) -> None:
     approvals: list[int] = []
     resume_checks: list[str] = []
     token = "fixture-policy-approval"
-    pending_scope: tuple[object, ...] | None = None
-    pending_result = ApprovalResult("pending", approval_id=token)
 
     class Operation:
         description = "Test the final invocation"
@@ -54,54 +41,52 @@ async def test_post_validation_policy(case: dict[str, Any]) -> None:
             starts.append(inputs["amount"])
             yield {"amount": inputs["amount"]}
 
-    class Evaluator:
-        async def evaluate(self, request: PolicyEvaluationRequest) -> PolicyVerdict:
-            assert request.module_version == version
-            assert request.module_id == module_id
-            assert "_approval_token" not in request.arguments
-            assert "/secret" in request.sensitive_fields
-            evaluated.append(request.arguments["amount"])
-            if case["verdict"] == "throw":
-                raise RuntimeError(contract["business_input"]["secret"])
-            request.arguments["amount"] = -1
-            return PolicyVerdict(case["verdict"])
+    async def authorize(request: AuthorizationRequest) -> AccessDecision:
+        assert request.module_version == version
+        assert request.module_id == module_id
+        if request.phase == "pre_execute":
+            assert request.inputs is None
+            return AccessDecision("allow")
+        assert request.phase == "post_validation"
+        assert request.inputs is not None
+        assert "_approval_token" not in request.inputs
+        assert request.canonical_args_digest is not None
+        evaluated.append(request.inputs["amount"])
+        if case["verdict"] == "throw":
+            raise RuntimeError(contract["business_input"]["secret"])
+        request.inputs["amount"] = -1
+        return AccessDecision(case["verdict"])
 
-    class Handler:
-        supports_final_scope = True
-
+    class Handler(InMemoryGovernedApprovalHandler):
         async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
-            nonlocal pending_scope
             assert request.module_version == version
             assert request.canonical_args_digest is not None
+            assert request.binding is not None
             assert "_approval_token" not in request.arguments
             approvals.append(request.arguments["amount"])
             if case["entry"] == "resume":
-                pending_scope = _scope(request)
-                return pending_result
-            return ApprovalResult("approved")
+                correlation = self.issue_grant(token, request.binding)
+                return ApprovalResult("pending", audit_id=correlation)
+            return await super().request_approval(request)
 
-        async def check_approval(self, approval_id: str) -> ApprovalResult:
-            raise AssertionError("Unscoped approval status cannot authorize a call")
+        async def verify_approval(self, credential: str, binding: ApprovalBinding, now_ms: int) -> ApprovalVerification:
+            resume_checks.append(credential)
+            return await super().verify_approval(credential, binding, now_ms)
 
-        async def check_approval_for_call(self, approval_id: str, request: ApprovalRequest) -> ApprovalResult:
-            nonlocal pending_scope
-            resume_checks.append(approval_id)
-            if approval_id == token and pending_scope == _scope(request):
-                pending_scope = None
-                return ApprovalResult("approved")
-            return ApprovalResult("rejected")
-
-    class Rewrite(Middleware):
-        async def before(self, module_id: str, inputs: dict[str, Any], context: Context) -> dict[str, Any]:
-            assert "_approval_token" not in inputs
-            return {**inputs, "amount": case["rewrite_amount"]}
+    def rewrite(module_id: str, inputs: dict[str, Any], context: Context) -> dict[str, Any]:
+        assert "_approval_token" not in inputs
+        return {**inputs, "amount": case["rewrite_amount"]}
 
     registry = Registry()
     await registry.register_async(module_id, Operation(), version=version)
-    executor = Executor(registry, policy_evaluator=Evaluator(), approval_handler=Handler())
-    if "rewrite_amount" in case:
-        executor.use(Rewrite())
-
+    handler = Handler()
+    executor = Executor(
+        registry,
+        authorizer=CallbackAuthorizer(authorize),
+        audit_sink=NoopAuditSink(),
+        governed_approval_handler=handler,
+        normalizers=[rewrite] if "rewrite_amount" in case else (),
+    )
     supplied = {**contract["business_input"], **case.get("inputs", {})}
     result = None
     error = None
@@ -114,8 +99,8 @@ async def test_post_validation_policy(case: dict[str, Any]) -> None:
         elif case["entry"] == "resume":
             with pytest.raises(ApprovalPendingError) as pending:
                 await executor.call_async(module_id, supplied)
-            assert pending.value.result is pending_result
-            assert pending.value.approval_id == token
+            assert pending.value.approval_id is None
+            assert token not in repr(pending.value.to_dict())
             await executor.call_async(module_id, {**supplied, **case.get("retry_inputs", {}), "_approval_token": token})
         else:
             await executor.call_async(module_id, supplied)
@@ -125,6 +110,11 @@ async def test_post_validation_policy(case: dict[str, Any]) -> None:
         executor.close()
 
     expected = case["expected"]
+    # Governed preflight uses the same pure input normalizers as dispatch.
+    if case["entry"] == "preflight" and "rewrite_amount" in case:
+        expected = {**expected, "evaluated_amount": case["rewrite_amount"]}
+    if expected.get("error_code") == "POLICY_DENIED":
+        expected = {**expected, "error_code": "ACL_DENIED"}
     assert len(starts) == expected["module_starts"]
     assert (evaluated[-1] if evaluated else None) == expected["evaluated_amount"]
     assert len(approvals) == expected["approval_requests"]
@@ -137,6 +127,7 @@ async def test_post_validation_policy(case: dict[str, Any]) -> None:
         assert result.requires_approval is expected["requires_approval"]
     if "resume_checks" in expected:
         assert resume_checks == [token] * expected["resume_checks"]
+        assert handler.is_consumed(token) is bool(starts)
     if "error_code" in expected:
         assert error is not None and error.code == expected["error_code"]
         assert contract["business_input"]["secret"] not in str(error.to_dict())

@@ -16,7 +16,6 @@
 
 #![allow(clippy::pedantic, clippy::all)] // per-module allows live in each file
 
-mod access_provider;
 #[path = "apcore_client_spec.rs"]
 mod apcore_client_spec;
 #[path = "approval_system_spec.rs"]
@@ -45,6 +44,7 @@ mod deep_chain_v150_spec;
 mod error_formatter_registry;
 #[path = "error_system_spec.rs"]
 mod error_system_spec;
+mod governed_client;
 #[path = "identity_immutable_test.rs"]
 mod identity_immutable_test;
 #[path = "identity_system_spec.rs"]
@@ -163,12 +163,12 @@ mod test_redaction_regex_value_types;
 mod test_ref_sibling_keys_preserved;
 #[path = "test_register_module_annotations.rs"]
 mod test_register_module_annotations;
+#[path = "test_registration_dependencies.rs"]
+mod test_registration_dependencies;
 #[path = "test_registry.rs"]
 mod test_registry;
 #[path = "test_registry_load_ordering.rs"]
 mod test_registry_load_ordering;
-#[path = "test_registration_dependencies.rs"]
-mod test_registration_dependencies;
 #[path = "test_retry_signal.rs"]
 mod test_retry_signal;
 #[path = "test_schema_export_envelope_conformance.rs"]
@@ -212,7 +212,6 @@ mod test_true_streaming;
 #[path = "test_unified_registry.rs"]
 mod test_unified_registry;
 
-
 #[path = "test_governance_state.rs"]
 mod test_governance_state;
 
@@ -221,8 +220,6 @@ mod test_governance_state_conformance;
 
 #[path = "test_v0_21_preview_and_ephemeral.rs"]
 mod test_v0_21_preview_and_ephemeral;
-
-
 
 #[path = "test_global_deadline_lifetime.rs"]
 mod test_global_deadline_lifetime;
@@ -233,17 +230,11 @@ mod test_deprecation_warning_cadence;
 #[path = "test_registry_describe_d77.rs"]
 mod test_registry_describe_d77;
 
-
-
-#[path = "test_gate_provider_binding.rs"]
-mod test_gate_provider_binding;
-
 #[path = "test_gate_provider_binding_conformance.rs"]
 mod test_gate_provider_binding_conformance;
 
 #[path = "test_gate_step_configure.rs"]
 mod test_gate_step_configure;
-
 
 #[path = "test_logging_middleware_redaction.rs"]
 mod test_logging_middleware_redaction;

@@ -1,4 +1,7 @@
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../../src/audit.js';
 import { Executor, Registry, STREAMING_MARKER } from '../../src/index.js';
+import { jsonSchemaToTypeBox } from '../../src/schema/loader-pure.js';
 import { describe, expect, it, vi } from 'vitest';
 
 const skill = 'reports.download';
@@ -17,7 +20,7 @@ function download() {
 }
 
 describe('Registry.captureOutputDeclaration', () => {
-  it('preserves the detached authored schema after Core compiles it for a call', async () => {
+  it('preserves the detached authored schema across invocation', async () => {
     const registry = new Registry();
     const module = download();
     const schema = structuredClone(module.outputSchema);
@@ -25,7 +28,7 @@ describe('Registry.captureOutputDeclaration', () => {
     const declaration = registry.captureOutputDeclaration(skill);
     expect(declaration?.streaming).toBe(false);
     expect(declaration?.schema).toEqual(schema);
-    expect(await new Executor({ registry }).call(skill, {})).toEqual({ report: 'opaque' });
+    expect(await new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() }).call(skill, {})).toEqual({ report: 'opaque' });
     expect(declaration?.isCurrent()).toBe(true);
     expect(registry.captureOutputDeclaration(skill)?.schema).toEqual(schema);
     if (declaration) declaration.schema.properties = {};
@@ -50,11 +53,12 @@ describe('Registry.captureOutputDeclaration', () => {
 
   it('rejects drift in the compiled representation before and after capture', async () => {
     const registry = new Registry();
-    const module = download();
+    const authored = download();
+    const module = { ...authored, outputSchema: jsonSchemaToTypeBox(authored.outputSchema) };
     await registry.register(skill, module);
     const declaration = registry.captureOutputDeclaration(skill);
-    await new Executor({ registry }).call(skill, {});
-    const compiled = module.outputSchema.properties.report as Record<string, unknown>;
+    await new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() }).call(skill, {});
+    const compiled = (module.outputSchema['properties'] as Record<string, Record<string, unknown>>)['report'];
     compiled['x-sensitive'] = true;
     expect(declaration?.isCurrent()).toBe(false);
     expect(registry.captureOutputDeclaration(skill)).toBeNull();

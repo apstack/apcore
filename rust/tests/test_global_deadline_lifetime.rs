@@ -21,6 +21,8 @@
 //!   site. A Context arriving from another process carries a non-empty chain
 //!   by definition, so the sub-tree would run with no budget at all.
 
+use crate::governed_client;
+
 use apcore::context::Context;
 use apcore::errors::ModuleError;
 use apcore::module::Module;
@@ -51,7 +53,10 @@ impl Module for SlowModule {
 fn client_with_timeout(global_timeout_ms: u64) -> APCore {
     let mut config = apcore::executor::ExecutorSettings::default();
     config.global_timeout = global_timeout_ms;
-    let client = APCore::with_executor(apcore::Executor::with_settings(apcore::Registry::new(), config));
+    let client = APCore::with_executor(governed_client::governed_executor_with_settings(
+        apcore::Registry::new(),
+        config,
+    ));
     client
         .register("probe.slow", Box::new(SlowModule))
         .expect("register");

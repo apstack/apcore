@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from apcore import AllowAllAuthorizer, NoopAuditSink
 from apcore.cancel import CancelToken, ExecutionCancelledError
 from apcore.context import Context
 from apcore.executor import Executor
@@ -92,7 +93,7 @@ class TestExecutorCancellation:
 
         registry = Registry()
         registry.register("test.module", SimpleModule())
-        executor = Executor(registry=registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
 
         token = CancelToken()
         token.cancel()
@@ -139,7 +140,7 @@ class TestCancellationShortCircuitsOnError:
         registry = Registry()
         registry.register("test.cancel", _CancellingModule())
         mw = _RecoveringMiddleware()
-        executor = Executor(registry=registry, middlewares=[mw])
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry, middlewares=[mw])
 
         ctx = Context.create()
         with pytest.raises(ExecutionCancelledError):
@@ -151,7 +152,7 @@ class TestCancellationShortCircuitsOnError:
         registry = Registry()
         registry.register("test.cancel", _CancellingModule())
         mw = _RecoveringMiddleware()
-        executor = Executor(registry=registry, middlewares=[mw])
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry, middlewares=[mw])
 
         ctx = Context.create()
         with pytest.raises(ExecutionCancelledError):
@@ -169,7 +170,7 @@ class TestCancellationShortCircuitsOnError:
         registry = Registry()
         registry.register("test.cancel", _CancellingModule())
         mw = _RecoveringMiddleware()
-        executor = Executor(registry=registry, middlewares=[mw])
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry, middlewares=[mw])
 
         ctx = Context.create()
         with pytest.raises(ExecutionCancelledError):

@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from apcore import APCore
+from apcore import APCore, NoopAuditSink
 from apcore.audit import InMemoryAuditSink
 from apcore.authorizer import AllowAllAuthorizer
 from apcore.executor import Executor, ExecutorSettings
@@ -85,6 +85,7 @@ class TestClientAdoptsExecutorRegistry:
 class TestExplicitRegistryConfiguration:
     """The compatibility registry uses its explicitly supplied discovery settings."""
 
+
 # ---------------------------------------------------------------------------
 # D-99 / D-100 / D-101 / D-102 — `global_deadline` clock, storage, lifetime
 # and recomputation
@@ -109,7 +110,7 @@ class TestGlobalDeadline:
 
         registry = Registry()
         registry.register("slow.op", _SlowModule())
-        executor = Executor(registry=registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
 
         # A caller following the spec writes `time.time() + budget`.
         ctx = Context.create(global_deadline=time.time() + 0.05)
@@ -123,7 +124,7 @@ class TestGlobalDeadline:
 
         registry = Registry()
         registry.register("a.b", _make_module())
-        executor = Executor(registry=registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
 
         ctx = Context.create()
         asyncio.run(executor.call_async("a.b", {}, ctx))
@@ -138,7 +139,12 @@ class TestGlobalDeadline:
         registry.register("a.b", _make_module())
         registry.register("slow.op", _SlowModule())
         # 300 ms global budget.
-        executor = Executor(registry=registry, settings=ExecutorSettings(global_timeout_ms=300))
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=NoopAuditSink(),
+            registry=registry,
+            settings=ExecutorSettings(global_timeout_ms=300),
+        )
 
         ctx = Context.create()
         asyncio.run(executor.call_async("a.b", {}, ctx))
@@ -153,7 +159,12 @@ class TestGlobalDeadline:
 
         registry = Registry()
         registry.register("slow.op", _SlowModule())
-        executor = Executor(registry=registry, settings=ExecutorSettings(global_timeout_ms=50))
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=NoopAuditSink(),
+            registry=registry,
+            settings=ExecutorSettings(global_timeout_ms=50),
+        )
 
         # A Context arriving from another process carries a non-empty
         # call_chain by definition and no global_deadline (it does not
@@ -179,7 +190,12 @@ class TestGlobalDeadline:
         registry = Registry()
         registry.register("slow.op", _SlowModule())
         # A 10 s config budget would let the 0.5 s module finish easily.
-        executor = Executor(registry=registry, settings=ExecutorSettings(global_timeout_ms=10000))
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=NoopAuditSink(),
+            registry=registry,
+            settings=ExecutorSettings(global_timeout_ms=10000),
+        )
 
         ctx = Context.create(global_deadline=time.time() + 0.05)
 
@@ -194,7 +210,12 @@ class TestGlobalDeadline:
         """
         registry = Registry()
         registry.register("slow.op", _SlowModule())
-        executor = Executor(registry=registry, settings=ExecutorSettings(global_timeout_ms=10000))
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=NoopAuditSink(),
+            registry=registry,
+            settings=ExecutorSettings(global_timeout_ms=10000),
+        )
 
         assert asyncio.run(executor.call_async("slow.op", {})) == {"ok": True}
 
@@ -230,7 +251,9 @@ class TestApprovalTokenStrippedBeforePolicy:
         registry = Registry()
         registry.register("a.b", _make_module())
         policy = _recording_policy()
-        executor = Executor(registry=registry, policy=policy)
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry, policy=policy
+        )
 
         executor.validate("a.b", {"_approval_token": "tok-123", "amount": 5})
 
@@ -242,7 +265,9 @@ class TestApprovalTokenStrippedBeforePolicy:
     def test_the_callers_input_mapping_is_not_mutated(self):
         registry = Registry()
         registry.register("a.b", _make_module())
-        executor = Executor(registry=registry, policy=_recording_policy())
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry, policy=_recording_policy()
+        )
 
         inputs = {"_approval_token": "tok-123", "amount": 5}
         executor.validate("a.b", inputs)
@@ -302,73 +327,72 @@ class _ErrorRecordingStepMiddleware:
         return self._recovery
 
 
-def _executor_with_hanging_step(*, ignore_errors=False, step_mw=None):
+async def _run_pipeline_with_hanging_step(*, ignore_errors=False, step_mw=None):
+    from apcore.builtin_steps import build_standard_strategy
+    from apcore.context import Context
+    from apcore.pipeline import PipelineContext, PipelineEngine
+
     registry = Registry()
     registry.register("a.b", _make_module())
-    executor = Executor(registry=registry)
-    strategy = executor._strategy
+    strategy = build_standard_strategy(registry=registry)
     strategy.insert_after("module_lookup", _HangingStep(ignore_errors=ignore_errors))
     if step_mw is not None:
         strategy.add_step_middleware(step_mw)
-    return executor
+    ctx = PipelineContext(module_id="a.b", inputs={}, context=Context.create())
+    return await PipelineEngine().run(strategy, ctx)
 
 
 class TestStepTimeoutTakesTheStepErrorPath:
     def test_on_step_error_is_invoked(self):
-        mw = _ErrorRecordingStepMiddleware()
-        executor = _executor_with_hanging_step(step_mw=mw)
+        from apcore.pipeline import PipelineStepError
 
-        with pytest.raises(Exception):
-            asyncio.run(executor.call_async("a.b", {}))
+        middleware = _ErrorRecordingStepMiddleware()
+        with pytest.raises(PipelineStepError):
+            asyncio.run(_run_pipeline_with_hanging_step(step_mw=middleware))
 
-        assert [name for name, _ in mw.errors] == ["hanging_probe"]
-        assert isinstance(mw.errors[0][1], asyncio.TimeoutError)
+        assert [name for name, _ in middleware.errors] == ["hanging_probe"]
+        assert isinstance(middleware.errors[0][1], asyncio.TimeoutError)
 
     def test_ignore_errors_applies_to_a_timeout(self):
-        executor = _executor_with_hanging_step(ignore_errors=True)
-
-        assert asyncio.run(executor.call_async("a.b", {})) == {"ok": True}
+        result, trace = asyncio.run(_run_pipeline_with_hanging_step(ignore_errors=True))
+        assert result == {"ok": True}
+        assert trace.success
 
     def test_a_recovery_value_resumes_the_pipeline(self):
         from apcore.pipeline import StepResult
 
-        mw = _ErrorRecordingStepMiddleware(recovery=StepResult(action="continue"))
-        executor = _executor_with_hanging_step(step_mw=mw)
+        middleware = _ErrorRecordingStepMiddleware(recovery=StepResult(action="continue"))
+        result, trace = asyncio.run(_run_pipeline_with_hanging_step(step_mw=middleware))
+        assert result == {"ok": True}
+        assert trace.success
 
-        assert asyncio.run(executor.call_async("a.b", {})) == {"ok": True}
-
-    def test_middleware_on_error_sees_the_timeout(self):
-        """The Executor must reach `_recover_from_call_error`, not re-raise an abort."""
+    @pytest.mark.asyncio
+    async def test_module_error_observer_sees_the_timeout(self):
         from apcore.errors import ModuleTimeoutError
         from apcore.middleware import Middleware
 
-        seen: list = []
+        observed = []
+        module = _make_module()
+        module.resources = {"timeout": 20}
 
-        class _RecoveringMiddleware(Middleware):
+        async def execute(inputs, context):
+            while not context.cancel_token.is_cancelled:
+                await asyncio.sleep(0.005)
+            return {}
+
+        class Observer(Middleware):
             def on_error(self, module_id, inputs, error, context):
-                seen.append(error)
+                observed.append(error)
                 return {"recovered": True}
 
+        module.execute = execute
         registry = Registry()
-        registry.register("a.b", _make_module())
-        executor = Executor(registry=registry)
-        executor.use(_RecoveringMiddleware())
-        # After `middleware_before`, so a middleware has entered the call.
-        executor._strategy.insert_after("middleware_before", _HangingStep())
-
-        assert asyncio.run(executor.call_async("a.b", {})) == {"recovered": True}
-        assert len(seen) == 1
-        assert isinstance(seen[0], ModuleTimeoutError)
-        assert seen[0].code == "MODULE_TIMEOUT"
-
-    def test_the_public_error_is_still_module_timeout(self):
-        from apcore.errors import ModuleTimeoutError
-
-        executor = _executor_with_hanging_step()
-
+        registry.register("a.b", module)
+        executor = Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()).use(Observer())
         with pytest.raises(ModuleTimeoutError) as excinfo:
-            asyncio.run(executor.call_async("a.b", {}))
+            await executor.call_async("a.b", {})
         assert excinfo.value.code == "MODULE_TIMEOUT"
+        assert observed == [excinfo.value]
 
 
 # ---------------------------------------------------------------------------
@@ -542,7 +566,7 @@ class TestGovernanceProjectionIsCallScoped:
 
         registry = Registry()
         registry.register("a.b", _make_module())
-        executor = Executor(registry=registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
 
         captured: list[Context] = []
 

@@ -1,14 +1,5 @@
-//! Integration tests for the execution-time governance policy (apcore#76 RFC
-//! pilot) and its governance events (apcore#77 RFC pilot).
-//!
-//! Ported from apcore-python `tests/test_policy.py`. Covers the approval-gate
-//! integration (policy forces/exempts approval, gate_destructive, strict
-//! fail-closed, no-handler fail-loud, ApprovalRequest effective-annotations
-//! contract), the three governance events, and the `validate()` preflight.
-//! Pure `ExecutionPolicy`/`PolicyRule`/`PolicyDecision` unit tests live in
-//! `src/policy.rs`.
+//! Governed execution policy, approval requests, and structured audit outcomes.
 
-use crate::access_provider::TestAccessProvider;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -17,15 +8,19 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use apcore::approval::{
-    AlwaysDenyHandler, ApprovalHandler, ApprovalRequest, ApprovalResult, AutoApproveHandler,
+    ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult, ApprovalVerification,
+    GovernedApprovalHandler, InMemoryGovernedApprovalHandler,
 };
 use apcore::context::Context;
 use apcore::errors::{ErrorCode, ModuleError};
-use apcore::ObservationEvent;
 use apcore::executor::Executor;
 use apcore::module::{Module, ModuleAnnotations};
 use apcore::registry::registry::{ModuleDescriptor, Registry, DEFAULT_MODULE_VERSION};
-use apcore::{ExecutionPolicy, PolicyRule};
+use apcore::{
+    AllowAllAuthorizer, AuditApprovalStatus, AuditOutcome, AuditPhase, AuditRecord,
+    DenyAllAuthorizer, ExecutionPolicy, GovernedConfig, InMemoryAuditSink, NoopAuditSink,
+    PolicyRule,
+};
 
 // ---------------------------------------------------------------------------
 // Test module + harness
@@ -123,8 +118,15 @@ fn make_registry() -> Arc<Registry> {
     reg
 }
 
+fn config() -> GovernedConfig {
+    let mut config = GovernedConfig::default();
+    config.authorizer = Some(Arc::new(AllowAllAuthorizer));
+    config.audit_sink = Some(Arc::new(NoopAuditSink));
+    config
+}
+
 fn executor(registry: Arc<Registry>) -> Executor {
-    Executor::with_settings(registry, apcore::executor::ExecutorSettings::default())
+    Executor::in_memory_governed(registry, config())
 }
 
 /// Approval handler that records requests and returns a fixed status.
@@ -148,7 +150,7 @@ impl RecordingHandler {
 }
 
 #[async_trait]
-impl ApprovalHandler for RecordingHandler {
+impl GovernedApprovalHandler for RecordingHandler {
     async fn request_approval(
         &self,
         request: &ApprovalRequest,
@@ -158,28 +160,34 @@ impl ApprovalHandler for RecordingHandler {
         result.status.clone_from(&self.status);
         Ok(result)
     }
-    async fn check_approval(&self, _id: &str) -> Result<ApprovalResult, ModuleError> {
-        let mut result = ApprovalResult::default();
-        result.status = "rejected".to_string();
-        result.reason = Some("not supported".to_string());
-        Ok(result)
+    async fn verify_approval(
+        &self,
+        _: &str,
+        _: &ApprovalBinding,
+        _: i64,
+    ) -> Result<ApprovalVerification, ModuleError> {
+        panic!("a fresh approval request never verifies a credential")
+    }
+    async fn consume_approval(
+        &self,
+        _: &str,
+        _: &ApprovalBinding,
+        _: i64,
+    ) -> Result<ApprovalConsumeResult, ModuleError> {
+        panic!("a fresh approval request never consumes a credential")
     }
 }
 
-fn executor_with_observer(registry: Arc<Registry>) -> (Executor, Arc<Mutex<Vec<ObservationEvent>>>) {
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let captured = Arc::clone(&events);
-    let exec = executor(registry);
-    exec.add_observer(Arc::new(move |event| captured.lock().push(event.clone())));
-    (exec, events)
+fn audited_executor(mut config: GovernedConfig) -> (Executor, Arc<InMemoryAuditSink>) {
+    let sink = Arc::new(InMemoryAuditSink::default());
+    config.audit_sink = Some(sink.clone());
+    (Executor::in_memory_governed(make_registry(), config), sink)
 }
 
-fn events_of_type(events: &Arc<Mutex<Vec<ObservationEvent>>>, event_type: &str) -> Vec<ObservationEvent> {
-    events
-        .lock()
-        .iter()
-        .filter(|e| e.event_type == event_type)
-        .cloned()
+fn outcomes(sink: &InMemoryAuditSink) -> Vec<AuditRecord> {
+    sink.records()
+        .into_iter()
+        .filter(|record| record.phase == AuditPhase::Outcome)
         .collect()
 }
 
@@ -190,14 +198,15 @@ fn events_of_type(events: &Arc<Mutex<Vec<ObservationEvent>>>, event_type: &str) 
 #[tokio::test]
 async fn policy_forces_approval_handler_consulted() {
     let (handler, requests) = RecordingHandler::new("approved");
-    let mut exec = executor(make_registry());
-    exec.set_approval_handler(Box::new(handler));
-    exec.set_policy(Some(ExecutionPolicy::new(vec![PolicyRule::new(
+    let mut config = config();
+    config.approval_handler = Some(Arc::new(handler));
+    config.policy = Some(Arc::new(ExecutionPolicy::new(vec![PolicyRule::new(
         "orders.delete_*",
     )
     .unwrap()
     .with_requires_approval(true)
     .with_reason("sign-off")])));
+    let exec = Executor::in_memory_governed(make_registry(), config);
 
     let out = exec
         .call("orders.delete_order", json!({}), None, None)
@@ -210,13 +219,14 @@ async fn policy_forces_approval_handler_consulted() {
 
 #[tokio::test]
 async fn policy_forces_approval_deny_blocks() {
-    let mut exec = executor(make_registry());
-    exec.set_approval_handler(Box::new(AlwaysDenyHandler));
-    exec.set_policy(Some(ExecutionPolicy::new(vec![PolicyRule::new(
+    let mut config = config();
+    config.approval_handler = Some(Arc::new(InMemoryGovernedApprovalHandler::new("rejected")));
+    config.policy = Some(Arc::new(ExecutionPolicy::new(vec![PolicyRule::new(
         "orders.delete_*",
     )
     .unwrap()
     .with_requires_approval(true)])));
+    let exec = Executor::in_memory_governed(make_registry(), config);
 
     let err = exec
         .call("orders.delete_order", json!({}), None, None)
@@ -226,41 +236,44 @@ async fn policy_forces_approval_deny_blocks() {
 }
 
 #[tokio::test]
-async fn policy_exempts_module_handler_not_consulted() {
+async fn policy_exemption_cannot_remove_module_approval() {
     let (handler, requests) = RecordingHandler::new("rejected");
-    let mut exec = executor(make_registry());
-    exec.set_approval_handler(Box::new(handler));
-    exec.set_policy(Some(ExecutionPolicy::new(vec![PolicyRule::new(
+    let mut config = config();
+    config.approval_handler = Some(Arc::new(handler));
+    config.policy = Some(Arc::new(ExecutionPolicy::new(vec![PolicyRule::new(
         "admin.reset",
     )
     .unwrap()
     .with_requires_approval(false)])));
+    let exec = Executor::in_memory_governed(make_registry(), config);
 
-    let out = exec
+    let error = exec
         .call("admin.reset", json!({}), None, None)
         .await
-        .unwrap();
-    assert_eq!(out["status"], "executed");
-    assert!(requests.lock().is_empty());
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ApprovalDenied);
+    assert_eq!(requests.lock().len(), 1);
 }
 
 #[tokio::test]
 async fn strict_policy_fails_closed_without_handler() {
-    let mut exec = executor(make_registry());
-    exec.set_policy(Some(ExecutionPolicy::new(vec![]).with_strict(true)));
+    let mut config = config();
+    config.policy = Some(Arc::new(ExecutionPolicy::new(vec![]).with_strict(true)));
+    let exec = Executor::in_memory_governed(make_registry(), config);
 
     let err = exec
         .call("admin.reset", json!({}), None, None)
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::ApprovalDenied);
-    assert!(err.message.contains("fails closed"));
+    assert!(err.message.contains("no ApprovalHandler"));
 }
 
 #[tokio::test]
 async fn strict_policy_without_gated_modules_executes() {
-    let mut exec = executor(make_registry());
-    exec.set_policy(Some(ExecutionPolicy::new(vec![]).with_strict(true)));
+    let mut config = config();
+    config.policy = Some(Arc::new(ExecutionPolicy::new(vec![]).with_strict(true)));
+    let exec = Executor::in_memory_governed(make_registry(), config);
 
     let out = exec
         .call("orders.list_orders", json!({}), None, None)
@@ -270,24 +283,26 @@ async fn strict_policy_without_gated_modules_executes() {
 }
 
 #[tokio::test]
-async fn nonstrict_policy_without_handler_skips_but_still_executes() {
-    let mut exec = executor(make_registry());
-    exec.set_policy(Some(ExecutionPolicy::default().with_strict(false)));
+async fn nonstrict_policy_without_handler_still_fails_closed() {
+    let mut config = config();
+    config.policy = Some(Arc::new(ExecutionPolicy::default().with_strict(false)));
+    let exec = Executor::in_memory_governed(make_registry(), config);
     for _ in 0..2 {
-        let out = exec
+        let error = exec
             .call("admin.reset", json!({}), None, None)
             .await
-            .unwrap();
-        assert_eq!(out["status"], "executed");
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ApprovalDenied);
     }
 }
 
 #[tokio::test]
 async fn destructive_opt_out_still_executes() {
-    let mut exec = executor(make_registry());
-    exec.set_policy(Some(
+    let mut config = config();
+    config.policy = Some(Arc::new(
         ExecutionPolicy::default().with_gate_destructive(false),
     ));
+    let exec = Executor::in_memory_governed(make_registry(), config);
     let out = exec
         .call("orders.delete_order", json!({}), None, None)
         .await
@@ -298,11 +313,12 @@ async fn destructive_opt_out_still_executes() {
 #[tokio::test]
 async fn gate_destructive_covers_destructive_module() {
     let (handler, requests) = RecordingHandler::new("approved");
-    let mut exec = executor(make_registry());
-    exec.set_approval_handler(Box::new(handler));
-    exec.set_policy(Some(
+    let mut config = config();
+    config.approval_handler = Some(Arc::new(handler));
+    config.policy = Some(Arc::new(
         ExecutionPolicy::new(vec![]).with_gate_destructive(true),
     ));
+    let exec = Executor::in_memory_governed(make_registry(), config);
 
     let out = exec
         .call("orders.delete_order", json!({}), None, None)
@@ -313,36 +329,30 @@ async fn gate_destructive_covers_destructive_module() {
 }
 
 #[tokio::test]
-async fn set_policy_at_runtime() {
-    let mut exec = executor(make_registry());
-    exec.set_approval_handler(Box::new(AlwaysDenyHandler));
-    exec.set_policy(Some(
+async fn independent_assemblies_apply_their_own_policy() {
+    let mut first = config();
+    first.policy = Some(Arc::new(
         ExecutionPolicy::default().with_gate_destructive(false),
     ));
+    first.approval_handler = Some(Arc::new(InMemoryGovernedApprovalHandler::new("rejected")));
+    let registry = make_registry();
+    let permissive = Executor::in_memory_governed(registry.clone(), first);
+    let default = executor(registry);
     assert_eq!(
-        exec.call("orders.delete_order", json!({}), None, None)
+        permissive
+            .call("orders.delete_order", json!({}), None, None)
             .await
             .unwrap()["status"],
         "executed"
     );
-
-    exec.set_policy(Some(ExecutionPolicy::new(vec![PolicyRule::new(
-        "orders.delete_*",
-    )
-    .unwrap()
-    .with_requires_approval(true)])));
-    let err = exec
-        .call("orders.delete_order", json!({}), None, None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::ApprovalDenied);
-
-    exec.set_policy(None);
-    let err = exec
-        .call("orders.delete_order", json!({}), None, None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::ApprovalDenied);
+    assert_eq!(
+        default
+            .call("orders.delete_order", json!({}), None, None)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::ApprovalDenied
+    );
 }
 
 #[tokio::test]
@@ -351,13 +361,14 @@ async fn policy_gated_request_upholds_annotations_contract() {
     // true" (PROTOCOL_SPEC §7) even when the gate was policy-forced on a module
     // that declares requires_approval=false.
     let (handler, requests) = RecordingHandler::new("approved");
-    let mut exec = executor(make_registry());
-    exec.set_approval_handler(Box::new(handler));
-    exec.set_policy(Some(ExecutionPolicy::new(vec![PolicyRule::new(
+    let mut config = config();
+    config.approval_handler = Some(Arc::new(handler));
+    config.policy = Some(Arc::new(ExecutionPolicy::new(vec![PolicyRule::new(
         "orders.delete_*",
     )
     .unwrap()
     .with_requires_approval(true)])));
+    let exec = Executor::in_memory_governed(make_registry(), config);
 
     exec.call("orders.delete_order", json!({}), None, None)
         .await
@@ -371,11 +382,12 @@ async fn policy_gated_request_upholds_annotations_contract() {
 #[tokio::test]
 async fn gate_destructive_request_upholds_annotations_contract() {
     let (handler, requests) = RecordingHandler::new("approved");
-    let mut exec = executor(make_registry());
-    exec.set_approval_handler(Box::new(handler));
-    exec.set_policy(Some(
+    let mut config = config();
+    config.approval_handler = Some(Arc::new(handler));
+    config.policy = Some(Arc::new(
         ExecutionPolicy::new(vec![]).with_gate_destructive(true),
     ));
+    let exec = Executor::in_memory_governed(make_registry(), config);
 
     exec.call("orders.delete_order", json!({}), None, None)
         .await
@@ -390,13 +402,14 @@ async fn gate_destructive_request_upholds_annotations_contract() {
 async fn policy_destructive_override_visible_to_handler() {
     // A policy that marks a module destructive shows that to the handler.
     let (handler, requests) = RecordingHandler::new("approved");
-    let mut exec = executor(make_registry());
-    exec.set_approval_handler(Box::new(handler));
-    exec.set_policy(Some(ExecutionPolicy::new(vec![PolicyRule::new(
+    let mut config = config();
+    config.approval_handler = Some(Arc::new(handler));
+    config.policy = Some(Arc::new(ExecutionPolicy::new(vec![PolicyRule::new(
         "admin.reset",
     )
     .unwrap()
     .with_destructive(true)])));
+    let exec = Executor::in_memory_governed(make_registry(), config);
 
     exec.call("admin.reset", json!({}), None, None)
         .await
@@ -408,171 +421,115 @@ async fn policy_destructive_override_visible_to_handler() {
 }
 
 // ---------------------------------------------------------------------------
-// Governance events (apcore#77)
+// Governance audit outcomes
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn approved_decision_event() {
-    let (mut exec, events) = executor_with_observer(make_registry());
-    exec.set_approval_handler(Box::new(AutoApproveHandler));
-    exec.call("admin.reset", json!({}), None, None)
-        .await
-        .unwrap();
-
-    let decisions = events_of_type(&events, "approval.decision");
-    assert_eq!(decisions.len(), 1);
-    let ev = &decisions[0];
-    assert_eq!(ev.module_id.as_deref(), Some("admin.reset"));
-    assert_eq!(ev.severity.as_deref(), Some("info"));
-    assert_eq!(ev.payload["status"], "approved");
-    assert_eq!(ev.payload["approved_by"], "auto");
-    assert!(ev.payload["trace_id"].as_str().is_some_and(|s| !s.is_empty()));
+async fn granted_and_rejected_approvals_emit_correlated_outcomes() {
+    for (decision, expected) in [
+        ("approved", AuditApprovalStatus::Approved),
+        ("rejected", AuditApprovalStatus::Rejected),
+    ] {
+        let mut config = config();
+        config.approval_handler = Some(Arc::new(InMemoryGovernedApprovalHandler::new(decision)));
+        let (exec, sink) = audited_executor(config);
+        let result = exec.call("admin.reset", json!({}), None, None).await;
+        assert_eq!(result.is_ok(), decision == "approved");
+        let records = outcomes(&sink);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].approval_status, expected);
+        assert!(records[0].approval_correlation_id.is_some());
+        assert!(!records[0].trace_id.is_empty());
+    }
 }
 
 #[tokio::test]
-async fn rejected_decision_event_severity_warn() {
-    let (mut exec, events) = executor_with_observer(make_registry());
-    exec.set_approval_handler(Box::new(AlwaysDenyHandler));
-    let _ = exec.call("admin.reset", json!({}), None, None).await;
-
-    let decisions = events_of_type(&events, "approval.decision");
-    assert_eq!(decisions.len(), 1);
-    assert_eq!(decisions[0].severity.as_deref(), Some("warn"));
-    assert_eq!(decisions[0].payload["status"], "rejected");
+async fn absent_handler_audits_rejection_under_either_policy_strictness() {
+    for strict in [true, false] {
+        let mut config = config();
+        config.policy = Some(Arc::new(ExecutionPolicy::default().with_strict(strict)));
+        let (exec, sink) = audited_executor(config);
+        let error = exec
+            .call("admin.reset", json!({}), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ApprovalDenied);
+        let records = outcomes(&sink);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].approval_status, AuditApprovalStatus::Rejected);
+        assert!(records[0].approval_correlation_id.is_none());
+    }
 }
 
 #[tokio::test]
-async fn strict_fail_closed_emits_decision_event() {
-    let (mut exec, events) = executor_with_observer(make_registry());
-    exec.set_policy(Some(ExecutionPolicy::new(vec![]).with_strict(true)));
-    let err = exec
-        .call("admin.reset", json!({}), None, None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::ApprovalDenied);
-
-    let decisions = events_of_type(&events, "approval.decision");
-    assert_eq!(decisions.len(), 1);
-    assert_eq!(decisions[0].severity.as_deref(), Some("warn"));
-    assert_eq!(decisions[0].payload["status"], "rejected");
-}
-
-#[tokio::test]
-async fn policy_override_event() {
-    let (mut exec, events) = executor_with_observer(make_registry());
-    exec.set_approval_handler(Box::new(AutoApproveHandler));
-    exec.set_policy(Some(ExecutionPolicy::new(vec![PolicyRule::new(
-        "orders.delete_*",
+async fn policy_forced_approval_audits_the_effective_decision() {
+    let mut config = config();
+    config.approval_handler = Some(Arc::new(InMemoryGovernedApprovalHandler::new("approved")));
+    config.policy = Some(Arc::new(ExecutionPolicy::new(vec![PolicyRule::new(
+        "orders.list_*",
     )
     .unwrap()
     .with_requires_approval(true)
     .with_reason("sign-off")])));
-
-    exec.call("orders.delete_order", json!({}), None, None)
-        .await
-        .unwrap();
-
-    let overrides = events_of_type(&events, "policy.override");
-    assert_eq!(overrides.len(), 1);
-    let data = &overrides[0].payload;
-    assert_eq!(data["module_id"], "orders.delete_order");
-    assert_eq!(data["pattern"], "orders.delete_*");
-    assert_eq!(data["requires_approval"], true);
-    assert_eq!(data["needs_approval"], true);
-    assert_eq!(data["reason"], "sign-off");
-    // The final adjudication is a separate event.
-    assert_eq!(events_of_type(&events, "approval.decision").len(), 1);
-}
-
-#[tokio::test]
-async fn no_events_when_gate_not_involved() {
-    let (mut exec, events) = executor_with_observer(make_registry());
-    exec.set_approval_handler(Box::new(AutoApproveHandler));
+    let (exec, sink) = audited_executor(config);
     exec.call("orders.list_orders", json!({}), None, None)
         .await
         .unwrap();
-
-    assert!(events_of_type(&events, "approval.decision").is_empty());
-    assert!(events_of_type(&events, "policy.override").is_empty());
+    let records = outcomes(&sink);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].approval_status, AuditApprovalStatus::Approved);
+    assert_eq!(records[0].module_id, "orders.list_orders");
 }
 
 #[tokio::test]
-async fn no_decision_event_when_gate_skipped_without_handler() {
-    // Non-strict skip (spec §7.4) emits no decision event.
-    let (mut exec, events) = executor_with_observer(make_registry());
-    exec.set_policy(Some(ExecutionPolicy::default().with_strict(false)));
-    exec.call("admin.reset", json!({}), None, None)
+async fn calls_without_approval_do_not_audit_an_approval_decision() {
+    let (exec, sink) = audited_executor(config());
+    exec.call("orders.list_orders", json!({}), None, None)
         .await
         .unwrap();
-    assert!(events_of_type(&events, "approval.decision").is_empty());
+    let records = outcomes(&sink);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].approval_status, AuditApprovalStatus::NotRequired);
+    assert!(records[0].approval_correlation_id.is_none());
 }
 
 #[tokio::test]
-async fn acl_denied_event() {
-    let (mut exec, events) = executor_with_observer(make_registry());
-    exec.set_acl(TestAccessProvider::new("deny", false));
+async fn authorization_denial_preserves_error_metadata_and_audits_the_attempt() {
+    let mut config = config();
+    config.authorizer = Some(Arc::new(DenyAllAuthorizer::default()));
+    let (exec, sink) = audited_executor(config);
     let err = exec
         .call("orders.list_orders", json!({}), None, None)
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::ACLDenied);
-
-    let denied = events_of_type(&events, "acl.denied");
-    assert_eq!(denied.len(), 1);
-    assert_eq!(denied[0].severity.as_deref(), Some("warn"));
-    assert_eq!(denied[0].payload["module_id"], "orders.list_orders");
-    assert!(denied[0].payload.get("caller_id").is_some());
-    assert!(denied[0].payload["trace_id"]
-        .as_str()
-        .is_some_and(|s| !s.is_empty()));
-}
-
-/// apcore#37: the denial a real call raises must carry the same recovery
-/// metadata as apcore-python's and apcore-typescript's, not only the code.
-///
-/// Asserted on the error the pipeline actually produces rather than on
-/// `ModuleError::acl_denied` alone: `apcore-a2a` reads `ai_guidance` and the
-/// message off this value when `disclose_refusal_reason` is on, so a
-/// construction site that stopped calling the builder would put a bare denial
-/// back on the wire without failing a unit test.
-#[tokio::test]
-async fn acl_denial_carries_guidance_message_and_recovery_metadata() {
-    let (mut exec, _events) = executor_with_observer(make_registry());
-    exec.set_acl(TestAccessProvider::new("deny", false));
-    let err = exec
-        .call("orders.list_orders", json!({}), None, None)
-        .await
-        .unwrap_err();
-
-    assert_eq!(err.code, ErrorCode::ACLDenied);
-    // No `Some("...")`, no `None`. An in-process call carries no caller id, and
-    // the ACL resolved that absence to `@external` before matching — so the
-    // message, the guidance and this denial's AuditEntry all name one identity,
-    // and it is one an operator can write a rule against.
-    assert_eq!(
-        err.message,
-        "Access denied: @external -> orders.list_orders"
-    );
-    assert_eq!(
-        err.ai_guidance.as_deref(),
-        Some(
-            "Access denied for '@external' calling 'orders.list_orders'. Verify the caller has the required role or permission, or try an alternative module with similar functionality."
-        )
-    );
-    // apcore#36: a refusal by policy is terminal, and not fixable by resending
-    // different input.
+    assert!(err.message.contains("orders.list_orders"));
     assert_eq!(err.retryable, Some(false));
     assert_eq!(err.user_fixable, Some(false));
     assert_eq!(err.details["target_id"], json!("orders.list_orders"));
+    let records = outcomes(&sink);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].outcome, AuditOutcome::Denied);
+    assert!(!records[0].trace_id.is_empty());
 }
 
 #[tokio::test]
-async fn acl_denied_event_not_emitted_in_preflight() {
-    // validate() runs the ACL step in dry_run — it must NOT emit a denial event.
-    let (mut exec, events) = executor_with_observer(make_registry());
-    exec.set_acl(TestAccessProvider::new("deny", false));
-    let _ = exec.validate("orders.list_orders", &json!({}), None).await;
-    assert!(events_of_type(&events, "acl.denied").is_empty());
+async fn preflight_denial_audits_without_an_intent_or_approval() {
+    let mut config = config();
+    config.authorizer = Some(Arc::new(DenyAllAuthorizer::default()));
+    let (exec, sink) = audited_executor(config);
+    let result = exec
+        .validate("orders.list_orders", &json!({}), None)
+        .await
+        .unwrap();
+    assert!(!result.valid);
+    let records = sink.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].phase, AuditPhase::Outcome);
+    assert_eq!(records[0].outcome, AuditOutcome::Denied);
+    assert_eq!(records[0].approval_status, AuditApprovalStatus::NotRequired);
+    assert!(records[0].approval_correlation_id.is_none());
+    assert!(records[0].redacted_inputs.is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -581,12 +538,13 @@ async fn acl_denied_event_not_emitted_in_preflight() {
 
 #[tokio::test]
 async fn validate_reports_policy_forced_approval() {
-    let mut exec = executor(make_registry());
-    exec.set_policy(Some(ExecutionPolicy::new(vec![PolicyRule::new(
+    let mut config = config();
+    config.policy = Some(Arc::new(ExecutionPolicy::new(vec![PolicyRule::new(
         "orders.delete_*",
     )
     .unwrap()
     .with_requires_approval(true)])));
+    let exec = Executor::in_memory_governed(make_registry(), config);
     let preflight = exec
         .validate("orders.delete_order", &json!({}), None)
         .await
@@ -596,10 +554,11 @@ async fn validate_reports_policy_forced_approval() {
 
 #[tokio::test]
 async fn validate_reports_gate_destructive() {
-    let mut exec = executor(make_registry());
-    exec.set_policy(Some(
+    let mut config = config();
+    config.policy = Some(Arc::new(
         ExecutionPolicy::new(vec![]).with_gate_destructive(true),
     ));
+    let exec = Executor::in_memory_governed(make_registry(), config);
     let preflight = exec
         .validate("orders.delete_order", &json!({}), None)
         .await
@@ -609,17 +568,18 @@ async fn validate_reports_gate_destructive() {
 
 #[tokio::test]
 async fn validate_reports_policy_exemption() {
-    let mut exec = executor(make_registry());
-    exec.set_policy(Some(ExecutionPolicy::new(vec![PolicyRule::new(
+    let mut config = config();
+    config.policy = Some(Arc::new(ExecutionPolicy::new(vec![PolicyRule::new(
         "admin.reset",
     )
     .unwrap()
     .with_requires_approval(false)])));
+    let exec = Executor::in_memory_governed(make_registry(), config);
     let preflight = exec
         .validate("admin.reset", &json!({}), None)
         .await
         .unwrap();
-    assert!(!preflight.requires_approval);
+    assert!(preflight.requires_approval);
 }
 
 #[tokio::test]

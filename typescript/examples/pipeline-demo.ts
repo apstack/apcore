@@ -11,6 +11,7 @@
  * Run: node examples/pipeline-demo.ts
  */
 
+import { AllowAllAuthorizer, NoopAuditSink } from 'apcore-js';
 import { Type } from '@sinclair/typebox';
 import {
   APCore,
@@ -159,7 +160,7 @@ function indexed(names: string[], showCustom = false): void {
   }
 }
 
-const client = new APCore();
+const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
 
 client.module({
   id: 'math.add',

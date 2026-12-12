@@ -50,9 +50,7 @@ pub mod utils;
 pub mod version;
 
 // Re-export primary types at crate root for convenience.
-pub use acl_provider::{
-    AclProvider, EXTERNAL_CALLER,
-};
+pub use acl_provider::{AclProvider, EXTERNAL_CALLER};
 #[cfg(feature = "macros")]
 pub use apcore_macros::module;
 pub use approval::{
@@ -75,15 +73,6 @@ pub use authorizer::{
     DenyAllAuthorizer, StaticAllowlistAuthorizer,
     VisibilityDecision as AuthorizerVisibilityDecision, VisibilityHint,
 };
-pub use capability::{
-    AccessHint, CallableDefinition, CapabilityPage, CapabilityQuery, CapabilitySearchProvider,
-    ModuleSummary,
-};
-pub use clock::{Clock, FakeClock, SystemClock};
-pub use governed::{
-    canonical_args_digest, GovernedConfig, InputNormalizer, InvocationSnapshot,
-    DIGEST_ENCODING_VERSION,
-};
 pub use builtin_steps::{
     build_internal_strategy, build_minimal_strategy, build_performance_strategy,
     build_standard_strategy, build_testing_strategy, BuiltinACLCheck, BuiltinApprovalGate,
@@ -93,16 +82,18 @@ pub use builtin_steps::{
 };
 pub use call_budget::{CallBudget, CallBudgetSnapshot};
 pub use cancel::{deadline_race_error_code, CancelReason, CancelToken, ExecutionCancelledError};
-pub use client::{
-    APCore, APCoreOptions, GovernedClientOptions, TypedModuleOptions,
+pub use capability::{
+    AccessHint, CallableDefinition, CapabilityPage, CapabilityQuery, CapabilitySearchProvider,
+    ModuleSummary,
 };
+pub use client::{APCore, APCoreOptions, GovernedClientOptions, TypedModuleOptions};
+pub use clock::{Clock, FakeClock, SystemClock};
 #[doc(hidden)]
 pub use context::ContextRuntime;
 pub use context::{Context, ContextFactory, Identity};
 pub use context_key::ContextKey;
 pub use context_keys::{
-    LOGGING_START, METRICS_STARTS, REDACTED_OUTPUT, TRACING_SAMPLED,
-    TRACING_SPANS,
+    LOGGING_START, METRICS_STARTS, REDACTED_OUTPUT, TRACING_SAMPLED, TRACING_SPANS,
 };
 pub use decorator::FunctionModule;
 pub use durable_input::{prepare_input_resume, InputRequiredError, InputResume};
@@ -113,8 +104,10 @@ pub use errors::{
     AUDIT_POST_COMMIT_FAILED_CODE, AUDIT_RESERVATION_FAILED_CODE, FRAMEWORK_ERROR_CODE_PREFIXES,
     OFFICIAL_LAYER_IDS,
 };
-pub use executor::{
-    list_strategies, redact_sensitive, register_strategy, Executor, ExecutorSettings, GovernanceState, REDACTED_VALUE,
+pub use executor::{redact_sensitive, Executor, ExecutorSettings, GovernanceState, REDACTED_VALUE};
+pub use governed::{
+    canonical_args_digest, GovernedConfig, InputNormalizer, InvocationSnapshot,
+    DIGEST_ENCODING_VERSION,
 };
 pub use interaction::{
     ElicitationHandler, ElicitationRequest, ElicitationResult, ProgressReporter, ProgressUpdate,
@@ -127,10 +120,8 @@ pub use lifecycle::{
     UnregisterOptions,
 };
 pub use middleware::{
-    AfterMiddleware, BeforeMiddleware, Middleware,
-    MiddlewareHandle,
-    MiddlewareManager, MiddlewareRegistration, OnErrorOutcome,
-    RetrySignal,
+    AfterMiddleware, BeforeMiddleware, Middleware, MiddlewareHandle, MiddlewareManager,
+    MiddlewareRegistration, OnErrorOutcome, RetrySignal,
 };
 pub use module::{
     AsyncLifecycleModule, Change, ChunkStream, DrainableModule, Module, ModuleAnnotations,

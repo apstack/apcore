@@ -1,8 +1,9 @@
+import { AllowAllAuthorizer, NoopAuditSink } from 'apcore-js';
 import { Type } from '@sinclair/typebox';
 import { APCore } from 'apcore-js';
 
 // 1. Initialize the simplified client
-const client = new APCore();
+const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
 
 // 2. Register modules
 const addition = client.module({

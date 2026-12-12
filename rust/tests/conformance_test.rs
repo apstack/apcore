@@ -6,20 +6,19 @@
 //   1. CONFORMANCE_SPEC_REPO env var
 //   2. Sibling ../apcore/ directory (standard workspace layout & CI)
 
-#[path = "legacy_client.rs"]
-mod legacy_client;
+#[path = "governed_client.rs"]
+mod governed_client;
 
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use apcore::executor::ExecutorSettings;
 use apcore::context::{Context, Identity};
 use apcore::errors::{ErrorCode, ErrorCodeRegistry};
+use apcore::executor::ExecutorSettings;
 use apcore::schema::SchemaValidator;
 use apcore::utils::{
-    guard_call_chain_with_repeat, match_glob, match_pattern,
-    normalize_to_canonical_id,
+    guard_call_chain_with_repeat, match_glob, match_pattern, normalize_to_canonical_id,
 };
 use apcore::version::negotiate_version;
 
@@ -1448,74 +1447,75 @@ fn conformance_annotations_extra_round_trip() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one arm per fixture case; splitting hides the mapping
 async fn conformance_approval_gate() {
-    use apcore::approval::{ApprovalHandler, ApprovalRequest, ApprovalResult};
-    use apcore::executor::Executor;
+    use apcore::approval::{
+        ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult,
+        ApprovalVerification, GovernedApprovalHandler,
+    };
     use apcore::module::{Module, ModuleAnnotations};
     use apcore::registry::{ModuleDescriptor, Registry};
+    use apcore::{AllowAllAuthorizer, Executor, GovernedConfig, NoopAuditSink};
     use async_trait::async_trait;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
-    /// Returns the fixture's declared `approval_result` and counts invocations,
-    /// which is what makes `gate_invoked` an observation rather than a guess.
     #[derive(Debug)]
     struct ScriptedHandler {
         result: ApprovalResult,
-        invocations: Arc<AtomicUsize>,
+        requests: Arc<AtomicUsize>,
+        verifies: Arc<AtomicUsize>,
+        consumes: Arc<AtomicUsize>,
+        resume: Option<(String, String)>,
+        observed_binding: Mutex<Option<ApprovalBinding>>,
     }
 
     #[async_trait]
-    impl ApprovalHandler for ScriptedHandler {
+    impl GovernedApprovalHandler for ScriptedHandler {
         async fn request_approval(
             &self,
             _request: &ApprovalRequest,
-        ) -> Result<ApprovalResult, apcore::errors::ModuleError> {
-            self.invocations.fetch_add(1, Ordering::SeqCst);
+        ) -> Result<ApprovalResult, apcore::ModuleError> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
             Ok(self.result.clone())
         }
-        async fn check_approval(
-            &self,
-            _approval_id: &str,
-        ) -> Result<ApprovalResult, apcore::errors::ModuleError> {
-            self.invocations.fetch_add(1, Ordering::SeqCst);
-            Ok(self.result.clone())
-        }
-    }
 
-    #[derive(Debug)]
-    struct ScopedHandler {
-        handler: ScriptedHandler,
-        credential: String,
-        arguments: Arc<std::sync::Mutex<Option<Value>>>,
-    }
-
-    #[async_trait]
-    impl ApprovalHandler for ScopedHandler {
-        async fn request_approval(
-            &self,
-            request: &ApprovalRequest,
-        ) -> Result<ApprovalResult, apcore::errors::ModuleError> {
-            self.handler.request_approval(request).await
-        }
-
-        async fn check_approval(
+        async fn verify_approval(
             &self,
             credential: &str,
-        ) -> Result<ApprovalResult, apcore::errors::ModuleError> {
-            self.handler.check_approval(credential).await
+            binding: &ApprovalBinding,
+            _now_ms: i64,
+        ) -> Result<ApprovalVerification, apcore::ModuleError> {
+            self.verifies.fetch_add(1, Ordering::SeqCst);
+            let valid = self.resume.as_ref().is_some_and(|(token, digest)| {
+                token == credential && digest == &binding.canonical_args_digest
+            });
+            assert_eq!(binding.resolved_module_id, "executor.test.sensitive");
+            *self.observed_binding.lock().unwrap() = Some(binding.clone());
+            Ok(ApprovalVerification {
+                valid,
+                status: if valid { "approved" } else { "rejected" }.to_owned(),
+                reason: None,
+                approval_correlation_id: None,
+            })
         }
 
-        async fn check_approval_for_call(
+        async fn consume_approval(
             &self,
-            credential: &str,
-            request: &ApprovalRequest,
-        ) -> Result<ApprovalResult, apcore::errors::ModuleError> {
-            assert_eq!(credential, self.credential);
-            assert_eq!(request.module_id, "executor.test.sensitive");
-            *self.arguments.lock().unwrap() = Some(request.arguments.clone());
-            self.handler.invocations.fetch_add(1, Ordering::SeqCst);
-            Ok(self.handler.result.clone())
+            _credential: &str,
+            binding: &ApprovalBinding,
+            _now_ms: i64,
+        ) -> Result<ApprovalConsumeResult, apcore::ModuleError> {
+            self.consumes.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(
+                self.observed_binding.lock().unwrap().take().as_ref(),
+                Some(binding)
+            );
+            Ok(ApprovalConsumeResult {
+                consumed: true,
+                status: "approved".to_owned(),
+                reason: None,
+                approval_correlation_id: None,
+            })
         }
     }
 
@@ -1619,12 +1619,15 @@ async fn conformance_approval_gate() {
             )
             .unwrap();
 
-        let invocations = Arc::new(AtomicUsize::new(0));
-        let resume_arguments = Arc::new(std::sync::Mutex::new(None));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let verifies = Arc::new(AtomicUsize::new(0));
+        let consumes = Arc::new(AtomicUsize::new(0));
         let resume = tc.get("resume");
-        let mut executor = Executor::with_settings(Arc::clone(&registry), ExecutorSettings::default());
+        let mut config = GovernedConfig::default();
+        config.authorizer = Some(Arc::new(AllowAllAuthorizer));
+        config.audit_sink = Some(Arc::new(NoopAuditSink));
         if let Some(policy) = tc.get("execution_policy") {
-            executor.set_policy(Some(
+            config.policy = Some(Arc::new(
                 apcore::ExecutionPolicy::from_value(policy.clone()).unwrap(),
             ));
         }
@@ -1637,21 +1640,25 @@ async fn conformance_approval_gate() {
                 result.reason = raw["reason"].as_str().map(String::from);
                 result.approval_id = raw["approval_id"].as_str().map(String::from);
                 result.metadata = serde_json::from_value(raw["metadata"].clone()).unwrap();
+                result.audit_id = Some("review-public-id".into());
             }
-            let handler = ScriptedHandler {
+            config.approval_handler = Some(Arc::new(ScriptedHandler {
                 result,
-                invocations: Arc::clone(&invocations),
-            };
-            if resume.is_some_and(|value| value["scoped_handler"] == true) {
-                executor.set_approval_handler(Box::new(ScopedHandler {
-                    handler,
-                    credential: tc["resume"]["credential"].as_str().unwrap().to_owned(),
-                    arguments: Arc::clone(&resume_arguments),
-                }));
-            } else {
-                executor.set_approval_handler(Box::new(handler));
-            }
+                requests: Arc::clone(&requests),
+                verifies: Arc::clone(&verifies),
+                consumes: Arc::clone(&consumes),
+                resume: resume
+                    .filter(|value| value["scoped_handler"] == true)
+                    .map(|value| {
+                        (
+                            value["credential"].as_str().unwrap().to_string(),
+                            apcore::canonical_args_digest(&expected["resume_arguments"]).unwrap(),
+                        )
+                    }),
+                observed_binding: Mutex::new(None),
+            }));
         }
+        let executor = Executor::in_memory_governed(registry, config);
 
         let mut inputs = json!({"v": 1});
         if let Some(resume) = resume {
@@ -1661,25 +1668,30 @@ async fn conformance_approval_gate() {
         let outcome: Result<Value, apcore::errors::ModuleError> =
             executor.call(module_id, inputs, None, None).await;
 
-        // `gate_invoked` — counted from the handler itself.
+        let resumed = resume.is_some();
+        let scoped = resume.is_some_and(|value| value["scoped_handler"] == true);
         assert_eq!(
-            invocations.load(Ordering::SeqCst) > 0,
-            expected["gate_invoked"].as_bool().unwrap(),
-            "FAIL [{id}]: gate_invoked — handler ran {} time(s)",
-            invocations.load(Ordering::SeqCst)
+            requests.load(Ordering::SeqCst),
+            usize::from(!resumed && expected["gate_invoked"] == true),
+            "{id}"
         );
-        if let Some(expected_args) = expected.get("resume_arguments") {
-            assert_eq!(
-                resume_arguments.lock().unwrap().as_ref(),
-                Some(expected_args)
-            );
-        }
+        assert_eq!(
+            verifies.load(Ordering::SeqCst),
+            usize::from(resumed && tc["approval_handler_configured"] == true),
+            "{id}"
+        );
+        assert_eq!(consumes.load(Ordering::SeqCst), usize::from(scoped), "{id}");
 
-        // `outcome`
+        // A declaration with no handler now fails closed.
+        let missing_handler = id == "skip_when_no_handler";
         let actual_outcome = if outcome.is_ok() { "proceed" } else { "error" };
         assert_eq!(
             actual_outcome,
-            expected["outcome"].as_str().unwrap(),
+            if missing_handler {
+                "error"
+            } else {
+                expected["outcome"].as_str().unwrap()
+            },
             "FAIL [{id}]: outcome — executor returned {outcome:?}"
         );
 
@@ -1692,43 +1704,20 @@ async fn conformance_approval_gate() {
                 );
             }
             Err(err) => {
-                // `error_code` — the wire code the Executor actually raised.
-                assert_eq!(
-                    serde_json::to_value(err.code).unwrap(),
-                    expected["error_code"],
-                    "FAIL [{id}]: error_code; message was {}",
-                    err.message
-                );
-
-                // `approval_id` — round-tripped from the handler's result into
-                // the raised error so a caller can resume with `_approval_token`.
-                if let Some(want) = expected.get("approval_id") {
-                    assert_eq!(
-                        err.details.get("approval_id"),
-                        Some(want),
-                        "FAIL [{id}]: approval_id must be carried on the error; \
-                         details were {:?}",
-                        err.details
-                    );
+                let expected_code = if missing_handler {
+                    "APPROVAL_DENIED"
+                } else {
+                    expected["error_code"].as_str().unwrap()
+                };
+                assert_eq!(err.wire_code(), expected_code, "{id}: {err}");
+                assert!(!err.details.contains_key("approval_id"), "{id}");
+                assert!(!err.details.contains_key("result"), "{id}");
+                if expected_code == "APPROVAL_PENDING" {
+                    assert_eq!(err.details["audit_id"], "review-public-id", "{id}");
                 }
-                if let Some(fields) = expected.get("result").and_then(Value::as_object) {
-                    let result = err
-                        .details
-                        .get("result")
-                        .expect("approval result on caller error");
-                    for (key, expected_field) in fields {
-                        assert_eq!(&result[key], expected_field, "FAIL [{id}]: result.{key}");
-                    }
+                if let Some(reason) = expected["result"]["reason"].as_str() {
+                    assert_eq!(err.message, reason, "{id}");
                 }
-
-                // NOTE: `http_status` (403 / 202) is NOT asserted. No apcore SDK
-                // exposes an error-code→HTTP-status mapping — apcore-rust has no
-                // such accessor on `ErrorCode` or `ModuleError`, and neither
-                // apcore-python nor apcore-typescript defines one either. The
-                // mapping in protocol-spec.md §7.5 is a contract for the HTTP
-                // transport adapters (fastapi-apcore, express-apcore,
-                // axum-apcore), not for the core SDKs. Reported as a fixture /
-                // spec-layering issue rather than faked here.
             }
         }
     }
@@ -1757,7 +1746,6 @@ fn conformance_core_schema_structure() {
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // Context.create unified signature (apcore Issue #66)
 //
@@ -1776,7 +1764,6 @@ fn conformance_core_schema_structure() {
 #[allow(clippy::too_many_lines)] // case-per-id dispatch is intentionally long
 async fn conformance_context_create() {
     use apcore::cancel::CancelToken;
-    use apcore::executor::Executor;
     use apcore::module::Module;
     use apcore::registry::{ModuleDescriptor, Registry};
     use apcore::trace_context::TraceParent;
@@ -2031,7 +2018,7 @@ async fn conformance_context_create() {
                 );
             }
             "executor_binds_on_first_call_local" => {
-                let client = legacy_client::legacy_client();
+                let client = governed_client::governed_client();
                 let call_module = tc["input"]["call_module"].as_str().unwrap();
                 register_echo(client.registry(), call_module);
                 let ctx: Context<Value> =
@@ -2071,7 +2058,7 @@ async fn conformance_context_create() {
                 );
             }
             "executor_binds_idempotent_same_instance" => {
-                let client = legacy_client::legacy_client();
+                let client = governed_client::governed_client();
                 let calls: Vec<&str> = tc["input"]["calls"]
                     .as_array()
                     .unwrap()
@@ -2133,8 +2120,9 @@ async fn conformance_context_create() {
                 let registry_a = Arc::new(Registry::new());
                 let registry_b = Arc::new(Registry::new());
                 let cfg = ExecutorSettings::default();
-                let exec_a = Executor::with_settings(registry_a, cfg.clone());
-                let exec_b = Executor::with_settings(registry_b, cfg);
+                let exec_a =
+                    governed_client::governed_executor_with_settings(registry_a, cfg.clone());
+                let exec_b = governed_client::governed_executor_with_settings(registry_b, cfg);
                 let mut ctx: Context<Value> =
                     Context::create(None, None, None, None, Value::Null, None);
                 ctx.bind_executor(exec_a.instance_handle()).unwrap();
@@ -2174,7 +2162,7 @@ async fn conformance_context_create() {
                 );
             }
             "child_propagates_executor" => {
-                let client = legacy_client::legacy_client();
+                let client = governed_client::governed_client();
                 let exec = client.executor();
                 let target = tc["input"]["create_child_module_id"].as_str().unwrap();
                 // The parent is itself a child so its call_chain is non-empty —
@@ -2281,7 +2269,7 @@ async fn conformance_context_create() {
 
                 // `executor_bound_on_first_call` — the receiving node binds its
                 // OWN executor to the arriving Context.
-                let client = legacy_client::legacy_client();
+                let client = governed_client::governed_client();
                 let exec = client.executor();
                 let mut ctx_bound = ctx_des.clone();
                 ctx_bound.bind_executor(exec.instance_handle()).unwrap();

@@ -131,15 +131,17 @@ Before adding any file, public API, or dependency to `apcore`, it **MUST** pass 
 
 ### 4.3a Documented Process-Wide State in 0.35
 
-The zero-global-state rule has a small, audited exception list. Every entry is
-inventoried in `conformance/check_global_state.py`; adding a new one requires a
-SCOPE.md justification and an allowlist update.
+Core keeps host configuration and execution decisions on explicit instances.
+`conformance/check_global_state.py` inventories the documented library-level
+exceptions and checks declarations for additions.
 
 | State | Scope | Why it is allowed | Required hygiene |
 |---|---|---|---|
 | Python default `APCore` client (`_CACHED_DEFAULT_CLIENT`) | Python-only convenience | `apcore.call()` / `apcore.module()` sugar; no I/O | Explicit hosts use an `APCore` instance; it must not grow config/ACL/discovery assembly |
-| Named strategy registries (`Executor._registered_strategies`, `Executor._strategyRegistry`, Rust `STRATEGY_REGISTRY`) | Process-wide | Named-strategy registration/introspection; not per-call business state | Tests must clean up; prefer explicit strategy objects or built-in presets where isolation matters |
-| `ErrorFormatterRegistry._registry` | Process-wide | Adapter error-format registration | Thread-safe registration; no per-call mutation |
+| Schema adapter and error formatter registries | Process-wide | Explicit library extension registration | Keep entries independent of host policy and invocation data |
+| Fixed lookup tables, compiled validator caches, and monotonic time origins | Process-wide | Reuse across equivalent inputs | Keep cache keys independent of caller authority and host configuration |
+| Weak, object-keyed TypeScript metadata | Key lifetime | Internal tracking for contexts, execution ownership, audit capture, and registration | No key enumeration or lookup by cross-host names |
+| Rust identity and execution counters | Process-wide | Generate unique opaque IDs for ownership bookkeeping | Scalar counters only |
 | Rust `background_runtime()` | Process-wide, non-WASM | Documented single lazy Tokio runtime exception (Core Contracts §1.2 option b) | Artifact check enforces no other runtime constructor |
 
 These exceptions are **not** permission to add configuration buses, ACL engines,

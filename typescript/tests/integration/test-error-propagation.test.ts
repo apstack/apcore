@@ -1,9 +1,9 @@
-import { testAccessProvider } from '../access-provider.js';
-import { describe, it, expect } from 'vitest';
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../../src/audit.js';
+import { describe, it, expect, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Executor } from '../../src/executor.js';
-import { AllowAllAuthorizer } from '../../src/authorizer.js';
-import { NoopAuditSink } from '../../src/audit.js';
+import { DenyAllAuthorizer } from '../../src/authorizer.js';
 import { FunctionModule } from '../../src/decorator.js';
 import { Registry } from '../../src/registry/registry.js';
 import { Middleware } from '../../src/middleware/base.js';
@@ -29,9 +29,8 @@ describe('Error Propagation', () => {
     }));
     const executor = new Executor({
       registry,
-      governed: true,
-      authorizer: new AllowAllAuthorizer(),
-      auditSink: new NoopAuditSink(),
+      authorizer: new LocalTestAuthorizer(),
+      auditSink: new LocalTestAuditSink(),
     });
     const context = Context.create();
     await expect(executor.call(moduleId, {}, context)).rejects.toMatchObject({
@@ -43,7 +42,7 @@ describe('Error Propagation', () => {
 
   it('ModuleNotFoundError for non-existent module', async () => {
     const registry = new Registry();
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     await expect(executor.call('non.existent')).rejects.toThrow(ModuleNotFoundError);
 
@@ -65,7 +64,7 @@ describe('Error Propagation', () => {
       description: 'Input validation test',
     }));
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     await expect(
       executor.call('validate.input', { name: 123 }),
@@ -93,7 +92,7 @@ describe('Error Propagation', () => {
       description: 'Output validation test',
     }));
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     await expect(
       executor.call('validate.output', {}),
@@ -110,17 +109,20 @@ describe('Error Propagation', () => {
       description: 'Protected module',
     }));
 
-    const acl = testAccessProvider('deny');
-
+    const middleware = new Middleware();
+    const onError = vi.spyOn(middleware, 'onError');
     const executor = new Executor({
       registry,
-      acl,
+      authorizer: new DenyAllAuthorizer(),
+      auditSink: new LocalTestAuditSink(),
+      middlewares: [middleware],
     });
 
     await expect(executor.call('protected')).rejects.toThrow(ACLDeniedError);
+    expect(onError).not.toHaveBeenCalled();
   });
 
-  it('middleware onError recovery returns fallback output', async () => {
+  it('middleware observes the module error while the call retains the error outcome', async () => {
     const registry = new Registry();
     registry.register('failing', new FunctionModule({
       execute: () => { throw new Error('Module failed'); },
@@ -141,12 +143,14 @@ describe('Error Propagation', () => {
       }
     }
 
-    const executor = new Executor({ registry, middlewares: [new RecoveryMiddleware()] });
-    const result = await executor.call('failing', {});
-    expect(result).toEqual({ recovered: true });
+    const observer = new RecoveryMiddleware();
+    const onError = vi.spyOn(observer, 'onError');
+    const executor = new Executor({ registry, middlewares: [observer], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
+    await expect(executor.call('failing', {})).rejects.toThrow('Module failed');
+    expect(onError).toHaveBeenCalledExactlyOnceWith('failing', {}, expect.any(ModuleError), expect.any(Context));
   });
 
-  it('middleware onError cascade: reverse order, first recovery wins', async () => {
+  it('observes the same module error in reverse middleware order', async () => {
     const registry = new Registry();
     registry.register('failing', new FunctionModule({
       execute: () => { throw new Error('Module failed'); },
@@ -182,13 +186,9 @@ describe('Error Propagation', () => {
       }
     }
 
-    const executor = new Executor({ registry, middlewares: [new MW1(), new MW2()] });
-    const result = await executor.call('failing', {});
-
-    // onError is called in reverse order: MW2 first, then MW1
-    // First non-null return wins (MW2)
-    expect(callOrder[0]).toBe('mw2');
-    expect(result).toEqual({ recoveredBy: 'mw2' });
+    const executor = new Executor({ registry, middlewares: [new MW1(), new MW2()], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
+    await expect(executor.call('failing', {})).rejects.toThrow('Module failed');
+    expect(callOrder).toEqual(['mw2', 'mw1']);
   });
 
   it('SchemaValidationError includes field path, code, and message', async () => {
@@ -204,7 +204,7 @@ describe('Error Propagation', () => {
       description: 'Multi-field validation',
     }));
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     try {
       await executor.call('multi.validate', { name: 123, age: 'not_a_number' });

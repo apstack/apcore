@@ -1,4 +1,5 @@
-import { testAccessProvider } from '../access-provider.js';
+import { AllowAllAuthorizer as LocalTestAuthorizer, DenyAllAuthorizer } from '../../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../../src/audit.js';
 import { describe, it, expect } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Context, createIdentity } from '../../src/context.js';
@@ -20,7 +21,7 @@ describe('E2E Flow', () => {
     });
     registry.register('example.greet', greet);
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     const result = await executor.call('example.greet', { name: 'World' });
     expect(result['greeting']).toBe('Hello, World!');
@@ -36,10 +37,10 @@ describe('E2E Flow', () => {
       description: 'Secret module',
     }));
 
-    const acl = testAccessProvider('deny');
-
-    const executor = new Executor({ registry, acl });
-    await expect(executor.call('secret')).rejects.toThrow();
+    const executor = new Executor({
+      registry, authorizer: new DenyAllAuthorizer(), auditSink: new LocalTestAuditSink(),
+    });
+    await expect(executor.call('secret')).rejects.toMatchObject({ code: 'ACL_DENIED' });
   });
 
   it('multiple module calls with context chaining', async () => {
@@ -61,7 +62,7 @@ describe('E2E Flow', () => {
     registry.register('math.double', modA);
     registry.register('math.add_ten', modB);
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const ctx = Context.create(createIdentity('test_user'));
 
     const r1 = await executor.call('math.double', { x: 5 }, ctx);
@@ -71,7 +72,7 @@ describe('E2E Flow', () => {
     expect(r2['value']).toBe(20);
   });
 
-  it('middleware intercepts and transforms', async () => {
+  it('middleware observes the output without transforming it', async () => {
     const registry = new Registry();
     registry.register('echo', new FunctionModule({
       execute: (inputs) => ({ echo: inputs['msg'] }),
@@ -81,18 +82,21 @@ describe('E2E Flow', () => {
       description: 'Echo back',
     }));
 
+    const observed: Record<string, unknown>[] = [];
     class UppercaseMiddleware extends Middleware {
       override after(
         _moduleId: string,
         _inputs: Record<string, unknown>,
         output: Record<string, unknown>,
       ): Record<string, unknown> {
+        observed.push({ ...output });
         return { echo: (output['echo'] as string).toUpperCase() };
       }
     }
 
-    const executor = new Executor({ registry, middlewares: [new UppercaseMiddleware()] });
+    const executor = new Executor({ registry, middlewares: [new UppercaseMiddleware()], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const result = await executor.call('echo', { msg: 'hello' });
-    expect(result['echo']).toBe('HELLO');
+    expect(result['echo']).toBe('hello');
+    expect(observed).toEqual([{ echo: 'hello' }]);
   });
 });

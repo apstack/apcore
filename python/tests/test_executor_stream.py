@@ -7,20 +7,20 @@ import time
 from typing import Any, AsyncIterator
 
 import pytest
+from conformance.canonical_fixtures import load_fixture
 from pydantic import BaseModel, Field
 
+from apcore import NoopAuditSink
 from apcore.audit import InMemoryAuditSink
 from apcore.authorizer import AllowAllAuthorizer
-from apcore.client import APCore, APCoreOptions
 from apcore.cancel import CancelToken, ExecutionCancelledError
+from apcore.client import APCore, APCoreOptions
 from apcore.context import Context
 from apcore.errors import InvalidInputError, ModuleError, ModuleExecuteError, ModuleNotFoundError, ModuleTimeoutError
-from apcore.observer import ObservationEvent
 from apcore.executor import Executor
 from apcore.middleware import Middleware
 from apcore.module import ModuleAnnotations
 from apcore.registry import Registry
-from conformance.canonical_fixtures import load_fixture
 
 
 class SimpleInput(BaseModel):
@@ -84,7 +84,7 @@ def _make_executor(
     reg = Registry()
     if module is not None:
         reg.register(module_id, module)
-    return Executor(registry=reg, middlewares=middlewares)
+    return Executor(registry=reg, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), middlewares=middlewares)
 
 
 class TestExecutorStream:
@@ -107,7 +107,7 @@ class TestExecutorStream:
         assert module.token is not None and module.token.is_cancelled
         assert not parent.is_cancelled
 
-    async def test_after_uses_the_middleware_that_started_the_stream(self) -> None:
+    async def test_after_uses_the_observers_registered_when_the_stream_started(self) -> None:
         recorded: list[str] = []
 
         class RecordingMiddleware(Middleware):
@@ -121,7 +121,7 @@ class TestExecutorStream:
         executor = _make_executor(StreamingModule(), middlewares=[middleware])
         async for _ in executor.stream("test.module", {"count": 1}):
             assert executor.remove(middleware)
-        assert recorded == ["before", "after"]
+        assert recorded == ["after"]
 
     async def test_closing_client_stream_closes_the_module_source(self) -> None:
         closed = asyncio.Event()
@@ -134,9 +134,12 @@ class TestExecutorStream:
                 finally:
                     closed.set()
 
-        client = APCore(options=APCoreOptions(
-            authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(),
-        ))
+        client = APCore(
+            options=APCoreOptions(
+                authorizer=AllowAllAuthorizer(),
+                audit_sink=InMemoryAuditSink(),
+            )
+        )
         client.register("test.cleanup", CleanupModule())
         output = client.stream("test.cleanup", {"count": 2})
         assert await anext(output) == {"value": 1}
@@ -194,7 +197,7 @@ class TestExecutorStream:
             async for _ in ex.stream("nonexistent"):
                 pass
 
-    async def test_before_and_after_middleware(self) -> None:
+    async def test_only_after_observer_runs_for_a_successful_stream(self) -> None:
         mod = StreamingModule()
         log: list[str] = []
 
@@ -225,7 +228,7 @@ class TestExecutorStream:
             chunks.append(chunk)
 
         assert len(chunks) == 2
-        assert log == ["before", "after"]
+        assert log == ["after"]
 
     async def test_accumulates_disjoint_keys(self) -> None:
         mod = DisjointKeyModule()
@@ -316,7 +319,7 @@ class SchemaFailStreamingModule:
 
 
 class TestStreamPostValidationFailure:
-    """Post-stream validation failures surface through the emitter + log."""
+    """Observers cannot change the outcome of a stream already validated and audited."""
 
     @pytest.mark.parametrize(
         "case", load_fixture("stream_post_processing.json")["test_cases"], ids=lambda case: case["id"]
@@ -343,21 +346,21 @@ class TestStreamPostValidationFailure:
 
         registry = Registry()
         registry.register("test.stream", FixtureModule())
-        executor = Executor(registry, middlewares=[FailingAfter()])
-        events: list[ObservationEvent] = []
-        executor.add_observer(events.append)
-        chunks = []
-        error_code = None
-        try:
-            async for chunk in executor.stream("test.stream", {"count": len(inputs["chunks"])}):
-                chunks.append(chunk)
-        except ModuleError as error:
-            error_code = error.code
-
+        executor = Executor(
+            registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), middlewares=[FailingAfter()]
+        )
+        execution = executor.stream_with_completion("test.stream", {"count": len(inputs["chunks"])})
+        chunks = [chunk async for chunk in execution.chunks]
+        completion = await execution.completion()
         assert chunks == expected["chunks"]
-        assert error_code == expected["error_code"]
+        assert completion.reason == "completed"
+        assert completion.error_code == expected["error_code"]
+        assert completion.output_validation.status == "passed"
+        assert {
+            "status": completion.middleware_after.status,
+            "disposition": completion.middleware_after.disposition,
+        } == expected["middleware_after"]
         assert on_error_calls == expected["on_error_calls"]
-        assert sum(event.event_type == "executor.stream_post_validation_failed" for event in events) == expected["post_failure_events"]
 
     @pytest.mark.asyncio
     async def test_post_stream_invalid_output_is_audited(self, caplog: pytest.LogCaptureFixture) -> None:

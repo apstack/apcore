@@ -13,12 +13,12 @@ import { type FunctionModule, module as createModule } from './decorator.js';
 import { InvalidInputError } from './errors.js';
 import { Executor } from './executor.js';
 import type { ExecutorSettings } from './executor-settings.js';
+import type { InputNormalizer } from './governed.js';
 import {
   type LifecycleOperation,
   type ShutdownOptions,
   type UnregisterOptions,
 } from './lifecycle.js';
-import type { StepMiddleware } from './pipeline.js';
 import type { ExecutionPolicy } from './policy.js';
 import type { Middleware } from './middleware/index.js';
 import { createAnnotations, type ModuleAnnotations, type ModuleExample, type PreflightResult, type ResourceLimits } from './module.js';
@@ -44,6 +44,7 @@ export interface APCoreOptions {
   policy?: ExecutionPolicy | null;
   clock?: Clock | null;
   middlewares?: readonly Middleware[];
+  normalizers?: readonly InputNormalizer[];
   governed?: boolean;
   settings?: Partial<ExecutorSettings>;
   maxCallDepth?: number;
@@ -142,6 +143,7 @@ export class APCore {
       if (opts.maxCallDepth !== undefined) conflicts.push('maxCallDepth');
       if (opts.maxModuleRepeat !== undefined) conflicts.push('maxModuleRepeat');
       if (opts.middlewares?.length) conflicts.push('middlewares');
+      if (opts.normalizers?.length) conflicts.push('normalizers');
       if (opts.capabilitySearchProvider !== undefined) conflicts.push('capabilitySearchProvider');
       if (conflicts.length > 0) {
         throw new InvalidInputError(
@@ -161,6 +163,7 @@ export class APCore {
       auditSink: opts.auditSink ?? null,
       auditFailurePolicy: opts.auditFailurePolicy ?? 'fail_closed',
       clock: opts.clock ?? null,
+      normalizers: opts.normalizers,
       settings: opts.settings,
       maxCallDepth: opts.maxCallDepth,
       maxModuleRepeat: opts.maxModuleRepeat,
@@ -352,14 +355,6 @@ export class APCore {
   }
 
   /**
-   * Add before function middleware. Returns self for chaining.
-   */
-  useBefore(callback: (moduleId: string, inputs: Record<string, unknown>, context: Context) => Record<string, unknown> | null): APCore {
-    this.executor.useBefore(callback);
-    return this;
-  }
-
-  /**
    * Add after function middleware. Returns self for chaining.
    */
   useAfter(callback: (moduleId: string, inputs: Record<string, unknown>, output: Record<string, unknown>, context: Context) => Record<string, unknown> | null): APCore {
@@ -372,15 +367,6 @@ export class APCore {
    */
   remove(middleware: Middleware): boolean {
     return this.executor.remove(middleware);
-  }
-
-  /**
-   * Attach a step middleware to every pipeline step. Delegates to
-   * {@link Executor.addStepMiddleware}. Returns self for chaining.
-   */
-  addStepMiddleware(middleware: StepMiddleware): APCore {
-    this.executor.addStepMiddleware(middleware);
-    return this;
   }
 
   /**

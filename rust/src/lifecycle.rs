@@ -230,7 +230,13 @@ impl DrainContext {
         cancel_token: CancelToken,
         deadline: Instant,
     ) -> Self {
-        Self { operation_id, module_id, reason_kind, cancel_token, deadline }
+        Self {
+            operation_id,
+            module_id,
+            reason_kind,
+            cancel_token,
+            deadline,
+        }
     }
 
     /// Remaining whole milliseconds on the monotonic drain clock.

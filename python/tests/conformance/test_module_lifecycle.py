@@ -184,7 +184,6 @@ async def _finish(active: asyncio.Task[dict[str, Any]], counter: Counter) -> dic
 
 
 async def _managed_shutdown(case: dict[str, Any], log: Path) -> dict[str, Any]:
-    from apcore import ShutdownOptions
 
     client = _client()
     counter = Counter()

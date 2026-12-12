@@ -7,6 +7,7 @@ from importlib import import_module
 
 import pytest
 
+from apcore import AllowAllAuthorizer, NoopAuditSink
 from apcore.audit import InMemoryAuditSink
 from apcore.authorizer import StaticAllowlistAuthorizer
 from apcore.context import Context
@@ -119,7 +120,7 @@ def int_registry(int_extensions_dir):
 @pytest.fixture
 def int_executor(int_registry):
     """Executor with integration test registry, no ACL."""
-    return Executor(registry=int_registry)
+    return Executor(registry=int_registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
 
 
 @pytest.fixture

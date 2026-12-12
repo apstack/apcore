@@ -1,17 +1,11 @@
-"""Executor.governance_state() -- configured vs. actually wired.
-
-PROTOCOL_SPEC 6.6.5. The accessor exists because ``acl is not None`` is not the
-answer to "what is gating this registry": the gates are pipeline steps, and the
-``internal`` / ``testing`` / ``minimal`` presets remove them.
-"""
+"""Inspect the mandatory authorization and conditional approval stages."""
 
 from __future__ import annotations
 
-from acl_provider_fixture import MemoryAclProvider
+import pytest
 from apcore import (
     APCore,
     APCoreOptions,
-    ExecutionPolicy,
     Executor,
     GovernanceState,
     ModuleAnnotations,
@@ -47,12 +41,6 @@ def _client(
     return client
 
 
-def _executor(client: APCore, strategy=None) -> Executor:
-    if strategy is None:
-        return client.executor
-    return Executor(client.registry, strategy=strategy)
-
-
 class TestRegistrationObservations:
     def test_no_system_modules(self) -> None:
         state = _client().executor.governance_state()
@@ -77,9 +65,7 @@ class TestRegistrationObservations:
         assert state.unprotected_control_surface is False
 
 
-class TestConfiguredIsNotEnforced:
-    """The case the accessor exists for."""
-
+class TestFixedGovernanceWiring:
     def test_host_authorizer_configured_and_wired_on_governed_assembly(self) -> None:
         client = _client(HOST_CONTROL, authorizer=DenyAllAuthorizer())
         state = client.executor.governance_state()
@@ -88,64 +74,20 @@ class TestConfiguredIsNotEnforced:
         assert state.builtin_acl_gate_wired is True
         assert state.unprotected_control_surface is False
 
-    def test_acl_configured_but_internal_strategy_has_no_acl_step(self) -> None:
+    def test_internal_strategy_cannot_omit_either_governance_stage(self) -> None:
         client = _client(HOST_CONTROL)
-        executor = _executor(client, "internal")
-        executor.set_acl(MemoryAclProvider(default_effect="deny"))
+        with pytest.raises(TypeError, match="strategy"):
+            Executor(client.registry, strategy="internal")
+        state = client.executor.governance_state()
+        assert state.builtin_acl_gate_wired and state.builtin_approval_gate_wired
 
-        state = executor.governance_state()
-        assert state.acl_configured is True
-        assert state.builtin_acl_gate_wired is False
-        # `acl is not None` would report this as protected. It is not.
-        assert state.unprotected_control_surface is True
-
-    def test_mixed_builtin_gates_report_incomplete_configuration(self) -> None:
-        from apcore.builtin_steps import BuiltinACLCheck, BuiltinApprovalGate
+    def test_custom_step_cannot_impersonate_a_governance_stage(self) -> None:
+        from apcore.builtin_steps import BuiltinACLCheck
 
         client = _client(HOST_CONTROL)
-        acl = BuiltinACLCheck(acl=MemoryAclProvider(default_effect="deny"))
-        secondary_acl = BuiltinACLCheck()
-        secondary_acl.name = "secondary_acl"
-        approval = BuiltinApprovalGate(handler=_AlwaysApprove())
-        secondary_approval = BuiltinApprovalGate(policy=ExecutionPolicy(strict=False))
-        secondary_approval.name = "secondary_approval"
-        strategy = ExecutionStrategy(
-            "mixed", [acl, secondary_acl, approval, secondary_approval], validate_dependencies=False
-        )
-
-        state = _executor(client, strategy).governance_state()
-
-        assert state.builtin_acl_gate_wired
-        assert state.builtin_approval_gate_wired
-        assert not state.acl_configured
-        assert not state.approval_handler_configured
-        assert not state.policy_strict
-        assert state.unprotected_control_surface
-
-
-class TestGateDetectionIsByType:
-    def test_custom_step_named_acl_check_is_not_the_builtin(self) -> None:
-        """PROTOCOL_SPEC 6.6.5.2. A name test would set the flag here, and a
-        false ``builtin_acl_gate_wired`` is the one direction that must never
-        happen -- it reports a gate that is not there."""
-
-        class LookalikeACLCheck:
-            name = "acl_check"
-            requires: list[str] = []
-            provides: list[str] = []
-
-            def execute(self, ctx):  # pragma: no cover - never run
-                return None
-
-        client = _client(HOST_CONTROL)
-        strategy = ExecutionStrategy("lookalike", [LookalikeACLCheck()], validate_dependencies=False)
-        executor = _executor(client, strategy)
-        executor.set_acl(MemoryAclProvider(default_effect="deny"))
-
-        state = executor.governance_state()
-        assert state.acl_configured is True
-        assert state.builtin_acl_gate_wired is False
-        assert state.unprotected_control_surface is True
+        strategy = ExecutionStrategy("lookalike", [BuiltinACLCheck()], validate_dependencies=False)
+        with pytest.raises(TypeError, match="strategy"):
+            Executor(client.registry, strategy=strategy)
 
 
 class TestApprovalGateIsPerModuleConditional:
@@ -171,7 +113,6 @@ class TestApprovalGateIsPerModuleConditional:
         client = _client(HOST_CONTROL)
         _register_fixture_module(client, "system.control.custom_thing", requires_approval=False)
         executor = client.executor
-        executor.set_policy(ExecutionPolicy(strict=True))
 
         state = executor.governance_state()
         assert state.policy_strict is True
@@ -210,11 +151,3 @@ class TestAccessorContract:
         assert isinstance(state, GovernanceState)
         for field, value in vars(state).items():
             assert isinstance(value, bool), f"{field} is {type(value).__name__}, not bool"
-
-
-class _AlwaysApprove:
-    def request_approval(self, request):  # pragma: no cover - never invoked here
-        raise AssertionError("governance_state must not invoke the handler")
-
-    def check_approval(self, token):  # pragma: no cover
-        raise AssertionError("governance_state must not invoke the handler")

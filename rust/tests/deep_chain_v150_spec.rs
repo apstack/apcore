@@ -8,6 +8,9 @@
 
 #![allow(clippy::pedantic)]
 
+use crate::governed_client;
+use governed_client::governed_executor_with_settings;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -17,11 +20,8 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use apcore::errors::retryable_for_code;
-use apcore::build_minimal_strategy;
 use apcore::{
-    ChunkStream, ExecutorSettings, Context,
-    ErrorCode, Executor,
-    Middleware, Module, ModuleError,
+    ChunkStream, Context, ErrorCode, Executor, ExecutorSettings, Middleware, Module, ModuleError,
     Registry,
 };
 
@@ -92,7 +92,7 @@ async fn unauthenticated_call_keeps_identity_null() {
         caller_id: Arc::clone(&caller_id),
     };
 
-    let executor = Executor::with_settings(
+    let executor = governed_executor_with_settings(
         registry_with("executor.d103.probe", Box::new(module)),
         ExecutorSettings::default(),
     );
@@ -278,7 +278,7 @@ async fn drain(
 // delivered yet.
 #[tokio::test]
 async fn stream_fallback_validates_output() {
-    let executor = Executor::with_settings(
+    let executor = governed_executor_with_settings(
         registry_with("executor.str1.bad", Box::new(BadOutputPlainModule)),
         ExecutorSettings::default(),
     );
@@ -300,12 +300,11 @@ async fn stream_fallback_validates_output() {
     assert_eq!(code_of(&err), "SCHEMA_VALIDATION_ERROR", "{}", err.message);
 }
 
-// STR-1 (second half): an after-middleware that transforms the output is
-// reflected in what the fallback yields, because the tail actually runs.
+// A governed fallback yields the validated result after notifying observers.
 #[tokio::test]
-async fn stream_fallback_yields_the_after_middleware_output() {
+async fn stream_fallback_yields_the_validated_output_after_observation() {
     let after_calls = Arc::new(AtomicUsize::new(0));
-    let executor = Executor::with_settings(
+    let executor = governed_executor_with_settings(
         registry_with("executor.str1.plain", Box::new(PlainModule)),
         ExecutorSettings::default(),
     );
@@ -319,46 +318,11 @@ async fn stream_fallback_yields_the_after_middleware_output() {
     let items = drain(&executor, "executor.str1.plain", json!({})).await;
     assert_eq!(items.len(), 1, "one fallback chunk");
     let chunk = items[0].as_ref().expect("chunk").clone();
-    assert_eq!(
-        chunk["decorated"].as_bool(),
-        Some(true),
-        "the fallback MUST yield the after-middleware's output (STR-1): {chunk}"
-    );
+    assert_eq!(chunk, json!({"value": 1}));
     assert_eq!(
         after_calls.load(Ordering::SeqCst),
         1,
         "after() runs exactly once on the fallback path"
-    );
-}
-
-// STR-2: Phase 3 must run the ACTUAL strategy's post steps. On the `minimal`
-// preset both `output_validation` and `middleware_after` are removed, so a
-// streamed call must neither validate nor fire after() — `call()` on the same
-// preset skips both, and the two paths may not disagree.
-#[tokio::test]
-async fn stream_phase3_honours_the_strategy() {
-    let after_calls = Arc::new(AtomicUsize::new(0));
-    let executor = Executor::with_settings_and_strategy(
-        registry_with("executor.str2.stream", Box::new(SensitiveStreamModule)),
-        ExecutorSettings::default(),
-        build_minimal_strategy(),
-    );
-    executor
-        .use_middleware(Box::new(AfterMiddleware {
-            after_calls: Arc::clone(&after_calls),
-            redacted_output: Arc::new(Mutex::new(None)),
-        }))
-        .expect("add middleware");
-
-    let items = drain(&executor, "executor.str2.stream", json!({})).await;
-    assert!(
-        items.iter().all(std::result::Result::is_ok),
-        "the stream itself still succeeds"
-    );
-    assert_eq!(
-        after_calls.load(Ordering::SeqCst),
-        0,
-        "`minimal` removes middleware_after, so a streamed call MUST NOT fire after() (STR-2)"
     );
 }
 
@@ -368,7 +332,7 @@ async fn stream_phase3_honours_the_strategy() {
 #[tokio::test]
 async fn streamed_call_populates_redacted_output() {
     let redacted = Arc::new(Mutex::new(None));
-    let executor = Executor::with_settings(
+    let executor = governed_executor_with_settings(
         registry_with("executor.mw002.stream", Box::new(SensitiveStreamModule)),
         ExecutorSettings::default(),
     );
@@ -416,7 +380,7 @@ impl Module for FailingModule {
 
 #[tokio::test]
 async fn failure_observation_uses_the_wire_error_code() {
-    let executor = Executor::with_settings(
+    let executor = governed_executor_with_settings(
         registry_with("executor.err001.fail", Box::new(FailingModule)),
         ExecutorSettings::default(),
     );
@@ -427,7 +391,9 @@ async fn failure_observation_uses_the_wire_error_code() {
             captured.lock().unwrap().push(event.payload.clone());
         }
     }));
-    let _ = executor.call("executor.err001.fail", json!({}), None, None).await;
+    let _ = executor
+        .call("executor.err001.fail", json!({}), None, None)
+        .await;
     let events = observed.lock().unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["error_code"], "MODULE_TIMEOUT");

@@ -160,14 +160,10 @@ export function createApprovalResult(options: {
  * Both methods are asynchronous.
  */
 export interface ApprovalHandler {
-  /** Opt in to issuing and consuming approvals bound to the final invocation. */
-  readonly supportsFinalScope?: boolean;
   /** Opt in to issuing and consuming approvals bound to a current authority key. */
   readonly supportsAuthorityScope?: boolean;
   requestApproval(request: ApprovalRequest): Promise<ApprovalResult>;
   checkApproval(approvalId: string): Promise<ApprovalResult>;
-  /** Validate the current call's identity, target and arguments, then consume the approval. */
-  checkApprovalForCall?(approvalId: string, request: ApprovalRequest): Promise<ApprovalResult>;
 }
 
 /**

@@ -5,7 +5,7 @@
  * execution pipeline, with NO framework integration required. It is the natural
  * companion to `examples/acl-agent-governance.ts` — ACL governs *who* may call a
  * tool; Approval is the *human-in-the-loop gate* for the sensitive ones. The gate
- * fires at Executor Step 5, after ACL passes and before middleware runs. See the
+ * fires at Executor Step 7, after ACL passes and before middleware runs. See the
  * spec repo's `docs/features/approval-system.md`.
  *
  * It
@@ -13,7 +13,7 @@
  *   1. registers a sensitive tool that declares `requiresApproval=true`
  *      (`executor.crm.delete`) and a normal tool that does not
  *      (`executor.crm.read`),
- *   2. wires a `CallbackApprovalHandler` whose decision depends on the request —
+ *   2. wires a `GovernedApprovalHandler` whose decision depends on the request —
  *      it approves only when the caller passes `confirmed=true`, and rejects
  *      otherwise (the kind of policy a real reviewer UI would enforce), and
  *   3. runs scenarios that actually CALL the tools.
@@ -34,7 +34,8 @@ import { Type } from '@sinclair/typebox';
 import {
   APCore,
   ApprovalDeniedError,
-  CallbackApprovalHandler,
+  AllowAllAuthorizer,
+  NoopAuditSink,
   Context,
   createAnnotations,
   createApprovalResult,
@@ -46,7 +47,15 @@ import type { ApprovalRequest, ApprovalResult } from 'apcore-js';
 // 1. Register tools. The delete tool is sensitive: it declares
 //    requiresApproval=true, so the gate intercepts it. The read tool is normal.
 // ---------------------------------------------------------------------------
-const client = new APCore();
+const client = new APCore({
+  authorizer: new AllowAllAuthorizer(),
+  auditSink: new NoopAuditSink(),
+  approvalHandler: {
+    requestApproval: review,
+    verifyApproval: async () => ({ valid: false, status: 'rejected' }),
+    consumeApproval: async () => ({ consumed: false, status: 'rejected' }),
+  },
+});
 
 client.module({
   id: 'executor.crm.read',
@@ -71,7 +80,7 @@ client.module({
 //    reviewer UI / Slack / e-mail; here the decision is driven by the request so
 //    the demo is deterministic: approve only when the caller passed confirmed=true.
 // ---------------------------------------------------------------------------
-const review = async (request: ApprovalRequest): Promise<ApprovalResult> => {
+async function review(request: ApprovalRequest): Promise<ApprovalResult> {
   const approver = request.context.identity?.id ?? 'anonymous';
   if (request.arguments['confirmed'] === true) {
     return createApprovalResult({ status: 'approved', approvedBy: approver });
@@ -81,9 +90,7 @@ const review = async (request: ApprovalRequest): Promise<ApprovalResult> => {
     approvedBy: approver,
     reason: 'caller did not confirm the destructive operation',
   });
-};
-
-client.executor.setApprovalHandler(new CallbackApprovalHandler(review));
+}
 
 // ---------------------------------------------------------------------------
 // 3. Drive real tool calls.
@@ -117,7 +124,7 @@ const scenarios: Scenario[] = [
 
 async function main(): Promise<number> {
   console.log('Human-in-the-loop Approval gate — end-to-end demo');
-  console.log('Real tool calls through APCore; gate fires at Step 5 for requiresApproval modules');
+  console.log('Real tool calls through APCore; gate fires at Step 7 for requiresApproval modules');
   console.log('='.repeat(100));
   console.log(`  ${'RESULT'.padEnd(8)}${'CALLER'.padEnd(10)}${'TARGET'.padEnd(22)}${'OUTCOME'.padEnd(10)}DETAIL`);
   console.log('-'.repeat(100));

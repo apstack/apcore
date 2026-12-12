@@ -6,11 +6,13 @@
 //! stream's chunk before surfacing the error. Previously a Phase-1 failure
 //! short-circuited via `?` with NO on_error chain, silently dropping recovery.
 
+use crate::governed_client;
+
 use apcore::context::{Context, Identity};
 use apcore::errors::ModuleError;
 use apcore::module::{ChunkStream, Module, ModuleAnnotations};
 use apcore::registry::registry::{ModuleDescriptor, Registry};
-use apcore::{Executor, Middleware, OnErrorOutcome};
+use apcore::{ErrorCode, Middleware, OnErrorOutcome};
 use async_stream::stream;
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -134,7 +136,7 @@ fn dummy_identity() -> Identity {
 }
 
 #[tokio::test]
-async fn stream_phase1_failure_yields_middleware_on_error_recovery() {
+async fn input_validation_errors_remain_terminal_across_entry_points() {
     let registry = Arc::new(Registry::new());
     registry
         .register(
@@ -145,40 +147,20 @@ async fn stream_phase1_failure_yields_middleware_on_error_recovery() {
         .unwrap();
 
     let config = apcore::executor::ExecutorSettings::default();
-    let executor = Executor::with_settings(Arc::clone(&registry), config);
+    let executor = governed_client::governed_executor_with_settings(Arc::clone(&registry), config);
     executor
         .use_middleware(Box::new(RecoveryMiddleware))
         .unwrap();
 
     let ctx = Context::<Value>::new(dummy_identity());
 
-    // Sanity: the non-streaming call() path already recovers — establishes the
-    // expected cross-path behavior the stream() path must match.
-    let call_result = executor
+    let error = executor
         .call("test.strict_stream", json!({}), Some(&ctx), None)
         .await
-        .expect("call() should recover via middleware on_error");
-    assert_eq!(call_result, json!({ "recovered": true }));
-
-    // The streaming path: Phase-1 input_validation fails; the executed
-    // RecoveryMiddleware's on_error returns a recovery value, which MUST be
-    // yielded as the single chunk (matching Python/TS), not dropped.
-    let mut stream = executor.stream("test.strict_stream", json!({}), Some(&ctx), None);
-
-    let first = stream
-        .next()
-        .await
-        .expect("stream must yield a recovery chunk, not end empty");
-    let chunk = first.expect("the yielded item must be the recovery value, not an Err");
-    assert_eq!(
-        chunk,
-        json!({ "recovered": true }),
-        "Phase-1 on_error recovery must be yielded as the stream chunk"
-    );
-
-    // No further items after the recovery chunk.
-    assert!(
-        stream.next().await.is_none(),
-        "stream must end after yielding the single recovery chunk"
-    );
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::SchemaValidationError);
+    let mut chunks = executor.stream("test.strict_stream", json!({}), Some(&ctx), None);
+    let streamed = chunks.next().await.unwrap().unwrap_err();
+    assert_eq!(streamed.code, error.code);
+    assert!(chunks.next().await.is_none());
 }

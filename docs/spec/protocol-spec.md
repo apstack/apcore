@@ -8,8 +8,8 @@ description: "The canonical apcore protocol specification (RFC 2119): module, sc
 
 > Version: 2.0.0
 > Status: Draft
-> Draft Revision: 6
-> Last Updated: 2026-12-11
+> Draft Revision: 7
+> Last Updated: 2026-12-12
 
 !!! info "0.35 Refocus Transition Notice"
     The [0.34.1 protocol baseline](https://github.com/apstack/apcore/blob/v0.34.1/docs/spec/protocol-spec.md) records the historical requirements. This page preserves the section anchors as host-owned sections move to Kit and retired sections forward to their replacements. Under the **`apcore 0.35` architectural refocus**, `apcore` converges to a pure-memory, zero-I/O capability standard library + reference runtime while host engineering subsystems (Config Bus, ACL rule engine, Filesystem Discovery, External Bindings, Async Tasks, EventEmitter, System Modules, and external metrics/log exporters) migrate to `apcore-kit` or retire.
@@ -5347,36 +5347,23 @@ Extension loading order is retired. The host composes and installs its dependenc
 
 ### 11.8 Edge Case Handling {#118-edge-case-handling}
 
-**Superseded under Governed Assembly.** Legacy `on_error` recovery and
-post-execution output replacement are not normative for governed execution. Core's
-[0.35 Core Contracts §2.5.C](https://apcore.apstack.org/spec/0.35-core-contracts/#25-merged-approval-gate-single-use-credentials-and-mutation-integrity) and
-[§3.3](https://apcore.apstack.org/spec/0.35-core-contracts/#33-post-dispatch-audit-failure-and-unified-execution-state-contract) require audit
-finalization before observer hooks, observer-only post-approval middleware, and
-pre-observer audit settlement. The legacy behaviors below apply only inside the
-prerelease Legacy Compatibility Assembly Mode and retire with it.
+Core capability calls follow the [0.35 Core Contracts §2.5.C](./0.35-core-contracts.md#25-merged-approval-gate-single-use-credentials-and-mutation-integrity) and [§3.3](./0.35-core-contracts.md#33-post-dispatch-audit-failure-and-unified-execution-state-contract). The governed executor settles its audit outcome before invoking post-execution observers.
 
 #### 11.8.1 on_error Cascade {#1181-on_error-cascade}
 
-Legacy-only. Under Governed Assembly, a failed governed attempt is settled by the
-governed pipeline; `on_error` recovery past a governance gate **MUST NOT** replace the
-audited outcome. See Core Contracts §2.5.C.
+The governed pipeline settles a failed attempt. An `on_error` observer **MUST NOT** replace the audited outcome. See Core Contracts §2.5.C.
 
 #### 11.8.2 before() Edges {#1182-before-edges}
 
-Legacy-only. Input replacement by `before()` remains an onion-middleware behavior, but
-it **MUST NOT** run past a governance gate or alter the frozen `InvocationSnapshot`.
-See Core Contracts §2.5.C and §3.3.
+Register input normalizers with the executor at assembly. The executor applies them before freezing the `InvocationSnapshot`. A hook **MUST NOT** alter that snapshot. See Core Contracts §2.5.C and §3.3.
 
 #### 11.8.3 after() Edges {#1183-after-edges}
 
-Legacy-only. Post-approval middleware is observer-only: it may observe the settled
-result but **MUST NOT** replace it after governance. Output validation and audit
-finalization precede any observer. See Core Contracts §3.3.
+Post-approval middleware can observe the settled result and **MUST NOT** replace it. Output validation and audit finalization precede those observers. See Core Contracts §3.3.
 
 #### 11.8.4 Timeout Related {#1184-timeout-related}
 
-Timeout semantics remain as specified in §12.7.5; the legacy `on_error` recovery rules
-around them are confined to Legacy Compatibility Assembly Mode.
+Timeout semantics follow §12.7.5. The executor settles a timeout before delivering it to `on_error` observers.
 
 ## 12. SDK Implementation Guide
 
@@ -6644,6 +6631,7 @@ The specification and the SDK have independent version numbers. `CHANGELOG.md` r
 
 | Version | Date | Summary | Records |
 |---|---|---|---|
+| 2.0.0 (draft revision 7) | Unreleased | Apply the governed observer and timeout contracts to every capability call (§11.8). | [Governance exit decision](./legacy-compatibility-exit.md) |
 | 2.0.0 (draft revision 6) | Unreleased | Move the official ACL rule-engine sections to the APCore Kit specification while preserving every public section anchor as a forwarding stub (§6.1–§6.5). | 0.35 migration ledger §8, [Changelog](https://github.com/apstack/apcore/blob/main/CHANGELOG.md) |
 | 2.0.0 (draft revision 5) | Unreleased | Define in-process call budgets, progress and elicitation, and limit configured regex scans (§5.7.1, §7.4.2, §8.2, §10.6.1). | [#244](https://github.com/aiperceivable/apcore/issues/244), [Changelog](https://github.com/aiperceivable/apcore/blob/main/CHANGELOG.md) |
 | 2.0.0 (draft revision 4) | Unreleased | Define trusted identity delegation, ACL scope enforcement, and authority binding for discovery and approvals (§6.11, §7.4.1). | D-155, [Changelog](https://github.com/aiperceivable/apcore/blob/main/CHANGELOG.md) |

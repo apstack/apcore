@@ -353,9 +353,9 @@ impl Step for BuiltinModuleLookup {
         // is safe logging regardless of whether the module declares an input
         // schema. The projection carries the key set and each key's JSON
         // type and has no field that can hold a value.
-        ctx.governance_projection = Some(crate::acl_provider::GovernanceProjection::from_arguments(
-            &ctx.inputs,
-        ));
+        ctx.governance_projection = Some(
+            crate::acl_provider::GovernanceProjection::from_arguments(&ctx.inputs),
+        );
 
         // Early input redaction: set context.redacted_inputs BEFORE
         // middleware runs (step 6), so logging sees redacted data.
@@ -388,8 +388,7 @@ impl Step for BuiltinACLCheck {
 
     async fn execute(&self, ctx: &mut PipelineContext) -> Result<StepResult, ModuleError> {
         ctx.require_legacy_unscoped()?;
-        let provider = ctx.acl_provider.clone();
-        if provider.is_some() {
+        if let Some(provider) = &ctx.acl_provider {
             let caller_id = ctx.context.caller_id.clone();
             // The structured accessor (PROTOCOL_SPEC §6.8.1), never the boolean:
             // Step 4 now produces TWO results (§6.1.6) and `check()` folds them
@@ -410,10 +409,8 @@ impl Step for BuiltinACLCheck {
             let projection = ctx
                 .governance_projection
                 .as_ref()
-                .map(|projection| projection.to_value());
+                .map(crate::acl_provider::GovernanceProjection::to_value);
             let decision = provider
-                .as_ref()
-                .expect("checked above")
                 .check_access_async(
                     caller_id.as_deref(),
                     &ctx.module_id,
@@ -442,12 +439,9 @@ impl Step for BuiltinACLCheck {
                     if let Some(identity) = &ctx.context.identity {
                         identity.enrich_principal_audit(&mut data);
                     }
-                    let event = ObservationEvent::new(
-                        "acl.denied",
-                        Some(ctx.module_id.clone()),
-                        data,
-                    )
-                    .with_severity("warn");
+                    let event =
+                        ObservationEvent::new("acl.denied", Some(ctx.module_id.clone()), data)
+                            .with_severity("warn");
                     ctx.observers.notify(&event);
                 }
                 return Err(ModuleError::acl_denied(
@@ -480,7 +474,6 @@ impl BuiltinApprovalGate {
             approval_id = %approval_id,
             "approval_decision"
         );
-
     }
 
     /// Observe decisions from the handler and strict fail-closed rejections.
@@ -505,12 +498,8 @@ impl BuiltinApprovalGate {
         if let Some(identity) = &ctx.context.identity {
             identity.enrich_principal_audit(&mut data);
         }
-        let event = ObservationEvent::new(
-            "approval.decision",
-            Some(ctx.module_id.clone()),
-            data,
-        )
-        .with_severity(severity);
+        let event = ObservationEvent::new("approval.decision", Some(ctx.module_id.clone()), data)
+            .with_severity(severity);
         ctx.observers.notify(&event);
     }
 
@@ -532,7 +521,6 @@ impl BuiltinApprovalGate {
             reason = %reason,
             "policy_override"
         );
-
     }
 
     /// Observe changes from policy rules and gates. Emitted when a rule changed
@@ -587,8 +575,7 @@ impl BuiltinApprovalGate {
         );
     }
 
-    /// Preserve the full decision for the caller, including the pending
-    /// credential at its existing details key for older clients.
+    /// Project the public approval decision without serializing credentials.
     fn approval_error(module_id: &str, result: &crate::approval::ApprovalResult) -> ModuleError {
         let reason = result.reason.as_deref().unwrap_or("no reason given");
         let (code, message) = match result.status.as_str() {
@@ -613,19 +600,15 @@ impl BuiltinApprovalGate {
             }
         };
         let mut error = ModuleError::new(code, message);
-        error
-            .details
-            .insert("result".to_owned(), serde_json::json!(result));
-        if code == ErrorCode::ApprovalPending {
-            error.details.insert(
-                "approval_id".to_owned(),
-                serde_json::json!(result.approval_id),
-            );
+        if let Some(audit_id) = result.observable_id(None) {
+            error
+                .details
+                .insert("audit_id".to_owned(), serde_json::json!(audit_id));
         }
         error
     }
 
-    async fn reject_unavailable_handler(ctx: &PipelineContext, reason: &str) -> ModuleError {
+    fn reject_unavailable_handler(ctx: &PipelineContext, reason: &str) -> ModuleError {
         let decision = crate::approval::ApprovalResult::rejected(reason);
         Self::emit_approval_decision(ctx, &decision, None);
         Self::emit_approval_decision_event(ctx, &decision, None);
@@ -640,15 +623,13 @@ impl BuiltinApprovalGate {
         arguments: Value,
         digest: Option<String>,
     ) -> Result<(), ModuleError> {
-        const UNSUPPORTED_FINAL: &str =
-            "The approval handler does not support final-scope resumption";
-        const UNSUPPORTED_AUTHORITY: &str =
-            "The approval handler does not bind durable approvals to current authority";
-        let approval_token = ctx.take_approval_credential()?;
-        let final_scope = digest.is_some();
-        if final_scope && approval_token.is_some() && !handler.supports_final_scope() {
-            return Err(Self::reject_unavailable_handler(ctx, UNSUPPORTED_FINAL).await);
+        if ctx.take_approval_credential()?.is_some() {
+            return Err(Self::reject_unavailable_handler(
+                ctx,
+                "Approval credentials require a governed Executor",
+            ));
         }
+        let final_scope = digest.is_some();
         let description = module.description();
         let request = crate::approval::ApprovalRequest {
             module_id: ctx.module_id.clone(),
@@ -669,27 +650,8 @@ impl BuiltinApprovalGate {
             tags: module.tags(),
             binding: None,
         };
-        let authority_scope = request.authority_key().is_some();
-        if authority_scope && approval_token.is_some() && !handler.supports_authority_scope() {
-            return Err(Self::reject_unavailable_handler(ctx, UNSUPPORTED_AUTHORITY).await);
-        }
-        let approval_result = if let Some(credential) = approval_token.as_deref() {
-            handler
-                .check_approval_for_call(credential, &request)
-                .await?
-        } else {
-            handler.request_approval(&request).await?
-        };
-        if final_scope && approval_result.status == "pending" && !handler.supports_final_scope() {
-            return Err(Self::reject_unavailable_handler(ctx, UNSUPPORTED_FINAL).await);
-        }
-        if authority_scope
-            && approval_result.status == "pending"
-            && !handler.supports_authority_scope()
-        {
-            return Err(Self::reject_unavailable_handler(ctx, UNSUPPORTED_AUTHORITY).await);
-        }
-        let audit_id = approval_result.observable_id(approval_token.as_deref());
+        let approval_result = handler.request_approval(&request).await?;
+        let audit_id = approval_result.observable_id(None);
         Self::emit_approval_decision(ctx, &approval_result, audit_id);
         Self::emit_approval_decision_event(ctx, &approval_result, audit_id);
         if approval_result.status != "approved" {
@@ -815,7 +777,7 @@ impl Step for BuiltinApprovalGate {
             return Err(Self::reject_unavailable_handler(
                 ctx,
                 "Approval required but no ApprovalHandler is configured; ExecutionPolicy(strict=true) fails closed",
-            ).await);
+            ));
         }
         if ctx.policy_evaluator.is_some() {
             ctx.policy_approval_annotations = Some(annotations);
@@ -980,8 +942,7 @@ impl BuiltinPostValidationPolicy {
                 return Err(BuiltinApprovalGate::reject_unavailable_handler(
                     ctx,
                     "Final-scope approval requires an ApprovalHandler",
-                )
-                .await);
+                ));
             };
             let module = ctx
                 .module
@@ -1026,16 +987,12 @@ impl BuiltinPostValidationPolicy {
         if let Some(identity) = &request.identity {
             identity.enrich_principal_audit(&mut data);
         }
-        let event = ObservationEvent::new(
-            "policy.decision",
-            Some(ctx.module_id.clone()),
-            data,
-        )
-        .with_severity(if verdict.decision == PolicyEffect::Deny {
-            "warn"
-        } else {
-            "info"
-        });
+        let event = ObservationEvent::new("policy.decision", Some(ctx.module_id.clone()), data)
+            .with_severity(if verdict.decision == PolicyEffect::Deny {
+                "warn"
+            } else {
+                "info"
+            });
         ctx.observers.notify(&event);
     }
 }
@@ -1556,7 +1513,7 @@ mod tests {
         async fn execute(
             &self,
             _inputs: serde_json::Value,
-            _context: &Context<serde_json::Value>,
+            context: &Context<serde_json::Value>,
         ) -> Result<serde_json::Value, ModuleError> {
             struct Cleanup(Arc<std::sync::atomic::AtomicBool>);
             impl Drop for Cleanup {
@@ -1566,6 +1523,7 @@ mod tests {
             }
             let _cleanup = Cleanup(self.cleaned.clone());
             self.started.notify_one();
+            context.cancel_token.as_ref().unwrap().cancelled().await;
             self.finish.notified().await;
             Ok(serde_json::json!({}))
         }
@@ -1589,9 +1547,15 @@ mod tests {
                     }),
                 )
                 .unwrap();
-            let mut config = crate::executor::ExecutorSettings::default();
-            config.default_timeout = if timeout { 20 } else { 60_000 };
-            let executor = Arc::new(crate::executor::Executor::with_settings(registry, config));
+            let config = crate::executor::ExecutorSettings {
+                default_timeout: if timeout { 20 } else { 60_000 },
+                ..crate::executor::ExecutorSettings::default()
+            };
+            let executor = Arc::new(crate::executor::Executor::in_memory_governed_with_settings(
+                registry,
+                governed_test_config(),
+                config,
+            ));
             if timeout {
                 let token = crate::cancel::CancelToken::new();
                 let mut context = Context::anonymous();
@@ -1650,9 +1614,15 @@ mod tests {
                 }),
             )
             .unwrap();
-        let mut config = crate::executor::ExecutorSettings::default();
-        config.default_timeout = 20;
-        let executor = crate::executor::Executor::with_settings(registry.clone(), config);
+        let config = crate::executor::ExecutorSettings {
+            default_timeout: 20,
+            ..crate::executor::ExecutorSettings::default()
+        };
+        let executor = crate::executor::Executor::in_memory_governed_with_settings(
+            registry.clone(),
+            governed_test_config(),
+            config,
+        );
         let invocation = tokio::spawn(async move {
             executor
                 .call("pending", serde_json::json!({}), None, None)
@@ -1673,6 +1643,13 @@ mod tests {
         finish.notify_one();
         assert!(drain.await.unwrap());
         assert!(registry.get("pending").unwrap().is_none());
+    }
+
+    fn governed_test_config() -> crate::governed::GovernedConfig {
+        let mut config = crate::governed::GovernedConfig::default();
+        config.authorizer = Some(Arc::new(crate::AllowAllAuthorizer));
+        config.audit_sink = Some(Arc::new(crate::NoopAuditSink));
+        config
     }
 
     fn empty_context() -> PipelineContext {

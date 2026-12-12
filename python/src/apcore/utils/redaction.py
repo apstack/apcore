@@ -466,7 +466,7 @@ def compile_value_regexes(
 
 def _redact_by_keys_and_regex(
     data: dict[str, Any],
-    sensitive_keys: list[str],
+    sensitive_keys: Sequence[str],
     value_regexes: Sequence[re.Pattern[str]],
     token: str,
     max_regex_scan_length: int,
@@ -505,7 +505,7 @@ def _redact_by_keys_and_regex(
 
 def _redact_in_list(
     items: list[Any],
-    sensitive_keys: list[str],
+    sensitive_keys: Sequence[str],
     value_regexes: Sequence[re.Pattern[str]],
     token: str,
     max_regex_scan_length: int,

@@ -23,7 +23,8 @@ from apcore.builtin_steps import (
     BuiltinCallChainGuard,
     build_standard_strategy,
 )
-from apcore.errors import InvalidInputError, SchemaValidationError
+from apcore.context import Context
+from apcore.errors import ApprovalDeniedError, InvalidInputError, SchemaValidationError
 from apcore.pipeline import (
     BaseStep,
     ExecutionStrategy,
@@ -793,14 +794,14 @@ class TestApprovalTokenStripping:
     def _ctx(inputs: dict[str, Any], annotations: Any = None) -> PipelineContext:
         return _make_ctx(
             inputs=inputs,
-            context=FakeContext(),
+            context=Context.create(),
             module=FakeModule(annotations=annotations),
         )
 
     async def test_stripped_when_the_module_is_not_gated(self) -> None:
         ctx = self._ctx({"x": 1, "_approval_token": "tok"})
-        result = await BuiltinApprovalGate().execute(ctx)
-        assert result.action == "continue"
+        with pytest.raises(ApprovalDeniedError, match="requires Governed Assembly"):
+            await BuiltinApprovalGate().execute(ctx)
         assert "_approval_token" not in ctx.inputs
         assert ctx.inputs == {"x": 1}
 
@@ -812,14 +813,15 @@ class TestApprovalTokenStripping:
             {"x": 1, "_approval_token": "tok"},
             annotations=ModuleAnnotations(requires_approval=True),
         )
-        result = await BuiltinApprovalGate(policy=ExecutionPolicy(strict=False)).execute(ctx)
-        assert result.action == "continue"
+        with pytest.raises(ApprovalDeniedError, match="requires Governed Assembly"):
+            await BuiltinApprovalGate(policy=ExecutionPolicy(strict=False)).execute(ctx)
         assert "_approval_token" not in ctx.inputs
 
     async def test_the_callers_own_dict_is_never_mutated(self) -> None:
         caller_inputs = {"x": 1, "_approval_token": "tok"}
         ctx = self._ctx(caller_inputs)
-        await BuiltinApprovalGate().execute(ctx)
+        with pytest.raises(ApprovalDeniedError):
+            await BuiltinApprovalGate().execute(ctx)
         assert caller_inputs == {"x": 1, "_approval_token": "tok"}
         assert ctx.inputs is not caller_inputs
 
@@ -829,30 +831,23 @@ class TestApprovalTokenStripping:
         await BuiltinApprovalGate().execute(ctx)
         assert ctx.inputs is caller_inputs
 
-    async def test_token_reaches_scoped_approval_on_the_gated_path(self) -> None:
-        from apcore.approval import ApprovalResult
+    async def test_standalone_gate_rejects_resume_without_invoking_either_lookup(self) -> None:
         from apcore.module import ModuleAnnotations
-
-        from apcore.context import Context
 
         handler = MagicMock()
         handler.check_approval = AsyncMock()
         handler.request_approval = AsyncMock()
-        handler.check_approval_for_call = AsyncMock(return_value=ApprovalResult(status="approved"))
-        # A real Context: the gated path emits an approval audit, which reads
-        # `context.data`.
-        ctx = _make_ctx(
-            inputs={"x": 1, "_approval_token": "tok"},
-            context=Context.create(),
-            module=FakeModule(annotations=ModuleAnnotations(requires_approval=True)),
+        handler.check_approval_for_call = AsyncMock()
+        ctx = self._ctx(
+            {"x": 1, "_approval_token": "tok"},
+            annotations=ModuleAnnotations(requires_approval=True),
         )
-        result = await BuiltinApprovalGate(handler=handler).execute(ctx)
-        assert result.action == "continue"
+        with pytest.raises(ApprovalDeniedError, match="requires Governed Assembly"):
+            await BuiltinApprovalGate(handler=handler).execute(ctx)
         handler.check_approval.assert_not_awaited()
-        credential, request = handler.check_approval_for_call.await_args.args
-        assert credential == "tok"
-        assert request.arguments == {"x": 1}
-        assert "_approval_token" not in ctx.inputs
+        handler.check_approval_for_call.assert_not_awaited()
+        handler.request_approval.assert_not_awaited()
+        assert ctx.inputs == {"x": 1}
 
     async def test_non_string_token_is_rejected_before_reaching_the_handler(self) -> None:
         handler = MagicMock()

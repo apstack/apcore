@@ -15,6 +15,8 @@
  * `client.discover()` scanned a hardcoded `./extensions`.
  */
 
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, it, expect, afterAll } from 'vitest';
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -35,13 +37,13 @@ const DUMMY = {
 describe('APCore adopts a supplied Executor’s Registry (CLI-1)', () => {
   it('client.registry IS the executor’s registry', () => {
     const executorRegistry = new Registry();
-    const executor = new Executor({ registry: executorRegistry });
+    const executor = new Executor({ registry: executorRegistry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const client = new APCore({ executor });
     expect(client.registry).toBe(executorRegistry);
   });
 
   it('a module registered through the client can be called through the client', async () => {
-    const executor = new Executor({ registry: new Registry() });
+    const executor = new Executor({ registry: new Registry(), authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const client = new APCore({ executor });
 
     client.register('executor.demo.ping', DUMMY);
@@ -53,7 +55,7 @@ describe('APCore adopts a supplied Executor’s Registry (CLI-1)', () => {
 
   it('an explicit registry option is ignored when an executor is also given', () => {
     const executorRegistry = new Registry();
-    const executor = new Executor({ registry: executorRegistry });
+    const executor = new Executor({ registry: executorRegistry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const ignored = new Registry();
     const client = new APCore({ executor, registry: ignored });
     expect(client.registry).toBe(executorRegistry);
@@ -62,7 +64,7 @@ describe('APCore adopts a supplied Executor’s Registry (CLI-1)', () => {
 
   it('applies the supplied Registry enabled state to the same Executor', async () => {
     const registry = new Registry();
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const client = new APCore({ executor });
 
     await client.register('executor.demo.ping', DUMMY);

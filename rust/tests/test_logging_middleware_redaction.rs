@@ -1,12 +1,14 @@
 //! Executor diagnostic coverage.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use crate::governed_client;
 
-use apcore::executor::ExecutorSettings;
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use apcore::context::Context;
 use apcore::errors::ModuleError;
 use apcore::executor::Executor;
+use apcore::executor::ExecutorSettings;
 use apcore::module::Module;
 use apcore::registry::registry::{ModuleDescriptor, Registry, DEFAULT_MODULE_VERSION};
 use async_trait::async_trait;
@@ -96,42 +98,7 @@ fn executor_with_schema(declares_schema: bool) -> Executor {
     };
     reg.register(MODULE_ID, Box::new(login), descriptor)
         .expect("register");
-    Executor::with_settings(reg, ExecutorSettings::default())
-}
-
-#[derive(Clone, Default)]
-struct Buf(Arc<Mutex<Vec<u8>>>);
-
-impl Buf {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(
-            &self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-        .into_owned()
-    }
-}
-
-impl std::io::Write for Buf {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl tracing_subscriber::fmt::MakeWriter<'_> for Buf {
-    type Writer = Self;
-    fn make_writer(&self) -> Self::Writer {
-        self.clone()
-    }
+    governed_client::governed_executor_with_settings(reg, ExecutorSettings::default())
 }
 
 fn inputs() -> Value {
@@ -139,27 +106,20 @@ fn inputs() -> Value {
 }
 
 #[tokio::test]
-async fn test_executor_warns_once_about_ignored_version_hints_across_call_and_stream() {
+async fn governed_calls_and_streams_resolve_explicit_version_hints() {
     use futures_util::StreamExt;
-
-    let buf = Buf::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(buf.clone())
-        .with_ansi(false)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
 
     let executor = executor();
     executor
         .call(MODULE_ID, inputs(), None, None)
         .await
         .unwrap();
-    assert!(!buf.text().contains("version_hint is deprecated"));
     executor
         .call(MODULE_ID, inputs(), None, Some("1.0.0"))
         .await
         .unwrap();
-    let mut result = executor.stream(MODULE_ID, inputs(), None, Some("2.0.0"));
-    assert!(result.next().await.unwrap().is_ok());
-    assert_eq!(buf.text().matches("version_hint is deprecated").count(), 1);
+    let mut stream = executor.stream(MODULE_ID, inputs(), None, Some("2.0.0"));
+    let error = stream.next().await.unwrap().unwrap_err();
+    assert_eq!(error.code, apcore::ErrorCode::ModuleNotFound);
+    assert!(stream.next().await.is_none());
 }

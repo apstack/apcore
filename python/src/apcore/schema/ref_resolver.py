@@ -40,7 +40,8 @@ class InMemoryRefResolver:
     def resolve(self, schema: dict[str, Any]) -> dict[str, Any] | bool:
         """Return a deep copy of *schema* with all ``$ref`` nodes resolved purely in memory."""
         root = copy.deepcopy(schema)
-        root_doc_id = root.get("$id") if isinstance(root.get("$id"), str) and root.get("$id") else ""
+        schema_id = root.get("$id")
+        root_doc_id = schema_id if isinstance(schema_id, str) else ""
         visited: set[tuple[str, str]] = {(root_doc_id, "")}
         if root_doc_id:
             visited.add(("", ""))

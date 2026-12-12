@@ -20,19 +20,27 @@ const moduleSource = `export default {
 
 describe('instance-scoped assembly extensions', () => {
   it('requires an ACL discovery plugin only for an explicitly configured ACL path', () => {
-    expect(new FullAPCore({ config: new Config() }).executor.governanceState().aclConfigured).toBe(false);
+    expect(() => new FullAPCore({ config: new Config() })).not.toThrow();
     expect(() => new FullAPCore({ config: new Config({ acl: { root: 'acl' } }) })).toThrow(/ACL discovery plugin/);
   });
 
-  it('installs the configured provider only on an executor built by the client', () => {
+  it('installs the configured provider only on an executor built by the client', async () => {
     const config = new Config({ acl: { root: 'host-policy' } });
     const plugins = [{ discoverAcl: () => testAccessProvider('deny') }];
     const client = new FullAPCore({ config, plugins });
-    expect(client.executor.governanceState().aclConfigured).toBe(true);
     const prebuilt = new FullAPCore().executor;
     const injected = new FullAPCore({ executor: prebuilt, config, plugins });
     expect(injected.executor).toBe(prebuilt);
-    expect(injected.executor.governanceState().aclConfigured).toBe(false);
+    const module = {
+      description: 'Return a sample result',
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      execute: () => ({ ok: true }),
+    };
+    await client.register('greeting.hello', module);
+    await injected.register('greeting.hello', module);
+    await expect(client.call('greeting.hello', {})).rejects.toMatchObject({ code: 'ACL_DENIED' });
+    await expect(injected.call('greeting.hello', {})).resolves.toEqual({ ok: true });
   });
   it('rejects waiting on the same shutdown after an async callback suspends', async () => {
     const lifecycle = createNodeLifecyclePlugin();
@@ -65,7 +73,8 @@ describe('instance-scoped assembly extensions', () => {
       const slim = new CoreAPCore();
       expect(slim.registry).toBeInstanceOf(CoreRegistry);
       await expect(full.discover()).resolves.toBe(1);
-      expect(full.executor.governanceState().aclConfigured).toBe(false);
+      expect(slim.executor.governanceState().aclConfigured).toBe(false);
+      await expect(full.call('greeter', {})).resolves.toEqual({ message: 'hello' });
       expect(slim).not.toHaveProperty('discover');
     } finally {
       await rm(root, { recursive: true, force: true });

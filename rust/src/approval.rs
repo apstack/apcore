@@ -167,29 +167,6 @@ pub trait ApprovalHandler: Send + Sync + std::fmt::Debug {
 
     /// Check the current status of a pending approval by ID.
     async fn check_approval(&self, approval_id: &str) -> Result<ApprovalResult, ModuleError>;
-
-    /// Whether this handler binds and atomically consumes final-scope credentials.
-    /// Immediate approval decisions do not require this capability.
-    fn supports_final_scope(&self) -> bool {
-        false
-    }
-
-    /// Whether durable approvals are atomically bound to the current authority.
-    /// An immediate decision does not require this capability.
-    fn supports_authority_scope(&self) -> bool {
-        false
-    }
-
-    /// Validate the current call's identity, target and arguments, then consume the approval.
-    async fn check_approval_for_call(
-        &self,
-        _approval_id: &str,
-        _request: &ApprovalRequest,
-    ) -> Result<ApprovalResult, ModuleError> {
-        Ok(ApprovalResult::rejected(
-            "The approval handler does not support scoped resumption",
-        ))
-    }
 }
 
 /// An approval handler that automatically approves all requests.

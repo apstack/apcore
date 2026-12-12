@@ -1,4 +1,5 @@
-import { testAccessProvider } from './access-provider.js';
+import { AllowAllAuthorizer as LocalTestAuthorizer, CallbackAuthorizer, DenyAllAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, it, expect, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Context, createIdentity } from '../src/context.js';
@@ -101,21 +102,21 @@ describe('Executor', () => {
     const mod = createSimpleModule('greet');
     registry.register('greet', mod);
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const result = await executor.call('greet', { name: 'Alice' });
     expect(result['greeting']).toBe('Hello, Alice!');
   });
 
   it('throws ModuleNotFoundError for unknown module', async () => {
     const registry = new Registry();
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     await expect(executor.call('nonexistent')).rejects.toThrow(ModuleNotFoundError);
   });
 
   it('throws InvalidInputError for invalid module ID in call()', async () => {
     const registry = new Registry();
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     await expect(executor.call('INVALID-MODULE-ID!!')).rejects.toThrow(InvalidInputError);
   });
@@ -131,7 +132,7 @@ describe('Executor', () => {
     });
     registry.register('strict', mod);
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await expect(executor.call('strict', { count: 'not-a-number' })).rejects.toThrow(SchemaValidationError);
   });
 
@@ -153,7 +154,7 @@ describe('Executor', () => {
     };
     registry.register('raw_schema', mod);
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     // Valid input should succeed
     const result = await executor.call('raw_schema', { name: 'Alice', age: 30 });
     expect(result).toEqual({ ok: true });
@@ -179,7 +180,7 @@ describe('Executor', () => {
     };
     registry.register('raw_output', mod);
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await expect(executor.call('raw_output', {})).rejects.toThrow(SchemaValidationError);
   });
 
@@ -201,7 +202,7 @@ describe('Executor', () => {
     };
     registry.register('dual_raw', mod);
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     // Valid round-trip
     const result = await executor.call('dual_raw', { x: 5 });
     expect(result).toEqual({ y: 10 });
@@ -210,7 +211,7 @@ describe('Executor', () => {
     await expect(executor.call('dual_raw', { x: 'bad' })).rejects.toThrow(SchemaValidationError);
   });
 
-  it('caches converted TypeBox schema on the module object after first call', async () => {
+  it('reuses the declared JSON Schema without changing the module object', async () => {
     const registry = new Registry();
     const rawSchema = {
       type: 'object',
@@ -225,26 +226,22 @@ describe('Executor', () => {
     } as Record<string, unknown>;
     registry.register('cache_test', mod);
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await executor.call('cache_test', { val: 'a' });
 
-    // After first call, inputSchema should have been replaced with a TypeBox schema (has Kind symbol)
-    const { Kind: KindSymbol } = await import('@sinclair/typebox');
-    expect(KindSymbol in (mod['inputSchema'] as object)).toBe(true);
-
-    // Second call should reuse the same cached schema object
-    const cachedRef = mod['inputSchema'];
-    await executor.call('cache_test', { val: 'b' });
-    expect(mod['inputSchema']).toBe(cachedRef);
+    await expect(executor.call('cache_test', { val: 'b' })).resolves.toEqual({ ok: true });
+    await expect(executor.call('cache_test', { val: 1 })).rejects.toThrow(SchemaValidationError);
+    expect(mod['inputSchema']).toBe(rawSchema);
+    expect(mod['inputSchema']).toEqual({
+      type: 'object', properties: { val: { type: 'string' } }, required: ['val'],
+    });
   });
 
   it('enforces ACL deny', async () => {
     const registry = new Registry();
     registry.register('secret', createSimpleModule('secret'));
 
-    const acl = testAccessProvider('deny');
-
-    const executor = new Executor({ registry, acl });
+    const executor = new Executor({ registry, authorizer: new DenyAllAuthorizer(), auditSink: new LocalTestAuditSink() });
     await expect(executor.call('secret')).rejects.toThrow(ACLDeniedError);
   });
 
@@ -252,26 +249,32 @@ describe('Executor', () => {
     const registry = new Registry();
     registry.register('public', createSimpleModule('public'));
 
-    const acl = testAccessProvider('allow');
-
-    const executor = new Executor({ registry, acl });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const result = await executor.call('public', { name: 'World' });
     expect(result['greeting']).toBe('Hello, World!');
   });
 
-  it('calls middleware before and after', async () => {
+  it('normalizes inputs before dispatch and observes the result after execution', async () => {
     const registry = new Registry();
     registry.register('echo', createSimpleModule('echo'));
 
     const calls: string[] = [];
     class TrackingMiddleware extends Middleware {
-      override before() { calls.push('before'); return null; }
       override after() { calls.push('after'); return null; }
     }
 
-    const executor = new Executor({ registry, middlewares: [new TrackingMiddleware()] });
-    await executor.call('echo');
-    expect(calls).toEqual(['before', 'after']);
+    const executor = new Executor({
+      registry,
+      authorizer: new LocalTestAuthorizer(),
+      auditSink: new LocalTestAuditSink(),
+      middlewares: [new TrackingMiddleware()],
+      normalizers: [(_id, args) => {
+        calls.push('normalize');
+        return { ...args, name: 'normalized' };
+      }],
+    });
+    await expect(executor.call('echo')).resolves.toEqual({ greeting: 'Hello, normalized!' });
+    expect(calls).toEqual(['normalize', 'after']);
   });
 
   it('runs middleware onError on execution failure', async () => {
@@ -290,30 +293,25 @@ describe('Executor', () => {
       override onError() { errorSeen = true; return null; }
     }
 
-    const executor = new Executor({ registry, middlewares: [new ErrorTracker()] });
+    const executor = new Executor({ registry, middlewares: [new ErrorTracker()], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await expect(executor.call('fail')).rejects.toThrow('boom');
     expect(errorSeen).toBe(true);
   });
 
-  it('unwraps MiddlewareChainError so callers see the original error class', async () => {
-    // Regression: before-middleware throwing InvalidInputError was wrapped
-    // inside MiddlewareChainError and then re-thrown as a generic
-    // ModuleError('MODULE_EXECUTE_ERROR', ...), losing the original class
-    // and error code.
+  it('surfaces the original validation error from an input normalizer', async () => {
     const registry = new Registry();
     registry.register('echo', createSimpleModule('echo'));
-
-    class FailingBeforeMiddleware extends Middleware {
-      override before(): null {
-        throw new InvalidInputError('bad input from middleware');
-      }
-    }
-
-    const executor = new Executor({ registry, middlewares: [new FailingBeforeMiddleware()] });
-    await expect(executor.call('echo', { name: 'World' })).rejects.toBeInstanceOf(InvalidInputError);
+    const error = new InvalidInputError('bad input from normalizer');
+    const executor = new Executor({
+      registry,
+      authorizer: new LocalTestAuthorizer(),
+      auditSink: new LocalTestAuditSink(),
+      normalizers: [() => { throw error; }],
+    });
+    await expect(executor.call('echo', { name: 'World' })).rejects.toBe(error);
   });
 
-  it('middleware onError can recover', async () => {
+  it('preserves the module error when an outcome observer returns a result', async () => {
     const registry = new Registry();
     const failMod = new FunctionModule({
       execute: () => { throw new Error('boom'); },
@@ -328,9 +326,8 @@ describe('Executor', () => {
       override onError() { return { recovered: true }; }
     }
 
-    const executor = new Executor({ registry, middlewares: [new RecoveryMiddleware()] });
-    const result = await executor.call('fail');
-    expect(result['recovered']).toBe(true);
+    const executor = new Executor({ registry, middlewares: [new RecoveryMiddleware()], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
+    await expect(executor.call('fail')).rejects.toThrow('boom');
   });
 
   it('validate() returns PreflightResult with all checks passed for valid inputs', async () => {
@@ -344,7 +341,7 @@ describe('Executor', () => {
     });
     registry.register('v', mod);
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const result = await executor.validate('v', { x: 42 });
     expect(result.valid).toBe(true);
     expect(result.errors).toEqual([]);
@@ -366,13 +363,8 @@ describe('Executor', () => {
         return { changes: [{ action: 'update', target: 'sample', summary: 'sample update' }] };
       },
     });
-    const acl = {
-      ...testAccessProvider('deny'),
-      async asyncCheckAccess(): Promise<never> {
-        throw new Error('Authorization provider unavailable');
-      },
-    };
-    const executor = new Executor({ registry, acl });
+    const authorizer = new CallbackAuthorizer(() => { throw new Error('Authorization provider unavailable'); });
+    const executor = new Executor({ registry, authorizer, auditSink: new LocalTestAuditSink() });
     const result = await executor.validate('test.preview', {});
     expect(result.valid).toBe(false);
     expect(result.predictedChanges).toEqual([]);
@@ -390,7 +382,7 @@ describe('Executor', () => {
     });
     registry.register('v', mod);
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const result = await executor.validate('v', { x: 'not-a-number' });
     expect(result.valid).toBe(false);
     expect(result.errors.length).toBeGreaterThan(0);
@@ -398,7 +390,7 @@ describe('Executor', () => {
 
   it('validate() returns module_id failure for invalid ID format', async () => {
     const registry = new Registry();
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const result = await executor.validate('INVALID-ID!!');
     expect(result.valid).toBe(false);
     expect(result.errors.some((e: Record<string, unknown>) => e['code'] === 'INVALID_MODULE_ID')).toBe(true);
@@ -416,7 +408,7 @@ describe('Executor', () => {
 
   it('D-75: call() rejects an over-length module ID at the entry guard', async () => {
     const registry = new Registry();
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const overLong = `a.${'b'.repeat(MAX_MODULE_ID_LENGTH)}`;
     expect(overLong.length).toBeGreaterThan(MAX_MODULE_ID_LENGTH);
 
@@ -434,7 +426,7 @@ describe('Executor', () => {
 
   it('D-75: an ID exactly at MAX_MODULE_ID_LENGTH passes the entry guard', async () => {
     const registry = new Registry();
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const atLimit = `a${'b'.repeat(MAX_MODULE_ID_LENGTH - 1)}`;
     expect(atLimit.length).toBe(MAX_MODULE_ID_LENGTH);
     // Reaches module lookup — the length bound is exclusive at the boundary.
@@ -443,7 +435,7 @@ describe('Executor', () => {
 
   it('D-75: validate() reports the over-length ID as a module_id check failure', async () => {
     const registry = new Registry();
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const overLong = `a.${'b'.repeat(MAX_MODULE_ID_LENGTH)}`;
     const result = await executor.validate(overLong);
     expect(result.valid).toBe(false);
@@ -455,7 +447,7 @@ describe('Executor', () => {
 
   it('validate() returns module_lookup failure for unknown module', async () => {
     const registry = new Registry();
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const result = await executor.validate('unknown.module', {});
     expect(result.valid).toBe(false);
     expect(result.errors.some((e: Record<string, unknown>) => e['code'] === 'MODULE_NOT_FOUND')).toBe(true);
@@ -476,8 +468,8 @@ describe('Executor', () => {
     });
     registry.register('v', mod);
 
-    const executorA = new Executor({ registry });
-    const executorB = new Executor({ registry });
+    const executorA = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
+    const executorB = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     // Bind the context to executorA, then preflight against executorB.
     const ctx = Context.create()._withExecutor(executorA);
@@ -507,8 +499,7 @@ describe('Executor', () => {
     });
     registry.register('access.test', mod);
 
-    const acl = testAccessProvider('deny');
-    const executor = new Executor({ registry, acl });
+    const executor = new Executor({ registry, authorizer: new DenyAllAuthorizer(), auditSink: new LocalTestAuditSink() });
     const result = await executor.validate('access.test', { x: 42 });
     expect(result.valid).toBe(false);
     expect(result.errors.some((e: Record<string, unknown>) => e['code'] === 'ACL_DENIED')).toBe(true);
@@ -526,7 +517,7 @@ describe('Executor', () => {
     });
     registry.register('approval.test', mod);
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const result = await executor.validate('approval.test', { x: 42 });
     expect(result.valid).toBe(true);
     expect(result.requiresApproval).toBe(true);
@@ -543,7 +534,7 @@ describe('Executor', () => {
     };
     registry.register('snake.approval', mod as any);
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const result = await executor.validate('snake.approval', {});
     expect(result.requiresApproval).toBe(true);
   });
@@ -552,7 +543,7 @@ describe('Executor', () => {
     const registry = new Registry();
     registry.register('ctx', createSimpleModule('ctx'));
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const result = await executor.call('ctx');
     expect(result['greeting']).toBeDefined();
   });
@@ -569,7 +560,7 @@ describe('Executor', () => {
     });
     registry.register('ctx_test', mod);
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const ctx = Context.create(createIdentity('user1'));
     await executor.call('ctx_test', {}, ctx);
 
@@ -580,7 +571,7 @@ describe('Executor', () => {
 
   it('use/remove middleware chaining', () => {
     const registry = new Registry();
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const mw = new Middleware();
 
     const result = executor.use(mw);
@@ -595,7 +586,7 @@ describe('Executor', () => {
 describe('Executor.fromRegistry', () => {
   it('creates an executor with the given registry', () => {
     const registry = new Registry();
-    const executor = Executor.fromRegistry(registry);
+    const executor = Executor.fromRegistry(registry, { authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     expect(executor.registry).toBe(registry);
   });
 
@@ -604,7 +595,7 @@ describe('Executor.fromRegistry', () => {
     const module = createSimpleModule('greet');
     registry.register('greet', module);
 
-    const executor = Executor.fromRegistry(registry);
+    const executor = Executor.fromRegistry(registry, { authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const result = await executor.call('greet', { name: 'World' });
     expect(result).toEqual({ greeting: 'Hello, World!' });
   });
@@ -612,63 +603,38 @@ describe('Executor.fromRegistry', () => {
   it('accepts optional middleware list', () => {
     const registry = new Registry();
     const mw = new Middleware();
-    const executor = Executor.fromRegistry(registry, [mw]);
+    const executor = Executor.fromRegistry(registry, { middlewares: [mw] });
     expect(executor.middlewares).toHaveLength(1);
     expect(executor.middlewares[0]).toBe(mw);
   });
 
-  it('accepts optional ACL', async () => {
+  it('accepts an Authorizer', async () => {
     const registry = new Registry();
     const module = createSimpleModule('secure.mod');
     registry.register('secure.mod', module);
 
-    const acl = testAccessProvider('deny');
-    const executor = Executor.fromRegistry(registry, null, acl);
+    const executor = Executor.fromRegistry(registry, { authorizer: new DenyAllAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     await expect(executor.call('secure.mod', {})).rejects.toBeInstanceOf(ACLDeniedError);
   });
 
   it('returns an Executor instance (not a subclass)', () => {
     const registry = new Registry();
-    const executor = Executor.fromRegistry(registry);
+    const executor = Executor.fromRegistry(registry, { authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     expect(executor).toBeInstanceOf(Executor);
   });
 });
 
-describe('setAcl / setApprovalHandler on strategies without those steps', () => {
-  it('warns via console.warn when setAcl is called on a strategy without BuiltinACLCheck', () => {
-    const registry = new Registry();
-    const executor = new Executor({ registry, strategy: 'internal' });
-    const acl = testAccessProvider('deny');
-    const warns: string[] = [];
-    const origWarn = console.warn;
-    console.warn = (...args: unknown[]) => warns.push(String(args[0]));
-    try {
-      executor.setAcl(acl);
-      expect(warns.some(w => w.includes('setAcl') && w.includes('BuiltinACLCheck'))).toBe(true);
-    } finally {
-      console.warn = origWarn;
-    }
-  });
-
-  it('warns via console.warn when setApprovalHandler is called on a strategy without BuiltinApprovalGate', () => {
-    const registry = new Registry();
-    const executor = new Executor({ registry, strategy: 'internal' });
-    const warns: string[] = [];
-    const origWarn = console.warn;
-    console.warn = (...args: unknown[]) => warns.push(String(args[0]));
-    try {
-      executor.setApprovalHandler({ requestApproval: async () => ({ status: 'approved' as const, approvalId: 'x', approvedBy: null, reason: null, metadata: null }), checkApproval: async () => ({ status: 'approved' as const, approvalId: 'x', approvedBy: null, reason: null, metadata: null }) });
-      expect(warns.some(w => w.includes('setApprovalHandler') && w.includes('BuiltinApprovalGate'))).toBe(true);
-    } finally {
-      console.warn = origWarn;
-    }
+describe('Executor governance configuration', () => {
+  it.each(['setAcl', 'setApprovalHandler'])('does not expose %s', (setter) => {
+    const executor = new Executor({ registry: new Registry() });
+    expect(executor).not.toHaveProperty(setter);
   });
 });
 
 describe('Executor.callWithTrace — PipelineStepError unwrap', () => {
   it('applies the same module ID validation as call()', async () => {
-    const executor = new Executor({ registry: new Registry() });
+    const executor = new Executor({ registry: new Registry(), authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await expect(executor.callWithTrace('Invalid Module', {})).rejects.toMatchObject({
       code: 'INVALID_MODULE_ID',
     });
@@ -676,16 +642,15 @@ describe('Executor.callWithTrace — PipelineStepError unwrap', () => {
 
   it('surfaces original typed error (not PipelineStepError) for unknown module', async () => {
     const registry = new Registry();
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await expect(
       executor.callWithTrace('nonexistent', {}),
     ).rejects.toThrow(ModuleNotFoundError);
   });
 });
 
-// A-D-017: middleware can request a pipeline retry with new inputs via RetrySignal.
-describe('Executor.call — middleware RetrySignal retry semantics', () => {
-  it.each(['call', 'callWithTrace'] as const)('%s retries with the inputs from RetrySignal', async (entry) => {
+describe('Executor outcome observers', () => {
+  it.each(['call', 'callWithTrace'] as const)('%s dispatches once when an error observer returns RetrySignal', async (entry) => {
     const { RetrySignal } = await import('../src/middleware/base.js');
 
     let attempts = 0;
@@ -717,33 +682,27 @@ describe('Executor.call — middleware RetrySignal retry semantics', () => {
 
     const registry = new Registry();
     registry.register('test.retry', mod);
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     executor.use(new RetryMiddleware());
 
-    const result = entry === 'call'
-      ? await executor.call('test.retry', {})
-      : (await executor.callWithTrace('test.retry', {}))[0];
-    expect(attempts).toBe(2);
-    expect(result['ok']).toBe(true);
+    await expect(executor[entry]('test.retry', {})).rejects.toThrow('first attempt always fails');
+    expect(attempts).toBe(1);
   });
 });
 
 describe('Executor execution lifetime', () => {
-  it('rejects a call at lookup when shutdown starts before the lookup body', async () => {
+  it('rejects a call when shutdown completes before registry lookup', async () => {
     const registry = new Registry();
     await registry.register('test.shutdown', createSimpleModule('test.shutdown'));
-    const executor = new Executor({ registry });
-    let shutdown: Promise<void> | undefined;
-    const beforeStep = vi.fn((stepName: string) => {
-      if (stepName === 'module_lookup') {
-        queueMicrotask(() => { shutdown = registry.shutdown(); });
-      }
+    const authorize = vi.fn(() => ({ verdict: 'allow' as const }));
+    const executor = new Executor({
+      registry,
+      authorizer: new CallbackAuthorizer(authorize),
+      auditSink: new LocalTestAuditSink(),
     });
-    executor.addStepMiddleware({ beforeStep });
-
+    await registry.shutdown();
     await expect(executor.call('test.shutdown')).rejects.toBeInstanceOf(ModuleNotFoundError);
-    await shutdown;
-    expect(beforeStep.mock.calls.map(([stepName]) => stepName)).not.toContain('acl_check');
+    expect(authorize).not.toHaveBeenCalled();
   });
 
   it('preserves opaque module output values when collecting observability data', async () => {
@@ -754,7 +713,7 @@ describe('Executor execution lifetime', () => {
       outputSchema: Type.Object({ nested: Type.Any() }),
       execute: () => ({ nested: { count: 10n } }),
     });
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     await expect(executor.call('test.opaque')).resolves.toEqual({ nested: { count: 10n } });
   });
@@ -773,7 +732,7 @@ describe('Executor execution lifetime', () => {
     };
     const registry = new Registry();
     registry.register('test.slow', module);
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     await expect(executor.call('test.slow', {})).rejects.toMatchObject({ code: 'MODULE_TIMEOUT' });
     const unload = registry.safeUnregister('test.slow', 500);
@@ -800,7 +759,7 @@ describe('Executor.validate()', () => {
         return ['preflight warning'];
       },
     });
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     const result = await executor.validate('test.preflight', {});
 

@@ -218,26 +218,26 @@ describe('browser entry point', () => {
     expect(browser).not.toHaveProperty('ACL');
   });
 
-  it('Registry + FunctionModule + Executor + AutoApproveHandler runs end-to-end', async () => {
+  it('runs an approved FunctionModule in browser Governed Assembly', async () => {
     const registry = new browser.Registry();
     const fm = new browser.FunctionModule({
       moduleId: 'demo.double',
       inputSchema: Type.Object({ n: Type.Number() }),
       outputSchema: Type.Object({ r: Type.Number() }),
       description: 'Double the input',
+      annotations: browser.createAnnotations({ requiresApproval: true }),
       execute: async (input: Record<string, unknown>) => {
         return { r: (input.n as number) * 2 };
       },
     });
     registry.register('demo.double', fm);
 
-    const executor = browser.Executor.fromRegistry(
+    const executor = new browser.Executor({
       registry,
-      null,
-      null,
-      null,
-      new browser.AutoApproveHandler(),
-    );
+      authorizer: new browser.AllowAllAuthorizer(),
+      auditSink: new browser.NoopAuditSink(),
+      governedApprovalHandler: new browser.InMemoryGovernedApprovalHandler('approved'),
+    });
     const result = await executor.call('demo.double', { n: 5 });
     expect(result).toEqual({ r: 10 });
   });

@@ -4,12 +4,21 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
+from enum import Enum
 from typing import Annotated, Any
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field
 
-from apcore import APCore, APCoreOptions, AllowAllAuthorizer, Context, InMemoryAuditSink, ModuleAnnotations, SchemaValidationError
+from apcore import (
+    AllowAllAuthorizer,
+    APCore,
+    APCoreOptions,
+    Context,
+    InMemoryAuditSink,
+    ModuleAnnotations,
+    SchemaValidationError,
+)
 from apcore.authorizer import AccessDecision, CallbackAuthorizer
 
 
@@ -108,6 +117,42 @@ async def test_class_module_can_opt_into_native_values_for_calls_and_streams() -
     assert "event-time" not in calls
     assert "optional" not in calls
     assert type(inputs["count"]) is float
+
+
+@pytest.mark.asyncio
+async def test_native_optional_datetime_and_enum_have_canonical_policy_values() -> None:
+    class Status(Enum):
+        ACTIVE = "active"
+
+    class NativeInput(BaseModel):
+        when: datetime | None
+        statuses: list[Status] | None
+
+    class NativeModule(NativeProbeModule):
+        input_schema = NativeInput
+
+    snapshots = []
+
+    def authorize(request):
+        if request.phase == "post_validation":
+            snapshots.append((request.inputs, request.canonical_args_digest))
+        return AccessDecision(verdict="allow")
+
+    client = APCore(
+        options=APCoreOptions(authorizer=CallbackAuthorizer(authorize), audit_sink=InMemoryAuditSink())
+    )
+    module = NativeModule()
+    client.register("probe.optional_native", module)
+    inputs = {"when": "2024-01-01T00:00:00Z", "statuses": ["active"]}
+
+    await client.call_async("probe.optional_native", inputs)
+    assert [chunk async for chunk in client.stream("probe.optional_native", inputs)] == [{"count": 4.0}]
+    assert module.received == {
+        "when": datetime(2024, 1, 1, tzinfo=timezone.utc),
+        "statuses": [Status.ACTIVE],
+    }
+    assert len(snapshots) == 2 and snapshots[0] == snapshots[1]
+    assert snapshots[0][0] == {"when": "2024-01-01T00:00:00+00:00", "statuses": ["active"]}
 
 
 @pytest.mark.parametrize("count", ["4", True, 4.5])

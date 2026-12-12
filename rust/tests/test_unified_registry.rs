@@ -1,7 +1,6 @@
 //! Core Registry enablement and concurrency through the executor.
 
-#[path = "governed_client.rs"]
-mod governed_client;
+use crate::governed_client;
 
 use std::sync::Arc;
 

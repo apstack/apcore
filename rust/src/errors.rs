@@ -108,7 +108,6 @@ pub const AUDIT_RESERVATION_FAILED_CODE: &str = "AUDIT_RESERVATION_FAILED";
 /// Represented via `ModuleError::audit_post_commit_failed` to keep `ErrorCode` source-compatible with 0.34.1.
 pub const AUDIT_POST_COMMIT_FAILED_CODE: &str = "AUDIT_POST_COMMIT_FAILED";
 
-
 impl ErrorCode {
     /// Construct a reserved official-layer code that is not a Core variant.
     #[must_use]
@@ -457,7 +456,10 @@ static OFFICIAL_RESERVED_ALL: std::sync::LazyLock<HashSet<&'static str>> =
     });
 
 fn official_static(code: &str) -> Option<&'static str> {
-    OFFICIAL_RESERVED_ALL.iter().find(|candidate| **candidate == code).copied()
+    OFFICIAL_RESERVED_ALL
+        .iter()
+        .find(|candidate| **candidate == code)
+        .copied()
 }
 
 static NEXT_AUTHORITY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

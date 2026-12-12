@@ -178,7 +178,6 @@ describe('durable input on the governed pipeline', () => {
     const evaluate = vi.fn((request: PolicyEvaluationRequest) => resume.matches(request, clock));
     const options = {
       registry,
-      governed: true,
       authorizer: authorizerFor(evaluate),
       auditSink: new InMemoryAuditSink(),
     };
@@ -215,7 +214,6 @@ describe('durable input on the governed pipeline', () => {
     const verifyApproval = vi.spyOn(handler, 'verifyApproval');
     const executor = new Executor({
       registry,
-      governed: true,
       authorizer: authorizerFor((request) => resume.matches(request, now)),
       auditSink: new InMemoryAuditSink(),
       governedApprovalHandler: handler,
