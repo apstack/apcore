@@ -321,6 +321,28 @@ For each production deployment:
 - [ ] Trace IDs from external entry points are validated, not propagated raw.
 - [ ] CI runs the conformance fixtures against the SDK version you ship (see [conformance.md §8](./conformance.md#8-conformance-test-fixtures)).
 
+### 3.2.1 Security invariant evidence map
+
+The following fixtures are the named evidence for the security invariants in §1–§2.
+Each SDK drives them through its own test suite; presence of the fixture is not
+evidence — the per-SDK run is.
+
+| Invariant | Fixture(s) |
+|---|---|
+| Unauthorized callers learn no schema, preview, disabled or approval detail before admission | [`capability_discovery.json`](../../conformance/fixtures/capability_discovery.json), [`core_profile_governance.json`](../../conformance/fixtures/core_profile_governance.json) |
+| Two-phase authorization and conditional/pre-validation ordering | [`core_profile_governance.json`](../../conformance/fixtures/core_profile_governance.json), [`governance_state.json`](../../conformance/fixtures/governance_state.json) |
+| Approval binding to the final snapshot, single-use credential, replay rejection | [`approval_gate.json`](../../conformance/fixtures/approval_gate.json), [`final_snapshot_approval_binding.json`](../../conformance/fixtures/final_snapshot_approval_binding.json), [`approval_request_fields.json`](../../conformance/fixtures/approval_request_fields.json) |
+| Audit pre-dispatch failure aborts before execution; post-dispatch failure suppresses retry | [`audit_side_effect_semantics.json`](../../conformance/fixtures/audit_side_effect_semantics.json) |
+| Generation/lease pinning, replace/drain and active-stream safety | [`registry_generation_replace.json`](../../conformance/fixtures/registry_generation_replace.json), [`stream_completion.json`](../../conformance/fixtures/stream_completion.json) |
+| `x-sensitive` and configured redaction before audit/log capture | [`schema_redaction.json`](../../conformance/fixtures/schema_redaction.json) |
+| W3C trace ID validation and child propagation | [`trace_context.json`](../../conformance/fixtures/trace_context.json), [`context_trace_parent.json`](../../conformance/fixtures/context_trace_parent.json) |
+| Context isolation / no implicit parent-key inheritance | [`context_serialization.json`](../../conformance/fixtures/context_serialization.json) |
+| Gate wiring and configured-vs-enforced posture | [`governance_state.json`](../../conformance/fixtures/governance_state.json) |
+
+This map is intentionally a subset: it names the fixtures that decide the
+highest-severity invariants. It does not replace the full fixture inventory in
+[conformance.md](./conformance.md).
+
 ### 3.3 Error message hygiene
 
 Errors raised by apcore framework code do not include user-supplied secret values in `error.message`. **User module code is responsible for the same hygiene in errors it raises:**
