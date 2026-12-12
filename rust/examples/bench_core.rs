@@ -17,7 +17,7 @@ use apcore::authorizer::AllowAllAuthorizer;
 use apcore::context::Context;
 use apcore::errors::ModuleError;
 use apcore::executor::Executor;
-use apcore::module::{ChunkStream, Module, ModuleAnnotations};
+use apcore::module::{ChunkStream, Module, ModuleAnnotations, StreamingModule};
 use apcore::registry::registry::{ModuleDescriptor, Registry};
 use apcore::{GovernedConfig, DEFAULT_MODULE_VERSION};
 use async_trait::async_trait;
@@ -84,18 +84,30 @@ impl Module for StreamEchoModule {
     fn description(&self) -> &'static str {
         "benchmark stream echo"
     }
+    fn annotations(&self) -> ModuleAnnotations {
+        ModuleAnnotations {
+            streaming: true,
+            ..ModuleAnnotations::default()
+        }
+    }
+    fn as_streaming(&self) -> Option<&dyn StreamingModule> {
+        Some(self)
+    }
     async fn execute(&self, _inputs: Value, _ctx: &Context<Value>) -> Result<Value, ModuleError> {
         Ok(json!({"count": STREAM_CHUNKS}))
     }
-    fn stream(
+}
+
+impl StreamingModule for StreamEchoModule {
+    fn stream_typed(
         &self,
         _inputs: Value,
         _ctx: &Context<Value>,
-    ) -> Option<ChunkStream> {
+    ) -> ChunkStream {
         let chunks: Vec<Result<Value, ModuleError>> = (0..STREAM_CHUNKS)
             .map(|index| Ok(json!({"index": index})))
             .collect();
-        Some(Box::pin(futures_util::stream::iter(chunks)))
+        Box::pin(futures_util::stream::iter(chunks))
     }
 }
 
@@ -191,6 +203,31 @@ async fn run_audit_failure(executor: &Executor, iterations: usize, warmup: usize
     summarize(&mut samples)
 }
 
+async fn run_stream_slow(executor: &Executor, iterations: usize) -> (Stats, f64) {
+    async fn consume(executor: &Executor) -> u64 {
+        let started = Instant::now();
+        let mut stream = executor.stream("bench.stream", json!({}), None, None);
+        while let Some(chunk) = stream.next().await {
+            chunk.expect("stream chunk");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        started.elapsed().as_nanos() as u64
+    }
+
+    for _ in 0..iterations.min(10) {
+        let _ = consume(executor).await;
+    }
+    let mut samples = Vec::with_capacity(iterations);
+    let wall_start = Instant::now();
+    for _ in 0..iterations {
+        samples.push(consume(executor).await);
+    }
+    let wall_secs = wall_start.elapsed().as_secs_f64();
+    let stats = summarize(&mut samples);
+    let chunks_per_second = (iterations * STREAM_CHUNKS) as f64 / wall_secs;
+    (stats, chunks_per_second)
+}
+
 async fn run_stream(
     executor: &Executor,
     iterations: usize,
@@ -264,7 +301,10 @@ async fn main() {
             descriptor(
                 "bench.stream",
                 "benchmark stream echo",
-                ModuleAnnotations::default(),
+                ModuleAnnotations {
+                    streaming: true,
+                    ..ModuleAnnotations::default()
+                },
             ),
         )
         .expect("register");
@@ -292,6 +332,8 @@ async fn main() {
     let failure_stats = run_audit_failure(&audit_failure, iterations, warmup).await;
     let (stream_stats, first_p50, first_p95, chunks_per_second) =
         run_stream(&governed, iterations, warmup).await;
+    let (slow_stream_stats, slow_chunks_per_second) =
+        run_stream_slow(&governed, iterations.min(200).max(20)).await;
 
     for (name, stats) in [
         ("standard", standard_stats),
@@ -315,5 +357,14 @@ async fn main() {
         first_p50,
         first_p95,
         chunks_per_second
+    );
+    println!(
+        "stream_slow   p50={:.2}us p95={:.2}us p99={:.2}us max={:.2}us mean={:.2}us chunks/s={:.0}",
+        slow_stream_stats.p50_us,
+        slow_stream_stats.p95_us,
+        slow_stream_stats.p99_us,
+        slow_stream_stats.max_us,
+        slow_stream_stats.mean_us,
+        slow_chunks_per_second
     );
 }

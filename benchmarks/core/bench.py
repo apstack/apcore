@@ -151,6 +151,30 @@ def run_audit_failure(executor: Executor, iterations: int, warmup: int) -> dict[
     return result
 
 
+async def run_stream_slow(executor: Executor, iterations: int) -> dict[str, float]:
+    """Pull-based backpressure: a 1 ms consumer per chunk."""
+
+    async def consume() -> int:
+        started = time.perf_counter_ns()
+        async for _chunk in executor.stream("bench.stream", {}, None):
+            await asyncio.sleep(0.001)
+        return time.perf_counter_ns() - started
+
+    for _ in range(min(10, iterations)):
+        await consume()
+
+    samples: list[int] = []
+    wall_start = time.perf_counter_ns()
+    for _ in range(iterations):
+        samples.append(await consume())
+    wall_ns = time.perf_counter_ns() - wall_start
+    total = stats(samples)
+    total["iterations"] = iterations
+    total["chunks_per_stream"] = STREAM_CHUNKS
+    total["chunks_per_second"] = (iterations * STREAM_CHUNKS) / (wall_ns / 1_000_000_000)
+    return total
+
+
 async def run_stream(executor: Executor, iterations: int, warmup: int) -> dict[str, float]:
     async def consume() -> tuple[int, int]:
         first_ns = 0
@@ -227,11 +251,19 @@ async def main_async() -> None:
         "approval": run_approval(approval, args.iterations, args.warmup),
         "audit_failure": run_audit_failure(audit_failure, args.iterations, args.warmup),
         "stream": await run_stream(governed, args.iterations, args.warmup),
+        "stream_slow": await run_stream_slow(governed, min(200, max(20, args.iterations))),
     }
     if args.json:
         print(json.dumps(result, indent=2))
     else:
-        for scenario in ("standard", "governed", "approval", "audit_failure", "stream"):
+        for scenario in (
+            "standard",
+            "governed",
+            "approval",
+            "audit_failure",
+            "stream",
+            "stream_slow",
+        ):
             row = result[scenario]
             print(
                 f"{scenario:13s} p50={row['p50_us']:.2f}us "

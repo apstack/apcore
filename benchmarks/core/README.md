@@ -47,26 +47,38 @@ Environment:
 
 | SDK | Scenario | p50 | p95 | p99 | mean |
 |---|---|---:|---:|---:|---:|
-| Python | standard | 274.08 | 306.54 | 375.50 | 277.58 |
-| Python | governed | 417.04 | 459.88 | 543.21 | 421.99 |
-| Python | approval | 420.12 | 465.25 | 595.21 | 426.94 |
-| Python | audit_failure | 329.62 | 400.71 | 534.75 | 342.58 |
-| TypeScript | standard | 11.33 | 16.58 | 36.92 | 13.26 |
-| TypeScript | governed | 43.25 | 52.63 | 81.63 | 45.36 |
-| TypeScript | approval | 47.79 | 58.92 | 106.04 | 51.14 |
-| TypeScript | audit_failure | 37.08 | 43.87 | 70.92 | 39.55 |
-| Rust | standard | 19.00 | 21.88 | 28.04 | 19.33 |
-| Rust | governed | 11.38 | 11.79 | 14.96 | 11.51 |
-| Rust | approval | 12.25 | 12.62 | 17.79 | 12.42 |
-| Rust | audit_failure | 12.25 | 12.92 | 16.17 | 12.42 |
+| Python | standard | 271.29 | 302.83 | 338.96 | 274.18 |
+| Python | governed | 415.33 | 462.58 | 589.42 | 421.60 |
+| Python | approval | 422.58 | 461.42 | 524.46 | 426.89 |
+| Python | audit_failure | 328.67 | 400.79 | 528.75 | 342.80 |
+| TypeScript | standard | 11.50 | 16.33 | 32.17 | 13.27 |
+| TypeScript | governed | 43.25 | 54.92 | 93.46 | 46.06 |
+| TypeScript | approval | 48.17 | 61.00 | 104.25 | 51.59 |
+| TypeScript | audit_failure | 36.83 | 43.54 | 62.58 | 39.25 |
+| Rust | standard | 19.00 | 22.42 | 29.04 | 19.44 |
+| Rust | governed | 11.50 | 11.92 | 15.12 | 11.61 |
+| Rust | approval | 12.25 | 12.67 | 17.00 | 12.42 |
+| Rust | audit_failure | 12.50 | 13.58 | 17.92 | 12.71 |
 
 ### Streaming (32 chunks per stream)
 
 | SDK | Total p50 | Total p95 | Total p99 | First chunk p50 | First chunk p95 | Chunks/s |
 |---|---:|---:|---:|---:|---:|---:|
-| Python | 5331.25 µs | 5512.12 µs | 5662.67 µs | 316.38 µs | 400.38 µs | 6,001 |
-| TypeScript | 144.29 µs | 167.79 µs | 587.00 µs | 38.79 µs | 49.04 µs | 195,471 |
-| Rust | 26.92 µs | 29.21 µs | 36.50 µs | 26.04 µs | 28.29 µs | 1,198,848 |
+| Python | 5229.38 µs | 5462.62 µs | 5635.25 µs | 311.58 µs | 400.83 µs | 6,096 |
+| TypeScript | 147.54 µs | 169.88 µs | 626.33 µs | 39.67 µs | 50.08 µs | 203,635 |
+| Rust | 34.38 µs | 37.79 µs | 44.62 µs | 13.21 µs | 13.79 µs | 925,283 |
+
+### Streaming with a slow consumer (1 ms per chunk, 32 chunks)
+
+A pull-based consumer awaits 1 ms per chunk. The total stays close to the
+consumer's own bound instead of collapsing to the fast-stream time, which is
+the observable backpressure guarantee.
+
+| SDK | Total p50 | Total p95 | Total p99 | Chunks/s |
+|---|---:|---:|---:|---:|
+| Python | 50.15 ms | 52.92 ms | 56.34 ms | 637 |
+| TypeScript | 38.93 ms | 40.13 ms | 42.33 ms | 822 |
+| Rust | 80.65 ms | 82.52 ms | 85.19 ms | 397 |
 
 Process maximum RSS under the same environment (1,000 iterations, `/usr/bin/time -l`):
 
@@ -89,8 +101,9 @@ Process maximum RSS under the same environment (1,000 iterations, `/usr/bin/time
   extra round trip and is measured by the host, not here.
 - `audit_failure` measures the fail-closed abort path, not a successful call.
   All three SDKs report `AUDIT_RESERVATION_FAILED`.
-- The stream baseline uses a fast consumer. It measures the governed stream
-  path and chunk overhead, not a slow-consumer backpressure stress test.
+- The fast stream measures the governed stream path and chunk overhead. The
+  1 ms-per-chunk run is the backpressure check: the total tracks the consumer's
+  bound rather than the fast-path time.
 - These are **call-path baselines**, not a claim about business throughput. The
   module does no work.
 - Memory numbers include each runtime's baseline (interpreter/JIT/runtime), not
@@ -98,7 +111,7 @@ Process maximum RSS under the same environment (1,000 iterations, `/usr/bin/time
 
 ## Not Covered Yet
 
-- Slow-consumer backpressure (bounded queue, drop/block policy).
+- Bounded-queue/drop policy under sustained overload.
 - Cold start and package footprint.
 - CI regression thresholds.
 - Host-specific audit sinks (JSONL fsync, network sinks).

@@ -121,6 +121,29 @@ async function runAuditFailure(executor, iterations, warmup) {
   return { ...stats(samples), error_codes: [...codes].sort() };
 }
 
+async function runStreamSlow(executor, iterations) {
+  const consume = async () => {
+    const started = performance.now();
+    let chunks = 0;
+    for await (const _chunk of executor.stream('bench.stream', {}, null)) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      chunks += 1;
+    }
+    return performance.now() - started;
+  };
+  for (let i = 0; i < Math.min(10, iterations); i++) await consume();
+  const samples = [];
+  const wallStart = performance.now();
+  for (let i = 0; i < iterations; i++) samples.push((await consume()) * 1_000);
+  const wallMs = performance.now() - wallStart;
+  return {
+    ...stats(samples),
+    iterations,
+    chunks_per_stream: STREAM_CHUNKS,
+    chunks_per_second: (iterations * STREAM_CHUNKS) / (wallMs / 1_000),
+  };
+}
+
 async function runStream(executor, iterations, warmup) {
   const consume = async () => {
     const started = performance.now();
@@ -196,5 +219,6 @@ const result = {
   approval: await runApproval(approval, iterations, warmup),
   audit_failure: await runAuditFailure(auditFailure, iterations, warmup),
   stream: await runStream(governed, iterations, warmup),
+  stream_slow: await runStreamSlow(governed, Math.min(200, Math.max(20, iterations))),
 };
 console.log(JSON.stringify(result, null, 2));
