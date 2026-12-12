@@ -52,18 +52,8 @@ The Schema System loads, validates, resolves (`$ref`) and exports the input/outp
     // SchemaStrategy.NATIVE_FIRST, SchemaStrategy.YAML_ONLY
     console.log(strategy); // "yaml_first"
     ```
-=== "Rust"
-    ```rust
-    use apcore::schema::SchemaStrategy;
-
-    fn main() {
-        let strategy = SchemaStrategy::YamlFirst;
-        // SchemaStrategy::NativeFirst, SchemaStrategy::YamlOnly
-        println!("{strategy:?}");
-    }
-    ```
-
-In practice the strategy is set with the `schema.strategy` config key rather than in code.
+Rust has no in-memory `SchemaStrategy` value in `0.35.0`; the strategy is a host configuration
+choice applied by the file-loading layer in [Kit Toolkit](https://apcore-kit.apstack.org/spec/toolkit-discovery/). In Python and TypeScript it is set with the `schema.strategy` config key rather than in code.
 
 ### RefResolver
 

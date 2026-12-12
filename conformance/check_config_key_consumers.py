@@ -186,9 +186,8 @@ def _usage_retention() -> str | None:
 def _usage_bucketing() -> str | None:
     from apcore.audit import NoopAuditSink
     from apcore.authorizer import AllowAllAuthorizer
-    from apcore.errors import ConfigError
     from apcore_kit.app import create_app
-    from apcore_kit.config import Config
+    from apcore_kit.config import Config, ConfigError
 
     config = Config.from_defaults()
     config.set("sys_modules.usage.bucketing_strategy", "hourly")
@@ -200,7 +199,7 @@ def _usage_bucketing() -> str | None:
 
     config.set("sys_modules.usage.bucketing_strategy", "invalid")
     try:
-        app = create_app(config=config, enable_toolkit=False)
+        app = create_app(config=config, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), enable_toolkit=False)
     except ConfigError as exc:
         if "bucketing_strategy" in str(exc):
             return None

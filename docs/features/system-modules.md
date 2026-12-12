@@ -872,7 +872,7 @@ The store interface is the **whole map** — two methods (D-47):
 | TypeScript | `OverridesStore` interface | `load()` / `save()` may return a value or a promise; an async `load()` is skipped at startup with a warning |
 | Rust | `apcore::OverridesStore` trait (`Send + Sync`) | async; an injected store is not loaded at startup (a warning is logged) |
 
-`FileOverridesStore` creates its file lazily on the first `save()`, so a fresh install behaves like a long-lived one. There is no configuration key for other backends (Redis, a remote config service), and SDKs ship none ([same rule as storage backends](./metrics-and-usage.md#pluggable-storage-backends)): implement the interface and pass the instance to `register_sys_modules`.
+`FileOverridesStore` creates its file lazily on the first `save()`, so a fresh install behaves like a long-lived one. There is no configuration key for other backends (Redis, a remote config service), and SDKs ship none ([same rule as storage backends](./metrics-and-usage.md#storage)): implement the interface and pass the instance to `register_sys_modules`.
 
 ## Contract: OverridesStore.load
 

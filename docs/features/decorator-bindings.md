@@ -308,7 +308,9 @@ The pattern is matched against each file name (not recursively) with Algorithm A
     ```
 === "TypeScript"
     ```typescript
-    import { BindingLoader, Config, Registry } from "apcore-js/full";
+    import { Registry } from "apcore-js";
+    import { Config } from "apcore-kit/config";
+    import { BindingLoader } from "apcore-kit/toolkit";
 
     const config = Config.load("apcore.yaml"); // may set bindings.dir / bindings.pattern
     const registry = new Registry();

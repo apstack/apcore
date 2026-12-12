@@ -174,18 +174,22 @@ Things to know:
 
 === "TypeScript"
     ```typescript
-    import { APCore, Config, ObsLoggingMiddleware, RedactionConfig } from "apcore-js/full";
+    import { createApp } from "apcore-kit/app";
+    import { Config } from "apcore-kit/config";
+    import { ObsLoggingMiddleware, RedactionConfig } from "apcore-kit/ops";
 
     const config = Config.load("apcore.yaml"); // the file shown above
-    const client = new APCore({ config }); // the executor's capture point uses obs.redaction.*
 
     // Log with exactly the same rules:
-    client.use(new ObsLoggingMiddleware({ redactionConfig: RedactionConfig.fromConfig(config) }));
+    const app = await createApp({
+      config,
+      middlewares: [new ObsLoggingMiddleware({ redactionConfig: RedactionConfig.fromConfig(config) })],
+    });
 
     // Built in code instead:
     const custom = new RedactionConfig({
-      fieldPatterns: ["password", "internal_token"],
-      valuePatterns: ["^Bearer\\s+\\S+$"],
+      sensitiveKeys: ["password", "internal_token"],
+      regexPatterns: ["^Bearer\\s+\\S+$"],
     });
     const redacted = custom.redact({ password: "hunter2", note: "Bearer abc", trace_id: "t1" });
     // { password: "***REDACTED***", note: "***REDACTED***", trace_id: "t1" }
@@ -193,23 +197,12 @@ Things to know:
 
 === "Rust"
     ```rust
-    use std::sync::Arc;
-    use apcore_kit::{app::AppBuilder, config::{compile_redaction_config, Config}};
-    use std::path::Path;
-
-    use apcore::observability::{ContextLogger, ObsLoggingMiddleware};
     use apcore::RedactionConfig;
     use serde_json::json;
 
     fn main() -> Result<(), Box<dyn std::error::Error>> {
-        let config = Config::load_from_path(Some(Path::new("apcore.yaml")), None)?; // the file shown above
-        let rules = compile_redaction_config(&config)?;
-        let app = AppBuilder::new().with_config(Arc::new(config)).build()?;
-
-        // Log with exactly the same rules:
-        app.executor.use_middleware(Box::new(
-            ObsLoggingMiddleware::new(ContextLogger::new("apcore.obs_logging")).with_redaction_config(rules),
-        ))?;
+        // Kit's ObsLoggingMiddleware applies the same rules through
+        // `apcore_kit::config::compile_redaction_config(&config)`.
 
         // Built in code instead:
         let custom = RedactionConfig::builder()

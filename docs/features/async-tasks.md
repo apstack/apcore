@@ -5,7 +5,7 @@ description: "AsyncTaskManager for background module execution: task lifecycle, 
 # Async Task Management
 
 !!! info "0.35 Architecture Transition"
-    Python examples use the `apcore-kit/runtime` entry point for `0.35.0 / 0.3.0`. TypeScript and Rust snippets below show the `0.34.x` entry points. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+    `AsyncTaskManager` lives in **`apcore-kit/runtime`** in `0.35.0 / 0.3.0`. The Python, TypeScript, and Rust examples below use that entry point. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
 
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §5.8 Async Module Specification.
@@ -70,7 +70,7 @@ A task waiting for its next retry attempt is `pending` with `retry_count > 0`; t
     ```
 === "TypeScript"
     ```typescript
-    import type { TaskStatus } from "apcore-js/full";
+    import type { TaskStatus } from "apcore-kit/runtime";
 
     interface TaskInfo {
         readonly taskId: string;
@@ -87,7 +87,7 @@ A task waiting for its next retry attempt is `pending` with `retry_count > 0`; t
     ```
 === "Rust"
     ```rust
-    use apcore::TaskStatus;
+    use apcore_kit::runtime::TaskStatus;
 
     // #[non_exhaustive]; Clone + Serialize + Deserialize
     pub struct TaskInfo {
@@ -167,7 +167,8 @@ A task waiting for its next retry attempt is `pending` with `retry_count > 0`; t
 === "TypeScript"
     ```typescript
     import { Type } from "@sinclair/typebox";
-    import { APCore, AsyncTaskManager, TaskStatus } from "apcore-js/full";
+    import { APCore } from "apcore-js";
+    import { AsyncTaskManager, TaskStatus } from "apcore-kit/runtime";
 
     const client = new APCore();
     client.module({
@@ -217,14 +218,15 @@ A task waiting for its next retry attempt is `pending` with `retry_count > 0`; t
     use std::sync::Arc;
     use std::time::Duration;
 
-    use apcore::{AsyncTaskManager, Config, Executor, ModuleError, Registry, TaskStatus};
+    use apcore::{Executor, ModuleError, Registry};
+    use apcore_kit::runtime::{AsyncTaskManager, TaskStatus};
     use serde_json::json;
 
     #[tokio::main]
     async fn main() -> Result<(), ModuleError> {
         // `registry` is assumed to hold a module registered as "data.process_batch".
         let registry = Registry::default();
-        let executor = Arc::new(Executor::new(registry, Config::default()));
+        let executor = Arc::new(Executor::new_default(registry));
         let manager = AsyncTaskManager::new(executor, 10, 1000);
 
         // Submit a background task
@@ -330,7 +332,7 @@ Task records live in a `TaskStore`. Every method is asynchronous in every SDK so
     ```
 === "TypeScript"
     ```typescript
-    import type { TaskInfo, TaskStatus } from "apcore-js/full";
+    import type { TaskInfo, TaskStatus } from "apcore-kit/runtime";
 
     interface TaskStore {
         save(task: TaskInfo): Promise<void>;
@@ -342,7 +344,8 @@ Task records live in a `TaskStore`. Every method is asynchronous in every SDK so
     ```
 === "Rust"
     ```rust
-    use apcore::{ModuleError, TaskInfo, TaskStatus};
+    use apcore::ModuleError;
+    use apcore_kit::runtime::{TaskInfo, TaskStatus};
     use async_trait::async_trait;
 
     #[async_trait]
@@ -379,7 +382,8 @@ Injecting a store:
     ```
 === "TypeScript"
     ```typescript
-    import { APCore, AsyncTaskManager, InMemoryTaskStore } from "apcore-js/full";
+    import { APCore } from "apcore-js";
+    import { AsyncTaskManager, InMemoryTaskStore } from "apcore-kit/runtime";
 
     const client = new APCore();
 
@@ -391,10 +395,11 @@ Injecting a store:
     ```rust
     use std::sync::Arc;
 
-    use apcore::{AsyncTaskManager, Config, Executor, InMemoryTaskStore, Registry};
+    use apcore::{Executor, Registry};
+    use apcore_kit::runtime::{AsyncTaskManager, InMemoryTaskStore};
 
     fn main() {
-        let executor = Arc::new(Executor::new(Registry::default(), Config::default()));
+        let executor = Arc::new(Executor::new_default(Registry::default()));
 
         // Replace InMemoryTaskStore with your own `impl TaskStore` for durability.
         let store = Arc::new(InMemoryTaskStore::new());
@@ -410,7 +415,7 @@ A task can be submitted with a retry configuration. Its fields and defaults are 
 - The delay before retry *n* (1-based) is `min(retry_delay_ms × backoff_multiplier^(n−1), max_retry_delay_ms)`. `compute_delay_ms(attempt)` / `computeDelayMs(attempt)` computes it for a 0-based `attempt`; Rust truncates the result to whole milliseconds (`u64`).
 - A task cancelled during backoff ends `cancelled` without another attempt.
 
-Python exposes the class as `apcore_kit.runtime.AsyncRetryConfig`. The legacy SDKs use the name `AsyncRetryConfig` at their root or full entry points. There are no configuration-file keys for async tasks; retry is set per submission.
+Python and Rust expose the class as `AsyncRetryConfig` in `apcore_kit.runtime`; TypeScript calls it `TaskRetryConfig` in `apcore-kit/runtime`. There are no configuration-file keys for async tasks; retry is set per submission.
 
 === "Python"
     ```python
@@ -438,7 +443,8 @@ Python exposes the class as `apcore_kit.runtime.AsyncRetryConfig`. The legacy SD
     ```
 === "TypeScript"
     ```typescript
-    import { APCore, AsyncRetryConfig, AsyncTaskManager } from "apcore-js/full";
+    import { APCore } from "apcore-js";
+    import { AsyncTaskManager, TaskRetryConfig } from "apcore-kit/runtime";
 
     const client = new APCore();
     const manager = new AsyncTaskManager({ executor: client.executor });
@@ -447,7 +453,7 @@ Python exposes the class as `apcore_kit.runtime.AsyncRetryConfig`. The legacy SD
         "data.process_batch",
         { items: ["a", "b"] },
         {
-            retry: new AsyncRetryConfig({
+            retry: new TaskRetryConfig({
                 maxRetries: 3,
                 retryDelayMs: 500,
                 backoffMultiplier: 2.0,
@@ -460,12 +466,13 @@ Python exposes the class as `apcore_kit.runtime.AsyncRetryConfig`. The legacy SD
     ```rust
     use std::sync::Arc;
 
-    use apcore::{AsyncRetryConfig, AsyncTaskManager, Config, Executor, ModuleError, Registry};
+    use apcore::{Executor, ModuleError, Registry};
+    use apcore_kit::runtime::{AsyncRetryConfig, AsyncTaskManager};
     use serde_json::json;
 
     #[tokio::main]
     async fn main() -> Result<(), ModuleError> {
-        let executor = Arc::new(Executor::new(Registry::default(), Config::default()));
+        let executor = Arc::new(Executor::new_default(Registry::default()));
         let manager = AsyncTaskManager::new(executor, 10, 1000);
 
         // `#[non_exhaustive]`: start from Default and assign fields.
@@ -515,7 +522,8 @@ The reaper is an opt-in background task that periodically deletes terminal tasks
     ```
 === "TypeScript"
     ```typescript
-    import { APCore, AsyncTaskManager } from "apcore-js/full";
+    import { APCore } from "apcore-js";
+    import { AsyncTaskManager } from "apcore-kit/runtime";
 
     const client = new APCore();
     const manager = new AsyncTaskManager({ executor: client.executor });
@@ -531,11 +539,12 @@ The reaper is an opt-in background task that periodically deletes terminal tasks
     ```rust
     use std::sync::Arc;
 
-    use apcore::{AsyncTaskManager, Config, Executor, ModuleError, ReaperConfig, Registry};
+    use apcore::{Executor, ModuleError, Registry};
+    use apcore_kit::runtime::{AsyncTaskManager, ReaperConfig};
 
     #[tokio::main]
     async fn main() -> Result<(), ModuleError> {
-        let executor = Arc::new(Executor::new(Registry::default(), Config::default()));
+        let executor = Arc::new(Executor::new_default(Registry::default()));
         let manager = AsyncTaskManager::new(executor, 10, 1000);
 
         // `#[non_exhaustive]`: start from Default and assign fields.

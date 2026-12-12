@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   contracts across Python, TypeScript, and Rust.
 - Add the trusted official-layer error-code registration seam and the six
   Phase 1 `0.35` conformance fixtures.
+- Export the perception fingerprint helpers from the TypeScript and Rust
+  `perception` entry points (`computeErrorFingerprint` /
+  `normalizeErrorMessage`, `compute_error_fingerprint` /
+  `normalize_message`) so all three SDKs expose the documented API.
 
 ### Changed
 
@@ -25,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   interfaces, in-memory registry, schema validation, and minimal stubs.
 - Replace the legacy `protocol-spec.md` ACL rule-engine sections with anchor-
   preserving forwarding links to the Kit ACL rule engine specification.
+- Align the feature and guide pages with the new boundary: examples for
+  migrated host layers now use `apcore-kit`, retired subsystems point at their
+  replacement, and no page imports a symbol Core no longer ships.
 - Keep the structural `AclProvider` bridge and `Executor.set_acl` /
   `setAcl` / `set_acl_provider` during the `0.35.0-rc.*` compatibility window;
   Kit surfaces now consume the Core `Authorizer` instead. The bridge is removed

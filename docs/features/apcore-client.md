@@ -92,26 +92,26 @@ A supplied Registry or Executor can retain modules and middleware installed befo
 
 === "TypeScript"
     ```typescript
-    import { APCore, Config } from 'apcore-js/full';
+    import { createApp } from 'apcore-kit/app';
+    import { Config } from 'apcore-kit/config';
 
-    const config = new Config({ sys_modules: { enabled: true } });
-    const client = new APCore({ config, failOnError: true });
+    const config = new Config({ sys_modules: { enabled: true, fail_on_error: true } });
+    const client = await createApp({ config });
     ```
 
 === "Rust"
     ```rust
-    use apcore::config::Config;
-    use apcore::{APCore, APCoreOptions, APCoreStartupError};
-    use serde_json::json;
+    use std::{path::Path, sync::Arc};
 
-    fn main() -> Result<(), APCoreStartupError> {
-        let mut config = Config::default();
-        config.set("sys_modules.enabled", json!(true));
-        let _client = APCore::try_start(APCoreOptions {
-            config: Some(config),
-            fail_on_error: true,
-            ..Default::default()
-        })?;
+    use apcore::ModuleError;
+    use apcore_kit::{app::AppBuilder, config::Config};
+
+    fn main() -> Result<(), ModuleError> {
+        let config = Config::load_from_path(Some(Path::new("apcore.yaml")), None)?;
+        let app = AppBuilder::new().with_config(Arc::new(config)).build()?;
+        for module_id in app.registry.module_ids() {
+            println!("{module_id}");
+        }
         Ok(())
     }
     ```
@@ -400,39 +400,25 @@ Python's instance method `client.close()` releases its synchronous call loop and
 
 ### Production Setup
 
-Assumes an `apcore.yaml` with `sys_modules.enabled: true` and `sys_modules.events.enabled: true`.
+Core `0.35.0` has no implicit configuration, event bus, or system-module assembly. Hosts
+compose those through **`apcore-kit`** and pass the resulting Registry and Executor to Core.
 
 === "Python"
     ```python
-    from apcore import APCore
-    from apcore.config import Config
+    from apcore_kit.app import create_app
+    from apcore_kit.config import Config
 
-    client = APCore(config=Config.load("apcore.yaml"))
-
-    # System modules, the event bus and configured tracing are wired at construction.
-    sub = client.on(
-        "apcore.health.error_threshold_exceeded",
-        lambda event: print(f"alert: {event.module_id} {event.data}"),
-    )
-
-    # Runtime control (synchronous in Python)
-    client.disable("risky.module", reason="Investigating issue")
-    client.off(sub)
+    app = create_app(config=Config.load("apcore.yaml"))
+    for module_id in app.registry.list():
+        print(module_id)
     ```
 === "TypeScript"
     ```typescript
-    import { APCore, Config } from "apcore-js/full";
+    import { createApp } from "apcore-kit/app";
+    import { Config } from "apcore-kit/config";
 
-    const client = new APCore({ config: Config.load("apcore.yaml") });
-
-    // System modules, the event bus and configured tracing are wired at construction.
-    const sub = client.on("apcore.health.error_threshold_exceeded", (event) => {
-        console.log(`alert: ${event.moduleId}`, event.data);
-    });
-
-    // Runtime control
-    await client.disable("risky.module", "Investigating issue");
-    client.off(sub);
+    const app = await createApp({ config: Config.load("apcore.yaml") });
+    console.log(app.registry.list());
     ```
 === "Rust"
     ```rust
@@ -457,7 +443,7 @@ Assumes an `apcore.yaml` with `sys_modules.enabled: true` and `sys_modules.event
 - **Config Bus** — Configuration loading and system module setup.
 - **Event System** — Event emission and subscription (optional).
 - **System Modules** — Health, manifest, usage, and control modules (optional).
-- **Observability** — [Tracing from configuration](./observability.md#tracing-from-configuration), [metrics and usage](./metrics-and-usage.md) (optional).
+- **Observability** — [metrics and usage](./metrics-and-usage.md) and [Kit `ops`](https://apcore-kit.apstack.org/spec/observability/) (optional).
 
 ??? info "Python SDK reference"
     Not a protocol requirement — the Python SDK's source layout for users of `apcore-python`.

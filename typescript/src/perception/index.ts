@@ -1,4 +1,9 @@
-export { ErrorHistory, ErrorHistoryPerceptionMiddleware } from './error-history.js';
+export {
+  computeErrorFingerprint,
+  ErrorHistory,
+  ErrorHistoryPerceptionMiddleware,
+  normalizeErrorMessage,
+} from './error-history.js';
 export type { ErrorHistoryEntry } from './error-history.js';
 export { UsageCollector, UsageMiddleware } from './usage.js';
 export type { ModuleUsageStats } from './usage.js';

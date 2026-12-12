@@ -979,7 +979,7 @@ A step declares whether it is **pure**. `validate()` runs only pure steps, so an
 
     ```rust
     use apcore::errors::ModuleError;
-    use apcore::{build_standard_strategy, APCore, Config, Executor, PipelineContext, Registry, Step, StepResult};
+    use apcore::{build_standard_strategy, PipelineContext, Step, StepResult};
     use async_trait::async_trait;
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -1017,14 +1017,13 @@ A step declares whether it is **pure**. `validate()` runs only pure steps, so an
         }
     }
 
-    fn build_client() -> Result<APCore, ModuleError> {
+    fn build_strategy() -> Result<apcore::ExecutionStrategy, ModuleError> {
         let mut strategy = build_standard_strategy();
         strategy.insert_after(
             "acl_check",
             Box::new(CallBudgetStep { max_calls: 1000, counts: Mutex::new(HashMap::new()) }),
         )?;
-        let executor = Executor::with_strategy(Registry::new(), Config::default(), strategy);
-        Ok(APCore::with_executor(executor))
+        Ok(strategy)
     }
     ```
 
@@ -1060,7 +1059,8 @@ Adding retry and a circuit breaker:
 === "TypeScript"
 
     ```typescript
-    import { APCore, CircuitBreakerMiddleware, RetryMiddleware } from 'apcore-js';
+    import { APCore } from 'apcore-js';
+    import { CircuitBreakerMiddleware, RetryMiddleware } from 'apcore-kit/runtime';
 
     const client = new APCore();
     client.use(new RetryMiddleware({ maxRetries: 3, baseDelayMs: 200 }));
@@ -1071,7 +1071,8 @@ Adding retry and a circuit breaker:
 
     ```rust
     use apcore::errors::ModuleError;
-    use apcore::{APCore, CircuitBreakerMiddleware, RetryConfig, RetryMiddleware};
+    use apcore::APCore;
+    use apcore_kit::runtime::{CircuitBreakerMiddleware, RetryConfig, RetryMiddleware};
 
     fn add_resilience(client: &APCore) -> Result<(), ModuleError> {
         // RetryConfig is #[non_exhaustive]: start from the default and set fields.

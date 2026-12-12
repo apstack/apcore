@@ -425,10 +425,12 @@ Point `bindings.dir` (default `./bindings`) and `bindings.pattern` (default `*.b
 === "TypeScript"
 
     ```typescript
-    import { APCore, BindingLoader, Config } from 'apcore-js/full';
+    import { createApp } from 'apcore-kit/app';
+    import { Config } from 'apcore-kit/config';
+    import { BindingLoader } from 'apcore-kit/toolkit';
 
     const config = Config.load('apcore.yaml');
-    const client = new APCore({ config });
+    const client = await createApp({ config });
     await new BindingLoader().loadBindingDir(undefined, client.registry, undefined, config);
     ```
 
@@ -559,14 +561,10 @@ Name files in `snake_case` (camelCase filenames like `sendEmail.ts` are skipped 
     In the ESM project from [Getting Started](../getting-started.md#1-installation), save this runner as `discover.ts` at the project root. It sets the discovery root to the compiled modules directory.
 
     ```typescript
-    import { APCore, Config } from 'apcore-js/full';
+    import { createDiscoveryRegistry } from 'apcore-kit/toolkit';
 
-    const config = Config.fromDefaults();
-    config.set('extensions.root', './dist/extensions');
-    const client = new APCore({ config });
-    await client.discover();
-    const result = await client.call('executor.email.send_email', { to: 'a@b.com', subject: 'Hi', body: 'Hello' });
-    console.log(result);
+    const registry = await createDiscoveryRegistry(['./dist/extensions']);
+    console.log(registry.list(), 'modules discovered');
     ```
 
     Compile both files from the project root. Node.js can then import the generated JavaScript, including on Node.js 20.

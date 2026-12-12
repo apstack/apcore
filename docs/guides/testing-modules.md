@@ -987,10 +987,15 @@ The gate also fires when an ACL rule says `approval: required` or an `ExecutionP
 === "Rust"
 
     ```rust
+    use std::sync::Arc;
+
     use apcore::context::Context;
     use apcore::errors::{ErrorCode, ModuleError};
     use apcore::module::Module;
-    use apcore::{AlwaysDenyHandler, ApprovalHandler, AutoApproveHandler, Config, Executor, ModuleAnnotations, Registry};
+    use apcore::{
+        Executor, ExecutorSettings, GovernedApprovalHandler, GovernedConfig,
+        InMemoryGovernedApprovalHandler, ModuleAnnotations, Registry,
+    };
     use async_trait::async_trait;
     use serde_json::{json, Value};
 
@@ -1019,16 +1024,20 @@ The gate also fires when an ACL rule says `approval: required` or an `ExecutionP
         }
     }
 
-    // The approval handler is an Executor constructor argument, so build the Executor directly.
-    fn executor_with(handler: Box<dyn ApprovalHandler>) -> Executor {
+    // The approval handler belongs to governed assembly, so build the Executor directly.
+    fn executor_with(handler: Arc<dyn GovernedApprovalHandler>) -> Executor {
         let registry = Registry::new();
         registry.register_module("billing.refund", Box::new(RefundModule)).expect("register");
-        Executor::with_options(registry, Config::default(), None, None, Some(handler))
+        Executor::in_memory_governed_with_settings(
+            registry,
+            GovernedConfig { approval_handler: Some(handler), ..Default::default() },
+            ExecutorSettings::default(),
+        )
     }
 
     #[tokio::test]
     async fn denied_approval_blocks_the_call() {
-        let executor = executor_with(Box::new(AlwaysDenyHandler));
+        let executor = executor_with(Arc::new(InMemoryGovernedApprovalHandler::new("rejected")));
         let err = executor
             .call("billing.refund", json!({ "order_id": "o-1" }), None, None)
             .await
@@ -1038,7 +1047,7 @@ The gate also fires when an ACL rule says `approval: required` or an `ExecutionP
 
     #[tokio::test]
     async fn granted_approval_lets_the_call_run() -> Result<(), ModuleError> {
-        let executor = executor_with(Box::new(AutoApproveHandler));
+        let executor = executor_with(Arc::new(InMemoryGovernedApprovalHandler::new("approved")));
         let out = executor.call("billing.refund", json!({ "order_id": "o-1" }), None, None).await?;
         assert_eq!(out, json!({ "refunded": true }));
 

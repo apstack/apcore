@@ -335,7 +335,7 @@ The following requirements are not met by the SDK implementations in this reposi
 
 ## 8. Conformance Test Fixtures
 
-The repository ships **63 cross-language fixture files** under `conformance/fixtures/` covering **824 test cases**. `conformance-integrity` checks these two numbers, §8.1's per-fixture counts and its Total row against the fixtures themselves. Each fixture is consumed by all three SDK test runners (§5.2). An SDK declaring a conformance level **MUST** pass every fixture whose tested feature is required at that level (§5.3).
+The repository ships **63 cross-language fixture files** under `conformance/fixtures/` covering **810 test cases**. `conformance-integrity` checks these two numbers, §8.1's per-fixture counts and its Total row against the fixtures themselves. Each fixture is consumed by all three SDK test runners (§5.2). An SDK declaring a conformance level **MUST** pass every fixture whose tested feature is required at that level (§5.3).
 
 ### 8.1 Fixture Inventory
 
@@ -345,7 +345,7 @@ The repository ships **63 cross-language fixture files** under `conformance/fixt
 | [`annotations_extra_round_trip`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/annotations_extra_round_trip.json) | 12 | `ModuleAnnotations.extra` wire-format round-trip (spec §4.4.1) |
 | [`approval_gate`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/approval_gate.json) | 11 | Approval gate enforcement at Executor Step 5 (spec §7.4) |
 | [`approval_request_fields`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/approval_request_fields.json) | 2 | `ApprovalRequest` carries `caller_id` (read straight off `Context.caller_id` — null on a top-level call, never the `@external` ACL sentinel) and `action` (= `module_id`), populated by the approval gate at Executor Step 5 (spec §7.3.1, D-03) |
-| [`approval_startup_report`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/approval_startup_report.json) | 6 | Startup reporting for modules that declare approval requirements |
+| [`approval_startup_report`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/approval_startup_report.json) | 3 | Required approvals remain enforced in preflight and dispatch without a provider |
 | [`call_budget`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/call_budget.json) | 3 | Call-tree reservations, actual-cost settlement, and count and cost exhaustion |
 | [`call_chain`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/call_chain.json) | 11 | Call-chain safety guard (Algorithm A20) |
 | [`context_create`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/context_create.json) | 15 | `Context.create()` canonical 6-parameter factory and executor binding |
@@ -361,10 +361,10 @@ The repository ships **63 cross-language fixture files** under `conformance/fixt
 | [`error_recovery_metadata`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/error_recovery_metadata.json) | 22 | `retryable` / `ai_guidance` / `user_fixable` / `suggestion` recovery metadata (spec §8) |
 | [`error_serialization`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/error_serialization.json) | 2 | `ModuleError.to_dict()` snake_case wire form (spec §8) |
 | [`executor_trace_cancellation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/executor_trace_cancellation.json) | 1 | `call_with_trace()` cancellation short-circuit (D-19 / D-20) |
-| [`gate_provider_binding`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/gate_provider_binding.json) | 9 | Governance providers reach the gate they configure: an ACL, handler or policy given to the executor is enforced by the running built-in gate however the strategy was supplied, and `governance_state()` reports what the gate holds (spec §6.6.5.5, D-129) |
+| [`gate_provider_binding`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/gate_provider_binding.json) | 5 | Explicit authorization and approval providers govern calls, actual dispatch and reported state (D-129) |
 | [`json_input_native_types`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/json_input_native_types.json) | 4 | A natively typed contract accepts the JSON strings its schema accepts — date-time, UUID, enum — and still rejects what the schema rejects (type-mapping §17.3, D-136) |
 | [`gate_step_configure`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/gate_step_configure.json) | 8 | `configure` cannot weaken `acl_check` / `approval_gate`: `ignore_errors: true`, `match_modules` and `pure: true` are rejected at load (spec §5.16.1, D-130) |
-| [`governance_state`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/governance_state.json) | 13 | `Executor.governance_state()` — configured vs. actually wired (spec §6.6.5) |
+| [`governance_state`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/governance_state.json) | 6 | `Executor.governance_state()` reports configured providers and the fixed gates (spec §6.6.5) |
 | [`identity_delegation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/identity_delegation.json) | 17 | Trusted scope attenuation and delegated ACL authorization (spec §6.11) |
 | [`identity_system`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/identity_system.json) | 8 | Identity construction and propagation (spec §5.7) |
 | [`middleware_lifecycle`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/middleware_lifecycle.json) | 3 | Async handler detection and duplicate registration warnings before and after middleware removal |
@@ -404,7 +404,7 @@ The repository ships **63 cross-language fixture files** under `conformance/fixt
 | [`cancel_reason_and_clock`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/cancel_reason_and_clock.json) | 6 | `CancelReason` escalation precedence, parent-child transitions, deadline race error codes, and injectable `Clock` (0.35 §5) |
 | [`perception_pure_memory`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/perception_pure_memory.json) | 10 | `ErrorHistory` eviction and fingerprint normalization/deduplication, `UsageCollector`, and `ThresholdAlertMiddleware` hysteresis (0.35 §6) |
 | [`schema_redaction`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_redaction.json) | 8 | Schema-directed combinator redaction and in-memory field and value pattern matching with correlation fields preserved (D-152 and 0.35 migration ledger §7.4) |
-| **Total** | **824** | **63 fixtures** |
+| **Total** | **810** | **63 fixtures** |
 
 ### 8.2 Loading Fixtures from a Test Runner
 

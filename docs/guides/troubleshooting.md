@@ -139,11 +139,11 @@ Enumerate registered modules:
 === "TypeScript"
 
     ```typescript
-    import { APCore, Config } from 'apcore-js/full';
+    import { createApp } from 'apcore-kit/app';
+    import { Config } from 'apcore-kit/config';
 
-    const client = new APCore({ config: Config.load('apcore.yaml') });
-    console.log(await client.discover(), 'modules discovered');
-    console.log(client.listModules());
+    const app = await createApp({ config: Config.load('apcore.yaml') });
+    console.log(app.registry.list(), 'modules discovered');
     ```
 
 === "Rust"
@@ -187,12 +187,13 @@ Load `apcore.yaml` and print the effective configuration (loading validates it a
 === "Rust"
 
     ```rust
-    use apcore::{Config, ModuleError};
+    use apcore::ModuleError;
+    use apcore_kit::config::Config;
     use std::path::Path;
 
     fn main() -> Result<(), ModuleError> {
-        let config = Config::load(Path::new("apcore.yaml"))?;
-        println!("{}", config.data());
+        let config = Config::load_from_path(Some(Path::new("apcore.yaml")), None)?;
+        println!("{}", config.as_value());
         Ok(())
     }
     ```

@@ -87,12 +87,12 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '20.0.0'
-      - name: Run installed package checks on the Node floor
+      - name: Run installed Core checks on its Node floor
+        id: core_floor
         shell: bash
         run: |
           temporary=$(mktemp -d)
           archive=( "$GITHUB_WORKSPACE"/dist-archives/*.tgz )
-          kit=( "$RUNNER_TEMP"/kit-npm/*.tgz )
           cd "$temporary"
           npm init -y
           npm pkg set type=module
@@ -168,6 +168,23 @@ jobs:
           cat core-browser-result.html
           grep -F 'data-core="passed"' core-browser-result.html
           node --input-type=module -e 'import {accessSync} from "node:fs"; for (const entry of ["index", "core", "context-keys"]) accessSync(`node_modules/apcore-js/dist/${entry}.d.ts`);'
+          python3 "$GITHUB_WORKSPACE/conformance/extract_doc_examples.py" typescript "$temporary"
+          ./node_modules/.bin/tsc --strict --module NodeNext --target ES2022 --rootDir . --outDir compiled \
+            quick-start/example.ts typed-module/example.ts invocation-budget/example.ts
+          (cd quick-start && node ../compiled/quick-start/example.js)
+          (cd typed-module && node ../compiled/typed-module/example.js)
+          (cd invocation-budget && node ../compiled/invocation-budget/example.js)
+          printf 'consumer=%s\n' "$temporary" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20.10.0'
+      - name: Run paired checks on the Kit Node floor
+        shell: bash
+        env:
+          CORE_CONSUMER: ${{ steps.core_floor.outputs.consumer }}
+        run: |
+          kit=( "$RUNNER_TEMP"/kit-npm/*.tgz )
+          cd "$CORE_CONSUMER"
           npm install --ignore-scripts "${kit[0]}"
           node verify-no-yaml.mjs
           node --input-type=module -e 'import assert from "node:assert/strict"; import { createDiscoveryRegistry, inferModuleSchemas } from "apcore-kit/toolkit"; assert.equal(typeof createDiscoveryRegistry, "function"); assert.equal(typeof inferModuleSchemas, "function");'
@@ -183,13 +200,8 @@ jobs:
           const config = Config.load({ filePath: 'apcore.yaml', env: { APCORE_PROJECT_NAME: 'override' } });
           assert.equal(config.get('apcore.project.name'), 'override');
           EOF
-          python3 "$GITHUB_WORKSPACE/conformance/extract_doc_examples.py" typescript "$temporary"
-          ./node_modules/.bin/tsc --strict --module NodeNext --target ES2022 --rootDir . --outDir compiled \
-            quick-start/example.ts governed-stream/example.ts typed-module/example.ts invocation-budget/example.ts
-          (cd quick-start && node ../compiled/quick-start/example.js)
+          ./node_modules/.bin/tsc --strict --module NodeNext --target ES2022 --rootDir . --outDir compiled governed-stream/example.ts
           (cd governed-stream && node ../compiled/governed-stream/example.js)
-          (cd typed-module && node ../compiled/typed-module/example.js)
-          (cd invocation-budget && node ../compiled/invocation-budget/example.js)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ steps.pack.outputs.artifact }}

@@ -5,7 +5,7 @@ description: "Config Bus turns Config into a namespace registry: per-package nam
 # Config Bus
 
 !!! info "0.35 Architecture Transition"
-    In `apcore 0.35.0`, hosts load YAML and environment settings through **`apcore-kit/config`**. The Rust snippets below use the legacy `0.34.x` API. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+    In `apcore 0.35.0`, hosts load YAML and environment settings through **`apcore-kit/config`**. The Python, TypeScript, and Rust examples below use that entry point; Rust mounting remains a Python/TypeScript Kit API. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
 
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §9.4 Config Bus Architecture.
@@ -68,16 +68,17 @@ Namespaces are registered globally (class-level) before loading a config file. T
 === "Rust"
 
     ```rust
-    use apcore::config::DEFAULT_MAX_DEPTH;
-    use apcore::{Config, EnvStyle, NamespaceRegistration};
     use std::collections::HashMap;
 
-    Config::register_namespace(NamespaceRegistration {
+    use apcore_kit::config::{Config, EnvStyle, NamespaceRegistration};
+
+    let mut config = Config::new();
+    config.register_namespace_full(NamespaceRegistration {
         name: "my-plugin".into(),
         env_prefix: None,  // auto-derived as "MY_PLUGIN"
         defaults: Some(serde_json::json!({ "timeout": 5000, "retries": 3 })),
         env_style: EnvStyle::Auto,
-        max_depth: DEFAULT_MAX_DEPTH,
+        max_depth: 0,      // 0 uses the default depth (5)
         env_map: Some(HashMap::from([("REDIS_URL".into(), "cache".into())])),
         schema: None,
     })?;
@@ -137,10 +138,12 @@ There are three ways environment variables can feed into config:
 === "Rust"
 
     ```rust
-    use apcore::Config;
     use std::collections::HashMap;
 
-    Config::env_map(HashMap::from([
+    use apcore_kit::config::Config;
+
+    let mut config = Config::new();
+    config.register_env_map(HashMap::from([
         ("PORT".to_string(), "port".to_string()),
         ("DATABASE_URL".to_string(), "db_url".to_string()),
     ]))?;
@@ -179,17 +182,18 @@ Global env_map maps to the **config root level**, not inside any namespace. This
 === "Rust"
 
     ```rust
-    use apcore::config::DEFAULT_MAX_DEPTH;
-    use apcore::{Config, EnvStyle, NamespaceRegistration};
     use std::collections::HashMap;
 
-    Config::register_namespace(NamespaceRegistration {
+    use apcore_kit::config::{Config, EnvStyle, NamespaceRegistration};
+
+    let mut config = Config::new();
+    config.register_namespace_full(NamespaceRegistration {
         name: "myapp".into(),
         env_prefix: None,
         defaults: None,
         schema: None,
         env_style: EnvStyle::Auto,
-        max_depth: DEFAULT_MAX_DEPTH,
+        max_depth: 0,
         env_map: Some(HashMap::from([("REDIS_URL".into(), "cache_url".into())])),
     })?;
 
@@ -225,16 +229,16 @@ Namespace env_map maps into the specified namespace. Use for env vars with well-
 === "Rust"
 
     ```rust
-    use apcore::config::DEFAULT_MAX_DEPTH;
-    use apcore::{Config, EnvStyle, NamespaceRegistration};
+    use apcore_kit::config::{Config, EnvStyle, NamespaceRegistration};
 
-    Config::register_namespace(NamespaceRegistration {
+    let mut config = Config::new();
+    config.register_namespace_full(NamespaceRegistration {
         name: "myapp".into(),
         env_prefix: None,  // auto-derived as "MYAPP"
         defaults: None,
         schema: None,
         env_style: EnvStyle::Auto,
-        max_depth: DEFAULT_MAX_DEPTH,
+        max_depth: 0,
         env_map: None,
     })?;
 
@@ -284,18 +288,19 @@ The same bare env var name cannot appear in more than one env_map (global or nam
 === "Rust"
 
     ```rust
-    use apcore::config::DEFAULT_MAX_DEPTH;
-    use apcore::{Config, EnvStyle, NamespaceRegistration};
     use std::collections::HashMap;
 
-    Config::env_map(HashMap::from([("PORT".into(), "port".into())]))?;
-    Config::register_namespace(NamespaceRegistration {
+    use apcore_kit::config::{Config, EnvStyle, NamespaceRegistration};
+
+    let mut config = Config::new();
+    config.register_env_map(HashMap::from([("PORT".into(), "port".into())]))?;
+    config.register_namespace_full(NamespaceRegistration {
         name: "myapp".into(),
         env_prefix: None,
         defaults: None,
         schema: None,
         env_style: EnvStyle::Auto,
-        max_depth: DEFAULT_MAX_DEPTH,
+        max_depth: 0,
         env_map: Some(HashMap::from([("PORT".into(), "server_port".into())])),
     })?;
     // → Err(ConfigEnvMapConflictError) — "PORT" already mapped by "__global__"
@@ -342,10 +347,10 @@ Matches the env var suffix against the `defaults` tree structure. Flat keys matc
 === "Rust"
 
     ```rust
-    use apcore::config::DEFAULT_MAX_DEPTH;
-    use apcore::{Config, EnvStyle, NamespaceRegistration};
+    use apcore_kit::config::{Config, EnvStyle, NamespaceRegistration};
 
-    Config::register_namespace(NamespaceRegistration {
+    let mut config = Config::new();
+    config.register_namespace_full(NamespaceRegistration {
         name: "myapp".into(),
         env_prefix: None,
         defaults: Some(serde_json::json!({
@@ -354,7 +359,7 @@ Matches the env var suffix against the `defaults` tree structure. Flat keys matc
         })),
         schema: None,
         env_style: EnvStyle::Auto,
-        max_depth: DEFAULT_MAX_DEPTH,
+        max_depth: 0,
         env_map: None,
     })?;
 
@@ -466,18 +471,20 @@ env_map / env_prefix overrides  >  YAML file  >  namespace defaults
 === "Rust"
 
     ```rust
-    use apcore::Config;
     use std::path::Path;
 
-    let config = Config::load(Path::new("apcore.yaml"))?;
+    use apcore_kit::config::Config;
 
-    let plugin_cfg = config.namespace("my-plugin");
-    let timeout: u64 = config.get_typed("my-plugin.timeout")?;
-    let port = config.get("port"); // from global env_map
+    let config = Config::load_from_path(Some(Path::new("apcore.yaml")), None)?;
+
+    let timeout = config.get("my-plugin.timeout"); // from namespace defaults/env
+    let port = config.get("port");                  // from global env_map
 
     #[derive(serde::Deserialize)]
     struct PluginConfig { timeout: u64, retries: u32 }
-    let typed: PluginConfig = config.bind("my-plugin")?;
+    let typed: PluginConfig = serde_json::from_value(
+        config.get("my-plugin").cloned().unwrap_or_default(),
+    )?;
     ```
 
 ## Mounting External Sources (§9.7)
@@ -504,16 +511,9 @@ Attach data from a file or in-memory dict to a namespace. Mounted data is merged
     config.mount('my-plugin', { fromFile: './my-plugin.yaml' });
     ```
 
-=== "Rust"
-
-    ```rust
-    use apcore::{Config, MountSource};
-    use std::path::Path;
-
-    let mut config = Config::load(Path::new("apcore.yaml"))?;
-    config.mount("my-plugin", MountSource::Dict(serde_json::json!({ "timeout": 10000 })))?;
-    config.mount("my-plugin", MountSource::File("./my-plugin.yaml".into()))?;
-    ```
+Rust's `apcore-kit` `Config` reads a single document and does not expose a
+mount API; express mounted values as namespace defaults through
+`register_namespace_full` or merge them in the host before construction.
 
 **Error:** `CONFIG_MOUNT_ERROR` if namespace is `_config`, source file is missing, or file is not a valid YAML mapping.
 
@@ -525,7 +525,7 @@ Deserialize a namespace subtree into a typed value:
 |----------|-----|
 | Python | `config.bind(namespace, dataclass_type)` → instance |
 | TypeScript | `config.bind<T>(namespace, ClassName)` → `T` |
-| Rust | `config.bind::<T>(namespace)` → `Result<T, ...>` |
+| Rust | `serde_json::from_value(config.get(namespace).cloned().unwrap_or_default())` |
 
 **Error:** `CONFIG_BIND_ERROR` if instantiation fails.
 
@@ -554,11 +554,12 @@ Re-read the source YAML, re-detect mode, re-apply namespace defaults, env overri
 === "Rust"
 
     ```rust
-    use apcore::Config;
     use std::path::Path;
 
-    let mut config = Config::load(Path::new("apcore.yaml"))?;
-    config.reload()?; // `reload_from_disk()` is an alias
+    use apcore_kit::config::Config;
+
+    // Re-read the source document to pick up changed YAML and environment values.
+    let refreshed = Config::load_from_path(Some(Path::new("apcore.yaml")), None)?;
     ```
 
 `reload()` fails with `CONFIG_NOT_FOUND` when the file has disappeared and `CONFIG_INVALID` when it no longer parses or validates; a `Config` that was not loaded from a file cannot be reloaded.
@@ -569,7 +570,7 @@ apcore pre-registers two namespaces at startup:
 
 | Namespace | Env prefix | Description |
 |-----------|-----------|-------------|
-| `observability` | `APCORE_OBSERVABILITY` | Tracing, metrics, logging, error history, platform notify config |
+| `observability` | `APCORE_OBSERVABILITY` | Host observability configuration (Kit `ops`) |
 | `sys_modules` | `APCORE_SYS` | System modules enable/disable and threshold config |
 
 ## Config Discovery (§9.14)
@@ -616,11 +617,12 @@ The discovery entry point differs by SDK: Python exposes the search as the modul
 
     ```rust
     use std::path::Path;
-    use apcore::Config;
 
-    Config::load(Path::new("my-custom-config.yaml"))?;          // explicit path
-    std::env::set_var("APCORE_CONFIG_FILE", "custom.yaml");     // via env var
-    Config::discover()?;                                          // auto-discovery
+    use apcore_kit::config::Config;
+
+    Config::load_from_path(Some(Path::new("my-custom-config.yaml")), None)?; // explicit path
+    std::env::set_var("APCORE_CONFIG_FILE", "custom.yaml");                   // via env var
+    Config::discover()?;                                                       // auto-discovery
     ```
 
 ### Project Root and Relative Paths
@@ -839,10 +841,11 @@ An SDK **MUST NOT** return a boolean or a "list of problems" in place of raising
 === "Rust"
 
     ```rust
-    use apcore::Config;
+    use apcore_kit::config::Config;
 
-    let namespaces = Config::registered_namespaces();
-    // Vec<NamespaceInfo> with name, env_prefix, has_schema fields
+    let config = Config::new();
+    let namespaces = config.registered_namespaces();
+    // Vec<&str> of registered namespace names
     ```
 
 ## Quick Reference
@@ -873,19 +876,20 @@ An SDK **MUST NOT** return a boolean or a "list of problems" in place of raising
 
     ```rust
     use std::path::Path;
-    use apcore::config::DEFAULT_MAX_DEPTH;
-    use apcore::{Config, EnvStyle, NamespaceRegistration};
 
-    Config::register_namespace(NamespaceRegistration {
+    use apcore_kit::config::{Config, EnvStyle, NamespaceRegistration};
+
+    let mut config = Config::new();
+    config.register_namespace_full(NamespaceRegistration {
         name: "myapp".into(),
         env_prefix: None,
         defaults: None,
         schema: None,
         env_style: EnvStyle::Auto,
-        max_depth: DEFAULT_MAX_DEPTH,
+        max_depth: 0,
         env_map: None,
     })?;
-    let cfg = Config::load(Path::new("apcore.yaml"))?;
+    let cfg = config.load(Some(Path::new("apcore.yaml")), None)?;
     let _debug = cfg.get("myapp.debug");  // reads from MYAPP_DEBUG env var or YAML
     ```
 
@@ -927,21 +931,22 @@ An SDK **MUST NOT** return a boolean or a "list of problems" in place of raising
     ```rust
     use std::collections::HashMap;
     use std::path::Path;
-    use apcore::config::DEFAULT_MAX_DEPTH;
-    use apcore::{Config, EnvStyle, NamespaceRegistration};
 
-    Config::env_map(HashMap::from([("PORT".into(), "port".into())]))?;
-    Config::register_namespace(NamespaceRegistration {
+    use apcore_kit::config::{Config, EnvStyle, NamespaceRegistration};
+
+    let mut config = Config::new();
+    config.register_env_map(HashMap::from([("PORT".into(), "port".into())]))?;
+    config.register_namespace_full(NamespaceRegistration {
         name: "myapp".into(),
         env_prefix: None,
         defaults: None,
         schema: None,
         env_style: EnvStyle::Auto,
-        max_depth: DEFAULT_MAX_DEPTH,
+        max_depth: 0,
         env_map: Some(HashMap::from([("REDIS_URL".into(), "cache_url".into())])),
     })?;
 
-    let cfg = Config::load(Path::new("apcore.yaml"))?;
+    let cfg = config.load(Some(Path::new("apcore.yaml")), None)?;
     cfg.get("port");              // from PORT env var (top-level)
     cfg.get("myapp.cache_url");   // from REDIS_URL env var (namespace)
     cfg.get("myapp.debug");       // from MYAPP_DEBUG env var (prefix)
@@ -1008,14 +1013,15 @@ An SDK **MUST NOT** return a boolean or a "list of problems" in place of raising
     ```rust
     use std::collections::HashMap;
     use std::path::Path;
-    use apcore::config::DEFAULT_MAX_DEPTH;
-    use apcore::{Config, EnvStyle, NamespaceRegistration};
 
-    Config::env_map(HashMap::from([
+    use apcore_kit::config::{Config, EnvStyle, NamespaceRegistration};
+
+    let mut config = Config::new();
+    config.register_env_map(HashMap::from([
         ("PORT".into(), "port".into()),
         ("DATABASE_URL".into(), "db_url".into()),
     ]))?;
-    Config::register_namespace(NamespaceRegistration {
+    config.register_namespace_full(NamespaceRegistration {
         name: "myapp".into(),
         env_prefix: None,
         defaults: Some(serde_json::json!({
@@ -1024,7 +1030,7 @@ An SDK **MUST NOT** return a boolean or a "list of problems" in place of raising
         })),
         schema: None,
         env_style: EnvStyle::Auto,
-        max_depth: DEFAULT_MAX_DEPTH,
+        max_depth: 0,
         env_map: Some(HashMap::from([("REDIS_URL".into(), "cache_url".into())])),
     })?;
 

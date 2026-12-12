@@ -144,7 +144,7 @@ Tracing and logging are described in [Observability](./observability.md), metric
 
 ### TracingMiddleware from Configuration
 
-When the loaded Config sets `observability.tracing.enabled: true`, the client installs one `TracingMiddleware` ([Observability § Tracing from configuration](./observability.md#tracing-from-configuration)) built from `observability.tracing.strategy`, `sampling_rate`, `exporter` (`stdout` default, `otlp`) and `otlp_endpoint` ([§10.1.1](../spec/protocol-spec.md#1011-tracing-from-configuration-observabilitytracing)). Nothing is installed for a caller-supplied Executor, and configuration never adds a second tracing middleware.
+In `0.34.x`, the loaded Config could install one `TracingMiddleware` from `observability.tracing.*`. In `0.35.0`, self-built tracing is retired: hosts attach a standard OpenTelemetry integration or an `AuditSink`. See [Observability](./observability.md).
 
 ```yaml
 observability:
@@ -225,7 +225,8 @@ observability:
     ```
 === "TypeScript"
     ```typescript
-    import { APCore, CircuitBreakerMiddleware } from "apcore-js";
+    import { APCore } from "apcore-js";
+    import { CircuitBreakerMiddleware } from "apcore-kit/runtime";
 
     const client = new APCore();
     client.use(new CircuitBreakerMiddleware({
@@ -603,10 +604,7 @@ A timing `StepMiddleware`:
     ```
 === "Rust"
     ```rust
-    use apcore::{
-        build_standard_strategy, Config, Executor, ModuleError, PipelineState, Registry,
-        StepMiddleware,
-    };
+    use apcore::{build_standard_strategy, ModuleError, PipelineState, StepMiddleware};
     use async_trait::async_trait;
     use serde_json::Value;
     use std::collections::HashMap;
@@ -651,10 +649,9 @@ A timing `StepMiddleware`:
     }
 
     fn main() {
-        // Populate the strategy BEFORE constructing the executor.
+        // Populate the strategy before running it through PipelineEngine.
         let mut strategy = build_standard_strategy();
         strategy.add_step_middleware(Arc::new(TimingStepMiddleware::default()));
-        let _executor = Executor::with_strategy(Registry::new(), Config::from_defaults(), strategy);
     }
     ```
 

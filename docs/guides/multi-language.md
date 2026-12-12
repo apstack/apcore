@@ -208,7 +208,9 @@ All three SDKs read schema files at runtime with `SchemaLoader` — there is no 
 === "TypeScript"
 
     ```typescript
-    import { APCore, Config, FunctionModule, SchemaLoader } from 'apcore-js/full';
+    import { APCore, FunctionModule } from 'apcore-js';
+    import { Config } from 'apcore-kit/config';
+    import { SchemaLoader } from 'apcore-kit/toolkit';
 
     const loader = new SchemaLoader(Config.fromDefaults());
     const schemaDef = loader.load('executor.email.send_email');

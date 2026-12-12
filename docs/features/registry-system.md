@@ -41,7 +41,7 @@ The Registry is where modules live. It discovers modules from extension director
 7. **Conflict check** — check for conflicts with already-registered modules. A clashing module is skipped with a warning. Python and TypeScript also check for duplicate IDs among candidates before dependency ordering. The first valid candidate in scan order keeps its own entry point and companion metadata. TypeScript checks for conflicts with existing registrations at the same stage.
 8. **Register** — check that required dependencies finished loading and satisfy their version constraints. Run `on_load`, publish the module, and emit the `register` event. A failed required dependency skips the dependent. A failed optional dependency produces a warning and loading continues.
 
-Discovery loads no schema files and resolves no package-level plugins — modules come only from the extension roots (and from a custom discoverer, see [Extension System](./extension-system.md#custom-discoverer)).
+Discovery loads no schema files and resolves no package-level plugins — Core registers modules explicitly. Filesystem discovery and custom scanners live in [Kit Toolkit](https://apcore-kit.apstack.org/spec/toolkit-discovery/); `ExtensionManager` is retired (see [Extension System](./extension-system.md)).
 
 | SDK | Entry point | Returns |
 |---|---|---|
@@ -299,7 +299,7 @@ The scanner locates `<stem>_meta.yaml` beside the module's canonical file, using
     use std::sync::Arc;
 
     use apcore::registry::Registry;
-    use apcore::{Config, Context, Executor, Module, ModuleError};
+    use apcore::{Context, Executor, Module, ModuleError};
     use async_trait::async_trait;
     use serde_json::{json, Value};
 
@@ -338,7 +338,7 @@ The scanner locates `<stem>_meta.yaml` beside the module's canonical file, using
         let descriptor = registry.get_definition("math.add")?;   // Option<ModuleDescriptor>
         registry.off(handle);
 
-        let executor = Executor::from_registry(Arc::new(registry), Config::from_defaults());
+        let executor = Executor::new_default(Arc::new(registry));
         let out = executor.call("math.add", json!({ "a": 1, "b": 2 }), None, None).await?;
         println!("{out} {module_ids:?} {filtered:?} {found} {}", descriptor.is_some());
         Ok(())

@@ -124,10 +124,12 @@ Full key reference: [PROTOCOL_SPEC §10.1.1](../spec/protocol-spec.md#1011-traci
 === "TypeScript"
     ```typescript
     import { Type } from '@sinclair/typebox';
-    import { APCore, Config, ContextLogger, ObsLoggingMiddleware, RedactionConfig } from 'apcore-js/full';
+    import { APCore } from 'apcore-js';
+    import { Config } from 'apcore-kit/config';
+    import { ContextLogger, ObsLoggingMiddleware, RedactionConfig } from 'apcore-kit/ops';
 
     const config = Config.load('apcore.yaml');
-    const client = new APCore({ config }); // installs TracingMiddleware from observability.tracing.*
+    const client = new APCore();
     client.use(
       new ObsLoggingMiddleware({
         logger: new ContextLogger({ name: 'user-service' }),
@@ -158,10 +160,9 @@ Full key reference: [PROTOCOL_SPEC §10.1.1](../spec/protocol-spec.md#1011-traci
 
 === "Rust"
     ```rust
+    use apcore::{APCore, Context, ModuleError};
     use apcore_kit::config::{compile_redaction_config, Config};
-    use apcore::{
-        APCore, Context, ContextLogger, ModuleError, ObsLoggingMiddleware,
-    };
+    use apcore_kit::ops::{ContextLogger, ObsLoggingMiddleware};
     use serde_json::{json, Value};
     use std::{path::Path, sync::Arc};
 
@@ -180,7 +181,7 @@ Full key reference: [PROTOCOL_SPEC §10.1.1](../spec/protocol-spec.md#1011-traci
         );
         let mut client = APCore::with_executor(executor);
         client.use_middleware(Box::new(
-            ObsLoggingMiddleware::new(ContextLogger::new("user-service"))
+            ObsLoggingMiddleware::new(ContextLogger::named("user-service"))
                 .with_redaction_config(rules),
         ))?;
 
@@ -263,7 +264,7 @@ from typing import Annotated
 from pydantic import Field
 
 from apcore import APCore
-from apcore.observability import ContextLogger, ObsLoggingMiddleware
+from apcore_kit.ops import ContextLogger, ObsLoggingMiddleware
 
 Secret = Annotated[str, Field(json_schema_extra={"x-sensitive": True})]
 

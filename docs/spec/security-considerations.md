@@ -329,15 +329,15 @@ evidence — the per-SDK run is.
 
 | Invariant | Fixture(s) |
 |---|---|
-| Unauthorized callers learn no schema, preview, disabled or approval detail before admission | [`capability_discovery.json`](../../conformance/fixtures/capability_discovery.json), [`core_profile_governance.json`](../../conformance/fixtures/core_profile_governance.json) |
-| Two-phase authorization and conditional/pre-validation ordering | [`core_profile_governance.json`](../../conformance/fixtures/core_profile_governance.json), [`governance_state.json`](../../conformance/fixtures/governance_state.json) |
-| Approval binding to the final snapshot, single-use credential, replay rejection | [`approval_gate.json`](../../conformance/fixtures/approval_gate.json), [`final_snapshot_approval_binding.json`](../../conformance/fixtures/final_snapshot_approval_binding.json), [`approval_request_fields.json`](../../conformance/fixtures/approval_request_fields.json) |
-| Audit pre-dispatch failure aborts before execution; post-dispatch failure suppresses retry | [`audit_side_effect_semantics.json`](../../conformance/fixtures/audit_side_effect_semantics.json) |
-| Generation/lease pinning, replace/drain and active-stream safety | [`registry_generation_replace.json`](../../conformance/fixtures/registry_generation_replace.json), [`stream_completion.json`](../../conformance/fixtures/stream_completion.json) |
-| `x-sensitive` and configured redaction before audit/log capture | [`schema_redaction.json`](../../conformance/fixtures/schema_redaction.json) |
-| W3C trace ID validation and child propagation | [`trace_context.json`](../../conformance/fixtures/trace_context.json), [`context_trace_parent.json`](../../conformance/fixtures/context_trace_parent.json) |
-| Context isolation / no implicit parent-key inheritance | [`context_serialization.json`](../../conformance/fixtures/context_serialization.json) |
-| Gate wiring and configured-vs-enforced posture | [`governance_state.json`](../../conformance/fixtures/governance_state.json) |
+| Unauthorized callers learn no schema, preview, disabled or approval detail before admission | [`capability_discovery.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/capability_discovery.json), [`core_profile_governance.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/core_profile_governance.json) |
+| Two-phase authorization and conditional/pre-validation ordering | [`core_profile_governance.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/core_profile_governance.json), [`governance_state.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/governance_state.json) |
+| Approval binding to the final snapshot, single-use credential, replay rejection | [`approval_gate.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/approval_gate.json), [`final_snapshot_approval_binding.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/final_snapshot_approval_binding.json), [`approval_request_fields.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/approval_request_fields.json) |
+| Audit pre-dispatch failure aborts before execution; post-dispatch failure suppresses retry | [`audit_side_effect_semantics.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/audit_side_effect_semantics.json) |
+| Generation/lease pinning, replace/drain and active-stream safety | [`registry_generation_replace.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/registry_generation_replace.json), [`stream_completion.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/stream_completion.json) |
+| `x-sensitive` and configured redaction before audit/log capture | [`schema_redaction.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_redaction.json) |
+| W3C trace ID validation and child propagation | [`trace_context.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/trace_context.json), [`context_trace_parent.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/context_trace_parent.json) |
+| Context isolation / no implicit parent-key inheritance | [`context_serialization.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/context_serialization.json) |
+| Gate wiring and configured-vs-enforced posture | [`governance_state.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/governance_state.json) |
 
 This map is intentionally a subset: it names the fixtures that decide the
 highest-severity invariants. It does not replace the full fixture inventory in

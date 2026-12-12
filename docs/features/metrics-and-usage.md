@@ -1,5 +1,5 @@
 ---
-description: "MetricsCollector and MetricsMiddleware, Prometheus export, per-module usage tracking and push export, threshold alerts, and pluggable storage backends."
+description: "MetricsCollector and MetricsMiddleware, Prometheus export, per-module usage tracking and push export, and threshold alerts."
 ---
 
 # Metrics and Usage
@@ -34,9 +34,9 @@ The collector holds counters and histograms keyed by metric name and label set, 
 | `reset()` | `reset()` | Clear all state |
 | `export_prometheus()` / `exportPrometheus()` | `export_prometheus()` | Prometheus text exposition with `# HELP` / `# TYPE` lines, `_bucket`, `_sum`, `_count` |
 
-Construction: Python `MetricsCollector(buckets=None, store=None, storage=None)`; TypeScript `new MetricsCollector({ buckets, store, storage })` or `new MetricsCollector([...buckets])`; Rust `MetricsCollector::new()` or `MetricsCollector::with_storage_backend(backend)`. The default histogram buckets (seconds) are `0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60`; custom buckets are Python and TypeScript only. A Rust `MetricsCollector` is a cheap handle over shared state, so clones feed the same counters.
+Construction: Python `MetricsCollector(buckets=None)`; TypeScript `new MetricsCollector({ buckets })` or `new MetricsCollector([...buckets])`; Rust `MetricsCollector::new()`. The default histogram buckets (seconds) are `0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60`; custom buckets are Python and TypeScript only. A Rust `MetricsCollector` is a cheap handle over shared state, so clones feed the same counters.
 
-**p99 from a histogram.** The health modules and `PlatformNotifyMiddleware` estimate p99 latency from the duration histogram by nearest rank over the bucket ladder. When every observation lies beyond the largest finite bucket, the estimate is that largest finite bound, never `0` (D-106) — a zero would report the slowest modules as the fastest and silence latency alerts for exactly those modules.
+**p99 from a histogram.** The health modules and `ThresholdAlertMiddleware` estimate p99 latency from the duration histogram by nearest rank over the bucket ladder. When every observation lies beyond the largest finite bucket, the estimate is that largest finite bound, never `0` (D-106) — a zero would report the slowest modules as the fastest and silence latency alerts for exactly those modules.
 
 ### MetricsMiddleware
 
@@ -57,7 +57,8 @@ counter for `rate()` or `increase()`.
 
 === "Python"
     ```python
-    from apcore.observability import MetricsCollector, UsageCollector, render_prometheus_metrics
+    from apcore.perception import UsageCollector
+    from apcore_kit.ops import MetricsCollector, render_prometheus_metrics
 
     metrics = MetricsCollector()
     usage = UsageCollector()
@@ -66,7 +67,8 @@ counter for `rate()` or `increase()`.
 
 === "TypeScript"
     ```typescript
-    import { MetricsCollector, UsageCollector, renderPrometheusMetrics } from "apcore-kit/ops";
+    import { MetricsCollector, renderPrometheusMetrics } from "apcore-kit/ops";
+    import { UsageCollector } from "apcore-js/perception";
 
     const metrics = new MetricsCollector();
     const usage = new UsageCollector();
@@ -75,7 +77,8 @@ counter for `rate()` or `increase()`.
 
 === "Rust"
     ```rust
-    use apcore::{render_prometheus_metrics, MetricsCollector, UsageCollector};
+    use apcore::perception::UsageCollector;
+    use apcore_kit::ops::{render_prometheus_metrics, MetricsCollector};
 
     fn main() {
         let metrics = MetricsCollector::new();
@@ -99,7 +102,7 @@ annotations:
 
 | Operation | Python | TypeScript | Rust |
 |---|---|---|---|
-| Construct | `UsageCollector(retention_hours=168, max_records_per_bucket=10000, storage=None)` | `new UsageCollector({ retentionHours, maxRecordsPerBucket, storage })` | `UsageCollector::new()` / `with_storage_backend(backend)`; 168 hourly buckets retained |
+| Construct | `UsageCollector(retention_hours=168, max_records_per_bucket=10000)` | `new UsageCollector({ retentionHours, maxRecordsPerBucket })` | `UsageCollector::new()`; 168 hourly buckets retained |
 | Record | `record(module_id, caller_id, latency_ms, success, timestamp=None)` | `record(moduleId, callerId, latencyMs, success, timestamp?)` | `record(module_id, caller_id: Option<&str>, latency_ms, success)`; `record_at(…, when)` |
 | All modules | `get_summary(period="24h")` → `list[ModuleUsageSummary]` | `getSummary(period)` | `get_summary_for_period(Option<Duration>)` → `Vec<UsageStats>` |
 | One module | `get_module(module_id, period="24h")` → `ModuleUsageDetail` | `getModule(moduleId, period)` | `get_module_summary_for_period(module_id, Option<Duration>)` |
@@ -135,7 +138,8 @@ A Prometheus listener answers scrape requests. `PeriodicUsageExporter` polls a `
     import asyncio
     from typing import Any
 
-    from apcore.observability import PeriodicUsageExporter, UsageCollector
+    from apcore.perception import UsageCollector
+    from apcore_kit.ops import PeriodicUsageExporter
 
 
     class PrintUsageExporter:
@@ -160,8 +164,8 @@ A Prometheus listener answers scrape requests. `PeriodicUsageExporter` polls a `
 
 === "TypeScript"
     ```typescript
-    import { PeriodicUsageExporter, UsageCollector } from "apcore-js/full";
-    import type { UsageExporter } from "apcore-js/full";
+    import { PeriodicUsageExporter, type UsageExporter } from "apcore-kit/ops";
+    import { UsageCollector } from "apcore-js/perception";
 
     class PrintUsageExporter implements UsageExporter {
       async export(summary: Record<string, unknown>): Promise<void> {
@@ -187,7 +191,8 @@ A Prometheus listener answers scrape requests. `PeriodicUsageExporter` polls a `
     use std::time::Duration;
 
     use apcore::errors::ModuleError;
-    use apcore::observability::{PeriodicUsageExporter, UsageCollector, UsageExporter};
+    use apcore::perception::UsageCollector;
+    use apcore_kit::ops::{PeriodicUsageExporter, UsageExporter};
     use async_trait::async_trait;
     use serde_json::Value;
 
@@ -223,7 +228,7 @@ A Prometheus listener answers scrape requests. `PeriodicUsageExporter` polls a `
 
 ## Threshold alerts
 
-`PlatformNotifyMiddleware` watches a `MetricsCollector` and emits [events](./event-system.md) when a module crosses a threshold. System modules install it when `sys_modules.events.enabled` is true, with thresholds from `sys_modules.events.thresholds.error_rate` (default `0.1`) and `sys_modules.events.thresholds.latency_p99_ms` (default `5000`).
+`ThresholdAlertMiddleware` watches a `MetricsCollector` and emits [events](./event-system.md) when a module crosses a threshold. System modules install it when `sys_modules.events.enabled` is true, with thresholds from `sys_modules.events.thresholds.error_rate` (default `0.1`) and `sys_modules.events.thresholds.latency_p99_ms` (default `5000`).
 
 | Event | Emitted when |
 |---|---|
@@ -233,179 +238,17 @@ A Prometheus listener answers scrape requests. `PeriodicUsageExporter` polls a `
 
 An alert fires once per module and does not fire again until the module has recovered, so a module hovering at the threshold does not produce an alert storm. The error rate and p99 come from the `MetricsCollector`, so `MetricsMiddleware` must be installed for alerts to fire.
 
-## Pluggable storage backends
+## Storage
 
-`MetricsCollector`, `UsageCollector` and `ErrorHistory` persist their records through a small key/value interface, `StorageBackend`, so the same collectors can run against the bundled in-process store in tests and an external store in production.
-
-| Method | Behaviour |
-|---|---|
-| `save(namespace, key, value)` | Create or overwrite a record |
-| `get(namespace, key)` | The record, or `None` / `null` |
-| `list(namespace, prefix)` | `(key, value)` pairs whose key starts with `prefix` (all when empty) |
-| `delete(namespace, key)` | Remove a record; deleting an absent key is a no-op |
-
-- `value` is always a **JSON object** (Python `dict`, TypeScript `Record<string, unknown>`, Rust `serde_json::Value` holding an object). A backend that stores bytes or strings serializes on `save` and parses on `get` / `list`, because the collectors index into what they read back.
-- Namespaces isolate records: each collector writes under its own — `metrics`, `usage`, `error_history` (D-113).
-- `InMemoryStorageBackend` is the default and is thread-safe. The usage and error-history collectors create a fresh backend when the caller does not supply one.
-- The default usage backend retains the calls admitted to the live per-module buckets and removes calls when collection evicts their records or buckets. Python and TypeScript check elapsed retention as the collector records a call for that module. Rust retains its most recent buckets by their recorded hour. These collectors apply retention during collection without an idle sweeper.
-- The default error-history backend retains one current record per live fingerprint within the per-module and total limits. Collector clear or reset operations remove the corresponding default backing records when those operations are available.
-- An explicitly supplied storage backend receives records through its existing write path and controls its own retention. This includes an application-created `InMemoryStorageBackend`.
-- The backend is fixed at construction.
-- apcore ships no Redis, Postgres or S3 backend; implement the interface over your client library. Python's protocol is synchronous; TypeScript methods may return values or promises; Rust's trait is `async` and requires `Send + Sync + Debug`.
-
-`MetricsCollector` and `ErrorHistory` additionally accept an `ObservabilityStore` with `record_error`, `get_errors`, `record_metric`, `get_metrics`, `flush`, and `clear`. An explicit metrics sink receives each counter increment or histogram observation with its timestamp and labels. If the sink fails, the collector retains the local aggregate and logs a warning. The in-memory store created by `ErrorHistory` retains the latest entry for each live fingerprint. An explicitly supplied error sink receives error notifications and controls its own retention. Use `StorageBackend` for persistence and `ObservabilityStore` for record-oriented notifications.
-
-=== "Python"
-    ```python
-    import json
-    from typing import Any
-
-    from apcore.observability import (
-        ErrorHistory,
-        InMemoryStorageBackend,
-        MetricsCollector,
-        UsageCollector,
-    )
-
-    # One backend shared by all three collectors; namespaces keep them apart.
-    backend = InMemoryStorageBackend()
-    history = ErrorHistory(storage=backend)
-    usage = UsageCollector(storage=backend)
-    metrics = MetricsCollector(storage=backend)
-
-
-    class RedisStorageBackend:
-        """Not bundled: an example over a redis-py client."""
-
-        def __init__(self, client: Any) -> None:
-            self._client = client
-
-        def save(self, namespace: str, key: str, value: dict) -> None:
-            self._client.hset(namespace, key, json.dumps(value))
-
-        def get(self, namespace: str, key: str) -> dict | None:
-            raw = self._client.hget(namespace, key)
-            return None if raw is None else json.loads(raw)
-
-        def list(self, namespace: str, prefix: str = "") -> list[tuple[str, dict]]:
-            out = []
-            for k, v in self._client.hgetall(namespace).items():
-                key = k.decode() if isinstance(k, bytes) else k
-                if key.startswith(prefix):
-                    out.append((key, json.loads(v)))
-            return out
-
-        def delete(self, namespace: str, key: str) -> None:
-            self._client.hdel(namespace, key)
-    ```
-
-=== "TypeScript"
-    ```typescript
-    import { ErrorHistory, InMemoryStorageBackend, MetricsCollector, UsageCollector } from "apcore-js/full";
-    import type { StorageBackend } from "apcore-js/full";
-
-    // One backend shared by all three collectors; namespaces keep them apart.
-    const backend = new InMemoryStorageBackend();
-    const history = new ErrorHistory({ storage: backend });
-    const usage = new UsageCollector({ storage: backend });
-    const metrics = new MetricsCollector({ storage: backend });
-
-    // Not bundled: an example over any client with hset/hget/hgetall/hdel.
-    interface HashClient {
-      hset(ns: string, key: string, value: string): Promise<unknown>;
-      hget(ns: string, key: string): Promise<string | null>;
-      hgetall(ns: string): Promise<Record<string, string>>;
-      hdel(ns: string, key: string): Promise<unknown>;
-    }
-
-    class RedisStorageBackend implements StorageBackend {
-      constructor(private readonly client: HashClient) {}
-
-      async save(namespace: string, key: string, value: Record<string, unknown>): Promise<void> {
-        await this.client.hset(namespace, key, JSON.stringify(value));
-      }
-
-      async get(namespace: string, key: string): Promise<Record<string, unknown> | null> {
-        const raw = await this.client.hget(namespace, key);
-        return raw === null ? null : (JSON.parse(raw) as Record<string, unknown>);
-      }
-
-      async list(namespace: string, prefix = ""): Promise<Array<[string, Record<string, unknown>]>> {
-        const all = await this.client.hgetall(namespace);
-        return Object.entries(all)
-          .filter(([k]) => k.startsWith(prefix))
-          .map(([k, v]): [string, Record<string, unknown>] => [k, JSON.parse(v) as Record<string, unknown>]);
-      }
-
-      async delete(namespace: string, key: string): Promise<void> {
-        await this.client.hdel(namespace, key);
-      }
-    }
-    ```
-
-=== "Rust"
-    ```rust
-    use std::collections::HashMap;
-    use std::sync::Arc;
-
-    use apcore::observability::{
-        ErrorHistory, InMemoryStorageBackend, MetricsCollector, StorageBackend, StorageError,
-        UsageCollector,
-    };
-    use async_trait::async_trait;
-    use serde_json::Value;
-    use tokio::sync::Mutex;
-
-    /// Not bundled: a sketch of a custom backend. A real one would wrap a
-    /// Redis or SQL client and encode `value` to a string at this boundary.
-    #[derive(Debug, Default)]
-    struct MapStorageBackend {
-        rows: Mutex<HashMap<(String, String), Value>>,
-    }
-
-    #[async_trait]
-    impl StorageBackend for MapStorageBackend {
-        async fn save(&self, namespace: &str, key: &str, value: Value) -> Result<(), StorageError> {
-            self.rows.lock().await.insert((namespace.into(), key.into()), value);
-            Ok(())
-        }
-
-        async fn get(&self, namespace: &str, key: &str) -> Result<Option<Value>, StorageError> {
-            Ok(self.rows.lock().await.get(&(namespace.into(), key.into())).cloned())
-        }
-
-        async fn list(&self, namespace: &str, prefix: &str) -> Result<Vec<(String, Value)>, StorageError> {
-            Ok(self
-                .rows
-                .lock()
-                .await
-                .iter()
-                .filter(|((ns, k), _)| ns == namespace && k.starts_with(prefix))
-                .map(|((_, k), v)| (k.clone(), v.clone()))
-                .collect())
-        }
-
-        async fn delete(&self, namespace: &str, key: &str) -> Result<(), StorageError> {
-            self.rows.lock().await.remove(&(namespace.into(), key.into()));
-            Ok(())
-        }
-    }
-
-    fn main() {
-        // One backend shared by all three collectors; namespaces keep them apart.
-        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryStorageBackend::new());
-        let history = ErrorHistory::with_storage_backend(50, 1000, Some(backend.clone()));
-        let usage = UsageCollector::with_storage_backend(Some(backend.clone()));
-        let metrics = MetricsCollector::with_storage_backend(Some(backend));
-
-        let custom: Arc<dyn StorageBackend> = Arc::new(MapStorageBackend::default());
-        let custom_history = ErrorHistory::with_storage_backend(50, 1000, Some(custom));
-    }
-    ```
+Core `MetricsCollector` storage backends and `StorageBackend` were retired in
+`0.35.0`. `UsageCollector` and `ErrorHistory` keep bounded in-memory records
+under `apcore/perception`; `MetricsCollector`, the Prometheus renderer, and
+usage exporters live in **`apcore-kit/ops`** and own any persistence a host
+needs. See the [Kit Observability Specification](https://apcore-kit.apstack.org/spec/observability/).
 
 ## See also
 
 - [Observability](./observability.md) — tracing, logging and the config-key table
-- [Error History](./error-history.md) — the third collector that uses `StorageBackend`
+- [Error History](./error-history.md) — the Core `perception` error collector
 - [System Modules](./system-modules.md) — `system.health.*` and `system.usage.*`
 - [Event System](./event-system.md) — subscribing to `apcore.health.*` events
