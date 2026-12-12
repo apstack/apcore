@@ -24,6 +24,7 @@ description: "Index of the apcore specification set for SDK implementers: normat
 | [Type Mapping](./type-mapping.md) | Normative | JSON Schema types mapped to Python, TypeScript and Rust native types. |
 | [API Surface Conventions](./api-surface-conventions.md) | Normative | When a symbol is public API, and how each SDK names and scopes what it exports. |
 | [API Stability & Compatibility](./api-stability.md) | Normative | Stable/Experimental/Internal tiers, audience contracts, SemVer, deprecation window and 1.0 behavior-freeze criteria. |
+| [Legacy Compatibility Exit](./legacy-compatibility-exit.md) | Normative | Release-candidate bridge scope, host evidence, removal decision for `0.35.0`, and the settings that remain after the bridge. |
 
 ## Reference
 

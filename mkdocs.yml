@@ -164,6 +164,7 @@ nav:
           - Type Mapping: spec/type-mapping.md
           - API Surface & Naming: spec/api-surface-conventions.md
           - API Stability & Compatibility: spec/api-stability.md
+          - Legacy Compatibility Exit: spec/legacy-compatibility-exit.md
       - Reference:
           - Project Scope: SCOPE.md
           - Algorithm Reference: spec/algorithms.md
