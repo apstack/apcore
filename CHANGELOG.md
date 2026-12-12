@@ -27,7 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   preserving forwarding links to the Kit ACL rule engine specification.
 - Keep the structural `AclProvider` bridge and `Executor.set_acl` /
   `setAcl` / `set_acl_provider` during the `0.35.0-rc.*` compatibility window;
-  Kit surfaces now consume the Core `Authorizer` instead.
+  Kit surfaces now consume the Core `Authorizer` instead. The bridge is removed
+  in `0.35.0` final.
+- Extend the legacy `ApprovalHandler` bridge through `0.35.0` under a dated
+  exception; removal target is `0.36.0`. CallPact and FlowVane no longer call
+  `set_acl`, and all three SDKs provide the governed store-backed approval
+  path.
 - Make Core schema export JSON-only. `export_schema` / `exportSchema` reject
   non-JSON formats so Core carries no PyYAML/js-yaml dependency; hosts that need
   YAML serialize the JSON envelope in Kit or their own layer.
