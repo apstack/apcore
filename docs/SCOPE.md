@@ -164,7 +164,7 @@ See [0.35 Core Contracts §7](spec/0.35-core-contracts.md#7-experimental-appendi
 
 | Won't Do in `apcore` | Reason | Owned By |
 |---|---|---|
-| **Workflow Engine / Orchestration** | Application-layer orchestration, not capability kernel | Upstream workflow/task orchestrator hosts |
+| **Workflow Engine / Orchestration** | Application-layer orchestration, not capability governance | Upstream workflow/task orchestrator hosts |
 | **MCP / A2A / CLI Surface Adapters** | Transport and operator surfaces, not core standard | [apcore-kit](https://github.com/apstack/apcore-kit) |
 | **YAML Config Bus & ACL Rule DSL** | Host/app configuration and policy engine | `apcore-kit/config` or external PDP (OPA/Cedar/OpenFGA) |
 | **Filesystem Discovery, YAML Bindings & File Schema Loading** | Filesystem I/O violates Zero-I/O Iron Law | `apcore-kit/toolkit` |

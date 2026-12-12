@@ -4,13 +4,13 @@ description: "How apcore, a pure-memory embeddable capability standard library +
 
 # apcore Positioning
 
-!!! info "Version Framing (`0.34.1` Current vs. `0.35.0` Target)"
-    - **Shipped (`0.34.1`)**: Enforced Draft 2020-12 input/output schemas, behavioral annotations, ACL, approval gate (including opt-in post-validation policy), `x-sensitive` redaction, W3C `trace_id`, middleware, and execution strategies ([Protocol Specification](spec/protocol-spec.md)).
-    - **Target (`0.35.0`)**: Pure-memory, zero-I/O Core standard library + reference runtime introducing the unified two-phase `Authorizer`, single-use final-snapshot approval binding, unified `AuditSink` with pre-/post-dispatch side-effect safety, and decoupled pure-memory `perception/`, while host engineering layers (`config`, `runtime`, `ops`, `toolkit`) migrate to `apcore-kit` ([0.35 Core Contracts](spec/0.35-core-contracts.md), [0.35 Migration Ledger](spec/0.35-migration-ledger.md)).
+!!! info "Version Framing (`0.34.1` Stable vs. `0.35.0-rc.0` Candidate)"
+    - **Stable (`0.34.1`)**: Enforced Draft 2020-12 input/output schemas, behavioral annotations, ACL, approval gate (including opt-in post-validation policy), `x-sensitive` redaction, W3C `trace_id`, middleware, and execution strategies ([Protocol Specification](spec/protocol-spec.md)).
+    - **Candidate (`0.35.0-rc.0`)**: Pure-memory, zero-I/O Core standard library + reference runtime introducing the unified two-phase `Authorizer`, single-use final-snapshot approval binding, unified `AuditSink` with pre-/post-dispatch side-effect safety, and decoupled pure-memory `perception/`, while host engineering layers (`config`, `runtime`, `ops`, `toolkit`) migrate to `apcore-kit` ([0.35 Core Contracts](spec/0.35-core-contracts.md), [0.35 Migration Ledger](spec/0.35-migration-ledger.md)).
 
 `apcore` is an **embeddable, protocol-neutral capability standard library with a reference runtime** for application capabilities that code and AI agents can call. It pairs a language-agnostic module standard with an in-memory Policy Enforcement Point (PEP) runtime across Python, TypeScript, and Rust.
 
-Applications embed `apcore` directly inside their domain layer and optionally compose [`apcore-kit`](https://apcore-kit.apstack.org/) at the host boundary. Today (`0.34.1` / `0.2.1`), `apcore-kit` ships `core`, `toolkit`, and the **CLI, MCP, and A2A** surface adapters; in the `0.35.0` / `0.3.0` target architecture, `apcore-kit` additionally owns the modular `config`/ACL, `runtime`, `ops`, and `app` host layers.
+Applications embed `apcore` directly inside their domain layer and optionally compose [`apcore-kit`](https://apcore-kit.apstack.org/) at the host boundary. The `0.35.0-rc.0` / `0.3.0-rc.0` candidate pairs the standard library + reference runtime with the Kit host layers (`config`/ACL, `runtime`, `ops`, `app`) and the **CLI, MCP, and A2A** surface adapters. The `0.34.1` / `0.2.1` release remains the stable baseline.
 
 ## The Problem apcore Owns
 
@@ -27,7 +27,7 @@ Transport servers can publish tools, and client frameworks can prompt for approv
 
 ## Where apcore Sits
 
-> **Target Architecture (`apcore 0.35.0` / `apcore-kit 0.3.0`):** The diagram below shows the target modular layering. In the shipped `0.34.1` / `0.2.1` release, `config`, `runtime`, and `ops` still live inside `apcore` optional extras/features while `apcore-kit` ships `core`, `toolkit`, `mcp`, `a2a`, and `cli`.
+> **Candidate Architecture (`apcore 0.35.0-rc.0` / `apcore-kit 0.3.0-rc.0`):** The diagram below shows the standard-library layering. In the stable `0.34.1` / `0.2.1` release, `config`, `runtime`, and `ops` still live inside `apcore` optional extras/features while `apcore-kit` ships `core`, `toolkit`, `mcp`, `a2a`, and `cli`.
 
 ```text
 Application domain logic, libraries, plugins, and edge application nodes
@@ -70,11 +70,11 @@ Behavioral annotations (`readonly`, `destructive`, `idempotent`, `requires_appro
 
 ### Multi-surface consistency
 
-In `0.34.1`, the [execution pipeline strategies](features/execution-pipeline.md#preset-strategies) define the ordered steps across direct code, preflight, preview, streaming, and surface adapters. In `0.35.0`, Governed Assembly makes the two-phase PEP pipeline ([0.35 Core Contracts §2.3](spec/0.35-core-contracts.md#23-normative-pep-execution-sequence)) structurally unbypassable across every surface.
+In `0.34.1`, the [execution pipeline strategies](features/execution-pipeline.md#preset-strategies) define the ordered steps across direct code, preflight, preview, streaming, and surface adapters. In `0.35.0-rc.0`, Governed Assembly makes the two-phase PEP pipeline ([0.35 Core Contracts §2.3](spec/0.35-core-contracts.md#23-normative-pep-execution-sequence)) structurally unbypassable across every surface.
 
 ### Operational evidence
 
-W3C `trace_id` propagation, structured `ModuleError` codes with recovery metadata, and `x-sensitive` redaction ship in `0.34.1`. In `0.35.0`, Core standardizes the unified `AuditSink` contract ([0.35 Core Contracts §3](spec/0.35-core-contracts.md#3-p0-2-unified-audit-contract-and-real-side-effect-failure-semantics)) and retains the opt-in, pure-memory `perception/` diagnostics trio ([0.35 Core Contracts §6](spec/0.35-core-contracts.md#6-pure-memory-perception-decoupling-contract)) while deployments attach persistence, Prometheus, and external telemetry exporters via `apcore-kit/ops` or host sinks.
+W3C `trace_id` propagation, structured `ModuleError` codes with recovery metadata, and `x-sensitive` redaction ship in `0.34.1`. In `0.35.0-rc.0`, Core standardizes the unified `AuditSink` contract ([0.35 Core Contracts §3](spec/0.35-core-contracts.md#3-p0-2-unified-audit-contract-and-real-side-effect-failure-semantics)) and retains the opt-in, pure-memory `perception/` diagnostics trio ([0.35 Core Contracts §6](spec/0.35-core-contracts.md#6-pure-memory-perception-decoupling-contract)) while deployments attach persistence, Prometheus, and external telemetry exporters via `apcore-kit/ops` or host sinks.
 
 <span id="relationship-to-mcp-and-a2a"></span>
 
@@ -91,7 +91,7 @@ W3C `trace_id` propagation, structured `ModuleError` codes with recovery metadat
 
 ### Official Ecosystem Surfaces (`0.35.0` / `0.3.0` Target Architecture)
 
-> In the current shipped release (`apcore 0.34.1` / `apcore-kit 0.2.1`), `config`, `runtime`, and `ops` are installed via `apcore` optional extras/features, while `apcore-kit` ships `core`, `toolkit`, `mcp`, `a2a`, and `cli`.
+> In the stable release (`apcore 0.34.1` / `apcore-kit 0.2.1`), `config`, `runtime`, and `ops` are installed via `apcore` optional extras/features, while `apcore-kit` ships `core`, `toolkit`, `mcp`, `a2a`, and `cli`. In the `0.35.0-rc.0` / `0.3.0-rc.0` candidate, those host layers live in Kit.
 
 | Surface / Layer | Project | Role |
 |---|---|---|
@@ -120,7 +120,7 @@ The primary adoption path is deliberately incremental:
 1. start with one existing application capability;
 2. define its schema and behavioral annotations;
 3. invoke it through the native `apcore` SDK with validation, authorization, approval, and trace context;
-4. attach `apcore-kit` surface adapters (`mcp`, `cli`, `a2a`, plus `config`/`runtime`/`ops` host layers once on `0.3.0`) only as needed — in `0.34.1`, configuration and ACL ship via `apcore` optional extras/features; and
+4. attach `apcore-kit` surface adapters (`mcp`, `cli`, `a2a`, plus `config`/`runtime`/`ops` host layers in the `0.3.0` line) only as needed — in the stable `0.34.1` baseline, configuration and ACL ship via `apcore` optional extras/features; and
 5. verify that denied, approved, failed, and successful calls produce identical observable results and audit evidence across every exposed surface.
 
 An existing application can continue serving workbench views, file previews, and downloads through its HTTP stack. Register operations whose stable contracts benefit from shared governance or multi-surface reuse. See [Integrating apcore into Existing Projects](guides/integrating-existing-projects.md#choose-the-capabilities-to-register).
@@ -142,7 +142,7 @@ An existing application can continue serving workbench views, file previews, and
 
 ## Source of Truth
 
-- [Protocol Specification](spec/protocol-spec.md) — current `0.34.x` normative behavior
+- [Protocol Specification](spec/protocol-spec.md) — normative behavior; `0.35.0-rc.0` is the current candidate
 - [0.35 Core Contracts](spec/0.35-core-contracts.md) — target `0.35.0` normative contracts
 - [0.35 Migration Ledger](spec/0.35-migration-ledger.md) — `0.34.1 -> 0.35.0` migration inventory and `1.0` freeze gates
 - [Scope & Constitution](SCOPE.md) — architectural iron laws, boundary gate, and OS boundaries
