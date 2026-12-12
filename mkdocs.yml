@@ -163,6 +163,7 @@ nav:
           - Conformance: spec/conformance.md
           - Type Mapping: spec/type-mapping.md
           - API Surface & Naming: spec/api-surface-conventions.md
+          - API Stability & Compatibility: spec/api-stability.md
       - Reference:
           - Project Scope: SCOPE.md
           - Algorithm Reference: spec/algorithms.md

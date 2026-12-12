@@ -23,6 +23,7 @@ description: "Index of the apcore specification set for SDK implementers: normat
 | [Conformance](./conformance.md) | Normative | Conformance levels, the fixture-based conformance suite, and how an implementation declares conformance. |
 | [Type Mapping](./type-mapping.md) | Normative | JSON Schema types mapped to Python, TypeScript and Rust native types. |
 | [API Surface Conventions](./api-surface-conventions.md) | Normative | When a symbol is public API, and how each SDK names and scopes what it exports. |
+| [API Stability & Compatibility](./api-stability.md) | Normative | Stable/Experimental/Internal tiers, audience contracts, SemVer, deprecation window and 1.0 behavior-freeze criteria. |
 
 ## Reference
 
