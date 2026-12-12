@@ -19,6 +19,9 @@ jobs:
   test:
     name: Test on Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
+    # A wedged runner must fail in minutes, not sit until GitHub's 6-hour cap.
+    # The suite runs in well under a minute on both supported versions.
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: python
