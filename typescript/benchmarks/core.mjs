@@ -5,7 +5,17 @@
  * Run: node typescript/benchmarks/core.mjs --iterations 20000
  */
 import { performance } from 'node:perf_hooks';
-import { Registry, Executor, AllowAllAuthorizer, NoopAuditSink } from '../dist/index.js';
+import {
+  Registry,
+  Executor,
+  AllowAllAuthorizer,
+  NoopAuditSink,
+  InMemoryAuditSink,
+  InMemoryGovernedApprovalHandler,
+  STREAMING_MARKER,
+} from '../dist/index.js';
+
+const STREAM_CHUNKS = 32;
 
 class EchoModule {
   description = 'benchmark echo';
@@ -14,6 +24,27 @@ class EchoModule {
   annotations = null;
   async execute(_inputs, _context) {
     return {};
+  }
+}
+
+class ApprovalEchoModule extends EchoModule {
+  description = 'benchmark approval echo';
+  annotations = { requiresApproval: true };
+}
+
+class StreamEchoModule {
+  [STREAMING_MARKER] = true;
+  description = 'benchmark stream echo';
+  inputSchema = { type: 'object' };
+  outputSchema = { type: 'object' };
+  annotations = { streaming: true };
+  async execute(_inputs, _context) {
+    return { count: STREAM_CHUNKS };
+  }
+  async *stream(_inputs, _context) {
+    for (let index = 0; index < STREAM_CHUNKS; index++) {
+      yield { index };
+    }
   }
 }
 
@@ -26,28 +57,101 @@ function percentile(sorted, p) {
   return sorted[index];
 }
 
+function stats(samplesUs) {
+  const ordered = [...samplesUs].sort((a, b) => a - b);
+  const totalUs = ordered.reduce((a, b) => a + b, 0);
+  return {
+    iterations: ordered.length,
+    total_ms: totalUs / 1_000,
+    mean_us: totalUs / ordered.length,
+    p50_us: percentile(ordered, 50),
+    p95_us: percentile(ordered, 95),
+    p99_us: percentile(ordered, 99),
+    max_us: ordered[ordered.length - 1],
+  };
+}
+
 async function run(executor, iterations, warmup) {
   for (let i = 0; i < warmup; i++) {
     await executor.call('bench.echo', {}, null);
   }
   const samples = [];
-  const start = performance.now();
   for (let i = 0; i < iterations; i++) {
     const t0 = performance.now();
     await executor.call('bench.echo', {}, null);
-    samples.push((performance.now() - t0) * 1_000); // microseconds
+    samples.push((performance.now() - t0) * 1_000);
   }
-  const totalMs = performance.now() - start;
-  samples.sort((a, b) => a - b);
-  const meanUs = samples.reduce((a, b) => a + b, 0) / samples.length;
+  return stats(samples);
+}
+
+async function runApproval(executor, iterations, warmup) {
+  for (let i = 0; i < warmup; i++) {
+    await executor.call('bench.approval', {}, null);
+  }
+  const samples = [];
+  for (let i = 0; i < iterations; i++) {
+    const t0 = performance.now();
+    await executor.call('bench.approval', {}, null);
+    samples.push((performance.now() - t0) * 1_000);
+  }
+  return stats(samples);
+}
+
+async function runAuditFailure(executor, iterations, warmup) {
+  const attempt = async () => {
+    const t0 = performance.now();
+    try {
+      await executor.call('bench.echo', {}, null);
+      throw new Error('an unacknowledged audit sink must deny the call');
+    } catch (error) {
+      if (error?.message === 'an unacknowledged audit sink must deny the call') {
+        throw error;
+      }
+      return [performance.now() - t0, error?.code ?? 'UNKNOWN'];
+    }
+  };
+  for (let i = 0; i < warmup; i++) await attempt();
+  const samples = [];
+  const codes = new Set();
+  for (let i = 0; i < iterations; i++) {
+    const [elapsedUs, code] = await attempt();
+    samples.push(elapsedUs * 1_000);
+    codes.add(code);
+  }
+  return { ...stats(samples), error_codes: [...codes].sort() };
+}
+
+async function runStream(executor, iterations, warmup) {
+  const consume = async () => {
+    const started = performance.now();
+    let firstUs = 0;
+    let chunks = 0;
+    for await (const _chunk of executor.stream('bench.stream', {}, null)) {
+      if (chunks === 0) firstUs = (performance.now() - started) * 1_000;
+      chunks += 1;
+    }
+    return [firstUs, (performance.now() - started) * 1_000];
+  };
+  for (let i = 0; i < warmup; i++) await consume();
+  const first = [];
+  const totals = [];
+  let chunkTotal = 0;
+  const wallStart = performance.now();
+  for (let i = 0; i < iterations; i++) {
+    const [firstUs, totalUs] = await consume();
+    first.push(firstUs);
+    totals.push(totalUs);
+    chunkTotal += STREAM_CHUNKS;
+  }
+  const wallMs = performance.now() - wallStart;
+  const total = stats(totals);
+  const firstOrdered = [...first].sort((a, b) => a - b);
   return {
-    iterations,
-    total_ms: totalMs,
-    mean_us: meanUs,
-    p50_us: percentile(samples, 50),
-    p95_us: percentile(samples, 95),
-    p99_us: percentile(samples, 99),
-    max_us: samples[samples.length - 1],
+    ...total,
+    first_chunk_p50_us: percentile(firstOrdered, 50),
+    first_chunk_p95_us: percentile(firstOrdered, 95),
+    chunks_per_stream: STREAM_CHUNKS,
+    chunks_per_second: chunkTotal / (wallMs / 1_000),
   };
 }
 
@@ -57,6 +161,8 @@ const warmup = Number(args[args.indexOf('--warmup') + 1]) || 2000;
 
 const registry = new Registry();
 registry.register('bench.echo', new EchoModule());
+registry.register('bench.approval', new ApprovalEchoModule());
+registry.register('bench.stream', new StreamEchoModule());
 
 const standard = new Executor({ registry });
 const governed = new Executor({
@@ -64,6 +170,19 @@ const governed = new Executor({
   governed: true,
   authorizer: new AllowAllAuthorizer(),
   auditSink: new NoopAuditSink(),
+});
+const approval = new Executor({
+  registry,
+  governed: true,
+  authorizer: new AllowAllAuthorizer(),
+  auditSink: new NoopAuditSink(),
+  governedApprovalHandler: new InMemoryGovernedApprovalHandler('approved'),
+});
+const auditFailure = new Executor({
+  registry,
+  governed: true,
+  authorizer: new AllowAllAuthorizer(),
+  auditSink: new InMemoryAuditSink({ acknowledge: false }),
 });
 
 const result = {
@@ -74,5 +193,8 @@ const result = {
   warmup,
   standard: await run(standard, iterations, warmup),
   governed: await run(governed, iterations, warmup),
+  approval: await runApproval(approval, iterations, warmup),
+  audit_failure: await runAuditFailure(auditFailure, iterations, warmup),
+  stream: await runStream(governed, iterations, warmup),
 };
 console.log(JSON.stringify(result, null, 2));
