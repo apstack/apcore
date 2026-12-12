@@ -4,7 +4,7 @@
 
 This repository contains the language-agnostic protocol specification, docs, JSON Schemas, shared conformance fixtures, and independently published Python, TypeScript, and Rust SDKs for **`apcore`**.
 
-Under the **0.35 architectural refocus**, `apcore` is converging to a **pure-memory, zero-I/O, zero-heavy-dependency, protocol-neutral application-layer capability standard and governance microkernel**. Host engineering layers (`config`/ACL rule engine, `runtime`, `ops`, `toolkit`, `packs`) and surface adapters (`mcp`, `a2a`, `cli`), plus a `core` re-export of `apcore`, live in [apcore-kit](https://github.com/apstack/apcore-kit).
+Under the **0.35 architectural refocus**, `apcore` is converging to a **pure-memory, zero-I/O, zero-heavy-dependency, protocol-neutral application-layer capability standard library with a reference governance runtime**. Host engineering layers (`config`/ACL rule engine, `runtime`, `ops`, `toolkit`, `packs`) and surface adapters (`mcp`, `a2a`, `cli`), plus a `core` re-export of `apcore`, live in [apcore-kit](https://github.com/apstack/apcore-kit).
 
 Tech stack: **MkDocs Material** + GitHub Pages + JSON Schema Draft 2020-12.
 

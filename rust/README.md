@@ -10,7 +10,7 @@
 
 > **Define once. Govern every call.**
 >
-> An embeddable microframework for application capabilities that agents and code can call.
+> An embeddable, cross-language standard library for application capabilities that agents and code can call.
 
 **MCP tells an agent what it *can* call. apcore decides whether *this* call — with these arguments, by this identity — should run at all, and leaves evidence that it did.**
 

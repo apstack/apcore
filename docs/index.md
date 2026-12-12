@@ -1,5 +1,5 @@
 ---
-description: "apcore is an embeddable microframework for application capabilities that agents and code can call."
+description: "apcore is an embeddable, cross-language standard library for application capabilities that agents and code can call."
 ---
 
 <div class="apcore-hero" markdown>
@@ -11,7 +11,7 @@ description: "apcore is an embeddable microframework for application capabilitie
 **Define once. Govern every call.**
 {: .apcore-hero__tagline }
 
-An embeddable microframework for application capabilities that agents and code can call. **MCP tells an agent what it *can* call. apcore decides whether *this* call — with these arguments, by this identity — should run at all, and leaves evidence that it did.**
+An embeddable, cross-language standard library for application capabilities that agents and code can call. **MCP tells an agent what it *can* call. apcore decides whether *this* call — with these arguments, by this identity — should run at all, and leaves evidence that it did.**
 {: .apcore-hero__lead }
 
 [Get Started](getting-started.md){ .md-button .md-button--primary }

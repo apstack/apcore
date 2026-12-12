@@ -110,7 +110,7 @@ pending records and scoped handlers.
 
 ## [1.0.0-alpha.1] - Historical Prerelease (superseded by 0.34.0)
 
-This prerelease delivers the cross-repository governance and streaming fixes ahead of the microkernel package split. SDK installations use `1.0.0a1` for Python and `1.0.0-alpha.1` for TypeScript and Rust. The full package and configuration entry points remain available for adapter migration.
+This prerelease delivers the cross-repository governance and streaming fixes ahead of the standard-library package split. SDK installations use `1.0.0a1` for Python and `1.0.0-alpha.1` for TypeScript and Rust. The full package and configuration entry points remain available for adapter migration.
 
 ### Added
 

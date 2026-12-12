@@ -11,7 +11,7 @@
 ## 1. Project Positioning
 
 **One-line definition**:
-> `apcore` is a pure-memory, zero-I/O, protocol-neutral **application-layer capability standard and governance microkernel** for capabilities called by code and AI agents.
+> `apcore` is a pure-memory, zero-I/O, protocol-neutral **application-layer capability standard library with a reference governance runtime** for capabilities called by code and AI agents.
 
 **Slogan**:
 > Define once. Govern every call.
@@ -24,7 +24,7 @@
 
 **Layering (`apcore` vs. `apcore-kit`)**:
 ```text
-apcore      = Pure-memory, zero-I/O, zero-heavy-dependency capability standard & governance microkernel
+apcore      = Pure-memory, zero-I/O, zero-heavy-dependency capability standard library & reference governance runtime
               (domain modules, libraries, plugins, browser/edge/sensor application nodes)
 
 apcore-kit  = Modular host/application engineering suite built on apcore
@@ -178,7 +178,7 @@ See [0.35 Core Contracts §7](spec/0.35-core-contracts.md#7-experimental-appendi
 | **LLM Invocation Wrappers / Prompt Templates / Agent Loops** | Keep Core AI-vendor- and agent-framework-neutral | Agent frameworks / applications |
 | **Token Counting / Context Window Management** | LLM-specific concern | Agent frameworks |
 | **Framework Adapters (FastAPI, Django, Flask, Hono, NestJS, Axum, etc.)** | Keep Core pure; maintained as independent integrations or reference templates | Independent repositories (see [Adapter Development Guide](guides/adapter-development.md)) |
-| **Web UI / Distributed Execution Runtime** | Out of scope for embedded single-process microkernel | Upstream applications / independent extensions |
+| **Web UI / Distributed Execution Runtime** | Out of scope for embedded single-process standard library | Upstream applications / independent extensions |
 
 ---
 

@@ -1,5 +1,5 @@
 site_name: apcore — AI-Perceivable Core
-site_description: An embeddable microframework for application capabilities that agents and code can call.
+site_description: An embeddable, cross-language standard library for application capabilities that agents and code can call.
 site_url: https://apcore.apstack.org/
 repo_url: https://github.com/apstack/apcore
 repo_name: apstack/apcore

@@ -1,7 +1,7 @@
 {
   "name": "apcore-js",
   "version": "0.35.0-rc.0",
-  "description": "Build once, invoke by code or AI \u2014 with schema, ACL, approval, and audit enforced at every call",
+  "description": "Cross-language capability governance standard library with a pure-memory reference runtime",
   "type": "module",
   "main": "./dist/index.js",
   "browser": "./dist/index.js",

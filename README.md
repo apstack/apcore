@@ -6,7 +6,7 @@
 
 > **Define once. Govern every call.**
 >
-> An embeddable microframework for application capabilities that agents and code can call.
+> An embeddable, cross-language standard library for application capabilities that agents and code can call.
 
 **[Documentation](https://apcore.apstack.org/)** · [Why apcore?](./docs/POSITIONING.md) · [Getting Started](./docs/getting-started.md) · [Protocol Specification](./docs/spec/protocol-spec.md)
 

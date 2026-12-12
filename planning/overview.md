@@ -1,5 +1,7 @@
 # Implementation Plans (internal)
 
+> **Historical planning record (pre-2026-12-12).** "Microkernel" here refers to the internal architecture principle. The product positioning is now **cross-language capability governance standard library + pure-memory reference runtime**; see [`apstack-hq/apcore_standard_library_architecture_2026-12-12.md`](../apstack-hq/apcore_standard_library_architecture_2026-12-12.md).
+
 Shared internal working area for implementation plans and delivery records. Write these
 documents in English and keep them in version control. Each active feature plan uses
 `planning/<feature>/` with `overview.md`, `plan.md`, `state.json` and `tasks/` (see

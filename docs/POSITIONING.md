@@ -1,14 +1,14 @@
 ---
-description: "How apcore, a pure-memory embeddable capability microkernel, governs application capabilities consistently across code, CLI, HTTP, MCP, and A2A surfaces."
+description: "How apcore, a pure-memory embeddable capability standard library + reference runtime, governs application capabilities consistently across code, CLI, HTTP, MCP, and A2A surfaces."
 ---
 
 # apcore Positioning
 
 !!! info "Version Framing (`0.34.1` Current vs. `0.35.0` Target)"
     - **Shipped (`0.34.1`)**: Enforced Draft 2020-12 input/output schemas, behavioral annotations, ACL, approval gate (including opt-in post-validation policy), `x-sensitive` redaction, W3C `trace_id`, middleware, and execution strategies ([Protocol Specification](spec/protocol-spec.md)).
-    - **Target (`0.35.0`)**: Pure-memory, zero-I/O Core microkernel introducing the unified two-phase `Authorizer`, single-use final-snapshot approval binding, unified `AuditSink` with pre-/post-dispatch side-effect safety, and decoupled pure-memory `perception/`, while host engineering layers (`config`, `runtime`, `ops`, `toolkit`) migrate to `apcore-kit` ([0.35 Core Contracts](spec/0.35-core-contracts.md), [0.35 Migration Ledger](spec/0.35-migration-ledger.md)).
+    - **Target (`0.35.0`)**: Pure-memory, zero-I/O Core standard library + reference runtime introducing the unified two-phase `Authorizer`, single-use final-snapshot approval binding, unified `AuditSink` with pre-/post-dispatch side-effect safety, and decoupled pure-memory `perception/`, while host engineering layers (`config`, `runtime`, `ops`, `toolkit`) migrate to `apcore-kit` ([0.35 Core Contracts](spec/0.35-core-contracts.md), [0.35 Migration Ledger](spec/0.35-migration-ledger.md)).
 
-`apcore` is an **embeddable, protocol-neutral capability microkernel** for application capabilities that code and AI agents can call. It pairs a language-agnostic module standard with an in-memory Policy Enforcement Point (PEP) runtime across Python, TypeScript, and Rust.
+`apcore` is an **embeddable, protocol-neutral capability standard library with a reference runtime** for application capabilities that code and AI agents can call. It pairs a language-agnostic module standard with an in-memory Policy Enforcement Point (PEP) runtime across Python, TypeScript, and Rust.
 
 Applications embed `apcore` directly inside their domain layer and optionally compose [`apcore-kit`](https://apcore-kit.apstack.org/) at the host boundary. Today (`0.34.1` / `0.2.1`), `apcore-kit` ships `core`, `toolkit`, and the **CLI, MCP, and A2A** surface adapters; in the `0.35.0` / `0.3.0` target architecture, `apcore-kit` additionally owns the modular `config`/ACL, `runtime`, `ops`, and `app` host layers.
 
@@ -34,7 +34,7 @@ Application domain logic, libraries, plugins, and edge application nodes
                               │
                               ▼
 ┌──────────────────────────────────────────────────────────┐
-│ apcore (pure-memory, zero-I/O governance microkernel)    │
+│ apcore (pure-memory, zero-I/O governance standard library + reference runtime)    │
 │                                                          │
 │ schema · annotations · identity · two-phase Authorizer   │
 │ approval · middleware · redaction · unified audit        │

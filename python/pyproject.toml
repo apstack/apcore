@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "apcore"
 version = "0.35.0rc0"
-description = "Build once, invoke by code or AI — with schema, ACL, approval, and audit enforced at every call"
+description = "Cross-language capability governance standard library with a pure-memory reference runtime"
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [
