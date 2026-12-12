@@ -41,10 +41,14 @@ stable `0.35.0` contract.
 1. **`set_acl` / the legacy `AclProvider` bridge is unblocked for removal.**
    Both real hosts now use the governed authorizer path. Removing it in final
    `0.35.0` does not break either host.
-2. **The legacy `ApprovalHandler` bridge is retained for final `0.35.0` only if
-   FlowVane's governed approval migration is not completed first.** If it is
-   not completed, the bridge must be extended by an explicit, dated exception
-   in the migration ledger — not by silently keeping it.
+2. **The legacy `ApprovalHandler` bridge is retained for final `0.35.0` under
+   a dated exception (2026-12-12), and removed in `0.36.0`.** FlowVane's
+   default executor still uses `Executor.from_registry(...)` and a legacy
+   `ApprovalHandler`. All three SDKs now provide the governed store-backed
+   path (Rust `GovernedStorageBackedApprovalHandler`, Python
+   `StorageBackedApprovalHandler` with a `GovernedApprovalStore`, and the
+   TypeScript store handler), so FlowVane's remaining work is host wiring
+   rather than a protocol gap. The exception must not be extended silently.
 3. **No new host may adopt `set_acl` or a non-governed network executor.**
    Network surfaces must supply a non-permissive authorizer, a fail-closed
    audit sink, and authentication.
