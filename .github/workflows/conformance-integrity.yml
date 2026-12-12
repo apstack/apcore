@@ -54,6 +54,9 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Core process-global state is allowlisted
+        run: python3 conformance/check_global_state.py
+
       - name: Install validator
         # `pyyaml` is not optional: check_examples_against_schemas.py parses
         # examples/acl/*.yaml, and without it the step exits 1 with
