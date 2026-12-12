@@ -358,26 +358,20 @@ describe('Executor.stream()', () => {
     registry.register('slow.stream', mod);
 
     const executor = new Executor({ registry });
-    // Pre-populate the context with an already-expired global deadline so
-    // the first chunk-loop check trips. Use the canonical context.data slot.
-    const { Context } = await import('../src/context.js');
-    const ctx = Context.create(null, null, null, undefined, null, (Date.now() + 10) / 1000); // ~10ms from now
-
-    const collected: Record<string, unknown>[] = [];
-    let caught: Error | null = null;
+    vi.useFakeTimers();
     try {
-      for await (const chunk of executor.stream('slow.stream', {}, ctx)) {
-        collected.push(chunk);
-      }
-    } catch (e) {
-      caught = e as Error;
-    }
+      // The inherited deadline is expressed in epoch seconds.
+      const ctx = Context.create(null, null, null, undefined, null, (Date.now() + 10) / 1000);
+      const stream = executor.stream('slow.stream', {}, ctx);
+      await expect(stream.next()).resolves.toEqual({ value: { chunk: 0 }, done: false });
 
-    expect(caught).toBeInstanceOf(ModuleTimeoutError);
-    // The first chunk MUST have been yielded before the timeout fires; the
-    // deadline is checked between chunks, not before the first one.
-    expect(collected.length).toBeGreaterThanOrEqual(1);
-    expect(collected.length).toBeLessThan(5);
+      const next = expect(stream.next()).rejects.toBeInstanceOf(ModuleTimeoutError);
+      await vi.advanceTimersByTimeAsync(10);
+      await next;
+      await vi.advanceTimersByTimeAsync(30);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('swallows phase-3 SchemaValidationError when accumulated output is invalid (sync A-D-012)', async () => {

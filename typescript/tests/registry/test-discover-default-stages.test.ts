@@ -17,8 +17,8 @@
  * modules are registered in dependency order.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { Registry } from '../../src/full.js';
-import { detectIdConflicts } from '../../src/registry/conflicts.js';
+import { Registry } from '../fixtures/node-host.js';
+import { detectIdConflicts } from '../../src/registry/validation.js';
 
 describe('_discoverDefault 8-stage decomposition (D-32)', () => {
   let warnSpy: ReturnType<typeof vi.spyOn>;

@@ -12,7 +12,6 @@
 //
 // Contract blocks covered:
 //   - Registry.register
-//   - Scanner.scan_extensions
 //   - Registry.get
 //   - Registry.list
 //   - Registry.get_definition
@@ -40,8 +39,6 @@ use apcore::context::Context;
 use apcore::errors::{ErrorCode, ModuleError};
 use apcore::module::Module;
 use apcore::registry::registry::{module_id_pattern, ModuleDescriptor, Registry};
-use apcore::registry::scanner::scan_extensions;
-use apcore::registry::types::DiscoveredFile;
 
 // ---------------------------------------------------------------------------
 // Helper module + descriptor builders
@@ -484,126 +481,6 @@ fn register_side_effect_ordering_load_then_event() {
         *sequence.lock().unwrap(),
         vec!["on_load".to_string(), "event".to_string()]
     );
-}
-
-// ===========================================================================
-// Contract: Scanner.scan_extensions
-// ===========================================================================
-
-// clause: registry_system.scan_extensions.input.root.missing
-#[test]
-fn scan_extensions_input_root_missing_rejected() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let missing = tmp.path().join("does_not_exist");
-    let err = scan_extensions(&missing, 8, false, None, &[]).expect_err("missing root must error");
-    assert_eq!(err.code, ErrorCode::ConfigNotFound);
-    assert_eq!(code_str(&err), "CONFIG_NOT_FOUND");
-}
-
-// clause: registry_system.scan_extensions.error.CONFIG_NOT_FOUND
-#[test]
-fn scan_extensions_error_config_not_found() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let err = scan_extensions(&tmp.path().join("nope"), 8, false, None, &[])
-        .expect_err("missing root must error");
-    assert_eq!(err.code, ErrorCode::ConfigNotFound);
-    assert_eq!(code_str(&err), "CONFIG_NOT_FOUND");
-}
-
-// clause: registry_system.scan_extensions.return.discovered_modules
-#[test]
-fn scan_extensions_return_ordered_records() {
-    // On success returns a sequence of DiscoveredFile records (path + derived
-    // canonical id). Rust returns DiscoveredFile (path-only payload; module-ID
-    // derivation downstream) — D10-014.
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let ext = tmp.path().join("ext");
-    std::fs::create_dir(&ext).expect("mkdir ext");
-    std::fs::write(ext.join("hello.rs"), b"struct HelloModule;").expect("write hello");
-    std::fs::write(ext.join("greet.rs"), b"struct GreetModule;").expect("write greet");
-
-    let results: Vec<DiscoveredFile> =
-        scan_extensions(&ext, 8, false, None, &[]).expect("scan succeeds");
-    let ids: std::collections::HashSet<String> =
-        results.iter().map(|dm| dm.canonical_id.clone()).collect();
-    assert_eq!(
-        ids,
-        ["hello".to_string(), "greet".to_string()]
-            .into_iter()
-            .collect()
-    );
-    // Records expose a concrete file path with the .rs suffix.
-    assert!(results
-        .iter()
-        .all(|dm| dm.file_path.extension().and_then(|e| e.to_str()) == Some("rs")));
-}
-
-// clause: registry_system.scan_extensions.property.async
-#[test]
-fn scan_extensions_property_async_false() {
-    // Contract declares async: false -> scan_extensions is a plain sync call.
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let results = scan_extensions(tmp.path(), 8, false, None, &[]).expect("scan empty");
-    assert!(results.is_empty());
-}
-
-// clause: registry_system.scan_extensions.property.pure
-#[test]
-fn scan_extensions_property_pure_false_reads_filesystem() {
-    // Contract declares pure: false (reads the filesystem). Adding a file
-    // changes the output for the same root argument.
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let ext = tmp.path().join("ext");
-    std::fs::create_dir(&ext).expect("mkdir ext");
-    std::fs::write(ext.join("a.rs"), b"struct A;").expect("write a");
-    let first: std::collections::HashSet<String> = scan_extensions(&ext, 8, false, None, &[])
-        .expect("scan 1")
-        .iter()
-        .map(|dm| dm.canonical_id.clone())
-        .collect();
-    std::fs::write(ext.join("b.rs"), b"struct B;").expect("write b");
-    let second: std::collections::HashSet<String> = scan_extensions(&ext, 8, false, None, &[])
-        .expect("scan 2")
-        .iter()
-        .map(|dm| dm.canonical_id.clone())
-        .collect();
-    assert_eq!(first, ["a".to_string()].into_iter().collect());
-    assert_eq!(
-        second,
-        ["a".to_string(), "b".to_string()].into_iter().collect()
-    );
-}
-
-// clause: registry_system.scan_extensions.property.thread_safe
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scan_extensions_property_thread_safe() {
-    // Contract declares thread_safe: true (no shared mutable state). >=8
-    // concurrent scans of the same root return consistent results.
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let ext = tmp.path().join("ext");
-    std::fs::create_dir(&ext).expect("mkdir ext");
-    for i in 0..5 {
-        std::fs::write(ext.join(format!("m{i}.rs")), b"struct M;").expect("write");
-    }
-    let ext = Arc::new(ext);
-
-    let mut handles = Vec::new();
-    for _ in 0..8 {
-        let ext = Arc::clone(&ext);
-        handles.push(tokio::spawn(async move {
-            let out: std::collections::HashSet<String> = scan_extensions(&ext, 8, false, None, &[])
-                .expect("scan")
-                .iter()
-                .map(|dm| dm.canonical_id.clone())
-                .collect();
-            out
-        }));
-    }
-    let expected: std::collections::HashSet<String> = (0..5).map(|i| format!("m{i}")).collect();
-    for h in handles {
-        let r = h.await.expect("task join");
-        assert_eq!(r, expected);
-    }
 }
 
 // ===========================================================================

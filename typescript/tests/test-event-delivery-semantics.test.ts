@@ -1,8 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
-import { EventEmitter, createEvent } from '../src/events/emitter.js';
-import type { ApCoreEvent, EventSubscriber } from '../src/events/emitter.js';
-import { CircuitBreakerWrapper } from '../src/events/circuit-breaker.js';
-import { StdoutSubscriber } from '../src/events/subscribers.js';
+import { EventEmitter, createEvent } from './legacy-events/emitter.js';
+import type { ApCoreEvent, EventSubscriber } from './legacy-events/emitter.js';
+import { CircuitBreakerWrapper } from './legacy-events/circuit-breaker.js';
+import { StdoutSubscriber } from './legacy-events/subscribers.js';
 
 describe('Event delivery semantics (#61)', () => {
   it('retries a wrapped subscriber and forwards exhausted delivery to its observer and dead-letter subscribers', async () => {

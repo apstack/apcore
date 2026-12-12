@@ -1,30 +1,14 @@
-"""Observable contracts for scoped and delegated callers."""
-
-from __future__ import annotations
-
-from collections.abc import AsyncIterator
-from typing import Any
+"""Observable Core contracts for scoped and delegated callers."""
 
 import pytest
 
-from apcore.acl import ACL, ACLRule
-from apcore.approval import ApprovalRequest, ApprovalResult
-from apcore.builtin_steps import build_standard_strategy
+from apcore import AllowAllAuthorizer, AuthorizationDecision, CallbackAuthorizer, InMemoryAuditSink
+from apcore._audit_identity import _audit_payload_extras
+from apcore.approval import ApprovalRequest, ApprovalResult, InMemoryGovernedApprovalHandler
 from apcore.context import Context, Identity
 from apcore.errors import ACLDeniedError, ApprovalDeniedError, ApprovalPendingError, InvalidInputError
 from apcore.executor import Executor
-from apcore.pipeline import (
-    BaseStep,
-    ExecutionStrategy,
-    PipelineContext,
-    PipelineState,
-    StepResult,
-    _ScopedFrame,
-    _ScopedSteps,
-)
-from apcore.policy import PolicyEvaluationRequest, PolicyVerdict
 from apcore.registry import Registry
-from apcore.sys_modules.identity import _audit_payload_extras
 
 
 class _Module:
@@ -34,16 +18,6 @@ class _Module:
 
     async def execute(self, inputs, context):
         return {"actor": context.identity.id}
-
-
-def _executor(*rules: ACLRule) -> Executor:
-    registry = Registry()
-    registry.register("test.run", _Module())
-    return Executor(registry, acl=ACL(list(rules), default_effect="allow") if rules else None)
-
-
-def _allow(conditions: dict | None = None) -> ACLRule:
-    return ACLRule(["*"], ["test.run"], "allow", conditions=conditions)
 
 
 def test_identity_delegation_round_trips_and_preserves_legacy_wire() -> None:
@@ -89,160 +63,6 @@ def test_identity_delegation_rejects_malformed_authority() -> None:
         Context.deserialize(encoded)
 
 
-@pytest.mark.asyncio
-async def test_scoped_executor_and_discovery_require_first_stock_scope_grant() -> None:
-    root = Identity("root", "user", ("owner",), scopes=["Read", "write"])
-    caller = root.delegate(Identity("agent", "ai", ("worker",)), ["Read"])
-    grant = _allow(
-        {
-            "scopes": ["Read"],
-            "roles": ["worker"],
-            "subject_roles": ["owner"],
-            "subject_types": ["user"],
-            "max_delegation_depth": 1,
-        }
-    )
-    with _executor(grant) as executor:
-        assert await executor.call_async("test.run", {}, Context.create(caller)) == {"actor": "agent"}
-        assert executor.get_callable_descriptor("test.run", Context.create(caller)) is not None
-    for rules in (
-        (),
-        (_allow(), grant),
-        (_allow({"scopes": ["Read", "write"]}),),
-        (_allow({"$or": [{"scopes": ["Read"]}]}),),
-    ):
-        with _executor(*rules) as executor:
-            with pytest.raises(ACLDeniedError):
-                await executor.call_async("test.run", {}, Context.create(caller))
-            assert not (await executor.validate_async("test.run", {}, Context.create(caller))).valid
-            assert executor.get_callable_descriptor("test.run", Context.create(caller)) is None
-            with pytest.raises(ACLDeniedError):
-                async for _ in executor.stream("test.run", {}, Context.create(caller)):
-                    pytest.fail("Scoped principal streamed without a scope grant")
-
-
-def test_scoped_discovery_requires_an_acl_gate_before_dispatch() -> None:
-    registry = Registry()
-    registry.register("test.run", _Module())
-    acl = ACL([_allow({"scopes": ["read"]}), _allow()])
-    steps = build_standard_strategy(registry=registry).steps
-    acl_index = next(index for index, step in enumerate(steps) if step.name == "acl_check")
-    acl_gate = steps.pop(acl_index)
-    dispatch_index = next(index for index, step in enumerate(steps) if step.name == "execute")
-    steps.insert(dispatch_index + 1, acl_gate)
-    strategy = ExecutionStrategy("late-acl", steps)
-
-    with Executor(registry, acl=acl, strategy=strategy) as executor:
-        scoped = Context.create(Identity("actor", scopes=["read"]))
-        assert executor.get_callable_descriptor("test.run", scoped) is None
-        assert not executor.list_callable(scoped).items
-        assert executor.get_callable_descriptor("test.run", Context.create(Identity("ordinary"))) is not None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("replace_dispatch", [False, True])
-async def test_scoped_strategy_requires_stock_dispatch(replace_dispatch: bool) -> None:
-    class HostDispatch(BaseStep):
-        async def execute(self, ctx: PipelineContext) -> StepResult:
-            return StepResult("continue")
-
-    registry = Registry()
-    registry.register("test.run", _Module())
-    steps = build_standard_strategy(registry=registry).steps
-    dispatch = next(index for index, step in enumerate(steps) if step.name == "execute")
-    steps = steps[:dispatch]
-    if replace_dispatch:
-        steps.append(HostDispatch("execute"))
-    strategy = ExecutionStrategy("host-dispatch", steps)
-
-    with Executor(registry, acl=ACL([_allow({"scopes": ["read"]})]), strategy=strategy) as executor:
-        scoped = Context.create(Identity("actor", scopes=["read"]))
-        with pytest.raises(ACLDeniedError):
-            await executor.call_async("test.run", {}, scoped)
-        assert not (await executor.validate_async("test.run", {}, scoped)).valid
-        assert executor.get_callable_descriptor("test.run", scoped) is None
-
-
-@pytest.mark.asyncio
-async def test_scoped_strategy_requires_dispatch_before_returning_output() -> None:
-    class FinishEarly(BaseStep):
-        async def execute(self, ctx: PipelineContext) -> StepResult:
-            return StepResult("skip_to", skip_to="return_result")
-
-    with _executor(_allow({"scopes": ["read"]})) as executor:
-        executor.current_strategy.insert_before("execute", FinishEarly("finish_early"))
-        context = Context.create(Identity("actor", scopes=["read"]))
-        with pytest.raises(ACLDeniedError):
-            await executor.call_async("test.run", {}, context)
-
-
-@pytest.mark.asyncio
-async def test_scoped_dispatch_preserves_business_error_recovery() -> None:
-    class FailingModule(_Module):
-        async def execute(self, inputs: dict[str, Any], context: Context) -> dict[str, Any]:
-            raise ValueError("Business error")
-
-    class Recover:
-        def on_step_error(self, step_name: str, state: PipelineState, error: Exception) -> dict[str, Any] | None:
-            return {"recovered": True} if step_name == "execute" else None
-
-    registry = Registry()
-    registry.register("test.run", FailingModule())
-    with Executor(registry, acl=ACL([_allow({"scopes": ["read"]})])) as executor:
-        executor.current_strategy.add_step_middleware(Recover())
-        context = Context.create(Identity("actor", scopes=["read"]))
-        assert await executor.call_async("test.run", {}, context) == {"recovered": True}
-
-
-@pytest.mark.asyncio
-async def test_scoped_lookup_binds_module_before_step_observers() -> None:
-    class ClearLookupOutput:
-        def after_step(self, step_name: str, state: PipelineState, result: StepResult) -> None:
-            if step_name == "module_lookup":
-                state.context.module = None
-
-    with _executor(_allow({"scopes": ["read"]})) as executor:
-        executor.current_strategy.add_step_middleware(ClearLookupOutput())
-        context = Context.create(Identity("actor", scopes=["read"]))
-        with pytest.raises(ACLDeniedError):
-            await executor.call_async("test.run", {}, context)
-        with pytest.raises(ACLDeniedError):
-            async for _ in executor.stream("test.run", {}, context):
-                pytest.fail("A scoped stream must retain its selected module")
-
-
-@pytest.mark.parametrize("field", ["caller_id", "call_chain"])
-def test_scoped_guard_requires_the_original_child_frame(field: str) -> None:
-    identity = Identity("actor", scopes=["read"])
-    parent = Context.create(identity).child("test.parent")
-    pipeline = PipelineContext("test.run", {}, parent)
-    frame = _ScopedFrame.capture(pipeline, identity, _ScopedSteps(0, 1, 2))
-    pipeline.context = parent.child("test.run")
-    frame.require_match(pipeline)
-
-    other_child = Context.create(identity).child("test.other").child("test.run")
-    setattr(pipeline.context, field, getattr(other_child, field))
-    with pytest.raises(ACLDeniedError):
-        frame.require_match(pipeline)
-
-
-@pytest.mark.asyncio
-async def test_scoped_nested_call_and_stream_keep_the_child_frame() -> None:
-    class StreamingModule(_Module):
-        async def stream(self, inputs: dict[str, Any], context: Context) -> AsyncIterator[dict[str, Any]]:
-            yield {"caller": context.caller_id, "chain": context.call_chain}
-
-    registry = Registry()
-    registry.register("test.run", StreamingModule())
-    grant = ACLRule(["test.parent"], ["test.run"], "allow", conditions={"scopes": ["read"]})
-    caller = Context.create(Identity("actor", scopes=["read"])).child("test.parent")
-
-    with Executor(registry, acl=ACL([grant])) as executor:
-        assert await executor.call_async("test.run", {}, caller) == {"actor": "actor"}
-        chunks = [chunk async for chunk in executor.stream("test.run", {}, caller)]
-        assert chunks == [{"caller": "test.parent", "chain": ["test.parent", "test.run"]}]
-
-
 def test_audit_recursively_redacts_identity_attributes() -> None:
     root = Identity("root", attrs={"profile": {"Authorization": "signed", "name": "root"}}, scopes=["read"])
     caller = root.delegate(Identity("agent", attrs={"outer": [{"session_token": "signed"}]}), ["read"])
@@ -254,56 +74,49 @@ def test_audit_recursively_redacts_identity_attributes() -> None:
 
 
 @pytest.mark.asyncio
-async def test_scoped_approvals_bind_detached_authority_before_consuming() -> None:
-    class Handler:
-        supports_final_scope = True
-        supports_authority_scope = True
-        binding: str | None = None
+async def test_scoped_identity_requires_governed_execution() -> None:
+    registry = Registry()
+    registry.register("test.run", _Module())
+    identity = Identity("test.actor", scopes=["read"])
+    with Executor(registry) as legacy:
+        with pytest.raises(ACLDeniedError):
+            await legacy.call_async("test.run", {}, Context.create(identity))
+        assert not (await legacy.validate_async("test.run", {}, Context.create(identity))).valid
+        assert legacy.get_callable_descriptor("test.run", Context.create(identity)) is None
+        with pytest.raises(ACLDeniedError):
+            async for _ in legacy.stream("test.run", {}, Context.create(identity)):
+                pytest.fail("A legacy executor must reject scoped callers")
 
+    with Executor(registry, governed=True, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink()) as governed:
+        assert await governed.call_async("test.run", {}, Context.create(identity)) == {"actor": "test.actor"}
+        assert governed.get_callable_descriptor("test.run", Context.create(identity)) is not None
+
+
+@pytest.mark.asyncio
+async def test_governed_approval_is_bound_to_the_delegated_authority() -> None:
+    class Approval(InMemoryGovernedApprovalHandler):
         async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
-            self.binding = request.authority_key
-            assert request.context.identity is not None
+            assert request.binding is not None and request.context.identity is not None
             assert request.context.identity.attrs["key"] == "private"
-            return ApprovalResult("pending", approval_id="pending-credential")
-
-        async def check_approval(self, approval_id: str) -> ApprovalResult:
-            pytest.fail("Approval must bind the current request")
-
-        async def check_approval_for_call(self, approval_id: str, request: ApprovalRequest) -> ApprovalResult:
-            if approval_id != "pending-credential" or self.binding is None or request.authority_key != self.binding:
-                return ApprovalResult("rejected")
-            self.binding = None
-            return ApprovalResult("approved")
-
-    class Evaluate:
-        async def evaluate(self, request: PolicyEvaluationRequest) -> PolicyVerdict:
-            assert request.identity is not None
-            assert request.identity.root_subject.attrs.get("secret") in ("private", None)
-            assert request.authority_key == request.identity.authority_key()
-            request.identity.attrs["detached"] = True
-            return PolicyVerdict("require_approval")
+            self.issue_grant("authority-grant", request.binding, status="approved")
+            return ApprovalResult("pending")
 
     registry = Registry()
     registry.register("test.run", _Module())
-    handler = Handler()
+    root = Identity("root", scopes=["read", "write"])
     actor = Identity("actor", attrs={"key": "private"})
-    root = Identity("root", attrs={"secret": "private"}, scopes=["read", "write"])
     original = root.delegate(actor, ["read", "write"])
+    handler = Approval()
+    authorizer = CallbackAuthorizer(lambda request: AuthorizationDecision(verdict="require_approval"))
     with Executor(
-        registry,
-        acl=ACL([_allow({"scopes": ["read"]})]),
-        approval_handler=handler,
-        policy_evaluator=Evaluate(),
+        registry, governed=True, authorizer=authorizer, audit_sink=InMemoryAuditSink(),
+        governed_approval_handler=handler,
     ) as executor:
         with pytest.raises(ApprovalPendingError):
             await executor.call_async("test.run", {}, Context.create(original))
-        for changed in (root.delegate(actor, ["read"]), Identity("other", scopes=["read"]).delegate(actor, ["read"])):
+        for other in (root.delegate(actor, ["read"]), Identity("other", scopes=["read", "write"]).delegate(actor, ["read", "write"])):
             with pytest.raises(ApprovalDeniedError):
-                await executor.call_async(
-                    "test.run", {"_approval_token": "pending-credential"}, Context.create(changed)
-                )
-            assert handler.binding == original.authority_key()
-        assert await executor.call_async(
-            "test.run", {"_approval_token": "pending-credential"}, Context.create(original)
-        ) == {"actor": "actor"}
-        assert handler.binding is None
+                await executor.call_async("test.run", {"_approval_token": "authority-grant"}, Context.create(other))
+            assert not handler.is_consumed("authority-grant")
+        assert await executor.call_async("test.run", {"_approval_token": "authority-grant"}, Context.create(original)) == {"actor": "actor"}
+        assert handler.is_consumed("authority-grant")

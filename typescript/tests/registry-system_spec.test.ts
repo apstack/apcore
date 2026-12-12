@@ -25,7 +25,7 @@ import {
   Registry,
   MODULE_ID_PATTERN,
 } from '../src/registry/registry.js';
-import { scanExtensions } from '../src/registry/scanner.js';
+import { scanExtensions } from './fixtures/legacy-scanner.js';
 import {
   ConfigNotFoundError,
   DuplicateModuleIdError,

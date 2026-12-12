@@ -9,9 +9,12 @@
 //! surfaces a `GeneralInvalidInput` error with
 //! `details["code"] == "STREAM_CHUNK_NOT_OBJECT"` and is NOT yielded.
 
+#[path = "legacy_client.rs"]
+mod legacy_client;
+
 use apcore::context::Context;
 use apcore::module::Module;
-use apcore::{APCore, ChunkStream, ErrorCode, ModuleError};
+use apcore::{ ChunkStream, ErrorCode, ModuleError};
 use async_stream::stream;
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -74,7 +77,7 @@ impl Module for AllObjectModule {
 
 #[tokio::test]
 async fn non_object_chunk_is_rejected_before_delivery() {
-    let apcore = APCore::new();
+    let apcore = legacy_client::legacy_client();
     apcore
         .register("reject.stream", Box::new(ObjectThenStringModule))
         .unwrap();
@@ -141,7 +144,7 @@ async fn non_object_chunk_is_rejected_before_delivery() {
 
 #[tokio::test]
 async fn all_object_stream_delivers_every_chunk() {
-    let apcore = APCore::new();
+    let apcore = legacy_client::legacy_client();
     apcore
         .register("ok.stream", Box::new(AllObjectModule))
         .unwrap();

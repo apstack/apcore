@@ -38,6 +38,12 @@ jobs:
         with:
           ref: ${{ inputs.release_commit }}
           persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: apstack/apcore-kit
+          ref: ${{ vars.APCORE_KIT_CONFORMANCE_REF || 'main' }}
+          path: apcore-kit-source
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.11'
@@ -57,15 +63,43 @@ jobs:
           "$temporary/venv/bin/python" -m pip check
           "$temporary/venv/bin/python" -c 'from apcore import APCore, Registry; from importlib.util import find_spec; assert all(find_spec(name) is None for name in ("yaml", "watchdog", "aiohttp", "opentelemetry"))'
           "$temporary/venv/bin/python" -c 'from importlib.resources import files; assert files("apcore").joinpath("py.typed").is_file(), "installed wheel is missing apcore/py.typed"'
+          "$temporary/venv/bin/python" - <<'PY'
+          from importlib.metadata import metadata
+          from inspect import signature
+          from importlib.util import find_spec
+          import apcore
+          from apcore import APCore, Executor, Registry
+
+          extras = metadata("apcore").get_all("Provides-Extra", [])
+          assert not extras, f"installed Core wheel exposes dependency extras: {extras}"
+          for name in ("apcore.acl", "apcore.sys_modules", "apcore.discovery", "apcore.extensions",
+                       "apcore.bindings", "apcore.schema.loader", "apcore.schema.openai_strict",
+                       "apcore.config", "apcore.pipeline_config", "apcore.events", "apcore.observability",
+                       "apcore.registry.watcher", "apcore.registry.hot_reload_drain",
+                       "apcore.registry.filesystem_discovery", "apcore.registry.scanner",
+                       "apcore.registry.multi_class", "apcore.registry.entry_point"):
+              assert find_spec(name) is None, f"installed Core wheel includes retired module {name}"
+          for name in ("enable", "disable", "events", "sys_modules_errors"):
+              assert not hasattr(APCore, name), f"installed Core wheel includes retired API APCore.{name}"
+          for name in ("ACL", "ACLRule", "register_sys_modules"):
+              assert not hasattr(apcore, name), f"installed Core wheel includes retired export {name}"
+          for name in ("watch", "unwatch", "discover", "discover_async", "discover_multi_class", "set_discoverer"):
+              assert not hasattr(Registry, name), f"installed Core wheel includes retired API Registry.{name}"
+          assert not hasattr(apcore, "ReloadOptions")
+          assert not hasattr(apcore, "RefResolver")
+          assert "config" not in signature(Executor).parameters
+          from apcore.schema import InMemoryRefResolver, SchemaModelCompiler
+          assert InMemoryRefResolver().resolve({"type": "string"}) == {"type": "string"}
+          assert SchemaModelCompiler().generate_model({"type": "object"}, "Example").model_validate({})
+          PY
           python3 "$GITHUB_WORKSPACE/conformance/extract_doc_examples.py" python "$temporary"
           (cd quick-start && "$temporary/venv/bin/python" -I example.py)
           (cd typed-module && "$temporary/venv/bin/python" -I example.py)
           (cd invocation-budget && "$temporary/venv/bin/python" -I example.py)
-          python -m venv "$temporary/full"
-          "$temporary/full/bin/python" -m pip install "${wheel[0]}[all]"
-          "$temporary/full/bin/python" -m pip check
-          "$temporary/full/bin/python" -c 'from apcore.full import APCore, Config; from apcore.events import SubscriberRegistry; assert APCore(config=Config.from_defaults()).registry is not None'
-          (cd governed-stream && "$temporary/full/bin/python" -I example.py)
+          python -m venv "$temporary/host"
+          "$temporary/host/bin/python" -m pip install "${wheel[0]}" "$GITHUB_WORKSPACE/apcore-kit-source/python[config]"
+          "$temporary/host/bin/python" -m pip check
+          (cd governed-stream && "$temporary/host/bin/python" -I example.py)
       - name: Name the prepared artifact
         id: archive
         env:

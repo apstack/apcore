@@ -19,15 +19,14 @@ from typing import Any
 
 import pytest
 
-from apcore.acl import ACL, ACLRule
+from acl_provider_fixture import MemoryAclProvider, ProviderRule
 from apcore.builtin_steps import build_standard_strategy
-from apcore.config import Config
 from apcore.context import Context, Identity
-from apcore.executor import Executor
+from apcore.executor import Executor, ExecutorSettings
 from apcore.module import Change, PreviewResult
 from apcore.pipeline import PipelineState
 from apcore.registry import Registry
-from apcore.schema.loader import SchemaLoader
+from apcore.schema.model import SchemaModelCompiler
 from conformance.canonical_fixtures import load_fixture
 
 _FIXTURE = load_fixture("preflight_disclosure.json")
@@ -38,7 +37,7 @@ _SENTINEL: str = _CONTRACT["sentinel"]
 # fixture's JSON Schema goes through the same converter a real module's contract
 # does — otherwise the schema case below would validate nothing and pass for the
 # wrong reason.
-_LOADER = SchemaLoader(Config({}))
+_LOADER = SchemaModelCompiler()
 _INPUT_SCHEMA = _LOADER.generate_model(_CONTRACT["input_schema"], "PreflightDisclosureInput")
 _OUTPUT_SCHEMA = _LOADER.generate_model(_CONTRACT["output_schema"], "PreflightDisclosureOutput")
 
@@ -73,15 +72,15 @@ class _DestructiveModule:
 
 def _run_case(tc: dict[str, Any]) -> tuple[Any, _DestructiveModule]:
     spec = tc["input"]
-    registry = Registry(Config({}))
+    registry = Registry()
     module = _DestructiveModule()
     registry.register(_CONTRACT["module_id"], module)
 
-    acl = ACL(
-        rules=[ACLRule(**rule) for rule in spec["acl_rules"]],
+    acl = MemoryAclProvider(
+        rules=[ProviderRule(**rule) for rule in spec["acl_rules"]],
         default_effect=spec["default_effect"],
     )
-    executor = Executor(registry, acl=acl, config=Config({}))
+    executor = Executor(registry, acl=acl, settings=ExecutorSettings())
     context = Context.create(identity=Identity(id=spec["caller_id"], type="module"))
 
     result = executor.validate(_CONTRACT["module_id"], spec["inputs"], context)
@@ -158,7 +157,7 @@ def test_preflight_does_not_run_step_middleware() -> None:
     registry.register(_CONTRACT["module_id"], module)
     strategy = build_standard_strategy(registry=registry)
     strategy.add_step_middleware(Middleware())
-    executor = Executor(registry, acl=ACL(rules=[], default_effect="deny"), strategy=strategy)
+    executor = Executor(registry, acl=MemoryAclProvider(rules=[], default_effect="deny"), strategy=strategy)
 
     result = executor.validate(_CONTRACT["module_id"], {})
 

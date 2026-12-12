@@ -175,9 +175,9 @@ in the budget. Preflight runs independently of the budget.
 
     <!-- executable-example: invocation-budget -->
     ```python
-    from apcore import APCore, CallBudget, Context
+    from apcore import APCore, APCoreOptions, AllowAllAuthorizer, CallBudget, Context, NoopAuditSink
 
-    client = APCore()
+    client = APCore(options=APCoreOptions(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()))
     budget = CallBudget(max_calls=8, max_cost=20, estimated_costs={"reports.render": 2})
     context = Context.create().with_budget(budget)
 
@@ -202,9 +202,9 @@ in the budget. Preflight runs independently of the budget.
     <!-- executable-example: invocation-budget -->
     ```typescript
     import assert from 'node:assert/strict';
-    import { APCore, CallBudget, Context } from 'apcore-js';
+    import { APCore, AllowAllAuthorizer, CallBudget, Context, NoopAuditSink } from 'apcore-js';
 
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
     const budget = new CallBudget({ maxCalls: 8, maxCost: 20, estimatedCosts: { 'reports.render': 2 } });
     const context = Context.create().withBudget(budget);
     await client.register('reports.render', {
@@ -229,7 +229,9 @@ in the budget. Preflight runs independently of the budget.
 
     <!-- executable-example: invocation-budget -->
     ```rust
-    use apcore::{APCore, CallBudget, Context, ModuleError};
+    use apcore::{
+        APCore, AllowAllAuthorizer, CallBudget, Context, GovernedClientOptions, GovernedConfig, ModuleError, NoopAuditSink,
+    };
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
@@ -252,7 +254,13 @@ in the budget. Preflight runs independently of the budget.
 
     #[tokio::main]
     async fn main() -> Result<(), ModuleError> {
-        let client = APCore::new();
+        let mut governed_config = GovernedConfig::default();
+        governed_config.authorizer = Some(Arc::new(AllowAllAuthorizer));
+        governed_config.audit_sink = Some(Arc::new(NoopAuditSink));
+        let client = APCore::in_memory_governed(GovernedClientOptions {
+            governed_config,
+            ..Default::default()
+        });
         render::DECLARATION.register(&client)?;
         let budget = Arc::new(CallBudget::new(
             Some(8),

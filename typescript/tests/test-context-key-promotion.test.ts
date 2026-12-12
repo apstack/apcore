@@ -2,18 +2,15 @@ import { describe, it, expect } from 'vitest';
 import { ContextKey } from '../src/context-key.js';
 import { Context } from '../src/context.js';
 import {
-  TRACING_SPANS, TRACING_SAMPLED, METRICS_STARTS,
-  LOGGING_START, REDACTED_OUTPUT, RETRY_COUNT_BASE,
+  METRICS_STARTS,
+  REDACTED_OUTPUT,
 } from '../src/context-keys.js';
 
 describe('ContextKey v0.22.0 promotion (#63)', () => {
   it('builtin identifiers match spec §1.5', () => {
-    expect(TRACING_SPANS.name).toBe('_apcore.mw.tracing.spans');
-    expect(TRACING_SAMPLED.name).toBe('_apcore.mw.tracing.sampled');
     expect(METRICS_STARTS.name).toBe('_apcore.mw.metrics.starts');
-    expect(LOGGING_START.name).toBe('_apcore.mw.logging.start_time');
     expect(REDACTED_OUTPUT.name).toBe('_apcore.executor.redacted_output');
-    expect(RETRY_COUNT_BASE.name).toBe('_apcore.mw.retry.count');
+
   });
 
   it('key-anchored API round-trips', () => {

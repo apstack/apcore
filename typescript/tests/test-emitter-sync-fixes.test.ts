@@ -8,8 +8,8 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { EventEmitter, createEvent } from '../src/events/emitter.js';
-import type { ApCoreEvent, EventSubscriber } from '../src/events/emitter.js';
+import { EventEmitter, createEvent } from './legacy-events/emitter.js';
+import type { ApCoreEvent, EventSubscriber } from './legacy-events/emitter.js';
 
 describe('EventEmitter.shutdown (A-D-028)', () => {
   it('emit() delivers nothing after shutdown()', async () => {

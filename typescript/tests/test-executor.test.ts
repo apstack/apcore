@@ -1,10 +1,11 @@
+import { testAccessProvider } from './access-provider.js';
 import { describe, it, expect, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Context, createIdentity } from '../src/context.js';
 import { Executor, redactSensitive, REDACTED_VALUE } from '../src/executor.js';
 import { FunctionModule } from '../src/decorator.js';
 import { MAX_MODULE_ID_LENGTH, Registry } from '../src/registry/registry.js';
-import { ACL } from '../src/acl.js';
+
 import { Middleware } from '../src/middleware/base.js';
 import {
   ModuleNotFoundError,
@@ -241,9 +242,7 @@ describe('Executor', () => {
     const registry = new Registry();
     registry.register('secret', createSimpleModule('secret'));
 
-    const acl = new ACL([
-      { callers: ['@external'], targets: ['secret'], effect: 'deny', description: 'deny all' },
-    ], 'deny');
+    const acl = testAccessProvider('deny');
 
     const executor = new Executor({ registry, acl });
     await expect(executor.call('secret')).rejects.toThrow(ACLDeniedError);
@@ -253,9 +252,7 @@ describe('Executor', () => {
     const registry = new Registry();
     registry.register('public', createSimpleModule('public'));
 
-    const acl = new ACL([
-      { callers: ['*'], targets: ['*'], effect: 'allow', description: 'allow all' },
-    ], 'deny');
+    const acl = testAccessProvider('allow');
 
     const executor = new Executor({ registry, acl });
     const result = await executor.call('public', { name: 'World' });
@@ -369,11 +366,12 @@ describe('Executor', () => {
         return { changes: [{ action: 'update', target: 'sample', summary: 'sample update' }] };
       },
     });
-    const acl = new class extends ACL {
-      override async asyncCheckAccess(): Promise<never> {
+    const acl = {
+      ...testAccessProvider('deny'),
+      async asyncCheckAccess(): Promise<never> {
         throw new Error('Authorization provider unavailable');
-      }
-    }([], 'deny');
+      },
+    };
     const executor = new Executor({ registry, acl });
     const result = await executor.validate('test.preview', {});
     expect(result.valid).toBe(false);
@@ -509,7 +507,7 @@ describe('Executor', () => {
     });
     registry.register('access.test', mod);
 
-    const acl = new ACL([], 'deny');
+    const acl = testAccessProvider('deny');
     const executor = new Executor({ registry, acl });
     const result = await executor.validate('access.test', { x: 42 });
     expect(result.valid).toBe(false);
@@ -624,7 +622,7 @@ describe('Executor.fromRegistry', () => {
     const module = createSimpleModule('secure.mod');
     registry.register('secure.mod', module);
 
-    const acl = new ACL([], 'deny');
+    const acl = testAccessProvider('deny');
     const executor = Executor.fromRegistry(registry, null, acl);
 
     await expect(executor.call('secure.mod', {})).rejects.toBeInstanceOf(ACLDeniedError);
@@ -641,7 +639,7 @@ describe('setAcl / setApprovalHandler on strategies without those steps', () => 
   it('warns via console.warn when setAcl is called on a strategy without BuiltinACLCheck', () => {
     const registry = new Registry();
     const executor = new Executor({ registry, strategy: 'internal' });
-    const acl = new ACL([], 'deny');
+    const acl = testAccessProvider('deny');
     const warns: string[] = [];
     const origWarn = console.warn;
     console.warn = (...args: unknown[]) => warns.push(String(args[0]));

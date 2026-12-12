@@ -10,13 +10,13 @@
 //!
 //! API mapping note:
 //!   Python phrases these as module-level functions in `apcore.schema.hardening`
-//!   (`validate_schema_dict`, `content_hash`) and `RefResolver`. The idiomatic
+//!   (`validate_schema_dict`, `content_hash`) and `InMemoryRefResolver`. The idiomatic
 //!   Rust surface is:
 //!     - `apcore::schema::SchemaValidator::validate(value, schema) -> ValidationResult`
 //!       and `validate_detailed(...) -> DetailedValidationResult` (carries
 //!       `error_code: Option<ErrorCode>`). Neither raises — failures are reported
 //!       via the result object (D10-012), matching the Python `validate` contract.
-//!     - `apcore::schema::RefResolver::new()` / `with_max_depth(usize)` plus
+//!     - `apcore::schema::InMemoryRefResolver::default()` / `with_max_depth(usize)` plus
 //!       `resolve(&Value) -> Result<Value, ModuleError>`. Rust resolves the whole
 //!       document in one traversal (no separate `resolve_ref`/`schemas_dir`).
 //!     - `apcore::schema::content_hash(&Value) -> String`.
@@ -24,7 +24,7 @@
 //! These tests are READ-ONLY contract verification — they never modify src/.
 
 use apcore::errors::{ErrorCode, ModuleError};
-use apcore::schema::{content_hash, RefResolver, SchemaValidator};
+use apcore::schema::{content_hash, InMemoryRefResolver, SchemaValidator};
 use serde_json::{json, Value};
 
 // ---------------------------------------------------------------------------
@@ -218,8 +218,8 @@ fn schema_system_validate_property_pure_idempotent() {
 }
 
 // ===========================================================================
-// Contract: RefResolver -- $ref resolution
-//   Rust surface: RefResolver::new() / with_max_depth(usize)
+// Contract: InMemoryRefResolver -- $ref resolution
+//   Rust surface: InMemoryRefResolver::default() / with_max_depth(usize)
 //                 .resolve(&Value) -> Result<Value, ModuleError>
 // ===========================================================================
 
@@ -228,9 +228,9 @@ fn schema_system_validate_property_pure_idempotent() {
 fn schema_system_resolve_ref_input_construction() {
     // Construction: a default resolver caps recursion at max_depth == 32; an
     // explicit cap is accepted via `with_max_depth`.
-    let resolver = RefResolver::new();
+    let resolver = InMemoryRefResolver::default();
     assert_eq!(resolver.max_depth(), 32, "default max_depth is 32");
-    let custom = RefResolver::with_max_depth(8);
+    let custom = InMemoryRefResolver::new(std::collections::HashMap::new(), 8);
     assert_eq!(custom.max_depth(), 8);
 }
 
@@ -240,7 +240,7 @@ fn schema_system_resolve_ref_input_resolve_ref_params() {
     // Rust resolves the whole document in one `resolve(&schema)` traversal
     // (no separate `resolve_ref(ref_string, current_file)` surface). A local
     // `#/definitions/...` $ref MUST inline into the parent document.
-    let resolver = RefResolver::new();
+    let resolver = InMemoryRefResolver::default();
     let schema = json!({
         "type": "object",
         "properties": { "addr": { "$ref": "#/definitions/Address" } },
@@ -254,7 +254,7 @@ fn schema_system_resolve_ref_input_resolve_ref_params() {
 #[test]
 fn schema_system_resolve_return_inline_resolved() {
     // On success: the requested local ($ref) is inlined into the parent doc.
-    let resolver = RefResolver::new();
+    let resolver = InMemoryRefResolver::default();
     let schema = json!({
         "type": "object",
         "properties": { "addr": { "$ref": "#/definitions/Address" } },
@@ -269,7 +269,7 @@ fn schema_system_resolve_return_inline_resolved() {
 #[test]
 fn schema_system_resolve_side_effect_input_not_mutated() {
     // The input document is never mutated (a resolved copy is returned).
-    let resolver = RefResolver::new();
+    let resolver = InMemoryRefResolver::default();
     let schema = json!({
         "type": "object",
         "properties": { "addr": { "$ref": "#/definitions/Address" } },
@@ -291,7 +291,7 @@ fn schema_system_resolve_side_effect_input_not_mutated() {
 #[test]
 fn schema_system_resolve_error_circular_ref() {
     // SchemaCircularRefError(code=SCHEMA_CIRCULAR_REF) on a $ref cycle.
-    let resolver = RefResolver::new();
+    let resolver = InMemoryRefResolver::default();
     let schema = json!({
         "$ref": "#/definitions/A",
         "definitions": {
@@ -311,7 +311,7 @@ fn schema_system_resolve_error_ref_not_found() {
     // `ErrorCode::SchemaNotFound` (wire `SCHEMA_NOT_FOUND`) — the symbol named
     // by the schema-system Contract ### Errors block, emitted identically
     // across all three SDKs.
-    let resolver = RefResolver::new();
+    let resolver = InMemoryRefResolver::default();
     let schema = json!({ "$ref": "#/definitions/DoesNotExist", "definitions": {} });
     let err = resolver
         .resolve(&schema)
@@ -324,7 +324,7 @@ fn schema_system_resolve_error_ref_not_found() {
 #[test]
 fn schema_system_resolve_ref_property_async_false() {
     // Property: async == false. `resolve` returns a value directly (no .await).
-    let resolver = RefResolver::new();
+    let resolver = InMemoryRefResolver::default();
     let out = resolver
         .resolve(&json!({ "type": "object" }))
         .expect("resolve succeeds");
@@ -339,7 +339,7 @@ async fn schema_system_resolve_property_thread_safe() {
     let mut handles = Vec::new();
     for i in 0..8 {
         handles.push(tokio::spawn(async move {
-            let resolver = RefResolver::new();
+            let resolver = InMemoryRefResolver::default();
             let schema = json!({
                 "type": "object",
                 "properties": { "v": { "$ref": "#/definitions/V" } },
@@ -365,7 +365,7 @@ async fn schema_system_resolve_property_thread_safe() {
 fn schema_system_resolve_property_idempotent() {
     // Property: idempotent == true. Re-resolving the same input yields an equal
     // resolved document.
-    let resolver = RefResolver::new();
+    let resolver = InMemoryRefResolver::default();
     let schema = json!({
         "type": "object",
         "properties": { "addr": { "$ref": "#/definitions/Address" } },
@@ -381,7 +381,7 @@ fn schema_system_resolve_property_idempotent() {
 fn schema_system_resolve_error_max_depth_exceeded() {
     // max_depth caps recursion; exceeding it MUST emit
     // SchemaMaxDepthExceededError(code=SCHEMA_MAX_DEPTH_EXCEEDED).
-    let resolver = RefResolver::with_max_depth(3);
+    let resolver = InMemoryRefResolver::new(std::collections::HashMap::new(), 3);
     let schema = json!({
         "$ref": "#/definitions/A",
         "definitions": {

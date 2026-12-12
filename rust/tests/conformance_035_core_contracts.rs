@@ -16,12 +16,13 @@ use apcore::authorizer::{
 };
 use apcore::perception::{
     AlertEvent, AlertThreshold, ErrorHistory, ThresholdAlertMiddleware, UsageCollector,
+    UsageMiddleware,
 };
 use apcore::registry::ModuleDescriptor;
 use apcore::{
     canonical_args_digest, deadline_race_error_code, ApprovalBinding, ApprovalConsumeResult,
     ApprovalRequest, ApprovalResult, ApprovalVerification, AuditAck, AuditFailurePolicy,
-    AuditPhase, AuditRecord, AuditSink, CancelReason, CancelToken, Config, Context, ErrorCode,
+    AuditPhase, AuditRecord, AuditSink, CancelReason, CancelToken, Context, ErrorCode,
     ExecutionPolicy, Executor, FakeClock, GovernedApprovalHandler, GovernedConfig,
     InMemoryAuditSink, InMemoryGovernedApprovalHandler, Middleware, Module, ModuleAnnotations,
     ModuleError, Registry,
@@ -134,7 +135,7 @@ async fn test_two_phase_authorization_fixture() {
             );
             let mut gov = GovernedConfig::default();
             gov.authorizer = Some(auth.clone());
-            let exe = Executor::new(reg.clone(), Arc::new(Config::in_memory())).with_governed(gov);
+            let exe = Executor::in_memory_governed(reg.clone(), gov);
             let page = exe
                 .list_callable(Some(&ctx), apcore::CapabilityQuery::default())
                 .unwrap();
@@ -221,7 +222,7 @@ async fn test_two_phase_authorization_fixture() {
         gov.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
         gov.normalizers.push(normalizer);
 
-        let exe = Executor::new(reg, Arc::new(Config::in_memory())).with_governed(gov);
+        let exe = Executor::in_memory_governed(reg, gov);
         let inputs = case.get("inputs").cloned().unwrap_or_else(|| json!({}));
         let err_code = if case["entry"].as_str() == Some("preview") {
             let pre = exe
@@ -506,8 +507,7 @@ async fn test_final_snapshot_approval_binding_fixture() {
         gov.policy = Some(policy);
         gov.clock = Some(clock.clone());
 
-        let exe =
-            Arc::new(Executor::new(reg.clone(), Arc::new(Config::in_memory())).with_governed(gov));
+        let exe = Arc::new(Executor::in_memory_governed(reg.clone(), gov));
 
         let mut call_inputs = base_inputs.clone();
         if let Some(cred) = supply_cred {
@@ -653,6 +653,66 @@ struct SpySink {
     recorded: Arc<Mutex<Vec<AuditRecord>>>,
 }
 
+#[tokio::test]
+async fn audit_capture_is_local_to_each_call_with_shared_application_data() {
+    let registry = Registry::new();
+    registry
+        .register_module(
+            "audit.capture",
+            Box::new(AuditMod {
+                input_schema: json!({"type": "object"}),
+                behavior: "success".into(),
+                starts: Default::default(),
+            }),
+        )
+        .unwrap();
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let mut governance = GovernedConfig::default();
+    governance.authorizer = Some(Arc::new(AllowAllAuthorizer));
+    governance.audit_sink = Some(Arc::new(SpySink {
+        intent_ack: false,
+        outcome_ack: true,
+        order_log: Default::default(),
+        recorded: records.clone(),
+    }));
+    governance.audit_failure_policy = AuditFailurePolicy::FailOpen;
+    let executor = Executor::in_memory_governed(registry, governance);
+    let parent = Context::anonymous();
+    let (first, first_capture) = parent
+        .clone()
+        .with_idempotency_key("first")
+        .with_audit_diagnostic_capture();
+    let (second, second_capture) = parent
+        .with_idempotency_key("second")
+        .with_audit_diagnostic_capture();
+    let (one, two) = tokio::join!(
+        executor.call("audit.capture", json!({}), Some(&first), None),
+        executor.call("audit.capture", json!({}), Some(&second), None),
+    );
+    one.unwrap();
+    two.unwrap();
+    let one = first_capture.diagnostic().unwrap();
+    let two = second_capture.diagnostic().unwrap();
+    assert_eq!(one.trace_id, two.trace_id);
+    assert_ne!(one.attempt_id, two.attempt_id);
+    for (diagnostic, key) in [(&one, "first"), (&two, "second")] {
+        assert_eq!(
+            diagnostic.audit_status,
+            apcore::AuditStatus::DroppedFailOpen
+        );
+        assert_eq!(diagnostic.execution_state, apcore::ExecutionState::Executed);
+        assert_eq!(diagnostic.idempotency_key.as_deref(), Some(key));
+        assert!(records.lock().unwrap().iter().any(|record| {
+            record.audit_id == diagnostic.audit_id && record.phase == AuditPhase::Intent
+        }));
+    }
+    executor
+        .call("audit.capture", json!({}), Some(&first), None)
+        .await
+        .unwrap();
+    assert_eq!(first_capture.diagnostic().as_ref(), Some(&one));
+}
+
 #[async_trait]
 impl AuditSink for SpySink {
     async fn record(&self, entry: AuditRecord) -> Result<AuditAck, ModuleError> {
@@ -679,6 +739,8 @@ impl AuditSink for SpySink {
 #[derive(Debug)]
 struct ObserverMw {
     order_log: Arc<Mutex<Vec<String>>>,
+    recovery: Option<Value>,
+    after_replacement: Option<Value>,
 }
 
 #[async_trait]
@@ -697,21 +759,25 @@ impl Middleware for ObserverMw {
     async fn after(
         &self,
         _mid: &str,
-        _inp: Value,
-        _out: Value,
-        _ctx: &Context<Value>,
+        inputs: Value,
+        output: Value,
+        context: &Context<Value>,
     ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
+        assert_eq!(json!(context.redacted_inputs), inputs);
+        assert_eq!(json!(context.redacted_output), output);
+        self.order_log.lock().unwrap().push("after".into());
+        Ok(self.after_replacement.clone())
     }
     async fn on_error(
         &self,
         _mid: &str,
-        _inp: Value,
+        inputs: Value,
         _err: &ModuleError,
-        _ctx: &Context<Value>,
+        context: &Context<Value>,
     ) -> Result<Option<Value>, ModuleError> {
+        assert_eq!(json!(context.redacted_inputs), inputs);
         self.order_log.lock().unwrap().push("on_error".into());
-        Ok(None)
+        Ok(self.recovery.clone())
     }
 }
 
@@ -784,19 +850,31 @@ async fn test_audit_side_effect_semantics_fixture() {
         };
         gov.approval_handler = Some(handler);
 
-        let exe = Executor::new(reg, Arc::new(Config::in_memory())).with_governed(gov);
+        let exe = Executor::in_memory_governed(reg, gov);
         exe.middleware_manager
             .add(Box::new(ObserverMw {
                 order_log: order_log.clone(),
+                recovery: case.get("on_error_recovery").cloned(),
+                after_replacement: case.get("after_replacement").cloned(),
             }))
             .unwrap();
 
-        let ctx = Context::anonymous().with_idempotency_key("idem-1");
+        let (ctx, capture) = Context::anonymous()
+            .with_idempotency_key("idem-1")
+            .with_audit_diagnostic_capture();
         let res = exe.call(module_id, call_inputs, Some(&ctx), None).await;
+        if let Some(result) = expected.get("result") {
+            assert_eq!(res.as_ref().ok(), Some(result), "case {case_id}: {res:?}");
+        }
         let caught = res.err();
         let diag = exe
             .governed_config()
             .and_then(GovernedConfig::last_diagnostic);
+        assert_eq!(
+            capture.diagnostic(),
+            diag,
+            "case {case_id}: invocation capture"
+        );
 
         if expected.get("error_code").is_some() {
             assert_eq!(
@@ -857,6 +935,9 @@ async fn test_audit_side_effect_semantics_fixture() {
             let aud_pos = log.iter().position(|s| s == "audit_outcome").unwrap();
             let err_pos = log.iter().position(|s| s == "on_error").unwrap();
             assert!((aud_pos < err_pos) == v, "case {case_id}: ordering");
+        }
+        if let Some(order) = expected.get("observer_order") {
+            assert_eq!(json!(*order_log.lock().unwrap()), *order, "case {case_id}");
         }
         if let Some(v) = expected.get("secret_in_audit").and_then(Value::as_bool) {
             let serialized = serde_json::to_string(&*recorded.lock().unwrap()).unwrap();
@@ -1058,8 +1139,7 @@ async fn test_registry_generation_replace_fixture() {
                 gov.authorizer = Some(Arc::new(AllowAllAuthorizer));
                 gov.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
                 gov.approval_handler = Some(handler);
-                let exe =
-                    Executor::new(reg.clone(), Arc::new(Config::in_memory())).with_governed(gov);
+                let exe = Executor::in_memory_governed(reg.clone(), gov);
                 let err = exe
                     .call(
                         module_id,
@@ -1310,6 +1390,7 @@ fn test_perception_pure_memory_fixture() {
         let case_id = case["id"].as_str().unwrap();
         let expected = &case["expected"];
         match case["action"].as_str().unwrap() {
+            "error_history_replay" => continue, // Driven by test_observability_hardening_conformance.
             "error_history_evict" => {
                 let clk = Arc::new(FakeClock::new(100, None));
                 let hist = ErrorHistory::new(
@@ -1466,6 +1547,9 @@ fn test_perception_pure_memory_fixture() {
 
 struct StreamDemoMod {
     started: Arc<AtomicBool>,
+    output_schema: Value,
+    empty: bool,
+    native: bool,
 }
 
 #[async_trait]
@@ -1477,24 +1561,328 @@ impl Module for StreamDemoMod {
         json!({"type": "object"})
     }
     fn output_schema(&self) -> Value {
-        json!({"type": "object"})
+        self.output_schema.clone()
     }
     async fn execute(&self, _inputs: Value, _ctx: &Context<Value>) -> Result<Value, ModuleError> {
         self.started.store(true, Ordering::SeqCst);
         Ok(json!({"part": 1}))
     }
     fn as_streaming(&self) -> Option<&dyn apcore::StreamingModule> {
-        Some(self)
+        self.native.then_some(self)
     }
 }
 
 impl apcore::StreamingModule for StreamDemoMod {
     fn stream_typed(&self, _inputs: Value, _ctx: &Context<Value>) -> apcore::ChunkStream {
         self.started.store(true, Ordering::SeqCst);
-        Box::pin(async_stream::try_stream! {
-            yield json!({"part": 1});
-            yield json!({"part": 2});
+        let chunks = if self.empty {
+            vec![]
+        } else {
+            vec![json!({"part": 1}), json!({"part": 2})]
+        };
+        Box::pin(futures_util::stream::iter(chunks.into_iter().map(Ok)))
+    }
+}
+
+#[tokio::test]
+async fn test_governed_stream_receipt_reports_validation_and_after_outcomes() {
+    use apcore::{StreamEndReason, StreamFailureDisposition, StreamSkipReason, StreamStepOutcome};
+    use futures_util::StreamExt;
+
+    for (valid, empty) in [(true, false), (false, false), (true, true)] {
+        let registry = Registry::new();
+        registry
+            .register_versioned(
+                "demo.stream",
+                Box::new(StreamDemoMod {
+                    started: Arc::new(AtomicBool::new(false)),
+                    output_schema: json!({"type": "object", "properties": {"part": {
+                        "type": if valid { "integer" } else { "string" },
+                    }}}),
+                    empty,
+                    native: true,
+                }),
+                Some("1.0.0"),
+                None,
+            )
+            .unwrap();
+        let audit = Arc::new(InMemoryAuditSink::default());
+        let mut config = GovernedConfig::default();
+        config.audit_sink = Some(audit.clone());
+        config.authorizer = Some(Arc::new(AllowAllAuthorizer));
+        let executor = Executor::in_memory_governed(registry, config);
+        let after_calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&after_calls);
+        executor
+            .use_middleware(Box::new(apcore::middleware::adapters::AfterAdapter::new(
+                "ignored_failure",
+                move |_, _, _, _| {
+                    let audit = Arc::clone(&audit);
+                    let observed = Arc::clone(&observed);
+                    async move {
+                        assert_eq!(audit.records().last().unwrap().phase, AuditPhase::Outcome);
+                        observed.fetch_add(1, Ordering::SeqCst);
+                        Err(ModuleError::new(
+                            ErrorCode::ModuleExecuteError,
+                            "observer failed",
+                        ))
+                    }
+                },
+            )))
+            .unwrap();
+
+        let (mut chunks, completion) =
+            executor.stream_with_completion("demo.stream", json!({}), None, None);
+        if !empty {
+            assert_eq!(chunks.next().await.unwrap().unwrap(), json!({"part": 1}));
+            assert_eq!(chunks.next().await.unwrap().unwrap(), json!({"part": 2}));
+        }
+        if valid {
+            assert!(chunks.next().await.is_none());
+        } else {
+            assert_eq!(
+                chunks.next().await.unwrap().unwrap_err().code,
+                ErrorCode::SchemaValidationError
+            );
+        }
+
+        let receipt = completion.await;
+        assert_eq!(
+            receipt.output,
+            Some(if empty { json!({}) } else { json!({"part": 2}) })
+        );
+        if valid {
+            assert_eq!(receipt.reason, StreamEndReason::Completed);
+            assert_eq!(receipt.output_validation, StreamStepOutcome::Passed);
+            assert_eq!(
+                receipt.middleware_after,
+                StreamStepOutcome::Failed {
+                    disposition: StreamFailureDisposition::Ignored
+                }
+            );
+            assert_eq!(after_calls.load(Ordering::SeqCst), 1);
+        } else {
+            assert_eq!(receipt.reason, StreamEndReason::Failed);
+            assert_eq!(
+                receipt.output_validation,
+                StreamStepOutcome::Failed {
+                    disposition: StreamFailureDisposition::Unhandled
+                }
+            );
+            assert_eq!(
+                receipt.middleware_after,
+                StreamStepOutcome::Skipped {
+                    reason: StreamSkipReason::NotReached
+                }
+            );
+            assert_eq!(after_calls.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_governed_stream_fallback_delivers_only_after_validation_and_audit() {
+    use apcore::{StreamFailureDisposition, StreamStepOutcome};
+    use futures_util::StreamExt;
+
+    for (valid, audit_ack, error_code) in [
+        (true, true, None),
+        (false, true, Some("SCHEMA_VALIDATION_ERROR")),
+        (true, false, Some("AUDIT_POST_COMMIT_FAILED")),
+    ] {
+        let registry = Registry::new();
+        registry
+            .register_versioned(
+                "demo.fallback",
+                Box::new(StreamDemoMod {
+                    started: Arc::new(AtomicBool::new(false)),
+                    output_schema: json!({"type": "object", "properties": {"part": {
+                        "type": if valid { "integer" } else { "string" },
+                    }}}),
+                    empty: false,
+                    native: false,
+                }),
+                Some("1.0.0"),
+                None,
+            )
+            .unwrap();
+        let recorded = Arc::new(Mutex::new(vec![]));
+        let mut config = GovernedConfig::default();
+        config.authorizer = Some(Arc::new(AllowAllAuthorizer));
+        config.audit_sink = Some(Arc::new(SpySink {
+            intent_ack: true,
+            outcome_ack: audit_ack,
+            order_log: Arc::new(Mutex::new(vec![])),
+            recorded: Arc::clone(&recorded),
+        }));
+        let executor = Executor::in_memory_governed(registry, config);
+        let (mut chunks, completion) =
+            executor.stream_with_completion("demo.fallback", json!({}), None, None);
+        let first = chunks.next().await.unwrap();
+        assert_eq!(
+            recorded.lock().unwrap().last().unwrap().phase,
+            AuditPhase::Outcome
+        );
+        if let Some(code) = error_code {
+            assert_eq!(first.unwrap_err().wire_code(), code);
+        } else {
+            assert_eq!(first.unwrap(), json!({"part": 1}));
+        }
+        assert!(chunks.next().await.is_none());
+        let receipt = completion.await;
+        assert_eq!(
+            receipt.output,
+            error_code.is_none().then(|| json!({"part": 1}))
+        );
+        assert_eq!(
+            receipt.output_validation,
+            if valid {
+                StreamStepOutcome::Passed
+            } else {
+                StreamStepOutcome::Failed {
+                    disposition: StreamFailureDisposition::Unhandled,
+                }
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_governed_stream_observer_timeout_or_cancellation_cannot_change_the_audited_result() {
+    use apcore::{StreamEndReason, StreamFailureDisposition, StreamStepOutcome};
+    use futures_util::StreamExt;
+
+    for (native, cancel) in [(true, true), (true, false), (false, true), (false, false)] {
+        let registry = Registry::new();
+        registry
+            .register_versioned(
+                "demo.observed",
+                Box::new(StreamDemoMod {
+                    started: Arc::new(AtomicBool::new(false)),
+                    output_schema: json!({"type": "object"}),
+                    empty: false,
+                    native,
+                }),
+                Some("1.0.0"),
+                None,
+            )
+            .unwrap();
+        let audit = Arc::new(InMemoryAuditSink::default());
+        let clock = Arc::new(FakeClock::new(0, None));
+        let mut config = GovernedConfig::default();
+        config.authorizer = Some(Arc::new(AllowAllAuthorizer));
+        config.audit_sink = Some(audit.clone());
+        config.clock = Some(clock.clone());
+        let executor = Executor::in_memory_governed(registry, config);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let observed = Arc::clone(&entered);
+        executor
+            .use_middleware(Box::new(apcore::middleware::adapters::AfterAdapter::new(
+                "pending_observer",
+                move |_, _, _, _| {
+                    let observed = Arc::clone(&observed);
+                    async move {
+                        observed.notify_one();
+                        std::future::pending().await
+                    }
+                },
+            )))
+            .unwrap();
+        let token = CancelToken::new();
+        let mut context = Context::anonymous();
+        context.cancel_token = Some(token.clone());
+        context.global_deadline = Some(1.0);
+        let (mut chunks, completion) =
+            executor.stream_with_completion("demo.observed", json!({}), Some(&context), None);
+        if native {
+            assert_eq!(chunks.next().await.unwrap().unwrap(), json!({"part": 1}));
+            assert_eq!(chunks.next().await.unwrap().unwrap(), json!({"part": 2}));
+        }
+        let (next, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(chunks.next(), async {
+                entered.notified().await;
+                assert_eq!(audit.records().last().unwrap().phase, AuditPhase::Outcome);
+                if cancel {
+                    token.cancel();
+                } else {
+                    clock.advance(1000);
+                }
+            })
         })
+        .await
+        .expect("a stalled observer must not block governed settlement");
+        if native {
+            assert!(next.is_none());
+        } else {
+            assert_eq!(next.unwrap().unwrap(), json!({"part": 1}));
+            assert!(chunks.next().await.is_none());
+        }
+        let receipt = completion.await;
+        assert_eq!(receipt.reason, StreamEndReason::Completed);
+        assert_eq!(
+            receipt.output,
+            Some(json!({"part": if native { 2 } else { 1 }}))
+        );
+        assert_eq!(
+            receipt.middleware_after,
+            StreamStepOutcome::Failed {
+                disposition: StreamFailureDisposition::Ignored
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_governed_stream_receipt_preserves_native_cancel_and_timeout_reasons() {
+    use apcore::{StreamEndReason, StreamSkipReason, StreamStepOutcome};
+    use futures_util::StreamExt;
+
+    for (cancel, expected) in [
+        (true, StreamEndReason::Cancelled),
+        (false, StreamEndReason::TimedOut),
+    ] {
+        let registry = Registry::new();
+        registry
+            .register_versioned(
+                "demo.interrupted",
+                Box::new(StreamDemoMod {
+                    started: Arc::new(AtomicBool::new(false)),
+                    output_schema: json!({"type": "object"}),
+                    empty: false,
+                    native: true,
+                }),
+                Some("1.0.0"),
+                None,
+            )
+            .unwrap();
+        let clock = Arc::new(FakeClock::new(0, None));
+        let mut config = GovernedConfig::default();
+        config.authorizer = Some(Arc::new(AllowAllAuthorizer));
+        config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
+        config.clock = Some(clock.clone());
+        let executor = Executor::in_memory_governed(registry, config);
+        let token = CancelToken::new();
+        let mut context = Context::anonymous();
+        context.cancel_token = Some(token.clone());
+        context.global_deadline = Some(1.0);
+        let (mut chunks, completion) =
+            executor.stream_with_completion("demo.interrupted", json!({}), Some(&context), None);
+        assert_eq!(chunks.next().await.unwrap().unwrap(), json!({"part": 1}));
+        if cancel {
+            token.cancel();
+        } else {
+            clock.advance(1000);
+        }
+        assert!(chunks.next().await.unwrap().is_err());
+        let receipt = completion.await;
+        assert_eq!(receipt.reason, expected);
+        assert_eq!(receipt.output, None);
+        assert_eq!(
+            receipt.output_validation,
+            StreamStepOutcome::Skipped {
+                reason: StreamSkipReason::NotReached
+            }
+        );
     }
 }
 
@@ -1573,6 +1961,9 @@ async fn test_governed_public_paths_and_hardening() {
         "demo.stream",
         Box::new(StreamDemoMod {
             started: started.clone(),
+            output_schema: json!({"type": "object"}),
+            empty: false,
+            native: true,
         }),
         Some("1.0.0"),
         None,
@@ -1585,8 +1976,7 @@ async fn test_governed_public_paths_and_hardening() {
         Ok(AccessDecision::deny("no"))
     })));
     deny_gov.audit_sink = Some(deny_sink.clone());
-    let deny_exe =
-        Executor::new(reg.clone(), Arc::new(Config::in_memory())).with_governed(deny_gov);
+    let deny_exe = Executor::in_memory_governed(reg.clone(), deny_gov);
     let mut s = deny_exe.stream("demo.stream", json!({}), Some(&Context::anonymous()), None);
     let first = s.next().await.unwrap();
     assert!(first.is_err());
@@ -1602,8 +1992,7 @@ async fn test_governed_public_paths_and_hardening() {
     let mut allow_gov = GovernedConfig::default();
     allow_gov.authorizer = Some(Arc::new(AllowAllAuthorizer));
     allow_gov.audit_sink = Some(allow_sink.clone());
-    let allow_exe =
-        Executor::new(reg.clone(), Arc::new(Config::in_memory())).with_governed(allow_gov);
+    let allow_exe = Executor::in_memory_governed(reg.clone(), allow_gov);
     let (mut chunks, completion_handle) = allow_exe.stream_with_completion(
         "demo.stream",
         json!({}),
@@ -1617,6 +2006,8 @@ async fn test_governed_public_paths_and_hardening() {
     let completion = completion_handle.await;
     assert_eq!(collected.len(), 2);
     assert_eq!(completion.reason, apcore::StreamEndReason::Completed);
+    assert_eq!(completion.output_validation, apcore::StreamStepOutcome::Passed);
+    assert_eq!(completion.middleware_after, apcore::StreamStepOutcome::Passed);
     assert_eq!(
         allow_sink
             .records()
@@ -1636,7 +2027,7 @@ async fn test_governed_public_paths_and_hardening() {
         Ok(AccessDecision::new(DecisionVerdict::AllowConditional))
     })));
     cond_gov.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
-    let cond_exe = Executor::new(reg2, Arc::new(Config::in_memory())).with_governed(cond_gov);
+    let cond_exe = Executor::in_memory_governed(reg2, cond_gov);
     let err = cond_exe
         .call("demo.cond", json!({}), Some(&Context::anonymous()), None)
         .await
@@ -1651,12 +2042,14 @@ async fn test_governed_public_paths_and_hardening() {
     let mut out_gov = GovernedConfig::default();
     out_gov.authorizer = Some(Arc::new(AllowAllAuthorizer));
     out_gov.audit_sink = Some(out_sink.clone());
-    let out_exe = Executor::new(reg3, Arc::new(Config::in_memory())).with_governed(out_gov);
+    let out_exe = Executor::in_memory_governed(reg3, out_gov);
     let out_err = out_exe
         .call("demo.out", json!({}), Some(&Context::anonymous()), None)
         .await
         .unwrap_err();
     assert_eq!(out_err.wire_code(), "SCHEMA_VALIDATION_ERROR");
+    assert_eq!(out_err.details["errors"][0]["path"], "/count");
+    assert_eq!(out_err.details["errors"][0]["keyword"], "type");
     let outcome_rec = out_sink
         .records()
         .into_iter()
@@ -1677,7 +2070,7 @@ async fn test_governed_public_paths_and_hardening() {
     pend_gov.authorizer = Some(Arc::new(AllowAllAuthorizer));
     pend_gov.audit_sink = Some(pend_sink.clone());
     pend_gov.approval_handler = Some(pend_handler.clone());
-    let pend_exe = Executor::new(reg4, Arc::new(Config::in_memory())).with_governed(pend_gov);
+    let pend_exe = Executor::in_memory_governed(reg4, pend_gov);
     let pend_err = pend_exe
         .call("demo.pend", json!({}), Some(&Context::anonymous()), None)
         .await
@@ -1750,7 +2143,7 @@ async fn test_governed_public_paths_and_hardening() {
     slow_gov.authorizer = Some(Arc::new(AllowAllAuthorizer));
     slow_gov.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
     slow_gov.clock = Some(clk.clone());
-    let slow_exe = Executor::new(reg7, Arc::new(Config::in_memory())).with_governed(slow_gov);
+    let slow_exe = Executor::in_memory_governed(reg7, slow_gov);
     let gs = slow_exe.governance_state();
     assert!(gs.governed_assembly);
     assert!(gs.builtin_acl_gate_wired);
@@ -1819,7 +2212,7 @@ async fn test_governed_public_paths_and_hardening() {
     let mut gov8 = GovernedConfig::default();
     gov8.authorizer = Some(Arc::new(AllowAllAuthorizer));
     gov8.audit_sink = Some(sink8.clone());
-    let exe8 = Executor::new(reg8, Arc::new(Config::in_memory())).with_governed(gov8);
+    let exe8 = Executor::in_memory_governed(reg8, gov8);
 
     let page = exe8
         .list_callable(
@@ -1879,4 +2272,137 @@ async fn test_governed_public_paths_and_hardening() {
         last_outcome.redacted_output.as_ref().unwrap()["secret"],
         json!("***REDACTED***")
     );
+}
+
+#[tokio::test]
+async fn governed_usage_timing_isolates_siblings_while_audit_settles() {
+    struct TimedModule {
+        clock: Arc<FakeClock>,
+        duration_ms: i64,
+    }
+
+    #[async_trait]
+    impl Module for TimedModule {
+        fn description(&self) -> &str {
+            "Advance the execution clock"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn output_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        async fn execute(
+            &self,
+            _inputs: Value,
+            _context: &Context<Value>,
+        ) -> Result<Value, ModuleError> {
+            self.clock.advance(self.duration_ms);
+            Ok(json!({}))
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct BlockingAuditSink {
+        settling: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl AuditSink for BlockingAuditSink {
+        async fn record(&self, entry: AuditRecord) -> Result<AuditAck, ModuleError> {
+            if entry.phase == AuditPhase::Outcome && entry.module_id == "probe.first" {
+                self.settling.notify_one();
+                self.release.notified().await;
+            }
+            Ok(AuditAck {
+                acknowledged: true,
+                record_id: Some(entry.audit_id),
+                error: None,
+            })
+        }
+    }
+
+    let clock = Arc::new(FakeClock::new(0, None));
+    let registry = Arc::new(Registry::new());
+    for (id, duration_ms) in [("probe.first", 13), ("probe.second", 5)] {
+        registry
+            .register_versioned(
+                id,
+                Box::new(TimedModule {
+                    clock: clock.clone(),
+                    duration_ms,
+                }),
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    let usage = Arc::new(UsageCollector::new(60_000, Some(clock.clone())));
+    let sink = Arc::new(BlockingAuditSink::default());
+    let mut governed = GovernedConfig::default();
+    governed.authorizer = Some(Arc::new(AllowAllAuthorizer));
+    governed.audit_sink = Some(sink.clone());
+    governed.clock = Some(clock.clone());
+    let executor = Executor::in_memory_governed(registry, governed);
+    executor
+        .use_middleware(Box::new(UsageMiddleware::new(usage.clone(), Some(clock))))
+        .unwrap();
+    let parent = Context::anonymous();
+    let first = executor.call("probe.first", json!({}), Some(&parent), None);
+    let sibling = async {
+        sink.settling.notified().await;
+        let result = executor
+            .call("probe.second", json!({}), Some(&parent), None)
+            .await;
+        sink.release.notify_one();
+        result
+    };
+    let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(first, sibling)
+    })
+    .await
+    .unwrap();
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(usage.get_stats("probe.first").avg_duration_ms, 13.0);
+    assert_eq!(usage.get_stats("probe.second").avg_duration_ms, 5.0);
+    assert!(!parent
+        .data
+        .read()
+        .contains_key("_apcore.governed.duration_ms"));
+
+    for (setting, origin, code) in [
+        (
+            "executor.max_module_repeat",
+            "probe.second",
+            "CALL_FREQUENCY_EXCEEDED",
+        ),
+        (
+            "executor.max_call_depth",
+            "probe.parent",
+            "CALL_DEPTH_EXCEEDED",
+        ),
+    ] {
+        executor.update_setting(setting, &json!(1)).unwrap();
+        let nested = parent.child(origin);
+        let validation = executor
+            .validate("probe.second", &json!({}), Some(&nested))
+            .await
+            .unwrap();
+        assert!(!validation.valid);
+        assert!(validation.checks.iter().any(|check| check
+            .error
+            .as_ref()
+            .is_some_and(|error| error["code"] == code)));
+        let rejection = executor
+            .call("probe.second", json!({}), Some(&nested), None)
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.wire_code(), code);
+    }
+    assert_eq!(usage.get_stats("probe.second").call_count, 1);
 }

@@ -22,18 +22,10 @@ fn test_middleware_manager_at_crate_root() {
 #[test]
 fn test_middleware_concrete_classes_at_crate_root() {
     // Parity with apcore-python / apcore-typescript built-in middleware exports.
-    use apcore::{
-        AfterMiddleware, BeforeMiddleware, ErrorHistoryMiddleware, LoggingMiddleware,
-        MetricsMiddleware, ObsLoggingMiddleware, PlatformNotifyMiddleware, RetryMiddleware,
-        UsageMiddleware,
-    };
+    use apcore::perception::{ErrorHistoryPerceptionMiddleware, UsageMiddleware};
     // Compile-time only — referencing the type ensures it resolves at the crate root.
-    let _: Option<RetryMiddleware> = None;
-    let _: Option<LoggingMiddleware> = None;
-    let _: Option<MetricsMiddleware> = None;
     let _: Option<UsageMiddleware> = None;
-    let _: Option<ErrorHistoryMiddleware> = None;
-    let _: Option<ObsLoggingMiddleware> = None;
+    let _: Option<ErrorHistoryPerceptionMiddleware> = None;
 }
 
 #[test]
@@ -131,34 +123,13 @@ fn test_other_required_exports_at_crate_root() {
     use apcore::{
         export_generic,
         // Bindings
-        AutoSchemaValue,
-        BindingEntry,
-        BindingHandler,
-        BindingLoader,
-        BindingsFile,
         // Cancel
         CancelToken,
-        // Observability extras
-        ErrorEntry,
-        ErrorHistory,
-        // Decorator
         FunctionModule,
-        InMemoryExporter,
-        MetricsCollector,
-        OTLPExporter,
-        // Schema
-        RefResolver,
-        SchemaLoader,
+        InMemoryRefResolver,
         SchemaValidator,
-        Span,
-        SpanExporter,
-        StdoutExporter,
-        // Tracing
         TraceContext,
         TraceParent,
-        TypedBindingHandler,
-        UsageCollector,
-        UsageStats,
     };
     // Compile-time references — if any of these aren't at the crate root, this test fails to compile.
     let _: Option<CancelToken> = None;
@@ -199,74 +170,4 @@ fn test_execution_cancelled_error_at_crate_root() {
     // Verify Display (thiserror) is implemented.
     let display = format!("{err}");
     assert!(!display.is_empty());
-}
-
-#[test]
-fn test_event_subscriber_types_at_crate_root() {
-    // D1-001/D1-002: EventSubscriber trait and concrete subscriber types must be
-    // accessible from the crate root without navigating internal module paths.
-    use apcore::{EventSubscriber, WebhookSubscriber};
-    // Compile-time — constructing a concrete subscriber confirms the types resolve.
-    let sub = WebhookSubscriber::new("wh1", "https://example.com/hook", "*");
-    // Verify trait object coercion works from crate root type path.
-    let _: &dyn EventSubscriber = &sub;
-}
-
-#[test]
-fn test_subscriber_registry_is_available_at_crate_root() {
-    use apcore::SubscriberRegistry;
-
-    let registry = SubscriberRegistry::new();
-    let made = registry.create(&serde_json::json!({"type": "stdout"}));
-    assert_eq!(made.unwrap().subscriber_type(), "stdout");
-}
-
-#[test]
-fn test_sys_modules_concrete_classes_at_crate_root() {
-    // D1-004: every concrete system-module struct must be reachable from the crate
-    // root, matching apcore-python (HealthModule, HealthSummaryModule, ManifestModule,
-    // ManifestFullModule, UsageModule, UsageSummaryModule, ReloadModule,
-    // ToggleFeatureModule, UpdateConfigModule) and the equivalent apcore-typescript
-    // root exports. Previously only UpdateConfigModule was re-exported at the root.
-    use apcore::{
-        HealthModule, HealthSummaryModule, ManifestFullModule, ManifestModule, ReloadModule,
-        ToggleFeatureModule, UpdateConfigModule, UsageModule, UsageSummaryModule,
-    };
-    // Compile-time references — if any struct isn't at the crate root, this fails to compile.
-    let _: Option<HealthModule> = None;
-    let _: Option<HealthSummaryModule> = None;
-    let _: Option<ManifestModule> = None;
-    let _: Option<ManifestFullModule> = None;
-    let _: Option<UsageModule> = None;
-    let _: Option<UsageSummaryModule> = None;
-    let _: Option<ReloadModule> = None;
-    let _: Option<ToggleFeatureModule> = None;
-    let _: Option<UpdateConfigModule> = None;
-}
-
-#[test]
-fn test_async_task_manager_at_crate_root() {
-    // sync B-020 / v0.19.0: AsyncTaskManager is re-exported from the crate root
-    // after being reintroduced in 0.19.0 with full Executor integration. Parity with
-    // apcore-python AsyncTaskManager and apcore-typescript AsyncTaskManager exports.
-    use apcore::{AsyncTaskManager, TaskInfo, TaskStatus};
-    // Compile-time — referencing the types ensures they resolve at the crate root.
-    let _: Option<TaskInfo> = None;
-    let _: Option<TaskStatus> = None;
-    // AsyncTaskManager takes an Executor + concurrency knobs; verifying the
-    // type path is enough here.
-    let _: Option<AsyncTaskManager> = None;
-}
-
-#[test]
-fn test_extension_manager_at_crate_root() {
-    // sync B-020 / v0.19.0: ExtensionManager and ExtensionPoint are re-exported
-    // from the crate root after being reintroduced in 0.19.0. Parity with
-    // apcore-python ExtensionManager/ExtensionPoint and apcore-typescript exports.
-    use apcore::{ExtensionKind, ExtensionManager, ExtensionPoint};
-    let manager = ExtensionManager::new();
-    // Compile-time references confirm the types resolve at the crate root.
-    let _: &ExtensionManager = &manager;
-    let _: Option<ExtensionPoint> = None;
-    let _: Option<ExtensionKind> = None;
 }

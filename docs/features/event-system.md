@@ -5,7 +5,7 @@ description: "EventEmitter bus for framework lifecycle events: ApCoreEvent envel
 # Event System
 
 !!! info "0.35 Architecture Transition"
-    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, a minimal in-memory `EventEmitter` migrates to **`apcore-kit/runtime`** (Core uses thin observer callbacks instead), while external HTTP/webhook subscribers, `SubscriberFactory`, and the duplicate event-layer circuit breaker are **retired**. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+    The event envelope and delivery notes below describe the historical `0.34.x` implementation. Core exposes observer callbacks and **`apcore-kit/runtime`** supplies in-memory event delivery. The Core Python and Rust subscriber factories reject the historical `file` and `webhook` types. Hosts that deliver events externally supply their own subscribers. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
 
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC §9.16](../spec/protocol-spec.md#916-event-type-naming-convention-and-canonical-definitions) Event Type Naming Convention and Canonical Definitions.
@@ -15,7 +15,7 @@ description: "EventEmitter bus for framework lifecycle events: ApCoreEvent envel
 
 The event system is a bus for framework lifecycle events — module registration, health thresholds, runtime control, governance decisions, delivery failures. Subscribers receive events asynchronously: `emit()` never blocks module execution and never raises into the emitting code. Each subscriber gets its own retry policy, and an event that cannot be delivered produces a dead-letter event instead of disappearing.
 
-With `sys_modules.enabled` and `sys_modules.events.enabled`, `APCore` creates the emitter, wires the framework's emitters to it, and exposes it as `client.events` ([APCore Unified Client](./apcore-client.md#construction-with-a-config)).
+Core 0.34 exposed an emitter as `client.events`. Core 0.35 emits observations through the Observer interface. Hosts can compose the in-memory Kit emitter through the runtime layer.
 
 ## Requirements
 
@@ -83,179 +83,40 @@ Events are immutable once emitted (Python `frozen=True`, TypeScript `readonly`, 
 
 ### EventSubscriber
 
-=== "Python"
-
-    ```python
-    from typing import Protocol, runtime_checkable
-
-    from apcore.events import ApCoreEvent
-
-
-    @runtime_checkable
-    class EventSubscriber(Protocol):
-        async def on_event(self, event: ApCoreEvent) -> None: ...
-
-    # Optional attributes read by the emitter:
-    #   event_pattern: str              (default "*")
-    #   subscriber_id: str              (generated as "<type>-<n>" when absent)
-    #   subscriber_type: str            (default derived from the class name)
-    #   retry: EventRetryConfig | dict  (default policy below)
-    #   async on_failure(event, error, attempt_count)
-    ```
-
-=== "TypeScript"
-
-    ```typescript
-    import type { ApCoreEvent, EventRetryConfig } from "apcore-js/full";
-
-    export interface EventSubscriber {
-        onEvent(event: ApCoreEvent): void | Promise<void>;
-        readonly subscriberId?: string;
-        readonly subscriberType?: string;
-        readonly eventPattern?: string;          // default "*"
-        readonly retry?: EventRetryConfig;
-        onFailure?(event: ApCoreEvent, error: Error, attemptCount: number): void | Promise<void>;
-    }
-    ```
-
-=== "Rust"
-
-    ```rust
-    use apcore::errors::ModuleError;
-    use apcore::events::{ApCoreEvent, EventRetryConfig};
-    use async_trait::async_trait;
-
-    #[async_trait]
-    pub trait EventSubscriber: Send + Sync + std::fmt::Debug {
-        fn subscriber_id(&self) -> &str { "default" }
-        fn event_pattern(&self) -> &str { "*" }
-        fn subscriber_type(&self) -> &str { "subscriber" }
-        fn retry(&self) -> EventRetryConfig { EventRetryConfig::default() }
-        async fn on_failure(&self, _event: &ApCoreEvent, _error: &ModuleError, _attempt_count: u32) {}
-        async fn on_event(&self, event: &ApCoreEvent) -> Result<(), ModuleError>;
-    }
-    ```
-
-Python's `EventEmitter.subscribe()` raises `TypeError` when `on_event` is not a coroutine function. In Rust, give every subscriber a distinct `subscriber_id()`: the default `"default"` makes subscribers indistinguishable to `unsubscribe_by_id`.
+Kit exports the subscriber contract from its runtime layer. Provide
+`on_event` in Python and Rust or `onEvent` in TypeScript. Python requires a
+coroutine function. Rust receives `&ApCoreEvent` and returns
+`Result<(), String>`. TypeScript accepts synchronous and asynchronous
+handlers. All three runtimes accept an optional subscriber ID and event
+pattern. Use a distinct ID when callers need to distinguish subscriptions.
 
 ### EventEmitter
 
-=== "Python"
+The in-memory emitter belongs to Kit runtime. See [Subscribing](#subscribing)
+for the language-specific imports and subscription examples.
 
-    ```python
-    from apcore.events import ApCoreEvent, EventSubscriber
+| SDK | Host interface |
+|---|---|
+| Python | `subscribe`, `unsubscribe`, `emit`, `flush(timeout)`, `close(timeout)`, and `shutdown(timeout)`; timeout is expressed in seconds |
+| TypeScript | `subscribe`, `unsubscribe`, `emit`, asynchronous `flush()`, and asynchronous `shutdown()` |
+| Rust | `subscribe(Arc<dyn EventSubscriber>)`, `emit(ApCoreEvent)`, asynchronous `emit_async(ApCoreEvent)`, and `shutdown()` |
 
-
-    class EventEmitter:
-        def __init__(self, max_workers: int = 4) -> None: ...
-        def subscribe(self, subscriber: EventSubscriber) -> None: ...
-        def unsubscribe(self, subscriber: EventSubscriber) -> None: ...
-        def emit(self, event: ApCoreEvent) -> None: ...
-        def flush(self, timeout: float = 5.0) -> None: ...     # seconds
-        def close(self, timeout: float = 5.0) -> None: ...     # seconds
-        def shutdown(self, timeout: float = 5.0) -> None: ...  # seconds
-    ```
-
-=== "TypeScript"
-
-    ```typescript
-    import type { ApCoreEvent, EventSubscriber } from "apcore-js/full";
-
-    export declare class EventEmitter {
-        constructor(maxPending?: number);                // default 1000
-        subscribe(subscriber: EventSubscriber): void;
-        unsubscribe(subscriber: EventSubscriber): void;
-        emit(event: ApCoreEvent): void;
-        tryEmit(event: ApCoreEvent): boolean;
-        flush(timeoutMs?: number): Promise<void>;        // default 5000; 0 waits indefinitely
-        shutdown(timeoutMs?: number): Promise<void>;
-    }
-    ```
-
-=== "Rust"
-
-    | Method | Signature |
-    |--------|-----------|
-    | `new` | `EventEmitter::new() -> EventEmitter` |
-    | `subscribe` | `fn subscribe(&self, Box<dyn EventSubscriber>) -> SubscriberHandle` |
-    | `unsubscribe_handle` | `fn unsubscribe_handle(&self, SubscriberHandle) -> bool` |
-    | `unsubscribe` / `unsubscribe_by_id` | `fn unsubscribe(&self, &dyn EventSubscriber) -> bool` / `fn unsubscribe_by_id(&self, &str) -> bool` — match by `subscriber_id()` |
-    | `emit` | `async fn emit(&self, &ApCoreEvent)` — spawns the deliveries and returns |
-    | `emit_spawn` | `fn emit_spawn(&self, ApCoreEvent)` — the same, from synchronous code |
-    | `flush` | `async fn flush(&self, timeout_ms: u64) -> Result<(), ModuleError>` (`0` waits indefinitely); `flush_default()` uses 5000 ms |
-    | `shutdown` | `async fn shutdown(&self, timeout_ms: u64) -> Result<(), ModuleError>` |
-
-**Dispatch model:**
-
-- `emit()` snapshots the subscribers and returns. Delivery runs on a private event loop on a daemon thread in Python, as pending promises in TypeScript, or as spawned tasks in Rust. Subscribing or unsubscribing during delivery is safe.
-- Each matching subscriber is delivered to independently, with its own retry loop. Python runs one event batch at a time on its private loop and accepts the `max_workers` constructor argument for compatibility.
-- `flush()` waits for pending deliveries up to its timeout and returns without error when the timeout elapses. The unit is per-SDK and named by the parameter: Python takes seconds, TypeScript and Rust milliseconds. Pass a positive value — `0` returns immediately in Python and waits indefinitely in TypeScript and Rust.
-- After `shutdown()`, `emit()` drops events silently and `flush()` returns immediately.
-
-**Python delivery lifecycle.** `close()` and `shutdown()` stop admission and drain previously submitted batches within one timeout. Batches still queued at expiration are skipped. A batch already running may finish on the daemon thread, which then releases the skipped batches and closes the loop. Python can exit while that thread is still running. Subscriber-owned resources follow their own lifecycle.
-
-`close()` keeps subscriptions. It drops new emissions during draining, and the first emission after the worker exits starts a fresh worker. `shutdown()` makes the emitter terminal, including when invoked during a concurrent `close()`. A callback can request either operation on its own emitter and returns immediately, with draining handled by the delivery worker.
+Python's `close()` stops new deliveries while draining and keeps
+subscriptions. Its worker can restart on a later emission. `shutdown()` is
+terminal. The legacy Rust subscription handles and timeout-based flush
+belonged to Core 0.34.
 
 ### Subscribing
 
-`client.on(event_type, handler)` delivers an event only when its type **equals** `event_type`. There is no glob matching: `client.on("apcore.registry.*", …)` subscribes to the literal type `apcore.registry.*` and receives nothing. To receive several types, subscribe once per type:
+Subscribe through Kit's in-memory emitter. Use an exact event name for one
+type or an A25 pattern for several types. `*` matches any run of characters,
+`?` matches a single character, and matching is case-sensitive.
 
 === "Python"
+
     ```python
-    from apcore import APCore
-    from apcore.config import Config
-
-    client = APCore(config=Config.load("apcore.yaml"))  # sys_modules.events.enabled: true
-
-    def on_registry_event(event) -> None:
-        print(f"registry: {event.event_type} {event.module_id}")
-
-    subs = [
-        client.on(event_type, on_registry_event)
-        for event_type in ("apcore.registry.module_registered", "apcore.registry.module_unregistered")
-    ]
-    ```
-=== "TypeScript"
-    ```typescript
-    import { APCore, Config, type ApCoreEvent } from "apcore-js/full";
-
-    const client = new APCore({ config: Config.load("apcore.yaml") }); // sys_modules.events.enabled: true
-
-    const onRegistryEvent = (event: ApCoreEvent): void => {
-        console.log(`registry: ${event.eventType} ${event.moduleId}`);
-    };
-
-    const subs = ["apcore.registry.module_registered", "apcore.registry.module_unregistered"].map(
-        (eventType) => client.on(eventType, onRegistryEvent),
-    );
-    ```
-=== "Rust"
-    ```rust
-    use apcore::errors::ModuleError;
-    use apcore::APCore;
-
-    fn main() -> Result<(), ModuleError> {
-        let mut client = APCore::from_path("apcore.yaml")?; // sys_modules.events.enabled: true
-
-        let mut ids = Vec::new();
-        for event_type in ["apcore.registry.module_registered", "apcore.registry.module_unregistered"] {
-            ids.push(client.on(event_type, |event| {
-                println!("registry: {} {:?}", event.event_type, event.module_id);
-            })?);
-        }
-        Ok(())
-    }
-    ```
-
-**Pattern subscriptions** use a subscriber's `event_pattern`, subscribed directly on the emitter. Patterns are matched with algorithm **A25** ([§9.16.3](../spec/protocol-spec.md#9163-event-pattern-matching)) against the event type, case-sensitively: `*` matches any run of characters, `?` exactly one, and every other character is literal. A pattern is never rejected — one that matches nothing delivers nothing.
-
-=== "Python"
-    ```python
-    from apcore import APCore
-    from apcore.config import Config
-    from apcore.events import ApCoreEvent
-
-    client = APCore(config=Config.load("apcore.yaml"))
+    from apcore_kit.app import create_app
+    from apcore_kit.runtime import ApCoreEvent
 
     class RegistryWatcher:
         event_pattern = "apcore.registry.*"
@@ -264,30 +125,32 @@ Python's `EventEmitter.subscribe()` raises `TypeError` when `on_event` is not a 
         async def on_event(self, event: ApCoreEvent) -> None:
             print(f"registry: {event.event_type} {event.module_id}")
 
-    if client.events is not None:
-        client.events.subscribe(RegistryWatcher())
+    app = create_app(enable_events=True)
+    if app.event_emitter is not None:
+        app.event_emitter.subscribe(RegistryWatcher())
     ```
-=== "TypeScript"
-    ```typescript
-    import { APCore, Config, type EventSubscriber } from "apcore-js/full";
 
-    const client = new APCore({ config: Config.load("apcore.yaml") });
+=== "TypeScript"
+
+    ```typescript
+    import { createApp } from "apcore-kit/app";
+    import type { EventSubscriber } from "apcore-kit/runtime";
 
     const registryWatcher: EventSubscriber = {
-        subscriberId: "registry-watcher",
-        eventPattern: "apcore.registry.*",
-        onEvent: (event) => {
-            console.log(`registry: ${event.eventType} ${event.moduleId}`);
-        },
+      subscriberId: "registry-watcher",
+      eventPattern: "apcore.registry.*",
+      onEvent: (event) => console.log(`registry: ${event.eventType} ${event.moduleId}`),
     };
-
-    client.events?.subscribe(registryWatcher);
+    const app = await createApp({ enableEvents: true });
+    app.eventEmitter?.subscribe(registryWatcher);
     ```
+
 === "Rust"
+
     ```rust
-    use apcore::errors::ModuleError;
-    use apcore::events::{ApCoreEvent, EventSubscriber};
-    use apcore::APCore;
+    use std::sync::Arc;
+
+    use apcore_kit::runtime::{ApCoreEvent, EventEmitter, EventSubscriber};
     use async_trait::async_trait;
 
     #[derive(Debug)]
@@ -298,24 +161,25 @@ Python's `EventEmitter.subscribe()` raises `TypeError` when `on_event` is not a 
         fn subscriber_id(&self) -> &str { "registry-watcher" }
         fn event_pattern(&self) -> &str { "apcore.registry.*" }
 
-        async fn on_event(&self, event: &ApCoreEvent) -> Result<(), ModuleError> {
+        async fn on_event(&self, event: &ApCoreEvent) -> Result<(), String> {
             println!("registry: {} {:?}", event.event_type, event.module_id);
             Ok(())
         }
     }
 
-    fn main() -> Result<(), ModuleError> {
-        let client = APCore::from_path("apcore.yaml")?;
-        if let Some(events) = client.events() {
-            let _handle = events.subscribe(Box::new(RegistryWatcher));
-        }
-        Ok(())
+    fn main() {
+        let emitter = EventEmitter::new();
+        emitter.subscribe(Arc::new(RegistryWatcher));
     }
     ```
 
-A subscriber whose pattern is `"*"` receives every event **except** `apcore.event.delivery_failed`, which is delivered only to subscribers with a non-wildcard pattern that matches it — so a failing catch-all subscriber cannot recurse on reports about itself.
+The Python and TypeScript applications connect the emitter to Core
+observations. A Rust host can attach its emitter with Kit's
+`attach_registry_observer` and `attach_executor_observer` helpers.
 
 ### Built-in Subscribers
+
+The following subscriber types were available in Core 0.34.
 
 | Type | Delivers to | Config fields (besides `id`, `retry`) |
 |------|-------------|---------------------------------------|
@@ -330,55 +194,14 @@ A subscriber whose pattern is `"*"` receives every event **except** `apcore.even
 
 ### Subscriber Factories
 
-The host's factory registry builds subscribers keyed by `type`, including
-filter delegates. The factory receives the configuration for one subscriber.
-Use the [A2A adapter](https://apcore-kit.apstack.org/a2a/) in APCore Kit
-to add delivery to an A2A receiver.
-
-=== "Python"
-    ```python
-    from apcore.events import SubscriberRegistry, StdoutSubscriber
-    from apcore.full import APCore, Config
-
-    subscribers = SubscriberRegistry()
-    subscribers.register("console", lambda config: StdoutSubscriber(output_format=config.get("format", "text")))
-    client = APCore(config=Config.load("apcore.yaml"), subscriber_registry=subscribers)
-    ```
-
-=== "TypeScript"
-    ```typescript
-    import { Config } from "apcore-js/config";
-    import { StdoutSubscriber } from "apcore-js/events";
-    import { APCore } from "apcore-js/full";
-    import { createSysModulesPlugin } from "apcore-js/sys-modules";
-
-    const client = new APCore({
-      config: Config.load("apcore.yaml"),
-      plugins: [createSysModulesPlugin({
-        subscriberFactories: { console: () => new StdoutSubscriber() },
-      })],
-    });
-    ```
-
-=== "Rust"
-    ```rust
-    use std::path::Path;
-
-    use apcore::{APCore, APCoreOptions, Config, StdoutSubscriber, SubscriberRegistry};
-
-    fn main() -> Result<(), Box<dyn std::error::Error>> {
-        let mut subscribers = SubscriberRegistry::new();
-        subscribers.register("console", |_| Ok(Box::new(StdoutSubscriber::default())));
-        let options = APCoreOptions {
-            config: Some(Config::load(Path::new("apcore.yaml"))?),
-            ..Default::default()
-        };
-        let _client = APCore::try_start_with_subscribers(options, &subscribers)?;
-        Ok(())
-    }
-    ```
+The Core 0.34 factory registry and built-in network subscribers were retired.
+Register an in-memory subscriber as shown in [Subscribing](#subscribing).
+The host owns any network delivery. For A2A receivers, see the
+[Kit A2A adapter](https://apcore-kit.apstack.org/a2a/).
 
 ### Configuration
+
+Historical Core 0.34 configuration. Kit 0.3 subscriptions are registered by the host.
 
 ```yaml
 sys_modules:
@@ -542,7 +365,7 @@ A subscriber may also define `on_failure(event, error, attempt_count)`. It is in
 
 === "Python"
     ```python
-    from apcore.events import ApCoreEvent, EventEmitter
+    from apcore_kit.runtime import ApCoreEvent, EventEmitter
 
 
     class HealthAlertSubscriber:
@@ -561,7 +384,7 @@ A subscriber may also define `on_failure(event, error, attempt_count)`. It is in
     ```
 === "TypeScript"
     ```typescript
-    import { EventEmitter, type ApCoreEvent, type EventSubscriber } from "apcore-js/full";
+    import { EventEmitter, type ApCoreEvent, type EventSubscriber } from "apcore-kit/runtime";
 
     class HealthAlertSubscriber implements EventSubscriber {
         readonly eventPattern = "apcore.health.*";
@@ -571,47 +394,18 @@ A subscriber may also define `on_failure(event, error, attempt_count)`. It is in
             console.log(`forwarding ${event.eventType}`);
         }
 
-        async onFailure(event: ApCoreEvent, error: Error, attemptCount: number): Promise<void> {
-            console.log(`gave up on ${event.eventType} after ${attemptCount} attempts: ${error.message}`);
+        async onFailure(event: ApCoreEvent, error: unknown, attemptCount: number): Promise<void> {
+            console.log(`gave up on ${event.eventType} after ${attemptCount} attempts: ${String(error)}`);
         }
     }
 
     const emitter = new EventEmitter();
     emitter.subscribe(new HealthAlertSubscriber());
     ```
-=== "Rust"
-    ```rust
-    use apcore::errors::ModuleError;
-    use apcore::events::{ApCoreEvent, EventEmitter, EventRetryConfig, EventSubscriber};
-    use async_trait::async_trait;
 
-    #[derive(Debug)]
-    struct HealthAlertSubscriber;
-
-    #[async_trait]
-    impl EventSubscriber for HealthAlertSubscriber {
-        fn subscriber_id(&self) -> &str { "health-alert" }
-        fn event_pattern(&self) -> &str { "apcore.health.*" }
-
-        fn retry(&self) -> EventRetryConfig {
-            EventRetryConfig { max_attempts: 5, initial_backoff_ms: 250, ..Default::default() }
-        }
-
-        async fn on_event(&self, event: &ApCoreEvent) -> Result<(), ModuleError> {
-            println!("forwarding {}", event.event_type);
-            Ok(())
-        }
-
-        async fn on_failure(&self, event: &ApCoreEvent, error: &ModuleError, attempt_count: u32) {
-            println!("gave up on {} after {attempt_count} attempts: {error}", event.event_type);
-        }
-    }
-
-    fn main() {
-        let emitter = EventEmitter::new();
-        let _handle = emitter.subscribe(Box::new(HealthAlertSubscriber));
-    }
-    ```
+Rust's Kit emitter reports exhausted deliveries through the dead-letter
+event. The per-subscriber `on_failure` callback was part of the Core 0.34
+Rust interface.
 
 ### Subscriber Circuit Breaker
 
@@ -648,7 +442,7 @@ Python wraps every subscriber created from `sys_modules.events.subscribers` in a
     | `src/apcore/middleware/platform_notify.py` | `PlatformNotifyMiddleware` |
     | `src/apcore/client.py` | `APCore.on()`, `APCore.off()` |
 
-    `aiohttp` (optional, `pip install apcore[events]`) is required for the HTTP subscribers.
+    The legacy HTTP subscribers require `aiohttp` in the host environment.
 
 ## Testing Strategy
 

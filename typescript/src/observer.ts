@@ -10,6 +10,7 @@ export interface ObservationEvent {
   readonly moduleId: string | null;
   readonly payload: Readonly<Record<string, unknown>>;
   readonly monotonicMs: number;
+  readonly severity?: string;
 }
 
 export type Observer = (event: ObservationEvent) => void;
@@ -26,12 +27,14 @@ export function createObservationEvent(
   moduleId: string | null = null,
   payload: Record<string, unknown> = {},
   monotonicMs: number = monotonicNowMs(),
+  severity?: string,
 ): ObservationEvent {
   return Object.freeze({
     eventType,
     moduleId,
     payload: Object.freeze({ ...payload }),
     monotonicMs,
+    ...(severity === undefined ? {} : { severity }),
   });
 }
 

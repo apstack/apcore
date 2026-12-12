@@ -2,48 +2,17 @@
 
 from __future__ import annotations
 
-import shutil
-from pathlib import Path
 
 import pytest
 
-from apcore.config import Config
-from apcore.schema.loader import SchemaLoader
-from apcore.schema.ref_resolver import RefResolver
+from apcore.schema.model import SchemaModelCompiler
 from apcore.schema.types import SchemaDefinition
 from apcore.schema.validator import SchemaValidator
 
 
 @pytest.fixture
-def fixtures_dir() -> Path:
-    """Returns the absolute path to the tests/schema/fixtures/ directory."""
-    return Path(__file__).parent / "fixtures"
-
-
-@pytest.fixture
-def schemas_dir(tmp_path: Path, fixtures_dir: Path) -> Path:
-    """Copies fixture files to a temp directory for test isolation."""
-    dest = tmp_path / "schemas"
-    shutil.copytree(fixtures_dir, dest, dirs_exist_ok=True)
-    return dest
-
-
-@pytest.fixture
-def schema_config(schemas_dir: Path) -> Config:
-    """Returns a Config with schema.root pointing to schemas_dir."""
-    return Config(data={"schema": {"root": str(schemas_dir), "strategy": "yaml_first"}})
-
-
-@pytest.fixture
-def schema_loader(schema_config: Config, schemas_dir: Path) -> SchemaLoader:
-    """Returns a configured SchemaLoader instance."""
-    return SchemaLoader(config=schema_config, schemas_dir=schemas_dir)
-
-
-@pytest.fixture
-def ref_resolver(schemas_dir: Path) -> RefResolver:
-    """Returns a RefResolver configured with the test schemas directory."""
-    return RefResolver(schemas_dir=schemas_dir, max_depth=32)
+def schema_model_compiler() -> SchemaModelCompiler:
+    return SchemaModelCompiler()
 
 
 @pytest.fixture

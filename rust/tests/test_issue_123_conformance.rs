@@ -1,18 +1,21 @@
 //! Public-path drivers for apcore#123: §2.5.1, §5.12, §9.8.2,
 //! §12.7.5 and §12.8. Canonical fixtures remain the source of expectations.
 
+#[path = "legacy_client.rs"]
+mod legacy_client;
+
+#[path = "access_provider.rs"]
+mod access_provider;
+use access_provider::TestAccessProvider;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use apcore::bindings::{typed_handler, BindingLoader, TypedBindingHandler};
 use apcore::cancel::CancelToken;
-use apcore::config::{Config, EnvStyle, NamespaceRegistration};
+use apcore::executor::ExecutorSettings;
 use apcore::errors::ModuleError;
 use apcore::module::{Change, ChunkStream, ModuleAnnotations, PreviewResult, StreamingModule};
-use apcore::registry::DefaultDiscoverer;
-use apcore::{ACLRule, Context, Executor, Module, Registry, ACL};
+use apcore::{APCore, Context, Executor, Module, Registry, TypedModuleOptions};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -61,11 +64,11 @@ fn test_conformance_declaration_matches_current_version_and_fixture_scope() {
     assert_eq!(declaration["implementation"]["spec_version"], "1.65.0");
     let results = &declaration["conformance"]["fixture_results"];
     let names = strings(&results["fixture_names"]);
-    assert_eq!(names.len(), 8);
+    assert_eq!(names.len(), 6);
     assert!(names.iter().any(|name| name == "canonicalize_name"));
     assert_eq!(json!(names.len()), results["fixtures"]);
     let count: usize = names.iter().map(|name| cases(&fixture(name)).len()).sum();
-    assert_eq!(count, 74);
+    assert_eq!(count, 61);
     assert_eq!(json!(count), results["cases"]);
     assert_eq!(results["passed"], results["cases"]);
     assert_eq!(results["failed"], 0);
@@ -93,20 +96,6 @@ fn outcome(result: Result<Value, ModuleError>, expected: &Value) {
     } else {
         assert_eq!(result.expect("expected output"), expected["output"]);
     }
-}
-
-// Collect each case's assertion failures without losing the rest of the fixture.
-macro_rules! run_cases {
-    ($fixture:expr, $case:ident, $body:block) => {{
-        let mut failures = Vec::new();
-        for $case in cases(&$fixture) {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $body));
-            if result.is_err() {
-                failures.push($case["id"].as_str().unwrap().to_owned());
-            }
-        }
-        assert!(failures.is_empty(), "failed cases: {failures:?}");
-    }};
 }
 
 struct FixtureModule {
@@ -174,63 +163,12 @@ fn registry(contract: &Value, options: &Value) -> Arc<Registry> {
     registry
 }
 
-#[test]
-fn conformance_binding_file_validation() {
-    #[derive(Serialize, Deserialize, JsonSchema)]
-    struct GreetInput {
-        name: String,
-    }
-    #[derive(Serialize, Deserialize, JsonSchema)]
-    struct GreetOutput {
-        greeting: String,
-    }
-    let fx = fixture("binding_file_validation");
-    run_cases!(fx, case, {
-        keys(&case["expected"], &["error_code", "module_ids"]);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fixture.binding.yaml");
-        std::fs::write(
-            &path,
-            serde_yaml_ng::to_string(&case["input"]["file"]).unwrap(),
-        )
-        .unwrap();
-        let mut loader = BindingLoader::new();
-        let registry = Registry::new();
-        let mut handlers = HashMap::new();
-        handlers.insert(
-            "fixture_targets:typed_greet".to_owned(),
-            typed_handler::<GreetInput, GreetOutput>(|input| {
-                Ok(GreetOutput {
-                    greeting: format!("Hello {}", input.name),
-                })
-            }),
-        );
-        handlers.insert(
-            "fixture_targets:untyped_greet".to_owned(),
-            TypedBindingHandler {
-                handler: Arc::new(|_, _| Box::pin(async { Ok(json!({"greeting":"Hello"})) })),
-                input_schema: None,
-                output_schema: None,
-            },
-        );
-        let result = loader
-            .load_from_yaml(&path)
-            .and_then(|()| loader.register_into_with_typed_handlers(&registry, handlers));
-        if let Some(code) = case["expected"].get("error_code") {
-            assert_eq!(json!(result.expect_err("binding must fail").code), *code);
-        } else {
-            result.expect("binding must load");
-            assert_eq!(json!(registry.module_ids()), case["expected"]["module_ids"]);
-        }
-    });
-}
-
 #[tokio::test]
 async fn conformance_error_details_shape() {
     let fx = fixture("error_details_shape");
-    let executor = Executor::new(
+    let executor = Executor::with_settings(
         registry(&fx["module_contract"], &json!({})),
-        Config::default(),
+        ExecutorSettings::default(),
     );
     let mut failures = Vec::new();
     for case in cases(&fx) {
@@ -318,24 +256,10 @@ async fn conformance_preflight_check_reporting() {
         } else {
             registry(&fx["module_contract"], input)
         };
-        let rules = input["acl_rules"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|rule| {
-                ACLRule::new(
-                    strings(&rule["callers"]),
-                    strings(&rule["targets"]),
-                    rule["effect"].as_str().unwrap().to_owned(),
-                )
-            })
-            .collect();
-        let mut executor = Executor::new(registry, Config::default());
-        executor.set_acl(ACL::new(
-            rules,
-            input["default_effect"].as_str().unwrap(),
-            None,
-        ));
+        let effect = input["acl_rules"][0]["effect"]
+            .as_str().or_else(|| input["default_effect"].as_str());
+        let mut executor = Executor::with_settings(registry, ExecutorSettings::default());
+        executor.set_acl(TestAccessProvider::new(if effect == Some("allow") { "allow" } else { "deny" }, false));
         let context = Context::<Value>::builder()
             .caller_id(Some(input["caller_id"].as_str().unwrap().to_owned()))
             .build();
@@ -433,32 +357,14 @@ struct NativeOutput {
 #[tokio::test]
 async fn conformance_json_input_native_types() {
     let fx = fixture("json_input_native_types");
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("native.binding.yaml");
     let module_id = fx["module_contract"]["module_id"].as_str().unwrap();
-    std::fs::write(
-        &path,
-        serde_yaml_ng::to_string(&json!({"spec_version":"1.0", "bindings":[{
-        "module_id":module_id, "target":"native:schedule"}]}))
-        .unwrap(),
-    )
-    .unwrap();
-    let mut loader = BindingLoader::new();
-    loader.load_from_yaml(&path).unwrap();
-    let registry = Registry::new();
-    let accepted = fx["module_contract"]["returns"]["accepted"]
-        .as_bool()
-        .unwrap();
-    loader
-        .register_into_with_typed_handlers(
-            &registry,
-            HashMap::from([(
-                "native:schedule".to_owned(),
-                typed_handler::<NativeInput, NativeOutput>(move |_| Ok(NativeOutput { accepted })),
-            )]),
-        )
-        .unwrap();
-    let executor = Executor::new(registry, Config::default());
+    let accepted = fx["module_contract"]["returns"]["accepted"].as_bool().unwrap();
+    let mut client = APCore::in_memory();
+    client.typed_module::<NativeInput, NativeOutput>(
+        module_id, "Submit a native input", TypedModuleOptions::default(),
+        move |_, _| Box::pin(async move { Ok(NativeOutput { accepted }) }),
+    ).unwrap();
+    let executor = Executor::with_settings(client.registry_arc(), ExecutorSettings::default());
     for case in cases(&fx) {
         keys(&case["expected"], &["output", "error_code"]);
         outcome(
@@ -568,18 +474,14 @@ async fn conformance_timeout_cancellation() {
                 )
                 .unwrap();
         }
-        let mut config = Config::default();
+        let mut config = ExecutorSettings::default();
         if let Some(config_values) = input.get("config") {
             for (key, value) in config_values["executor"].as_object().unwrap() {
-                config.set(&format!("executor.{key}"), value.clone());
+                config.apply(&format!("executor.{key}"), value).unwrap();
             }
         }
-        let mut executor = Executor::new(registry, config);
-        executor.set_acl(ACL::new(
-            vec![ACLRule::new(vec!["*".into()], vec!["*".into()], "allow")],
-            "deny",
-            None,
-        ));
+        let mut executor = Executor::with_settings(registry, config);
+        executor.set_acl(TestAccessProvider::new("allow", false));
         let executor = executor.into_shared();
         let application = (input["application_token"] == true).then(CancelToken::new);
         let context =
@@ -633,115 +535,35 @@ async fn conformance_timeout_cancellation() {
     assert!(failures.is_empty(), "failed cases: {failures:?}");
 }
 
-#[test]
-fn conformance_env_prefix_dispatch() {
-    const CHILD_CASE: &str = "CONFORMANCE_ENV_DISPATCH_CASE";
-    let fx = fixture("env_prefix_dispatch");
-    if let Ok(id) = std::env::var(CHILD_CASE) {
-        let case = cases(&fx)
-            .iter()
-            .find(|case| case["id"] == id)
-            .expect("known case");
-        let input = &case["input"];
-        let expected = &case["expected"];
-        keys(expected, &["register_error_code", "values", "absent"]);
-        for (name, _) in std::env::vars().filter(|(name, _)| name.starts_with("APCORE")) {
-            std::env::remove_var(name);
-        }
-        let registrations = input["namespaces"].as_array().unwrap();
-        for (index, namespace) in registrations.iter().enumerate() {
-            let result = Config::register_namespace(NamespaceRegistration {
-                name: namespace["name"].as_str().unwrap().into(),
-                env_prefix: Some(namespace["env_prefix"].as_str().unwrap().into()),
-                defaults: None,
-                schema: None,
-                env_style: EnvStyle::Auto,
-                max_depth: 32,
-                env_map: None,
-            });
-            if let Some(code) = expected.get("register_error_code") {
-                assert_eq!(
-                    index,
-                    registrations.len() - 1,
-                    "error fixture must finish on final registration"
-                );
-                assert_eq!(json!(result.expect_err("reserved prefix").code), *code);
-                return;
-            }
-            result.unwrap();
-        }
-        for (name, value) in input["env"].as_object().unwrap() {
-            std::env::set_var(name, value.as_str().unwrap());
-        }
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("apcore.yaml");
-        std::fs::write(
-            &path,
-            serde_yaml_ng::to_string(&input["config_file"]).unwrap(),
-        )
-        .unwrap();
-        let config = Config::load(&path).unwrap();
-        if let Some(values) = expected.get("values") {
-            for (path, value) in values.as_object().unwrap() {
-                assert_eq!(config.get(path), Some(value.clone()), "{path}");
-                if path == "apcore.executor.default_timeout" {
-                    assert_eq!(
-                        json!(config.executor.default_timeout),
-                        *value,
-                        "runtime timeout consumer"
-                    );
-                }
-            }
-        }
-        if let Some(paths) = expected.get("absent") {
-            for path in strings(paths) {
-                assert!(config.get(&path).is_none(), "{path}");
-            }
-        }
-    } else {
-        let mut failures = Vec::new();
-        for case in cases(&fx) {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "conformance_env_prefix_dispatch", "--nocapture"])
-                .env(CHILD_CASE, case["id"].as_str().unwrap())
-                .status()
-                .unwrap();
-            if !status.success() {
-                failures.push(case["id"].clone());
-            }
-        }
-        assert!(failures.is_empty(), "failed isolated cases: {failures:?}");
-    }
-}
-
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // Ordered operations and every audit assertion share one per-case driver.
 async fn conformance_ephemeral_modules() {
     let fx = fixture("ephemeral_modules");
     let mut failures = Vec::new();
     for case in cases(&fx) {
+        // The filesystem discovery case runs in Kit toolkit.
+        if case["id"] == "discovery_that_derives_an_ephemeral_id_fails" {
+            continue;
+        }
         keys(
             &case["expected"],
             &["events", "secret_absent", "error_code"],
         );
-        let mut config = Config::default();
-        config.set("sys_modules.enabled", json!(true));
-        config.set("sys_modules.events.enabled", json!(true));
-        let mut client = apcore::APCore::with_config(config);
+        let client = legacy_client::legacy_client();
         let events = Arc::new(Mutex::new(Vec::new()));
-        for kind in [
-            "apcore.registry.module_registered",
-            "apcore.registry.module_unregistered",
-        ] {
-            let records = events.clone();
-            client
-                .on(kind, move |event| {
-                    records.lock().unwrap().push(json!({
-                "event_type":event.event_type, "module_id":event.module_id, "payload":event.data,
+        let captured = Arc::clone(&events);
+        client.registry().add_observer(Arc::new(move |event| {
+            let name = match event.event_type.as_str() {
+                "registry.register" => "apcore.registry.module_registered",
+                "registry.unregister" => "apcore.registry.module_unregistered",
+                _ => return,
+            };
+            captured.lock().unwrap().push(json!({
+                "event_type": name,
+                "module_id": event.module_id,
+                "payload": event.payload,
             }));
-                })
-                .unwrap();
-        }
+        }));
         let mut error = None;
         let operations = case["input"]["operations"].as_array().unwrap();
         for operation in operations {
@@ -783,22 +605,6 @@ async fn conformance_ephemeral_modules() {
                     module(),
                     serde_json::from_value(contract).unwrap(),
                 ),
-                "discover" => {
-                    let directory = tempfile::tempdir().unwrap();
-                    let relative = format!("{}.rs", operation["file"].as_str().unwrap());
-                    let path = directory.path().join(relative);
-                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                    std::fs::write(&path, "pub struct Tool;\n").unwrap();
-                    client.registry().set_extension_roots(vec![directory
-                        .path()
-                        .to_str()
-                        .unwrap()
-                        .to_owned()]);
-                    client
-                        .registry()
-                        .set_discoverer(Box::new(DefaultDiscoverer::new()));
-                    client.registry().discover_internal().await.map(|_| ())
-                }
                 name => panic!("unhandled operation {name}"),
             };
             if let Err(failure) = result {
@@ -807,7 +613,6 @@ async fn conformance_ephemeral_modules() {
             }
         }
         tokio::task::yield_now().await;
-        client.events().unwrap().flush_default().await.unwrap();
         let records = events.lock().unwrap().clone();
         let assertion = std::panic::catch_unwind(|| {
             let expected = &case["expected"];
@@ -854,138 +659,6 @@ async fn conformance_ephemeral_modules() {
         }
     }
     assert!(failures.is_empty(), "failed cases: {failures:?}");
-}
-
-#[derive(Debug)]
-struct FailingSubscriber(Arc<AtomicUsize>);
-
-struct CleanupModule(Arc<AtomicUsize>);
-
-#[async_trait::async_trait]
-impl Module for CleanupModule {
-    fn description(&self) -> &'static str {
-        "Cooperative timeout cleanup regression"
-    }
-    fn input_schema(&self) -> Value {
-        json!({"type":"object"})
-    }
-    fn output_schema(&self) -> Value {
-        json!({"type":"object"})
-    }
-    fn annotations(&self) -> ModuleAnnotations {
-        let mut annotations = ModuleAnnotations::default();
-        annotations
-            .extra
-            .insert("resources".into(), json!({"timeout":20}));
-        annotations
-    }
-    async fn execute(&self, _: Value, context: &Context<Value>) -> Result<Value, ModuleError> {
-        let token = context.cancel_token.as_ref().expect("executor call token");
-        while !token.is_cancelled() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        self.0.fetch_add(1, Ordering::SeqCst);
-        token.check().map_err(ModuleError::from)?;
-        Ok(json!({}))
-    }
-}
-
-#[tokio::test]
-async fn test_timeout_signals_without_dropping_cooperative_execution() {
-    let cleanups = Arc::new(AtomicUsize::new(0));
-    let registry = Registry::new();
-    registry
-        .register_module("cleanup.worker", Box::new(CleanupModule(cleanups.clone())))
-        .unwrap();
-    let executor = Executor::new(registry, Config::default());
-    let start = Instant::now();
-    let error = executor
-        .call("cleanup.worker", json!({}), None, None)
-        .await
-        .expect_err("timeout");
-    assert_eq!(error.code, apcore::ErrorCode::ModuleTimeout);
-    assert!(
-        start.elapsed() < Duration::from_millis(100),
-        "timeout must not wait for cleanup"
-    );
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        cleanups.load(Ordering::SeqCst),
-        1,
-        "module must remain alive to observe cancellation and clean up"
-    );
-}
-
-#[async_trait::async_trait]
-impl apcore::events::EventSubscriber for FailingSubscriber {
-    fn subscriber_id(&self) -> &'static str {
-        "issue123-failing"
-    }
-    fn event_pattern(&self) -> &'static str {
-        "issue123.probe"
-    }
-    async fn on_event(&self, _: &apcore::events::ApCoreEvent) -> Result<(), ModuleError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Err(ModuleError::new(
-            apcore::ErrorCode::GeneralInternalError,
-            "Subscriber deliberately fails",
-        ))
-    }
-}
-
-#[tokio::test]
-async fn test_configured_subscriber_circuit_breaker_uses_standard_bootstrap() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let factory_calls = calls.clone();
-    let mut subscribers = apcore::SubscriberRegistry::new();
-    subscribers.register("issue123-failing", move |_| {
-        Ok(Box::new(FailingSubscriber(Arc::clone(&factory_calls))))
-    });
-    let mut config = Config::default();
-    config.set("sys_modules.enabled", json!(true));
-    config.set("sys_modules.events.enabled", json!(true));
-    config.set(
-        "sys_modules.events.subscribers",
-        json!([{
-            "type":"issue123-failing", "circuit_breaker":{
-                "timeout_ms":1000, "open_threshold":2, "recovery_window_ms":60000,
-            },
-        }]),
-    );
-    let mut client = apcore::APCore::try_start_with_subscribers(
-        apcore::APCoreOptions {
-            config: Some(config),
-            ..Default::default()
-        },
-        &subscribers,
-    )
-    .unwrap();
-    let transitions = Arc::new(Mutex::new(Vec::new()));
-    let recording = transitions.clone();
-    client
-        .on("apcore.subscriber.circuit_opened", move |event| {
-            recording.lock().unwrap().push(event.data.clone());
-        })
-        .unwrap();
-    let emitter = client.events().unwrap();
-    for _ in 0..3 {
-        emitter
-            .emit_sequential(&apcore::events::ApCoreEvent::new(
-                "issue123.probe",
-                json!({}),
-            ))
-            .await;
-        emitter.flush_default().await.unwrap();
-    }
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        2,
-        "OPEN circuit must suppress the third delivery"
-    );
-    let transitions = transitions.lock().unwrap();
-    assert_eq!(transitions.len(), 1);
-    assert_eq!(transitions[0]["subscriber_id"], "issue123-failing");
 }
 
 struct CapabilityStep {

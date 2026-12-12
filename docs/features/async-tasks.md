@@ -5,7 +5,7 @@ description: "AsyncTaskManager for background module execution: task lifecycle, 
 # Async Task Management
 
 !!! info "0.35 Architecture Transition"
-    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, `AsyncTaskManager`, `TaskStore`, and background task queue management migrate to **`apcore-kit/runtime`**. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+    Python examples use the `apcore-kit/runtime` entry point for `0.35.0 / 0.3.0`. TypeScript and Rust snippets below show the `0.34.x` entry points. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
 
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §5.8 Async Module Specification.
@@ -52,7 +52,7 @@ A task waiting for its next retry attempt is `pending` with `retry_count > 0`; t
     from dataclasses import dataclass
     from typing import Any
 
-    from apcore import TaskStatus
+    from apcore_kit.runtime import TaskStatus
 
 
     @dataclass
@@ -116,9 +116,13 @@ A task waiting for its next retry attempt is `pending` with `retry_count > 0`; t
     ```python
     import asyncio
 
-    from apcore import APCore, AsyncTaskManager, TaskStatus
+    from apcore import APCore, APCoreOptions, AllowAllAuthorizer, InMemoryAuditSink
+    from apcore_kit.runtime import AsyncTaskManager, TaskStatus
 
-    client = APCore()
+    client = APCore(options=APCoreOptions(
+        authorizer=AllowAllAuthorizer(),
+        audit_sink=InMemoryAuditSink(),
+    ))
 
 
     @client.module(id="data.process_batch", description="Process a batch of items")
@@ -314,7 +318,7 @@ Task records live in a `TaskStore`. Every method is asynchronous in every SDK so
     ```python
     from typing import Protocol
 
-    from apcore import TaskInfo, TaskStatus
+    from apcore_kit.runtime import TaskInfo, TaskStatus
 
 
     class TaskStore(Protocol):
@@ -361,9 +365,13 @@ Injecting a store:
 
 === "Python"
     ```python
-    from apcore import APCore, AsyncTaskManager, InMemoryTaskStore
+    from apcore import APCore, APCoreOptions, AllowAllAuthorizer, InMemoryAuditSink
+    from apcore_kit.runtime import AsyncTaskManager, InMemoryTaskStore
 
-    client = APCore()
+    client = APCore(options=APCoreOptions(
+        authorizer=AllowAllAuthorizer(),
+        audit_sink=InMemoryAuditSink(),
+    ))
 
     # Replace InMemoryTaskStore with your own TaskStore implementation for durability.
     store = InMemoryTaskStore()
@@ -402,13 +410,17 @@ A task can be submitted with a retry configuration. Its fields and defaults are 
 - The delay before retry *n* (1-based) is `min(retry_delay_ms × backoff_multiplier^(n−1), max_retry_delay_ms)`. `compute_delay_ms(attempt)` / `computeDelayMs(attempt)` computes it for a 0-based `attempt`; Rust truncates the result to whole milliseconds (`u64`).
 - A task cancelled during backoff ends `cancelled` without another attempt.
 
-The class is exported at the package root as `AsyncRetryConfig` in all three SDKs (the root name `RetryConfig` belongs to the retry middleware). There are no configuration-file keys for async tasks; retry is set per submission.
+Python exposes the class as `apcore_kit.runtime.AsyncRetryConfig`. The legacy SDKs use the name `AsyncRetryConfig` at their root or full entry points. There are no configuration-file keys for async tasks; retry is set per submission.
 
 === "Python"
     ```python
-    from apcore import APCore, AsyncRetryConfig, AsyncTaskManager
+    from apcore import APCore, APCoreOptions, AllowAllAuthorizer, InMemoryAuditSink
+    from apcore_kit.runtime import AsyncRetryConfig, AsyncTaskManager
 
-    client = APCore()
+    client = APCore(options=APCoreOptions(
+        authorizer=AllowAllAuthorizer(),
+        audit_sink=InMemoryAuditSink(),
+    ))
     manager = AsyncTaskManager(client.executor)
 
 
@@ -482,9 +494,13 @@ The reaper is an opt-in background task that periodically deletes terminal tasks
 
 === "Python"
     ```python
-    from apcore import APCore, AsyncTaskManager
+    from apcore import APCore, APCoreOptions, AllowAllAuthorizer, InMemoryAuditSink
+    from apcore_kit.runtime import AsyncTaskManager
 
-    client = APCore()
+    client = APCore(options=APCoreOptions(
+        authorizer=AllowAllAuthorizer(),
+        audit_sink=InMemoryAuditSink(),
+    ))
 
 
     async def run_with_reaper() -> None:

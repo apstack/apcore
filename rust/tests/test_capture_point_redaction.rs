@@ -2,7 +2,7 @@
 //! rules must reach the executor's capture point, not only log emission
 //! (aiperceivable/apcore#120).
 //!
-//! Every case builds a real `Config`, constructs a real `Executor`, executes a
+//! Every case builds typed executor settings, constructs a real `Executor`, executes a
 //! real module, and reads `context.redacted_inputs` / `redacted_output`. That
 //! shape is the acceptance condition the issue names, and it is the shape no
 //! pre-existing test had: every redaction test in the three SDKs drove either
@@ -16,10 +16,10 @@
 //! Middleware is also where `ObsLoggingMiddleware` reads these fields, so it is
 //! the surface the contract is about.
 
-use apcore::config::Config;
 use apcore::context::{Context, Identity};
 use apcore::errors::ModuleError;
-use apcore::executor::Executor;
+use apcore::executor::{Executor, ExecutorSettings};
+use apcore::utils::redaction::RedactionConfig;
 use apcore::middleware::base::Middleware;
 use apcore::module::Module;
 use apcore::registry::{ModuleDescriptor, Registry};
@@ -86,9 +86,9 @@ async fn output_capture_redacts_schema_sensitive_fields_when_validation_is_remov
     registry
         .register_module(MODULE_ID, Box::new(SensitiveOutput))
         .unwrap();
-    let mut config = Config::default();
-    config.set("pipeline.remove", json!(["output_validation"]));
-    let executor = Executor::new(registry, config);
+    let mut strategy = apcore::build_standard_strategy();
+    strategy.remove("output_validation").unwrap();
+    let executor = Executor::with_strategy_default(registry, strategy);
     let seen = Arc::new(Capture::default());
     executor
         .use_middleware(Box::new(CaptureHandle(seen.clone())))
@@ -168,22 +168,17 @@ fn descriptor(module_id: &str, input_schema: Value, output_schema: Value) -> Mod
     }
 }
 
-fn config_with(redaction: Option<Value>) -> Config {
-    let mut raw = json!({"version": "1.0", "project": {"name": "capture-point"}});
-    if let Some(block) = redaction {
-        raw["obs"] = json!({ "redaction": block });
-    }
-    serde_json::from_value(raw).expect("the probe configuration parses")
-}
-
 /// Run `MODULE_ID` under `redaction` and hand back what a middleware saw.
-async fn run(redaction: Option<Value>) -> Arc<Capture> {
+async fn run(redaction: RedactionConfig) -> Arc<Capture> {
     let registry = Arc::new(Registry::new());
     let module = Echo;
     let d = descriptor(MODULE_ID, module.input_schema(), module.output_schema());
     registry.register(MODULE_ID, Box::new(Echo), d).unwrap();
 
-    let executor = Executor::new(registry, Arc::new(config_with(redaction)));
+    let executor = Executor::with_settings(
+        registry,
+        ExecutorSettings { redaction: Arc::new(redaction), ..ExecutorSettings::default() },
+    );
     let seen = Arc::new(Capture::default());
     executor
         .use_middleware(Box::new(CaptureHandle(Arc::clone(&seen))))
@@ -250,13 +245,13 @@ impl Middleware for CaptureHandle {
     }
 }
 
-fn value_rule() -> Value {
-    json!({"sensitive_keys": [], "regex_patterns": ["sk-[A-Za-z0-9]{6,}"]})
+fn value_rule() -> RedactionConfig {
+    RedactionConfig::builder().value_patterns(["sk-[A-Za-z0-9]{6,}"]).build()
 }
 
 #[tokio::test]
 async fn a_configured_regex_redacts_the_captured_input() {
-    let seen = run(Some(value_rule())).await;
+    let seen = run(value_rule()).await;
     let inputs = seen.inputs.lock().clone().unwrap();
     assert_eq!(inputs["note"], json!("***REDACTED***"));
     // The discriminating half: a field the rule does NOT match must survive, or
@@ -266,7 +261,7 @@ async fn a_configured_regex_redacts_the_captured_input() {
 
 #[tokio::test]
 async fn a_configured_regex_redacts_the_captured_output() {
-    let seen = run(Some(value_rule())).await;
+    let seen = run(value_rule()).await;
     let output = seen.output.lock().clone().unwrap();
     assert_eq!(output["echoed"], json!("***REDACTED***"));
     assert_eq!(output["label"], json!("public"));
@@ -276,7 +271,7 @@ async fn a_configured_regex_redacts_the_captured_output() {
 async fn a_configured_sensitive_key_redacts_the_captured_input() {
     // `label` matches nothing in the shipped default list, so this can only
     // pass if the OPERATOR's list was read.
-    let seen = run(Some(json!({"sensitive_keys": ["label"]}))).await;
+    let seen = run(RedactionConfig::builder().sensitive_keys(["label"]).build()).await;
     let inputs = seen.inputs.lock().clone().unwrap();
     assert_eq!(inputs["label"], json!("***REDACTED***"));
     assert_eq!(inputs["note"], json!(SECRET));
@@ -284,9 +279,7 @@ async fn a_configured_sensitive_key_redacts_the_captured_input() {
 
 #[tokio::test]
 async fn a_configured_replacement_token_is_used() {
-    let seen = run(Some(
-        json!({"sensitive_keys": ["label"], "replacement": "<<GONE>>"}),
-    ))
+    let seen = run(RedactionConfig::builder().sensitive_keys(["label"]).replacement("<<GONE>>").build())
     .await;
     assert_eq!(
         seen.inputs.lock().clone().unwrap()["label"],
@@ -297,9 +290,7 @@ async fn a_configured_replacement_token_is_used() {
 #[tokio::test]
 async fn a_non_string_value_is_still_not_tested() {
     // §10.6.1 requirement 2 holds at this surface too, not only at logging.
-    let seen = run(Some(
-        json!({"sensitive_keys": [], "regex_patterns": ["[0-9]+"]}),
-    ))
+    let seen = run(RedactionConfig::builder().value_patterns(["[0-9]+"]).build())
     .await;
     assert_eq!(seen.inputs.lock().clone().unwrap()["amount"], json!(42));
 }
@@ -308,7 +299,7 @@ async fn a_non_string_value_is_still_not_tested() {
 async fn an_explicitly_narrowed_rule_set_is_honoured() {
     // Requirement 3 is about the ABSENT case; an operator who writes an empty
     // list has configured something, and it must be obeyed.
-    let seen = run(Some(json!({"sensitive_keys": []}))).await;
+    let seen = run(RedactionConfig::new()).await;
     assert_eq!(seen.inputs.lock().clone().unwrap()["note"], json!(SECRET));
 }
 
@@ -352,7 +343,7 @@ async fn with_no_redaction_configured_the_default_list_applies() {
         .register("executor.test.secret", Box::new(Secret), d)
         .unwrap();
 
-    let executor = Executor::new(registry, Arc::new(config_with(None)));
+    let executor = Executor::new_default(registry);
     let seen = Arc::new(Capture::default());
     executor
         .use_middleware(Box::new(CaptureHandle(Arc::clone(&seen))))

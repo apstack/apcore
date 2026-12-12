@@ -27,6 +27,7 @@ class ObservationEvent:
     module_id: str | None = None
     payload: dict[str, Any] = field(default_factory=dict)
     monotonic_ms: int = field(default_factory=lambda: int(time.monotonic() * 1000))
+    severity: str | None = None
 
 
 Observer = Callable[[ObservationEvent], None]

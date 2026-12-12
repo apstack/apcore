@@ -8,6 +8,7 @@
 //! Pure `ExecutionPolicy`/`PolicyRule`/`PolicyDecision` unit tests live in
 //! `src/policy.rs`.
 
+use crate::access_provider::TestAccessProvider;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -15,14 +16,12 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
-use apcore::acl::ACL;
 use apcore::approval::{
     AlwaysDenyHandler, ApprovalHandler, ApprovalRequest, ApprovalResult, AutoApproveHandler,
 };
 use apcore::context::Context;
 use apcore::errors::{ErrorCode, ModuleError};
-use apcore::events::emitter::{ApCoreEvent, EventEmitter};
-use apcore::events::subscribers::EventSubscriber;
+use apcore::ObservationEvent;
 use apcore::executor::Executor;
 use apcore::module::{Module, ModuleAnnotations};
 use apcore::registry::registry::{ModuleDescriptor, Registry, DEFAULT_MODULE_VERSION};
@@ -125,7 +124,7 @@ fn make_registry() -> Arc<Registry> {
 }
 
 fn executor(registry: Arc<Registry>) -> Executor {
-    Executor::new(registry, apcore::config::Config::default())
+    Executor::with_settings(registry, apcore::executor::ExecutorSettings::default())
 }
 
 /// Approval handler that records requests and returns a fixed status.
@@ -167,42 +166,15 @@ impl ApprovalHandler for RecordingHandler {
     }
 }
 
-/// Collects every emitted event (pattern `*`).
-#[derive(Debug)]
-struct CaptureSubscriber {
-    events: Arc<Mutex<Vec<ApCoreEvent>>>,
-}
-
-#[async_trait]
-impl EventSubscriber for CaptureSubscriber {
-    fn subscriber_id(&self) -> &'static str {
-        "policy-governance-capture"
-    }
-    fn event_pattern(&self) -> &'static str {
-        "*"
-    }
-    async fn on_event(&self, event: &ApCoreEvent) -> Result<(), ModuleError> {
-        self.events.lock().push(event.clone());
-        Ok(())
-    }
-}
-
-/// Build an executor with a capturing event emitter attached. Returns the
-/// executor, a handle to the captured-events vec, and the emitter (for flush).
-fn executor_with_emitter(
-    registry: Arc<Registry>,
-) -> (Executor, Arc<Mutex<Vec<ApCoreEvent>>>, Arc<EventEmitter>) {
+fn executor_with_observer(registry: Arc<Registry>) -> (Executor, Arc<Mutex<Vec<ObservationEvent>>>) {
     let events = Arc::new(Mutex::new(Vec::new()));
-    let emitter = Arc::new(EventEmitter::new());
-    emitter.subscribe(Box::new(CaptureSubscriber {
-        events: Arc::clone(&events),
-    }));
-    let mut exec = executor(registry);
-    exec.set_event_emitter(Some(Arc::clone(&emitter)));
-    (exec, events, emitter)
+    let captured = Arc::clone(&events);
+    let exec = executor(registry);
+    exec.add_observer(Arc::new(move |event| captured.lock().push(event.clone())));
+    (exec, events)
 }
 
-fn events_of_type(events: &Arc<Mutex<Vec<ApCoreEvent>>>, event_type: &str) -> Vec<ApCoreEvent> {
+fn events_of_type(events: &Arc<Mutex<Vec<ObservationEvent>>>, event_type: &str) -> Vec<ObservationEvent> {
     events
         .lock()
         .iter()
@@ -441,56 +413,53 @@ async fn policy_destructive_override_visible_to_handler() {
 
 #[tokio::test]
 async fn approved_decision_event() {
-    let (mut exec, events, emitter) = executor_with_emitter(make_registry());
+    let (mut exec, events) = executor_with_observer(make_registry());
     exec.set_approval_handler(Box::new(AutoApproveHandler));
     exec.call("admin.reset", json!({}), None, None)
         .await
         .unwrap();
-    emitter.flush(2000).await.unwrap();
 
-    let decisions = events_of_type(&events, "apcore.approval.decision");
+    let decisions = events_of_type(&events, "approval.decision");
     assert_eq!(decisions.len(), 1);
     let ev = &decisions[0];
     assert_eq!(ev.module_id.as_deref(), Some("admin.reset"));
-    assert_eq!(ev.severity, "info");
-    assert_eq!(ev.data["status"], "approved");
-    assert_eq!(ev.data["approved_by"], "auto");
-    assert!(ev.data["trace_id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(ev.severity.as_deref(), Some("info"));
+    assert_eq!(ev.payload["status"], "approved");
+    assert_eq!(ev.payload["approved_by"], "auto");
+    assert!(ev.payload["trace_id"].as_str().is_some_and(|s| !s.is_empty()));
 }
 
 #[tokio::test]
 async fn rejected_decision_event_severity_warn() {
-    let (mut exec, events, emitter) = executor_with_emitter(make_registry());
+    let (mut exec, events) = executor_with_observer(make_registry());
     exec.set_approval_handler(Box::new(AlwaysDenyHandler));
     let _ = exec.call("admin.reset", json!({}), None, None).await;
-    emitter.flush(2000).await.unwrap();
 
-    let decisions = events_of_type(&events, "apcore.approval.decision");
+    let decisions = events_of_type(&events, "approval.decision");
     assert_eq!(decisions.len(), 1);
-    assert_eq!(decisions[0].severity, "warn");
-    assert_eq!(decisions[0].data["status"], "rejected");
+    assert_eq!(decisions[0].severity.as_deref(), Some("warn"));
+    assert_eq!(decisions[0].payload["status"], "rejected");
 }
 
 #[tokio::test]
 async fn strict_fail_closed_emits_decision_event() {
-    let (mut exec, events, emitter) = executor_with_emitter(make_registry());
+    let (mut exec, events) = executor_with_observer(make_registry());
     exec.set_policy(Some(ExecutionPolicy::new(vec![]).with_strict(true)));
     let err = exec
         .call("admin.reset", json!({}), None, None)
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::ApprovalDenied);
-    emitter.flush(2000).await.unwrap();
 
-    let decisions = events_of_type(&events, "apcore.approval.decision");
+    let decisions = events_of_type(&events, "approval.decision");
     assert_eq!(decisions.len(), 1);
-    assert_eq!(decisions[0].severity, "warn");
-    assert_eq!(decisions[0].data["status"], "rejected");
+    assert_eq!(decisions[0].severity.as_deref(), Some("warn"));
+    assert_eq!(decisions[0].payload["status"], "rejected");
 }
 
 #[tokio::test]
 async fn policy_override_event() {
-    let (mut exec, events, emitter) = executor_with_emitter(make_registry());
+    let (mut exec, events) = executor_with_observer(make_registry());
     exec.set_approval_handler(Box::new(AutoApproveHandler));
     exec.set_policy(Some(ExecutionPolicy::new(vec![PolicyRule::new(
         "orders.delete_*",
@@ -502,62 +471,58 @@ async fn policy_override_event() {
     exec.call("orders.delete_order", json!({}), None, None)
         .await
         .unwrap();
-    emitter.flush(2000).await.unwrap();
 
-    let overrides = events_of_type(&events, "apcore.policy.override");
+    let overrides = events_of_type(&events, "policy.override");
     assert_eq!(overrides.len(), 1);
-    let data = &overrides[0].data;
+    let data = &overrides[0].payload;
     assert_eq!(data["module_id"], "orders.delete_order");
     assert_eq!(data["pattern"], "orders.delete_*");
     assert_eq!(data["requires_approval"], true);
     assert_eq!(data["needs_approval"], true);
     assert_eq!(data["reason"], "sign-off");
     // The final adjudication is a separate event.
-    assert_eq!(events_of_type(&events, "apcore.approval.decision").len(), 1);
+    assert_eq!(events_of_type(&events, "approval.decision").len(), 1);
 }
 
 #[tokio::test]
 async fn no_events_when_gate_not_involved() {
-    let (mut exec, events, emitter) = executor_with_emitter(make_registry());
+    let (mut exec, events) = executor_with_observer(make_registry());
     exec.set_approval_handler(Box::new(AutoApproveHandler));
     exec.call("orders.list_orders", json!({}), None, None)
         .await
         .unwrap();
-    emitter.flush(2000).await.unwrap();
 
-    assert!(events_of_type(&events, "apcore.approval.decision").is_empty());
-    assert!(events_of_type(&events, "apcore.policy.override").is_empty());
+    assert!(events_of_type(&events, "approval.decision").is_empty());
+    assert!(events_of_type(&events, "policy.override").is_empty());
 }
 
 #[tokio::test]
 async fn no_decision_event_when_gate_skipped_without_handler() {
     // Non-strict skip (spec §7.4) emits no decision event.
-    let (mut exec, events, emitter) = executor_with_emitter(make_registry());
+    let (mut exec, events) = executor_with_observer(make_registry());
     exec.set_policy(Some(ExecutionPolicy::default().with_strict(false)));
     exec.call("admin.reset", json!({}), None, None)
         .await
         .unwrap();
-    emitter.flush(2000).await.unwrap();
-    assert!(events_of_type(&events, "apcore.approval.decision").is_empty());
+    assert!(events_of_type(&events, "approval.decision").is_empty());
 }
 
 #[tokio::test]
 async fn acl_denied_event() {
-    let (mut exec, events, emitter) = executor_with_emitter(make_registry());
-    exec.set_acl(ACL::new(vec![], "deny", None));
+    let (mut exec, events) = executor_with_observer(make_registry());
+    exec.set_acl(TestAccessProvider::new("deny", false));
     let err = exec
         .call("orders.list_orders", json!({}), None, None)
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::ACLDenied);
-    emitter.flush(2000).await.unwrap();
 
-    let denied = events_of_type(&events, "apcore.acl.denied");
+    let denied = events_of_type(&events, "acl.denied");
     assert_eq!(denied.len(), 1);
-    assert_eq!(denied[0].severity, "warn");
-    assert_eq!(denied[0].data["module_id"], "orders.list_orders");
-    assert!(denied[0].data.get("caller_id").is_some());
-    assert!(denied[0].data["trace_id"]
+    assert_eq!(denied[0].severity.as_deref(), Some("warn"));
+    assert_eq!(denied[0].payload["module_id"], "orders.list_orders");
+    assert!(denied[0].payload.get("caller_id").is_some());
+    assert!(denied[0].payload["trace_id"]
         .as_str()
         .is_some_and(|s| !s.is_empty()));
 }
@@ -572,8 +537,8 @@ async fn acl_denied_event() {
 /// back on the wire without failing a unit test.
 #[tokio::test]
 async fn acl_denial_carries_guidance_message_and_recovery_metadata() {
-    let (mut exec, _events, _emitter) = executor_with_emitter(make_registry());
-    exec.set_acl(ACL::new(vec![], "deny", None));
+    let (mut exec, _events) = executor_with_observer(make_registry());
+    exec.set_acl(TestAccessProvider::new("deny", false));
     let err = exec
         .call("orders.list_orders", json!({}), None, None)
         .await
@@ -604,11 +569,10 @@ async fn acl_denial_carries_guidance_message_and_recovery_metadata() {
 #[tokio::test]
 async fn acl_denied_event_not_emitted_in_preflight() {
     // validate() runs the ACL step in dry_run — it must NOT emit a denial event.
-    let (mut exec, events, emitter) = executor_with_emitter(make_registry());
-    exec.set_acl(ACL::new(vec![], "deny", None));
+    let (mut exec, events) = executor_with_observer(make_registry());
+    exec.set_acl(TestAccessProvider::new("deny", false));
     let _ = exec.validate("orders.list_orders", &json!({}), None).await;
-    emitter.flush(2000).await.unwrap();
-    assert!(events_of_type(&events, "apcore.acl.denied").is_empty());
+    assert!(events_of_type(&events, "acl.denied").is_empty());
 }
 
 // ---------------------------------------------------------------------------

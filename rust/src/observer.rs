@@ -15,6 +15,8 @@ pub struct ObservationEvent {
     pub module_id: Option<String>,
     pub payload: Value,
     pub monotonic_ms: i64,
+    /// Optional severity for host delivery.
+    pub severity: Option<String>,
 }
 
 impl ObservationEvent {
@@ -27,7 +29,15 @@ impl ObservationEvent {
             module_id,
             payload,
             monotonic_ms: now_ms,
+            severity: None,
         }
+    }
+
+    /// Set the event severity for observers that forward the observation.
+    #[must_use]
+    pub fn with_severity(mut self, severity: impl Into<String>) -> Self {
+        self.severity = Some(severity.into());
+        self
     }
 }
 

@@ -169,7 +169,7 @@ The handler returns `approved` or `rejected` before the call continues. `Callbac
                 Ok(ApprovalResult::rejected("refunds over 100.00 need a reviewer"))
             }
         })));
-        let client = APCore::with_options(None, Some(executor), None, None);
+        let client = APCore::with_executor(executor);
         client.register("finance.refund", Box::new(RefundModule))?;
         Ok(client)
     }
@@ -446,7 +446,7 @@ Phase B uses a scoped handler. This example keeps short-lived approvals in memor
         let queue = Arc::new(ReviewQueueHandler::default());
         let mut executor = Executor::new(Arc::new(Registry::new()), Arc::new(Config::default()));
         executor.set_approval_handler_shared(queue.clone());
-        let client = APCore::with_options(None, Some(executor), None, None);
+        let client = APCore::with_executor(executor);
         client.register("finance.refund", Box::new(RefundModule))?;
 
         let args = json!({"order_id": "o-2", "amount_cents": 25_000, "reason": "damaged"});

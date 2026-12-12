@@ -56,6 +56,36 @@ class BatchProbeTests(unittest.TestCase):
 
 
 class IndeterminateRunTests(unittest.TestCase):
+    def test_archived_kit_fixture_is_measured_without_recreating_or_mutating_core_fixture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            live = root / "fixtures"
+            archive = root / "archive"
+            live.mkdir()
+            archive.mkdir()
+            archived = archive / "moved.json"
+            original = json.dumps({"test_cases": [{"id": "sample", "expected": True}]})
+            archived.write_text(original)
+            owner = pinning.KitDriver("conformance/ops/moved.json", "python/tests/test_moved.py")
+            argv = [
+                "check_case_pinning.py", "--sdk", "python", "--strict", "--fixture", "moved",
+                "--archive-root", str(archive), "--kit-root", str(root),
+            ]
+            for pinned in ({"sample"}, set()):
+                with (
+                    self.subTest(pinned=pinned),
+                    patch.object(sys, "argv", argv),
+                    patch.object(pinning, "FIXTURES", live),
+                    patch.object(pinning, "fixture_inventory", return_value=[archived]),
+                    patch.object(pinning, "KIT_DRIVERS", {("moved", "python"): owner}),
+                    patch.object(pinning, "driver_files", return_value={}),
+                    patch.object(pinning, "pin_paired_driver", return_value=pinned) as probe,
+                ):
+                    self.assertEqual(pinning.main(), 0 if pinned else 1)
+                    self.assertEqual(probe.call_args.args[0], archived)
+                self.assertEqual(archived.read_text(), original)
+                self.assertFalse((live / archived.name).exists())
+
     def run_cli(self, driver_results, *flags):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

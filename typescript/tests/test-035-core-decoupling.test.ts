@@ -24,9 +24,24 @@ import {
   SchemaNotFoundError,
   type ObservationEvent,
   type OfficialLayerToken,
-} from '../src/node-api.js';
-import { detectIdConflicts as legacyDetectIdConflicts } from '../src/registry/conflicts.js';
+} from './fixtures/node-host-exports.js';
 import { detectIdConflicts } from '../src/registry/validation.js';
+
+it('leaves concrete ACL loading and rule evaluation to the host package', async () => {
+  for (const entry of [
+    await import('../src/browser/index.js'),
+    await import('./fixtures/node-host-exports.js'),
+    await import('./fixtures/node-host.js'),
+  ]) {
+    expect(entry).not.toHaveProperty('ACL');
+    expect(entry).not.toHaveProperty('ACLRuleError');
+    expect(entry).toHaveProperty('ACLDeniedError');
+    expect(entry).not.toHaveProperty('loadAclFile');
+    expect(entry).not.toHaveProperty('discoverAcl');
+    expect(entry).not.toHaveProperty('SysModuleRegistrationError');
+    expect(entry).not.toHaveProperty('SysModulesDisabledError');
+  }
+});
 
 function makeEchoMod(suffix = '') {
   return {
@@ -142,6 +157,30 @@ describe('0.35 Core Decoupling (TypeScript)', () => {
   });
 
   describe('Observer, Registry.replace, and APCore.inMemory', () => {
+    it('constructs the default APCore with governed in-memory execution', async () => {
+      const client = new APCore({
+        authorizer: new AllowAllAuthorizer(),
+        auditSink: new InMemoryAuditSink(),
+      });
+      client.register('sample.echo', makeEchoMod());
+
+      expect(client.isInMemory).toBe(true);
+      expect(client.executor.isGoverned).toBe(true);
+      await expect(client.call('sample.echo', { x: 'demo' })).resolves.toEqual({ y: 'demo' });
+      expect(() => new APCore({ governed: false })).toThrow(InvalidInputError);
+      expect(() => new APCore({ executor: new Executor({ registry: new Registry() }) })).toThrow(InvalidInputError);
+    });
+
+    it('keeps dependency metadata with the resolved version slot', async () => {
+      const registry = new Registry();
+      await registry.register('demo.echo', makeEchoMod());
+      await registry.registerVersionSlot('demo.echo', makeEchoMod(), '2.0.0', {
+        dependencies: [{ module_id: 'demo.support', version: '^1.0.0' }],
+      });
+      expect(registry.resolveSlotSnapshot('demo.echo', '2.0.0').descriptor?.dependencies)
+        .toEqual([{ moduleId: 'demo.support', version: '^1.0.0', optional: false }]);
+    });
+
     it('emits Registry observer events and atomically replaces slots', async () => {
       const reg = new Registry();
       const events: ObservationEvent[] = [];
@@ -172,14 +211,30 @@ describe('0.35 Core Decoupling (TypeScript)', () => {
       expect(types).toContain('registry.enabled');
     });
 
-    it('runs pure-memory APCore.inMemory with Executor observers and direct toggle', async () => {
+    it('keeps system module features out of the client façade', () => {
+      const client = APCore.inMemory();
+      for (const name of ['events', 'on', 'off', 'enable', 'disable', 'sysModulesErrors', 'toggleState', 'metricsCollector']) {
+        expect(name in client, name).toBe(false);
+      }
+    });
+
+    it('reads enabled state from the Registry in the standard pipeline', async () => {
+      const registry = new Registry();
+      const executor = new Executor({ registry });
+      await registry.register('demo.echo', makeEchoMod('!'));
+      registry.disable('demo.echo');
+      await expect(executor.call('demo.echo', { x: 'hi' })).rejects.toThrow(ModuleDisabledError);
+      registry.enable('demo.echo');
+      await expect(executor.call('demo.echo', { x: 'hi' })).resolves.toEqual({ y: 'hi!' });
+    });
+
+    it('runs pure-memory APCore.inMemory with Executor observers and Registry state', async () => {
       const sink = new InMemoryAuditSink();
       const client = APCore.inMemory({
         authorizer: new AllowAllAuthorizer(),
         auditSink: sink,
       });
-      expect(client.config).toBeNull();
-      expect(client.metricsCollector).toBeNull();
+      expect(client).not.toHaveProperty('config');
 
       const execEvents: ObservationEvent[] = [];
       client.executor.addObserver((e) => execEvents.push(e));
@@ -190,21 +245,13 @@ describe('0.35 Core Decoupling (TypeScript)', () => {
         true,
       );
 
-      expect(await client.disable('demo.echo')).toEqual({
-        success: true,
-        module_id: 'demo.echo',
-        enabled: false,
-      });
+      client.registry.disable('demo.echo');
       await expect(client.call('demo.echo', { x: 'hi' })).rejects.toThrow(ModuleDisabledError);
       expect(execEvents.some((e) => e.eventType === 'executor.call_failed' && e.moduleId === 'demo.echo')).toBe(
         true,
       );
 
-      expect(await client.enable('demo.echo')).toEqual({
-        success: true,
-        module_id: 'demo.echo',
-        enabled: true,
-      });
+      client.registry.enable('demo.echo');
       expect(await client.call('demo.echo', { x: 'ok' })).toEqual({ y: 'ok!' });
       expect(client.isInMemory).toBe(true);
 
@@ -220,8 +267,7 @@ describe('0.35 Core Decoupling (TypeScript)', () => {
   });
 
   describe('Validation conflict fold and InMemoryRefResolver', () => {
-    it('re-exports detectIdConflicts from validation cleanly', () => {
-      expect(legacyDetectIdConflicts).toBe(detectIdConflicts);
+    it('detectIdConflicts lives in validation', () => {
       const dup = detectIdConflicts('a.b', new Set(['a.b']), new Set(['system']));
       expect(dup).toMatchObject({ type: 'duplicate_id', severity: 'error' });
       const res = detectIdConflicts('system.foo', new Set(), new Set(['system']));

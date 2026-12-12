@@ -10,9 +10,9 @@ conformance:
   date: '2026-10-08'
   fixture_results:
     scope: issue-123-and-canonicalize-name
-    fixtures: 8
-    cases: 74
-    passed: 74
+    fixtures: 6
+    cases: 61
+    passed: 61
     failed: 0
     skipped: 0
     report:
@@ -20,8 +20,6 @@ conformance:
       - tests/test_canonicalize_name.rs
     command: cargo test --all-features --test it --test test_issue_123_conformance
     fixture_names:
-      - binding_file_validation
-      - env_prefix_dispatch
       - ephemeral_modules
       - error_details_shape
       - json_input_native_types
@@ -43,5 +41,5 @@ conformance:
       severity: minor
     - feature: complete fixture inventory certification
       spec: conformance declaration
-      reason: This declaration certifies the seven Core issue-123 fixtures and the bare-name fixture only; it does not claim that every canonical fixture case or a higher conformance level was verified.
+      reason: This declaration certifies the five Core issue-123 fixtures and the bare-name fixture only; it does not claim that every canonical fixture case or a higher conformance level was verified.
       severity: major

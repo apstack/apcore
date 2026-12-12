@@ -22,7 +22,7 @@ Clone this repository once. Each SDK has its own setup and test commands.
 
 | SDK | Directory | Setup |
 |-----|-----------|-------|
-| Python | [`python/`](./python/) | `python -m pip install -e '.[dev]'` |
+| Python | [`python/`](./python/) | `python -m pip install --group dev -e .` |
 | TypeScript | [`typescript/`](./typescript/) | `pnpm install --frozen-lockfile` |
 | Rust | [`rust/`](./rust/) | `cargo build` |
 

@@ -2,13 +2,15 @@
 
 `verify.ts` registers a typed module with `APCore.define`, then calls it
 through its typed handle and through an MCP client connected in-process.
-The same executor normalizes the arguments, denies private lookups, and
-requires approval for public lookups. The example's approval handler is
-a test double that records the arguments and immediately returns approval.
+The same governed executor normalizes the arguments, denies private lookups,
+and requires approval for public lookups. The example's in-memory approval
+handler records the arguments and immediately returns approval. The audit
+sink records the denied and admitted calls through both entry points.
 
 Run this example in an ES module project with compatible `apcore-js` and
-`apcore-mcp` packages, `@modelcontextprotocol/sdk`, `zod`, TypeScript,
-`@types/node`, and `@types/jsonwebtoken`.
+`apcore-kit` packages, the Kit MCP peers, `zod`, TypeScript,
+`@types/node`, and `@types/jsonwebtoken`. The MCP example imports
+`apcore-kit/mcp` and exercises the SDK's in-memory transport.
 
 ```sh
 npx tsc --strict --module NodeNext --target ES2022 --outDir dist verify.ts

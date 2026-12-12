@@ -11,13 +11,13 @@
  *
  * The fixture text is parsed with `JSON.parse` (not imported as a module) so
  * large-integer literals never become JS source-level numbers. That is also
- * the SDK's real canonicalization path: JSON in -> contentHash out.
+ * the SDK's real canonicalization path: JSON in -> contentHashAsync out.
  */
 
 import { describe, it, expect } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { contentHash } from '../../src/schema/loader.js';
+import { contentHashAsync } from '../../src/schema/loader-pure.js';
 import { findFixturesRoot } from '../spec-repo.js';
 
 interface ContentHashCase {
@@ -39,24 +39,24 @@ describe('Conformance: schema_content_hash.json (A-D-037)', () => {
     }
   });
 
-  it('computes a stable 64-char hex digest for each tricky schema and reports them', () => {
+  it('computes a stable 64-char hex digest for each tricky schema and reports them', async () => {
     const digests: Record<string, string> = {};
     for (const tc of FIXTURE.test_cases) {
-      const hex = contentHash(tc.schema);
+      const hex = await contentHashAsync(tc.schema);
       digests[tc.id] = hex;
       expect(hex, `case ${tc.id}`).toMatch(/^[0-9a-f]{64}$/);
     }
     // Determinism: hashing again yields identical digests.
     for (const tc of FIXTURE.test_cases) {
-      expect(contentHash(tc.schema), `case ${tc.id}`).toBe(digests[tc.id]);
+      expect(await contentHashAsync(tc.schema), `case ${tc.id}`).toBe(digests[tc.id]);
     }
     // Surface the digests for cross-repo comparison.
     // eslint-disable-next-line no-console
-    console.log('A-D-037 contentHash digests (apcore-js):\n' + JSON.stringify(digests, null, 2));
+    console.log('A-D-037 contentHashAsync digests (apcore-js):\n' + JSON.stringify(digests, null, 2));
   });
 
-  it('produces distinct digests for distinct schemas', () => {
-    const digests = FIXTURE.test_cases.map((tc) => contentHash(tc.schema));
+  it('produces distinct digests for distinct schemas', async () => {
+    const digests = await Promise.all(FIXTURE.test_cases.map((tc) => contentHashAsync(tc.schema)));
     expect(new Set(digests).size).toBe(digests.length);
   });
 });

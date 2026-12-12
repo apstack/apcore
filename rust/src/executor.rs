@@ -12,7 +12,6 @@ use futures_core::Stream;
 use futures_util::StreamExt;
 use serde_json::Value;
 
-use crate::acl::ACL;
 use crate::acl_provider::AclProvider;
 use crate::approval::ApprovalHandler;
 use crate::builtin_steps::{
@@ -20,10 +19,9 @@ use crate::builtin_steps::{
     build_standard_strategy, build_testing_strategy, BuiltinPostValidationPolicy,
 };
 use crate::cancel::{deadline_remaining, wait_for_cancellation, CancelToken};
-use crate::config::Config;
 use crate::context::Context;
 use crate::errors::{ErrorCode, ModuleError};
-use crate::events::emitter::{ApCoreEvent, EventEmitter};
+use crate::observer::ObservationEvent;
 use crate::middleware::adapters::{AfterMiddleware, BeforeMiddleware};
 use crate::middleware::base::{Middleware, OnErrorOutcome};
 use crate::middleware::manager::{MiddlewareHandle, MiddlewareManager};
@@ -46,26 +44,6 @@ use crate::utils::redaction::RedactionConfig;
 /// Aligned with apcore-python and apcore-typescript (32) per spec (sync STREAM-001).
 const DEEP_MERGE_MAX_DEPTH: usize = 32;
 
-/// Resolve `stream.max_merge_depth` (PROTOCOL_SPEC §5; canonical default 32).
-///
-/// §5 calls 32 the *canonical default*, which implies an override — and until
-/// now there was none: the key was declared in all three key surfaces, carried
-/// a canonical default in `defaults.schema.json`, and was read by no code path
-/// (apcore#118), so the constant WAS the contract.
-///
-/// A non-positive or non-integer value falls back to the canonical default
-/// rather than disabling the cap. The cap exists to prevent stack exhaustion
-/// from adversarial chunk shapes, so a misconfiguration must not remove it.
-#[must_use]
-pub fn resolve_merge_depth(config: &Config) -> usize {
-    config
-        .get("stream.max_merge_depth")
-        .and_then(|v| v.as_u64())
-        .filter(|n| *n >= 1)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(DEEP_MERGE_MAX_DEPTH)
-}
-
 /// Typed in-memory execution settings consumed by the pipeline.
 ///
 /// Host layers compile YAML/environment into this value once; Core reads it at
@@ -81,20 +59,6 @@ pub struct ExecutorSettings {
 }
 
 impl ExecutorSettings {
-    #[must_use]
-    pub fn from_config(config: &Config) -> Self {
-        Self {
-            default_timeout: config.executor.default_timeout,
-            global_timeout: config.executor.global_timeout,
-            max_call_depth: config.executor.max_call_depth,
-            max_module_repeat: config.executor.max_module_repeat,
-            max_merge_depth: resolve_merge_depth(config),
-            redaction: Arc::new(RedactionConfig::from_config(config)),
-        }
-    }
-}
-
-impl ExecutorSettings {
     /// Apply one validated settings patch.
     ///
     /// Unknown paths are ignored; known keys reject invalid values.
@@ -107,7 +71,7 @@ impl ExecutorSettings {
             "executor.default_timeout" => {
                 self.default_timeout = value.as_u64().ok_or_else(|| {
                     ModuleError::new(
-                        ErrorCode::ConfigInvalid,
+                        ErrorCode::official("CONFIG_INVALID"),
                         "executor.default_timeout must be an integer",
                     )
                 })?;
@@ -115,7 +79,7 @@ impl ExecutorSettings {
             "executor.global_timeout" => {
                 self.global_timeout = value.as_u64().ok_or_else(|| {
                     ModuleError::new(
-                        ErrorCode::ConfigInvalid,
+                        ErrorCode::official("CONFIG_INVALID"),
                         "executor.global_timeout must be an integer",
                     )
                 })?;
@@ -126,7 +90,7 @@ impl ExecutorSettings {
                     .and_then(|v| u32::try_from(v).ok())
                     .ok_or_else(|| {
                         ModuleError::new(
-                            ErrorCode::ConfigInvalid,
+                            ErrorCode::official("CONFIG_INVALID"),
                             "executor.max_call_depth must be a non-negative integer",
                         )
                     })?;
@@ -137,7 +101,7 @@ impl ExecutorSettings {
                     .and_then(|v| u32::try_from(v).ok())
                     .ok_or_else(|| {
                         ModuleError::new(
-                            ErrorCode::ConfigInvalid,
+                            ErrorCode::official("CONFIG_INVALID"),
                             "executor.max_module_repeat must be a non-negative integer",
                         )
                     })?;
@@ -149,7 +113,7 @@ impl ExecutorSettings {
                     .filter(|v| *v >= 1)
                     .ok_or_else(|| {
                         ModuleError::new(
-                            ErrorCode::ConfigInvalid,
+                            ErrorCode::official("CONFIG_INVALID"),
                             "stream.max_merge_depth must be a positive integer",
                         )
                     })?;
@@ -168,7 +132,7 @@ impl Default for ExecutorSettings {
             max_call_depth: 32,
             max_module_repeat: 3,
             max_merge_depth: DEEP_MERGE_MAX_DEPTH,
-            redaction: Arc::new(RedactionConfig::default()),
+            redaction: Arc::new(RedactionConfig::defaults()),
         }
     }
 }
@@ -203,7 +167,7 @@ pub fn deep_merge_chunks_checked(chunks: &[Value]) -> Result<Value, ModuleError>
 /// [`deep_merge_chunks_checked`] with an explicit depth cap.
 ///
 /// The cap is `stream.max_merge_depth` (PROTOCOL_SPEC §5), resolved by
-/// [`resolve_merge_depth`]. The no-cap entry point above keeps the canonical
+/// [`ExecutorSettings`]. The entry point above keeps the canonical
 /// default so every existing caller — tests and the conformance driver
 /// included — is unaffected.
 pub fn deep_merge_chunks_checked_with_depth(
@@ -395,10 +359,6 @@ struct StreamSetup {
 impl StreamSetup {
     fn context(&self) -> &Context<Value> {
         &self.pipe_ctx.context
-    }
-
-    fn event_emitter(&self) -> Option<&Arc<EventEmitter>> {
-        self.pipe_ctx.event_emitter.as_ref()
     }
 
     fn settle_retiring_producer(&self, producer: crate::module::ChunkStream, error: &ModuleError) {
@@ -746,29 +706,6 @@ pub fn redact_sensitive_with(
     redacted
 }
 
-/// The value a built-in logging middleware writes for a call's inputs or output
-/// (PROTOCOL_SPEC §10.6.1 requirement 5, D-131).
-///
-/// `captured` is `context.redacted_inputs` / `context.redacted_output`, filled
-/// by the pipeline's capture point with the `x-sensitive` rule and the
-/// configured rules already applied — that is what gets logged, never `raw`.
-/// When the middleware is driven outside an executor, apply the configured
-/// rules to `raw` before logging. Absent rules use the defaults per
-/// requirement 3.
-#[must_use]
-pub(crate) fn loggable_value(
-    captured: Option<&HashMap<String, Value>>,
-    raw: &Value,
-    rules: Option<&RedactionConfig>,
-    within_executor: bool,
-) -> Value {
-    match captured {
-        Some(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
-        None if within_executor => Value::Null,
-        None => redact_sensitive_with(raw, &Value::Null, rules),
-    }
-}
-
 /// In-place redaction of keys starting with `_secret_`, at any depth.
 ///
 /// A-D-003: recurses into both nested objects AND array elements so sensitive
@@ -923,60 +860,20 @@ impl ExecutorHandle {
     }
 }
 
-#[allow(dead_code)]
-#[derive(Debug)]
-struct RuntimeConfig {
-    source: Arc<tokio::sync::Mutex<Config>>,
-    snapshot: parking_lot::Mutex<Option<ConfigSnapshot>>,
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Debug)]
-struct ConfigSnapshot {
-    config: Arc<Config>,
-    redaction: Arc<RedactionConfig>,
-}
-
-#[allow(dead_code)]
-impl RuntimeConfig {
-    async fn snapshot(&self) -> ConfigSnapshot {
-        let source = self.source.lock().await;
-        let mut snapshot = self.snapshot.lock();
-        if let Some(current) = snapshot.as_ref() {
-            if current.config.generation == source.generation {
-                return current.clone();
-            }
-        }
-        let current = ConfigSnapshot {
-            config: Arc::new(source.clone()),
-            redaction: Arc::new(RedactionConfig::from_config(&source)),
-        };
-        *snapshot = Some(current.clone());
-        current
-    }
-}
-
 /// Responsible for executing modules with middleware, ACL, and context management.
 #[derive(Debug)]
 pub struct Executor {
     pub registry: Arc<Registry>,
     /// Typed execution settings (host-compiled; updated in memory).
     settings: Arc<parking_lot::RwLock<ExecutorSettings>>,
-    runtime_config: parking_lot::RwLock<Option<Arc<RuntimeConfig>>>,
     /// Concrete ACL provider installed by a Kit rule engine.
     pub acl_provider: Option<Arc<dyn AclProvider>>,
-    pub(crate) acl_load_error: Option<ModuleError>,
-    pub(crate) pipeline_load_error: Option<ModuleError>,
     pub approval_handler: Option<Arc<dyn ApprovalHandler>>,
     /// Execution-time governance policy consulted by the Step-5 approval gate
     /// (apcore#76 RFC pilot). Flows to the gate via `PipelineContext`.
     pub policy: Option<Arc<ExecutionPolicy>>,
     policy_evaluator: Option<Arc<dyn PolicyEvaluator>>,
     pub(crate) capability_discovery: crate::capability::DiscoveryState,
-    /// Event emitter for governance events (apcore#77). When set, the ACL and
-    /// approval-gate steps publish `apcore.acl.denied` /
-    /// `apcore.approval.decision` / `apcore.policy.override` on the bus.
-    pub event_emitter: Option<Arc<EventEmitter>>,
     /// Dedup set backing the approval gate's fail-loud warn-once-per-module
     /// governance warnings (apcore#76). Executor-owned so dedup persists across
     /// calls; threaded into each `PipelineContext` by `inject_resources`.
@@ -995,86 +892,10 @@ pub struct Executor {
     /// also leads back to it, which is how a module reaches the Executor for a
     /// nested call through [`Context::executor`].
     instance_handle: Arc<ExecutorHandle>,
-    /// Per-instance toggle store consulted by the `module_lookup` step to
-    /// reject disabled modules (issue #71). Defaults to the process-global
-    /// store so executors built outside an `APCore` keep working; `APCore`
-    /// rebinds this to its own store via [`Executor::set_toggle_state`] so the
-    /// read path (pipeline lookup) and the write path
-    /// (`ToggleFeatureModule`) share one instance-scoped store.
-    toggle_state: Arc<crate::sys_modules::ToggleState>,
     /// Optional 0.35 Governed Assembly Mode configuration.
     governed_config: Option<crate::governed::GovernedConfig>,
     /// Dependency-free Core observation callbacks (0.35 Core Decoupling).
     core_observers: crate::observer::ObserverRegistry,
-}
-
-// ---------------------------------------------------------------------------
-// Config-driven pipeline (PROTOCOL_SPEC §5.16 requirements 6 and 7)
-// ---------------------------------------------------------------------------
-
-/// Steps whose removal withdraws a protection rather than an ordinary stage.
-const SECURITY_STEPS: [&str; 2] = ["acl_check", "approval_gate"];
-
-/// PROTOCOL_SPEC §5.16 requirement 7 — removing `acl_check` or `approval_gate`
-/// emits a diagnostic, once per configuration load.
-///
-/// The reason is the transition, not the steady state. Requirement 6 makes a
-/// previously ignored section take effect, so a configuration that has been
-/// carrying `remove: [acl_check]` while ACL was enforced anyway starts having
-/// ACL genuinely removed. That is the operator getting what they asked for, and
-/// it is also the one direction in which honouring configuration can withdraw a
-/// protection that was in place a moment before. It is a notice, not a refusal.
-fn warn_removed_security_steps(section: &Value) {
-    let Some(remove_list) = section.get("remove").and_then(Value::as_array) else {
-        return;
-    };
-    let removed: Vec<&str> = remove_list
-        .iter()
-        .filter_map(Value::as_str)
-        .filter(|name| SECURITY_STEPS.contains(name))
-        .collect();
-    if removed.is_empty() {
-        return;
-    }
-    tracing::warn!(
-        steps = %removed.join(", "),
-        "pipeline.remove takes security step(s) out of the execution pipeline. \
-         Calls will no longer be checked against the ACL or held for approval. \
-         This is what the configuration asks for; remove the entry to restore it."
-    );
-}
-
-/// Build the configured strategy. Infallible constructors retain the failure
-/// and reject execution before any strategy step can run.
-fn strategy_from_config(
-    config: &Config,
-    toggle_state: &Arc<crate::sys_modules::ToggleState>,
-) -> (ExecutionStrategy, Option<ModuleError>) {
-    let standard =
-        || crate::builtin_steps::build_standard_strategy_with_toggle(Arc::clone(toggle_state));
-    let Some(section) = config.get("pipeline") else {
-        return (standard(), None);
-    };
-    if section.as_object().is_some_and(serde_json::Map::is_empty) {
-        return (standard(), None);
-    }
-    match crate::pipeline_config::build_strategy_from_config_with_toggle(
-        &section,
-        Some(config),
-        Arc::clone(toggle_state),
-    ) {
-        Ok(strategy) => {
-            warn_removed_security_steps(&section);
-            (strategy, None)
-        }
-        Err(e) => {
-            tracing::error!(
-                error = %e,
-                "The `pipeline:` section failed to build; module execution is disabled"
-            );
-            (standard(), Some(e))
-        }
-    }
 }
 
 fn has_policy_compatible_layout(strategy: &ExecutionStrategy) -> bool {
@@ -1087,53 +908,21 @@ fn has_policy_compatible_layout(strategy: &ExecutionStrategy) -> bool {
 }
 
 impl Executor {
-    /// Create a new executor with the given (shared) registry and config.
-    ///
-    /// Builds a standard execution strategy — all calls go through PipelineEngine.
-    /// Accepts either an owned `Registry`/`Config` (convenient for tests) or a
-    /// pre-shared `Arc<Registry>`/`Arc<Config>` (required for runtime wiring).
-    /// Create an executor with default in-memory settings.
-    ///
-    /// Pure-memory hosts that do not load a configuration bus use this entry
-    /// point; the 0.35 slim Core keeps no file or environment configuration.
+    /// Create a standard executor with default in-memory settings.
     pub fn new_default(registry: impl Into<Arc<Registry>>) -> Self {
-        Self::new(registry, Config::default())
+        Self::with_settings(registry, ExecutorSettings::default())
     }
 
-    pub fn new(registry: impl Into<Arc<Registry>>, config: impl Into<Arc<Config>>) -> Self {
-        let toggle_state = crate::sys_modules::global_toggle_state_arc();
-        let config = config.into();
-        // §5.16 requirement 6: a `pipeline:` section in the loaded config is
-        // what runs. It used to be parsed, validated and then ignored.
-        let (strategy, pipeline_load_error) = strategy_from_config(&config, &toggle_state);
-        let settings = ExecutorSettings::from_config(&config);
-        Self {
-            registry: registry.into(),
-            settings: Arc::new(parking_lot::RwLock::new(settings)),
-            runtime_config: parking_lot::RwLock::new(None),
-            acl_provider: None,
-            acl_load_error: None,
-            pipeline_load_error,
-            approval_handler: None,
-            policy: None,
-            policy_evaluator: None,
-            capability_discovery: crate::capability::DiscoveryState::default(),
-            event_emitter: None,
-            governance_warned: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
-            middleware_manager: Arc::new(MiddlewareManager::new()),
-            strategy,
-            instance_handle: Arc::new(ExecutorHandle::default()),
-            toggle_state,
-            governed_config: None,
-            core_observers: crate::observer::ObserverRegistry::new(),
-        }
+    /// Create a standard executor from typed, in-memory settings.
+    #[must_use]
+    pub fn with_settings(registry: impl Into<Arc<Registry>>, settings: ExecutorSettings) -> Self {
+        Self::with_settings_and_strategy(registry, settings, build_standard_strategy())
     }
 
-    /// Create a new executor with a strategy resolved by name.
+    /// Create an executor with a named strategy and default settings.
     ///
     /// Built-in preset names: `"standard"`, `"internal"`, `"testing"`,
     /// `"performance"`, `"minimal"`.
-    /// Strategy-by-name constructor with default in-memory settings.
     ///
     /// # Errors
     ///
@@ -1142,106 +931,72 @@ impl Executor {
         registry: impl Into<Arc<Registry>>,
         name: &str,
     ) -> Result<Self, ModuleError> {
-        Self::with_strategy_name(registry, Config::default(), name)
+        resolve_strategy_by_name(name)
+            .map(|strategy| Self::with_strategy_default(registry, strategy))
     }
 
+    /// Create an executor with a named strategy and typed settings.
     pub fn with_strategy_name(
         registry: impl Into<Arc<Registry>>,
-        config: impl Into<Arc<Config>>,
+        settings: ExecutorSettings,
         name: &str,
     ) -> Result<Self, ModuleError> {
         let strategy = resolve_strategy_by_name(name)?;
-        let config: Arc<Config> = config.into();
-        let settings = ExecutorSettings::from_config(&config);
-        Ok(Self {
-            registry: registry.into(),
-            settings: Arc::new(parking_lot::RwLock::new(settings)),
-            runtime_config: parking_lot::RwLock::new(None),
-            acl_provider: None,
-            acl_load_error: None,
-            pipeline_load_error: None,
-            approval_handler: None,
-            policy: None,
-            policy_evaluator: None,
-            capability_discovery: crate::capability::DiscoveryState::default(),
-            event_emitter: None,
-            governance_warned: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
-            middleware_manager: Arc::new(MiddlewareManager::new()),
-            strategy,
-            instance_handle: Arc::new(ExecutorHandle::default()),
-            toggle_state: crate::sys_modules::global_toggle_state_arc(),
-            governed_config: None,
-            core_observers: crate::observer::ObserverRegistry::new(),
-        })
+        Ok(Self::with_settings_and_strategy(registry, settings, strategy))
     }
 
-    /// Create a new executor with a custom execution strategy.
-    /// Strategy constructor with default in-memory settings.
+    /// Create an executor with a custom strategy and default settings.
     #[must_use]
     pub fn with_strategy_default(
         registry: impl Into<Arc<Registry>>,
         strategy: ExecutionStrategy,
     ) -> Self {
-        Self::with_strategy(registry, Config::default(), strategy)
+        Self::with_settings_and_strategy(registry, ExecutorSettings::default(), strategy)
     }
 
-    pub fn with_strategy(
+    /// Create an executor with an explicit strategy and typed, in-memory settings.
+    #[must_use]
+    pub fn with_settings_and_strategy(
         registry: impl Into<Arc<Registry>>,
-        config: impl Into<Arc<Config>>,
+        settings: ExecutorSettings,
         strategy: ExecutionStrategy,
     ) -> Self {
-        let config: Arc<Config> = config.into();
-        let settings = ExecutorSettings::from_config(&config);
         Self {
             registry: registry.into(),
             settings: Arc::new(parking_lot::RwLock::new(settings)),
-            runtime_config: parking_lot::RwLock::new(None),
             acl_provider: None,
-            acl_load_error: None,
-            pipeline_load_error: None,
             approval_handler: None,
             policy: None,
             policy_evaluator: None,
             capability_discovery: crate::capability::DiscoveryState::default(),
-            event_emitter: None,
             governance_warned: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             middleware_manager: Arc::new(MiddlewareManager::new()),
             strategy,
             instance_handle: Arc::new(ExecutorHandle::default()),
-            toggle_state: crate::sys_modules::global_toggle_state_arc(),
             governed_config: None,
             core_observers: crate::observer::ObserverRegistry::new(),
         }
     }
 
-    /// Create a pure-memory governed executor without consulting `Config` pipeline loading
-    /// or the process-global `sys_modules` toggle store (0.35 Core Decoupling).
+    /// Create an in-memory governed executor with default settings.
     #[must_use]
     pub fn in_memory_governed(
         registry: impl Into<Arc<Registry>>,
         governed: crate::governed::GovernedConfig,
     ) -> Self {
-        Self {
-            registry: registry.into(),
-            settings: Arc::new(parking_lot::RwLock::new(ExecutorSettings::default())),
-            runtime_config: parking_lot::RwLock::new(None),
-            acl_provider: None,
-            acl_load_error: None,
-            pipeline_load_error: None,
-            approval_handler: None,
-            policy: None,
-            policy_evaluator: None,
-            capability_discovery: crate::capability::DiscoveryState::default(),
-            event_emitter: None,
-            governance_warned: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
-            middleware_manager: Arc::new(MiddlewareManager::new()),
-            strategy: ExecutionStrategy::new("governed", Vec::new())
-                .expect("empty governed strategy is valid"),
-            instance_handle: Arc::new(ExecutorHandle::default()),
-            toggle_state: Arc::new(crate::sys_modules::ToggleState::new()),
-            governed_config: Some(governed),
-            core_observers: crate::observer::ObserverRegistry::new(),
-        }
+        Self::in_memory_governed_with_settings(registry, governed, ExecutorSettings::default())
+    }
+
+    /// Assemble a governed executor with host-compiled, in-memory settings.
+    #[must_use]
+    pub fn in_memory_governed_with_settings(
+        registry: impl Into<Arc<Registry>>,
+        governed: crate::governed::GovernedConfig,
+        settings: ExecutorSettings,
+    ) -> Self {
+        let strategy = ExecutionStrategy::new("governed", Vec::new())
+            .expect("empty governed strategy is valid");
+        Self::with_settings_and_strategy(registry, settings, strategy).with_governed(governed)
     }
 
     /// Enable 0.35 Governed Assembly Mode on this executor.
@@ -1267,49 +1022,23 @@ impl Executor {
         self.core_observers.remove(id)
     }
 
-    /// Create a new executor with all optional parameters.
+    /// Create an executor with typed settings and explicit in-memory components.
     pub fn with_options(
         registry: impl Into<Arc<Registry>>,
-        config: impl Into<Arc<Config>>,
+        settings: ExecutorSettings,
         middlewares: Option<Vec<Box<dyn Middleware>>>,
-        acl: Option<ACL>,
+        acl: Option<Arc<dyn AclProvider>>,
         approval_handler: Option<Box<dyn ApprovalHandler>>,
     ) -> Self {
-        let middleware_manager = MiddlewareManager::new();
-        if let Some(mws) = middlewares {
-            for mw in mws {
-                // Middleware provided at construction time is trusted; log and
-                // skip if priority is out of range rather than failing the build.
-                if let Err(e) = middleware_manager.add(mw) {
-                    tracing::warn!("Skipping middleware during executor construction: {}", e);
-                }
+        let mut executor = Self::with_settings(registry, settings);
+        for middleware in middlewares.into_iter().flatten() {
+            if let Err(error) = executor.use_middleware(middleware) {
+                tracing::warn!("Skipping middleware during executor construction: {error}");
             }
         }
-        let toggle_state = crate::sys_modules::global_toggle_state_arc();
-        let config = config.into();
-        // §5.16 requirement 6 — see `Executor::new`.
-        let (strategy, pipeline_load_error) = strategy_from_config(&config, &toggle_state);
-        let settings = ExecutorSettings::from_config(&config);
-        Self {
-            registry: registry.into(),
-            settings: Arc::new(parking_lot::RwLock::new(settings)),
-            runtime_config: parking_lot::RwLock::new(None),
-            acl_provider: acl.map(|acl| Arc::new(acl) as Arc<dyn AclProvider>),
-            acl_load_error: None,
-            pipeline_load_error,
-            approval_handler: approval_handler.map(|h| Arc::from(h) as Arc<dyn ApprovalHandler>),
-            policy: None,
-            policy_evaluator: None,
-            capability_discovery: crate::capability::DiscoveryState::default(),
-            event_emitter: None,
-            governance_warned: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
-            middleware_manager: Arc::new(middleware_manager),
-            strategy,
-            instance_handle: Arc::new(ExecutorHandle::default()),
-            toggle_state,
-            governed_config: None,
-            core_observers: crate::observer::ObserverRegistry::new(),
-        }
+        executor.acl_provider = acl;
+        executor.approval_handler = approval_handler.map(Arc::from);
+        executor
     }
 
     /// Get a reference to the registry.
@@ -1322,72 +1051,9 @@ impl Executor {
         self.middleware_manager.snapshot()
     }
 
-    /// Find the first middleware in the chain whose name matches, as a shared
-    /// handle. Used by extension application to locate an existing
-    /// `TracingMiddleware` and reconfigure it (sync finding A-D-18).
+    /// Find the first middleware in the chain whose name matches.
     pub fn find_middleware(&self, name: &str) -> Option<Arc<dyn Middleware>> {
         self.middleware_manager.find_by_name(name)
-    }
-
-    /// Rebind the per-instance toggle store consulted by the `module_lookup`
-    /// step (issue #71).
-    ///
-    /// `APCore::with_options` calls this so the pipeline read path and the
-    /// `ToggleFeatureModule` write path share one instance-scoped
-    /// [`ToggleState`](crate::sys_modules::ToggleState).
-    ///
-    /// Every built-in preset (`standard`, `internal`, `testing`,
-    /// `performance`, `minimal`) is derived from `build_standard_strategy()`,
-    /// which binds the *process-global* toggle store, so all five need the
-    /// `module_lookup` step rebound — not just `standard`. Rebinding only the
-    /// `standard` preset meant `apcore.disable(module)` on one instance was
-    /// silently ignored by any executor running another preset (issue #71).
-    /// apcore-python honours the per-instance store in all five presets.
-    ///
-    /// A user-supplied custom strategy is left untouched: those callers are
-    /// expected to wire the store themselves via
-    /// [`build_standard_strategy_with_toggle`](crate::builtin_steps::build_standard_strategy_with_toggle).
-    pub fn set_toggle_state(&mut self, toggle_state: Arc<crate::sys_modules::ToggleState>) {
-        const BUILTIN_PRESETS: &[&str] =
-            &["standard", "internal", "testing", "performance", "minimal"];
-        if BUILTIN_PRESETS.contains(&self.strategy.name()) {
-            let bound = Arc::clone(&toggle_state);
-            // `replace_with` bypasses the `replaceable` flag (module_lookup is
-            // not user-replaceable) and preserves the step's position.
-            // `minimal` and friends all keep `module_lookup`, but ignore the
-            // error if a preset ever drops it.
-            self.strategy
-                .replace_with("module_lookup", move |_old| {
-                    Box::new(crate::builtin_steps::BuiltinModuleLookup::new(bound))
-                })
-                .ok();
-        }
-        self.toggle_state = toggle_state;
-    }
-
-    /// Shared handle to this executor's per-instance toggle store (issue #71).
-    #[must_use]
-    pub fn toggle_state(&self) -> Arc<crate::sys_modules::ToggleState> {
-        Arc::clone(&self.toggle_state)
-    }
-
-    pub(crate) fn bind_client_toggle_state(
-        &mut self,
-        reuse_existing: bool,
-    ) -> Arc<crate::sys_modules::ToggleState> {
-        let isolated = if reuse_existing {
-            let state = self.toggle_state();
-            if !Arc::ptr_eq(&state, &crate::sys_modules::global_toggle_state_arc()) {
-                return state;
-            }
-            // Preserve decisions made by a standalone executor while isolating
-            // future client toggles from the process-wide default store.
-            Arc::new(state.snapshot())
-        } else {
-            Arc::new(crate::sys_modules::ToggleState::new())
-        };
-        self.set_toggle_state(Arc::clone(&isolated));
-        isolated
     }
 
     /// Install any ACL provider for access control.
@@ -1396,38 +1062,17 @@ impl Executor {
     }
 
     /// Install an already-shared ACL provider handle.
-    ///
-    /// The counterpart to [`Self::set_acl`] for callers that keep their own
-    /// reference — [`ExtensionManager::apply`](crate::extensions::ExtensionManager::apply)
-    /// retains its registrations (D-78), so it wires a clone rather than the
-    /// only copy.
     pub fn set_acl_shared(&mut self, acl: Arc<dyn AclProvider>) {
         self.acl_provider = Some(acl);
-        self.acl_load_error = None;
     }
 
     /// Install any ACL provider (Kit rule engines implement this contract).
     pub fn set_acl_provider(&mut self, acl: Arc<dyn AclProvider>) {
         self.acl_provider = Some(acl);
-        self.acl_load_error = None;
     }
 
-    fn ensure_startup_configuration(&self) -> Result<(), ModuleError> {
-        if let Some(error) = &self.pipeline_load_error {
-            return Err(error.clone());
-        }
-        if self.acl_load_error.is_some() {
-            return Err(ModuleError::new(
-                ErrorCode::ConfigInvalid,
-                "ACL configuration failed to load",
-            ));
-        }
-        Ok(())
-    }
-
-    fn ensure_scope_gate(
+    fn reject_legacy_scoped_identity(
         &self,
-        strategy: &ExecutionStrategy,
         module_id: &str,
         context: &Context<Value>,
     ) -> Result<(), ModuleError> {
@@ -1436,8 +1081,6 @@ impl Executor {
             .as_ref()
             .and_then(crate::Identity::scopes)
             .is_some()
-            && (self.acl_provider.is_none()
-                || !crate::pipeline_config::builtin_scope_gate_applies(strategy, module_id))
         {
             return Err(ModuleError::acl_denied(
                 context.caller_id.as_deref(),
@@ -1505,13 +1148,6 @@ impl Executor {
         }
         self.policy_evaluator = evaluator;
         Ok(())
-    }
-
-    /// Set (or clear) the event emitter used to publish governance events
-    /// (apcore#77): `apcore.acl.denied`, `apcore.approval.decision`, and
-    /// `apcore.policy.override`.
-    pub fn set_event_emitter(&mut self, emitter: Option<Arc<EventEmitter>>) {
-        self.event_emitter = emitter;
     }
 
     /// Add a middleware to the pipeline.
@@ -1638,7 +1274,6 @@ impl Executor {
         strategy: &ExecutionStrategy,
         record_attempts: bool,
     ) -> Result<(Value, PipelineTrace), ModuleError> {
-        self.ensure_startup_configuration()?;
         if self.policy_evaluator.is_some() && !std::ptr::eq(strategy, self.strategy()) {
             return Err(ModuleError::new(
                 ErrorCode::PipelineConfigurationError,
@@ -1655,12 +1290,11 @@ impl Executor {
         if let Some(governed) = &self.governed_config {
             parent.bind_executor(self.instance_handle())?;
             let settings = self.settings();
-            let redaction = Arc::clone(&settings.redaction);
             let result = crate::governed::run_governed_call(
                 &self.registry,
                 governed,
                 &self.middleware_manager,
-                redaction.as_ref(),
+                settings.as_ref(),
                 module_id,
                 inputs,
                 &parent,
@@ -1679,12 +1313,12 @@ impl Executor {
                 },
             ));
         }
-        self.ensure_scope_gate(strategy, module_id, &parent)?;
+        self.reject_legacy_scoped_identity(module_id, &parent)?;
         Self::ensure_budget_strategy(strategy, module_id, &parent)?;
         parent.bind_executor(self.instance_handle())?;
         let started = std::time::Instant::now();
         let mut previous_steps = Vec::new();
-        let settings = self.capture_settings().await;
+        let settings = self.settings();
 
         loop {
             let mut attempt =
@@ -1696,7 +1330,7 @@ impl Executor {
             let (output, mut trace) = match PipelineEngine::run(strategy, &mut attempt).await {
                 Ok((output, trace)) => {
                     Self::reject_aborted_trace(&trace)?;
-                    attempt.require_scope_grant()?;
+                    attempt.require_legacy_unscoped()?;
                     attempt.reject_unconsumed_scoped_approval()?;
                     (output.unwrap_or(Value::Null), trace)
                 }
@@ -1773,7 +1407,7 @@ impl Executor {
         context: &Context<Value>,
     ) -> Result<(), ModuleError> {
         if context.runtime.budget.is_some()
-            && !crate::pipeline_config::builtin_budget_steps_apply(strategy, module_id)
+            && !crate::pipeline::builtin_budget_steps_apply(strategy, module_id)
         {
             return Err(ModuleError::new(
                 ErrorCode::PipelineConfigurationError,
@@ -1829,7 +1463,6 @@ impl Executor {
         inputs: &serde_json::Value,
         ctx: Option<&Context<serde_json::Value>>,
     ) -> Result<PreflightResult, ModuleError> {
-        self.ensure_startup_configuration()?;
         // Sync finding A-D-010: validate() is a NON-THROWING preflight —
         // a malformed module_id MUST be reported as a failed check, not
         // bubble up as a `ModuleError`. apcore-python and apcore-typescript
@@ -1857,11 +1490,10 @@ impl Executor {
             .unwrap_or_else(Context::<serde_json::Value>::anonymous);
         if let Some(governed) = &self.governed_config {
             let settings = self.settings();
-            let redaction = Arc::clone(&settings.redaction);
             return Ok(crate::governed::run_governed_preflight(
                 &self.registry,
                 governed,
-                redaction.as_ref(),
+                settings.as_ref(),
                 module_id,
                 inputs.clone(),
                 &context,
@@ -1869,7 +1501,7 @@ impl Executor {
             )
             .await);
         }
-        if let Err(error) = self.ensure_scope_gate(&self.strategy, module_id, &context) {
+        if let Err(error) = self.reject_legacy_scoped_identity(module_id, &context) {
             return Ok(Self::denied_scope_preflight(&error));
         }
         let mut pipe_ctx =
@@ -1879,7 +1511,7 @@ impl Executor {
             .then(|| pipe_ctx.inputs.clone());
         let inputs = business_inputs.as_ref().unwrap_or(inputs);
         pipe_ctx.dry_run = true;
-        let settings = self.capture_settings().await;
+        let settings = self.settings();
         self.inject_resources(&mut pipe_ctx, &settings);
         // validate() is non-throwing per A-D-010: bind errors surface as a
         // failed `executor_binding` check rather than bubbling up.
@@ -1900,7 +1532,7 @@ impl Executor {
 
         let mut checks: Vec<PreflightCheckResult> = Vec::new();
         let trace_result = PipelineEngine::run(&self.strategy, &mut pipe_ctx).await;
-        if let Err(error) = pipe_ctx.require_scope_grant() {
+        if let Err(error) = pipe_ctx.require_legacy_unscoped() {
             return Ok(Self::denied_scope_preflight(&error));
         }
         match trace_result {
@@ -2043,7 +1675,7 @@ impl Executor {
         let acl_permitted = pipe_ctx
             .acl_decision
             .as_ref()
-            .is_some_and(crate::acl::AccessDecision::is_allowed);
+            .is_some_and(crate::acl_provider::AccessDecision::is_allowed);
         let mut predicted_changes: Vec<crate::module::Change> = Vec::new();
         let policy_permitted = pipe_ctx.policy_evaluator.is_none()
             || pipe_ctx.policy_effect == Some(PolicyEffect::Allow);
@@ -2149,13 +1781,6 @@ impl Executor {
     }
 
     /// Create an executor from a registry and config.
-    pub fn from_registry(
-        registry: impl Into<Arc<Registry>>,
-        config: impl Into<Arc<Config>>,
-    ) -> Self {
-        Self::new(registry, config)
-    }
-
     /// Stream execution of a module.
     ///
     /// Returns an async `Stream` of output chunks. Each chunk is delivered to
@@ -2218,11 +1843,12 @@ impl Executor {
         context.cancel_token = Some(token.clone());
         let names = self.strategy.step_names();
         let configured = |name: &str| names.iter().any(|step| step == name);
+        let governed = self.governed_config.is_some();
         let (recorder, completion) = StreamRecorder::new(
-            configured("output_validation"),
-            configured("middleware_after"),
+            governed || configured("output_validation"),
+            governed || configured("middleware_after"),
         );
-        if self.governed_config.is_some() {
+        if governed {
             let close_slot = crate::governed::new_stream_close_slot();
             let close_slot_for_handler = Arc::clone(&close_slot);
             let stream = self.stream_impl(
@@ -2280,15 +1906,13 @@ impl Executor {
             if let Some(governed) = &self.governed_config {
                 let mut context = initial_context.unwrap_or_else(Context::<Value>::anonymous);
                 context.bind_executor(self.instance_handle())?;
-                let settings = self.capture_settings().await;
-                let redaction = Arc::clone(&settings.redaction);
+                let settings = self.settings();
                 let merge_depth = settings.max_merge_depth;
                 let mut stream = crate::governed::run_governed_stream(
                     &self.registry,
                     governed,
                     &self.middleware_manager,
-                    redaction,
-                    merge_depth,
+                    settings,
                     module_id_owned.clone(),
                     inputs,
                     context,
@@ -2306,9 +1930,6 @@ impl Executor {
                             yield chunk;
                         }
                         Err(err) => {
-                            if let Some(recorder) = recorder.as_ref() {
-                                recorder.record_failure(&err);
-                            }
                             Err(err)?;
                             return;
                         }
@@ -2467,7 +2088,7 @@ impl Executor {
         let raw_error = match result {
             Ok((_, trace)) => {
                 Self::reject_aborted_trace(&trace)?;
-                setup.pipe_ctx.require_scope_grant()?;
+                setup.pipe_ctx.require_legacy_unscoped()?;
                 return setup.pipe_ctx.reject_unconsumed_scoped_approval();
             }
             Err(error) => error,
@@ -2599,7 +2220,7 @@ impl Executor {
                     error = %underlying.message,
                     "stream phase-3 post steps failed (chunks already delivered, swallowed)"
                 );
-                Self::emit_post_stream_failure(setup, module_id, &underlying).await;
+                Self::emit_post_stream_failure(setup, module_id, &underlying);
             }
         }
         Ok(())
@@ -2646,16 +2267,11 @@ impl Executor {
         result
     }
 
-    /// Publish `apcore.stream.post_validation_failed` when a post-stream failure
-    /// is swallowed (chunks already delivered, cannot be un-sent). Best-effort:
-    /// a no-op when no event emitter is configured. Mirrors apcore-python's
-    /// `_emit_post_stream_failure` payload (`error_type`, `message`, `trace_id`).
-    async fn emit_post_stream_failure(setup: &StreamSetup, module_id: &str, error: &ModuleError) {
-        let Some(emitter) = setup.event_emitter() else {
-            return;
-        };
-        let event = ApCoreEvent::with_module(
-            "apcore.stream.post_validation_failed",
+    /// Observe post-validation failures after the stream has delivered its chunks.
+    fn emit_post_stream_failure(setup: &StreamSetup, module_id: &str, error: &ModuleError) {
+        let event = ObservationEvent::new(
+            "stream.post_validation_failed",
+            Some(module_id.to_string()),
             serde_json::json!({
                 // `error_type`, NOT `code` — deliberately a class name rather
                 // than a wire code, matching apcore-python
@@ -2669,10 +2285,9 @@ impl Executor {
                 "message": error.message.clone(),
                 "trace_id": setup.context().trace_id.clone(),
             }),
-            module_id,
-            "error",
-        );
-        emitter.emit(&event).await;
+        )
+        .with_severity("error");
+        setup.pipe_ctx.observers.notify(&event);
     }
 
     /// Run the middleware on_error recovery chain for a Phase-2 (mid-stream)
@@ -2716,10 +2331,9 @@ impl Executor {
         version_hint: Option<&str>,
         recorder: Option<&StreamRecorder>,
     ) -> Result<StreamPrep, ModuleError> {
-        self.ensure_startup_configuration()?;
         // D-103: no synthetic principal for a call that supplied none.
         let context = ctx.unwrap_or_else(Context::<Value>::anonymous);
-        self.ensure_scope_gate(&self.strategy, module_id, &context)?;
+        self.reject_legacy_scoped_identity(module_id, &context)?;
         Self::ensure_budget_strategy(&self.strategy, module_id, &context)?;
 
         let mut pipe_ctx = PipelineContext::new(module_id, inputs, context, self.strategy.name());
@@ -2728,7 +2342,7 @@ impl Executor {
         if let Some(hint) = version_hint {
             pipe_ctx.version_hint = Some(hint.to_string());
         }
-        let settings = self.capture_settings().await;
+        let settings = self.settings();
         self.inject_resources(&mut pipe_ctx, &settings);
         self.bind_to_context(&mut pipe_ctx)?;
 
@@ -2767,7 +2381,7 @@ impl Executor {
         // can observe the trace). Streaming requires a resolved module, so
         // an aborted pre-execute phase is an error for us.
         Self::reject_aborted_trace(&trace)?;
-        pipe_ctx.require_scope_grant()?;
+        pipe_ctx.require_legacy_unscoped()?;
 
         let module = pipe_ctx.module.clone().ok_or_else(|| {
             ModuleError::new(
@@ -3069,33 +2683,10 @@ impl Executor {
         .await
     }
 
-    #[cfg(feature = "sys-modules")]
-    pub(crate) fn set_runtime_config(&self, config: Arc<tokio::sync::Mutex<Config>>) {
-        *self.runtime_config.write() = Some(Arc::new(RuntimeConfig {
-            source: config,
-            snapshot: parking_lot::Mutex::new(None),
-        }));
-    }
-
-    /// The resolved capture-point redaction rules, built on first use.
     /// Snapshot of the typed execution settings for one invocation.
     #[must_use]
     pub fn settings(&self) -> Arc<ExecutorSettings> {
         Arc::new(self.settings.read().clone())
-    }
-
-    /// Capture settings for a top-level invocation.
-    ///
-    /// When a legacy Core config bus is attached, its current generation is
-    /// compiled once; otherwise the in-memory typed settings are used.
-    async fn capture_settings(&self) -> Arc<ExecutorSettings> {
-        let runtime_config = self.runtime_config.read().clone();
-        if let Some(runtime_config) = runtime_config {
-            return Arc::new(ExecutorSettings::from_config(
-                &runtime_config.snapshot().await.config,
-            ));
-        }
-        self.settings()
     }
 
     /// Apply an in-memory settings update.
@@ -3110,11 +2701,6 @@ impl Executor {
         self.settings.write().apply(path, value)
     }
 
-    /// Shared settings handle for Core control modules.
-    pub(crate) fn settings_handle(&self) -> Arc<parking_lot::RwLock<ExecutorSettings>> {
-        Arc::clone(&self.settings)
-    }
-
     /// Capture one configuration snapshot for the pipeline, including its redaction rules.
     fn inject_resources(&self, ctx: &mut PipelineContext, settings: &Arc<ExecutorSettings>) {
         ctx.registry = Some(Arc::clone(&self.registry));
@@ -3124,7 +2710,7 @@ impl Executor {
         ctx.approval_handler = self.approval_handler.as_ref().map(Arc::clone);
         ctx.policy = self.policy.as_ref().map(Arc::clone);
         ctx.policy_evaluator = self.policy_evaluator.as_ref().map(Arc::clone);
-        ctx.event_emitter = self.event_emitter.as_ref().map(Arc::clone);
+        ctx.observers = self.core_observers.clone();
         ctx.governance_warned = Some(Arc::clone(&self.governance_warned));
         ctx.middleware_manager = Some(Arc::clone(&self.middleware_manager));
     }
@@ -3285,7 +2871,6 @@ impl Middleware for BoxedAfterMiddlewareAdapter {
 mod tests {
     use super::*;
     use crate::approval::{ApprovalHandler, ApprovalRequest, ApprovalResult};
-    use crate::config::Config;
     use crate::context::Context;
     use crate::errors::ErrorCode;
     use crate::module::{Module, ModuleAnnotations};
@@ -3485,7 +3070,7 @@ mod tests {
         registry
             .register("test_mod", Box::new(module), descriptor)
             .unwrap();
-        Executor::new(registry, Config::default())
+        Executor::new_default(registry)
     }
 
     // ═══════════════════════════════════════════════════════════════════

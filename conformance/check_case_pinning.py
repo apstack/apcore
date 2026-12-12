@@ -35,6 +35,7 @@ it is the only one that caught a driver reading ``expected.wrapped_in`` and
 asserting nothing.
 
     python3 conformance/check_case_pinning.py [--fixture NAME] [--sdk-root DIR]
+                                              [--kit-root DIR] [--archive-root DIR]
                                               [--strict] [--write-baseline]
 
 It runs test processes, so it is slow — minutes, not seconds. It belongs in a
@@ -60,8 +61,16 @@ import tempfile
 from pathlib import Path
 
 if __package__:
+    from .check_driver_coverage import (
+        KIT_DRIVERS, RETIRED_DRIVERS, KitDriver, fixture_inventory, paired_driver, rewritten_fixture_target,
+    )
+    from .check_expected_keys_read import KIT_COMPANIONS, companion_expectations
     from .sdk_layout import sdk_dir
 else:
+    from check_driver_coverage import (
+        KIT_DRIVERS, RETIRED_DRIVERS, KitDriver, fixture_inventory, paired_driver, rewritten_fixture_target,
+    )
+    from check_expected_keys_read import KIT_COMPANIONS, companion_expectations
     from sdk_layout import sdk_dir
 
 REPO = Path(__file__).resolve().parent.parent
@@ -268,7 +277,9 @@ def run_drivers_verbose(sdk: str, sdk_root: Path, files: list[Path]) -> tuple[bo
     # INDETERMINATE, which reads as "the suite is broken" rather than "the tool
     # is looking at the wrong code". Measured locally, and it costs the sweep
     # half its coverage silently.
-    extra_env = {"CONFORMANCE_SPEC_REPO": str(REPO)}
+    paired_root = sdk_root.resolve()
+    fixture_root = paired_root if (paired_root / "conformance" / "config").is_dir() else REPO
+    extra_env = {"CONFORMANCE_SPEC_REPO": str(fixture_root)}
     if sdk == "python":
         src = repo / "src"
         if src.is_dir():
@@ -484,10 +495,80 @@ def load_allowlist() -> dict[tuple[str, str], set[str]]:
     return {(e["fixture"], e["case"]): set(e["sdks"]) for e in doc.get("allow", [])}
 
 
+def pin_paired_driver(
+    archive: Path, sdk: str, kit_root: Path, owner: KitDriver, scratch: Path, *, per_case: bool,
+) -> set[str]:
+    driver = paired_driver(archive, kit_root, owner)
+    drivers = [driver, *(kit_root / name for name in owner.extra_tests)]
+    paired_fixture = kit_root / owner.fixture
+    paired_cases = json.loads(paired_fixture.read_text())["test_cases"]
+    archived_ids = {case["id"] for case in json.loads(archive.read_text())["test_cases"]} - owner.retired_cases.keys()
+    archived_by_current = {owner.successor_cases.get(case, case): case for case in archived_ids}
+    selected = [case for case in paired_cases if case["id"] in archived_by_current]
+
+    failed, baseline = run_drivers_verbose(sdk, kit_root, drivers)
+    if failed:
+        raise Unattributable(f"{driver} fails before mutation")
+
+    backup = scratch / "kit" / paired_fixture.name
+    backup.parent.mkdir(exist_ok=True)
+    shutil.copy(paired_fixture, backup)
+    pinned: set[str] = set()
+    if not per_case:
+        for strategy in STRATEGIES:
+            remaining = [case for case in selected if case["id"] not in pinned]
+            if not remaining:
+                break
+            try:
+                pinned.update(batch_probe(sdk, kit_root, drivers, paired_fixture, backup, remaining, baseline, strategy))
+            except Unattributable:
+                break
+
+    # Aggregated tests may stop before naming a case. Probe remaining cases
+    # one at a time so a failure is attributable to the only altered input.
+    for case in selected:
+        if case["id"] in pinned:
+            continue
+        for strategy in STRATEGIES:
+            mutated = json.loads(backup.read_text())
+            current = next(test_case for test_case in mutated["test_cases"] if test_case["id"] == case["id"])
+            for key in expectation_keys(case):
+                current[key] = mutate(case[key], sibling_values(selected, key), strategy)
+            paired_fixture.write_text(json.dumps(mutated, indent=2, ensure_ascii=False) + "\n")
+            try:
+                red = run_drivers(sdk, kit_root, drivers)
+            finally:
+                shutil.copy(backup, paired_fixture)
+            if red:
+                pinned.add(case["id"])
+                break
+    return {archived_by_current[case_id] for case_id in pinned}
+
+
+def unpinned_companion(
+    archive: Path, kit_root: Path, sdk_names: list[str], scratch: Path, *, per_case: bool,
+) -> set[str]:
+    relative, keys, drivers = KIT_COMPANIONS[archive.stem]
+    fixture = kit_root / relative
+    companion = companion_expectations(json.loads(archive.read_text()), json.loads(fixture.read_text()), keys)
+    expected = {case["id"] for case in companion["test_cases"]}
+    pinned: set[str] = set()
+    for sdk in sdk_names:
+        if test := drivers.get(sdk):
+            # Mutate the Kit expectation in isolation. Core's context checks
+            # can keep passing even when this host assertion disappears.
+            pinned.update(pin_paired_driver(
+                fixture, sdk, kit_root, KitDriver(relative, test), scratch, per_case=per_case,
+            ))
+    return expected - pinned
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sdk-root", type=Path, default=REPO)
+    ap.add_argument("--kit-root", type=Path, help="paired Kit checkout for migrated fixture drivers")
+    ap.add_argument("--archive-root", type=Path, help="baseline fixture directory for files moved out of Core")
     ap.add_argument("--fixture", help="limit to one fixture (stem, no .json)")
     ap.add_argument("--sdk", choices=[s[0] for s in SDKS],
                     help="ask the question of ONE SDK: which cases does it not run? "
@@ -506,12 +587,23 @@ def main() -> int:
     sdks = [t for t in SDKS if not args.sdk or t[0] == args.sdk]
     allow = load_allowlist()
     drivers = driver_files(args.sdk_root)
-    paths = sorted(FIXTURES.glob("*.json"))
+    try:
+        paths = fixture_inventory(args.archive_root) if args.archive_root else sorted(FIXTURES.glob("*.json"))
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError) as exc:
+        print(exc, file=sys.stderr)
+        return 2
     if args.fixture:
-        paths = [p for p in paths if p.stem == args.fixture]
-        if not paths:
+        requested = next((path for path in paths if path.stem == args.fixture), None)
+        if requested is None:
             print(f"no fixture named {args.fixture!r}", file=sys.stderr)
             return 2
+        if target := rewritten_fixture_target(requested):
+            print(f"  REWRITTEN  {requested.stem} — measuring {target}.json")
+            requested = FIXTURES / f"{target}.json"
+        paths = [requested]
+    else:
+        # The active replacement already participates in the sweep.
+        paths = [path for path in paths if not rewritten_fixture_target(path)]
 
     scratch = Path(tempfile.mkdtemp(prefix="apcore-pinning-"))
     unpinned: dict[str, list[str]] = {}
@@ -528,13 +620,42 @@ def main() -> int:
 
     try:
         for path in paths:
+            archived = path.parent != FIXTURES
+            active_sdks = [entry for entry in sdks if (path.stem, entry[0]) not in RETIRED_DRIVERS]
+            if not active_sdks:
+                for sdk, *_ in sdks:
+                    print(f"  RETIRED  {path.stem} [{sdk}] — {RETIRED_DRIVERS[(path.stem, sdk)]}", flush=True)
+                continue
             doc = json.loads(path.read_text())
             cases = [c for c in doc.get("test_cases", []) if isinstance(c, dict) and c.get("id")]
             if not cases:
                 continue
             backup = scratch / path.name
-            shutil.copy(path, backup)
-            by_sdk = drivers.get(path.stem, {})
+            if not archived:
+                shutil.copy(path, backup)
+            by_sdk = {} if archived else dict(drivers.get(path.stem, {}))
+            paired_pinned: set[str] = set()
+            companion_missing: set[str] = set()
+            try:
+                for sdk, *_ in active_sdks:
+                    if owner := KIT_DRIVERS.get((path.stem, sdk)):
+                        if args.kit_root is None:
+                            raise Unattributable(f"pass --kit-root to measure {owner.test}")
+                        by_sdk.pop(sdk, None)
+                        paired_pinned.update(pin_paired_driver(
+                            path, sdk, args.kit_root.resolve(), owner, scratch, per_case=args.per_case,
+                        ))
+                if path.stem in KIT_COMPANIONS:
+                    if args.kit_root is None:
+                        raise Unattributable("pass --kit-root to measure companion expectations")
+                    companion_missing = unpinned_companion(
+                        path, args.kit_root.resolve(), [sdk for sdk, *_ in active_sdks], scratch,
+                        per_case=args.per_case,
+                    )
+            except (NoTestsRan, Unattributable, OSError, UnicodeError, ValueError, KeyError, TypeError) as exc:
+                indeterminate[path.name] = str(exc)
+                print(f"  INDETERMINATE  {path.stem} — {exc}", flush=True)
+                continue
 
             # The whole method reads "red under mutation" as "the case is run",
             # which is only meaningful if the drivers are GREEN unmutated. A
@@ -544,7 +665,7 @@ def main() -> int:
             already_red = []
             broken = []
             baseline: dict[str, str] = {}
-            for sdk, *_ in sdks:
+            for sdk, *_ in active_sdks:
                 if not by_sdk.get(sdk):
                     continue
                 try:
@@ -575,7 +696,7 @@ def main() -> int:
             measurable = [c for c in cases if expectation_keys(c)]
             pass1: dict[str, set[str] | None] = {}
             if not args.per_case:
-                for sdk, *_ in sdks:
+                for sdk, *_ in active_sdks:
                     files = by_sdk.get(sdk)
                     if not files:
                         continue
@@ -596,26 +717,36 @@ def main() -> int:
 
             #: Attributed by at least one SDK whose batch WAS trustworthy. These
             #: skip pass 2; everything else is re-measured the old way.
-            batch_pinned = {cid for got in pass1.values() if got for cid in got}
+            batch_pinned = paired_pinned | {cid for got in pass1.values() if got for cid in got}
 
             for case in cases:
                 cid = case["id"]
+                if all(
+                    (owner := KIT_DRIVERS.get((path.stem, sdk))) is not None
+                    and (cid in owner.retired_cases or archived and cid in owner.retained_core_cases)
+                    for sdk, *_ in active_sdks
+                ):
+                    continue
                 targets = expectation_keys(case)
                 if not targets:
                     no_expected.setdefault(path.name, []).append(cid)
                     continue
                 checked += 1
+                if cid in companion_missing:
+                    unpinned.setdefault(path.name, []).append(cid)
+                    print(f"  UNPINNED  {path.stem} :: {cid} (Kit companion)", flush=True)
+                    continue
                 if cid in batch_pinned:
                     continue
                 pinned_by = None
-                for strategy in STRATEGIES:
+                for strategy in STRATEGIES if not archived else ():
                     mutated = json.loads(backup.read_text())
                     for c in mutated["test_cases"]:
                         if c.get("id") == cid:
                             for key in targets:
                                 c[key] = mutate(c[key], sibling_values(cases, key), strategy)
                     path.write_text(json.dumps(mutated, indent=2, ensure_ascii=False) + "\n")
-                    for sdk, *_ in sdks:
+                    for sdk, *_ in active_sdks:
                         files = by_sdk.get(sdk)
                         if not files:
                             continue
@@ -633,7 +764,8 @@ def main() -> int:
                             break
                     if pinned_by is not None or path.name in indeterminate:
                         break
-                shutil.copy(backup, path)
+                if not archived:
+                    shutil.copy(backup, path)
                 if path.name in indeterminate:
                     break
                 if pinned_by is not None:

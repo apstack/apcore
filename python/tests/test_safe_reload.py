@@ -40,7 +40,7 @@ def registry(tmp_path: pytest.TempPathFactory) -> Registry:
     """Create a fresh Registry with a temporary extensions directory."""
     ext = tmp_path / "extensions"  # type: ignore[union-attr]
     ext.mkdir()
-    return Registry(extensions_dir=str(ext))
+    return Registry()
 
 
 # ---------------------------------------------------------------------------

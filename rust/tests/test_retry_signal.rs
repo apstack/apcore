@@ -146,8 +146,8 @@ async fn middleware_retry_signal_re_runs_pipeline_with_new_inputs() {
         )
         .unwrap();
 
-    let config = Arc::new(apcore::Config::from_defaults());
-    let executor = Executor::new(Arc::clone(&registry), config);
+    let config = apcore::executor::ExecutorSettings::default();
+    let executor = Executor::with_settings(Arc::clone(&registry), config);
     executor
         .use_middleware(Box::new(RetryWithFlagMiddleware))
         .unwrap();

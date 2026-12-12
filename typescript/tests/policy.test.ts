@@ -1,3 +1,4 @@
+import { testAccessProvider } from './access-provider.js';
 /**
  * Tests for the execution-time governance policy (apcore#76 RFC pilot).
  *
@@ -11,12 +12,12 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
-import { ACL } from '../src/acl.js';
+
 import { AlwaysDenyHandler, AutoApproveHandler, createApprovalResult } from '../src/approval.js';
 import type { ApprovalRequest, ApprovalResult } from '../src/approval.js';
 import { Context } from '../src/context.js';
 import { ACLDeniedError, ApprovalDeniedError } from '../src/errors.js';
-import type { ApCoreEvent, EventEmitter } from '../src/events/emitter.js';
+import type { ObservationEvent } from '../src/observer.js';
 import { Executor } from '../src/executor.js';
 import { createAnnotations } from '../src/module.js';
 import type { ModuleAnnotations } from '../src/module.js';
@@ -60,20 +61,16 @@ class RecordingHandler {
 }
 
 /** Duck-typed EventEmitter that records events synchronously. */
-class CollectingEmitter {
-  events: ApCoreEvent[] = [];
+class CollectingObserver {
+  events: ObservationEvent[] = [];
 
-  emit(event: ApCoreEvent): void {
+  record = (event: ObservationEvent): void => {
     this.events.push(event);
-  }
+  };
 
-  ofType(eventType: string): ApCoreEvent[] {
+  ofType(eventType: string): ObservationEvent[] {
     return this.events.filter((e) => e.eventType === eventType);
   }
-}
-
-function asEmitter(collector: CollectingEmitter): EventEmitter {
-  return collector as unknown as EventEmitter;
 }
 
 function makeRegistry(): Registry {
@@ -459,163 +456,129 @@ describe('Approval gate with policy', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Policy-override audit (span event)
-// ---------------------------------------------------------------------------
-
-describe('Policy override audit', () => {
-  it('records a policy_override span event', async () => {
-    const policy = new ExecutionPolicy([
-      new PolicyRule('orders.delete_*', { requiresApproval: true, reason: 'sign-off' }),
-    ]);
-    const executor = new Executor({
-      registry: makeRegistry(),
-      approvalHandler: new AutoApproveHandler(),
-      policy,
-    });
-    const ctx = Context.create();
-    const spansStack = [{ events: [] as Record<string, unknown>[] }];
-    ctx.data['_apcore.mw.tracing.spans'] = spansStack;
-    await executor.call('orders.delete_order', {}, ctx);
-    const overrides = spansStack[0].events.filter((e) => e['name'] === 'policy_override');
-    expect(overrides).toHaveLength(1);
-    expect(overrides[0]['module_id']).toBe('orders.delete_order');
-    expect(overrides[0]['reason']).toBe('sign-off');
-  });
-
-  it('records no policy_override span event when the policy does not override', async () => {
-    const policy = new ExecutionPolicy([new PolicyRule('other.*', { requiresApproval: true })]);
-    const executor = new Executor({ registry: makeRegistry(), policy });
-    const ctx = Context.create();
-    const spansStack = [{ events: [] as Record<string, unknown>[] }];
-    ctx.data['_apcore.mw.tracing.spans'] = spansStack;
-    await executor.call('orders.list_orders', {}, ctx);
-    expect(spansStack[0].events.filter((e) => e['name'] === 'policy_override')).toHaveLength(0);
-  });
-});
-
-// ---------------------------------------------------------------------------
 // Governance events on the event bus (apcore#77)
 // ---------------------------------------------------------------------------
 
 describe('Governance events', () => {
   it('emits an approved decision event', async () => {
-    const emitter = new CollectingEmitter();
+    const observer = new CollectingObserver();
     const executor = new Executor({
       registry: makeRegistry(),
-      approvalHandler: new AutoApproveHandler(),
-      eventEmitter: asEmitter(emitter),
+      approvalHandler: new AutoApproveHandler()
     });
+    executor.addObserver(observer.record);
     await executor.call('admin.reset');
-    const events = emitter.ofType('apcore.approval.decision');
+    const events = observer.ofType('approval.decision');
     expect(events).toHaveLength(1);
     expect(events[0].moduleId).toBe('admin.reset');
     expect(events[0].severity).toBe('info');
-    expect(events[0].data['status']).toBe('approved');
-    expect(events[0].data['approved_by']).toBe('auto');
-    expect(events[0].data['trace_id']).toBeTruthy();
+    expect(events[0].payload['status']).toBe('approved');
+    expect(events[0].payload['approved_by']).toBe('auto');
+    expect(events[0].payload['trace_id']).toBeTruthy();
   });
 
   it('emits a rejected decision event with warn severity', async () => {
-    const emitter = new CollectingEmitter();
+    const observer = new CollectingObserver();
     const executor = new Executor({
       registry: makeRegistry(),
-      approvalHandler: new AlwaysDenyHandler(),
-      eventEmitter: asEmitter(emitter),
+      approvalHandler: new AlwaysDenyHandler()
     });
+    executor.addObserver(observer.record);
     await expect(executor.call('admin.reset')).rejects.toThrow(ApprovalDeniedError);
-    const events = emitter.ofType('apcore.approval.decision');
+    const events = observer.ofType('approval.decision');
     expect(events).toHaveLength(1);
     expect(events[0].severity).toBe('warn');
-    expect(events[0].data['status']).toBe('rejected');
+    expect(events[0].payload['status']).toBe('rejected');
   });
 
   it('emits a decision event on strict fail-closed', async () => {
-    const emitter = new CollectingEmitter();
+    const observer = new CollectingObserver();
     const executor = new Executor({
       registry: makeRegistry(),
-      policy: new ExecutionPolicy(null, { strict: true }),
-      eventEmitter: asEmitter(emitter),
+      policy: new ExecutionPolicy(null, { strict: true })
     });
+    executor.addObserver(observer.record);
     await expect(executor.call('admin.reset')).rejects.toThrow(ApprovalDeniedError);
-    const events = emitter.ofType('apcore.approval.decision');
+    const events = observer.ofType('approval.decision');
     expect(events).toHaveLength(1);
     expect(events[0].severity).toBe('warn');
-    expect(events[0].data['status']).toBe('rejected');
+    expect(events[0].payload['status']).toBe('rejected');
   });
 
   it('emits a policy override event', async () => {
-    const emitter = new CollectingEmitter();
+    const observer = new CollectingObserver();
     const policy = new ExecutionPolicy([
       new PolicyRule('orders.delete_*', { requiresApproval: true, reason: 'sign-off' }),
     ]);
     const executor = new Executor({
       registry: makeRegistry(),
       approvalHandler: new AutoApproveHandler(),
-      policy,
-      eventEmitter: asEmitter(emitter),
+      policy
     });
+    executor.addObserver(observer.record);
     await executor.call('orders.delete_order');
-    const overrides = emitter.ofType('apcore.policy.override');
+    const overrides = observer.ofType('policy.override');
     expect(overrides).toHaveLength(1);
-    const data = overrides[0].data;
+    const data = overrides[0].payload;
     expect(data['module_id']).toBe('orders.delete_order');
     expect(data['pattern']).toBe('orders.delete_*');
     expect(data['requires_approval']).toBe(true);
     expect(data['needs_approval']).toBe(true);
     expect(data['reason']).toBe('sign-off');
-    expect(emitter.ofType('apcore.approval.decision')).toHaveLength(1);
+    expect(observer.ofType('approval.decision')).toHaveLength(1);
   });
 
   it('emits no events when the gate is not involved', async () => {
-    const emitter = new CollectingEmitter();
+    const observer = new CollectingObserver();
     const executor = new Executor({
       registry: makeRegistry(),
-      approvalHandler: new AutoApproveHandler(),
-      eventEmitter: asEmitter(emitter),
+      approvalHandler: new AutoApproveHandler()
     });
+    executor.addObserver(observer.record);
     await executor.call('orders.list_orders');
-    expect(emitter.ofType('apcore.approval.decision')).toHaveLength(0);
-    expect(emitter.ofType('apcore.policy.override')).toHaveLength(0);
+    expect(observer.ofType('approval.decision')).toHaveLength(0);
+    expect(observer.ofType('policy.override')).toHaveLength(0);
   });
 
   it('emits no decision event when the gate is skipped without a handler', async () => {
-    const emitter = new CollectingEmitter();
+    const observer = new CollectingObserver();
     const executor = new Executor({ registry: makeRegistry(),
-      policy: new ExecutionPolicy([], { strict: false }), eventEmitter: asEmitter(emitter) });
+      policy: new ExecutionPolicy([], { strict: false }) });
+    executor.addObserver(observer.record);
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       await executor.call('admin.reset');
     } finally {
       warnSpy.mockRestore();
     }
-    expect(emitter.ofType('apcore.approval.decision')).toHaveLength(0);
+    expect(observer.ofType('approval.decision')).toHaveLength(0);
   });
 
   it('emits an acl.denied event', async () => {
-    const emitter = new CollectingEmitter();
+    const observer = new CollectingObserver();
     const executor = new Executor({
       registry: makeRegistry(),
-      acl: new ACL([], 'deny'),
-      eventEmitter: asEmitter(emitter),
+      acl: testAccessProvider('deny')
     });
+    executor.addObserver(observer.record);
     await expect(executor.call('orders.list_orders')).rejects.toThrow(ACLDeniedError);
-    const events = emitter.ofType('apcore.acl.denied');
+    const events = observer.ofType('acl.denied');
     expect(events).toHaveLength(1);
     expect(events[0].severity).toBe('warn');
-    expect(events[0].data['module_id']).toBe('orders.list_orders');
-    expect('caller_id' in events[0].data).toBe(true);
-    expect(events[0].data['trace_id']).toBeTruthy();
+    expect(events[0].payload['module_id']).toBe('orders.list_orders');
+    expect('caller_id' in events[0].payload).toBe(true);
+    expect(events[0].payload['trace_id']).toBeTruthy();
   });
 
   it('does not emit an acl.denied event in preflight', async () => {
-    const emitter = new CollectingEmitter();
+    const observer = new CollectingObserver();
     const executor = new Executor({
       registry: makeRegistry(),
-      acl: new ACL([], 'deny'),
-      eventEmitter: asEmitter(emitter),
+      acl: testAccessProvider('deny')
     });
+    executor.addObserver(observer.record);
     await executor.validate('orders.list_orders', {});
-    expect(emitter.ofType('apcore.acl.denied')).toHaveLength(0);
+    expect(observer.ofType('acl.denied')).toHaveLength(0);
   });
 });
 

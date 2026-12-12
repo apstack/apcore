@@ -62,24 +62,8 @@ fn valid_parent_id(span_id: &str) -> bool {
     PARENT_ID_RE.is_match(span_id) && span_id != "0000000000000000"
 }
 
-pub(crate) fn inbound_parent_id<T>(context: &Context<T>) -> Option<String> {
-    let data = context.data.read();
-    let parent = data.get(INBOUND_PARENT_KEY)?;
-    let span_id = parent.get("span_id")?.as_str()?;
-    (parent.get("trace_id")?.as_str()? == context.trace_id && valid_parent_id(span_id))
-        .then(|| span_id.to_owned())
-}
-
-/// Use the invocation's span or its known local ancestor. The legacy context
-/// key still supplies a span for callers that set it directly.
+/// Read the optional span ID supplied by a host adapter.
 fn read_current_span_id<T>(context: &Context<T>) -> Option<String> {
-    if let Some(span) = context
-        .cancel_token
-        .as_ref()
-        .and_then(|token| token.span_link(&context.trace_id))
-    {
-        return Some(span.span_id);
-    }
     let spans = crate::context_keys::TRACING_SPANS.get(context)?;
     let span_id = spans.last()?.get("span_id")?.as_str()?;
     valid_parent_id(span_id).then(|| span_id.to_string())
@@ -320,12 +304,21 @@ impl TraceContext {
         }
     }
 
+    /// Read the validated incoming parent span ID for this trace.
+    #[must_use]
+    pub fn inbound_parent_id<T>(context: &Context<T>) -> Option<String> {
+        let data = context.data.read();
+        let parent = data.get(INBOUND_PARENT_KEY)?;
+        let span_id = parent.get("span_id")?.as_str()?;
+        (parent.get("trace_id")?.as_str()? == context.trace_id && valid_parent_id(span_id))
+            .then(|| span_id.to_owned())
+    }
+
     /// Build a W3C `traceparent` header map from an apcore [`Context`].
     ///
     /// Extracts the `trace_id` from the context (stripping any UUID dashes to
     /// produce 32 lowercase hex characters). The parent span ID is the
-    /// `span_id` of the current invocation or its known local ancestor, or a
-    /// random 8-byte ID when no local span is known. Returns a header map
+    /// `span_id` supplied by a host adapter, or a random 8-byte ID. Returns a header map
     /// containing the `"traceparent"` key.
     /// This mirrors `TraceContext.inject(context)` in the Python and TypeScript SDKs.
     ///

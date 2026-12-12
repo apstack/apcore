@@ -360,11 +360,19 @@ Select TypeScript for the complete Express HTTP example.
     ```python
     from fastapi import FastAPI
 
-    from apcore import APCore
+    from apcore import APCore, APCoreOptions, InMemoryAuditSink
+    from apcore_kit.config import ACL, ACLAuthorizer, ACLRule
     from my_fastapi_adapter import register_fastapi
 
     app = FastAPI()
-    client = APCore()
+    policy = ACL(
+        [ACLRule(callers=["@external"], targets=["api.get_user"], effect="allow")],
+        default_effect="deny",
+    )
+    client = APCore(options=APCoreOptions(
+        authorizer=ACLAuthorizer(policy),
+        audit_sink=InMemoryAuditSink(),
+    ))
 
 
     @app.get("/users/{user_id}", summary="Get user information")
@@ -385,26 +393,30 @@ Select TypeScript for the complete Express HTTP example.
 === "TypeScript"
 
     Save the Express adapter above as `express-adapter.ts`. The following server routes a public
-    lookup through the Executor and keeps its workbench route in Express. Install `express` and
-    `@types/express` in the [TypeScript quick-start project](../getting-started.md#1-installation).
+    lookup through the Executor and keeps its workbench route in Express. Install `apcore-kit`,
+    `express`, and `@types/express` in the [TypeScript quick-start project](../getting-started.md#1-installation).
 
     ```typescript
     import express from 'express';
     import type { NextFunction, Request, Response } from 'express';
     import { Type } from '@sinclair/typebox';
-    import { ACL, ACLDeniedError, APCore, Context, TraceContext } from 'apcore-js';
+    import { ACLDeniedError, APCore, Context, InMemoryAuditSink, TraceContext } from 'apcore-js';
+    import { ACL, ACLAuthorizer } from 'apcore-kit/config';
     import { registerExpress } from './express-adapter.js';
 
     const app = express();
-    const client = new APCore();
-    client.executor.setAcl(new ACL([
+    const policy = new ACL([
       {
         callers: ['@external'],
         targets: ['api.get_user'],
         effect: 'allow',
         description: 'Allow the public demo lookup',
       },
-    ], 'deny'));
+    ], 'deny');
+    const client = new APCore({
+      authorizer: new ACLAuthorizer(policy),
+      auditSink: new InMemoryAuditSink(),
+    });
 
     function findUser(id: number) {
       return { id, name: 'Alice' };
@@ -566,7 +578,7 @@ Test at least:
 - Framework types map to the expected JSON Schema.
 - Generated module IDs are valid Canonical IDs. Renaming a route or changing scan order preserves
   IDs fixed by the adapter mapping. Ambiguous mappings are caught before exposure.
-- Generated binding files validate against `schemas/binding.schema.json` and load with the SDK's binding loader.
+- Generated binding files validate against `https://github.com/apstack/apcore-kit/blob/main/schemas/binding.schema.json` and load with the SDK's binding loader.
 - Each configured surface exposes the intended modules. Allowed, denied and approval-required
   calls exercise the expected executor controls.
 

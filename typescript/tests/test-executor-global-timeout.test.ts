@@ -1,7 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { Executor } from '../src/executor.js';
 import { Registry } from '../src/registry/registry.js';
-import { Config } from '../src/config.js';
 import { Context } from '../src/context.js';
 import { ModuleTimeoutError } from '../src/errors.js';
 
@@ -37,8 +36,8 @@ describe('Executor global timeout', () => {
         return { ok: true };
       },
     });
-    const config = new Config({ executor: { default_timeout: 30000, global_timeout: 60000, max_call_depth: 32, max_module_repeat: 3 } });
-    const exec = new Executor({ registry: reg, config });
+    const settings = { defaultTimeoutMs: 30000, globalTimeoutMs: 60000, maxCallDepth: 32, maxModuleRepeat: 3 };
+    const exec = new Executor({ registry: reg, settings });
 
     const before = Date.now() / 1000;
     await exec.call('test.mod');
@@ -70,8 +69,8 @@ describe('Executor global timeout', () => {
       },
     });
 
-    const config = new Config({ executor: { default_timeout: 30000, global_timeout: 5000, max_call_depth: 32, max_module_repeat: 3 } });
-    const exec = new Executor({ registry: reg, config });
+    const settings = { defaultTimeoutMs: 30000, globalTimeoutMs: 5000, maxCallDepth: 32, maxModuleRepeat: 3 };
+    const exec = new Executor({ registry: reg, settings });
 
     await exec.call('outer');
     expect(outerDeadline).toBeDefined();
@@ -90,8 +89,8 @@ describe('Executor global timeout', () => {
     });
 
     // globalTimeout=50ms, module takes 200ms
-    const config = new Config({ executor: { default_timeout: 30000, global_timeout: 50, max_call_depth: 32, max_module_repeat: 3 } });
-    const exec = new Executor({ registry: reg, config });
+    const settings = { defaultTimeoutMs: 30000, globalTimeoutMs: 50, maxCallDepth: 32, maxModuleRepeat: 3 };
+    const exec = new Executor({ registry: reg, settings });
 
     await expect(exec.call('slow')).rejects.toThrow(ModuleTimeoutError);
   });
@@ -108,8 +107,8 @@ describe('Executor global timeout', () => {
       },
     });
 
-    const config = new Config({ executor: { default_timeout: 30000, global_timeout: 0, max_call_depth: 32, max_module_repeat: 3 } });
-    const exec = new Executor({ registry: reg, config });
+    const settings = { defaultTimeoutMs: 30000, globalTimeoutMs: 0, maxCallDepth: 32, maxModuleRepeat: 3 };
+    const exec = new Executor({ registry: reg, settings });
 
     await exec.call('test.mod');
     expect(captured).toBeNull();
@@ -127,8 +126,8 @@ describe('Executor global timeout', () => {
       },
     });
 
-    const config = new Config({ executor: { default_timeout: 30000, global_timeout: 60000, max_call_depth: 32, max_module_repeat: 3 } });
-    const exec = new Executor({ registry: reg, config });
+    const settings = { defaultTimeoutMs: 30000, globalTimeoutMs: 60000, maxCallDepth: 32, maxModuleRepeat: 3 };
+    const exec = new Executor({ registry: reg, settings });
 
     const chunks: Record<string, unknown>[] = [];
     for await (const chunk of exec.stream('test.stream')) {

@@ -14,15 +14,14 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterator, Iterable
 from contextlib import AsyncExitStack, aclosing
 from copy import copy, deepcopy
-from typing import TYPE_CHECKING, Any, Callable
+from typing import Any, Callable
 
 from apcore._sync_bridge import _SyncBridge
-from apcore.approval import ApprovalHandler
+from apcore.approval import ApprovalHandler, GovernedApprovalHandler
 from apcore.builtin_steps import (
     BuiltinCallChainGuard,
     BuiltinContextCreation,
     BuiltinExecute,
-    BuiltinModuleLookup,
     _bind_post_validation_policy,
     _is_idempotent,
 )
@@ -34,7 +33,6 @@ from apcore.capabilities import (
     _CapabilityDiscovery,
     _Filters,
 )
-from apcore.config import Config
 from apcore.context import Context
 from apcore.context_keys import _current_trace_span
 from apcore.errors import (
@@ -52,6 +50,7 @@ from apcore.errors import (
     PolicyEvaluationError,
     SchemaValidationError,
 )
+from apcore.executor_settings import ExecutorSettings, _MAX_MERGE_DEPTH
 from apcore.utils.error_propagation import propagate_error
 from apcore.utils.module_output import normalize_module_output
 from apcore.middleware import AfterMiddleware, BeforeMiddleware, Middleware
@@ -89,11 +88,7 @@ from apcore.registry import MAX_MODULE_ID_LENGTH, MODULE_ID_PATTERN, Registry
 from apcore.registry.types import ModuleDescriptor
 from apcore.streaming import StreamExecution, _StreamObservation
 
-if TYPE_CHECKING:
-    from apcore.sys_modules.control import ToggleState
-
-
-__all__ = ["Executor"]
+__all__ = ["Executor", "ExecutorSettings"]
 # NOTE: redact_sensitive and REDACTED_VALUE are kept importable from this module
 # for backward compatibility but their canonical path is apcore.utils.redaction.
 
@@ -167,7 +162,6 @@ def _preflight_check_for(exc: BaseException) -> str:
     return "unknown"
 
 
-_MAX_MERGE_DEPTH = 32
 _SYNC_BRIDGE_GRACE_SECONDS = 1.0
 
 
@@ -195,24 +189,6 @@ def _json_type_name(value: Any) -> str:
     if isinstance(value, dict):
         return "object"
     return type(value).__name__
-
-
-def _resolve_merge_depth(config: Any) -> int:
-    """Resolve ``stream.max_merge_depth`` (PROTOCOL_SPEC §5, canonical default 32).
-
-    A non-positive or non-integer value falls back to the canonical default
-    rather than disabling the cap: the cap exists to prevent stack exhaustion
-    from adversarial chunk shapes, so a misconfiguration must not remove it.
-    """
-    if config is None:
-        return _MAX_MERGE_DEPTH
-    try:
-        value = config.get("stream.max_merge_depth", _MAX_MERGE_DEPTH)
-    except Exception:  # noqa: BLE001 — a Config that cannot answer is not fatal here
-        return _MAX_MERGE_DEPTH
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        return _MAX_MERGE_DEPTH
-    return value
 
 
 def _deep_merge(
@@ -251,48 +227,6 @@ def _deep_merge(
             base[key] = value
 
 
-#: Steps whose removal withdraws a protection rather than a convenience
-#: (PROTOCOL_SPEC §5.16 requirement 7).
-_SECURITY_STEPS = ("acl_check", "approval_gate")
-
-
-def _pipeline_section(config: Any | None) -> dict[str, Any]:
-    """The `pipeline:` block of a loaded configuration, or `{}`."""
-    if config is None:
-        return {}
-    section = config.get("pipeline")
-    return section if isinstance(section, dict) and section else {}
-
-
-def _warn_removed_security_steps(pipeline_config: dict[str, Any]) -> None:
-    """§5.16 requirement 7 — removing `acl_check` or `approval_gate` warns.
-
-    The reason is the TRANSITION, not the steady state. Requirement 6 makes a
-    previously ignored section take effect, so a configuration that has been
-    carrying `remove: [acl_check]` while ACL was enforced anyway starts having
-    ACL genuinely removed. That is the operator getting what they asked for, and
-    equally the one direction in which honouring configuration can withdraw a
-    protection that was in place a moment earlier.
-
-    A notice, never a refusal: the configuration is valid and was written
-    deliberately, and rejecting it would break projects whose `pipeline:` block
-    is harmless.
-    """
-    removed = [name for name in pipeline_config.get("remove", []) if name in _SECURITY_STEPS]
-    if not removed:
-        return
-    _logger.warning(
-        "pipeline.remove takes %s out of the execution pipeline. Until spec v1.43.0 a "
-        "`pipeline:` section was accepted and then ignored, so this removal may not have "
-        "been in effect before this release even though it was configured. "
-        "%s. See PROTOCOL_SPEC 5.16 requirement 7.",
-        " and ".join(repr(name) for name in removed),
-        "Inter-module calls are no longer access-checked"
-        if "acl_check" in removed
-        else "Calls requiring approval are no longer gated",
-    )
-
-
 class Executor:
     """Central execution engine that orchestrates the module call pipeline.
 
@@ -311,15 +245,14 @@ class Executor:
         strategy: ExecutionStrategy | str | None = None,
         middlewares: list[Middleware] | None = None,
         acl: Any | None = None,
-        config: Config | None = None,
         approval_handler: ApprovalHandler | None = None,
         policy: ExecutionPolicy | None = None,
         policy_evaluator: PolicyEvaluator | None = None,
         capability_search_provider: CapabilitySearchProvider | None = None,
-        event_emitter: Any = None,
-        toggle_state: Any = None,
         sync_bridge_timeout_ms: int | None = None,
         governed: bool = False,
+        settings: ExecutorSettings | None = None,
+        settings_provider: Callable[[], ExecutorSettings] | None = None,
         authorizer: Any = None,
         audit_sink: Any = None,
         audit_failure_policy: str = "fail_closed",
@@ -337,39 +270,30 @@ class Executor:
                 standard).
             middlewares: Optional list of middleware instances to register.
             acl: Optional ACL for access control enforcement.
-            config: Optional configuration for timeout/depth settings.
+            settings: Optional in-memory execution settings.
+            settings_provider: Host callback capturing one governed invocation's settings.
             approval_handler: Optional approval handler for Step 5 gate.
             policy: Optional ExecutionPolicy with execution-time governance
                 overrides for the Step 5 gate (apcore#76 RFC pilot).
             policy_evaluator: Optional evaluator for the validated invocation.
             capability_search_provider: Optional ranker for discoverable module IDs.
-            event_emitter: Optional EventEmitter. When provided, the executor
-                emits apcore.stream.post_validation_failed events so
-                post-stream failures (which cannot un-send already-yielded
-                chunks) are still visible to subscribers.
-            toggle_state: Optional per-instance ToggleState (#71). Injected into
-                the module-lookup read path so each owning APCore instance sees
-                only its own toggles. When None, the built-in strategy falls
-                back to the process-global ``_default_toggle_state`` for
-                back-compat with callers that construct an Executor directly.
             sync_bridge_timeout_ms: Default wait for the sync thread bridge.
-                None uses the Python SDK configuration or derives the wait
-                from the call deadline. Zero disables the wait bound.
+                None derives the wait from the call deadline. Zero disables
+                the wait bound.
         """
-        if sync_bridge_timeout_ms is None and config is not None:
-            sync_bridge_timeout_ms = config.get("apcore-python.executor.sync_bridge_timeout")
+        if settings_provider is not None and not governed:
+            raise InvalidInputError("An executor settings provider requires governed execution")
+        if settings is not None and settings_provider is not None:
+            raise InvalidInputError("Choose either settings or settings_provider")
+        self._settings = settings if settings is not None else ExecutorSettings()
+        self._settings_provider = settings_provider
         _validate_bridge_timeout(sync_bridge_timeout_ms)
         self._sync_bridge_timeout_ms = sync_bridge_timeout_ms
         self._registry = registry
         self._middleware_manager = MiddlewareManager()
         self._acl_provider = acl
-        self._config = config
         self._approval_handler = approval_handler
         self._policy = policy
-        self._event_emitter = event_emitter
-        self._event_emitter_configured = event_emitter is not None
-        self._toggle_state = toggle_state
-        self._toggle_state_lock = threading.Lock()
         self._core_observers = ObserverRegistry()
 
         if middlewares:
@@ -379,40 +303,21 @@ class Executor:
         # Resolve strategy (pass middleware_manager and executor for production parity)
         strategy_kwargs: dict[str, Any] = {
             "registry": registry,
-            "config": config,
+            "settings": self._settings,
             "acl": acl,
             "approval_handler": approval_handler,
             "policy": policy,
-            "event_emitter": event_emitter,
             "middlewares": middlewares,
             "middleware_manager": self._middleware_manager,
             "executor": self,
-            "toggle_state": toggle_state,
         }
         if strategy is None:
-            if governed and config is None:
-                # Pure-memory governed assembly skips legacy pipeline/ToggleState singletons.
+            if governed:
                 self._strategy = ExecutionStrategy(name="governed", steps=())
             else:
                 from apcore.builtin_steps import build_standard_strategy
 
-                # PROTOCOL_SPEC §5.16 requirement 6: a configured `pipeline:` section
-                # MUST be applied. The builder has always existed — it takes the
-                # section as a dict — but nothing extracted that dict from a loaded
-                # Config, so `pipeline: remove: [acl_check]` in apcore.yaml left all
-                # eleven steps in place and a declared custom step silently never
-                # ran (apcore#118, decision D-72).
-                #
-                # Only when the caller supplied no explicit strategy: an explicit
-                # one is an API argument and wins over configuration, per D-73.
-                pipeline_config = _pipeline_section(config)
-                if pipeline_config:
-                    from apcore.pipeline_config import build_strategy_from_config
-
-                    _warn_removed_security_steps(pipeline_config)
-                    self._strategy = build_strategy_from_config(pipeline_config, **strategy_kwargs)
-                else:
-                    self._strategy = build_standard_strategy(**strategy_kwargs)
+                self._strategy = build_standard_strategy(**strategy_kwargs)
         elif isinstance(strategy, str):
             self._strategy = self._resolve_strategy_name(strategy, **strategy_kwargs)
         else:
@@ -429,30 +334,10 @@ class Executor:
 
         self._pipeline_engine = PipelineEngine()
 
-        if config is not None:
-            val = config.get("executor.default_timeout")
-            self._default_timeout: int = val if val is not None else Config.get_default("executor.default_timeout")
-            val = config.get("executor.global_timeout")
-            self._global_timeout: int = val if val is not None else Config.get_default("executor.global_timeout")
-            val = config.get("executor.max_call_depth")
-            self._max_call_depth: int = val if val is not None else Config.get_default("executor.max_call_depth")
-            val = config.get("executor.max_module_repeat")
-            self._max_module_repeat: int = val if val is not None else Config.get_default("executor.max_module_repeat")
-        else:
-            # Pure-memory Core defaults (decoupled from legacy Config).
-            self._default_timeout = 30000
-            self._global_timeout = 60000
-            self._max_call_depth = 32
-            self._max_module_repeat = 3
-
-        if self._default_timeout < 0:
-            raise InvalidInputError(
-                message=f"Negative default_timeout: {self._default_timeout}",
-            )
-
         self._sync_bridge = _SyncBridge()
         self._governed = governed
         self._governed_config: Any = None
+        self._approval_assembly_lock = threading.Lock()
         if governed:
             from apcore.governed import GovernedConfig
 
@@ -479,7 +364,7 @@ class Executor:
         strategy: ExecutionStrategy | str | None = None,
         middlewares: list[Middleware] | None = None,
         acl: Any | None = None,
-        config: Config | None = None,
+        settings: ExecutorSettings | None = None,
         approval_handler: ApprovalHandler | None = None,
         policy: ExecutionPolicy | None = None,
         policy_evaluator: PolicyEvaluator | None = None,
@@ -493,7 +378,7 @@ class Executor:
             strategy: Optional execution strategy or preset name.
             middlewares: Optional middleware list.
             acl: Optional access control list.
-            config: Optional configuration.
+            settings: Optional in-memory execution settings.
             approval_handler: Optional approval handler.
             policy: Optional execution-time governance policy (apcore#76).
             policy_evaluator: Optional evaluator for the validated invocation.
@@ -508,7 +393,7 @@ class Executor:
             strategy=strategy,
             middlewares=middlewares,
             acl=acl,
-            config=config,
+            settings=settings,
             approval_handler=approval_handler,
             policy=policy,
             policy_evaluator=policy_evaluator,
@@ -535,35 +420,6 @@ class Executor:
         )
 
     @property
-    def toggle_state(self) -> ToggleState:
-        """Return the toggle state used by this executor's module lookup."""
-        from apcore.sys_modules.control import _default_toggle_state
-
-        for step in self._strategy.steps:
-            if isinstance(step, BuiltinModuleLookup):
-                return step.toggle_state
-        return self._toggle_state if self._toggle_state is not None else _default_toggle_state
-
-    def _adopt_client_toggle_state(self) -> ToggleState:
-        """Reuse explicit state or isolate the standalone executor's legacy fallback."""
-        from apcore.sys_modules.control import _default_toggle_state
-
-        with self._toggle_state_lock:
-            current = self.toggle_state
-            if current is not _default_toggle_state:
-                return current
-            isolated = current._copy()
-            steps = list(self._strategy.steps)
-            for index, step in enumerate(steps):
-                if isinstance(step, BuiltinModuleLookup):
-                    lookup = copy(step)
-                    lookup._set_toggle_state(isolated)
-                    steps[index] = lookup
-            self._toggle_state = isolated
-            self._strategy.steps = steps
-            return isolated
-
-    @property
     def middlewares(self) -> list[Middleware]:
         """Return a copy of the current middleware list."""
         return self._middleware_manager.snapshot()
@@ -588,8 +444,8 @@ class Executor:
         bound.step_middlewares = list(strategy.step_middlewares)
         bound._rebuild_index()
         for step in bound.steps:
-            if self._event_emitter_configured and isinstance(step, (BuiltinACLCheck, BuiltinApprovalGate)):
-                step.set_event_emitter(self._event_emitter)
+            if isinstance(step, (BuiltinACLCheck, BuiltinApprovalGate)):
+                step.set_observer(self._core_observers.notify)
             if isinstance(step, BuiltinACLCheck):
                 if self._acl_provider is not None:
                     step.set_acl(self._acl_provider)
@@ -642,15 +498,15 @@ class Executor:
             if isinstance(step, BuiltinApprovalGate):
                 step.set_handler(handler)
 
-    def set_event_emitter(self, event_emitter: Any | None) -> None:
-        """Set the emitter for governance and post-stream validation events."""
-        from apcore.builtin_steps import BuiltinACLCheck, BuiltinApprovalGate
-
-        self._event_emitter = event_emitter
-        self._event_emitter_configured = True
-        for step in self._strategy.steps:
-            if isinstance(step, (BuiltinACLCheck, BuiltinApprovalGate)):
-                step.set_event_emitter(event_emitter)
+    def bind_governed_approval_handler(self, handler: GovernedApprovalHandler) -> None:
+        """Install a governed approval provider once during host assembly."""
+        if not self.is_governed or not isinstance(handler, GovernedApprovalHandler):
+            raise ValueError("A governed executor and a GovernedApprovalHandler are required")
+        with self._approval_assembly_lock:
+            config = self._governed_config
+            if config.approval_handler is not None:
+                raise ValueError("The supplied Core executor already has an approval handler")
+            config.approval_handler = handler
 
     def set_policy(self, policy: ExecutionPolicy | None) -> None:
         """Set the execution-time governance policy for the Step 5 gate.
@@ -869,9 +725,8 @@ class Executor:
             if any(not c.passed for c in checks):
                 return PreflightResult(valid=False, checks=checks)
             from apcore.governed import run_governed_preflight
-            from apcore.observability.context_logger import RedactionConfig
 
-            redaction_cfg = RedactionConfig.from_config(self._config) if self._config is not None else None
+            settings = self._governed_settings()
             return await run_governed_preflight(
                 registry=self._registry,
                 config=self._governed_config,
@@ -879,7 +734,10 @@ class Executor:
                 inputs=inputs,
                 context=context,
                 version_hint=version_hint,
-                redaction_config=redaction_cfg,
+                redaction_config=settings.audit_redaction,
+                global_timeout_ms=settings.global_timeout_ms,
+                max_call_depth=settings.max_call_depth,
+                max_module_repeat=settings.max_module_repeat,
             )
 
         # Run pipeline in dry_run mode — pure=False steps are skipped
@@ -1170,6 +1028,11 @@ class Executor:
         output, _ = await self._run_call(module_id, inputs, context, version_hint)
         return output
 
+    def _governed_settings(self) -> ExecutorSettings:
+        if self._settings_provider is not None:
+            return self._settings_provider()
+        return self._settings
+
     async def _run_call(
         self,
         module_id: str,
@@ -1193,11 +1056,7 @@ class Executor:
             if context is None:
                 context = Context.create()
             context.bind_executor(self)
-            redaction_cfg = None
-            if self._config is not None:
-                from apcore.observability.context_logger import RedactionConfig
-
-                redaction_cfg = RedactionConfig.from_config(self._config)
+            settings = self._governed_settings()
             try:
                 output = await run_governed_call(
                     registry=self._registry,
@@ -1207,7 +1066,11 @@ class Executor:
                     inputs=inputs,
                     context=context,
                     version_hint=version_hint,
-                    redaction_config=redaction_cfg,
+                    redaction_config=settings.audit_redaction,
+                    default_timeout_ms=settings.default_timeout_ms,
+                    global_timeout_ms=settings.global_timeout_ms,
+                    max_call_depth=settings.max_call_depth,
+                    max_module_repeat=settings.max_module_repeat,
                 )
             except BaseException as exc:
                 self._notify_observer(
@@ -1221,7 +1084,7 @@ class Executor:
                 module_id=module_id,
                 payload={"trace_id": context.trace_id},
             )
-            return output, PipelineTrace(module_id=module_id, strategy_name="governed")
+            return output, PipelineTrace(module_id=module_id, strategy_name="governed", success=True)
         effective_strategy = self._effective_strategy(strategy)
         evaluator = self._policy_evaluator
         if evaluator is not None:
@@ -1371,7 +1234,7 @@ class Executor:
 
     def _merge_depth_cap(self) -> int:
         """The streaming deep-merge depth cap for this executor (PROTOCOL_SPEC §5)."""
-        return _resolve_merge_depth(self._config)
+        return self._settings.max_stream_merge_depth
 
     async def stream(
         self,
@@ -1441,7 +1304,7 @@ class Executor:
 
         return StreamExecution(
             source,
-            self._strategy.step_names(),
+            ["output_validation", "middleware_after"] if self.is_governed else self._strategy.step_names(),
             timeout_error=timeout_error,
             captures_completion=capture,
             await_cleanup_on_close=self._governed,
@@ -1473,11 +1336,7 @@ class Executor:
             if context is None:
                 context = Context.create()
             context.bind_executor(self)
-            redaction_cfg = None
-            if self._config is not None:
-                from apcore.observability.context_logger import RedactionConfig
-
-                redaction_cfg = RedactionConfig.from_config(self._config)
+            settings = self._governed_settings()
             async with aclosing(
                 run_governed_stream(
                     registry=self._registry,
@@ -1487,8 +1346,13 @@ class Executor:
                     inputs=inputs,
                     context=context,
                     version_hint=version_hint,
-                    audit_observer=observation.record_audit_metadata,
-                    redaction_config=redaction_cfg,
+                    stream_observation=observation,
+                    redaction_config=settings.audit_redaction,
+                    default_timeout_ms=settings.default_timeout_ms,
+                    global_timeout_ms=settings.global_timeout_ms,
+                    max_call_depth=settings.max_call_depth,
+                    max_module_repeat=settings.max_module_repeat,
+                    max_merge_depth=settings.max_stream_merge_depth,
                 )
             ) as governed_chunks:
                 async for chunk in governed_chunks:
@@ -1703,7 +1567,7 @@ class Executor:
 
     def _stream_timeout_error(self, module_id: str, ctx: PipelineContext | None) -> ModuleTimeoutError:
         return ModuleTimeoutError(
-            module_id=module_id, timeout_ms=self._global_timeout, retryable=_is_idempotent(ctx.module if ctx else None)
+            module_id=module_id, timeout_ms=self._settings.global_timeout_ms, retryable=_is_idempotent(ctx.module if ctx else None)
         )
 
     def _emit_post_stream_failure(
@@ -1712,29 +1576,17 @@ class Executor:
         context: Context | None,
         exc: BaseException,
     ) -> None:
-        """Emit an ApCoreEvent for post-stream validation/middleware failure.
+        """Report a post-stream validation or middleware failure.
 
         Also annotates the active tracing span (if any) with status='error'
         and an exception attribute so trace exporters surface the failure.
         """
-        if self._event_emitter is not None:
-            from datetime import datetime, timezone
-
-            from apcore.events.emitter import ApCoreEvent
-
-            event = ApCoreEvent(
-                event_type="apcore.stream.post_validation_failed",
-                module_id=module_id,
-                timestamp=datetime.now(timezone.utc).isoformat(),
-                severity="error",
-                data={
-                    "error_type": type(exc).__name__,
-                    "message": str(exc),
-                    "trace_id": context.trace_id if context is not None else None,
-                },
-            )
-            self._event_emitter.emit(event)
-
+        payload = {
+            "error_type": type(exc).__name__,
+            "message": str(exc),
+            "trace_id": context.trace_id if context is not None else None,
+        }
+        self._notify_observer("executor.stream_post_validation_failed", module_id, payload.copy())
         if context is not None:
             active_span = _current_trace_span(context)
             if active_span is not None:
@@ -1870,13 +1722,11 @@ class Executor:
             resolved = self._resolve_strategy_name(
                 strategy,
                 registry=self._registry,
-                config=self._config,
+                settings=self._settings,
                 acl=self._acl_provider,
                 approval_handler=self._approval_handler,
                 policy=self._policy,
-                event_emitter=self._event_emitter,
                 middlewares=self._middleware_manager.snapshot(),
-                toggle_state=self.toggle_state,
             )
         else:
             resolved = strategy

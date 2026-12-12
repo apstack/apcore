@@ -9,8 +9,7 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, Field
 
-from apcore.acl import ACL, ACLRule
-from apcore.config import Config
+from acl_provider_fixture import MemoryAclProvider, ProviderRule
 from apcore.context import Context
 from apcore.errors import (
     ACLDeniedError,
@@ -23,7 +22,7 @@ from apcore.errors import (
     ModuleTimeoutError,
     SchemaValidationError,
 )
-from apcore.executor import Executor
+from apcore.executor import Executor, ExecutorSettings
 from apcore.middleware import Middleware
 from apcore.registry import Registry
 
@@ -74,15 +73,15 @@ class MockModule:
 def _make_executor(
     module: Any = None,
     module_id: str = "test.module",
-    acl: ACL | None = None,
-    config: Config | None = None,
+    acl: MemoryAclProvider | None = None,
+    settings: ExecutorSettings | None = None,
     middlewares: list[Middleware] | None = None,
 ) -> Executor:
     """Helper to create an Executor with a registered module."""
     reg = Registry()
     if module is not None:
         reg.register(module_id, module)
-    return Executor(registry=reg, acl=acl, config=config, middlewares=middlewares)
+    return Executor(registry=reg, acl=acl, settings=settings, middlewares=middlewares)
 
 
 # === Constructor Tests ===
@@ -96,10 +95,10 @@ class TestExecutorInit:
         reg = Registry()
         ex = Executor(registry=reg)
         assert ex.registry is reg
-        assert ex._default_timeout == 30000
-        assert ex._global_timeout == 60000
-        assert ex._max_call_depth == 32
-        assert ex._max_module_repeat == 3
+        assert ex._settings.default_timeout_ms == 30000
+        assert ex._settings.global_timeout_ms == 60000
+        assert ex._settings.max_call_depth == 32
+        assert ex._settings.max_module_repeat == 3
         assert ex.middlewares == []
 
     def test_init_with_middlewares(self) -> None:
@@ -113,37 +112,28 @@ class TestExecutorInit:
     def test_init_with_acl(self) -> None:
         """Executor with ACL stores it for use in call()."""
         reg = Registry()
-        acl = ACL(rules=[], default_effect="allow")
+        acl = MemoryAclProvider(rules=[], default_effect="allow")
         ex = Executor(registry=reg, acl=acl)
         assert ex._acl_provider is acl
 
-    def test_init_with_config(self) -> None:
-        """Executor reads settings from config."""
-        config = Config(data={"executor": {"default_timeout": 5000, "max_call_depth": 10}})
+    def test_init_with_settings(self) -> None:
+        """Executor accepts explicit settings."""
+        config = ExecutorSettings(default_timeout_ms=5000, max_call_depth=10)
         reg = Registry()
-        ex = Executor(registry=reg, config=config)
-        assert ex._default_timeout == 5000
-        assert ex._max_call_depth == 10
-        assert ex._global_timeout == 60000  # not in config, uses default
+        ex = Executor(registry=reg, settings=config)
+        assert ex._settings.default_timeout_ms == 5000
+        assert ex._settings.max_call_depth == 10
+        assert ex._settings.global_timeout_ms == 60000  # not in config, uses default
 
-    def test_config_overrides_defaults(self) -> None:
-        """Config values override hardcoded defaults."""
-        config = Config(
-            data={
-                "executor": {
-                    "default_timeout": 5000,
-                    "global_timeout": 10000,
-                    "max_call_depth": 16,
-                    "max_module_repeat": 5,
-                }
-            }
-        )
+    def test_settings_override_defaults(self) -> None:
+        """Explicit settings override defaults."""
+        config = ExecutorSettings(default_timeout_ms=5000, global_timeout_ms=10000, max_call_depth=16, max_module_repeat=5)
         reg = Registry()
-        ex = Executor(registry=reg, config=config)
-        assert ex._default_timeout == 5000
-        assert ex._global_timeout == 10000
-        assert ex._max_call_depth == 16
-        assert ex._max_module_repeat == 5
+        ex = Executor(registry=reg, settings=config)
+        assert ex._settings.default_timeout_ms == 5000
+        assert ex._settings.global_timeout_ms == 10000
+        assert ex._settings.max_call_depth == 16
+        assert ex._settings.max_module_repeat == 5
 
 
 # === call() -- 10-Step Flow Tests ===
@@ -175,8 +165,8 @@ class TestCallFlow:
     def test_depth_exceeded(self) -> None:
         """Step 2: Raises CallDepthExceededError when depth exceeds max."""
         mod = MockModule()
-        config = Config(data={"executor": {"max_call_depth": 2}})
-        ex = _make_executor(module=mod, config=config)
+        config = ExecutorSettings(max_call_depth=2)
+        ex = _make_executor(module=mod, settings=config)
         # Create a context with a deep call chain
         ctx = Context.create()
         ctx.call_chain = ["a", "b", "c"]
@@ -214,8 +204,8 @@ class TestCallFlow:
     def test_frequency_exceeded(self) -> None:
         """Step 2: Raises CallFrequencyExceededError when count > max_repeat."""
         mod = MockModule()
-        config = Config(data={"executor": {"max_module_repeat": 2}})
-        ex = _make_executor(module=mod, module_id="a", config=config)
+        config = ExecutorSettings(max_module_repeat=2)
+        ex = _make_executor(module=mod, module_id="a", settings=config)
         ctx = Context.create()
         ctx.call_chain = ["a", "a", "a"]
         with pytest.raises(CallFrequencyExceededError):
@@ -228,17 +218,17 @@ class TestCallFlow:
             ex.call("unknown.module", {"name": "Alice"})
 
     def test_acl_denied(self) -> None:
-        """Step 4: ACL deny raises ACLDeniedError."""
+        """Step 4: MemoryAclProvider deny raises ACLDeniedError."""
         mod = MockModule()
-        acl = ACL(rules=[], default_effect="deny")
+        acl = MemoryAclProvider(rules=[], default_effect="deny")
         ex = _make_executor(module=mod, acl=acl)
         with pytest.raises(ACLDeniedError):
             ex.call("test.module", {"name": "Alice"})
 
     def test_acl_allowed(self) -> None:
-        """Step 4: ACL allow proceeds."""
+        """Step 4: MemoryAclProvider allow proceeds."""
         mod = MockModule()
-        acl = ACL(rules=[ACLRule(callers=["*"], targets=["*"], effect="allow")])
+        acl = MemoryAclProvider(rules=[ProviderRule(callers=["*"], targets=["*"], effect="allow")])
         ex = _make_executor(module=mod, acl=acl)
         result = ex.call("test.module", {"name": "Alice"})
         assert result == {"greeting": "hello"}
@@ -554,7 +544,7 @@ class TestValidate:
     def test_acl_check(self) -> None:
         """validate() checks ACL and reports denial without executing."""
         mod = MockModule()
-        acl = ACL(rules=[], default_effect="deny")
+        acl = MemoryAclProvider(rules=[], default_effect="deny")
         ex = _make_executor(module=mod, acl=acl)
         result = ex.validate("test.module", {"name": "Alice"})
         assert result.valid is False
@@ -793,8 +783,8 @@ class TestTimeout:
                 time.sleep(2)
                 return {"result": "slow"}
 
-        config = Config(data={"executor": {"default_timeout": 100}})  # 100ms
-        ex = _make_executor(module=SlowModule(), config=config)
+        config = ExecutorSettings(default_timeout_ms=100)  # 100ms
+        ex = _make_executor(module=SlowModule(), settings=config)
         with pytest.raises(ModuleTimeoutError):
             ex.call("test.module", {})
 
@@ -808,9 +798,9 @@ class TestTimeout:
             def execute(self, inputs: dict[str, Any], context: Context) -> dict[str, Any]:
                 return {"result": "quick"}
 
-        config = Config(data={"executor": {"default_timeout": 0}})
-        ex = _make_executor(module=QuickModule(), config=config)
-        assert ex._default_timeout == 0
+        config = ExecutorSettings(default_timeout_ms=0)
+        ex = _make_executor(module=QuickModule(), settings=config)
+        assert ex._settings.default_timeout_ms == 0
         result = ex.call("test.module", {})
         assert result == {"result": "quick"}
 
@@ -825,9 +815,8 @@ class TestTimeout:
             def execute(self, inputs: dict[str, Any], context: Context) -> dict[str, Any]:
                 return {"result": "quick"}
 
-        config = Config(data={"executor": {"default_timeout": -100}})
         with pytest.raises(InvalidInputError):
-            _make_executor(module=QuickModule(), config=config)
+            _make_executor(module=QuickModule(), settings=ExecutorSettings(default_timeout_ms=-100))
 
     def test_timeout_cooperative_cancel(self) -> None:
         """Module that checks cancel_token should exit gracefully during grace period."""
@@ -845,8 +834,8 @@ class TestTimeout:
                     time.sleep(0.05)
                 return {"result": "completed"}
 
-        config = Config(data={"executor": {"default_timeout": 100}})  # 100ms timeout
-        ex = _make_executor(module=CooperativeModule(), config=config)
+        config = ExecutorSettings(default_timeout_ms=100)  # 100ms timeout
+        ex = _make_executor(module=CooperativeModule(), settings=config)
         # Module should timeout but the CancelToken should be set
         # The module will check cancel_token during grace period and return
         with pytest.raises(ModuleTimeoutError):
@@ -891,7 +880,7 @@ class TestPipelineThreadSafety:
                 time.sleep(5)
                 return {"result": "slow"}
 
-        config = Config(data={"executor": {"default_timeout": 50}})
-        ex = _make_executor(module=SlowModule(), config=config)
+        config = ExecutorSettings(default_timeout_ms=50)
+        ex = _make_executor(module=SlowModule(), settings=config)
         with pytest.raises(ModuleTimeoutError):
             ex.call("test.module", {})

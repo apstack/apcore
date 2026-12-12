@@ -1,10 +1,11 @@
+import { AllowAllAuthorizer } from '../src/authorizer.js';
+import { InMemoryAuditSink } from '../src/audit.js';
 import { Type } from '@sinclair/typebox';
 import { describe, expect, it, vi } from 'vitest';
 import {
   APCore, CallBudget, CallbackApprovalHandler, CancelToken, Context, Executor, Middleware, Registry,
   RetrySignal, STREAMING_MARKER, createAnnotations, createApprovalResult,
 } from '../src/index.js';
-import { AsyncTaskManager, RetryConfig } from '../src/async-task.js';
 
 const id = 'budget.run';
 const emptySchema = Type.Object({});
@@ -24,7 +25,7 @@ describe('CallBudget', () => {
     const estimatedCosts = { [id]: 4 };
     const budget = new CallBudget({ maxCalls: 2, maxCost: 6, estimatedCosts });
     estimatedCosts[id] = 9;
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const root = Context.create();
     const context = root.withBudget(budget);
     root.recordCost(1);
@@ -92,7 +93,7 @@ describe('CallBudget', () => {
   });
 
   it('rejects estimates above the remaining limit and keeps reported overrun charged', async () => {
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const execute = vi.fn((_inputs: unknown, context: Context) => {
       context.recordCost(7);
       return {};
@@ -113,7 +114,7 @@ describe('CallBudget', () => {
   });
 
   it.each([{ maxCalls: 0 }, { maxCost: 0 }])('does not apply budget limits during preflight (%o)', async (limits) => {
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const execute = vi.fn(() => ({}));
     await client.register(id, definition(execute));
     const budget = new CallBudget({ ...limits, estimatedCosts: { [id]: 1 } });
@@ -125,7 +126,7 @@ describe('CallBudget', () => {
   });
 
   it('preserves the handler result after a handled cost overrun and retains the charge', async () => {
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const execute = vi.fn((_inputs: unknown, context: Context) => {
       expect(() => context.recordCost(2)).toThrow(expect.objectContaining({
         code: 'CALL_BUDGET_EXCEEDED', details: { dimension: 'cost' },
@@ -144,7 +145,7 @@ describe('CallBudget', () => {
   });
 
   it('continues a stream after its producer handles a reported cost overrun', async () => {
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const stream = vi.fn(async function* (_inputs: unknown, context: Context) {
       expect(() => context.recordCost(2)).toThrow(expect.objectContaining({ code: 'CALL_BUDGET_EXCEEDED' }));
       yield { done: true };
@@ -162,7 +163,7 @@ describe('CallBudget', () => {
   });
 
   it('charges a stream only when its registered producer starts and supports actual settlement', async () => {
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const stream = vi.fn(async function* (_inputs: unknown, context: Context) {
       context.recordCost(2);
       yield { done: true };
@@ -235,22 +236,4 @@ describe('CallBudget', () => {
     expect(budget.snapshot()).toEqual({ callsUsed: 0, callsReserved: 0, costUsed: 0 });
   });
 
-  it('does not retry exhausted budgets in the background task loop', async () => {
-    const client = new APCore();
-    const execute = vi.fn(() => ({}));
-    await client.register(id, definition(execute));
-    const manager = new AsyncTaskManager({ executor: client.executor });
-    const budget = new CallBudget({ maxCalls: 0 });
-    try {
-      const taskId = await manager.submit(id, {}, {
-        context: Context.create().withBudget(budget),
-        retry: new RetryConfig({ maxRetries: 1, retryDelayMs: 0 }),
-      });
-      await vi.waitFor(async () => expect((await manager.getStatus(taskId))?.status).toBe('failed'));
-      expect(await manager.getStatus(taskId)).toMatchObject({ retryCount: 0 });
-      expect(execute).not.toHaveBeenCalled();
-    } finally {
-      await manager.shutdown();
-    }
-  });
 });

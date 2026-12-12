@@ -339,40 +339,15 @@ fn load_failed_callback_receives_error_details() {
 // A-D-002: on_load failure emits apcore.registry.module_load_failed
 // ---------------------------------------------------------------------------
 
-use apcore::events::emitter::{ApCoreEvent, EventEmitter};
-use apcore::events::subscribers::EventSubscriber;
-
-#[derive(Debug)]
-struct CapturingSubscriber {
-    received: Arc<Mutex<Vec<ApCoreEvent>>>,
-}
-
-#[async_trait]
-impl EventSubscriber for CapturingSubscriber {
-    #[allow(clippy::unnecessary_literal_bound)]
-    fn subscriber_id(&self) -> &str {
-        "capture"
-    }
-    async fn on_event(&self, event: &ApCoreEvent) -> Result<(), ModuleError> {
-        self.received.lock().push(event.clone());
-        Ok(())
-    }
-}
-
-/// A-D-002: when an event emitter is wired and a module's on_load fails, the
+/// A-D-002: when an observer is attached and a module's on_load fails, the
 /// registry emits `apcore.registry.module_load_failed` carrying the 5-field
 /// payload AND the module is not visible.
 #[tokio::test]
 async fn on_load_failure_emits_module_load_failed_event() {
-    let received: Arc<Mutex<Vec<ApCoreEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let emitter = EventEmitter::new();
-    emitter.subscribe(Box::new(CapturingSubscriber {
-        received: Arc::clone(&received),
-    }));
-    let emitter = Arc::new(emitter);
-
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&received);
     let registry = Registry::new();
-    registry.set_event_emitter(Arc::clone(&emitter));
+    registry.add_observer(Arc::new(move |event| captured.lock().push(event.clone())));
 
     let err = registry
         .register(
@@ -386,22 +361,14 @@ async fn on_load_failure_emits_module_load_failed_event() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::ModuleLoadError);
 
-    // emit_spawn dispatches on a tokio task; poll until the event arrives.
-    let mut attempts = 0;
-    while received.lock().is_empty() && attempts < 200 {
-        tokio::task::yield_now().await;
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        attempts += 1;
-    }
-
     let events = received.lock();
     let evt = events
         .iter()
-        .find(|e| e.event_type == "apcore.registry.module_load_failed")
+        .find(|e| e.event_type == "registry.module_load_failed")
         .expect("module_load_failed event must be emitted");
-    assert_eq!(evt.severity, "error");
+    assert_eq!(evt.severity.as_deref(), Some("error"));
     assert_eq!(evt.module_id.as_deref(), Some("executor.test.evt_failing"));
-    let data = evt.data.as_object().expect("payload object");
+    let data = evt.payload.as_object().expect("payload object");
     assert_eq!(
         data.get("module_id").and_then(|v| v.as_str()),
         Some("executor.test.evt_failing")

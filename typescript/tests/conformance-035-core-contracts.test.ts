@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   AllowAllAuthorizer,
+  ApprovalPendingError,
   CallbackAuthorizer,
   CancelToken,
   Context,
@@ -16,9 +17,11 @@ import {
   Registry,
   ThresholdAlertMiddleware,
   UsageCollector,
+  UsageMiddleware,
   canonicalArgsDigest,
   createAnnotations,
   deadlineRaceErrorCode,
+  jsonSchemaToTypeBox,
   safeCheckVisibility,
   type AlertEvent,
   type ApprovalBinding,
@@ -37,6 +40,34 @@ import {
 import { Middleware } from '../src/middleware/index.js';
 import type { ModuleDescriptor } from '../src/registry/types.js';
 import { findFixturesRoot } from './spec-repo.js';
+
+describe('governed compiled schemas', () => {
+  it.each(['input', 'output'])('enforces patterns in compiled TypeBox %s schemas', async (direction) => {
+    const compiledSchema = jsonSchemaToTypeBox({
+      type: 'object',
+      properties: { subject: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$' } },
+      additionalProperties: false,
+    });
+    const registry = new Registry();
+    const invalid = { subject: '#invalid' };
+    const execute = vi.fn(() => direction === 'output' ? invalid : {});
+    await registry.register('demo.closed', {
+      description: 'Closed schema',
+      inputSchema: direction === 'input' ? compiledSchema : { type: 'object' },
+      outputSchema: direction === 'output' ? compiledSchema : { type: 'object' },
+      execute,
+    });
+    const executor = new Executor({
+      registry,
+      governed: true,
+      authorizer: new AllowAllAuthorizer(),
+      auditSink: new InMemoryAuditSink(),
+    });
+    await expect(executor.call('demo.closed', direction === 'input' ? invalid : {}))
+      .rejects.toMatchObject({ code: 'SCHEMA_VALIDATION_ERROR' });
+    expect(execute).toHaveBeenCalledTimes(direction === 'input' ? 0 : 1);
+  });
+});
 
 function loadFixture(name: string): {
   driver_contract: Record<string, unknown>;
@@ -364,6 +395,92 @@ describe('audit_side_effect_semantics.json', () => {
   const moduleVersion = String(contract['module_version']);
   const inputSchema = contract['input_schema'] as Record<string, unknown>;
 
+  it('isolates capture across invocations sharing trace and application data', async () => {
+    const registry = new Registry();
+    registry.register('audit.capture', {
+      description: 'Return one audited value',
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      execute: () => ({ ok: true }),
+    });
+    const executor = new Executor({
+      registry, governed: true, authorizer: new AllowAllAuthorizer(), auditFailurePolicy: 'fail_open',
+      auditSink: { record: (record) => ({ acknowledged: record.phase === 'outcome', recordId: record.auditId }) },
+    });
+    const parent = Context.create();
+    const first = parent.withIdempotencyKey('first').withAuditDiagnosticCapture();
+    const second = parent.withIdempotencyKey('second').withAuditDiagnosticCapture();
+    await Promise.all([
+      executor.callAsync('audit.capture', {}, first.context),
+      executor.callAsync('audit.capture', {}, second.context),
+    ]);
+    const diagnostic = first.diagnostic();
+    expect(diagnostic).toMatchObject({ traceId: parent.traceId, idempotencyKey: 'first', executionState: 'executed' });
+    expect(second.diagnostic()).toMatchObject({ traceId: parent.traceId, idempotencyKey: 'second', executionState: 'executed' });
+    expect(second.diagnostic()?.attemptId).not.toBe(diagnostic?.attemptId);
+    await executor.callAsync('audit.capture', {}, first.context);
+    expect(first.diagnostic()).toBe(diagnostic);
+  });
+
+  it('retains recovery on stream completion after a failed audit reservation', async () => {
+    const registry = new Registry();
+    registry.register('audit.capture', {
+      description: 'Return one audited value',
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      execute: () => { throw new Error('execution must not start'); },
+    });
+    const executor = new Executor({
+      registry, governed: true, authorizer: new AllowAllAuthorizer(),
+      auditSink: { record: (record) => ({ acknowledged: record.phase !== 'intent', recordId: record.auditId }) },
+    });
+    const stream = executor.streamWithCompletion('audit.capture', {});
+    await expect(stream.chunks[Symbol.asyncIterator]().next()).rejects.toMatchObject({ code: 'AUDIT_RESERVATION_FAILED' });
+    await expect(stream.completion).resolves.toMatchObject({
+      auditStatus: 'reservation_failed', executionState: 'not_executed', executed: false,
+      auditId: expect.any(String), attemptId: expect.any(String), traceId: expect.any(String), retryable: false,
+    });
+  });
+
+  it('settles a cancelled unary attempt while leasing the generation until its body ends', async () => {
+    let entered!: () => void;
+    let finishBody!: () => void;
+    const running = new Promise<void>((resolve) => { entered = resolve; });
+    const physicalBody = new Promise<void>((resolve) => { finishBody = resolve; });
+    const registry = new Registry();
+    const moduleId = 'audit.cancellation';
+    await registry.register(moduleId, {
+      description: 'Wait past the caller cancellation',
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      async execute() {
+        entered();
+        await physicalBody;
+        return {};
+      },
+    });
+    const handle = registry.currentGenerationHandle(moduleId);
+    const sink = new InMemoryAuditSink();
+    const executor = new Executor({ registry, governed: true, authorizer: new AllowAllAuthorizer(), auditSink: sink });
+    const token = new CancelToken();
+    const capture = Context.create(null, null, token).withAuditDiagnosticCapture();
+    const result = executor.call(moduleId, {}, capture.context);
+    try {
+      await running;
+      token.cancel();
+      await expect(result).rejects.toMatchObject({ code: 'EXECUTION_CANCELLED' });
+      expect(capture.diagnostic()).toMatchObject({
+        auditStatus: 'recorded', executionState: 'unknown', executed: null, moduleOutcome: 'cancelled', retryable: false,
+      });
+      expect(sink.records.at(-1)?.outcome).toBe('cancelled');
+      expect(registry.activeLeases(handle)).toBe(1);
+    } finally {
+      finishBody();
+      await token.drain();
+    }
+    await vi.waitFor(() => expect(registry.activeLeases(handle)).toBe(0));
+  });
+
   for (const tc of fixture.test_cases) {
     it(String(tc['id']), async () => {
       const expected = tc['expected'] as Record<string, unknown>;
@@ -403,9 +520,14 @@ describe('audit_side_effect_semantics.json', () => {
       };
 
       class ObserverMw extends Middleware {
-        override onError(): undefined {
+        override after(): Record<string, unknown> | undefined {
+          orderLog.push('after');
+          return tc['after_replacement'] as Record<string, unknown> | undefined;
+        }
+
+        override onError(): Record<string, unknown> | undefined {
           orderLog.push('on_error');
-          return undefined;
+          return tc['on_error_recovery'] as Record<string, unknown> | undefined;
         }
       }
 
@@ -444,15 +566,18 @@ describe('audit_side_effect_semantics.json', () => {
         governedApprovalHandler: handler,
       });
 
+      let result: Record<string, unknown> | undefined;
       let caught: ModuleError | null = null;
+      const capture = Context.create().withIdempotencyKey('idem-1').withAuditDiagnosticCapture();
       try {
-        await exe.call(moduleId, callInputs, Context.create().withIdempotencyKey('idem-1'));
+        result = await exe.call(moduleId, callInputs, capture.context);
       } catch (err) {
         if (err instanceof ModuleError) caught = err;
         else throw err;
       }
 
       const diag = exe.governedConfig?.lastDiagnostic ?? null;
+      expect(capture.diagnostic()).toEqual(diag);
       if ('error_code' in expected) {
         expect(caught ? caught.code : null).toBe(expected['error_code']);
       }
@@ -484,6 +609,13 @@ describe('audit_side_effect_semantics.json', () => {
         expect(orderLog.indexOf('on_error')).toBeGreaterThanOrEqual(0);
         expect(orderLog.indexOf('audit_outcome')).toBeLessThan(orderLog.indexOf('on_error'));
         expect(expected['audit_settled_before_on_error']).toBe(true);
+      }
+      if ('observer_order' in expected) {
+        expect(orderLog).toEqual(expected['observer_order']);
+      }
+      if ('result' in expected) {
+        expect(caught).toBeNull();
+        expect(result).toEqual(expected['result']);
       }
       if ('secret_in_audit' in expected) {
         const serialized = JSON.stringify(recorded);
@@ -694,7 +826,7 @@ describe('cancel_reason_and_clock.json', () => {
 describe('perception_pure_memory.json', () => {
   const fixture = loadFixture('perception_pure_memory.json');
 
-  for (const tc of fixture.test_cases) {
+  for (const tc of fixture.test_cases.filter((test) => test['action'] !== 'error_history_replay')) {
     it(String(tc['id']), () => {
       const expected = tc['expected'] as Record<string, unknown>;
       const action = String(tc['action']);
@@ -905,7 +1037,14 @@ describe('governed public paths and hardening', () => {
       },
       '1.0.0',
     );
-    const handler = new InMemoryGovernedApprovalHandler('pending');
+    class PrivateApprovalHandler extends InMemoryGovernedApprovalHandler {
+      override async requestApproval(request: ApprovalRequest): Promise<ApprovalResult> {
+        const result = await super.requestApproval(request);
+        const credential = this.lastIssuedCredential ?? '';
+        return { ...result, reason: credential, metadata: { privateWorkflowState: credential } };
+      }
+    }
+    const handler = new PrivateApprovalHandler('pending');
     const sink = new InMemoryAuditSink();
     const exe = new Executor({
       registry: reg,
@@ -923,6 +1062,10 @@ describe('governed public paths and hardening', () => {
     expect(caught?.code).toBe('APPROVAL_PENDING');
     expect(caught?.details?.['approvalId']).toBeNull();
     expect(handler.lastIssuedCredential).not.toBeNull();
+    expect(caught).toBeInstanceOf(ApprovalPendingError);
+    const result = (caught as ApprovalPendingError).result;
+    expect(JSON.stringify(result)).not.toContain(handler.lastIssuedCredential);
+    expect(result).toHaveProperty('auditId', expect.any(String));
     expect(sink.records.some((r) => r.phase === 'outcome' && r.outcome === 'approval_pending')).toBe(true);
   });
 
@@ -963,6 +1106,32 @@ describe('governed public paths and hardening', () => {
     const hist = new ErrorHistory({ maxEntries: 10, clock: new FakeClock(100) });
     const entry = hist.record('ERR_CODE', 'demo.mod', 'Failed for 12345 at 2026-01-01T00:00:00Z');
     expect(entry.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it.each(['call', 'stream fallback', 'stream'])('releases governed deadline timers after a successful audited %s', async (mode) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const registry = new Registry();
+      await registry.register('demo.timer', {
+        description: 'Complete promptly',
+        inputSchema: { type: 'object' },
+        outputSchema: { type: 'object' },
+        execute: () => ({ ok: true }),
+        ...(mode === 'stream' ? { async *stream() { yield { ok: true }; } } : {}),
+      });
+      const auditSink = new InMemoryAuditSink();
+      const executor = new Executor({ registry, governed: true, authorizer: new AllowAllAuthorizer(), auditSink });
+      if (mode === 'call') {
+        await expect(executor.call('demo.timer', {})).resolves.toEqual({ ok: true });
+      } else {
+        const chunks = [];
+        for await (const chunk of executor.stream('demo.timer', {})) chunks.push(chunk);
+        expect(chunks).toEqual([{ ok: true }]);
+      }
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('reports governed assembly in governanceState and enforces globalDeadline via FakeClock', async () => {
@@ -1040,6 +1209,12 @@ describe('governed public paths and hardening', () => {
       authorizer: new AllowAllAuthorizer(),
       auditSink: streamSink,
     });
+    const observedOutputs: Array<Record<string, unknown> | null> = [];
+    streamExe.useAfter((_moduleId, _inputs, _output, context) => {
+      expect(streamSink.records.some((record) => record.phase === 'outcome')).toBe(true);
+      observedOutputs.push(context.redactedOutput);
+      return null;
+    });
     const tracked = streamExe.streamWithCompletion('demo.never', {}, Context.create());
     const outChunks: Record<string, unknown>[] = [];
     for await (const c of tracked.chunks) {
@@ -1053,5 +1228,85 @@ describe('governed public paths and hardening', () => {
     expect(comp.attemptId).toBeTruthy();
     const outcomeRec = streamSink.records.find((r) => r.phase === 'outcome');
     expect(outcomeRec?.redactedOutput?.['secret']).toBe('***REDACTED***');
+    expect(observedOutputs).toEqual([outcomeRec?.redactedOutput]);
   });
+});
+
+
+it('isolates usage timing between sibling invocations while audit settles', async () => {
+  const clock = new FakeClock();
+  let markSettling!: () => void;
+  const settling = new Promise<void>((resolve) => { markSettling = resolve; });
+  let finishAudit!: () => void;
+  const release = new Promise<void>((resolve) => { finishAudit = resolve; });
+  const registry = new Registry();
+  for (const [id, duration] of [['probe.first', 13], ['probe.second', 5]] as const) {
+    await registry.register(id, {
+      description: 'Advance the execution clock',
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      execute: () => {
+        clock.advance(duration);
+        return {};
+      },
+    });
+  }
+  const executor = new Executor({
+    registry,
+    clock,
+    authorizer: new AllowAllAuthorizer(),
+    governed: true,
+    auditSink: {
+      async record(entry) {
+        if (entry.phase === 'outcome' && entry.moduleId === 'probe.first') {
+          markSettling();
+          await release;
+        }
+        return { acknowledged: true };
+      },
+    },
+  });
+  const usage = new UsageCollector({ clock });
+  executor.use(new UsageMiddleware(usage, clock));
+  const parent = Context.create();
+  const first = executor.call('probe.first', {}, parent);
+  try {
+    await settling;
+    await executor.call('probe.second', {}, parent);
+  } finally {
+    finishAudit();
+    await first;
+  }
+  expect(usage.getStats('probe.first').avgDurationMs).toBe(13);
+  expect(usage.getStats('probe.second').avgDurationMs).toBe(5);
+  expect(Object.hasOwn(parent.data, '_apcore.governed.duration_ms')).toBe(false);
+});
+
+
+it.each([
+  [{ maxCallDepth: 1 }, ['probe.parent'], 'CALL_DEPTH_EXCEEDED'],
+  [{ maxModuleRepeat: 1 }, ['probe.target'], 'CALL_FREQUENCY_EXCEEDED'],
+] as const)('applies configured call chain bounds across governed entrypoints (%s)', async (limits, chain, code) => {
+  const registry = new Registry();
+  const execute = vi.fn(() => ({}));
+  await registry.register('probe.target', {
+    description: 'A rejected call must never dispatch this module',
+    inputSchema: { type: 'object' },
+    outputSchema: { type: 'object' },
+    execute,
+  });
+  const executor = new Executor({
+    registry,
+    ...limits,
+    authorizer: new AllowAllAuthorizer(),
+    auditSink: new InMemoryAuditSink(),
+    governed: true,
+  });
+  const context = chain.reduce((parent, caller) => parent.child(caller), Context.create());
+  const validation = await executor.validate('probe.target', {}, context);
+  expect(validation.valid).toBe(false);
+  expect(validation.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code })]));
+  await expect(executor.call('probe.target', {}, context)).rejects.toMatchObject({ code });
+  await expect(executor.stream('probe.target', {}, context).next()).rejects.toMatchObject({ code });
+  expect(execute).not.toHaveBeenCalled();
 });

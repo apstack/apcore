@@ -5,7 +5,7 @@ description: "Config Bus turns Config into a namespace registry: per-package nam
 # Config Bus
 
 !!! info "0.35 Architecture Transition"
-    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, the YAML/ENV Config Bus (`Config` and `pipeline_config`) migrates to **`apcore-kit/config`** so Core remains pure-memory and zero-I/O with zero `APCORE_*` global environment reads. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+    In `apcore 0.35.0`, hosts load YAML and environment settings through **`apcore-kit/config`**. The Rust snippets below use the legacy `0.34.x` API. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
 
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §9.4 Config Bus Architecture.
@@ -115,7 +115,7 @@ There are three ways environment variables can feed into config:
 === "Python"
 
     ```python
-    from apcore import Config
+    from apcore_kit.config import Config
 
     Config.env_map({"PORT": "port", "DATABASE_URL": "db_url"})
 
@@ -126,7 +126,7 @@ There are three ways environment variables can feed into config:
 === "TypeScript"
 
     ```typescript
-    import { Config } from 'apcore-js/config';
+    import { Config } from 'apcore-kit/config';
 
     Config.envMap({ PORT: 'port', DATABASE_URL: 'db_url' });
 
@@ -156,7 +156,7 @@ Global env_map maps to the **config root level**, not inside any namespace. This
 === "Python"
 
     ```python
-    from apcore import Config
+    from apcore_kit.config import Config
 
     Config.register_namespace("myapp", env_map={"REDIS_URL": "cache_url"})
 
@@ -166,7 +166,7 @@ Global env_map maps to the **config root level**, not inside any namespace. This
 === "TypeScript"
 
     ```typescript
-    import { Config } from 'apcore-js/config';
+    import { Config } from 'apcore-kit/config';
 
     Config.registerNamespace({
       name: 'myapp',
@@ -203,7 +203,7 @@ Namespace env_map maps into the specified namespace. Use for env vars with well-
 === "Python"
 
     ```python
-    from apcore import Config
+    from apcore_kit.config import Config
 
     Config.register_namespace("myapp")  # env_prefix auto-derived as "MYAPP"
 
@@ -214,7 +214,7 @@ Namespace env_map maps into the specified namespace. Use for env vars with well-
 === "TypeScript"
 
     ```typescript
-    import { Config } from 'apcore-js/config';
+    import { Config } from 'apcore-kit/config';
 
     Config.registerNamespace({ name: 'myapp' });  // envPrefix auto-derived as "MYAPP"
 
@@ -261,7 +261,7 @@ The same bare env var name cannot appear in more than one env_map (global or nam
 === "Python"
 
     ```python
-    from apcore import Config
+    from apcore_kit.config import Config
 
     Config.env_map({"PORT": "port"})
     Config.register_namespace("myapp", env_map={"PORT": "server_port"})
@@ -271,7 +271,7 @@ The same bare env var name cannot appear in more than one env_map (global or nam
 === "TypeScript"
 
     ```typescript
-    import { Config } from 'apcore-js/config';
+    import { Config } from 'apcore-kit/config';
 
     Config.envMap({ PORT: 'port' });
     Config.registerNamespace({
@@ -312,7 +312,7 @@ Matches the env var suffix against the `defaults` tree structure. Flat keys matc
 === "Python"
 
     ```python
-    from apcore import Config
+    from apcore_kit.config import Config
 
     Config.register_namespace(
         "myapp",
@@ -327,7 +327,7 @@ Matches the env var suffix against the `defaults` tree structure. Flat keys matc
 === "TypeScript"
 
     ```typescript
-    import { Config } from 'apcore-js/config';
+    import { Config } from 'apcore-kit/config';
 
     Config.registerNamespace({
       name: 'myapp',
@@ -419,7 +419,7 @@ env_map / env_prefix overrides  >  YAML file  >  namespace defaults
 
     ```python
     from dataclasses import dataclass
-    from apcore import Config
+    from apcore_kit.config import Config
 
     config = Config.load("apcore.yaml")
 
@@ -444,7 +444,7 @@ env_map / env_prefix overrides  >  YAML file  >  namespace defaults
 === "TypeScript"
 
     ```typescript
-    import { Config } from 'apcore-js/config';
+    import { Config } from 'apcore-kit/config';
 
     const config = Config.load('apcore.yaml');
 
@@ -487,7 +487,7 @@ Attach data from a file or in-memory dict to a namespace. Mounted data is merged
 === "Python"
 
     ```python
-    from apcore import Config
+    from apcore_kit.config import Config
 
     config = Config.load("apcore.yaml")
     config.mount("my-plugin", from_dict={"timeout": 10000})    # dict source
@@ -497,7 +497,7 @@ Attach data from a file or in-memory dict to a namespace. Mounted data is merged
 === "TypeScript"
 
     ```typescript
-    import { Config } from 'apcore-js/config';
+    import { Config } from 'apcore-kit/config';
 
     const config = Config.load('apcore.yaml');
     config.mount('my-plugin', { fromDict: { timeout: 10000 } });
@@ -536,7 +536,7 @@ Re-read the source YAML, re-detect mode, re-apply namespace defaults, env overri
 === "Python"
 
     ```python
-    from apcore import Config
+    from apcore_kit.config import Config
 
     config = Config.load("apcore.yaml")
     config.reload()
@@ -545,7 +545,7 @@ Re-read the source YAML, re-detect mode, re-apply namespace defaults, env overri
 === "TypeScript"
 
     ```typescript
-    import { Config } from 'apcore-js/config';
+    import { Config } from 'apcore-kit/config';
 
     const config = Config.load('apcore.yaml');
     config.reload();
@@ -594,7 +594,7 @@ The discovery entry point differs by SDK: Python exposes the search as the modul
 
     ```python
     import os
-    from apcore import Config
+    from apcore_kit.config import Config
 
     Config.load("my-custom-config.yaml")              # explicit path
     os.environ["APCORE_CONFIG_FILE"] = "custom.yaml"  # via env var
@@ -605,7 +605,7 @@ The discovery entry point differs by SDK: Python exposes the search as the modul
 
     ```typescript
     import process from 'node:process';
-    import { Config } from 'apcore-js/config';
+    import { Config } from 'apcore-kit/config';
 
     Config.load('my-custom-config.yaml');               // explicit path
     process.env.APCORE_CONFIG_FILE = 'custom.yaml';     // via env var
@@ -687,7 +687,7 @@ _config:
 | `false` | `true` | `billing: {db: ...}` | Stored and readable through `get()`, not validated; one warning per load names every such namespace |
 | `false` | `false` | `billing: {db: ...}` | Dropped: not stored, `get("billing.db")` returns the default |
 
-- `strict: true` also rejects any key inside a framework section that `schemas/apcore-config.schema.json` does not declare, in both modes.
+- `strict: true` also rejects any key inside a framework section that `https://github.com/apstack/apcore-kit/blob/main/schemas/apcore-config.schema.json` does not declare, in both modes.
 - `allow_unknown` applies to namespace mode only. In legacy mode the file root is the `apcore` section, so an unknown top-level key is a framework key and is never dropped.
 - A file with no `_config` block gets the defaults (`strict: false`, `allow_unknown: true`) (D-69).
 
@@ -711,7 +711,7 @@ pipeline:
 
 ## Deprecated and inert keys
 
-Every key in `schemas/apcore-config.schema.json` is accepted, but 16 of them are read by no SDK: setting them has no effect. The authoritative record is `conformance/config_key_consumers.json`. The keys in the first group emit a deprecation warning, once per configuration load, when a loaded document declares them (§9.2.4); all keep parsing and validating until v2.0.
+Every key in `https://github.com/apstack/apcore-kit/blob/main/schemas/apcore-config.schema.json` is accepted, but 16 of them are read by no SDK: setting them has no effect. The authoritative record is `conformance/config_key_consumers.json`. The keys in the first group emit a deprecation warning, once per configuration load, when a loaded document declares them (§9.2.4); all keep parsing and validating until v2.0.
 
 | Key | Status | Use instead |
 |---|---|---|
@@ -821,7 +821,7 @@ An SDK **MUST NOT** return a boolean or a "list of problems" in place of raising
 === "Python"
 
     ```python
-    from apcore import Config
+    from apcore_kit.config import Config
 
     namespaces = Config.registered_namespaces()
     # [{"name": "observability", "env_prefix": "APCORE_OBSERVABILITY", "has_schema": False}, ...]
@@ -830,7 +830,7 @@ An SDK **MUST NOT** return a boolean or a "list of problems" in place of raising
 === "TypeScript"
 
     ```typescript
-    import { Config } from 'apcore-js/config';
+    import { Config } from 'apcore-kit/config';
 
     const namespaces = Config.registeredNamespaces();
     // [{ name: 'observability', envPrefix: 'APCORE_OBSERVABILITY', hasSchema: false }, ...]
@@ -852,7 +852,7 @@ An SDK **MUST NOT** return a boolean or a "list of problems" in place of raising
 === "Python"
 
     ```python
-    from apcore import Config
+    from apcore_kit.config import Config
 
     Config.register_namespace("myapp")
     cfg = Config.load("apcore.yaml")
@@ -862,7 +862,7 @@ An SDK **MUST NOT** return a boolean or a "list of problems" in place of raising
 === "TypeScript"
 
     ```typescript
-    import { Config } from 'apcore-js/config';
+    import { Config } from 'apcore-kit/config';
 
     Config.registerNamespace({ name: 'myapp' });
     const cfg = Config.load('apcore.yaml');
@@ -894,7 +894,7 @@ An SDK **MUST NOT** return a boolean or a "list of problems" in place of raising
 === "Python"
 
     ```python
-    from apcore import Config
+    from apcore_kit.config import Config
 
     Config.env_map({"PORT": "port"})
     Config.register_namespace("myapp", env_map={"REDIS_URL": "cache_url"})
@@ -908,7 +908,7 @@ An SDK **MUST NOT** return a boolean or a "list of problems" in place of raising
 === "TypeScript"
 
     ```typescript
-    import { Config } from 'apcore-js/config';
+    import { Config } from 'apcore-kit/config';
 
     Config.envMap({ PORT: 'port' });
     Config.registerNamespace({
@@ -952,7 +952,7 @@ An SDK **MUST NOT** return a boolean or a "list of problems" in place of raising
 === "Python"
 
     ```python
-    from apcore import Config
+    from apcore_kit.config import Config
 
     Config.env_map({"PORT": "port", "DATABASE_URL": "db_url"})
     Config.register_namespace(
@@ -979,7 +979,7 @@ An SDK **MUST NOT** return a boolean or a "list of problems" in place of raising
 === "TypeScript"
 
     ```typescript
-    import { Config } from 'apcore-js/config';
+    import { Config } from 'apcore-kit/config';
 
     Config.envMap({ PORT: 'port', DATABASE_URL: 'db_url' });
     Config.registerNamespace({

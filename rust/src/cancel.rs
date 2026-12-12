@@ -8,16 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 
-use crate::observability::span::Span;
-
 static NEXT_EXECUTION: AtomicU64 = AtomicU64::new(1);
-
-#[derive(Debug, Clone)]
-pub(crate) struct SpanLink {
-    pub trace_id: String,
-    pub span_id: String,
-    pub sampled: bool,
-}
 
 #[derive(Debug, Default)]
 struct ExecutionState {
@@ -27,7 +18,6 @@ struct ExecutionState {
     retirement_requested: AtomicBool,
     timeout_error: OnceLock<Box<ModuleError>>,
     middleware_timings: Mutex<HashMap<usize, std::time::Instant>>,
-    tracing_spans: parking_lot::Mutex<Vec<(usize, Span, bool)>>,
     abort_requested: AtomicBool,
 }
 
@@ -213,7 +203,24 @@ pub struct CancelToken {
     reason: Arc<Mutex<Option<CancelReason>>>,
     parent: Option<Arc<CancelToken>>,
     executions: Arc<ExecutionState>,
-    parent_span: Option<SpanLink>,
+}
+
+/// Non-owning identity of an invocation's cancellation scope.
+#[derive(Debug)]
+pub struct InvocationScope(std::sync::Weak<AtomicBool>);
+
+impl InvocationScope {
+    /// Whether this scope still has an owner.
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+
+    /// Whether this token belongs to the same invocation.
+    #[must_use]
+    pub fn matches(&self, token: &CancelToken) -> bool {
+        self.0.ptr_eq(&Arc::downgrade(&token.cancelled))
+    }
 }
 
 impl CancelToken {
@@ -225,12 +232,13 @@ impl CancelToken {
             reason: Arc::new(Mutex::new(None)),
             parent: None,
             executions: Arc::new(ExecutionState::default()),
-            parent_span: None,
         }
     }
 
-    pub(crate) fn invocation_scope(&self) -> std::sync::Weak<AtomicBool> {
-        Arc::downgrade(&self.cancelled)
+    /// Observe the identity and lifetime of this invocation without retaining it.
+    #[must_use]
+    pub fn invocation_scope(&self) -> InvocationScope {
+        InvocationScope(Arc::downgrade(&self.cancelled))
     }
 
     pub(crate) fn start_middleware_timing(&self, middleware: usize) {
@@ -249,57 +257,6 @@ impl CancelToken {
             .remove(&middleware)
     }
 
-    fn active_span_link(&self, trace_id: Option<&str>) -> Option<SpanLink> {
-        let spans = self.executions.tracing_spans.lock();
-        let (_, span, sampled) = spans
-            .iter()
-            .rev()
-            .find(|(_, span, _)| trace_id.is_none_or(|id| id == span.trace_id))?;
-        Some(SpanLink {
-            trace_id: span.trace_id.clone(),
-            span_id: span.span_id.clone(),
-            sampled: *sampled,
-        })
-    }
-
-    pub(crate) fn span_link(&self, trace_id: &str) -> Option<SpanLink> {
-        self.active_span_link(Some(trace_id)).or_else(|| {
-            self.parent_span
-                .as_ref()
-                .filter(|span| span.trace_id == trace_id)
-                .cloned()
-        })
-    }
-
-    pub(crate) fn begin_span(&self, middleware: usize, span: Span, sampled: bool) {
-        self.executions
-            .tracing_spans
-            .lock()
-            .push((middleware, span, sampled));
-    }
-
-    pub(crate) fn take_span(&self, middleware: usize) -> Option<(Span, bool)> {
-        let mut spans = self.executions.tracing_spans.lock();
-        let index = spans.iter().rposition(|(id, _, _)| *id == middleware)?;
-        let (_, span, sampled) = spans.remove(index);
-        Some((span, sampled))
-    }
-
-    pub(crate) fn with_active_span(&self, trace_id: &str, apply: impl FnOnce(&mut Span)) -> bool {
-        for scope in std::iter::successors(Some(self), |scope| scope.parent.as_deref()) {
-            let mut spans = scope.executions.tracing_spans.lock();
-            if let Some((_, span, _)) = spans
-                .iter_mut()
-                .rev()
-                .find(|(_, span, _)| span.trace_id == trace_id)
-            {
-                apply(span);
-                return true;
-            }
-        }
-        false
-    }
-
     /// Derive an independently cancellable token that observes its parent.
     #[must_use]
     pub fn child(&self) -> Self {
@@ -308,9 +265,6 @@ impl CancelToken {
             reason: Arc::new(Mutex::new(None)),
             parent: Some(Arc::new(self.clone())),
             executions: Arc::new(ExecutionState::default()),
-            parent_span: self
-                .active_span_link(None)
-                .or_else(|| self.parent_span.clone()),
         }
     }
 
@@ -520,9 +474,9 @@ impl CancelToken {
         }
     }
 
-    /// Background task cancellation may interrupt only its own invocation tree.
-    /// The public cancel() and executor deadlines remain cooperative.
-    pub(crate) async fn abort_owned_executions(&self) {
+    /// Abort and drain tracked executions owned by this token and its descendants.
+    /// Hosts should signal cancellation before aborting an owned background task.
+    pub async fn abort_owned_executions(&self) {
         self.executions
             .abort_requested
             .store(true, Ordering::Release);

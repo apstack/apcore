@@ -31,6 +31,7 @@ jobs:
       commit: ${{ steps.plan.outputs.commit }}
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
+      dist_tag: ${{ steps.plan.outputs.dist_tag }}
       skip: ${{ steps.plan.outputs.skip }}
     steps:
       - uses: actions/checkout@v6
@@ -83,6 +84,7 @@ jobs:
         env:
           RELEASE_COMMIT: ${{ needs.plan.outputs.commit }}
           RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          NPM_DIST_TAG: ${{ needs.plan.outputs.dist_tag }}
           EXPECTED_INTEGRITY: ${{ needs.build.outputs.integrity }}
           TARBALL: ${{ runner.temp }}/npm-dist/apcore-js-${{ needs.plan.outputs.version }}.tgz
         run: |
@@ -94,7 +96,7 @@ jobs:
             if [[ "$RELEASE_COMMIT" != "$GITHUB_SHA" ]]; then
               export NPM_CONFIG_PROVENANCE=false
             fi
-            npm publish "$TARBALL" --access public --tag latest --ignore-scripts
+            npm publish "$TARBALL" --access public --tag "$NPM_DIST_TAG" --ignore-scripts
           fi
 
   verify:
@@ -167,5 +169,9 @@ jobs:
             fi
             exit 0
           fi
-          gh release create "$RELEASE_TAG" --verify-tag \
+          release_flags=()
+          if [[ "$RELEASE_VERSION" == *-rc.* ]]; then
+            release_flags+=(--prerelease --latest=false)
+          fi
+          gh release create "$RELEASE_TAG" --verify-tag "${release_flags[@]}" \
             --title "apcore-js (TypeScript) v$RELEASE_VERSION" --generate-notes

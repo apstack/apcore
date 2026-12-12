@@ -1,11 +1,10 @@
-"""Tests for registry types: ModuleDescriptor, DiscoveredModule, DependencyInfo."""
+"""Tests for registry types: ModuleDescriptor, DependencyInfo."""
 
 from __future__ import annotations
 
-from pathlib import Path
 
 from apcore.module import ModuleAnnotations, ModuleExample
-from apcore.registry.types import DependencyInfo, DiscoveredModule, ModuleDescriptor
+from apcore.registry.types import DependencyInfo, ModuleDescriptor
 
 
 # === ModuleDescriptor tests ===
@@ -131,32 +130,7 @@ class TestModuleDescriptor:
         assert desc2.tags == []
 
 
-# === DiscoveredModule tests ===
 
-
-class TestDiscoveredModule:
-    def test_stores_file_path_and_canonical_id(self) -> None:
-        """DiscoveredModule stores file_path as Path and canonical_id as str."""
-        dm = DiscoveredModule(file_path=Path("/some/path.py"), canonical_id="some.path")
-        assert dm.file_path == Path("/some/path.py")
-        assert dm.canonical_id == "some.path"
-
-    def test_defaults_meta_path_and_namespace(self) -> None:
-        """Optional fields default to None."""
-        dm = DiscoveredModule(file_path=Path("/some/path.py"), canonical_id="some.path")
-        assert dm.meta_path is None
-        assert dm.namespace is None
-
-    def test_with_meta_path_and_namespace(self) -> None:
-        """DiscoveredModule stores meta_path and namespace when set."""
-        dm = DiscoveredModule(
-            file_path=Path("/some/path.py"),
-            canonical_id="some.path",
-            meta_path=Path("/some/path_meta.yaml"),
-            namespace="mynamespace",
-        )
-        assert dm.meta_path == Path("/some/path_meta.yaml")
-        assert dm.namespace == "mynamespace"
 
 
 # === DependencyInfo tests ===

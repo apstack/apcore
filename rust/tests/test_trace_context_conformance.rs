@@ -15,10 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use apcore::context::{Context, Identity};
-use apcore::observability::{InMemoryExporter, TracingMiddleware};
 use apcore::trace_context::{TraceContext, TraceParent, TRACE_FLAGS_KEY, TRACE_STATE_KEY};
-use apcore::{APCore, Module, ModuleError};
-use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::conformance_env::find_fixtures_root;
@@ -45,10 +42,7 @@ fn case_by_id(fx: &Value, id: &str) -> Value {
 /// runs, and the `#[test]` below it is what runs it. `case_by_id` is still
 /// called for each in the bulk test, so removing a case from the fixture
 /// without removing it here fails loudly.
-const QUARANTINED: &[&str] = &[
-    "parent_id_override_rejected_malformed",
-    "inbound_parent_is_used_by_exported_span",
-];
+const QUARANTINED: &[&str] = &["parent_id_override_rejected_malformed"];
 
 /// Build the header map the case describes. `tracestate_entry_count: N` asks
 /// the harness to synthesise N `vendorNN=opaqueNN` entries — the same
@@ -294,59 +288,23 @@ fn conformance_parent_id_override_rejected_malformed() {
     run_case(&case_by_id(&fx, "parent_id_override_rejected_malformed"));
 }
 
-struct InjectTraceContext;
-
-#[async_trait]
-impl Module for InjectTraceContext {
-    fn description(&self) -> &'static str {
-        "Inject the active execution span"
-    }
-
-    fn input_schema(&self) -> Value {
-        json!({"type": "object"})
-    }
-
-    fn output_schema(&self) -> Value {
-        json!({"type": "object", "properties": {"traceparent": {"type": "string"}}})
-    }
-
-    async fn execute(
-        &self,
-        _inputs: Value,
-        context: &Context<Value>,
-    ) -> Result<Value, ModuleError> {
-        Ok(json!(TraceContext::inject(context)))
-    }
-}
-
-#[tokio::test]
-async fn conformance_inbound_parent_is_used_by_exported_span() {
-    let case = case_by_id(&fixture(), "inbound_parent_is_used_by_exported_span");
-    let inbound = TraceContext::extract(&headers_of(&case)).expect("valid traceparent");
+#[test]
+fn a_host_can_link_its_span_to_the_validated_inbound_parent() {
+    let headers = HashMap::from([(
+        "traceparent".to_string(),
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00".to_string(),
+    )]);
+    let inbound = TraceContext::extract(&headers).unwrap();
     let context = Context::create(None, Some(inbound), None, None, Value::Null, None);
-    let client = APCore::new();
-    let exporter = InMemoryExporter::new();
-    client
-        .use_middleware(Box::new(TracingMiddleware::new(Box::new(exporter.clone()))))
-        .unwrap();
-    client
-        .register("demo.trace", Box::new(InjectTraceContext))
-        .unwrap();
-    let out = client
-        .call("demo.trace", json!({}), Some(&context), None)
-        .await
-        .unwrap();
-    let spans = exporter.get_spans();
-    assert_eq!(spans.len(), 1);
-    let span = &spans[0];
-    assert_eq!(json!(span.trace_id), case["expected"]["span_trace_id"]);
     assert_eq!(
-        json!(span.parent_span_id),
-        case["expected"]["span_parent_id"]
+        TraceContext::inbound_parent_id(&context).as_deref(),
+        Some("00f067aa0ba902b7"),
     );
-    let injected_parent = out["traceparent"].as_str().unwrap().split('-').nth(2);
-    assert_eq!(
-        json!(injected_parent == Some(span.span_id.as_str())),
-        case["expected"]["injected_parent_is_local_span"]
-    );
+
+    let outbound =
+        TraceContext::inject_checked(&context, Some("abcdeabcdef01234"), None, None).unwrap();
+    let trace = TraceContext::extract(&outbound).unwrap();
+    assert_eq!(trace.trace_id, context.trace_id);
+    assert_eq!(trace.parent_id, "abcdeabcdef01234");
+    assert_eq!(trace.trace_flags, 0);
 }

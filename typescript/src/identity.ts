@@ -97,24 +97,24 @@ function isNonemptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
 }
 
-/** @internal Check a case-sensitive scope literal at all authority entry points. */
+/** Check a case-sensitive scope literal at all authority entry points. */
 export function isScopeLiteral(value: unknown): value is string {
   return isNonemptyString(value) && !/\p{White_Space}/u.test(value);
 }
 
-/** @internal Reject identities that were not constructed by the native SDK. */
+/** Check whether the native SDK constructed this identity. */
 export function isTrustedIdentity(identity: Identity | null | undefined): identity is Identity {
   return identity != null && trustedIdentities.has(identity);
 }
 
-/** @internal Follow the validated active links without getter overrides. */
+/** Follow the validated active links without getter overrides. */
 export function rootSubjectOf(identity: Identity): Identity {
   let subject = identity;
   while (subject.onBehalfOf !== undefined) subject = subject.onBehalfOf;
   return subject;
 }
 
-/** @internal Count the validated active links without getter overrides. */
+/** Count the validated active links without getter overrides. */
 export function delegationDepthOf(identity: Identity): number {
   let depth = 0;
   for (let ancestor = identity.onBehalfOf; ancestor !== undefined; ancestor = ancestor.onBehalfOf) depth++;
@@ -154,7 +154,7 @@ export function createIdentity(
   return new Identity(id, type, roles, attrs, options);
 }
 
-/** @internal Whether the caller opted into the scoped grant requirement. */
+/** Whether the caller opted into the scoped grant requirement. */
 export function hasScopeCeiling(identity: Identity | null | undefined): boolean {
   return identity?.scopes !== undefined;
 }

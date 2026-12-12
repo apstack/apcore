@@ -2,7 +2,7 @@
 //!
 //! JSON Schema 2019-09+ makes `$ref` siblings independent assertions, and
 //! PROTOCOL_SPEC §4.11 step 1b already requires them preserved on the
-//! self-reference path. `RefResolver::resolve_inner` read only `map["$ref"]`
+//! self-reference path. `InMemoryRefResolver::resolve_inner` read only `map["$ref"]`
 //! and returned the resolved target, so every other key of the node — its
 //! `description`, its `default`, its `x-sensitive` marker — was dropped.
 //! apcore-python (`ref_resolver.py`, `result.update(sibling_keys)`) and
@@ -19,13 +19,13 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use apcore::config::Config;
+use apcore::executor::ExecutorSettings;
 use apcore::context::Context;
 use apcore::errors::ModuleError;
 use apcore::executor::{Executor, REDACTED_VALUE};
 use apcore::module::Module;
 use apcore::registry::registry::Registry;
-use apcore::schema::ref_resolver::RefResolver;
+use apcore::schema::InMemoryRefResolver;
 
 /// The shape the defect was found on: a `$ref` carrying an `x-sensitive`
 /// marker and a `description` of its own.
@@ -55,7 +55,7 @@ fn schema_with_ref_siblings() -> Value {
 
 #[test]
 fn ref_sibling_keys_survive_resolution() {
-    let resolved = RefResolver::new()
+    let resolved = InMemoryRefResolver::default()
         .resolve(&schema_with_ref_siblings())
         .expect("resolve");
 
@@ -107,9 +107,9 @@ fn ref_sibling_values_are_themselves_resolved() {
         }
     });
 
-    let resolved = RefResolver::new().resolve(&schema).expect("resolve");
+    let resolved = InMemoryRefResolver::default().resolve(&schema).expect("resolve");
     assert_eq!(
-        resolved.pointer("/properties/owner/additionalProperties"),
+        resolved.pointer("/properties/owner/allOf/1/additionalProperties"),
         Some(&json!({"type": "string", "maxLength": 8})),
         "a `$ref` inside a sibling key MUST be resolved too"
     );
@@ -149,7 +149,7 @@ impl Module for CapturingModule {
 /// beside a `$ref` in the authored schema.
 #[tokio::test]
 async fn x_sensitive_beside_a_ref_is_redacted_at_the_capture_point() {
-    let resolved_schema = RefResolver::new()
+    let resolved_schema = InMemoryRefResolver::default()
         .resolve(&schema_with_ref_siblings())
         .expect("resolve");
 
@@ -165,7 +165,7 @@ async fn x_sensitive_beside_a_ref_is_redacted_at_the_capture_point() {
         )
         .expect("register module");
 
-    let executor = Executor::new(Arc::clone(&registry), Arc::new(Config::default()));
+    let executor = Executor::with_settings(Arc::clone(&registry), ExecutorSettings::default());
     let inputs = json!({
         "owner": {"id": "u-1", "email": "alice@example.com"},
         "note": "hello",

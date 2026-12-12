@@ -12,7 +12,7 @@
  */
 
 import type { TSchema } from '@sinclair/typebox';
-import { jsonSchemaToTypeBox } from './loader.js';
+import { jsonSchemaToTypeBox } from './loader-pure.js';
 
 // ---------------------------------------------------------------------------
 // Adapter interface

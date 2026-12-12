@@ -10,14 +10,14 @@ import { join } from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { CancelToken, ExecutionCancelledError } from '../src/cancel.js';
-import { APCore } from '../src/full.js';
-import { Config } from '../src/config.js';
+import { APCore } from './fixtures/node-host.js';
+import { TestConfig as Config } from './fixtures/settings-input.js';
 import { Context } from '../src/context.js';
 import { ModuleError, ModuleExecuteError } from '../src/errors.js';
 import { Executor } from '../src/executor.js';
 import { FunctionModule } from '../src/decorator.js';
 import { Registry } from '../src/registry/registry.js';
-import type { ApCoreEvent } from '../src/events/emitter.js';
+import type { ObservationEvent } from '../src/observer.js';
 import { Middleware } from '../src/middleware/base.js';
 import { findFixturesRoot } from './spec-repo.js';
 
@@ -92,9 +92,7 @@ describe('stream Phase-3 post-validation failure emits event (A-D-006)', () => {
   });
 
   it.each(fixture.test_cases)('$id', async ({ input, expected }) => {
-    const client = new APCore({
-      config: new Config({ sys_modules: { enabled: true, events: { enabled: true } } }),
-    });
+    const client = new APCore();
     const moduleId = 'test.stream';
     await client.register(moduleId, {
       inputSchema: Type.Object({}),
@@ -113,7 +111,9 @@ describe('stream Phase-3 post-validation failure emits event (A-D-006)', () => {
     }
     client.use(new FailingAfter());
     const events = vi.fn();
-    client.on('apcore.stream.post_validation_failed', events);
+    client.executor.addObserver(event => {
+      if (event.eventType === 'executor.stream_post_validation_failed') events(event);
+    });
 
     const chunks: Chunk[] = [];
     let errorCode: string | null = null;
@@ -123,17 +123,14 @@ describe('stream Phase-3 post-validation failure emits event (A-D-006)', () => {
       if (!(error instanceof ModuleError)) throw error;
       errorCode = error.code;
     }
-    await client.events?.flush();
     expect(chunks).toEqual(expected.chunks);
     expect(errorCode).toBe(expected.error_code);
     expect(onError).toHaveBeenCalledTimes(expected.on_error_calls);
     expect(events).toHaveBeenCalledTimes(expected.post_failure_events);
   });
 
-  it('delivers apcore.stream.post_validation_failed through APCore.on()', async () => {
-    const client = new APCore({
-      config: new Config({ sys_modules: { enabled: true, events: { enabled: true } } }),
-    });
+  it('reports output validation failure through the Executor observer', async () => {
+    const client = new APCore();
     // Output schema requires an integer `count`, but the stream yields a string,
     // so post-stream output validation (Phase 3) fails after chunks are sent.
     const mod = new FunctionModule({
@@ -148,18 +145,19 @@ describe('stream Phase-3 post-validation failure emits event (A-D-006)', () => {
     };
     await client.register('bad.stream', mod);
 
-    const events: ApCoreEvent[] = [];
-    client.on('apcore.stream.post_validation_failed', (event) => { events.push(event); });
+    const events: ObservationEvent[] = [];
+    client.executor.addObserver(event => {
+      if (event.eventType === 'executor.stream_post_validation_failed') events.push(event);
+    });
 
     // Chunks are delivered; Phase-3 failure is swallowed (no throw).
     const chunks = await drain(client.stream('bad.stream', {}));
     expect(chunks).toEqual([{ count: 'not-an-int' }]);
 
-    await client.events?.flush();
     expect(events).toMatchObject([{
-      eventType: 'apcore.stream.post_validation_failed',
+      eventType: 'executor.stream_post_validation_failed',
       moduleId: 'bad.stream',
-      severity: 'error',
+      payload: { error_type: 'SchemaValidationError' },
     }]);
   });
 

@@ -19,7 +19,7 @@
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
 
-import { RedactionConfig } from '../src/observability/context-logger.js';
+import { RedactionConfig } from '../src/utils/redaction-rules.js';
 
 const BAD = '[invalid';
 

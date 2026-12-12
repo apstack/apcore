@@ -342,7 +342,7 @@ rules:
         executor.set_policy(Some(policy));
         executor.set_approval_handler(Box::new(AutoApproveHandler));
 
-        let _client = APCore::with_options(None, Some(executor), None, None);
+        let _client = APCore::with_executor(executor);
         Ok(())
     }
     ```
@@ -485,7 +485,7 @@ The emitter is the one given to the Executor: `Executor(registry, event_emitter=
         // needs `&mut` — configure the Executor first, then hand it to APCore.
         let mut executor = Executor::new(Registry::default(), Config::default());
         executor.set_approval_handler(Box::new(SlackApprovalHandler));
-        let _client = APCore::with_options(None, Some(executor), None, None);
+        let _client = APCore::with_executor(executor);
     }
     ```
 

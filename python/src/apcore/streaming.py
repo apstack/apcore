@@ -89,9 +89,23 @@ class _StreamObservation:
         self.post_started = False
         self._captured = False
         self.audit_metadata: dict[str, Any] = {}
+        self._governed_steps: dict[str, StreamStepOutcome] = {}
+        self.deferred_cleanup: asyncio.Task[None] | None = None
 
     def record_audit_metadata(self, metadata: dict[str, Any]) -> None:
         self.audit_metadata = dict(metadata)
+
+    def record_governed_output(self, output: dict[str, Any], *, valid: bool) -> None:
+        if self.captures_completion:
+            self.output = deepcopy(output)
+        self._governed_steps["output_validation"] = (
+            StreamStepOutcome("passed") if valid else StreamStepOutcome("failed", disposition="unhandled")
+        )
+
+    def record_governed_observers(self, *, failed: bool) -> None:
+        self._governed_steps["middleware_after"] = (
+            StreamStepOutcome("failed", disposition="ignored") if failed else StreamStepOutcome("passed")
+        )
 
     def start_post_processing(self) -> None:
         self.post_started = True
@@ -139,6 +153,8 @@ class _StreamObservation:
             self.record_execution_error(error)
 
     def outcome(self, name: str) -> StreamStepOutcome:
+        if name in self._governed_steps:
+            return self._governed_steps[name]
         if name not in self.steps:
             return StreamStepOutcome("skipped", reason="not_configured")
         ctx = self.context
@@ -233,6 +249,7 @@ class StreamExecution:
         """Close even before the first pull; in governed mode wait for outcome audit settlement first."""
         if self._await_cleanup_on_close and self._producer is not None:
             self._closing = True
+            self._observation.cancel()
             self._producer.cancel()
             await asyncio.gather(self._producer, return_exceptions=True)
             self._finish(closed=True)
@@ -243,6 +260,8 @@ class StreamExecution:
     async def _wait_for_cleanup(self) -> None:
         if self._producer is not None:
             await asyncio.gather(self._producer, return_exceptions=True)
+        if self._observation.deferred_cleanup is not None:
+            await asyncio.shield(self._observation.deferred_cleanup)
         if self._close_error is not None:
             raise self._close_error
 

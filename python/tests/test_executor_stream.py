@@ -9,12 +9,13 @@ from typing import Any, AsyncIterator
 import pytest
 from pydantic import BaseModel, Field
 
-from apcore.client import APCore
+from apcore.audit import InMemoryAuditSink
+from apcore.authorizer import AllowAllAuthorizer
+from apcore.client import APCore, APCoreOptions
 from apcore.cancel import CancelToken, ExecutionCancelledError
-from apcore.config import Config
 from apcore.context import Context
 from apcore.errors import InvalidInputError, ModuleError, ModuleExecuteError, ModuleNotFoundError, ModuleTimeoutError
-from apcore.events.emitter import ApCoreEvent
+from apcore.observer import ObservationEvent
 from apcore.executor import Executor
 from apcore.middleware import Middleware
 from apcore.module import ModuleAnnotations
@@ -133,7 +134,9 @@ class TestExecutorStream:
                 finally:
                     closed.set()
 
-        client = APCore()
+        client = APCore(options=APCoreOptions(
+            authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(),
+        ))
         client.register("test.cleanup", CleanupModule())
         output = client.stream("test.cleanup", {"count": 2})
         assert await anext(output) == {"value": 1}
@@ -338,51 +341,44 @@ class TestStreamPostValidationFailure:
                 nonlocal on_error_calls
                 on_error_calls += 1
 
-        config = Config({"sys_modules": {"enabled": True, "events": {"enabled": True}}})
-        client = APCore(config=config)
-        client.register("test.stream", FixtureModule())
-        client.use(FailingAfter())
-        events: list[ApCoreEvent] = []
-        client.on("apcore.stream.post_validation_failed", events.append)
+        registry = Registry()
+        registry.register("test.stream", FixtureModule())
+        executor = Executor(registry, middlewares=[FailingAfter()])
+        events: list[ObservationEvent] = []
+        executor.add_observer(events.append)
         chunks = []
         error_code = None
         try:
-            async for chunk in client.stream("test.stream", {"count": len(inputs["chunks"])}):
+            async for chunk in executor.stream("test.stream", {"count": len(inputs["chunks"])}):
                 chunks.append(chunk)
         except ModuleError as error:
             error_code = error.code
 
-        assert client.events is not None
-        client.events.flush()
         assert chunks == expected["chunks"]
         assert error_code == expected["error_code"]
         assert on_error_calls == expected["on_error_calls"]
-        assert len(events) == expected["post_failure_events"]
+        assert sum(event.event_type == "executor.stream_post_validation_failed" for event in events) == expected["post_failure_events"]
 
     @pytest.mark.asyncio
-    async def test_post_stream_failure_emits_event(self, caplog: pytest.LogCaptureFixture) -> None:
-        config = Config({"sys_modules": {"enabled": True, "events": {"enabled": True}}})
-        client = APCore(config=config)
+    async def test_post_stream_invalid_output_is_audited(self, caplog: pytest.LogCaptureFixture) -> None:
+        audit = InMemoryAuditSink()
+        client = APCore(options=APCoreOptions(authorizer=AllowAllAuthorizer(), audit_sink=audit))
         client.register("failstream", SchemaFailStreamingModule())
-        received: list[ApCoreEvent] = []
-        client.on("apcore.stream.post_validation_failed", received.append)
+        execution = client.stream_with_completion("failstream", {})
 
         chunks: list[dict[str, Any]] = []
-        async for chunk in client.stream("failstream", {}):
-            chunks.append(chunk)
-
-        assert len(chunks) == 2  # All chunks still yielded
-
-        assert client.events is not None
-        client.events.flush()
-        assert len(received) == 1
-        event = received[0]
-        assert event.event_type == "apcore.stream.post_validation_failed"
-        assert event.module_id == "failstream"
-        assert event.severity == "error"
-        assert "error_type" in event.data
+        with pytest.raises(ModuleError) as failure:
+            async for chunk in execution.chunks:
+                chunks.append(chunk)
+        assert failure.value.code == "SCHEMA_VALIDATION_ERROR"
+        assert len(chunks) == 2
+        intent, outcome = audit.records
+        assert intent.attempt_id == outcome.attempt_id
+        assert outcome.phase == "outcome"
+        assert outcome.error_code == "SCHEMA_VALIDATION_ERROR"
+        assert outcome.redacted_output is None
         assert "not-an-int-b" not in caplog.text
-        assert "not-an-int-b" not in event.data["message"]
+        assert "not-an-int-b" not in repr(outcome)
 
 
 class BadChunkStreamingModule:

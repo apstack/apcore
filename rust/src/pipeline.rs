@@ -10,13 +10,17 @@ use crate::acl_provider::AclProvider;
 use crate::approval::ApprovalHandler;
 use crate::context::Context;
 use crate::errors::{ErrorCode, ModuleError};
-use crate::events::emitter::EventEmitter;
+use crate::observer::ObserverRegistry;
 use crate::middleware::manager::MiddlewareManager;
 use crate::module::Module;
 use crate::policy::ExecutionPolicy;
 use crate::registry::registry::Registry;
 use crate::utils::helpers::match_pattern;
 use crate::utils::redaction::RedactionConfig;
+
+mod options;
+pub use options::StepOverrides;
+pub(crate) use options::{builtin_budget_steps_apply, builtin_context_creation_applies, wrap_step};
 
 /// Predicate evaluated by [`PipelineEngine`] after each step completes.
 /// Returning `true` halts the pipeline; subsequent steps are not executed.
@@ -181,9 +185,9 @@ pub trait Step: Send + Sync + std::any::Any {
         None
     }
 
-    /// Report toggled availability from the built-in module lookup, if present.
+    /// Report whether the built-in module lookup is present and matches this module.
     #[doc(hidden)]
-    fn builtin_module_is_enabled(&self, _module_id: &str) -> Option<bool> {
+    fn builtin_module_lookup_applies(&self, _module_id: &str) -> Option<bool> {
         None
     }
 
@@ -307,7 +311,7 @@ pub struct PipelineContext {
     /// `context.redacted_inputs`: that field's contract is safe *logging*, and
     /// it is a raw copy of the arguments when the module declares no input
     /// schema (§6.1.8 rule 3).
-    pub governance_projection: Option<crate::acl::GovernanceProjection>,
+    pub governance_projection: Option<crate::acl_provider::GovernanceProjection>,
     /// Whether the Step-4 ACL decision required this call to be put to a human
     /// (PROTOCOL_SPEC §6.1.6).
     ///
@@ -317,8 +321,8 @@ pub struct PipelineContext {
     /// `false` when no ACL is configured or the `acl_check` step was removed
     /// from the strategy — absence of the gate is not a requirement.
     pub acl_approval_required: bool,
-    pub(crate) acl_decision: Option<crate::acl::AccessDecision>,
-    initial_scope: Option<ScopeInvocation>,
+    pub(crate) acl_decision: Option<crate::acl_provider::AccessDecision>,
+    started_scoped: bool,
     pub(crate) policy_evaluator: Option<Arc<dyn crate::policy::PolicyEvaluator>>,
     pub(crate) policy_approval_annotations: Option<crate::module::ModuleAnnotations>,
     pub(crate) policy_effect: Option<crate::policy::PolicyEffect>,
@@ -370,10 +374,8 @@ pub struct PipelineContext {
     pub approval_handler: Option<Arc<dyn ApprovalHandler>>,
     /// Execution-time governance policy for the approval gate (apcore#76 RFC pilot).
     pub policy: Option<Arc<ExecutionPolicy>>,
-    /// Event emitter for governance events (apcore#77). When present, the ACL
-    /// and approval-gate steps publish `apcore.acl.denied` /
-    /// `apcore.approval.decision` / `apcore.policy.override` events.
-    pub event_emitter: Option<Arc<EventEmitter>>,
+    /// Shared Core observers for this invocation's governance events.
+    pub observers: ObserverRegistry,
     /// Executor-owned dedup set backing the approval gate's fail-loud
     /// warn-once-per-module governance warnings (apcore#76). Threaded from the
     /// Executor so dedup persists across calls; `None` for standalone steps.
@@ -386,50 +388,6 @@ pub struct PipelineContext {
     pub strategy_name: String,
     /// Accumulates step-level trace records.
     pub trace: PipelineTrace,
-}
-
-struct ScopeInvocation {
-    authority: String,
-    module_id: String,
-    caller_id: String,
-    call_chain: Vec<String>,
-    resolved_module: Option<Arc<dyn Module>>,
-    /// Set only by the stock ACL gate after a scope-constrained grant.
-    granted: bool,
-}
-
-impl ScopeInvocation {
-    fn from_parent(context: &Context<serde_json::Value>, module_id: &str) -> Option<Self> {
-        let authority = context.identity.as_ref()?.authority_key()?;
-        let prospective = context.child(module_id);
-        Some(Self {
-            authority,
-            module_id: module_id.to_owned(),
-            caller_id: prospective
-                .caller_id
-                .unwrap_or_else(|| crate::acl::EXTERNAL_CALLER.into()),
-            call_chain: prospective.call_chain,
-            resolved_module: None,
-            granted: false,
-        })
-    }
-
-    fn matches(&self, ctx: &PipelineContext, authority: &str) -> bool {
-        self.authority == authority
-            && self.module_id == ctx.module_id
-            && self.caller_id
-                == ctx
-                    .context
-                    .caller_id
-                    .as_deref()
-                    .unwrap_or(crate::acl::EXTERNAL_CALLER)
-            && self.call_chain == ctx.context.call_chain
-            && self
-                .resolved_module
-                .as_ref()
-                .zip(ctx.module.as_ref())
-                .is_some_and(|(expected, actual)| Arc::ptr_eq(expected, actual))
-    }
 }
 
 impl PipelineContext {
@@ -445,7 +403,7 @@ impl PipelineContext {
         let approval_credential = inputs
             .as_object_mut()
             .and_then(|object| object.remove(crate::policy::APPROVAL_TOKEN_KEY));
-        let initial_scope = ScopeInvocation::from_parent(&context, &module_id);
+        let started_scoped = context.identity.as_ref().and_then(crate::Identity::scopes).is_some();
         let call_budget = context.runtime.budget.clone();
         Self {
             trace: PipelineTrace::new(module_id.clone(), strategy_name.clone()),
@@ -460,7 +418,7 @@ impl PipelineContext {
             governance_projection: None,
             acl_approval_required: false,
             acl_decision: None,
-            initial_scope,
+            started_scoped,
             policy_evaluator: None,
             policy_approval_annotations: None,
             policy_effect: None,
@@ -482,7 +440,7 @@ impl PipelineContext {
             settings: None,
             approval_handler: None,
             policy: None,
-            event_emitter: None,
+            observers: ObserverRegistry::new(),
             governance_warned: None,
             middleware_manager: None,
             strategy_name,
@@ -548,7 +506,7 @@ impl PipelineContext {
     }
 
     pub(crate) fn reject_unconsumed_scoped_approval(&self) -> Result<(), ModuleError> {
-        if self.initial_scope.is_some() && self.has_approval_credential() {
+        if self.started_scoped && self.has_approval_credential() {
             return Err(ModuleError::new(
                 ErrorCode::ApprovalDenied,
                 "The supplied approval credential was not authorized for this scoped invocation",
@@ -564,47 +522,16 @@ impl PipelineContext {
     pub(crate) fn blocks_error_recovery(&self) -> bool {
         self.terminal_gate_failure
             || self.policy_admission_pending()
-            || self.require_scope_grant().is_err()
+            || self.require_legacy_unscoped().is_err()
             || self.reject_unconsumed_scoped_approval().is_err()
     }
 
-    pub(crate) fn record_scope_lookup(&mut self, module: &Arc<dyn Module>) {
-        if let Some(initial) = &mut self.initial_scope {
-            initial.resolved_module = Some(Arc::clone(module));
+    pub(crate) fn require_legacy_unscoped(&self) -> Result<(), ModuleError> {
+        let scoped = self.context.identity.as_ref().and_then(crate::Identity::scopes).is_some();
+        if self.started_scoped || scoped {
+            return Err(ModuleError::acl_denied(self.context.caller_id.as_deref(), &self.module_id));
         }
-    }
-
-    pub(crate) fn record_scope_grant(&mut self) {
-        if let Some(initial) = &mut self.initial_scope {
-            initial.granted = true;
-        }
-    }
-
-    pub(crate) fn require_scope_grant(&self) -> Result<(), ModuleError> {
-        self.require_scope_binding(true)
-    }
-
-    pub(crate) fn require_scope_binding(&self, grant_required: bool) -> Result<(), ModuleError> {
-        let current = self
-            .context
-            .identity
-            .as_ref()
-            .and_then(crate::Identity::authority_key);
-        let admitted = match (&self.initial_scope, &current) {
-            (None, None) => true,
-            (Some(initial), Some(current)) => {
-                (!grant_required || initial.granted) && initial.matches(self, current)
-            }
-            _ => false,
-        };
-        if admitted {
-            Ok(())
-        } else {
-            Err(ModuleError::acl_denied(
-                self.context.caller_id.as_deref(),
-                &self.module_id,
-            ))
-        }
+        Ok(())
     }
 
     pub(crate) fn bind_policy_inputs(&mut self) -> Result<(), ModuleError> {
@@ -790,7 +717,7 @@ impl std::fmt::Debug for ExecutionStrategy {
 /// `pure` is checked on the approval gate only: the built-in ACL gate is
 /// `pure` by default (`validate()` runs it), so either value is accepted there.
 /// The `pipeline.configure` path applies the same rule to the raw keys
-/// (`pipeline_config::reject_gate_weakening_keys`).
+/// when compiling host configuration.
 ///
 /// # Errors
 ///
@@ -1156,11 +1083,18 @@ impl ExecutionStrategy {
         Ok(())
     }
 
+    /// Apply typed metadata overrides while retaining the step's implementation.
+    pub fn apply_step_overrides(
+        &mut self,
+        step_name: &str,
+        options: StepOverrides,
+    ) -> Result<(), ModuleError> {
+        self.replace_with(step_name, |step| wrap_step(step, None, options))
+    }
+
     /// Replace a step by applying a wrapper function over its current value.
     ///
-    /// Used by `build_strategy_from_config` to overlay YAML metadata
-    /// (`match_modules`, `ignore_errors`, etc.) on built-in steps without
-    /// losing the original step logic.
+    /// Hosts can use this to decorate a step while retaining its implementation.
     ///
     /// # Errors
     ///

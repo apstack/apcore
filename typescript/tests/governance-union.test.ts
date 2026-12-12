@@ -25,7 +25,6 @@
 import { describe, it, expect } from 'vitest';
 import { Registry } from '../src/registry/registry.js';
 import { Executor } from '../src/executor.js';
-import { ManifestModule } from '../src/sys-modules/manifest.js';
 
 const MODULE_ID = 'executor.probe.governance';
 
@@ -122,22 +121,7 @@ describe('metadata-declared governance is enforced (D-96)', () => {
     expect(executorOver(registry).governanceState().allControlModulesRequireApproval).toBe(true);
   });
 
-  it('the manifest advertises what the gate enforces', () => {
-    // The discriminating case for this SDK is a metadata `false` over a code
-    // `true`: `mergeAnnotations` gives the descriptor `false` by YAML > code
-    // precedence, while the gate — reading the union — fires. A manifest
-    // projected off the descriptor alone advertised `requires_approval: false`
-    // for a call that will be stopped.
-    const registry = new Registry();
-    registry.register(MODULE_ID, declaringModule, undefined, {
-      annotations: { requires_approval: false },
-    });
-    expect(registry.getDefinition(MODULE_ID)?.annotations?.requiresApproval).toBe(false);
 
-    const entry = new ManifestModule(registry).execute({ module_id: MODULE_ID }, null as never) as any;
-
-    expect(entry.annotations['requires_approval']).toBe(true);
-  });
 });
 
 describe('the union is a union', () => {

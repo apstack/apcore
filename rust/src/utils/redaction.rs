@@ -1,12 +1,10 @@
 // APCore Protocol — Configurable redaction rules
 // Spec reference: observability.md §1.5 Configurable Redaction Rules
 
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
 
-use crate::config::Config;
 use crate::utils::helpers::match_glob;
 
 /// Default replacement string for redacted values.
@@ -55,85 +53,8 @@ pub const DEFAULT_SENSITIVE_KEYS: &[&str] = &[
     "bearer",
 ];
 
-/// Canonical `RedactionConfig` config keys (D-53). `features/observability.md`
-/// ("Canonical Config keys (cross-SDK)") requires all three SDKs to read these
-/// and calls any divergence a conformance bug: apcore-python reads exactly
-/// these, apcore-typescript reads them first.
-const CANONICAL_SENSITIVE_KEYS: &str = "obs.redaction.sensitive_keys";
-const CANONICAL_REGEX_PATTERNS: &str = "obs.redaction.regex_patterns";
-pub(crate) const MAX_REGEX_SCAN_LENGTH: &str = "obs.redaction.max_regex_scan_length";
 pub(crate) const DEFAULT_MAX_REGEX_SCAN_LENGTH: usize = 65_536;
 const MAX_PORTABLE_SCAN_LENGTH: u64 = (1 << 53) - 1;
-
-pub(crate) fn regex_scan_length(value: &Value) -> Option<usize> {
-    let limit = value
-        .as_u64()
-        .filter(|limit| *limit <= MAX_PORTABLE_SCAN_LENGTH)?;
-    Some(usize::try_from(limit).unwrap_or(usize::MAX))
-}
-const CANONICAL_REPLACEMENT: &str = "obs.redaction.replacement";
-
-/// The keys this SDK read before the canonical namespace was honoured. Still
-/// accepted so existing apcore-rust deployments keep working, but reading one
-/// emits a one-shot deprecation warning. (apcore-typescript keeps its OWN
-/// pre-D-53 spellings — `observability.redaction.field_patterns` /
-/// `.value_patterns` — which this SDK never read and therefore does not adopt.)
-const LEGACY_SENSITIVE_KEYS: &str = "observability.redaction.sensitive_keys";
-const LEGACY_REGEX_PATTERNS: &str = "observability.redaction.regex_patterns";
-const LEGACY_REPLACEMENT: &str = "observability.redaction.replacement";
-
-/// One-shot bookkeeping for the legacy-key deprecation warning.
-static LEGACY_REDACTION_KEY_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);
-
-/// Warn once per process that deprecated `observability.redaction.*` keys were
-/// read, naming the keys actually used and their canonical replacements.
-/// Mirrors apcore-typescript's `_emitRedactionLegacyDeprecation`, which is
-/// likewise one-shot per process.
-fn emit_legacy_redaction_key_deprecation(legacy_keys: &[&str]) {
-    if LEGACY_REDACTION_KEY_WARNING_EMITTED.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    tracing::warn!(
-        "[apcore] Config keys {} are deprecated; use {CANONICAL_SENSITIVE_KEYS} / \
-         {CANONICAL_REGEX_PATTERNS} / {CANONICAL_REPLACEMENT} instead. Legacy keys \
-         will be removed in a future release.",
-        legacy_keys.join(", ")
-    );
-}
-
-/// Read one redaction setting: canonical key first, deprecated key second.
-///
-/// Absent and explicitly `null` both count as "not configured", so a `null`
-/// written against the canonical key falls through to the legacy key and then
-/// to the built-in default instead of being mistaken for a configured value.
-/// Matches apcore-typescript (`undefined || null` -> fall through) and
-/// apcore-python (which coerces a `None` back to the default list).
-///
-/// Every legacy key actually consulted is appended to `legacy_used` so the
-/// caller can emit one warning naming all of them, rather than one per key.
-fn read_redaction_key(
-    config: &Config,
-    canonical: &str,
-    legacy: &'static str,
-    legacy_used: &mut Vec<&'static str>,
-) -> Option<Value> {
-    // Registered namespace defaults are effective values, not an operator's
-    // canonical setting. A legacy value must still override those defaults;
-    // otherwise a real legacy-only config is silently ignored once `obs` is
-    // registered at bootstrap.
-    if let Some(value) = config.get_declared(canonical) {
-        if !value.is_null() {
-            return Some(value);
-        }
-    }
-    match config.get(legacy) {
-        Some(value) if !value.is_null() => {
-            legacy_used.push(legacy);
-            Some(value)
-        }
-        _ => None,
-    }
-}
 
 /// Runtime-configurable redaction rules layered on top of schema-level
 /// (`x-sensitive`) annotations.
@@ -242,111 +163,6 @@ impl RedactionConfig {
         RedactionConfigBuilder::default()
     }
 
-    /// Build a redaction config from the canonical `obs.redaction.*` keys of a
-    /// loaded [`Config`] (D-53), falling back to the deprecated
-    /// `observability.redaction.*` keys this SDK read before that alignment.
-    ///
-    /// Reads, in order of precedence:
-    ///   1. `obs.redaction.sensitive_keys: Vec<String>` — glob/substring
-    ///      patterns applied to field NAMES.
-    ///      `obs.redaction.regex_patterns: Vec<String>` — regular expressions
-    ///      applied to string VALUES, compiled case-insensitively.
-    ///      `obs.redaction.replacement: String` — the substitution string
-    ///      (defaults to [`DEFAULT_REPLACEMENT`]).
-    ///   2. The same three settings under `observability.redaction.*`, which
-    ///      are **deprecated**. Reading any of them emits a one-shot `warn`
-    ///      naming the canonical replacements, as apcore-typescript does.
-    ///
-    /// `sensitive_keys` semantics (**D-54**): an operator-supplied list
-    /// **replaces** [`DEFAULT_SENSITIVE_KEYS`] (`_secret_*`, `password`,
-    /// `passwd`, `secret`, `token`, `api_key`, `apikey`, `apiKey`,
-    /// `access_key`, `private_key`, `authorization`, `auth`, `credential`,
-    /// `cookie`, `session`, `bearer`); it does not merge with them, so an
-    /// operator can narrow the list and not only widen it. "Not supplied"
-    /// means the key is absent or explicitly `null`. An explicitly EMPTY list
-    /// is an override like any other — it disables key-based redaction
-    /// entirely, including the `_secret_*` prefix, which is entry `[0]` of the
-    /// default list and not a separate hardcoded rule. It MUST NOT be re-read
-    /// as "unset" (matches apcore-python and apcore-typescript). The
-    /// value-regex rule is independent and still applies.
-    ///
-    /// Malformed patterns are logged at `warn` and skipped — a typo in one
-    /// rule MUST NOT disable redaction for every other rule.
-    #[must_use]
-    pub fn from_config(config: &Config) -> Self {
-        let mut cfg = Self::new();
-        let mut legacy_used: Vec<&'static str> = Vec::new();
-
-        let sensitive_keys = read_redaction_key(
-            config,
-            CANONICAL_SENSITIVE_KEYS,
-            LEGACY_SENSITIVE_KEYS,
-            &mut legacy_used,
-        );
-        let regex_patterns = read_redaction_key(
-            config,
-            CANONICAL_REGEX_PATTERNS,
-            LEGACY_REGEX_PATTERNS,
-            &mut legacy_used,
-        );
-        let replacement = read_redaction_key(
-            config,
-            CANONICAL_REPLACEMENT,
-            LEGACY_REPLACEMENT,
-            &mut legacy_used,
-        );
-
-        if !legacy_used.is_empty() {
-            emit_legacy_redaction_key_deprecation(&legacy_used);
-        }
-
-        // D-54: the operator's list REPLACES the default rather than being
-        // unioned with it. Only an unconfigured key (absent or null) — or a
-        // value that is not a list at all — falls back to the canonical
-        // defaults; a configured empty list means "redact nothing by name".
-        match sensitive_keys.as_ref().and_then(Value::as_array) {
-            Some(entries) => {
-                for entry in entries {
-                    if let Some(s) = entry.as_str() {
-                        cfg.add_sensitive_key(s);
-                    }
-                }
-            }
-            None => {
-                for default in DEFAULT_SENSITIVE_KEYS {
-                    cfg.add_sensitive_key(default);
-                }
-            }
-        }
-
-        let mut value_patterns: Vec<Regex> = Vec::new();
-        if let Some(entries) = regex_patterns.as_ref().and_then(Value::as_array) {
-            for entry in entries {
-                if let Some(s) = entry.as_str() {
-                    match RegexBuilder::new(s).case_insensitive(true).build() {
-                        Ok(r) => value_patterns.push(r),
-                        Err(e) => tracing::warn!(
-                            pattern = %s,
-                            error = %e,
-                            "Skipping invalid regex_patterns entry"
-                        ),
-                    }
-                }
-            }
-        }
-
-        cfg.value_patterns = value_patterns;
-        cfg.max_regex_scan_length = config
-            .get(MAX_REGEX_SCAN_LENGTH)
-            .as_ref()
-            .and_then(regex_scan_length);
-        cfg.replacement = replacement
-            .as_ref()
-            .and_then(|v| v.as_str())
-            .map_or_else(|| DEFAULT_REPLACEMENT.to_string(), str::to_owned);
-        cfg
-    }
-
     /// Apply both field-name and value-pattern rules to a JSON value in place.
     /// Fields named in [`NEVER_REDACT_FIELDS`] are excluded.
     pub fn redact(&self, value: &mut Value) {
@@ -446,6 +262,16 @@ impl RedactionConfig {
     #[must_use]
     pub fn replacement(&self) -> &str {
         &self.replacement
+    }
+
+    /// Replace the value patterns, compiling them with the standard match flags.
+    pub fn with_regex_patterns<I, S>(mut self, patterns: I) -> Result<Self, RedactionConfigError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.value_patterns = Self::builder().value_patterns(patterns).try_build()?.value_patterns;
+        Ok(self)
     }
 }
 
@@ -612,10 +438,11 @@ mod regex_scan_limit_tests {
 
     #[test]
     fn reads_the_configured_scan_limit_and_uses_the_configured_replacement() {
-        let mut config = Config::in_memory();
-        config.set("obs.redaction.regex_patterns", json!(["sensitive"]));
-        config.set("obs.redaction.max_regex_scan_length", json!(4));
-        config.set("obs.redaction.replacement", json!("[HIDDEN]"));
+        let rules = RedactionConfig::builder()
+            .value_patterns(["sensitive"])
+            .max_regex_scan_length(4)
+            .replacement("[HIDDEN]")
+            .build();
         let mut value = json!([
             "1234",
             "12345",
@@ -623,7 +450,7 @@ mod regex_scan_limit_tests {
             "\u{00e9}\u{00e9}x",
             12345
         ]);
-        RedactionConfig::from_config(&config).redact(&mut value);
+        rules.redact(&mut value);
         assert_eq!(
             value,
             json!(["1234", "[HIDDEN]", "\u{00e9}\u{00e9}", "[HIDDEN]", 12345])
@@ -633,49 +460,8 @@ mod regex_scan_limit_tests {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
     use super::*;
-    use crate::config::Config;
     use serde_json::json;
-
-    /// Serializes the tests that reach into the process-global one-shot flag.
-    /// They reset it, so running two of them concurrently would let one consume
-    /// the other's warning.
-    static LEGACY_WARNING_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    #[derive(Clone, Default)]
-    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CaptureWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
-        type Writer = CaptureWriter;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    /// Run `f` with a thread-local subscriber and return everything it logged.
-    fn capture_logs(f: impl FnOnce()) -> String {
-        let buf = CaptureWriter::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(buf.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::TRACE)
-            .finish();
-        tracing::subscriber::with_default(subscriber, f);
-        let bytes = buf.0.lock().unwrap().clone();
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
 
     #[test]
     fn field_glob_redacts_matching_field() {
@@ -729,72 +515,5 @@ mod tests {
             .value_patterns(["[invalid"])
             .try_build();
         assert!(result.is_err());
-    }
-
-    /// Issue #32. Reading a deprecated `observability.redaction.*` key MUST
-    /// still work and MUST warn, naming both the key read and its canonical
-    /// replacement — the operator otherwise has no signal that they are on a
-    /// key scheduled for removal. One-shot per process, as apcore-typescript's
-    /// `_emitRedactionLegacyDeprecation` is.
-    ///
-    /// Lives here rather than in `tests/` because only this module can reset
-    /// the one-shot flag; an integration test could observe the warning at most
-    /// once per binary, whichever test happened to run first.
-    #[test]
-    fn legacy_redaction_keys_emit_a_one_shot_deprecation_warning() {
-        let _guard = LEGACY_WARNING_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        LEGACY_REDACTION_KEY_WARNING_EMITTED.store(false, Ordering::Relaxed);
-
-        let mut config = Config::in_memory();
-        config.set(LEGACY_SENSITIVE_KEYS, json!(["legacy_key"]));
-
-        let logs = capture_logs(|| {
-            let cfg = RedactionConfig::from_config(&config);
-            assert!(
-                cfg.field_matches("legacy_key"),
-                "the deprecated key must still be applied, not merely warned about"
-            );
-        });
-        assert!(
-            logs.contains(LEGACY_SENSITIVE_KEYS),
-            "the warning must name the deprecated key that was read: {logs}"
-        );
-        assert!(
-            logs.contains(CANONICAL_SENSITIVE_KEYS),
-            "the warning must name the canonical replacement: {logs}"
-        );
-
-        let again = capture_logs(|| {
-            let _ = RedactionConfig::from_config(&config);
-        });
-        assert!(
-            !again.contains("deprecated"),
-            "the deprecation warning is one-shot per process: {again}"
-        );
-    }
-
-    /// The canonical keys are not deprecated, so using them must stay silent —
-    /// a warning fired on the documented path would train operators to ignore
-    /// it.
-    #[test]
-    fn canonical_redaction_keys_emit_no_deprecation_warning() {
-        let _guard = LEGACY_WARNING_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        LEGACY_REDACTION_KEY_WARNING_EMITTED.store(false, Ordering::Relaxed);
-
-        let mut config = Config::in_memory();
-        config.set(CANONICAL_SENSITIVE_KEYS, json!(["canonical_key"]));
-
-        let logs = capture_logs(|| {
-            let cfg = RedactionConfig::from_config(&config);
-            assert!(cfg.field_matches("canonical_key"));
-        });
-        assert!(
-            !logs.contains("deprecated"),
-            "the canonical key path must not warn: {logs}"
-        );
     }
 }

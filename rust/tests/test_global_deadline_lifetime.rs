@@ -49,10 +49,9 @@ impl Module for SlowModule {
 }
 
 fn client_with_timeout(global_timeout_ms: u64) -> APCore {
-    let mut config = apcore::config::Config::default();
-    config.set("sys_modules.enabled", json!(false));
-    config.set("executor.global_timeout", json!(global_timeout_ms));
-    let client = APCore::with_config(config);
+    let mut config = apcore::executor::ExecutorSettings::default();
+    config.global_timeout = global_timeout_ms;
+    let client = APCore::with_executor(apcore::Executor::with_settings(apcore::Registry::new(), config));
     client
         .register("probe.slow", Box::new(SlowModule))
         .expect("register");

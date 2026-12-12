@@ -17,6 +17,7 @@ resolves imported symbols against the SDKs; this checks document shapes.
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import sys
@@ -85,9 +86,13 @@ def validate_module_schema_examples() -> tuple[int, int]:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kit-root", type=Path, help="use Kit's host schemas")
+    args = parser.parse_args()
+    host_root = args.kit_root or REPO
     checked, failures = validate_module_schema_examples()
     for schema_rel, patterns in BINDINGS:
-        schema_path = REPO / schema_rel
+        schema_path = host_root / schema_rel
         if not schema_path.is_file():
             print(f"{schema_rel}: schema not found", file=sys.stderr)
             failures += 1

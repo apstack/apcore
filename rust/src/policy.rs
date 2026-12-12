@@ -37,7 +37,8 @@ pub use evaluator::{PolicyEffect, PolicyEvaluationRequest, PolicyEvaluator, Poli
 /// The framework-owned Phase B approval token key (PROTOCOL_SPEC §7.4).
 /// Stripped from `arguments` before policy resolution (§7.9.6 rule 5) and
 /// excluded from the §6.1.8 governance projection on the same grounds.
-pub(crate) const APPROVAL_TOKEN_KEY: &str = "_approval_token";
+/// Reserved input field carrying the approval credential.
+pub const APPROVAL_TOKEN_KEY: &str = "_approval_token";
 
 /// A single pattern-based governance override.
 ///

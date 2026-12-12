@@ -137,6 +137,11 @@ impl VisibilityDecision {
 
 #[async_trait]
 pub trait Authorizer: Send + Sync + fmt::Debug {
+    /// Whether this adapter is a permissive local-development stub.
+    fn local_only(&self) -> bool {
+        false
+    }
+
     async fn authorize(
         &self,
         request: &AuthorizationRequest,
@@ -156,6 +161,10 @@ pub struct AllowAllAuthorizer;
 
 #[async_trait]
 impl Authorizer for AllowAllAuthorizer {
+    fn local_only(&self) -> bool {
+        true
+    }
+
     async fn authorize(
         &self,
         _request: &AuthorizationRequest,

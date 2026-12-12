@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { Registry } from '../../src/full.js';
-import { EventEmitter } from '../../src/events/emitter.js';
+import { Registry } from '../fixtures/node-host.js';
+import type { ObservationEvent } from '../../src/observer.js';
 import { DuplicateModuleIdError, InvalidInputError } from '../../src/errors.js';
 
 describe('Registry on_load ordering (#65)', () => {
@@ -144,13 +144,10 @@ describe('Registry on_load ordering (#65)', () => {
     expect(registry.has('test.failload')).toBe(false);
   });
 
-  it('onLoad failure emits apcore.registry.module_load_failed with required payload keys', async () => {
-    const emitter = new EventEmitter();
+  it('onLoad failure emits registry.module_load_failed with required payload keys', async () => {
     const registry = new Registry();
-    registry.setEventEmitter(emitter);
-
-    const captured: Array<{ eventType: string; data: Record<string, unknown> }> = [];
-    emitter.subscribe({ onEvent: (ev) => { captured.push({ eventType: ev.eventType, data: ev.data }); } });
+    const captured: ObservationEvent[] = [];
+    registry.addObserver((event) => { captured.push(event); });
 
     const mod = {
       id: 'test.failemit',
@@ -163,9 +160,9 @@ describe('Registry on_load ordering (#65)', () => {
 
     await expect(registry.register('test.failemit', mod)).rejects.toThrow('init failed');
 
-    const dlqEvents = captured.filter((e) => e.eventType === 'apcore.registry.module_load_failed');
+    const dlqEvents = captured.filter((e) => e.eventType === 'registry.module_load_failed');
     expect(dlqEvents).toHaveLength(1);
-    const payload = dlqEvents[0].data;
+    const payload = dlqEvents[0].payload;
     expect(payload['module_id']).toBe('test.failemit');
     expect(payload['callback_name']).toBe('module.onLoad');
     expect(payload['error_type']).toBe('Error');
@@ -173,18 +170,15 @@ describe('Registry on_load ordering (#65)', () => {
     expect(typeof payload['timestamp']).toBe('string');
   });
 
-  it('sync onLoad failure emits apcore.registry.module_load_failed (A-D-REG-001)', async () => {
+  it('sync onLoad failure emits registry.module_load_failed (A-D-REG-001)', async () => {
     // Regression for A-D-REG-001: prior to v0.22.0 the sync-onLoad branch of
     // _registerWithOnLoad propagated the throw without emitting the
     // module_load_failed event, violating Issue #65's strong-guarantee
     // invariant that observers always see either a fully-published module
     // or the failure event.
-    const emitter = new EventEmitter();
     const registry = new Registry();
-    registry.setEventEmitter(emitter);
-
-    const captured: Array<{ eventType: string; data: Record<string, unknown> }> = [];
-    emitter.subscribe({ onEvent: (ev) => { captured.push({ eventType: ev.eventType, data: ev.data }); } });
+    const captured: ObservationEvent[] = [];
+    registry.addObserver((event) => { captured.push(event); });
 
     const mod = {
       id: 'test.syncfail',
@@ -197,10 +191,10 @@ describe('Registry on_load ordering (#65)', () => {
 
     await expect(registry.register('test.syncfail', mod)).rejects.toThrow('sync init failed');
 
-    const dlqEvents = captured.filter((e) => e.eventType === 'apcore.registry.module_load_failed');
+    const dlqEvents = captured.filter((e) => e.eventType === 'registry.module_load_failed');
     expect(dlqEvents).toHaveLength(1);
-    expect(dlqEvents[0].data['module_id']).toBe('test.syncfail');
-    expect(dlqEvents[0].data['error_message']).toBe('sync init failed');
+    expect(dlqEvents[0].payload['module_id']).toBe('test.syncfail');
+    expect(dlqEvents[0].payload['error_message']).toBe('sync init failed');
 
     // Module must not be visible after rollback
     expect(registry.get('test.syncfail')).toBeNull();
@@ -211,12 +205,9 @@ describe('Registry on_load ordering (#65)', () => {
     // Spec REG-003 / A-D-REG-004: the strong-guarantee invariant applies to
     // registerInternal too. On sync onLoad failure the module must NOT appear
     // in the visible map and module_load_failed must be emitted.
-    const emitter = new EventEmitter();
     const registry = new Registry();
-    registry.setEventEmitter(emitter);
-
-    const captured: Array<{ eventType: string; data: Record<string, unknown> }> = [];
-    emitter.subscribe({ onEvent: (ev) => { captured.push({ eventType: ev.eventType, data: ev.data }); } });
+    const captured: ObservationEvent[] = [];
+    registry.addObserver((event) => { captured.push(event); });
 
     const mod = {
       id: 'sys.failload',
@@ -227,9 +218,9 @@ describe('Registry on_load ordering (#65)', () => {
 
     expect(() => registry.registerInternal('sys.failload', mod)).toThrow('boom-internal');
 
-    const events = captured.filter((e) => e.eventType === 'apcore.registry.module_load_failed');
+    const events = captured.filter((e) => e.eventType === 'registry.module_load_failed');
     expect(events).toHaveLength(1);
-    expect(events[0].data['module_id']).toBe('sys.failload');
+    expect(events[0].payload['module_id']).toBe('sys.failload');
 
     expect(registry.get('sys.failload')).toBeNull();
     expect(registry.has('sys.failload')).toBe(false);
@@ -243,12 +234,9 @@ describe('Registry on_load ordering (#65)', () => {
     // success. The discover loop logs the failure and continues, but the
     // module_load_failed event MUST fire and the module MUST NOT appear in
     // the visible map.
-    const emitter = new EventEmitter();
     const registry = new Registry();
-    registry.setEventEmitter(emitter);
-
-    const captured: Array<{ eventType: string; data: Record<string, unknown> }> = [];
-    emitter.subscribe({ onEvent: (ev) => { captured.push({ eventType: ev.eventType, data: ev.data }); } });
+    const captured: ObservationEvent[] = [];
+    registry.addObserver((event) => { captured.push(event); });
 
     const failingMod = {
       id: 'discover.failload',
@@ -271,9 +259,9 @@ describe('Registry on_load ordering (#65)', () => {
     expect(registry.get('discover.failload')).toBeNull();
     expect(registry.has('discover.failload')).toBe(false);
 
-    const events = captured.filter((e) => e.eventType === 'apcore.registry.module_load_failed');
+    const events = captured.filter((e) => e.eventType === 'registry.module_load_failed');
     expect(events).toHaveLength(1);
-    expect(events[0].data['module_id']).toBe('discover.failload');
+    expect(events[0].payload['module_id']).toBe('discover.failload');
   });
 
   it('register() without async onLoad works synchronously when not awaited', () => {

@@ -4,15 +4,15 @@ description: "The canonical apcore protocol specification (RFC 2119): module, sc
 
 # apcore — AI-Perceivable Core Standard Specification
 
-> **Canonical specification.** This document is the single normative source for the apcore protocol. Where any other document disagrees with it, this document wins.
+> **Core protocol specification.** The [0.35 Core Contracts](./0.35-core-contracts.md) govern the refocused execution and audit paths. The [migration ledger](./0.35-migration-ledger.md#8-phase-3-protocol-specification-destination-map) assigns ownership of the remaining sections.
 
 > Version: 2.0.0
 > Status: Draft
-> Draft Revision: 5
-> Last Updated: 2026-11-30
+> Draft Revision: 6
+> Last Updated: 2026-12-11
 
 !!! info "0.35 Refocus Transition Notice"
-    This document remains the normative `0.34.x` baseline specification and preserves all existing section anchors. Under the **`apcore 0.35` architectural refocus**, `apcore` converges to a pure-memory, zero-I/O capability microkernel while host engineering subsystems (Config Bus, ACL rule engine, Filesystem Discovery, External Bindings, Async Tasks, EventEmitter, System Modules, and external metrics/log exporters) migrate to `apcore-kit` or retire.
+    The [0.34.1 protocol baseline](https://github.com/apstack/apcore/blob/v0.34.1/docs/spec/protocol-spec.md) records the historical requirements. This page preserves the section anchors as host-owned sections move to Kit and retired sections forward to their replacements. Under the **`apcore 0.35` architectural refocus**, `apcore` converges to a pure-memory, zero-I/O capability microkernel while host engineering subsystems (Config Bus, ACL rule engine, Filesystem Discovery, External Bindings, Async Tasks, EventEmitter, System Modules, and external metrics/log exporters) migrate to `apcore-kit` or retire.
 
     - **Target `0.35.0` normative contracts** (P0-1 two-phase authorization & final-snapshot approval binding, P0-2 unified audit & side-effect safety, registry generation leases & atomic `replace`, `CancelReason`/`Clock`/`idempotency_key`, pure-memory `perception/`, and Experimental appendix): see [0.35 Core Contracts Specification](./0.35-core-contracts.md).
     - **Item-level `0.34.1 -> 0.35.0` disposition ledger** (files, exports, error codes, schemas, conformance fixtures, and `1.0.0` freeze gates): see [0.35 Migration Ledger](./0.35-migration-ledger.md).
@@ -595,168 +595,31 @@ Equivalent regular expression for the production (constraints 1 and 2 are checke
 
 ## 3. Directory Specification
 
-!!! info "0.35 Transition — Filesystem Discovery"
-    In `apcore 0.35.0`, filesystem directory scanning and metadata loading migrate to **`apcore-kit/toolkit`**, while OS file watchers and directory-reflection multi-class/dependency auto-loaders are retired. Core `Registry` remains strictly pure-memory. See [0.35 Migration Ledger](./0.35-migration-ledger.md).
+Filesystem layout does not participate in Core registration. Kit owns explicit scanning and file discovery. The normative replacement is the [Kit Toolkit Discovery Specification](https://apcore-kit.apstack.org/spec/toolkit-discovery/).
 
 ### 3.1 Standard Directory Structure
 
-Implementations **MUST** follow the directory structure below. The nesting depth under `extensions/` directory (not including `extensions/` itself) **MUST NOT** exceed 8 levels.
-
-```text
-{project_root}/
-├── extensions/                   # Extensions directory (max depth: 8 levels)
-│   ├── api/                      # Level 1 grouping: API layer
-│   │   ├── validator/            # Level 2 grouping: Validators
-│   │   │   ├── http_json_schema.{ext}
-│   │   │   ├── http_json_schema_meta.yaml
-│   │   │   └── ...
-│   │   ├── parser/               # Level 2 grouping: Parsers
-│   │   └── handler/              # Level 2 grouping: Handlers
-│   │
-│   ├── orchestrator/             # Level 1 grouping: Orchestration engine layer
-│   │   ├── engine/               # Level 2 grouping: Engine
-│   │   ├── validator/
-│   │   └── parser/
-│   │
-│   └── executor/                 # Level 1 grouping: Executor layer
-│       ├── handler/
-│       └── validator/
-│
-├── schemas/                      # Schema definition directory (YAML)
-│   └── {canonical_id}.schema.yaml
-│
-├── acl/                          # Access control configuration directory
-│   └── {scope}_acl.yaml
-│
-└── apcore.yaml                   # Framework configuration file
-```
+See the [Kit Toolkit Discovery Specification](https://apcore-kit.apstack.org/spec/toolkit-discovery/#2-host-directory-layout) for the host directory layout and explicit discovery.
 
 ### 3.2 Layer Definitions
 
-| Level 1 Grouping | Responsibility | Typical Level 2 Groupings |
-|----------|------|-------------|
-| `api` | API entry layer, handles external requests | validator, parser, handler |
-| `orchestrator` | Orchestration engine layer, task scheduling and process control | engine, validator, parser, scheduler |
-| `executor` | Executor layer, actual business execution | handler, validator, connector |
-| `common` | Common components | util, middleware, decorator |
+Kit owns host-layer composition and metadata loading. See the [Kit Toolkit Discovery Specification](https://apcore-kit.apstack.org/spec/toolkit-discovery/#2-host-directory-layout) and the [Kit dependency graph](https://apcore-kit.apstack.org/spec/0.3-layer-architecture/).
 
 ### 3.3 ID Generation Rules
 
-```yaml
-id_generation:
-  # Directory path → Canonical ID
-  source: "directory_path"
-
-  # Exclusions
-  exclude:
-    - extensions_root_dir    # Exclude "extensions/"
-    - file_extension      # Exclude ".py", ".rs", etc.
-
-  # Example
-  example:
-    input: "extensions/executor/validator/db_params.py"
-    output: "executor.validator.db_params"
-```
+Core defines [canonical module IDs](#2-naming-specification). Kit resolves paths and file-based ID mappings before registration; the derivation rules are in the [Kit Toolkit Discovery Specification](https://apcore-kit.apstack.org/spec/toolkit-discovery/#3-canonical-id-derivation).
 
 ### 3.4 Symbolic Link Handling
 
-Implementations **MUST NOT** follow symbolic links (symlinks) in default mode. If symbolic link support is needed, it **MUST** be enabled through explicit configuration:
-
-```yaml
-# apcore.yaml
-extensions:
-  follow_symlinks: false  # Default value, MUST NOT follow
-```
-
-- When symbolic link following is enabled, implementations **MUST** detect symbolic link loops
-- The resolved path of symbolic links **MUST** still be within the `extensions_root` scope
+Kit owns filesystem traversal and symlink containment. See the [Kit Toolkit Discovery Specification](https://apcore-kit.apstack.org/spec/toolkit-discovery/#5-symlink-policy).
 
 ### 3.5 Hidden File Handling
 
-Implementations **MUST** ignore the following files and directories during module scanning:
-
-| Pattern | Example | Description |
-|------|------|------|
-| Starts with `.` | `.git/`, `.env` | Hidden files/directories |
-| Starts with `_` | `_internal/`, `_test.py` | Internal files/directories |
-| `__pycache__/` | — | Python cache |
-| `node_modules/` | — | Node.js dependencies |
-| `*.pyc` | — | Python compiled files |
-
-The five rows above are **built in** and are not configurable: an implementation applies
-them whatever the configuration says.
-
-Implementations **MUST** additionally apply `extensions.ignore_patterns`, matched as a
-**glob-dialect** value under §9.2.3 (Algorithm **A25**) against the **entry name** — one path
-segment, case-sensitively. The two lists are a union: a configured pattern adds to the
-built-in rows and cannot remove one.
+Kit owns hidden-file filtering during explicit filesystem discovery. See the [Kit Toolkit Discovery Specification](https://apcore-kit.apstack.org/spec/toolkit-discovery/#4-hidden-and-ignored-entries).
 
 ### 3.6 Scanning Algorithm
 
-Implementations **MUST** scan the extensions directory according to the following algorithm:
-
-```text
-Algorithm: scan_extensions(extensions_root, config)
-
-Input:
-  extensions_root — Extensions root directory path
-  config          — Scan configuration (follow_symlinks, ignore_patterns, max_depth)
-
-Output:
-  modules — List of [(file_path, canonical_id)]
-
-Steps:
-  1. If extensions_root doesn't exist or is not a directory → Throw CONFIG_ERROR
-  2. modules ← []
-  3. Recursively traverse extensions_root:
-     For each entry (file or directory):
-       a. If entry name matches a built-in row of §3.5, or matches any
-          config.ignore_patterns entry under A25 (§9.2.3) → Skip
-       b. If entry is a symbolic link:
-          - If config.follow_symlinks == false → Skip
-          - Otherwise resolve it to its canonical real path. If that path is not
-            inside the canonical extensions_root → Skip and issue a warning
-            (D-94). Otherwise continue with the resolved target (D-127).
-       c. If entry is a directory:
-          - If current depth >= config.max_depth (default 8) → Skip and issue warning
-          - If its canonical real path has already been visited → Skip (D-127:
-            this is what terminates a directory cycle and what stops an aliased
-            directory being discovered twice)
-          - Otherwise → Recurse into it
-       d. If entry is a file and extension belongs to supported_extensions:
-          - real ← canonical real path of entry.path
-          - If real has already been recorded → Skip (D-127: recorded once)
-          - canonical_id ← directory_to_canonical_id(real, extensions_root)
-          - If canonical_id passes validation → Append (entry.path, canonical_id) to modules
-          - If validation fails → Log warning
-  4. Perform detect_id_conflicts batch detection on modules
-  5. Return modules
-
-Complexity: O(n), where n is the number of filesystem entries
-```
-
-**A symlink is recorded once, under its real path (D-127).** With `follow_symlinks: true`, the
-real target inside the root is recorded **once**; file identity, module ID and visited-directory
-tracking are all keyed on the **canonical real path**:
-
-1. **Containment is checked on the resolved real path**, and deduplication uses that same path. A
-   check on the link and a dedupe on the link are two different keys, and only the real path
-   answers "is this the same file".
-2. **The module ID is derived from the canonical real path relative to the root**, never from
-   whichever alias the traversal reached first. An alias-derived ID would depend on directory
-   iteration order, which is not stable across filesystems or platforms.
-
-Directory symlinks are covered by the same key: an aliased directory whose real path was already
-visited is skipped, which both prevents the duplicate and terminates a cycle.
-
-Rationale: keyed on the link path, one file reached by two paths becomes two modules with
-different IDs — a duplicate registration that step 4's `detect_id_conflicts` cannot catch because
-the IDs differ.
-
-**Not in scope: TOCTOU.** A single canonical check cannot stop a party who can replace the link
-between the scan and the load. Whether a file-handle or directory-descriptor level defence is
-warranted depends on whether the extensions root is attacker-writable; that threat-model question
-is assessed in [Security Considerations §2.8](./security-considerations.md#28-discovery-toctou-ot9).
+Kit loads metadata and explicitly registers selected modules. Reflection-based discovery and automatic filesystem watching are retired. See the [Kit Toolkit Discovery Specification](https://apcore-kit.apstack.org/spec/toolkit-discovery/#6-scanning-algorithm).
 
 ---
 
@@ -1579,6 +1442,9 @@ Step 3: Execution Preparation
 
 ### 4.9 Schema Loading Strategy
 
+!!! info "0.35 Core / Kit boundary"
+    In 0.35, the loading strategy and schema root below are Toolkit configuration. Core accepts in-memory schema documents. See [0.35 Core Contracts §1.4](./0.35-core-contracts.md#14-schema-validation-and-resource-loading).
+
 ```yaml
 # apcore.yaml
 schema:
@@ -1596,7 +1462,7 @@ schema:
   max_ref_depth: 32
 ```
 
-These three keys are the whole of the `schema` namespace: `apcore/schemas/defaults.schema.json`
+These three keys are the whole of the `schema` namespace: the [Kit defaults schema](https://github.com/apstack/apcore-kit/blob/main/schemas/defaults.schema.json)
 declares it `additionalProperties: false`, so any other key is a configuration error.
 
 Strictness and type coercion are **not** configurable here. Whether an undeclared
@@ -1606,9 +1472,14 @@ thing regardless of who loads it.
 
 ### 4.10 Language-specific Schema Implementations
 
-Each language SDK **MUST** provide a native schema implementation that supports JSON Schema Draft 2020-12 validation and YAML schema loading. The specific library choices are left to SDK implementers.
+Each language SDK **MUST** provide a native schema implementation that supports JSON Schema Draft 2020-12 validation. The specific library choices are left to SDK implementers.
+
+For the 0.34.x baseline, each SDK **MUST** also support YAML schema loading. In 0.35, YAML schema loading belongs to Toolkit.
 
 ### 4.11 Schema References ($ref)
+
+!!! info "0.35 Core / Kit boundary"
+    The file-oriented algorithm below specifies the legacy 0.34.x loader behavior. In 0.35, Toolkit handles file lookup, path confinement, and module-document fallback. Core handles reference semantics against supplied in-memory resources. See [0.35 Core Contracts §1.4](./0.35-core-contracts.md#14-schema-validation-and-resource-loading).
 
 Implementations **MUST** support `$ref` references and **MUST** resolve according to the following algorithm. Implementations **MUST** reject circular references — a `$ref` → `$ref` chain that never reaches a schema body — and **MUST** preserve self-references as lazy `$ref` nodes rather than inlining or rejecting them. §4.15 defines the distinction; it is the sole authority on which re-entry is which.
 
@@ -2040,7 +1911,7 @@ Steps:
   3. Return entry_point
 ```
 
-**The `entry_point` field.** The value has the form `"<file_stem>:<ClassName>"`; `schemas/module-meta.schema.json` constrains it to `^[a-z][a-z0-9_]*:[A-Z][a-zA-Z0-9]*$`. The class is looked up by the name after the `:` in the module file being loaded. When an implementation that loads module files at runtime finds no class of that name in the file, the load **MUST** fail with `MODULE_LOAD_ERROR`, naming the class and the file.
+**The `entry_point` field.** The value has the form `"<file_stem>:<ClassName>"`; `https://github.com/apstack/apcore-kit/blob/main/schemas/module-meta.schema.json` constrains it to `^[a-z][a-z0-9_]*:[A-Z][a-zA-Z0-9]*$`. The class is looked up by the name after the `:` in the module file being loaded. When an implementation that loads module files at runtime finds no class of that name in the file, the load **MUST** fail with `MODULE_LOAD_ERROR`, naming the class and the file.
 
 An implementation for a language that cannot load a module file at runtime (Rust) resolves only the entry-point *name* — from `entry_point`, or by converting the file stem from snake_case to PascalCase (step 2b) — and obtains the module instance from an application-supplied factory keyed by that name. A discovered file for which the factory supplies no module is skipped.
 
@@ -2587,98 +2458,7 @@ negotiation, and the association with the active caller.
 
 ### 5.8 Async Module Specification
 
-!!! info "0.35 Transition — Async Task Management"
-    In `apcore 0.35.0`, `AsyncTaskManager` and `TaskStore` migrate to **`apcore-kit/runtime`**. See [0.35 Migration Ledger](./0.35-migration-ledger.md).
-
-Async module state transitions **MUST** follow this state machine:
-
-```text
-                    ┌──────────────────────────────────────────┐
-                    │                                          │
-                    ▼                                          │
-  ┌──────┐    ┌─────────┐    ┌─────────┐    ┌───────────┐    │
-  │ idle │───▶│ pending │───▶│ running │───▶│ completed │    │
-  └──────┘    └─────────┘    └────┬────┘    └───────────┘    │
-                                  │                            │
-                                  ├───▶ ┌────────┐             │
-                                  │     │ failed │             │
-                                  │     └────────┘             │
-                                  │                            │
-                                  └───▶ ┌───────────┐          │
-                                        │ cancelled │──────────┘
-                                        └───────────┘
-                                        (can resubmit)
-
-  State transition rules:
-    idle → pending       : When submit() is called on AsyncTaskManager
-    pending → running    : When executor starts processing
-    running → completed  : When execution succeeds
-    running → failed     : When execution throws exception
-    running → cancelled  : When cancel() is called
-    cancelled → pending  : When resubmitted (MAY support)
-    failed → pending     : When retrying (MAY support)
-
-  Forbidden transitions:
-    completed → *        : Completed tasks MUST NOT transition to other states
-    idle → running       : MUST NOT skip pending state
-```
-
-For long-running modules, async execution mode is supported:
-
-```yaml
-async_module:
-  # Async execution methods
-  methods:
-    # Start async task (framework invokes execute() asynchronously via AsyncTaskManager.submit())
-    submit:
-      input: "Defined by input_schema"
-      output:
-        type: object
-        properties:
-          task_id:
-            type: string
-            description: "Async task ID"
-          status:
-            type: string
-            enum: [pending, running]
-
-    # Query task status
-    get_status:
-      input:
-        task_id: string
-      output:
-        type: object
-        properties:
-          status:
-            type: string
-            enum: [pending, running, completed, failed, cancelled]
-          progress:
-            type: number
-            minimum: 0
-            maximum: 100
-          result:
-            description: "Result when task completes (per output_schema)"
-          error:
-            description: "Error info when task fails"
-
-    # Cancel task
-    cancel:
-      input:
-        task_id: string
-      output:
-        type: object
-        properties:
-          success: boolean
-
-  # Callback mechanism (optional)
-  callbacks:
-    on_progress:
-      description: "Progress update callback"
-    on_complete:
-      description: "Task completion callback"
-    on_error:
-      description: "Task failure callback"
-```
+Kit Runtime owns asynchronous task submission, waiting, cancellation, task stores, and retention. Core provides the invocation, cancellation, and audit contracts. The normative replacement is the [Kit Runtime Specification](https://apcore-kit.apstack.org/spec/runtime/); see also [Core Contracts](./0.35-core-contracts.md).
 
 ### 5.9 Inter-module Communication
 
@@ -3014,215 +2794,39 @@ func main() {
 
 ### 5.12 External Schema Binding (External Schema Binding)
 
-!!! info "0.35 Transition — External Schema Binding"
-    In `apcore 0.35.0`, file-based YAML `BindingLoader` (deduplicated with metadata-only scan and direct registration entry points) and the shared zero-heavy-dependency `openai_strict` validator (consumed by both `BindingLoader` and `apcore-kit/mcp` converters) migrate to **`apcore-kit/toolkit`**. Core retains pure-memory `@module`/`module()` registration and protocol-neutral `to_strict_schema()`. See [0.35 Migration Ledger](./0.35-migration-ledger.md).
+Kit Toolkit owns external binding files, schema loading, target resolution, and `openai_strict` integration. Core registers explicit modules and validates the supplied schemas. The normative replacement is the [Kit Toolkit Binding Loader Specification](https://apcore-kit.apstack.org/spec/toolkit-bindings/); see also [Binding Loader](https://apcore-kit.apstack.org/toolkit/features/binding-loader/).
 
 #### 5.12.1 Normative Statement
 
-Implementations **MUST** support external Schema binding files, allowing existing functions to be mapped as apcore modules through YAML configuration, achieving zero-code-modification integration.
+Kit Toolkit owns external binding files, schema loading, target resolution, and `openai_strict` integration. Core registers explicit modules and validates the supplied schemas. The normative replacement is the [Kit Toolkit Binding Loader Specification](https://apcore-kit.apstack.org/spec/toolkit-bindings/#1-normative-statement); see also [Binding Loader](https://apcore-kit.apstack.org/toolkit/features/binding-loader/).
 
 #### 5.12.2 Binding File Format
 
-Binding files **MUST** be in YAML format, containing a `bindings` array:
-
-```yaml
-# bindings/email.binding.yaml
-spec_version: "1.0"
-bindings:
-  - module_id: "email.send"
-    target: "myapp.services.email:send_email"
-    description: "Send email"
-    input_schema:
-      type: object
-      properties:
-        to:
-          type: string
-          description: "Recipient email"
-        subject:
-          type: string
-          description: "Email subject"
-        body:
-          type: string
-          description: "Email body"
-      required: [to, subject, body]
-    output_schema:
-      type: object
-      properties:
-        success:
-          type: boolean
-        message_id:
-          type: string
-
-  - module_id: "email.send_template"
-    target: "myapp.services.email:EmailService.send_template"
-    description: "Send email using template"
-    auto_schema: true  # Auto-generate Schema from type annotations
-```
-
-**Top-level Keys** (`schemas/binding.schema.json`):
-
-| Key | Type | Required | Description |
-|------|------|------|------|
-| `spec_version` | string | **MAY** | Binding-file format version. `"1.0"` is the only version defined. |
-| `bindings` | array | **MUST** | Binding entries |
-
-When `spec_version` is absent, implementations treat the file as `"1.0"` and log a warning. Any other value is logged as a warning and loading proceeds.
-
-A binding file that cannot be read or parsed, whose top level is not a mapping, that has no `bindings` key or whose `bindings` value is not a list, or that contains an entry without `module_id` or `target`, **MUST** fail with `BINDING_FILE_INVALID`. So **MUST** a file whose top level carries a key other than `spec_version` and `bindings`, and a file with an entry that carries a field not in the table below: an unknown key is a typo until proven otherwise, and ignoring it can turn a misspelled schema field into a module with no schema (D-139).
-
-**Binding Item Field Definitions:**
-
-| Field | Type | Required | Description |
-|------|------|------|------|
-| `module_id` | string | **MUST** | Module Canonical ID |
-| `target` | string | **MUST** | Target callable (format: `module.path:callable_name` or `module.path:ClassName.method_name`, §5.12.3) |
-| `description` | string | **SHOULD** | Module description |
-| `documentation` | string | **MAY** | Extended documentation (§4.8.3) |
-| `input_schema` | object | Conditional | Input Schema (explicit mode, together with `output_schema`) |
-| `output_schema` | object | Conditional | Output Schema (explicit mode, together with `input_schema`) |
-| `auto_schema` | boolean \| string | Conditional | Infer Schema from the target (§5.12.5) |
-| `schema_ref` | string | **MAY** | External Schema file, relative to the binding file's directory (§5.12.4) |
-| `annotations` | object | **MAY** | Behavior annotations (§4.4) |
-| `tags` | array | **MAY** | Tags |
-| `version` | string | **MAY** | Version (default `"1.0.0"`) |
-| `metadata` | object | **MAY** | Extension metadata |
-| `display` | object | **MAY** | Surface-facing presentation overlay (§5.13) |
-
-Implementations **MUST** carry every field of an entry's `annotations` — the full §4.4 set, including `extra` (§4.4.1) — onto the registered module. Length and format limits on `description`, `documentation`, `tags` and `version` are opt-in (§9.1.2).
-
-**Schema Source.** Each entry takes its schemas from exactly one source:
-
-1. **Explicit** — `input_schema` and `output_schema`. An entry that sets one without the other **MUST** fail with `BINDING_FILE_INVALID`; the missing side is never defaulted (D-139).
-2. **External file** — `schema_ref` (§5.12.4).
-3. **Auto** — `auto_schema` (§5.12.5).
-4. **Implicit auto** — none of the fields above; the schemas are inferred from the target as in auto mode (§5.12.5).
-
-An entry that sets fields of more than one of sources 1–3 **MUST** fail with `BINDING_SCHEMA_MODE_CONFLICT`.
+Kit Toolkit owns external binding files, schema loading, target resolution, and `openai_strict` integration. Core registers explicit modules and validates the supplied schemas. The normative replacement is the [Kit Toolkit Binding Loader Specification](https://apcore-kit.apstack.org/spec/toolkit-bindings/#2-binding-file-format); see also [Binding Loader](https://apcore-kit.apstack.org/toolkit/features/binding-loader/).
 
 #### 5.12.3 Target Resolution Algorithm
 
-Implementations **MUST** resolve `target` field according to the following algorithm:
-
-```text
-Algorithm: resolve_target(target_string)
-
-Input:
-  target_string — Target callable path (e.g., "myapp.services.email:send_email")
-
-Output:
-  callable — Callable object
-
-Preconditions:
-  - target_string conforms to "module.path:callable_name" format
-
-Steps:
-  1. Split target_string by ":" into (module_path, callable_name)
-     If no ":" → Throw BINDING_INVALID_TARGET error
-  2. import module_path
-     If import fails → Throw BINDING_MODULE_NOT_FOUND error
-  3. If callable_name contains ".":
-     a. Split by "." into (class_name, method_name)
-     b. Find class_name in module
-     c. Find method_name on class instance
-     d. If any step fails → Throw BINDING_CALLABLE_NOT_FOUND error
-  4. Otherwise:
-     a. Find callable_name in module
-     b. If not found → Throw BINDING_CALLABLE_NOT_FOUND error
-  5. Validate result is callable
-     If not callable → Throw BINDING_NOT_CALLABLE error
-  6. Return callable
-
-Complexity: O(1) (not counting module loading time)
-```
-
-In step 3 the class is instantiated with no arguments, and `method_name` is looked up on that instance.
-
-`module_path` is resolved by the host language's own module resolution (Python `importlib`, ECMAScript dynamic `import()`). It is never resolved relative to the binding file's directory, and an implementation **MUST NOT** join it against that directory. A binding file declares capabilities the host already has; resolving code relative to the file would make the reachable code depend on where the file sits. Making the target importable — an installed package, a module on the import path, a specifier the bundler resolves — is the binding author's responsibility.
-
-An implementation whose module loader accepts filesystem paths or URLs **MUST** reject a `module_path` that contains `..` or is a `file:` URL, with `BINDING_INVALID_TARGET`. An implementation **MAY** restrict targets to an allowlist of trusted package prefixes; a target outside the allowlist fails with `BINDING_INVALID_TARGET` before anything is imported.
-
-An implementation for a language without runtime import (Rust) treats `target` as an opaque key into a map of handlers the application supplies at registration; the binding file itself is the same in every language. A binding whose `target` has no handler in that map **MUST** fail with `BINDING_MODULE_NOT_FOUND`.
+Kit Toolkit owns external binding files, schema loading, target resolution, and `openai_strict` integration. Core registers explicit modules and validates the supplied schemas. The normative replacement is the [Kit Toolkit Binding Loader Specification](https://apcore-kit.apstack.org/spec/toolkit-bindings/#4-target-resolution); see also [Binding Loader](https://apcore-kit.apstack.org/toolkit/features/binding-loader/).
 
 #### 5.12.4 Schema Reference Support
 
-Binding items **may** reference external Schema files via `schema_ref`, avoiding inlining complete Schema in binding file:
-
-```yaml
-bindings:
-  - module_id: "email.send"
-    target: "myapp.services.email:send_email"
-    schema_ref: "../schemas/email.send.schema.yaml"
-```
-
-`schema_ref` is resolved relative to the directory of the binding file that contains it — unlike `target`, it names data, not code. The referenced file is YAML with top-level `input_schema` and `output_schema` keys; a key it omits yields an empty schema object. A referenced file that does not exist or does not parse **MUST** fail with `BINDING_FILE_INVALID`.
+Kit Toolkit owns external binding files, schema loading, target resolution, and `openai_strict` integration. Core registers explicit modules and validates the supplied schemas. The normative replacement is the [Kit Toolkit Binding Loader Specification](https://apcore-kit.apstack.org/spec/toolkit-bindings/#5-schema-references); see also [Binding Loader](https://apcore-kit.apstack.org/toolkit/features/binding-loader/).
 
 #### 5.12.5 `auto_schema` Mode
 
-When `auto_schema` enables inference, implementations **MUST** infer the schemas from the target. An implementation whose language exposes type annotations at runtime **MUST** reuse the `generate_schema_from_function` algorithm from §5.11.4. One whose language does not infers from schema values associated with the target instead: schemas the target's module exports beside it, or schemas carried by the handler supplied for the target (§5.12.3).
-
-If target callable lacks sufficient type information, **MUST** throw `BINDING_SCHEMA_INFERENCE_FAILED` error. `BINDING_SCHEMA_MISSING` is a deprecated alias of this code, retained only for decoding serialized payloads.
-
-`auto_schema` takes these values:
-
-| Value | Meaning |
-|------|------|
-| `true`, `"true"`, `"permissive"` | Permissive: the inferred schemas reflect the target's types as they are. |
-| `"strict"` | As permissive; in addition the implementation **MUST** check each inferred schema against OpenAI/Anthropic structured-output strict mode (the keyword set pinned by `conformance/fixtures/openai_strict_compat.json`) and fail an incompatible one with `BINDING_STRICT_SCHEMA_INCOMPATIBLE`. |
-| `false` | Disables inference. With no other schema source the entry **MUST** fail with `BINDING_SCHEMA_INFERENCE_FAILED`. |
-
-Any other value **MUST** fail with `BINDING_FILE_INVALID` (D-139).
-
-An entry in implicit auto mode (§5.12.2) is inferred as under `auto_schema: true`. When inference cannot produce a schema — in any mode, implicit included — the entry **MUST** fail with `BINDING_SCHEMA_INFERENCE_FAILED`. Implementations **MUST NOT** substitute a permissive schema: it would register a module whose inputs are never validated (D-139).
+Kit Toolkit owns external binding files, schema loading, target resolution, and `openai_strict` integration. Core registers explicit modules and validates the supplied schemas. The normative replacement is the [Kit Toolkit Binding Loader Specification](https://apcore-kit.apstack.org/spec/toolkit-bindings/#6-auto_schema); see also [Binding Loader](https://apcore-kit.apstack.org/toolkit/features/binding-loader/).
 
 #### 5.12.6 Discovery Mechanism
 
-Binding file discovery is controlled via `apcore.yaml` configuration:
-
-```yaml
-# apcore.yaml
-bindings:
-  dir: "./bindings"          # Default scan directory
-  pattern: "*.binding.yaml"  # File matching pattern (default)
-```
-
-The `bindings` section has exactly these two keys (`schemas/apcore-config.schema.json` `$defs/BindingsConfig`, `additionalProperties: false`).
-
-**The subject of this requirement is the binding loader, and its trigger is an invocation that does not name a directory.** Discovery is a *user-invoked* operation, not a lifecycle event.
-
-1. When a binding loader (`load_binding_dir` / `loadBindingDir` / the equivalent public entry point) is invoked **without an explicit directory argument**, it **MUST** resolve the scan directory from `bindings.dir` following §9.2's precedence — environment variable (`APCORE_BINDINGS_DIR`) > configuration file > default `"./bindings"` — and it **MUST** match candidate files in that directory against `bindings.pattern`, resolved through the same precedence chain with the default `"*.binding.yaml"`. The match is **A25** (§9.2.3), applied to each entry's **filename** — not its path, and not recursively into subdirectories.
-2. When a binding loader **is** given an explicit directory argument, that argument wins. The full order is: explicit argument > `bindings.dir` (env > file > default). `bindings.pattern` follows the same order against its own explicit argument. An implementation **MUST NOT** read `APCORE_BINDINGS_DIR` directly at the loader; the environment tier arrives through the ordinary `APCORE_*` override mechanism of §9.2, so that one precedence chain governs the key.
-3. Implementations **MUST NOT** scan a binding directory automatically as part of client or framework initialisation. Loading bindings is an action the application takes, and an implicit startup scan would add filesystem I/O to every client and change behaviour for every deployment that merely happens to have a `./bindings` directory.
-4. A relative `bindings.dir` is a path-typed value (§9.2.1); what it is resolved *against* is governed by §9.2.2 and is not decided here.
-5. When the resolved directory does not exist, the loader **MUST** fail, raising the implementation's binding-file error and naming the resolved directory in the message. It **MUST NOT** return an empty result. This holds whether the directory came from an explicit argument, from `bindings.dir`, or from the `"./bindings"` default.
-6. A pattern is never rejected. Every string is a valid A25 pattern (§9.2.3 requirement 2), so a loader **MUST NOT** raise on `bindings.pattern` for syntactic reasons; a pattern matching no file yields no modules, which is not an error in itself.
-
-Rationale for clause 1: two matchers can both claim "glob" and still disagree on every pattern other than a leading `*` followed by a literal suffix, so the clause names the algorithm (A25), not the syntax.
-
-Rationale for clause 5: a missing `acl.root` attaches nothing and **MUST NOT** synthesize an empty default-deny ACL (D-64), because ACL discovery is automatic and runs for every client, so a missing directory is the ordinary case. Binding loading is user-invoked (clause 3): an application that calls the loader expects bindings, so a missing directory is a mistake it has to be told about, not an empty result.
+Kit Toolkit owns external binding files, schema loading, target resolution, and `openai_strict` integration. Core registers explicit modules and validates the supplied schemas. The normative replacement is the [Kit Toolkit Binding Loader Specification](https://apcore-kit.apstack.org/spec/toolkit-bindings/#7-discovery); see also [Binding Loader](https://apcore-kit.apstack.org/toolkit/features/binding-loader/).
 
 #### 5.12.7 Validation Rules
 
-Implementations **MUST** perform the following validations when loading binding files:
-
-1. `module_id` conforms to Canonical ID format (§2.7)
-2. `target` can be resolved to valid callable
-3. Schema is valid (explicitly defined or auto_schema can generate)
-4. `module_id` doesn't conflict with registered modules (§2.6)
-5. Binding file itself conforms to `binding.schema.json` (see `schemas/binding.schema.json`)
+Kit Toolkit owns external binding files, schema loading, target resolution, and `openai_strict` integration. Core registers explicit modules and validates the supplied schemas. The normative replacement is the [Kit Toolkit Binding Loader Specification](https://apcore-kit.apstack.org/spec/toolkit-bindings/#8-validation-rules); see also [Binding Loader](https://apcore-kit.apstack.org/toolkit/features/binding-loader/).
 
 #### 5.12.8 Error Codes
 
-| Error Code | Description | Trigger Condition |
-|--------|------|---------|
-| `BINDING_INVALID_TARGET` | target format invalid | target doesn't conform to `module.path:callable_name` format |
-| `BINDING_MODULE_NOT_FOUND` | Module path can't be imported | import module_path fails; without runtime import, no handler supplied for `target` (§5.12.3) |
-| `BINDING_CALLABLE_NOT_FOUND` | Can't find target callable | Can't find specified function/method in module |
-| `BINDING_NOT_CALLABLE` | Target not callable | Resolved object is not callable |
-| `BINDING_SCHEMA_INFERENCE_FAILED` | Schema inference failed | No explicit Schema and auto_schema can't generate, or `auto_schema: false` with no other schema source (deprecated alias: `BINDING_SCHEMA_MISSING`) |
-| `BINDING_SCHEMA_MODE_CONFLICT` | Conflicting schema sources | An entry sets fields of more than one schema source (§5.12.2) |
-| `BINDING_STRICT_SCHEMA_INCOMPATIBLE` | Inferred schema not strict-compatible | `auto_schema: "strict"` and an inferred schema fails the strict-mode check (§5.12.5) |
-| `BINDING_FILE_INVALID` | Binding file invalid | File unreadable or malformed; `bindings` missing or not a list; entry without `module_id` / `target`; only one of `input_schema` / `output_schema`; invalid `auto_schema` value; `schema_ref` file missing or malformed; resolved binding directory missing (§5.12.6) |
-
+Kit Toolkit owns external binding files, schema loading, target resolution, and `openai_strict` integration. Core registers explicit modules and validates the supplied schemas. The normative replacement is the [Kit Toolkit Binding Loader Specification](https://apcore-kit.apstack.org/spec/toolkit-bindings/#9-error-codes); see also [Binding Loader](https://apcore-kit.apstack.org/toolkit/features/binding-loader/).
 ### 5.13 Display Overlay (Surface-Facing Presentation)
 
 #### 5.13.1 Normative Statement
@@ -3568,125 +3172,43 @@ Implementations **SHOULD** support `simplify_ids` as a convenience parameter dur
 
 ### 5.14 Convention Module Discovery (Zero-Decorator Modules)
 
+Kit Toolkit owns explicit discovery and metadata inference. Core registers explicit modules. See [CLI discovery](https://apcore-kit.apstack.org/cli/features/discovery/) and [Kit Toolkit](https://apcore-kit.apstack.org/spec/0.3-layer-architecture/).
+
 #### 5.14.1 Normative Statement
 
-Implementations **MAY** support a convention-based module discovery mechanism that allows plain functions (without decorators or imports) to be automatically registered as apcore modules. This provides the lowest possible barrier for users who want to add custom CLI commands, MCP tools, or A2A skills.
-
-Convention Module Discovery is an **optional** capability. Implementations that do not support it **MUST** still accept modules registered via `@module` decorators, YAML bindings, or class-based definitions.
+Kit Toolkit owns explicit discovery and metadata inference. Core registers explicit modules. See [CLI discovery](https://apcore-kit.apstack.org/cli/features/discovery/) and [Kit Toolkit](https://apcore-kit.apstack.org/spec/0.3-layer-architecture/).
 
 #### 5.14.2 Motivation
 
-Without it, adding a custom command to an apcore-based CLI requires learning the `@module` decorator API or writing YAML binding files. For users who just want to add a simple deploy script or utility command, this is unnecessary friction. Convention Module Discovery lets users drop a plain function file into a designated directory and have it auto-discovered as a module — with schema inference from type annotations and description extraction from docstrings.
+Kit Toolkit owns explicit discovery and metadata inference. Core registers explicit modules. See [CLI discovery](https://apcore-kit.apstack.org/cli/features/discovery/) and [Kit Toolkit](https://apcore-kit.apstack.org/spec/0.3-layer-architecture/).
 
 #### 5.14.3 Commands Directory Convention
 
-Implementations that support Convention Module Discovery **MUST** scan a designated directory (default: `commands/`) for source files containing plain functions.
-
-```text
-commands/                    ← convention directory
-  deploy.py                  ← one file = one or more modules
-  backup.py
-  monitoring/                ← subdirectories become group prefixes
-    health.py
-    metrics.py
-```
+Kit Toolkit owns explicit discovery and metadata inference. Core registers explicit modules. See [CLI discovery](https://apcore-kit.apstack.org/cli/features/discovery/) and [Kit Toolkit](https://apcore-kit.apstack.org/spec/0.3-layer-architecture/).
 
 #### 5.14.4 Function Discovery Rules
 
-Implementations **MUST** apply the following rules when scanning a convention source file:
-
-| Rule | Description |
-|------|-------------|
-| **Public functions only** | Functions starting with `_` are ignored. |
-| **Top-level only** | Nested functions and class methods are not discovered. |
-| **Type annotations required** | Functions without parameter type annotations **SHOULD** be skipped with a warning. |
-| **Docstring → description** | The first line of the function's docstring becomes the module `description`. Functions without docstrings **SHOULD** use `"(no description)"`. |
-| **Return type** | If the function has a return type annotation, it is used to generate `output_schema`. |
+Kit Toolkit owns explicit discovery and metadata inference. Core registers explicit modules. See [CLI discovery](https://apcore-kit.apstack.org/cli/features/discovery/) and [Kit Toolkit](https://apcore-kit.apstack.org/spec/0.3-layer-architecture/).
 
 #### 5.14.5 Module ID Generation
 
-The module ID for a convention-discovered function is generated as:
-
-```text
-module_id = "{prefix}.{function_name}"
-```
-
-Where:
-- `prefix` is derived from the file path relative to the commands directory: `commands/deploy.py` → `deploy`, `commands/monitoring/health.py` → `monitoring.health`
-- `function_name` is the Python/TypeScript/Rust function name
-
-If the source file contains a module-level `MODULE_PREFIX` constant, it **MUST** override the file-path-derived prefix:
-```python
-MODULE_PREFIX = "ops"  # overrides file-path prefix
-```
-
-If the source file contains a module-level `CLI_GROUP` constant, it is stored in `metadata["display"]["cli"]["group"]` for grouped CLI commands:
-```python
-CLI_GROUP = "ops"  # sets display.cli.group for all functions in this file
-```
+Kit Toolkit owns explicit discovery and metadata inference. Core registers explicit modules. See [CLI discovery](https://apcore-kit.apstack.org/cli/features/discovery/) and [Kit Toolkit](https://apcore-kit.apstack.org/spec/0.3-layer-architecture/).
 
 #### 5.14.6 Schema Inference
 
-Implementations **MUST** generate `input_schema` from the function's parameter type annotations using the same type-to-JSON-Schema mapping defined in §5.11.5.
-
-```python
-# commands/deploy.py
-def deploy(env: str, tag: str = "latest", replicas: int = 3) -> dict:
-    """Deploy application to target environment."""
-    ...
-```
-
-Inferred `input_schema`:
-```json
-{
-  "type": "object",
-  "properties": {
-    "env": {"type": "string"},
-    "tag": {"type": "string", "default": "latest"},
-    "replicas": {"type": "integer", "default": 3}
-  },
-  "required": ["env"]
-}
-```
-
-Parameters with default values are **not** included in `required`. The `self` and `ctx` parameters (if present) are always excluded.
+Kit Toolkit owns explicit discovery and metadata inference. Core registers explicit modules. See [CLI discovery](https://apcore-kit.apstack.org/cli/features/discovery/) and [Kit Toolkit](https://apcore-kit.apstack.org/spec/0.3-layer-architecture/).
 
 #### 5.14.7 Metadata Conventions
 
-Convention source files **MAY** define module-level constants to provide additional metadata:
-
-| Constant | Type | Maps to | Example |
-|----------|------|---------|---------|
-| `MODULE_PREFIX` | `str` | Module ID prefix (overrides file path) | `MODULE_PREFIX = "ops"` |
-| `CLI_GROUP` | `str` | `metadata["display"]["cli"]["group"]` | `CLI_GROUP = "ops"` |
-| `TAGS` | `list[str]` | Module `tags` field | `TAGS = ["devops", "deploy"]` |
-
-Function-level constants are not supported; use `@module` decorator for per-function metadata control.
+Kit Toolkit owns explicit discovery and metadata inference. Core registers explicit modules. See [CLI discovery](https://apcore-kit.apstack.org/cli/features/discovery/) and [Kit Toolkit](https://apcore-kit.apstack.org/spec/0.3-layer-architecture/).
 
 #### 5.14.8 Cross-language Syntax Reference
 
-| Language | File Extension | Function Pattern | Type System |
-|----------|---------------|-----------------|-------------|
-| Python | `.py` | `def func(param: type) -> type:` | PEP 484 type hints |
-| TypeScript | `.ts` | `export function func(param: type): type` | TypeScript types |
-| Rust | `.rs` | `pub fn func(param: Type) -> Type` | Rust types + `#[derive(JsonSchema)]` |
+Kit Toolkit owns explicit discovery and metadata inference. Core registers explicit modules. See [CLI discovery](https://apcore-kit.apstack.org/cli/features/discovery/) and [Kit Toolkit](https://apcore-kit.apstack.org/spec/0.3-layer-architecture/).
 
 #### 5.14.9 Integration with Display Overlay (§5.13)
 
-Convention-discovered modules are subject to the same display overlay system as any other module. A `binding.yaml` file **MAY** reference convention-discovered modules by their generated `module_id` to apply display overrides:
-
-```yaml
-bindings:
-  - module_id: deploy.deploy
-    display:
-      alias: deploy
-      cli:
-        group: ops
-        alias: deploy
-        description: Deploy app to production
-```
-
-This allows users to start with zero-config convention discovery, then progressively add display customizations without changing the function code.
+Kit Toolkit owns explicit discovery and metadata inference. Core registers explicit modules. See [CLI discovery](https://apcore-kit.apstack.org/cli/features/discovery/) and [Kit Toolkit](https://apcore-kit.apstack.org/spec/0.3-layer-architecture/).
 
 ### 5.15 Edge Case Handling
 
@@ -3766,7 +3288,7 @@ Implementations **MUST** enforce the following control flow invariants on the ex
 
 #### 5.16.1 Declarative Pipeline Configuration (`pipeline:`)
 
-The `pipeline` section of `apcore.yaml` (`schemas/apcore-config.schema.json` `$defs/PipelineConfig`) customizes the standard strategy (`context_creation` … `return_result`, [execution-pipeline.md](../features/execution-pipeline.md)). It has three keys, all optional, and implementations **MUST** apply them to the standard strategy in this order:
+The `pipeline` section of `apcore.yaml` (`https://github.com/apstack/apcore-kit/blob/main/schemas/apcore-config.schema.json` `$defs/PipelineConfig`) customizes the standard strategy (`context_creation` … `return_result`, [execution-pipeline.md](../features/execution-pipeline.md)). It has three keys, all optional, and implementations **MUST** apply them to the standard strategy in this order:
 
 1. `remove` — names of steps to take out of the strategy.
 2. `configure` — a map from step name to field overrides for a step already in the strategy.
@@ -3841,1242 +3363,175 @@ The optional `validation.pipeline.*` limits bound the step names and timeouts th
 !!! info "0.35 Transition — PEP/PDP Separation"
     In `apcore 0.35.0`, Core retains the unbypassable two-phase PEP `Authorizer` contract, minimal stubs, ACL-aware capability discovery (§6.10), and trusted identity delegation (§6.11) — see [0.35 Core Contracts §2](./0.35-core-contracts.md#2-p0-1-two-phase-authorization-pep-pipeline-and-final-snapshot-approval-binding). The official YAML `ACL` rule engine, handlers, and file loader (§6.1–§6.5, §6.8) migrate to **`apcore-kit/config`** implementing `Authorizer`. See [0.35 Migration Ledger](./0.35-migration-ledger.md).
 
+    The [Kit ACL rule engine specification](https://apcore-kit.apstack.org/spec/acl-rule-engine/) defines file loading, matching, auditing, and introspection. Hosts upgrading the concrete rule engine can follow [Kit's ACL migration guide](https://apcore-kit.apstack.org/migration/core-0.35-kit-0.3/#migrating-the-acl-rule-engine).
+
 ### 6.1 ACL Files
 
-```yaml
-# acl/global_acl.yaml
-
-$schema: "https://apcore.dev/acl/v1"
-version: "1.0.0"
-
-# Global rules (evaluated in order, first-match-wins)
-rules:
-  # Rule 1: System internal modules unrestricted
-  - callers: ["@system"]
-    targets: ["*"]
-    effect: allow
-    description: "System calls are always allowed"
-
-  # Rule 2: API layer can only call orchestration layer
-  - callers: ["api.*"]
-    targets: ["orchestrator.*"]
-    effect: allow
-    description: "API layer calls orchestration layer"
-
-  # Rule 3: Orchestration layer can call executor layer
-  - callers: ["orchestrator.*"]
-    targets: ["executor.*"]
-    effect: allow
-    description: "Orchestration layer calls executor layer"
-
-  # Rule 4: Forbid executor layer calling API layer
-  - callers: ["executor.*"]
-    targets: ["api.*"]
-    effect: deny
-    description: "Block reverse calls from executor to API"
-
-  # Rule 5: Everyone can call common modules
-  - callers: ["*"]
-    targets: ["common.*"]
-    effect: allow
-    description: "Common modules accessible to all"
-
-  # Rule 6: Conditional access to payment modules
-  - callers: ["api.*"]
-    targets: ["executor.payment.*"]
-    effect: allow
-    description: "Payment access restricted to admin/finance"
-    conditions:
-      identity_types: ["user"]
-      roles: ["admin", "finance"]
-      max_call_depth: 5
-
-# Default policy
-default_effect: deny
-
-# Audit configuration
-audit:
-  enabled: true
-  log_level: info
-  include_denied: true
-```
-
-**ACL Rule Fields:**
-
-| Field | Required | Type | Description |
-|-------|----------|------|-------------|
-| `callers` | **MUST** | `list[string]` | Caller patterns, at least one (OR logic: any match is sufficient). Arity is closed — §6.2.1. |
-| `targets` | **MUST** | `list[string]` | Target patterns, at least one (OR logic: any match is sufficient). Arity is closed — §6.2.1. |
-| `effect` | **MUST** | `"allow" \| "deny"` | Access decision |
-| `approval` | **MAY** | `"required" \| "not_required"` | Whether a call this rule allows must be put to a human; absent means `not_required` (§6.1.6) |
-| `description` | **SHOULD** | `string` | Human-readable rule description |
-| `conditions` | **MAY** | `object` | Additional conditions (all must pass, AND logic) |
-
-**Conditions sub-fields:**
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `identity_types` | `list[string]` | The current actor type must be in the list |
-| `roles` | `list[string]` | At least one current actor role must overlap |
-| `scopes` | Nonempty `list[string]` | The current actor must have every listed effective scope (§6.11) |
-| `subject_types` | Nonempty `list[string]` | The root subject type must be in the list (§6.11) |
-| `subject_roles` | Nonempty `list[string]` | At least one root subject role must overlap (§6.11) |
-| `max_delegation_depth` | `integer` (0–8) | The number of active delegation links must not exceed the threshold (§6.11) |
-| `max_call_depth` | `integer` | Call chain length must not exceed threshold |
-| `arguments` | `object` | Predicates over the call's argument **keys** (§6.1.7) |
-| `$or` | `list[object]` | Compound: passes if **any** sub-condition object passes (each sub-object's keys are AND-ed internally). Sub-objects **MAY** contain further compound operators. |
-| `$not` | `object` | Compound: passes if the wrapped condition object **fails**. An empty object **MUST** evaluate to false (fail-closed). |
-
-**Compound operators and async sub-conditions.** Implementations **MUST** evaluate `$or` / `$not` sub-conditions using the same evaluator mode (sync or async) as the enclosing call. An async-only sub-condition under a sync evaluator **MUST** be treated as **unevaluable** per §6.1.1 — *not* as unsatisfied — and **SHOULD** emit a warning. Handlers **SHOULD** therefore be registered for both sync and async paths.
-
-The table above lists the conditions every implementation provides. It is **not** a closed set: implementations **MUST** expose a registration API (`register_condition` / `registerCondition` and their async counterparts) so a deployment can add its own condition keys. A key outside the table is therefore not invalid by construction — it is valid exactly when a handler has been registered for it, which is a runtime property, not a document property.
+See the [Kit ACL rule engine specification](https://apcore-kit.apstack.org/spec/acl-rule-engine/#61-acl-files).
 
 #### 6.1.1 Unevaluable conditions {#611-unevaluable-conditions-v1220-100}
 
-A condition that **is false** and a condition that **cannot be evaluated** are different outcomes and **MUST NOT** be represented the same way.
-
-- A condition **is false** when a registered handler ran to completion and returned false, having understood the value it was given. This is an ordinary non-match: the rule does not apply to this call, and evaluation continues with the next rule.
-- A condition is **unevaluable** when the implementation cannot obtain an answer to the condition **as written**.
-
-"Unevaluable" is a **principle, not a closed list**. The situations below are the ones every implementation meets; an implementation that encounters another **MUST** classify it by the principle, and **MUST NOT** default it to UNSATISFIED because it is unlisted:
-
-1. the condition key has **no registered handler** resolvable on the evaluation path in use (§6.1.3);
-2. the handler **raised, threw, or panicked**;
-3. the handler was **asynchronous and could not be resolved** on the synchronous `check()` path (§6.1.3);
-4. the condition's **value is malformed for its key** — `$or` whose value is not a list, an **element of `$or` that is not a condition object**, `$not` whose value is not an object, or any value a handler cannot interpret as an instance of what that key means;
-5. **`conditions` itself is not a mapping.**
-
-!!! danger "Why 4 and 5 are unevaluable and not merely false"
-    A handler handed `$or: "not-a-list"` can return false, run to completion, and look
-    from the outside exactly like a handler that answered "no". It has not answered
-    the author's question — there is no question to answer, because the rule is
-    malformed. Recording that as UNSATISFIED would leave a `deny` rule carrying
-    `$or: "typo"` silently inert. The same holds for a `conditions` value that is not a
-    mapping, which a YAML load rejects but direct construction and runtime rule
-    insertion do not.
-
-Treating an unevaluable condition as a plain non-match is unsafe, and unsafe asymmetrically. A rule's `effect` decides which direction "does not match" points:
-
-| Rule `effect` | Condition is false | Condition is unevaluable |
-|---|---|---|
-| `allow` | rule does not match → continue | rule does not match → continue (**MUST NOT** grant); a carried `approval: required` becomes **pending** (rule 5) |
-| `deny` | rule does not match → continue | rule **MUST** take effect → the call is **denied** |
-
-Stated normatively:
-
-1. When a rule's conditions are unevaluable, the implementation **MUST** resolve the rule toward refusing access: a `deny` rule **MUST** match and deny; an `allow` rule **MUST NOT** match and **MUST NOT** grant.
-2. The implementation **MUST** record the failure in the audit entry: `handler_error` (§6.3.1) **MUST** be non-null and **MUST** name the offending condition's **path** (§6.1.4) and the reason. When more than one condition in a single `check()` is unevaluable, `handler_error` **MUST** report every one it determined, ordered **lexicographically by condition path** and separated by `"; "`. Ordering by path rather than by evaluation order is required because the two are not the same across languages — `serde_json`'s map is ordered while Python `dict` and JavaScript objects preserve insertion order — and by path rather than by key because a key may occur more than once at different points in a nested `$or` / `$not` tree, which leaves ordering by key undefined. Which failures are guaranteed to be *determined* is §6.1.4's subject.
-3. The implementation **MUST** emit a warning naming the condition path, the rule's index, and the rule's `effect`. The `effect` is required in the message because a misconfigured `deny` rule is the consequential case.
-4. An unevaluable condition **MUST NOT** raise out of `check()`. §6.3's return contract holds: `check()` returns a boolean.
-5. **An unevaluable `allow` rule's approval requirement is pending, not discarded.** Rule 1's "MUST NOT grant" means the rule steps aside from the authorization decision. A rule carries a second, independent axis — its approval requirement (§6.1.6) — and that axis **MUST NOT** be lost when the first resolves to unevaluable:
-
-    - **Record and continue.** When an `allow` rule carrying `approval: required` is unevaluable, the implementation **MUST** record a **pending approval requirement** and continue scanning. The rule itself still **MUST NOT** grant, per rule 1.
-    - **Compose on grant.** When authorization is subsequently granted — by a later `allow` rule **or** by `default_effect: allow` — the reported requirement **MUST** be the disjunction of the pending requirement and the granting rule's own. `matched_rule_index` names the rule that decided **access**, which is the granting rule and not the unevaluable one that raised the requirement: the same call therefore reports a different index depending on whether the projection was available, and that is correct rather than an inconsistency to reconcile. A pending requirement carried through `default_effect` yields `approval_required: true` with `matched_rule_index: null`, which is a legal combination.
-    - **A denial clears it.** When the final decision is `deny`, the approval requirement **MUST** be reported as `false`, and `matched_rule_index` **MUST** continue to name the rule that actually decided rather than the unevaluable one. "Denied **and** put it to a human" is the same meaningless state §6.1.6 rule 2 rejects on a single rule, and it is no more meaningful assembled from two.
-    - **Scope is required, and the existing classification already supplies it.** A rule whose `callers` / `targets` patterns do not match this call raises no pending requirement: a rule written about one caller **MUST NOT** attach a human to calls it was never written about. This needs no pattern test at the point the requirement is raised, and an implementation **MUST NOT** add one — §6.1.4 rule 4 already resolves a well-formed non-matching rule to UNSATISFIED without consulting its conditions, so it never reaches this rule at all, while §6.1.4.1 resolves a malformed-pattern rule to UNEVALUABLE *before* any pattern is read, so it does. Re-reading a malformed pattern field here is precisely the fail-open §6.1.4.1 exists to prevent.
-    - **Unknowable scope counts as scope.** A rule that is unevaluable because its own `callers` / `targets` field is **malformed** (§6.1.4.1) **MUST** raise the pending requirement. Its scope cannot be read, so it cannot be shown not to apply here. This is the one point at which a requirement attaches without a demonstrated pattern match, and it is consistent in severity with what the same malformed rule already does under `deny`, where an unreadable scope denies every call.
-
-    A pending requirement does not alter the audit record of the failure: `handler_error` still records the unevaluable condition per rule 2, and a pending requirement neither suppresses nor substitutes for it. Rule 3's warning **MUST** additionally name the requirement as pending when one is raised. A warning that says only "the `allow` rule does not match and MUST NOT grant" reads as "this rule had no further effect", which is wrong on a call that a later rule then grants with the requirement attached.
-
-!!! danger "Why the requirement outlives the rule that carried it"
-    The shape §6.1.7 is written for is a narrow approval rule ahead of a broad allow —
-    `git push --force` needs a human, `git push` does not. If an unevaluable narrow rule
-    merely stepped aside, the broad rule would grant with no requirement of its own:
-    `allow` with `approval_required: false` on exactly the call the operator gated, and a
-    `matched_rule_index` pointing at a rule that never mentioned approval.
-    `default_effect: allow` would reach the same end with no second rule at all. §6.9
-    rule 4 applies the same principle one layer out: a policy may **add** a requirement
-    and **MUST NOT** remove one the ACL set.
-
-    Requiring a human, rather than denying outright, is the right resolution: the
-    condition that could not be evaluated is the one that decides whether *this* call is
-    the dangerous one, so refusing would turn every ordinary `git push` into a hard
-    failure — the over-refusal §6.1.7 exists to eliminate.
-
-**Propagation through AND and the compound operators.** A `conditions` object combines its keys with AND, and `$or` / `$not` nest further objects, so the three outcomes need composition rules. They are three-valued (Kleene) logic, and they are normative — without them the same rule set resolves differently in different implementations:
-
-| Combination | Result |
-|---|---|
-| AND (a `conditions` object's keys) — any child UNSATISFIED | UNSATISFIED (an outright "no" wins, even if a sibling was unevaluable) |
-| AND — no child UNSATISFIED, at least one UNEVALUABLE | UNEVALUABLE |
-| AND — every child SATISFIED | SATISFIED |
-| `$or` — any child SATISFIED | SATISFIED (an outright "yes" wins, even if a sibling was unevaluable) |
-| `$or` — no child SATISFIED, at least one UNEVALUABLE | UNEVALUABLE |
-| `$or` — every child UNSATISFIED | UNSATISFIED |
-| `$not` — child SATISFIED | UNSATISFIED |
-| `$not` — child UNSATISFIED | SATISFIED |
-| `$not` — child UNEVALUABLE | **UNEVALUABLE** |
-
-`$not` of an unevaluable condition **MUST NOT** yield SATISFIED. Negating "no answer" into "yes" would let a misspelled key inside a `$not` satisfy the very rule it was meant to gate — the bypass this section exists to close, reintroduced one nesting level down.
-
-An implementation **MAY** short-circuit AND on the first UNSATISFIED child and `$or` on the first SATISFIED child, and is then not required to evaluate the remaining children. It **MUST NOT** short-circuit on UNEVALUABLE: the remaining children may still produce the decisive outcome.
-
-Short-circuiting applies to **handler execution only**, never to the precheck: §6.1.4 requires the whole `conditions` tree to be examined for structural and registry faults before any handler runs, so a misspelled key or a malformed operator is found and recorded whether or not a sibling would have short-circuited past it.
-
-What remains order-dependent is narrow and stated deliberately. `{"roles": ["admin"], "flaky": true}`, where `flaky` is registered but its handler throws, evaluated for a caller with no `admin` role: the precheck passes both keys, and an implementation that reaches `roles` first short-circuits AND on UNSATISFIED and never runs `flaky`. It therefore reports no `handler_error`, while an implementation that reaches `flaky` first reports one. Both are conformant — the **decision** is identical, and only an execution-origin diagnostic differs. An implementation that prefers fully deterministic diagnostics **MAY** evaluate every child; §6.1.4's guarantee covers configuration faults either way.
-
-!!! danger "Why an unevaluable condition cannot simply be a non-match"
-    If an unevaluable condition only made the rule not match, `deny` rules would be the
-    ones that fail open: a single misspelled key — `role:` for `roles:` — would turn a rule
-    its author believed was blocking into decoration, and the call would fall through to
-    the next rule or to `default_effect`. §7.9.4(4) requires that a typo cannot silently
-    disable an execution policy; this section extends the same guarantee to ACL rules.
+See the [Kit ACL rule engine specification](https://apcore-kit.apstack.org/spec/acl-rule-engine/#611-unevaluable-conditions-v1220-100).
 
 #### 6.1.2 Load-time validation of condition keys {#612-load-time-validation-of-condition-keys-v1220-100}
 
-Condition handlers are registered at **runtime** into a process-wide registry, and an ACL can legitimately be loaded before a deployment registers its custom handlers — configuration-driven discovery (`acl.root`, §9.1.1) commonly runs during framework bootstrap, ahead of application code. Load-time validation therefore **MUST NOT** be fatal:
-
-1. Loading or constructing an ACL **MUST NOT** fail because a rule references a condition key that has no registered handler at that moment.
-2. Loading or constructing an ACL **MUST** emit a warning for each such key, naming the rule index, the key, and the rule's `effect`.
-3. Implementations **MUST** provide an explicit validation entry point — named `validate_rules` (`validateRules`), **not** `validate_conditions`, because it reports structural faults in `callers` and `targets` as well (§6.1.4.1), returning findings of a type named `RuleValidationFinding` in every SDK — that reports every rule failing §6.1.4's precheck, so a deployment can assert on the result once registration is complete. It **MUST NOT** mutate the ACL, and **MUST** report, per finding, at least: rule index, fault **path** (§6.1.4), the offending key where one exists, rule `effect`, and the two resolvability flags of §6.1.3. Findings **MUST** be ordered by rule index, then lexicographically by path — by path and not by key, because a nested `$or` may carry the same key at several positions and ordering by key alone is then undefined.
-4. Every ACL entry point that accepts rules is covered — file loading, direct construction, and runtime rule insertion alike. An implementation **MUST NOT** validate only the file-loading path.
+See the [Kit ACL rule engine specification](https://apcore-kit.apstack.org/spec/acl-rule-engine/#612-load-time-validation-of-condition-keys-v1220-100).
 
 #### 6.1.3 Sync and async handler registries {#613-sync-and-async-handler-registries-v1220-100}
 
-"Registered" is not one property. Implementations keep **two** condition-handler registries, and `async_check()` consults the async registry first and then falls back to the sync one, while `check()` consults only the sync registry. The asymmetry is therefore one-directional:
-
-| Registered as | `check()` (sync) | `async_check()` |
-|---|---|---|
-| sync only — the built-in `identity_types`, `roles`, `max_call_depth`, `arguments` | resolves | resolves (falls back) |
-| both — the built-in `$or`, `$not` | resolves | resolves |
-| **async only** | **does not resolve → UNEVALUABLE (§6.1.1)** | resolves |
-| neither | UNEVALUABLE | UNEVALUABLE |
-
-An async-only key is thus a live rule on one path and an unevaluable condition on the other. Four consequences are normative:
-
-1. §6.1.2's validator **MUST** report `sync_resolvable` and `async_resolvable` as separate flags per finding, and **MUST NOT** collapse them into a single boolean. Without this, the same ACL validates differently depending on which registry an implementation consults, and an operator cannot tell an unregistered key from a key that is merely unusable on the path their application calls.
-2. Both flags mean **resolvable on that evaluation path**, not "present in that registry". `async_resolvable` is therefore the union of the two registries, because `async_check()` falls back to the sync one — a key registered only synchronously is `async_resolvable`. They are named `*_resolvable` rather than `*_registered` for exactly this reason: `async_registered` would read as a lookup in the async registry and be false for every built-in leaf handler, which resolves on both paths.
-3. For a fault that has **no condition key** — a malformed pattern field, a non-mapping `conditions`, a malformed `$or` **element** — both flags **MUST** be `false` and the finding's key field **MUST** be null. A malformed operator **value** is the other case and is *not* keyless: `$or: "nope"` is a fault attached to the `$or` key, so the finding **MUST** carry `$or` as its key, at path `$or`, with both flags still `false`. The flags describe the fault, not the key's registration — `$or` is always registered, and reporting it resolvable would say the malformed rule is fine. The flags answer "can this fault be resolved by evaluating on that path", and a structural fault resolves on neither. They **MUST NOT** be read as "is the key registered", which would report a malformed `$or` value as resolvable on both paths because `$or` itself has a handler.
-4. A finding **MUST** be emitted whenever `sync_resolvable` is false, including when `async_resolvable` is true — an application calling `check()` has a condition it cannot evaluate. A caller that only ever uses `async_check()` may choose to ignore such a finding; that choice belongs to the caller, not to the validator.
-
-A key that resolves on both paths is not a finding.
-
-This is diagnostics, not enforcement. The guarantee that a broken `deny` rule cannot silently pass traffic is §6.1.1's, and holds whether or not anyone calls the validator.
-
-**The executor's ACL step MUST take the async path (D-105).** An implementation whose ACL exposes an async evaluation entry point **MUST** use it from the executor's ACL step (`acl_check`), falling back to the synchronous one only when no async entry point exists. On the sync path a condition registered through `register_async_condition` is *async only* — the third row of the table above — and resolves to UNEVALUABLE, so an `allow` rule carrying it would stop granting and a `deny` rule carrying it would deny unconditionally rather than when the handler says so. Both directions are wrong, and the async condition registry would be unreachable from the only path that enforces.
+See the [Kit ACL rule engine specification](https://apcore-kit.apstack.org/spec/acl-rule-engine/#613-sync-and-async-handler-registries-v1220-100).
 
 #### 6.1.4 Structural and registry precheck {#614-structural-and-registry-precheck-v1250-100}
 
-Two requirements pull against each other unless the work is split. §6.1.1 rule 2 wants `handler_error` to be deterministic across implementations; the composition rules permit short-circuiting, which makes *evaluation order* — and therefore which failures are even reached — implementation-defined. And §6.5 keeps "conditions present, no context supplied" a non-match, which would let a misspelled key on a context-less call escape §6.1.1 entirely.
-
-Both are resolved by separating what can be decided **without a context and without running anything** from what cannot.
-
-**The precheck.** Before evaluating a rule, an implementation **MUST** examine that rule's structure — including its entire `conditions` tree, every branch nested inside `$or` and `$not` — and determine:
-
-- whether `callers` and `targets` are each a **list of strings** (§6.1.4.1);
-- whether `conditions` is a mapping (§6.1.1 case 5);
-- for each condition key, whether a handler is resolvable on the evaluation path in use (§6.1.1 case 1, §6.1.3);
-- for each compound operator, whether its value has the required shape (§6.1.1 case 4).
-
-The precheck is **context-independent** and **MUST NOT** invoke any handler. It examines structure and the registries only.
-
-**Ordering, normatively:**
-
-1. The precheck **MUST** run before §6.5's "conditions present but no context provided" check. A rule that fails the precheck is unevaluable **whether or not** the call supplied a context: a misspelled key is misconfigured regardless of who is calling. Otherwise `conditions: {mispelled: true}` on a `deny` rule would pass traffic whenever the caller carried no identity.
-2. A rule that **passes** the precheck and then finds no context still takes §6.5's path and does not match. A registered, context-dependent condition — `roles`, `identity_types`, `max_call_depth` — **MUST NOT** be treated as unevaluable merely because this call carried no context. It is answerable in principle; this caller just did not supply the input. §6.5 governs this case.
-3. The precheck **MUST NOT** short-circuit. It has no decisive outcome to short-circuit on, and its completeness is what makes §6.1.1 rule 2 achievable.
-4. **The precheck decides whether a rule can be evaluated; it MUST NOT enlarge the set of calls a rule applies to.** A rule that a *well-formed* pattern field definitively excludes from this call does not participate in the decision, and its faults elsewhere **MUST NOT** affect it. In order:
-
-    a. Precheck the **structure** of `callers` and `targets` (§6.1.4.1).
-    b. If a pattern field is **malformed**, the rule's scope is unknowable, so the rule **MUST** be unevaluable and resolve per §6.1.1's effect table.
-    c. If both pattern fields are well-formed and either fails to match, the rule **does not apply to this call**. Evaluation continues with the next rule, and any fault in the rule's `conditions` **MUST NOT** be consulted, reported in `handler_error`, or allowed to change this call's decision.
-    d. Only a rule whose patterns matched reaches the `conditions` precheck.
-
-5. **A precheck fault gates the rule; it does not enter the composition table.** §6.1.1's table says an outright "yes" wins an `$or` even when a sibling is unevaluable. That governs conditions the implementation actually **evaluated**. A fault the precheck found is different in kind: the rule is not well-formed enough to evaluate, so it is UNEVALUABLE as a whole and no sibling can rescue it.
-
-    `{"$or": [{"mispelled": true}, {"roles": ["dev"]}]}` for a caller who **has** `dev` is the discriminating case: the composition table alone would make the `$or` SATISFIED, and gating makes the rule unevaluable. Gating is what the principle demands — otherwise a typo is silent for exactly as long as some sibling keeps matching. Gating is also **required** for consistency with rule 1: a precheck fault must resolve a context-less call, where no condition is ever evaluated and the table has nothing to operate on.
-
-    The split is precheck versus execution, not structural versus everything. A **registered** handler that throws is execution-origin, so the table does apply: `{"$or": [{throwing_key: true}, {"roles": ["dev"]}]}` for a `dev` caller is SATISFIED, and an `allow` rule carrying it grants. Both directions are pinned by `../../conformance/fixtures/acl_handler_error.json`.
-
-    Without (c), one misspelled key in a narrowly scoped rule would decide calls that rule was never written about: `callers: ["api.*"]` with `conditions: {mispelled: true}` and `effect: deny` would deny a `worker.*` caller, which breaks first-match-wins. The fault is still real — `validate_rules()` (§6.1.2) reports every fault in every rule regardless of any call, and that is where a scoped rule's typo is meant to surface.
-
-**Determinism.** Because the precheck is context-independent, handler-free and exhaustive, its findings are a pure function of the rule. Every conforming implementation **MUST** therefore produce the **same set** of precheck-origin `handler_error` entries for the same rule, in the same order (§6.1.1 rule 2's path ordering). Diagnostics that originate in handler *execution* — a registered handler that throws, an async handler unresolvable on the sync path — carry no such guarantee, because execution may short-circuit.
-
-**Condition paths.** A finding names the position of the offending condition in the tree, not merely its key, because a key may appear at several positions:
-
-| Position | Path |
-|---|---|
-| a key `k` at the root of `conditions` | `k` |
-| a key `k` inside the *i*-th element of `$or` (0-based) | `$or[i].k` |
-| a key `k` inside `$not` | `$not.k` |
-| the `conditions` object itself | `$` |
-| the rule's `callers` / `targets` (§6.1.4.1) | `callers` / `targets` |
-| an `$or` element that is not a condition object | `$or[i]` |
-
-Paths nest, so a key inside `$not` inside the second `$or` branch is `$or[1].$not.k`. A fault that is not attached to a key — a malformed `$or` element, a non-mapping `conditions`, a malformed pattern field — is reported at the position of the malformed value itself and **MUST NOT** be skipped: skipping is how a whole `$or` branch disappears without anyone being told. Implementations **MUST** use this form; it is what `handler_error` orders by and what §6.1.2's validator reports.
+See the [Kit ACL rule engine specification](https://apcore-kit.apstack.org/spec/acl-rule-engine/#614-structural-and-registry-precheck-v1250-100).
 
 ##### 6.1.4.1 Malformed `callers` / `targets` {#6141-malformed-callers-targets-v1250-106}
 
-`callers` and `targets` are **lists of patterns**, and both the element type and the **arity** are constrained (§6.2.1). A value that is not a list of strings, or a list whose shape is outside §6.2.1's closure, is a malformed rule, and the precheck **MUST** classify it as unevaluable — resolving per §6.1.1's effect table, so an `allow` rule does not grant and a `deny` rule takes effect. It **MUST NOT** raise out of `check()`, and it **MUST NOT** be treated as a pattern set.
-
-Rationale: the failure is a fail-**open**. A bare string is iterable in several host languages, so `callers: "admin.*"` written where `callers: ["admin.*"]` was meant would iterate the string **character by character**; the `*` character is a valid pattern that matches everything, so an `allow` rule carrying that typo would grant access to **every caller**.
-
-`ACL.load` rejects a non-list `callers` / `targets`, so a YAML file cannot reach the type fault; direct construction and runtime rule insertion can, which is the same route §6.1.1 case 5 exists for. An implementation whose type system makes the value unrepresentable (for example a `Vec<String>` field) satisfies this half by construction and needs no runtime check.
-
-The **shape** half is different: no type system exempts an implementation from it, because a list type constrains the element type but not length or element content. §6.2.1 closes every entry point against a malformed shape, so what remains for this precheck is a value assigned onto a rule *after* it has already been accepted by an entry point — installed inside a live `ACL` (via `load`, direct construction, or `add_rule`) and mutated afterward through an accessor the caller already holds a reference to. That is the one route no entry point runs again to intercept. A rule mutated *before* it is ever offered to an entry point — including a rule handed to `ACL`'s own constructor as part of a list of already-built rule objects — is still being offered to an entry point for the first time, and **MUST** be rejected there like any other malformed rule reaching that entry point (§6.1.6 rule 3); construction cannot exempt a rule from the check every other rule in the same list gets merely because the rule object predates the `ACL` it is being handed to.
-
-**Special patterns:**
-
-| Pattern | Description |
-|---------|-------------|
-| `@external` | Matches calls with no caller_id (external entry points) |
-| `@system` | Matches calls where identity type is `system` |
-| `*` | Wildcard, matches all module IDs |
+See the [Kit ACL rule engine specification](https://apcore-kit.apstack.org/spec/acl-rule-engine/#6141-malformed-callers-targets-v1250-106).
 
 #### 6.1.5 The rule key set is closed {#615-the-rule-key-set-is-closed-v1270-107}
 
-`callers`, `targets`, `effect`, `approval`, `description` and `conditions` are the **complete** set of keys an ACL rule may carry (`approval` is defined in §6.1.6). Loading a rule with any other key **MUST** fail with `ACLRuleError`, naming the rule index and the offending key.
-
-This is the same principle §6.1.2 applies to condition keys, in the other half of the rule, and it can be stricter: an unknown **condition** key cannot fail the load, because `register_condition` writes to a runtime registry that discovery may legitimately precede. A rule **key** has no such excuse — the set is fixed by this section and by `schemas/acl-config.schema.json`, which declares `additionalProperties: false` on a rule.
-
-!!! danger "A dropped key widens an `allow` rule, silently"
-    If an unrecognised key were discarded, the rule would apply unnarrowed. On a `deny`
-    rule that is over-broad and therefore safe. On an `allow` rule it is a **privilege
-    escalation**: an operator who writes a key intending to restrict a rule gets a rule
-    with no restriction and no warning. This is the §6.1.1 defect class — a silent
-    fail-open produced by a key nothing evaluates — on the pattern side rather than the
-    condition side.
-
-**The `effect` value set is closed too, at every entry point.** `effect` accepts `"allow"` and `"deny"` and nothing else — §6.1's field table says **MUST** and `schemas/acl-config.schema.json` declares the enum. A rule carrying any other value **MUST** be rejected with `ACLRuleError` naming the offending value, and the rule index wherever the entry point has one — a rule under construction has no position yet, and an implementation **MUST NOT** invent one; it names the value alone. It **MUST** be rejected at **every** entry point that accepts a rule — file loading, direct construction, and runtime insertion — on §6.1.6 rule 3's reasoning, which applies here unchanged. `default_effect` is closed on the same terms, at every entry point that accepts one; its rejection names the offending value, there being no rule index to name. §6.2.1 closes a pattern array's **shape** on the same terms.
-
-An implementation **MUST NOT** resolve an unrecognised `effect` to a decision, nor pass it through as one. **Closing the entry points is the mechanism**: once every entry point rejects, no evaluation-time branch for an unrecognised value is reachable through any API this specification defines, and the decision read becomes total over the closed set rather than a fallback with a default arm. A value that arrives by some route outside those entry points — assigning the field on an already-constructed rule, which no constructor can intercept — is outside what this section can require: an implementation **MAY** guard it and **MUST NOT** silently normalise it.
-
-Rationale: reading an unrecognised value as `deny` is a fallback that looks safe and is not — under `default_effect: allow` a rule the operator wrote to permit becomes a rule that **denies everything it matches**, with no error and no warning, and the reading is only ever *accidentally* right on a `deny` rule. Passing the value through is worse: `effect: "Allow"` would surface as a verdict string no consumer parses, in `AccessDecision.access` and in the audit entry's `decision`, and the same literal comparison that decides whether the rule carries an approval requirement would silently drop the `approval: required` attached to it.
-
-**Reserved names.** `id`, `actions` and `priority` are reserved for future specification versions and are evaluated by no implementation. They are **rejected at load like any other unknown key**, and an implementation **SHOULD** name them as reserved in the error rather than merely unknown, because an operator who wrote `actions: ["describe"]` intended a restriction and deserves to be told the key does not exist yet rather than that they mistyped something. The schema does not declare them among a rule's properties, so `additionalProperties: false` catches them.
+See the [Kit ACL rule engine specification](https://apcore-kit.apstack.org/spec/acl-rule-engine/#615-the-rule-key-set-is-closed-v1270-107).
 
 #### 6.1.6 Authorization and approval are two results, not one {#616-authorization-and-approval-are-two-results-not-one-v1280-108}
 
-An ACL rule answers **two** independent questions, and folding them into one enumeration makes a meaningless state representable while forcing a real one to be spelled badly.
-
-- **Authorization** — may this caller reach this target at all? `allow` / `deny`.
-- **Approval requirement** — must *this particular call* be put to a human before it runs? `true` / `false`.
-
-"Denied **and** needs approval" is not a state that means anything, and "allowed **but** ask first" is not a third kind of denial. A rule therefore carries `effect` plus an orthogonal optional field:
-
-```yaml
-rules:
-  - callers: ["*"]
-    targets: ["cli.git_push"]
-    effect: allow
-    approval: required          # required | not_required (default)
-    conditions:
-      arguments: { has_key: ["force"] }
-```
-
-1. `approval` is optional; its absence means `not_required`. **`not_required` is the absence of a requirement, never the suppression of one.** Writing it explicitly on a rule asserts that *this* rule asks for no human; it does not cancel a requirement another rule raised, including a pending one under §6.1.1 rule 5. There is no way to spell "and cancel anything else" on a rule, deliberately — §6.9 rule 4 refuses that power to a module-scoped policy, and a rule further down the same file is not a better place to grant it.
-2. `approval: required` on a `deny` rule **MUST** be rejected at load with `ACLRuleError`. The combination has no meaning, and silently ignoring one half of a governance rule is the failure mode §6.1.5 exists to prevent.
-3. The combination **MUST** be rejected at **every** entry point that accepts a rule — file loading, direct construction, and runtime insertion. An `add_rule` that returns nothing by its own contract is not exempt: an implementation **MUST** either provide a fallible variant beside it or fail loudly, in whatever way that language already signals an unconstructable value. A `deny` rule never reaches the approval gate, so a requirement attached to one can only ever mislead the operator who wrote it, and accepting it through one entry point while rejecting it at the others is worse than either.
-4. The field depends on the closed rule key set (§6.1.5). An implementation that dropped unknown keys would read a `deny`-with-`approval` rule as a bare rule and act on half of what the operator wrote.
-
-**Why this cannot be expressed with the other mechanisms.** Without this field, the ACL can refuse on arguments and `ApprovalHandler` can wave a call through on arguments, but neither can *ask* on arguments, and asking is the entire purpose of the approval gate — a refusal is not a question. Every other decision point that can read a call's arguments is unable to escalate it to a human, and the one point that decides whether to ask a human (§7.9's policy resolution) is forbidden by rule 2 of §7.9.6 from consulting them.
+See the [Kit ACL rule engine specification](https://apcore-kit.apstack.org/spec/acl-rule-engine/#616-authorization-and-approval-are-two-results-not-one-v1280-108).
 
 #### 6.1.7 The `arguments` condition {#617-the-arguments-condition-v1280-108}
 
-One **built-in** condition key, part of the condition language §6.1 defines rather than beside it:
-
-| Predicate | Passes when |
-|---|---|
-| `has_key` | **any** of the named keys is present in the call's arguments |
-| `has_all_keys` | **every** named key is present |
-| `has_none_of` | **none** of the named keys is present |
-
-**No predicate reads a value, and that is a design constraint rather than a first cut.** Three reasons, in order of weight:
-
-1. Argument values may contain secrets. Access rules operate on key presence so argument values stay out of governance decisions and `handler_error` diagnostics. Observability capture applies the configured redaction rules in §10.6.1 when the module has no input schema.
-2. The arguments are **unvalidated**. The ACL check is Step 4 and input schema validation is Step 7, so a value may be absent, of the wrong type, or malformed. Key presence is the one question that is well-defined on unvalidated input.
-3. Key presence answers the driving requirement. "Did this call carry `--force`?" is a presence question.
-
-Value-level predicates (`equals`, `matches`, ordering comparisons) are deliberately **not** specified. If they are added later they **MUST** carry a precondition that the module declares an `input_schema`, or resolve as unevaluable under §6.1.1.
-
-**It is built-in and requires no registration.** `register_condition` writes runtime code into a process-wide registry; a deployment-registered argument handler would be exactly the unauditable host code §7.9.6 rule 2 exists to keep out of a governance verdict. A fixed vocabulary keeps the decision reproducible from the ACL document. This says the condition needs no registration, not that `register_condition` is forbidden from replacing it: that call can already replace `roles`, which is equally consequential, and special-casing one built-in would be arbitrary. A deployment that replaces a built-in condition owns the consequence. Being built-in also means §6.1.4's precheck covers it: `argument:` written for `arguments:` is an unregistered condition key, so the rule is unevaluable rather than silently inert.
+See the [Kit ACL rule engine specification](https://apcore-kit.apstack.org/spec/acl-rule-engine/#617-the-arguments-condition-v1280-108).
 
 #### 6.1.8 The governance projection {#618-the-governance-projection-v1280-108}
 
-The `arguments` condition reads a **governance projection** of the call's arguments, not the arguments themselves and not `redacted_inputs`.
-
-1. Implementations **MUST** compute the projection during module lookup (Step 3) and make it available to the ACL check (Step 4). The ordering is normative.
-2. The projection **MUST** carry the argument **key set**, and **MAY** carry each key's JSON type. It **MUST NOT** carry any argument value. A projection that structurally cannot hold a value cannot leak one, whatever a future predicate does with it.
-3. The projection **MUST** be computed by the framework and **MUST NOT** be accepted from caller-supplied input. Where an implementation carries it on a context object that is also deserialized from the wire, the field **MUST** be transient — excluded from serialization and ignored on deserialization. A caller that could supply its own projection could satisfy `has_none_of` for a call whose arguments say otherwise, which turns the condition into a caller-controlled switch.
-4. How the projection reaches the condition is **idiomatic** and unconstrained: carrying it on the execution context and passing it as an argument to the check are both conforming, as long as rules 1–3 hold. What is fixed is that the condition sees it and that a caller cannot forge it.
-5. Implementations **MUST NOT** substitute `redacted_inputs`. It carries the observability values captured under §10.6.1. Rule 2 defines the input to a governance decision.
-
-**Well-formedness and availability.** Four cases, all resolving to UNEVALUABLE under §6.1.1's principle rather than to a boolean. The direction matters: every one of them is a shape where "false" would be safe on a `deny` rule and **fail open on an `allow` rule**, which is the defect class §6.1.1 exists to close.
-
-1. **No projection available.** `check()` is public API and a caller that is not the Executor may invoke it without one. The condition is UNEVALUABLE. It **MUST NOT** be evaluated against an empty stand-in: `has_none_of` over an empty key set is *satisfied*, so an `allow` rule would grant for a call whose arguments were never seen.
-2. **`arguments: {}`** — an empty predicate object. UNEVALUABLE, not vacuously satisfied, for the same reason §6.1's table gives for an empty `$not`.
-3. **An unrecognised predicate name** inside `arguments` (`has_keys` for `has_all_keys`). UNEVALUABLE. The predicate vocabulary is closed exactly as the rule key set is (§6.1.5), and for the same reason: a name nothing evaluates would otherwise be dropped and leave the rule wider than written.
-4. **A malformed predicate value** — not a list of strings. UNEVALUABLE, per §6.1.1 case 4.
-
-Empty predicate *arrays* are well-formed and carry ordinary set semantics: `has_key: []` is unsatisfied, `has_all_keys: []` and `has_none_of: []` are satisfied. They are not misconfigurations, merely vacuous.
-
-**§6.1.4's precheck covers the predicate structure**, not only the `arguments` key's registry status. Cases 2–4 are decidable without a context and without running a handler, so they are precheck faults and `validate_rules()` **MUST** report them — which is what makes a malformed predicate visible at deploy time rather than at the first call that trips it.
-
-**The condition path of an `arguments` fault descends to the offending predicate.** §6.1.4 descends into structure — a fault beneath `$or` is reported at `$or[1].k`, not at `$or` — and the reason carries over unchanged: `arguments: { has_key: ["a"], has_keys: ["b"] }` has one bad predicate among good ones, and a finding that says only `arguments` does not say which.
-
-1. A fault attributable to one predicate — an unrecognised name (case 3) or a malformed value (case 4) — **MUST** be reported at `arguments.<predicate>`, using the name **as written**: `arguments.has_keys` for the misspelling, so the finding names the string the author typed and can be searched for.
-2. A fault with no predicate to name — a non-mapping `arguments` value, or the empty object of case 2 — **MUST** be reported at `arguments`. These two are terminal: a value that is not a mapping of predicates has no predicates to walk.
-3. **Every** faulty predicate in one `arguments` block **MUST** be reported, one finding each, and the walk **MUST NOT** stop at the first. §6.1.4 requires the precheck to walk the whole rule structure so that a fault is always found and always reported, and a block is part of that structure. Reporting only the first would also make the *choice* of which one to report observable, and "the first" is not a pure function of the rule: `{ has_key: "force", zzz: [...] }` has both a malformed value and an unrecognised name, and an implementation that checks names before values would report a different path from one that walks predicate by predicate. Reporting both removes the question rather than answering it.
-4. Both forms compose under `$or` / `$not` exactly as any other path does: `$or[1].arguments.has_keys`.
-
-This is a path rule, not a message rule. Findings order by path (§6.1.4), which orders a block's own findings by predicate name.
-
-**`_approval_token` is excluded from the projection.** It is framework-owned protocol machinery, not caller input — §7.9.6 rule 5 strips it before policy resolution for the same reason. Including it would make a Phase B resume present a different argument shape to governance than the original call, so `has_none_of` would decide differently on the two halves of one logical call.
+See the [Kit ACL rule engine specification](https://apcore-kit.apstack.org/spec/acl-rule-engine/#618-the-governance-projection-v1280-108).
 
 ### 6.2 Rule Matching
 
-Implementations **MUST** perform pattern matching according to the following algorithm:
-
-```text
-Algorithm: match_pattern(pattern, module_id)
-
-Input:
-  pattern   — ACL pattern (e.g., "api.*", "*.validator.*", "executor.email.send_email")
-  module_id — Module Canonical ID to match
-
-Output:
-  matched — boolean
-
-Steps:
-  1. If pattern == "*" → Return true
-  2. If pattern doesn't contain "*":
-     → Return pattern == module_id (exact match)
-  3. Split pattern by "*" into segments
-  4. Use greedy matching algorithm:
-     a. pos ← 0
-     b. For each segment (non-empty):
-        - Find segment in module_id[pos:]
-        - If not found → Return false
-        - pos ← Found position + len(segment)
-     c. If pattern doesn't end with "*" → module_id must end with last segment
-  5. Return true
-
-Complexity: O(m × n), where m is pattern length, n is module_id length
-```
-
-**A08 has exactly one metacharacter.** `*` is a wildcard; **every other character is a
-literal**, `?`, `[`, `]`, `{`, `}` and `\` included. A08 is deliberately *not* A25
-(§9.2.3), which is the matcher for every other pattern-valued value in this specification
-and which also honours `?`. The two surfaces do not overlap: A08 matches module IDs in ACL
-rules and in `match_modules` (§5.16); A25 matches filenames, field names, event types and
-`path_filter`. Keeping A08 narrow is a security decision, not an oversight — see §6.2.2
-for the one observable consequence and the diagnostic that closes it.
-
-```yaml
-rule_matching:
-  # Wildcard support
-  wildcards:
-    - "*"           # Match any
-    - "api.*"       # Match all under api
-    - "*.validator.*"  # Match validator in any layer
-
-  # Evaluation order: first-match-wins
-  order: "Rules are evaluated in definition order; the first matching rule determines the decision"
-```
+See the [Kit ACL rule engine specification](https://apcore-kit.apstack.org/spec/acl-rule-engine/#62-rule-matching).
 
 ### 6.2.1 Compound Operators in Pattern Arrays
 
-The `callers` and `targets` pattern arrays **MAY** use the compound operators `$or` and
-`$not` as the **first element** to alter the default OR-of-patterns semantics.
-
-| Form | Operands | Semantics |
-|---|---|---|
-| `[p1, p2, ...]` | at least 1 | The default. **MUST** match the module ID if any of `p1, p2, …` matches. |
-| `["$or", p1, p2, ...]` | at least 1 | **MUST** match the module ID if any of `p1, p2, …` matches. Observably equivalent to a flat list (which is also OR-ed) but documents intent explicitly. |
-| `["$not", p]` | exactly 1 | **MUST** match the module ID if `p` does **not** match. |
-
-**A pattern array is FLAT. The operators do not nest and there is no precedence.** An
-operand is always a plain pattern string, never a nested array and never another operator.
-There is exactly one operator position — index 0 — and everything after it is an operand.
-`$or` and `$not` therefore have **two different grammars** in this specification, and only
-one of them nests:
-
-| | in `conditions` (§6.1.1) | in a pattern array (this section) |
-|---|---|---|
-| operand | a condition **object** | a pattern **string** |
-| nesting | arbitrary — `$or[1].$not.k` is a defined path (§6.1.4) | **none** |
-| how many operators per expression | any number, at any depth | exactly one, at index 0 |
-
-A reserved token at any index other than 0 is therefore **not** a nested operator and
-**not** a usable pattern: `["$or", "$not", "a"]` is not "or-of-not", and
-`["a", "$not", "b"]` is not "a, but not b". Both are rejected — see the closure below.
-Rejecting the token outside index 0 is what makes the reserved-token guarantee hold by
-construction: no pattern array can carry `"$or"` or `"$not"` as a literal pattern.
-
-**Not every intent is expressible in one pattern array, and that is deliberate.**
-`NOT (a OR b)` has no single-array form: `$not` takes exactly one operand and the array's
-own combinator is OR, so there is no way to write "neither `a` nor `b`" as one field. Use a
-glob when the excluded patterns share a prefix, and otherwise **first-match-wins with two
-rules**, which is the idiom §6.3 already provides:
-
-```yaml
-rules:
-  # "everything except executor.secrets.a and executor.secrets.b"
-  - callers: ["*"]
-    targets: ["$or", "executor.secrets.a", "executor.secrets.b"]
-    effect: deny
-    description: "Excluded targets, refused first"
-  - callers: ["*"]
-    targets: ["*"]
-    effect: allow
-    description: "Everything else"
-default_effect: deny
-
-audit:
-  enabled: true
-  include_denied: true
-  log_level: info
-```
-
-!!! warning "The two-rule form is not a drop-in replacement inside an existing rule list"
-    The two forms differ in what happens to the excluded calls. `["$not", p]` makes the
-    rule **not match** `p`, so evaluation **continues** and a later rule may still decide
-    it. A leading `deny` on `p` **ends** the scan for `p`. They agree only when nothing
-    after the rule could have matched `p` and `default_effect` would have refused it
-    anyway — which is true of the complete policy above and is **not** true in general.
-    Inserting a leading `deny` into an existing rule list changes the decision for every
-    call that a later rule was written to allow. Rewriting a rule into this form is a
-    change to the policy's order, not a local substitution.
-
-**Worked examples.** Every legal form, and every form that looks legal and is not:
-
-```yaml
-# ---- legal ----
-targets: ["executor.*"]                       # one pattern
-targets: ["api.*", "worker.*"]                # OR, implicitly
-targets: ["$or", "api.*", "worker.*"]         # OR, explicitly — same meaning, states intent
-targets: ["$or", "api.*"]                     # one operand under $or is legal, if pointless
-targets: ["$not", "executor.secrets.*"]       # "anything that is not executor.secrets.*"
-
-# ---- rejected: arity (§6.2.1 closure) ----
-targets: []                                   # no operands — matches nothing, so the rule is no rule
-targets: ["$or"]                              # OR over nothing
-targets: ["$not"]                             # negation of nothing
-targets: [""]                                 # the empty pattern matches no legal module ID
-targets: ["$not", "a", "b"]                   # $not takes EXACTLY one operand — write two rules
-
-# ---- rejected: a reserved token outside index 0 (there is no nesting) ----
-targets: ["$or", "$not", "a"]                 # NOT "or-of-not"
-targets: ["api.*", "$not", "cli.*"]           # NOT "api.* but not cli.*". No such form exists.
-
-# ---- legal, but reported by validate_rules() as matching nothing (§6.2.1 tier 2) ----
-targets: ["$not", "*"]                        # "not everything" is well-formed and matches nothing
-```
-
-**Arity is part of the form, and the set of arities is closed.** A pattern
-array **MUST** carry at least one operand and every element **MUST** be a non-empty string:
-`callers` and `targets` **MUST NOT** be empty, no element **MUST** be the empty string,
-`$or` at index 0 **MUST** be followed by at least one pattern, `$not` at index 0 **MUST**
-be followed by exactly one, and `$or` / `$not` **MUST NOT** appear at any index other
-than 0. A rule violating any of these **MUST** be rejected
-with `ACLRuleError`, naming the field (`callers` / `targets`) and the rule index wherever
-the entry point has one — a rule under construction has no position yet, and an
-implementation **MUST NOT** invent one (§6.1.5). It **MUST** be rejected at **every** entry
-point that accepts a rule — file loading, direct construction, and runtime insertion — on
-§6.1.6 rule 3's reasoning, which applies here unchanged. **Closing the entry points is the
-mechanism**, exactly as it is for the `effect` value set. `schemas/acl-config.schema.json`
-declares the same closure (`$defs/PatternArray`).
-
-!!! danger "A pattern array with no operands is not a narrow rule; it is no rule"
-    Read as a scope decision, `[]`, `["$or"]` and `["$not"]` match nothing, so the rule is
-    inert and the decision tracks `default_effect` exactly. On an `allow` rule that is
-    merely useless. On a `deny` rule under `default_effect: allow` it is a **fail-open**:
-    the call the operator wrote the rule to block is permitted, by a rule that loaded
-    without error. A YAML file reaches this shape — `ACL.load` rejects an **omitted**
-    `callers` / `targets` as a missing field, and it is this closure that rejects an
-    **empty** one.
-
-    No single non-match can be called fail-closed: which direction "does not match" points
-    is decided by the rule's `effect` (§6.1.1).
-
-**`$not` takes exactly one operand.** The only other available reading — consult `p1` and
-ignore the rest — makes the form silently **wider than written**:
-`targets: ["$not", "secrets.a", "secrets.b"]` on an `allow` rule would read as "anything
-but `secrets.a`", and `secrets.b` — the second target the operator excluded — would be
-**granted**. A future version **MAY** define the multi-operand form as
-`NOT (p1 OR p2 …)`, which is the reading an operator writing it already has; rejecting it
-now is what keeps that option open, because nothing can come to depend on another reading
-in the meantime.
-
-**A well-formed array that can still match nothing is reported, not rejected.** Closing the
-arities above does not exhaust the shapes that make a rule inert, and an implementation
-**MUST NOT** read the closure as though it did. A pattern array that is well-formed under
-every rule above and that **matches no legal module ID for any input** is a rule that
-protects nothing, and `validate_rules()` (§6.1.2) **MUST** report it — with the same finding
-shape as a structural fault: path `callers` / `targets`, a **null** key, and both
-resolvability flags `false`. It **MUST NOT** be rejected and **MUST NOT** change any access
-decision.
-
-The criterion is normative and the list is a **minimum**, not a closed set. Every
-implementation **MUST** detect at least:
-
-- `["$not", p]` where `p` matches every module ID — `*`, `**`, or any pattern consisting
-  only of wildcards. `!true` is false for every input, so the rule fires for nothing.
-- `["@external"]` as a **`targets`** pattern. `@external` is the caller-side sentinel §6.5
-  substitutes for a null `caller_id`; no module ID is `@external`, so as a target pattern it
-  matches nothing. It remains entirely legal in `callers`, which is what it is for.
-
-The array is judged **as a whole**, never element by element. The criterion is that *the
-array* matches no legal module ID, so a flat or `$or` array is reported only when **every**
-operand is unmatchable: `targets: ["@external"]` is reported and
-`targets: ["api.*", "@external"]` is **not**, because `api.*` still matches. The MUST-detect
-list above names whole-array shapes and would otherwise be readable as "report any
-occurrence of the token", which would report a rule that works.
-
-An implementation **MAY** report further shapes it can prove match nothing. Divergence in
-this finding set between implementations is **acceptable and expected**, and is the reason
-this is a validator finding rather than a rejection: §6.1.4's determinism guarantee binds
-precheck-origin diagnostics because they feed `handler_error` and the decision, and tier-2
-findings feed neither. A rejection whose predicate differed between implementations would
-mean the same ACL file loads in one language and fails in another, which is the
-cross-language split §6.1.5 exists to prevent. §6.1.3's sentence governs: *this is
-diagnostics, not enforcement.*
-
-**The backstop, for the route no entry point covers.** A value that arrives outside the
-entry points — assigning `callers` or `targets` on a rule that has *already been accepted
-through an entry point*: installed inside a live `ACL` and mutated afterward through an
-accessor the caller already holds a reference to — is outside what a rejection reaches,
-because no entry point runs again once that point is past. This is narrower than "any rule
-object currently holding a bad value": a rule mutated before it is *first* offered to an
-entry point — `ACL`'s own constructor included, since it accepts a list of rule objects
-exactly as `add_rule` accepts one — **MUST** still be rejected there like any other
-malformed rule reaching that entry point. Only a rule already past every entry point is left
-to this backstop. Unlike an unrecognised `effect`, which once the entry points are closed is
-never read again, a mutated pattern array **is** read: the matcher consults it on the next
-`check()`. A pattern array that reaches evaluation violating any clause of the closure above
-is therefore a **precheck fault** under §6.1.4.1, on the same terms as a malformed type:
-the rule's scope is unreadable, the rule is UNEVALUABLE, and §6.1.1's effect table decides
-— a `deny` rule takes effect and denies, an `allow` rule does not match and **MUST NOT**
-grant. `validate_rules()` (§6.1.2) **MUST** report it as §6.1.3 rule 3's keyless structural
-fault: path `callers` / `targets`, a **null** key, and both resolvability flags `false`.
-
-An arity fault is a malformed pattern field like any other, with no partially-readable
-tier. In particular §6.1.1 rule 5's "unknowable scope counts as scope" applies unchanged:
-a rule carrying `approval: required` whose pattern field is malformed **MUST** raise the
-pending requirement. `targets: []` is legible as an empty scope in a way `targets: 3` is
-not, and an implementation **MUST NOT** act on that difference — deciding per fault kind
-whether a field is "readable enough" is a per-implementation judgement call, and the
-direction it would resolve is toward asking a human less often.
-
-**Two points of order.**
-
-1. **`add_rule` re-validates the rule it is handed.** A rule offered to runtime insertion **MUST** be validated at that moment, whatever its history — including a rule that was well-formed when constructed and has since had `callers` or `targets` assigned. An implementation **MUST NOT** rely on the rule type's own construction-time check to cover this entry point. §6.1.5 leaves mutation-then-use of `effect` to a **MAY**, which is sound there because a closed `effect` is never read again; a pattern array **is** read, by the matcher, on the next `check()`.
-2. **Validation order is `effect` → `approval` → `callers` / `targets`, and rule index dominates all three.** A rule that is bad on more than one axis **MUST** be refused for the first axis it fails, and a rule set with more than one bad rule **MUST** be refused for the **lowest-indexed** bad rule — an implementation **MUST NOT** sweep one axis across every rule before looking at the next axis. **"Axis" here means every per-rule check the entry point performs, not only the three named above.** A loader has others that the other entry points cannot have — the rule key set (§6.1.5), a missing `callers` / `targets`, the value types — and each is an axis for this purpose: a file carrying `effect: "Allow"` on rule 0 and an unknown key on rule 1 is refused for rule 0. Both halves are required for the same reason: so one file produces one error, whichever entry point it arrives through and whichever implementation reads it.
-
-    The pattern fields are **one axis**, covering §6.1.4.1's type fault and this section's shape closure together, and `callers` precedes `targets` throughout. Within the axis the type fault comes first — a value must be a list of strings before its arity means anything — **wherever both can surface**, which is a loader (it rejects both) and the precheck (it reports both). An entry point that accepts an already-built rule object rejects the shape fault and leaves the type fault to §6.1.4.1's precheck; that asymmetry is deliberate, and is why this sentence is scoped rather than absolute.
-
-    **`default_effect` is judged before any rule.** It is not a rule and has no index, so the ordering above does not reach it — yet a file wrong in both `default_effect` and a rule is precisely the "one file, one error" case this paragraph exists for, and would otherwise name the rule at one entry point and `default_effect` at another. It **MUST** be validated first, at every entry point that accepts one — **first meaning ahead of the file-level checks on the `rules` collection itself**, not merely ahead of the individual rules. A document that is both missing `rules` and carrying an unrecognised `default_effect` is refused for the `default_effect`. That boundary is stated because it is the one place "first" is genuinely ambiguous; a doubly malformed document is refused either way, and only the message differs, which is exactly what this paragraph makes deterministic.
-
-**Reporting order is a separate question.** `validate_rules()` (§6.1.2 rule 3) orders findings by rule index, then **lexicographically by path**, so a pattern fault **interleaves** with condition faults — `$or[0].k` before `callers` before `roles` before `targets` — rather than being grouped ahead of them. Point 2 above governs which single refusal a *rejecting* entry point raises; it does not regroup what a *reporting* validator returns.
-
-**At most one finding per field, and the closure wins.** A field that fails the closure above is reported for that failure and **MUST NOT** also be reported as never-matching: the never-matching criterion presumes a well-formed array, so evaluating it against a malformed one is meaningless. Without this, implementations agree on every decision and disagree on finding *counts*.
+See the [Kit ACL rule engine specification](https://apcore-kit.apstack.org/spec/acl-rule-engine/#621-compound-operators-in-pattern-arrays).
 
 ### 6.2.2 `?` in an ACL Pattern Is Dead, and MUST Be Reported
 
-A08 (§6.2) has exactly one metacharacter, `*`. `?` is a literal, and §2.7's grammar
-forbids `?` in a module ID, so **an ACL pattern containing `?` matches nothing and can
-never match anything.** In a `deny` rule that is a guard which protects nothing; in an
-`allow` rule it is a grant that never fires and sends its author looking elsewhere. Either
-way the author meant a wildcard — `?` is a wildcard in every other pattern surface this
-specification defines (A25, §9.2.3) — and got a rule that is silently inert.
-
-1. Loading a rule set **MUST NOT** fail on such a pattern. It **MUST** emit a warning
-   naming the rule index, the field (`callers` / `targets`) and the pattern as written.
-2. `validate_rules()` (§6.1.2 rule 3) **MUST** report it, at the path of the offending
-   field, ordered with every other finding by rule index then path.
-3. The pattern's **meaning is unchanged**: `?` stays a literal and the rule keeps matching
-   nothing. This clause adds a diagnostic and changes no decision — deliberately, because
-   the alternative (promoting `?` to a wildcard in A08) would widen `allow` rules that are
-   otherwise inert, and a change to an authorization matcher does not widen access without
-   an operator's consent.
-
-This is the same shape as §6.1.2's unregistered-condition-key rule: a policy statement
-that cannot do what its author intended is a deploy-time finding, never a silent one, and
-never a load-time failure that would break bootstrap ordering.
+See the [Kit ACL rule engine specification](https://apcore-kit.apstack.org/spec/acl-rule-engine/#622-in-an-acl-pattern-is-dead-and-must-be-reported).
 
 ### 6.3 Rule Evaluation Algorithm
 
-Implementations **MUST** evaluate ACL rules using a **first-match-wins** strategy. Rules are evaluated in definition order (not sorted by priority). The first rule whose patterns match the caller_id and target_id determines the access decision.
-
-**Naming Convention:**
-- **Wire Format (JSON)**: All data transfer structures (e.g., Audit Logs, Context sync) **MUST** use `snake_case` (e.g., `caller_id`, `target_id`).
-- **SDK Surface**: Implementations **SHOULD** use idiomatic naming (e.g., `callerId` in TypeScript, `caller_id` in Python).
-
-```text
-Algorithm: evaluate_acl(caller_id, target_id, rules, default_effect, context)
-
-Input:
-  caller_id      — Caller module ID (null means external call, treated as "@external")
-  target_id      — Called module ID
-  rules          — Rule list (evaluated in definition order)
-  default_effect — Default policy ("allow" | "deny")
-  context        — Execution context (optional, used for condition evaluation)
-
-Output:
-  decision — { effect: "allow" | "deny", matched_rule: Rule | null }
-
-Steps:
-  1. effective_caller_id ← caller_id ?? "@external"
-  2. For each rule ∈ rules (in definition order):
-     a. caller_matched ← false
-        For each pattern ∈ rule.callers:
-          If pattern is "@external" and caller_id is null → caller_matched ← true; break
-          If pattern is "@system" and context.identity.type == "system" → caller_matched ← true; break
-          If match_pattern(pattern, effective_caller_id) → caller_matched ← true; break
-     b. target_matched ← false
-        For each pattern ∈ rule.targets:
-          If match_pattern(pattern, target_id) → target_matched ← true; break
-     c. If caller_matched and target_matched:
-        If rule.conditions is not empty:
-          verdict ← evaluate_conditions(rule.conditions, context)
-              // verdict ∈ { SATISFIED, UNSATISFIED, UNEVALUABLE }   (§6.1.1)
-          If verdict is UNSATISFIED → continue
-          If verdict is UNEVALUABLE:
-            record handler_error on the audit entry and warn (§6.1.1)
-            If rule.effect == "deny" → Return { effect: "deny", matched_rule: rule }
-            Else                     → continue          // an allow rule MUST NOT grant
-        → Return { effect: rule.effect, matched_rule: rule }
-  3. Return { effect: default_effect, matched_rule: null }
-
-Complexity: O(R × P), where R is number of rules, P is average patterns per rule
-```
-
-`evaluate_conditions` returns three outcomes, not two. `UNSATISFIED` means a handler answered "no"; `UNEVALUABLE` means no answer was obtainable — see §6.1.1 for the principle that decides it and the situations it covers. An implementation whose evaluator returns a plain boolean **MUST** carry the distinction some other way (a sentinel, an out-parameter, a typed result); collapsing the two is the defect §6.1.1 exists to prevent.
+See the [Kit ACL rule engine specification](https://apcore-kit.apstack.org/spec/acl-rule-engine/#63-rule-evaluation-algorithm).
 
 #### 6.3.1 Audit Entry
 
-Every `check()` **MUST** emit exactly one audit entry through the configured audit logger, whatever the decision. The wire format is `snake_case` per §6.3; SDK surfaces **MAY** use idiomatic field names (`callerId` in TypeScript).
-
-| Field | Type | Description |
-|---|---|---|
-| `timestamp` | `string` | ISO 8601 timestamp of the decision |
-| `caller_id` | `string` | Effective caller (`@external` when the call had none) |
-| `target_id` | `string` | Module ID being accessed |
-| `decision` | `"allow" \| "deny"` | The returned decision |
-| `reason` | `"rule_match" \| "default_effect" \| "no_rules"` | Which branch of §6.3 produced the decision |
-| `matched_rule` | `string \| null` | The matched rule's `description`, snapshotted |
-| `matched_rule_index` | `integer \| null` | Index of the matched rule in definition order |
-| `identity_type` | `string \| null` | Identity type from the context, when present |
-| `roles` | `list[string]` | Identity roles from the context; empty when absent |
-| `actor_id` | `string` | Current actor ID for a scope-enabled identity (§6.11) |
-| `subject_id` | `string` | Root subject ID for a scope-enabled identity (§6.11) |
-| `delegation_depth` | `integer` | Active delegation depth for a scope-enabled identity (§6.11) |
-| `call_depth` | `integer \| null` | Length of `context.call_chain`, when present |
-| `trace_id` | `string \| null` | Trace ID from the context, when present |
-| `handler_error` | `string \| null` | Non-null **if and only if** a condition was unevaluable (§6.1.1). **MUST** name each unevaluable condition's **path** (§6.1.4) and the reason, ordered and separated as §6.1.1 rule 2 requires. |
-| `approval_required` | `boolean` | Whether this call must be put to a human (§6.1.6): the deciding rule's own requirement, union any pending requirement an unevaluable `allow` rule raised (§6.1.1 rule 5). Always `false` when `decision` is `deny`. `true` with `matched_rule_index: null` when `default_effect: allow` carries a pending requirement (§6.9 row 2); otherwise `false` when no rule matched. Carried beside `decision` rather than as a third `decision` value, because `decision` is a string downstream consumers parse (§6.9 row 7). |
-
-`handler_error` is what makes §6.1.1's two outcomes distinguishable after the fact: a rule that did not match because a handler said "no" leaves it null; a rule that did not match — or that denied — because no answer was obtainable leaves it set. An implementation **MUST NOT** set it for an ordinary `UNSATISFIED` condition.
-
-Two scoping notes, because the "if and only if" above binds to *conditions*, not to the decision:
-
-- `handler_error` is recorded **per `check()`**, while `matched_rule` / `matched_rule_index` describe the rule that produced the decision. When one rule is unevaluable and a **later** rule decides, a single audit entry legitimately carries a `handler_error` from one rule and a `matched_rule_index` from another. Read them as "what went wrong during this check" and "what decided this check" — they are not required to refer to the same rule.
-- A rule can end UNSATISFIED while a condition inside it was unevaluable, which is why the "if and only if" cannot be read as binding to the outcome. §6.1.4 guarantees precheck-origin entries are present regardless of short-circuiting; execution-origin entries depend on what was reached.
+See the [Kit ACL rule engine specification](https://apcore-kit.apstack.org/spec/acl-rule-engine/#631-audit-entry).
 
 #### 6.3.2 Audit Delivery (`audit:` in the ACL file)
 
-§6.3.1 specifies the **record**. This section specifies **delivery**: which sink receives
-the record, what the ACL file's `audit:` block configures, and what happens when delivery
-fails (D-66).
-
-**The ACL file's `audit:` block is the one configuration home.** `acl.audit.*` is
-deprecated under §9.2.4 and is removed at v2.0; its notice names this block as the
-migration target. Auditing is configured beside the rules it audits, and the ACL loader
-is the only code that parses the document the block lives in.
-
-**Requirements:**
-
-1. **There is exactly one effective sink, never two.**
-
-   | Condition | Effective sink |
-   |---|---|
-   | `ACL(audit_logger=…)` supplied | that callback |
-   | no callback, and the ACL file **declares** `audit:` with `enabled: true` | the default sink (requirement 2) |
-   | otherwise | none — no audit records are produced |
-
-   A supplied callback receives **every** entry, allow and deny alike, and **MUST NOT**
-   be narrowed, levelled or silenced by the `audit:` block: `enabled`, `include_denied`
-   and `log_level` configure the default sink and nothing else. An API argument beats
-   configuration, and the alternative is worse than inconsistent — `include_denied:
-   false` in a file would silently truncate a compliance sink a developer installed
-   deliberately.
-
-   When a callback is supplied **and** the ACL file declares an `audit:` block,
-   implementations **MUST** emit one diagnostic per ACL construction naming **every**
-   field that does not apply, not only the most visible one.
-
-2. **Declaration activates the default sink, not the default value.** `enabled`
-   defaults to `true`, so a merged-view reading would switch on a log record per ACL
-   check for every ACL file, on projects that asked for none. The default sink is active
-   **only when the document declares an `audit:` block**, exactly as §9.2.4's notice is
-   driven by the declared document and never by the merged view. An ACL file with no
-   `audit:` block **MUST** produce no audit output unless a callback is supplied.
-
-   The default sink emits one record per decision, through the implementation's own
-   logging facility, at `log_level`, under the stable event name **`apcore.acl.audit`**
-   (§9.16.2's table). The record **MUST** carry all thirteen §6.3.1 fields as
-   **structured data under their `snake_case` wire names**, not as an interpolated
-   message string. Without that, each language's logging facility produces a different
-   "structured record" from one specification, and nothing downstream can consume all of
-   them. How the host renders the structured record is the host's business; which fields
-   exist under which names is not.
-
-3. **Delivery MUST NOT change the access decision.** For every **recoverable** delivery
-   failure, an implementation **MUST** return the `AccessDecision` it computed. A fatal
-   process termination is outside this guarantee: a Rust callback is
-   `Fn(&AuditEntry)` with no error channel, so only an unwinding panic can be contained
-   and a build with `panic = "abort"` cannot be.
-
-   Auditing is a side channel and **MUST NOT** hold a veto over access, as is already
-   required of the governance events beside it (§9.16.2).
-
-4. **The callback MUST be synchronous.** An `async` callback returns a coroutine or an
-   unawaited `Promise`, so its failure surfaces after the decision has already been
-   returned — outside the containment requirement 3 promises, and in TypeScript as an
-   unhandled rejection. Implementations **MUST** treat a callback that returns an
-   awaitable as an invalid delivery, emit one diagnostic, and continue. A callback that
-   needs to do asynchronous work **SHOULD** enqueue the entry and return.
-
-5. **Diagnostics for a failing sink are suppressed after the first**, scoped to **one
-   ACL instance and one effective sink configuration**. This keeps diagnostic volume independent
-   of the `check()` rate while a sink is down. Replacing the sink
-   or reloading a configuration that changes it starts a new scope, so a new failure is
-   never hidden behind an old one.
-
-6. **`include_denied` filters the default sink's deliveries.** `true` (the default)
-   delivers every entry; `false` withholds entries whose `decision` is `deny`. Because
-   that withholds the security-relevant half, an ACL file setting it to `false`
-   **MUST** emit a diagnostic once for each configuration load that sets it to `false`,
-   for the same reason as §5.16 requirement 7. The setting remains valid.
-
-7. **Reload refreshes the block and preserves the callback.** `reload()` re-reads the
-   ACL file and **MUST** apply the new `audit:` configuration to the default sink. It
-   **MUST NOT** replace or remove a programmatic callback, which was never read from the
-   file.
-
-8. **The block is validated, and nothing else about the file becomes stricter.** The
-   `audit:` subtree **MUST** be validated against `$defs/AuditConfig` in
-   `schemas/acl-config.schema.json` — types and unknown keys inside the block — and a
-   violation is a load-time `CONFIG_INVALID`. Every **other** unrecognised root key in
-   an ACL file **MUST** keep being ignored. This section wires one block; it is not
-   unknown-key closure for ACL files, for the same reason §9.2.4.1's notice is scoped to
-   `audit` alone.
+See the [Kit ACL rule engine specification](https://apcore-kit.apstack.org/spec/acl-rule-engine/#632-audit-delivery-audit-in-the-acl-file).
 
 ### 6.4 Pattern Specificity Scoring
 
-When further distinguishing rules within same priority is needed, implementations **SHOULD** calculate pattern specificity score:
-
-```text
-Algorithm: calculate_specificity(pattern)
-
-Input:
-  pattern — ACL pattern string
-
-Output:
-  score — Specificity score (integer, higher = more specific)
-
-Steps:
-  1. If pattern == "*" → Return 0
-  2. segments ← Split pattern by "."
-  3. score ← 0
-  4. For each segment:
-     a. If segment == "*" → score += 0
-     b. If segment contains "*" (partial wildcard) → score += 1
-     c. If segment doesn't contain "*" (exact match) → score += 2
-  5. Return score
-```
+See the [Kit ACL rule engine specification](https://apcore-kit.apstack.org/spec/acl-rule-engine/#64-pattern-specificity-scoring).
 
 ### 6.5 Edge Case Handling
 
-| Scenario | Behavior | Level |
-|------|------|------|
-| `caller_id` is null | Treat as `@external` | **MUST** |
-| `rules` is empty | Use `default_effect` | **MUST** |
-| `callers` or `targets` shape is outside §6.2.1 — empty, an empty element, `$or` with no operands, `$not` with none or more than one, or a reserved token away from index 0 | Rejected with `ACLRuleError` at every entry point (§6.2.1) — `ACL`'s own constructor included, on whatever rule objects it is handed, regardless of when or how they were built; unevaluable → §6.1.4.1 only if assigned onto a rule already installed inside a live `ACL` and mutated after the fact | **MUST** |
-| Conditions present but no context provided | Rule does not match; **SHOULD** warn (see below) | **MUST** |
-| `callers` or `targets` is not a list of strings | Unevaluable → §6.1.4.1 — **MUST NOT** be read as a pattern set | **MUST** |
-| Condition key has no registered handler | Unevaluable → §6.1.1 | **MUST** |
-| Condition handler raises / throws / panics | Unevaluable → §6.1.1 | **MUST** |
-| Async condition handler unresolvable on sync `check()` | Unevaluable → §6.1.1 | **MUST** |
-| Module calls itself | Perform ACL check normally | **MUST** |
-
-!!! warning "A conditional `deny` rule does not fire for a call that carries no context"
-    "Conditions present but no context provided → rule does not match" is **not** an
-    §6.1.1 unevaluable condition, and deliberately so: calling with no context is a
-    legitimate, expected shape for external entry points, not a misconfiguration.
-    Treating it as an evaluation failure would flip the decision for every
-    `@external` call that meets a conditional `deny` rule.
-
-    This row applies only to a rule that **passes §6.1.4's precheck**. The precheck
-    is context-independent and runs first, so a rule that is *malformed* — a
-    misspelled key, a `$or` that is not a list, a `conditions` that is not a mapping
-    — is unevaluable and takes §6.1.1's path even when the call carried no context.
-    The distinction is between a question this caller did not supply the input for
-    (§6.5, non-match) and a question nobody can answer (§6.1.1, resolve toward
-    refusing access).
-
-    The consequence still has to be designed around. A rule such as
-    `effect: deny` + `conditions: {identity_types: [contractor]}` blocks nothing at
-    all when the caller supplies no identity — it is not a backstop. Express a
-    backstop as an unconditional `deny` rule, or as `default_effect: deny`, and use
-    conditional rules to carve exceptions **out** of it. Implementations **SHOULD**
-    warn the first time a conditional rule is skipped for want of a context,
-    naming the rule index and its `effect`.
+See the [Kit ACL rule engine specification](https://apcore-kit.apstack.org/spec/acl-rule-engine/#65-edge-case-handling).
 
 ### 6.6 System Module Permissions
 
-The `system.*` namespace is a **framework-reserved prefix** (see §2.5). All built-in system modules (health, manifest, usage, control) are registered under this prefix. This section defines the permission semantics and defense-in-depth model for system modules.
+Kit's `apcore-kit/ops` owns the `system.*` permission model and the governance-state accessor. This section is a forwarding stub; the normative content is in [the Kit system module specification](https://apcore-kit.apstack.org/spec/system-modules/).
 
 #### 6.6.1 Registration Restriction
 
-System modules **MUST** only be registered via `register_internal()` (or equivalent privileged API). The standard `register()` method **MUST** reject any `module_id` starting with `system.` due to the reserved word `system` in §2.5.
-
-This guarantees that user-defined modules **cannot** impersonate system modules.
+See [registration restriction](https://apcore-kit.apstack.org/spec/system-modules/#661-registration-restriction).
 
 #### 6.6.2 Module Classification by Prefix
 
-Adapters (MCP servers, HTTP gateways, Explorer UIs) **SHOULD** use `module_id` prefix to classify modules:
-
-| Prefix | Classification | Nature |
-|--------|---------------|--------|
-| `system.health.*` | Observability | Read-only, no side effects |
-| `system.usage.*` | Observability | Read-only, no side effects |
-| `system.manifest.*` | Introspection | Read-only, no side effects |
-| `system.control.*` | Administration | Write operations — may reload, disable, or reconfigure modules |
-
-Adapters **SHOULD NOT** invent their own classification mechanisms (such as reserved tags or environment variables) — the `module_id` prefix is the canonical and unforgeable identifier.
+See [module classification by prefix](https://apcore-kit.apstack.org/spec/system-modules/#662-module-classification-by-prefix).
 
 #### 6.6.3 Defense-in-Depth Model
 
-System module access uses three independent layers. Configuration activates the
-modules, an attached ACL defines authorization, and the approval gate evaluates
-each call's effective requirements (§6.6.3.1).
-
-```text
-Layer 1: Activation (Config) — two stages, not one
-  sys_modules.enabled = false (default)
-    → 0 modules registered. Nothing to call, nothing to list.
-  sys_modules.enabled = true, sys_modules.events.enabled = false (default)
-    → 7 read modules: system.health.*, system.usage.*, system.manifest.*
-    → NO system.control.* — the write modules require the EventEmitter that
-      carries their audit events (§6.7 cross-cutting requirement 3), so they
-      are registered inside the events branch and not otherwise.
-  both = true
-    → 10 modules: the 7 above plus the 3 system.control.* write modules.
-
-Layer 2: Authorization (ACL)
-  When system modules ARE registered, ACL rules control who can call them.
-  → Recommended default: deny external callers access to system.*
-  → Example:
-      rules:
-        - callers: ["@external"]
-          targets: ["system.*"]
-          effect: deny
-          description: "Block external access to system modules"
-
-Layer 3: Approval (requires_approval annotation)
-  Destructive system operations (e.g., system.control.reload_module)
-  SHOULD set requires_approval = true for human-in-the-loop enforcement.
-```
-
-The 0 / 7 / 10 distinction matters to anything that reasons about exposure: a registry holding seven read-only modules and no ACL is an **information-disclosure** question, not a control-plane one. Treating "system modules are registered" as one state produces a warning that fires on a configuration with no write surface at all.
-
-Adapters and UI layers **SHOULD NOT** introduce additional independent permission switches. The three layers above are sufficient — adding adapter-level switches creates shadow permission systems that can diverge from the actual ACL state.
+See [the defense-in-depth model](https://apcore-kit.apstack.org/spec/system-modules/#663-defense-in-depth-model).
 
 ##### 6.6.3.1 Effects of an absent ACL or approval handler {#6631-layers-2-and-3-are-inactive-by-absence}
 
-**Layer 2 — a missing `acl/` path attaches nothing.** When `acl.root` resolves to a path that does not exist, implementations **MUST** attach no ACL and **MUST NOT** synthesize an empty `default_effect: deny` ACL in its place. An empty default-deny ACL denies every inter-module call, so synthesizing one would break every project that has no `acl/` directory — which is every project that has not opted in. `default_effect: deny` is the default *within a ruleset that exists*; it is not a default *for the absence of one*. Pinned by `../../conformance/fixtures/acl_root_discovery.json`.
+See [absence semantics for Layers 2 and 3](https://apcore-kit.apstack.org/spec/system-modules/#6631-layers-2-and-3-are-inactive-by-absence).
 
-**Layer 3 — a missing `ApprovalHandler` denies a call that requires approval.** The default approval gate **MUST** reject such a call before module execution. An explicit `ExecutionPolicy(strict = false)` selects the compatible warn-and-continue behavior (§7.4, §7.9.4).
+#### 6.6.3.2 A configured layer is not necessarily an enforced one
 
-##### 6.6.3.2 A configured layer is not necessarily an enforced one
-
-Layers 2 and 3 are pipeline **steps** — `acl_check` and `approval_gate` (§5.16, [execution-pipeline.md](../features/execution-pipeline.md)). An `ExecutionStrategy` that does not contain the step does not run the layer, **even when the ACL object or the `ApprovalHandler` is attached to the executor**.
-
-Three of the five preset strategies ([execution-pipeline.md](../features/execution-pipeline.md#preset-strategies)) remove both; `performance` removes only `middleware_before` and `middleware_after`:
-
-| Preset | `acl_check` | `approval_gate` |
-|---|---|---|
-| `standard` | present | present |
-| `internal` | **removed** | **removed** |
-| `testing` | **removed** | **removed** |
-| `performance` | present | present |
-| `minimal` | **removed** | **removed** |
-
-So `executor.set_acl(acl)` followed by selecting the `internal` strategy leaves an ACL attached and never consulted. Implementations **SHOULD** warn at the moment the mismatch is created — when an ACL or handler is attached to an executor whose current strategy has no corresponding built-in step — and **MUST** expose the condition for reading through §6.6.5, so an adapter or a health endpoint can observe it rather than infer it from the presence of the object.
-
-Consequently, for any consumer asking "what is gating this registry?", **`acl != null` is not the answer.** The two questions — *is an object configured* and *is the gate wired into the running pipeline* — are independent, and collapsing them into one boolean reports "protected" in precisely the configuration a conformant implementation is already warning about.
+See [configured versus enforced gates](https://apcore-kit.apstack.org/spec/system-modules/#6632-a-configured-layer-is-not-necessarily-an-enforced-one).
 
 #### 6.6.4 UI Adapter Guidelines
 
-Explorer-style UIs that display module listings **SHOULD**:
-
-1. **Classify by prefix**: Use `module_id.startswith("system.")` to separate system modules from user modules in the UI.
-2. **Reflect backend state**: If no `system.*` modules appear in the listing, hide management UI elements. If they appear, show them.
-3. **Not duplicate authorization**: The UI should faithfully reflect what the backend exposes. If ACL blocks a call, the Executor returns `ACL_DENIED` — the UI handles this error gracefully, rather than pre-filtering modules with its own logic.
-
-This "backend-driven visibility" approach ensures the UI always matches the actual permission state without maintaining a parallel authorization model.
+See [the UI adapter guidelines](https://apcore-kit.apstack.org/spec/system-modules/#664-ui-adapter-guidelines).
 
 #### 6.6.5 Governance State Query
 
-§6.6.3.2 establishes that *configured* and *enforced* are independent. This section defines the read-only accessor that lets a consumer observe both without guessing, and without each adapter re-deriving it from whatever the executor happens to expose.
-
-Implementations **MUST** expose a public, read-only accessor returning the governance state of an executor.
-
-**Canonical signature (pseudocode):**
-
-```text
-executor.governance_state()
-→ GovernanceState    # a value object of booleans; MUST NOT expose the ACL or handler itself
-```
-
-Method naming follows language idiom (`governance_state()` in Python and Rust, `governanceState()` in TypeScript). Field names are **normative and identical across languages** in their language-idiomatic casing — an adapter written against one SDK must read the same facts from the other two.
+See [the governance-state query contract](https://apcore-kit.apstack.org/spec/system-modules/#665-governance-state-query).
 
 ##### 6.6.5.1 Fields
 
-Eight observations, each a plain fact about the executor's current state, plus one derived flag.
-
-| Field | Meaning |
-|---|---|
-| `control_modules_registered` | At least one `system.control.*` module is in the registry. This is a fact about the **registry**, not about configuration: the two `sys_modules` flags of §6.6.3 are the usual cause, but internal or manual registration can produce one without them, and the accessor **MUST** report what is registered either way. |
-| `read_modules_registered` | At least one read-only `system.*` module (`system.health.*`, `system.usage.*`, `system.manifest.*`) is in the registry. |
-| `acl_configured` | An ACL is in force for this executor: the built-in ACL gate of the running strategy holds an ACL, or — when no built-in ACL gate is wired — an ACL is attached to the executor (§6.6.5.5). |
-| `builtin_acl_gate_wired` | The **running** strategy contains a step the executor recognises as the built-in ACL gate. See §6.6.5.2 — this is a type/capability test, never a name test. |
-| `approval_handler_configured` | An `ApprovalHandler` is in force: the built-in approval gate of the running strategy holds one, or — when no built-in approval gate is wired — one is attached to the executor (§6.6.5.5). |
-| `builtin_approval_gate_wired` | The running strategy contains a step recognised as the built-in approval gate. |
-| `policy_strict` | An `ExecutionPolicy` with `strict = true` (§7.9) is in force — held by the built-in approval gate of the running strategy, or attached to the executor when no such gate is wired (§6.6.5.5) — which makes the approval gate fail closed **for a call the gate engages on**. |
-| `all_control_modules_require_approval` | **Every** registered `system.control.*` module declares `annotations.requires_approval = true`. Read from module metadata; `false` when no control module is registered. See §6.6.5.1.1 — without this the approval half of the derived flag is unsound. |
-| `unprotected_control_surface` | Derived; defined below. |
-
-`unprotected_control_surface` **MUST** be computed exactly as:
-
-```text
-unprotected_control_surface =
-      control_modules_registered
-   && !(acl_configured && builtin_acl_gate_wired)
-   && !(builtin_approval_gate_wired
-        && all_control_modules_require_approval
-        && (approval_handler_configured || policy_strict))
-```
-
-Read it as: *no built-in gate that this runtime knows how to recognise is standing in front of `system.control.*`.*
-
-Two things it **does not** claim, and implementations **MUST NOT** document it as claiming:
-
-1. **That protection exists when it is `false`.** A configured, wired ACL may permit every call. The flag reports the **absence of a gate**, never the presence of protection. Implementations **MUST NOT** name it `is_secure`, expose an inverse spelled as safety, or otherwise present it as a security verdict.
-2. **That nothing will stop the call when it is `true`.** A deployment may enforce through a custom pipeline step, custom middleware, or an upstream gateway. Those are invisible to this accessor by construction and are not negated by the flag.
-
-The read modules are reported separately for the reason given in §6.6.3: seven read-only modules with no ACL is an information-disclosure question, and folding them into the control-surface flag makes it fire on a configuration with no write surface at all.
+See [governance-state fields](https://apcore-kit.apstack.org/spec/system-modules/#6651-fields).
 
 ###### 6.6.5.1.1 Why the two gates are not symmetric
 
-The ACL gate and the approval gate look parallel and are not:
-
-- **`acl_check` is unconditional.** When the step is present and an ACL is attached, *every* call through the pipeline is evaluated against the rules. "Configured and wired" therefore does mean "this gate stands in front of `system.control.*`".
-- **`approval_gate` is per-module conditional.** The step resolves whether *this module* needs approval — from `annotations.requires_approval`, or from an `ExecutionPolicy` that forces it — and when it does not, the step returns immediately. The handler is never consulted and `strict` never fires.
-
-So a wired approval gate with a handler attached, or with `strict = true`, gates nothing at all for a control module that does not declare `requires_approval`. And §6.7 cross-cutting requirement 3 states that requirement as a **SHOULD**, not a MUST, while §6.6.5.1 notes that control modules can reach the registry through internal or manual registration. A conformant deployment with ungated `system.control.*` modules is therefore ordinary, not exotic.
-
-Treating "wired + (handler | strict)" as sufficient would make the flag report a gate that is not there — a false `false` — which is the direction §6.6.5.2 forbids.
-
-**What this observation deliberately does not cover.** An `ExecutionPolicy` may force approval on a module that does not declare it (a policy rule, or `gate_destructive`). Resolving that per module would require the accessor to evaluate policy, which emits audit events and would break the pure-read requirement of §6.6.5.3. `all_control_modules_require_approval` therefore reads the annotation only, and a policy-forced gate is invisible here — failing in the conservative direction: the flag reports `true` (no recognised gate) where a policy may in fact gate. That is the same "invisible by construction" caveat the flag already carries for custom middleware and upstream gateways, and it is stated for the same reason.
+See [gate asymmetry](https://apcore-kit.apstack.org/spec/system-modules/#66511-why-the-two-gates-are-not-symmetric).
 
 ##### 6.6.5.2 Gate detection MUST be by type, not by name
 
-`StrategyInfo` (see [Execution Pipeline](../features/execution-pipeline.md)) carries `name`, `step_count`, `step_names` and `description` — names only. A custom step named `acl_check` that never consults an ACL satisfies a name test.
-
-The `*_gate_wired` fields **MUST** therefore be determined by the step's type or an explicit capability marker, matching the test the executor performs when it wires a gate: attaching an ACL locates the step by *both* its name and its built-in type before injecting, and warns when no such step exists.
-
-The direction of failure is the reason this is a MUST. A name test on a look-alike step produces `builtin_acl_gate_wired = true`, hence `unprotected_control_surface = false` — the accessor reporting a gate that is not there. A false `true` on the derived flag is merely conservative; a false `false` is not.
-
-This is also why the accessor belongs on `Executor`, where the step objects are reachable, and **MUST NOT** be derived by adapters from `describe_pipeline()` or `list_strategies()` output. Extending `StrategyInfo` with a capability marker is a conforming alternative implementation, but it is a public-API change and is not required here.
+See [type-based gate detection](https://apcore-kit.apstack.org/spec/system-modules/#6652-gate-detection-must-be-by-type-not-by-name).
 
 ##### 6.6.5.3 Constraints
 
-1. **Pure read.** `governance_state()` **MUST NOT** enforce, warn, throw, or mutate any executor state. What to do about an unprotected control surface belongs to the caller — a serve-time adapter may warn or refuse, a test may assert, a health endpoint may report. Putting the reaction inside the accessor makes it unavoidable and untestable.
-2. **Booleans only.** The returned value **MUST NOT** contain the ACL object, the `ApprovalHandler`, the `ExecutionPolicy`, or any rule content. An SDK that already exposes those (for example as public struct fields) **MAY** keep doing so; this accessor answers a different question and does not replace them.
-3. **No default changes.** The accessor changes no behaviour. In particular the two invariants of §6.6.3.1 stand: a missing `acl/` path still attaches nothing, and a missing `ApprovalHandler` still warns and continues under a non-strict policy.
-4. **Live, not cached.** The returned value **MUST** reflect the executor's state at the moment of the call. Swapping the strategy, attaching an ACL, or registering a control module after a previous call **MUST** be visible in the next one.
+See [governance-state constraints](https://apcore-kit.apstack.org/spec/system-modules/#6653-constraints).
 
 ##### 6.6.5.4 Conformance
 
-Pinned by `../../conformance/fixtures/governance_state.json`. Every field, the derived flag included, **MUST** be identical across implementations for every case, and the coverage **MUST** include at minimum:
-
-- no system modules registered;
-- read modules only;
-- control modules with an ACL attached but no `acl_check` step in the running strategy (the `internal` / `testing` / `minimal` presets of §6.6.3.2);
-- control modules with an ACL attached and the built-in step present;
-- control modules with an `ApprovalHandler` but no `approval_gate` step;
-- **control modules that do NOT declare `requires_approval`, with the `approval_gate` step wired and an `ApprovalHandler` attached** — `unprotected_control_surface` MUST be `true`, because the gate returns before consulting the handler (§6.6.5.1.1);
-- **the same, with `ExecutionPolicy(strict = true)` instead of a handler** — MUST also be `true`, for the same reason: `strict` never fires on a call the gate does not engage on;
-- control modules that all declare `requires_approval`, gate wired, handler attached — `unprotected_control_surface` MUST be `false`;
-- control modules where **some but not all** declare `requires_approval` — MUST be `true`; one ungated write module is a hole in the surface;
-- control modules with `ExecutionPolicy(strict = true)` and no handler;
-- control modules with none of the three;
-- **control modules with a custom step named `acl_check` that is not the built-in gate** — `builtin_acl_gate_wired` MUST be `false`.
-
-The last case is the one that decides whether an implementation satisfies §6.6.5.2 or merely appears to.
+See [governance-state conformance](https://apcore-kit.apstack.org/spec/system-modules/#6654-conformance).
 
 ##### 6.6.5.5 Providers reach the gate they configure
 
-An ACL, an `ApprovalHandler` and an `ExecutionPolicy` are *providers*; the built-in `acl_check` and `approval_gate` steps are where they take effect. The two **MUST NOT** drift apart (D-129):
-
-1. **Binding.** A provider given to an executor — through its constructor or through `set_acl()` / `set_approval_handler()` / the policy setter — **MUST** be bound into the corresponding built-in gate step of the running strategy, located by type (§6.6.5.2). This holds however the strategy was supplied: by default, by preset name, from a `pipeline:` section, or as a pre-built strategy instance. A provider given to the executor replaces the one the step already held. An executor given no provider leaves the step's provider unchanged.
-2. **Strategy replacement.** When the running strategy is replaced, the executor's providers **MUST** be bound into the new strategy's built-in gate steps by the same rule.
-3. **Reporting.** `governance_state()` **MUST** report what the running built-in gate step holds, not what the executor was given (§6.6.5.1). A gate enforcing a provider the executor never saw is reported as configured; a provider the executor holds that no running gate enforces is reported as configured and not wired.
-
-Rationale: `acl_configured && builtin_acl_gate_wired` is read as "this gate stands in front of the call". If a provider can sit on the executor while the running gate holds nothing, the pair reports a gate that does not exist — the false `false` §6.6.5.2 forbids — and the call runs ungated.
-
-Pinned by `../../conformance/fixtures/gate_provider_binding.json`.
+See [provider-to-gate binding](https://apcore-kit.apstack.org/spec/system-modules/#6655-providers-reach-the-gate-they-configure).
 
 ### 6.7 Canonical System Module Catalogue
 
-!!! info "0.35 Transition — System Modules"
-    In `apcore 0.35.0`, the `system.*` control-plane modules (including in-memory `system.control.update_config`) migrate to **`apcore-kit/ops`**, while disk-writing `overrides` (`OverridesStore` / `overrides_path`) persistence is retired. Core `Registry` owns minimal in-memory `enable()`/`disable()` and conditional `commit_replace()`. See [0.35 Migration Ledger](./0.35-migration-ledger.md).
-
-This section documents the canonical `system.*` module catalogue. Conformant SDKs at the indicated level **MUST** ship modules with these exact Canonical IDs, equivalent semantics, and equivalent input/output schemas (verified by `../../conformance/fixtures/system_modules_hardening.json`). This catalogue is the contract surface. Where this repository ships a canonical schema for a module, **that schema is the source of truth** and the SDK source MUST match it; every module in the catalogue is covered by a file in `../../schemas/` (`sys-health-*`, `sys-manifest-*`, `sys-usage-*`, `sys-control-*`).
-
-| Canonical ID | Layer | Read/Write | Required at | Description |
-|---|---|---|---|---|
-| `system.health.summary`        | Observability  | Read  | Level 1 | Aggregated health overview (counts by status, per-module entries) |
-| `system.health.module`         | Observability  | Read  | Level 1 | Detailed health for a single module (latency p50/p99, error count, error rate) |
-| `system.manifest.module`       | Introspection  | Read  | Level 1 | Full manifest for one module (input_schema, output_schema, annotations, tags, dependencies, source path) |
-| `system.manifest.full`         | Introspection  | Read  | Level 1 | Full manifest for all registered modules |
-| `system.manifest.search`       | Introspection  | Read  | Level 1 | Paginated summaries visible to the requesting caller (§6.10) |
-| `system.usage.summary`         | Observability  | Read  | Level 1 | Aggregated usage statistics (calls, errors, latency) |
-| `system.usage.module`          | Observability  | Read  | Level 1 | Per-module usage statistics |
-| `system.control.update_config` | Administration | Write | Level 2 | Update a runtime configuration value by dot-path key (audit-logged) |
-| `system.control.reload_module` | Administration | Write | Level 2 | Hot-reload a module by `module_id` or `path_filter` glob (mutually exclusive); MAY cascade to dependents |
-| `system.control.toggle_feature`| Administration | Write | Level 2 | Enable/disable a registered module via `ToggleState`; persists via `OverridesStore` if configured |
-
-**Cross-cutting requirements:**
-
-1. **Registration MUST use `register_internal()`** (or equivalent privileged API) per §6.6.1 — the public `register()` MUST reject any `module_id` starting with `system.`.
-2. **Read modules** (`system.health.*`, `system.usage.*`, `system.manifest.*`) **MUST NOT** mutate framework state. Calling them with any inputs MUST be safe to repeat.
-3. **Write modules** (`system.control.*`) **MUST** emit audit events through the framework `EventEmitter` and **SHOULD** declare `annotations.requires_approval = true` to surface the Approval Gate (§7) for destructive operations.
-4. **`system.control.reload_module`** input **MUST** accept exactly one of `module_id` (exact match) or `path_filter`; supplying both or neither MUST raise a validation error. `path_filter` is a **glob-dialect pattern matched with A25** (§9.2.3) against each registered module ID. Naming the algorithm is what makes one control-plane request reload the same set of modules in every implementation; "glob" alone names no dialect. The optional `lifecycle` object selects managed reload (§12.7.9).
-5. **`system.control.update_config`** **MUST** redact sensitive keys (per §10.6.1 `obs.redaction.sensitive_keys`) in both `old_value` and `new_value` fields of its output and audit event.
-6. **`system.control.toggle_feature`** state **MUST** persist via the configured `OverridesStore` so toggle state survives process restart; without persistence, toggle decisions revert to the registered defaults on reload.
-
-**Conformance note:** SDKs declaring Level 1 conformance ([Conformance](./conformance.md) §3) MUST register the 7 read modules. SDKs declaring Level 2 MUST additionally register the 3 control modules. Implementations MAY register additional modules under `system.<vendor>.*` namespaces — these are NOT covered by this canonical catalogue and MUST NOT collide with the names above.
+See [the Kit system module catalogue](https://apcore-kit.apstack.org/spec/system-modules/#67-canonical-system-module-catalogue).
 
 #### 6.7.1 Usage Module Output Contract
 
-§6.7 requires `system.usage.summary` and `system.usage.module` to ship with "equivalent input/output schemas". This section states the parts of that contract an SDK cannot infer, and `../../schemas/sys-usage-summary.schema.json` and `../../schemas/sys-usage-module.schema.json` are the canonical shape.
-
-Two of the requirements below are **value** semantics that no JSON Schema can assert — a wrong `p99_latency_ms` and a full-history `call_count` are both a `number` in the right place. Those are pinned by fixture (§6.7.1.6), not by schema.
+See [the Kit usage module output contract](https://apcore-kit.apstack.org/spec/system-modules/#usage-module-output-contract).
 
 ##### 6.7.1.1 `period` is a filter, not an echo
 
-Both modules accept a `period` input, default `"24h"`.
-
-**Grammar.** `period` **MUST** match `^[1-9][0-9]*[hd]$` — a positive integer followed by `h` (hours) or `d` (days). Implementations **MUST** declare this `pattern` in the module's `input_schema` so a malformed value is rejected by input validation (§12.3 Step 7) with `SCHEMA_VALIDATION_ERROR`, uniformly, rather than by an implementation-private parser that raises a language-native error in one SDK and silently accepts in another.
-
-The leading `[1-9]` is normative: `"0h"` is **MUST**-reject. A zero-width window is not a meaningful query, and accepting it produces an all-zero report that reads as "no traffic" rather than as "bad input". Signs (`"+3h"`, `"-5d"`), fractions (`"1.5h"`) and uppercase units (`"24H"`) are likewise rejected.
-
-**Semantics.** The window is `[now − period, now]` in UTC. **Every** statistic in the output **MUST** be computed over that window:
-
-| Module | Fields that MUST honour `period` |
-|---|---|
-| `system.usage.summary` | `total_calls`, `total_errors`, and every entry of `modules[]` — `call_count`, `error_count`, `avg_latency_ms`, `unique_callers`, `trend` |
-| `system.usage.module` | `call_count`, `error_count`, `avg_latency_ms`, `p99_latency_ms`, `trend`, every entry of `callers[]`, and `hourly_distribution` |
-
-An implementation **MUST NOT** echo `period` in its output while computing any statistic over the full retained history. That failure mode is silent by construction — the response names the window it did not apply.
-
-`trend` compares the requested window against the immediately preceding window of equal length (`[now − 2·period, now − period]`), per §6.7.1.5.
+See [period filtering](https://apcore-kit.apstack.org/spec/system-modules/#period-filtering).
 
 ##### 6.7.1.2 `hourly_distribution`
 
-Emitted by `system.usage.module` only.
-
-1. **Key format.** `hour` **MUST** be the UTC hourly bucket key `YYYY-MM-DDTHH` — e.g. `2026-03-08T14`. This is the key `UsageCollector` produces; a module layer that reformats it (to `2026-03-08T14:00:00Z`, or to anything else) **MUST NOT** do so. One serialization, one place.
-2. **Cardinality.** The array **MUST** contain exactly 24 entries, covering the 24 hourly buckets ending at the current hour (`now − 23h .. now`). Gaps **MUST** be zero-filled (`call_count: 0`, `error_count: 0`) rather than omitted, so a consumer can index the array positionally without reconciling missing keys.
-3. **Order.** Entries **MUST** be sorted ascending by `hour`.
-4. **Relationship to `period`.** The 24-entry window is fixed and is **not** widened or narrowed by `period`; only the counts inside each bucket are filtered by it. A `period` shorter than 24h therefore yields leading zero buckets, and a longer one does not add entries. This is stated because it is the one place where "every statistic honours `period`" (§6.7.1.1) would otherwise read as licence to change the array length.
+See [hourly distribution](https://apcore-kit.apstack.org/spec/system-modules/#hourly-distribution).
 
 ##### 6.7.1.3 `p99_latency_ms`
 
-`p99_latency_ms` **MUST** be the **nearest-rank** 99th percentile of the latency samples in the window, computed as:
-
-```text
-Algorithm: p99(latencies)
-
-Input:  latencies — list of latency samples in ms, in any order
-Output: p99       — number
-
-Steps:
-  1. If latencies is empty → Return 0
-  2. sorted ← ascending sort of latencies
-  3. N      ← length(sorted)
-  4. rank   ← ceil(0.99 × N)          // 1-based rank
-  5. index  ← min(rank, N) − 1        // clamp, then convert to 0-based
-  6. Return sorted[index]
-```
-
-Implementations **MUST NOT** interpolate between adjacent samples, and **MUST NOT** return the element after `index`.
-
-**Worked example, normative.** For `latencies = [1, 2, …, 100]` (N = 100): `rank = ceil(99.0) = 99`, `index = 98`, so `p99 = 99`. An implementation returning `100` has read one element past the rank it computed. For N = 1 the result is the single sample; for N = 0 it is `0`.
-
-The empty-input result is `0` and not `null`: the field is `required` and typed `number` in `sys-usage-module.schema.json`, so a module with no samples in the window still emits a well-formed report.
+See [p99 latency](https://apcore-kit.apstack.org/spec/system-modules/#p99-latency).
 
 ##### 6.7.1.4 `caller_id` in `callers[]`
 
-A call recorded with no caller identity **MUST** be attributed to the literal string `"unknown"`. Implementations **MUST NOT** omit the entry, use `null`, or substitute `@external` — `@external` is an ACL matching token (§6.2) and reusing it here would make an unattributed call indistinguishable from an externally-attributed one in a usage report.
+See [caller attribution](https://apcore-kit.apstack.org/spec/system-modules/#caller-attribution).
 
 ##### 6.7.1.5 `trend`
 
-`trend` **MUST** be one of `stable`, `rising`, `declining`, `new`, `inactive`, decided by comparing the call count in the requested window (`current`) against the count in the immediately preceding window of equal length (`previous`):
-
-| Condition | `trend` |
-|---|---|
-| `current == 0` and `previous == 0` | `stable` |
-| `current == 0` and `previous > 0` | `inactive` |
-| `previous == 0` and `current > 0` | `new` |
-| `current / previous > 1.2` | `rising` |
-| `current / previous < 0.8` | `declining` |
-| otherwise | `stable` |
-
-The thresholds are normative so that the same traffic does not read as `rising` in one SDK and `stable` in another. The order of the rows is normative too — the zero cases are decided before the ratio, which is what keeps the ratio from dividing by zero.
+See [trend](https://apcore-kit.apstack.org/spec/system-modules/#trend).
 
 ##### 6.7.1.6 `output_schema` and conformance
 
-1. Both modules' `output_schema()` **MUST** declare the full field contract — `type`, `properties` and `required` — matching the canonical schemas. A bare `{"type": "object"}` is **MUST**-reject: it satisfies §6.7's "equivalent output schemas" only in the sense that any two such declarations are equivalent to each other.
-2. Output from every conformant SDK **MUST** validate against `sys-usage-summary.schema.json` / `sys-usage-module.schema.json`. Both declare `additionalProperties: false`: a field one SDK emits and the others do not is a parity gap, and failing loudly is the intended behaviour.
-3. **Schemas cannot assert §6.7.1.1 or §6.7.1.3.** A full-history `call_count` and an off-by-one `p99_latency_ms` are both well-typed values in the right field. Those two, and only those two, are pinned by `../../conformance/fixtures/usage_contract.json` with fixed inputs and expected outputs.
+See [usage schemas and conformance](https://apcore-kit.apstack.org/spec/system-modules/#usage-conformance).
 
 ### 6.8 ACL Introspection {#68-acl-introspection-v1230-101}
 
-An ACL enforces two things: an ordered rule list and a `default_effect`. Both are decisions an operator made, and both **MUST** be readable back from the loaded object.
-
-| Accessor | Returns | Level |
-|---|---|---|
-| `default_effect` | The effective default, `"allow"` or `"deny"` | **MUST** |
-| `rules` | The current rule list, in definition order | **MUST** |
-
-1. Both **MUST** be reachable from application code through a documented public path. A field that is `private`, `#`-prefixed, or non-`pub` does not satisfy this, and neither does a leading-underscore name (see [API Surface & Naming Conventions §3](./api-surface-conventions.md)).
-2. Both **MUST** be pure reads: they **MUST NOT** emit an audit event and **MUST NOT** mutate state.
-3. Both **MUST** return without leaving the caller holding a lock. An accessor **MAY** acquire the ACL's lock internally, take its copy, and release it before returning — that is the intended implementation, not a violation. What is forbidden is handing the caller a guard, a borrow, or any value whose validity depends on a lock the caller must later release; a caller **MUST** be able to invoke either accessor from inside an audit logger or a condition handler without deadlocking.
-4. `rules` **MUST NOT** hand out a reference through which the caller can mutate the ACL's own list. Return an immutable view or a copy, taken under the same snapshot discipline `check()` uses (§6.3) — which is rule 3's brief internal acquisition, not a held lock.
-5. After `reload()`, both accessors **MUST** reflect the reloaded file. They read the live object, never a cached parse.
-
-**Rationale.** Tooling that reports or audits the enforced policy — an admin surface, a preflight report, a linter for the rules §6.1.2 flags — would otherwise have to re-read and re-parse the ACL file to recover a value the loaded object already holds. That second copy can drift from the object across `reload()`, and where the field is `private` or non-`pub`, re-parsing is not merely wasteful but the only option available.
+See the [Kit ACL rule engine specification](https://apcore-kit.apstack.org/spec/acl-rule-engine/#68-acl-introspection-v1230-101).
 
 #### 6.8.1 `AccessDecision` — the structured result {#681-accessdecision-the-structured-result-v1280-108}
 
-`check()` returns a boolean, which can carry authorization but not the second axis of §6.1.6. Implementations **MUST** provide a structured accessor alongside it, sync and async:
-
-| Member | Meaning |
-|---|---|
-| `access` | `allow` / `deny` — the authorization decision alone (§6.3) |
-| `approval_required` | whether **this call** must be put to a human before it runs |
-| `matched_rule_index` | index of the rule that decided access, as in §6.3.1 |
-| `reason` | which branch of §6.3 produced the decision, as in §6.3.1 |
-
-The noun is fixed across SDKs; the shape is idiomatic per [API Surface & Naming Conventions §4](./api-surface-conventions.md). The boolean entry points remain alongside it.
-
-**The boolean MUST fail closed on an approval requirement.** A decision resolving to `allow` with `approval_required: true` **MUST** make `check()` return `false`. This is a property of the **decision**, not of the matched rule: the requirement may be a pending one raised by an unevaluable rule that did not itself match, or carried through `default_effect: allow` (§6.1.1 rule 5), and the boolean **MUST** fail closed on those identically.
-
-`check()` is public API consumed by callers that are not the Executor — tooling, preflight helpers, third-party integrations — and such a caller can only read a boolean as "let it through / do not". Returning `true` would let it execute a call the ACL said needed a human. Returning `false` is wrong in the benign direction: the caller sees a refusal where the truth was "ask first". The Executor uses the structured API and is unaffected, and a boolean caller meets this only when an operator has authored a rule carrying `approval`.
+See the [Kit ACL rule engine specification](https://apcore-kit.apstack.org/spec/acl-rule-engine/#681-accessdecision-the-structured-result-v1280-108).
 
 ### 6.9 Governance precedence {#69-governance-precedence-v1280-108}
 
@@ -6268,2350 +4723,286 @@ apcore itself does not ship these formatters. Each adapter package owns its impl
 
 ---
 
-## 9. Configuration Specification
-
-!!! info "0.35 Transition — Config Bus & `pipeline_config`"
-    In `apcore 0.35.0`, the YAML/ENV `Config` Bus (§9.1–§9.15) and `pipeline_config` migrate to **`apcore-kit/config`** so Core remains zero-I/O with zero global `APCORE_*` environment reads. See [0.35 Migration Ledger](./0.35-migration-ledger.md).
-
-### 9.1 Framework Configuration
-
-apcore.yaml is the core configuration file of the framework. Implementations **MUST** validate configuration files according to the following JSON Schema.
-
-**What is required, and why so little is.** A key is required **only when it has no canonical default** — that is, only when omitting it leaves a value the framework cannot supply. By that rule exactly two keys are required: `version` and `project.name`. Every other key in this section either carries a default in `schemas/defaults.schema.json` (`extensions.*`, `schema.*`, `acl.*`, `executor.*`, `sys_modules.*`, `observability.*`, `stream.*`) or is optional outright, so requiring it would reject a configuration the framework can resolve perfectly well.
-
-The `MUST` markers in the example below therefore mean "this key is normative and its default is fixed", **not** "the file is invalid without it". Only `version` and `project.name` make a file invalid by their absence — `schemas/apcore-config.schema.json` declares exactly those two in its `required` array.
-
-Requiredness is evaluated against the **declared** document, before defaults are merged. A required-field check run after the default table has been merged can never fail, because the merge has already supplied every key.
-
-**What "declared" means.** The declared document is everything supplied by *someone* — the configuration file, environment-variable overrides (§9.2), runtime `set()`, and `mount()` — and excludes exactly one thing: the framework's own default table. Implementations **MUST** expose this view (`Config.get_declared()` / `getDeclared()` / `Config.declared`) and **MUST** use it for the required-field check.
-
-Environment overrides count as declaration. `APCORE_PROJECT_NAME=my-app` against a file that omits `project.name` **MUST** satisfy the requirement: the operator has supplied the value, and a container deployment that configures entirely through the environment is a first-class case, not a degraded one. Only the default table is excluded, because a default is the framework answering its own question.
-
-**apcore.yaml Complete JSON Schema Definition:**
-
-Keys marked *No effect* are declared and accepted but read by no implementation; keys marked *Deprecated* are additionally scheduled for removal (§9.2.4).
-
-```yaml
-# apcore.yaml — Complete configuration structure and constraints
-
-$schema: "https://apcore.dev/config/v1"   # Editor/validator hint — no effect at runtime
-version: "1.0.0"                    # REQUIRED — no default exists
-
-# Project information
-project:
-  name: "my-ai-project"             # REQUIRED — no default exists (pattern: ^[a-z][a-z0-9_-]*$)
-  version: "0.1.0"                   # SHOULD use semver. Reported by system.health.summary.
-
-# Extension configuration
-extensions:
-  root: "./extensions"               # MUST (default: "./extensions")
-  auto_discover: true                # Deprecated, no effect — see §9.2.4
-  lazy_load: true                    # MAY, lazy loading (default: true). No effect — read by no implementation
-  follow_symlinks: false             # MUST NOT default true (default: false)
-  max_depth: 8                       # SHOULD, max scan depth (default: 8, max: 16)
-  ignore_patterns:                   # MAY, additional ignore patterns
-    - "*.test.*"
-    - "*.spec.*"
-
-# Schema configuration — these three keys are the whole namespace (§4.9);
-# `defaults.schema.json` declares it additionalProperties: false. Strictness and
-# type coercion are NOT configurable: they are properties of the contract, not
-# of the host (§4.9, TYPE_MAPPING §17.3).
-schema:
-  root: "./schemas"                  # MUST (default: "./schemas")
-  strategy: "yaml_first"             # SHOULD, loading strategy (yaml_first|native_first|yaml_only)
-  max_ref_depth: 32                  # MAY, $ref max recursion depth (default: 32)
-
-# ACL configuration
-acl:
-  root: "./acl"                      # MUST (default: "./acl")
-  default_effect: "deny"             # MUST (default: deny) — deny|allow. Deprecated, no effect — see §9.2.4
-  audit:
-    enabled: true                    # SHOULD, audit logging (default: true). Deprecated, no effect — see §9.2.4
-    log_level: "info"                # MAY, audit log level. Deprecated, no effect — see §9.2.4
-    include_denied: true             # SHOULD, log denied calls. Deprecated, no effect — see §9.2.4
-
-# Logging configuration
-logging:
-  level: "info"                      # SHOULD (trace|debug|info|warn|error|fatal). Deprecated, no effect — see §9.2.4
-  format: "json"                     # SHOULD (json|text, default: json). Deprecated, no effect — see §9.2.4
-
-# Observability configuration
-observability:
-  tracing:
-    enabled: true                    # SHOULD (default: false — opt in)
-    sampling_rate: 1.0               # MAY (0.0-1.0, default: 1.0)
-    exporter: "stdout"               # MAY (stdout|otlp|jaeger)
-  metrics:
-    enabled: true                    # MAY (default: false — opt in). Deprecated, no effect — see §9.2.4
-    exporter: "stdout"               # MAY (stdout|prometheus|otlp). Deprecated, no effect — see §9.2.4
-
-# Middleware configuration
-middleware:
-  disabled: []                       # Deprecated, no effect — see §9.2.4
-
-# Binding configuration
-bindings:
-  dir: "./bindings"                  # SHOULD, binding file directory (default: "./bindings")
-  pattern: "*.binding.yaml"          # SHOULD, file matching pattern (default: "*.binding.yaml")
-
-# ID Map configuration
-id_map:
-  auto_detect: true                  # SHOULD (default: true). No effect — read by no implementation
-  overrides: null                    # MAY, path to an ID map file applied during discovery (§2.2)
-```
-
-#### 9.1.1 Default Values Summary
-
-Implementations **MUST** follow these default value conventions:
-
-| Configuration Item | Default Value | Valid Range | Description |
-|--------|--------|---------|------|
-| `extensions.root` | `"./extensions"` | Valid directory path | Extension root directory |
-| `extensions.max_depth` | `8` | `1..16` | Scan depth limit |
-| `schema.root` | `"./schemas"` | Valid directory path | Schema root directory |
-| `schema.max_ref_depth` | `32` | `1..100` | `$ref` resolution depth limit |
-| `acl.root` | `"./acl"` | Valid directory path | ACL file root directory |
-| `acl.default_effect` | `"deny"` | `allow`/`deny` | Default behavior when no rule matches. **Deprecated, no effect** — the ACL file's `default_effect` (§6.1) is the one read; see §9.2.4 |
-| `executor.default_timeout` | `30000` (ms) | `0..600000` | Per-module execution timeout (0 means no limit) |
-| `executor.global_timeout` | `60000` (ms) | `0..600000` | Global execution timeout across entire call chain (0 means no limit) |
-| `executor.max_call_depth` | `32` | `1..1000` | Call chain max depth |
-| `executor.max_module_repeat` | `3` | `1..100` | Max occurrences of same module in call chain |
-| `observability.tracing.enabled` | `false` | `true`/`false` | Distributed tracing switch |
-| `observability.tracing.sampling_rate` | `1.0` | `0.0..1.0` | Trace sampling rate — consulted only by the `proportional` and `error_first` strategies |
-| `observability.tracing.strategy` | `"full"` | `full`/`proportional`/`error_first`/`off` | How the sampling decision is made (§10.7) |
-| `observability.tracing.exporter` | `"stdout"` | `stdout`/`otlp`/`jaeger` | Tracing exporter (§10.1.1). `jaeger` names no implementation in any SDK and is **deprecated for removal at v2.0** |
-| `observability.tracing.otlp_endpoint` | `null` | URL, or `null` | OTLP collector endpoint (§10.1.1). Read only when `exporter` is `otlp`; setting it with any other exporter is a load-time error |
-| `observability.metrics.enabled` | `false` | `true`/`false` | Metrics collection switch. **Deprecated, no effect** — see §9.2.4 |
-| `observability.metrics.exporter` | `"stdout"` | `stdout`/`prometheus`/`otlp` | Metrics exporter. **Deprecated, no effect** — see §9.2.4 |
-| `bindings.dir` | `"./bindings"` | Valid directory path | Binding file directory |
-| `bindings.pattern` | `"*.binding.yaml"` | glob-dialect pattern (A25, §9.2.3) | Binding file matching pattern, matched against the filename within `bindings.dir` |
-| `id_map.auto_detect` | `true` | `true`/`false` | Auto ID mapping detection. **No effect** — read by no implementation; an ID map, when one is configured, is always applied |
-
-**Note**:
-- Configuration values exceeding ranges **MUST** be rejected in `validate_config()` (algorithm A12)
-- Implementations use a **dual-timeout model**: `default_timeout` applies to each individual module execution, while `global_timeout` applies to the entire call chain from root invocation. If either timeout is exceeded, a `MODULE_TIMEOUT` error is raised.
-- `timeout = 0` means disable that timeout, implementations **SHOULD** log WARN
-- `max_call_depth` and `max_module_repeat` used for call chain safety checks (algorithm A20)
-
-#### 9.1.2 Declarative Validation Limits (`validation.*`)
-
-**apcore does not impose limits on the content its users write. It offers them.**
-
-The `validation.*` keys are the six constraints an operator may switch on for a project.
-Every one of them is **unconstrained by default**, and every one is configurable. The
-specification recommends values; it does not enforce them.
-
-| Key | Default | Applies to | Recommendation |
-|---|---|---|---|
-| `validation.binding.description_max_length` | `null` — no limit | a module's `description` | 200 for a description an LLM ranks modules by; 500 where the surface tolerates it |
-| `validation.binding.documentation_max_length` | `null` — no limit | a module's `documentation` | 5000 |
-| `validation.binding.tags_pattern` | `null` — no constraint | each entry of a binding's `tags` | `"^[a-z][a-z0-9_]*$"`, which keeps a tag legible on every surface |
-| `validation.binding.version_require_semver` | `false` | a binding's `version` | `true` for a project that publishes bindings |
-| `validation.pipeline.step_name_max_length` | `null` — no limit | a pipeline step's `name` | 64 |
-| `validation.pipeline.timeout_ms_max` | `null` — no limit | a pipeline step's `timeout_ms` | 300000 |
-
-**Scope.** `validation.*` carries policy on authored content only. Technical limits are
-not `validation.*` keys and are not configurable: the canonical ID grammar and its
-192-character maximum (§2.7), and the surface alias constraints of the display overlay
-(§5.13) — for example the 64-character maximum on `display.mcp.alias` — are fixed by this
-specification and the canonical schemas.
-
-**Example — a project opting in to every recommended limit.** Omitting the `validation:`
-section, or leaving a key at its default, checks nothing.
-
-```yaml
-# apcore.yaml
-validation:
-  binding:
-    description_max_length: 200          # null (default) = no limit
-    documentation_max_length: 5000       # null (default) = no limit
-    tags_pattern: "^[a-z][a-z0-9_]*$"    # null (default) = no constraint
-    version_require_semver: true         # false (default) = no constraint
-  pipeline:
-    step_name_max_length: 64             # null (default) = no limit
-    timeout_ms_max: 300000               # null (default) = no bound
-```
-
-`validation` is a top-level framework section, like `executor` or `bindings`, declared as
-`$defs/ValidationConfig` in `schemas/apcore-config.schema.json`; in namespace mode (§9.6.1)
-it sits inside the `apcore:` section with the rest of the framework keys.
-
-**Requirements:**
-
-1. A key set to `null` (or, for `version_require_semver`, `false`) imposes **no** check.
-   The value is not validated, and an implementation **MUST NOT** substitute a limit of
-   its own. This is the default for all six.
-2. A key set to a value **MUST** be enforced, and a violation **MUST** be reported as a
-   validation error naming the key, the offending value's length or content, and the
-   configured limit. An implementation **MUST NOT** downgrade an operator-configured
-   limit to a warning: the operator asked for a limit, and a limit that only warns
-   enforces nothing.
-3. **A limit is checked where the value enters the system**, never at call time. A
-   constraint on authored content belongs at the moment the content is read, and the key
-   namespace says where that is:
-   - `validation.binding.*` — in the **binding loader**, against each `BindingEntry`.
-     `schemas/binding.schema.json` gives an entry exactly these four fields
-     (`description`, `documentation`, `tags`, `version`), so the four keys map onto it
-     one for one.
-   - `validation.pipeline.*` — when the `pipeline:` section is **parsed**, against each
-     declared step.
-
-   A failing entry **MUST** be rejected with the binding-file or pipeline-configuration
-   error the surrounding section already defines (`BINDING_FILE_INVALID` for a binding
-   entry, `PIPELINE_CONFIGURATION_ERROR` for a pipeline step), naming the offending field.
-   These keys add a check, not a new error taxonomy.
-4. Limits count **characters**, not bytes. A description of 200 CJK characters is 200, not
-   600.
-5. **`tags_pattern` is a regex-dialect value** (§9.2.3): an unanchored, case-**sensitive**
-   search by the host engine, inside the portable subset of §9.2.3 requirement 6c. An
-   operator who means "the whole tag" writes `^…$`, exactly as the recommended value does.
-   A pattern that does not compile is reported, never skipped (§9.2.3 requirement 6d).
-6. **`version_require_semver` names one grammar.** A version satisfies it when it matches
-
-   ```text
-   ^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$
-   ```
-
-   which is the grammar from semver.org, unmodified. `1.0` does **not** satisfy it: the
-   patch component is required. The grammar is written as a literal because naming a
-   format without pinning it lets each implementation choose its own.
-
-**Rationale for the defaults.** A limit that is right for one project's LLM-ranked module
-catalogue is wrong for another's internal tooling, so the recommendations above carry the
-design intent — a `description` an LLM ranks modules by wants to be short — and the operator
-decides whether to enforce it. `tags_pattern` and `version_require_semver` default to off
-because enforcing them by default would reject tags and versions that are otherwise valid,
-such as capitalised or hyphenated tags.
-
-**Interaction with §4.8.** §4.8's advisory guidance stands: a long `description` is not
-recommended, and an implementation **MAY** warn about one independently of these keys. What
-it **MUST NOT** do is reject, unless `description_max_length` is configured.
-
-#### 9.1.3 A Declared Key MUST Reach Its Mechanism From a `Config`
-
-A key declared in the canonical schemas **MUST** reach the mechanism it names from a
-`Config`. A facility reachable **only** through a direct constructor or function
-argument **MUST NOT** carry a key in the canonical schemas.
-
-Rationale: a key that only an argument can satisfy is accepted, validated and documented,
-and does nothing when an operator sets it — while the mechanism itself works, so the
-defect is invisible from inside the implementation (D-73).
-
-**Requirements:**
-
-1. **What counts as a configuration entry point.** Three, equally: a `Config` produced by
-   a **file load**, one carrying an **environment override** (§9.2), and one
-   **constructed programmatically** (`Config({…})`, `set()`). A value reaching the
-   mechanism from any of them satisfies this section. What does **not** satisfy it is a
-   direct argument that bypasses `Config` entirely — `Registry(id_map_path=…)`,
-   `build_strategy_from_config(section, …)`, `ACL(default_effect=…)`. Those arguments
-   remain legitimate; what they cannot do is stand in for the key.
-
-2. **Precedence.** An explicit **API argument** wins over **`Config`**, which wins over
-   the **declared default**. The order is fixed here so that a key with both doors wired
-   resolves identically in every implementation: a caller passing the argument keeps its
-   behaviour, and the key is the fallback.
-
-3. **A key in the wrong file is the same defect.** A key declared in `apcore.yaml` whose
-   mechanism reads its value from a different file does nothing when written in
-   `apcore.yaml`. The remedy is to keep the declaration in the file that is read and to
-   withdraw the other: `acl.default_effect` and `acl.audit.*` in `apcore.yaml` are
-   withdrawn in favour of the ACL file's `default_effect` (§6.1) and `audit:` block
-   (§6.3.2, §9.2.4.1) — see §9.2.4.
-
-**Conformance.** `conformance/check_config_key_consumers.py` enforces requirement 1: a key
-recorded `live` carries a behavioural probe that puts the key **into a `Config`** and
-observes an effect outside it. A probe that reaches the behaviour through a direct argument
-proves the behaviour exists, not that the key reaches it, and does not count. Requirement 2
-is pinned per key by the precedence case each wiring fixture carries.
-
-### 9.2 Environment Variable Override
-
-Implementations **MUST** support overriding configuration file values through environment variables.
-
-**Override Rules:**
-
-| Priority | Source | Example |
-|--------|------|------|
-| 1 (Highest) | Environment variable | `APCORE_EXTENSIONS_ROOT=./ext` |
-| 2 | Configuration file | `extensions.root: "./extensions"` |
-| 3 (Lowest) | Default value | `"./extensions"` |
-
-**Environment Variable Naming Convention:**
-
-```text
-APCORE_{SECTION}_{KEY}
-
-Rules:
-  1. Prefix APCORE_ (uppercase)
-  2. Nested levels separated by a single _
-  3. An underscore inside a key name is written as a double __
-  4. All letters uppercase
-  5. Hyphens converted to underscores
-
-Examples:
-  extensions.root               → APCORE_EXTENSIONS_ROOT
-  schema.max_ref_depth          → APCORE_SCHEMA_MAX__REF__DEPTH
-  executor.default_timeout      → APCORE_EXECUTOR_DEFAULT__TIMEOUT
-  executor.max_call_depth       → APCORE_EXECUTOR_MAX__CALL__DEPTH
-  observability.tracing.enabled → APCORE_OBSERVABILITY_TRACING_ENABLED
-```
-
-#### 9.2.1 Path-Typed Configuration Keys
-
-A **path-typed** key is a configuration key whose value is a filesystem path. The set is **closed** and is declared by the canonical schemas: a property carrying `"x-apcore-path": true` in `schemas/apcore-config.schema.json`, or in a namespace schema it references (`schemas/sys-modules.schema.json`), is path-typed, and no other key is.
-
-| Key | Environment variable | Default |
-|---|---|---|
-| `extensions.root` | `APCORE_EXTENSIONS_ROOT` | `"./extensions"` |
-| `extensions.roots[]` (string form) and `extensions.roots[].root` | — (list-valued; see note) | — |
-| `schema.root` | `APCORE_SCHEMA_ROOT` | `"./schemas"` |
-| `acl.root` | `APCORE_ACL_ROOT` | `"./acl"` |
-| `bindings.dir` | `APCORE_BINDINGS_DIR` | `"./bindings"` |
-| `id_map.overrides` | `APCORE_ID__MAP_OVERRIDES` | `null` (no ID map) |
-| `sys_modules.control.overrides_path` | `APCORE_SYS_CONTROL_OVERRIDES__PATH` | `null` (no overrides file) |
-
-`id_map.overrides` and `sys_modules.control.overrides_path` are path-typed (D-138).
-
-**Requirements:**
-
-1. Implementations **MUST** expose this set through a public, readable accessor (a constant, function, or equivalent) so that a consumer can ask *which* configuration values are paths without hardcoding the answer.
-2. A key added to §9.1 whose value is a filesystem path **MUST** carry the `x-apcore-path` marker in the same change that adds it. A path-valued key without the marker is a specification defect, not an implicit exclusion.
-3. `extensions.roots` is list-valued: every element is path-typed, in both the bare-string form and the `{ root, namespace }` form. §9.2's scalar environment-override convention does not apply to it; an implementation **MUST NOT** invent a delimiter-separated `APCORE_EXTENSIONS_ROOTS` encoding.
-4. `bindings.pattern` is **NOT** path-typed. It is a glob-dialect pattern (A25, §9.2.3) matched against filenames *within* `bindings.dir` and is never resolved as a path in its own right. It is *pattern*-valued instead, and §9.2.3 declares that set the same way this section declares this one. `id_map.overrides` holds the path of an ID map file (§2.2); the module-ID overrides live inside that file.
-5. **An empty string is not a path.** When a path-typed key resolves to `""` — most commonly because an `APCORE_*` variable is *set but empty*, which §9.2 still treats as an override — implementations **MUST NOT** use it as a directory. The empty value **MUST** be discarded and resolution **MUST** fall through to the next tier, exactly as if the variable had been unset. An implementation **MAY** log a warning naming the key.
-
-    Rationale: `export APCORE_ACL_ROOT=` and a variable inherited empty from a container spec are both "set", so without this rule an empty string would replace a directory the configuration file declared and then resolve, relative to the working directory, to the working directory itself — a legal path, but never the one an operator meant.
-
-**Why the set is declared rather than inferred.** A consumer that forwards apcore configuration across a process boundary — a CLI spawning a worker, a supervisor building a container environment — has to know which `APCORE_*` variables carry paths, because a relative path that crosses a boundary where the working directory changes silently re-roots. With no declared set, each such consumer maintains its own by hand and drifts from the others; the marker moves that answer to the one place that already defines the key surface.
-
-**What this section does not decide.** It declares *which* keys carry paths. It does **not** define what a *relative* value in one of them is resolved against; that is §9.2.2's subject.
-
-#### 9.2.2 Path Resolution Base
-
-Every `Config` **MUST** capture one absolute project root at construction or load. Implementations **MUST** expose it through a public, readable accessor.
-
-| How the configuration was selected | Project root |
-|---|---|
-| An explicit path passed to the loader, or `$APCORE_CONFIG_FILE` (discovery tier 1) | The directory of the selected file entry, including when it has the same path as a user-level configuration |
-| A project-local configuration (discovery tiers 2–5) | The directory of the selected file entry |
-| A user-level configuration (discovery tiers 6–7) | The process working directory at load |
-| No file found, defaults, or an in-memory mapping | The process working directory at load or construction |
-
-A configuration-file symlink **MUST** use the directory containing the selected entry as its base. Implementations **MUST** keep the captured root for the lifetime of that `Config`, including when reloading its source. Subsequent changes to the process working directory **MUST NOT** change the root or the meaning of a relative path in that configuration.
-
-1. Resolve value precedence first. Every relative path-typed value declared in §9.2.1 **MUST** be interpreted against the captured project root. This covers values supplied through the file, environment, API, defaults, and both supported forms of `extensions.roots` entries.
-2. Implementations **MUST** use an absolute path-typed value as supplied. Resolving a relative path **MUST** preserve the filesystem meaning of its path segments, including `..` after a symbolic link. A missing value continues to use the precedence and fallback rules of its key, and an empty value follows §9.2.1.
-3. All consumers **MUST** use this rule, including filesystem checks during configuration validation. An implementation **MAY** resolve a path on read using the captured root, so the stored configuration can retain its original spelling. Implementations **SHOULD** expose the same resolver to callers handling values from a `Config`.
-4. This rule applies to values supplied by a `Config`. The contract of each consumer governs an explicit path argument passed directly to that consumer.
-
-`conformance/fixtures/config_project_root.json` covers discovery tiers, explicit loading, path sources, and consumer behavior. See [Config Bus](../features/config-bus.md#project-root-and-relative-paths) for the SDK accessors.
-
-**Interaction with `include:` composition.** If [the proposed `include:` RFC](./rfc-config-include.md) is adopted, paths supplied by its merged configuration use this same project root.
-
-#### 9.2.3 Pattern-Valued Values
-
-A **pattern-valued** value is a string that is *matched against a name* rather than used
-literally: a filename, a field name, an event type, a module ID. Every pattern-valued value
-names the algorithm that matches it. Host-language matchers — `pathlib.Path.glob`,
-`fnmatch`, the `glob` crate, `RegExp`, the `regex` crate — implement dialects that disagree
-with one another, so a value typed only as "glob" or "pattern" would have a different
-contract in each implementation. Naming an algorithm at every point of use, and closing the
-set of pattern-valued values, is what makes the contract portable, exactly as §9.2.1 does
-for path-typed keys.
-
-**Three dialects exist, and no fourth.** Each pattern-valued property in the canonical
-schemas carries an `"x-apcore-pattern"` marker naming its dialect, the same way §9.2.1's
-path-typed keys carry `"x-apcore-path"`.
-
-| Marker | Algorithm | Used for |
-|---|---|---|
-| `"glob"` | **A25** `match_glob` (below) | filenames, field names, event types, `path_filter` |
-| `"regex"` | the host language's regular-expression engine, constrained by requirement 6 | field **values** |
-| `"module-id"` | **A08** `match_pattern` (§6.2) | ACL rule patterns, `match_modules` |
-
-##### The closed set
-
-A value not in this table is not pattern-valued. Adding one **MUST** add its row here and
-its `x-apcore-pattern` marker in the same change; a pattern-valued key without a marker is
-a specification defect, not an implicit exclusion.
-
-| Value | Marker | Matched against | Case |
-|---|---|---|---|
-| `bindings.pattern` (§5.12.6) | glob (**A25**) | the **filename** of each entry directly in `bindings.dir` — never the path, never recursively | sensitive |
-| `obs.redaction.sensitive_keys[]` — entries containing `*` or `?` (§10.6.1) | glob (**A25**) | the field name | **insensitive** |
-| `obs.redaction.regex_patterns[]` (§10.6.1) | **regex** | the field **value**, when it is a string — other values are never converted to a string to be tested | **insensitive** |
-| `include_events[]`, `exclude_events[]`, `event_pattern` (§9.16) | glob (**A25**) | the event type | sensitive |
-| `system.control.reload_module` → `path_filter` (§6.7) | glob (**A25**) | the module ID | sensitive |
-| ACL `callers[]` / `targets[]` (§6.2) | module-id (**A08**) | the module ID | sensitive |
-| pipeline / middleware `match_modules[]` (§5.16) | module-id (**A08**) | the module ID | sensitive |
-| `extensions.ignore_patterns[]` (§3.5) | glob (**A25**) | the **entry name** — one path segment, never the path | sensitive |
-
-`obs.redaction.sensitive_keys` entries containing neither `*` nor `?` are **not** patterns
-at all; they are substrings, matched by the separate rule in §10.6.1.
-
-A value joins this table when an implementation consumes it, and its dialect is assigned in
-the same change. Assigning a dialect to a key that nothing reads would declare a contract
-nothing could be measured against.
-
-`extensions.ignore_patterns` matches a narrow surface on purpose. A04 step 3a says *entry
-name*, so a pattern is matched against **one path segment** — `node_modules`,
-`fixtures.py` — and never against a path. `*` therefore cannot cross a directory boundary,
-because there is no boundary in the value being matched. Matching is **case-sensitive**,
-unlike `sensitive_keys`: these are filenames, and a protocol that folded them would make a
-configuration behave differently on a case-insensitive filesystem than on the
-case-sensitive one it was written against.
-
-##### Algorithm A25 — `match_glob`
-
-```text
-Algorithm: match_glob(pattern, value)
-
-Input:
-  pattern — a pattern-valued string
-  value   — the name to test
-
-Output:
-  matched — boolean
-
-Metacharacters — exactly two, and no others:
-  *  matches zero or more characters, including "." and "/"
-  ?  matches exactly one character
-
-Every other character is a literal, INCLUDING  [  ]  {  }  \  !  ^  -
-There is no escape character: to match a literal "*" or "?" is not expressible,
-and that is deliberate (see requirement 4).
-
-Steps:
-  1. Split pattern on "*" into segments s[0..n-1].
-     A pattern with no "*" yields exactly one segment.
-  2. If n == 1:
-       → Return match_exact(s[0], value)          # no "*": whole value must match
-  3. If NOT match_prefix(s[0], value) → Return false
-     pos ← len(s[0])
-  4. For i in 1 .. n-2:                            # the interior segments
-       found ← the LEFTMOST index j >= pos with match_exact(s[i], value[j : j+len(s[i])])
-       If no such j → Return false
-       pos ← found + len(s[i])
-  5. last ← s[n-1]
-     If last is empty → Return true                # pattern ended with "*"
-     If len(value) - pos < len(last) → Return false
-     → Return match_exact(last, value[len(value)-len(last) :])
-  6. where:
-       match_exact(seg, text)  ≡ len(seg) == len(text) AND match_prefix(seg, text)
-       match_prefix(seg, text) ≡ len(text) >= len(seg) AND
-                                 for every k in 0..len(seg)-1:
-                                     seg[k] == "?"  OR  seg[k] == text[k]
-
-Complexity: O(m x n), m = len(pattern), n = len(value)
-```
-
-Step 4 is **leftmost-first, non-backtracking**, which is the same greedy strategy A08
-already specifies. It is stated as an algorithm rather than as a syntax because three
-implementations converge only when the *procedure* is fixed: two matchers can both claim
-"`*` and `?`" and still disagree on `a*a` against `aaa`.
-
-##### Requirements
-
-1. Implementations **MUST** match every glob-dialect value in the table above with A25.
-   An implementation **MUST NOT** delegate to a host-library matcher whose dialect differs
-   from A25 — `fnmatch`, `pathlib.Path.glob`, the `glob` crate and a translated `RegExp`
-   all differ from it and from each other.
-2. **Every string is a valid pattern.** A25 has no parse phase and no error return. An
-   implementation **MUST NOT** reject, warn about, or skip a pattern-valued value on
-   syntactic grounds; `a[b`, `{x,y}` and `**` are patterns whose bracket, brace and second
-   star are literals. Rationale: a matcher that raises on an unbalanced `[` would refuse a
-   control-plane request that a conforming matcher serves.
-3. **Case sensitivity is a property of the surface, not of the algorithm.** A25 itself
-   compares characters exactly. A surface marked *insensitive* in the table above
-   **MUST** apply the same case fold to **both** the pattern and the value before calling
-   A25. Folding only one side is a silent bypass: it makes a pattern spelled
-   `"*Token*"` match nothing while `"*token*"` matches, with no diagnostic, on a
-   redaction surface.
-4. **`[`, `]`, `{`, `}` and `\` are literals.** Character classes are the construct the
-   host libraries disagree about most — `[!x]` versus `[^x]` negation, POSIX classes,
-   ranges — and they are the construct no real value in the table above needs. Excluding
-   them removes the disagreement rather than adjudicating it. The cost is stated plainly:
-   a literal `*` or `?` in a name cannot be matched exactly. No value in the table has an
-   alphabet that contains either character.
-5. **A25 is not A08, and the two surfaces do not overlap.** A08 (§6.2) matches ACL rule
-   patterns and `match_modules` against module IDs; A25 matches everything else in the
-   table. A08 treats `?` as a literal, and since a module ID (§2.7) cannot contain `?`, an
-   ACL pattern containing one matches nothing; §6.2.2 requires such a pattern to be
-   reported. Rationale: making `?` a wildcard in A08 would turn a dead `allow` rule live,
-   widening authorization without any change to the ACL file.
-6. **Regex-dialect values.**
-   a. Matching is an **unanchored search**: a value matches when the pattern matches
-      *anywhere* within it. An operator wanting a whole-value match writes `^…$`.
-   b. Matching is **case-insensitive**.
-   c. **Portable subset.** A pattern **SHOULD** be expressible without lookaround,
-      backreferences, or inline flag groups (`(?i)`). Those three are exactly where the
-      engines disagree: the Rust `regex` crate refuses lookaround and backreferences by
-      design, to keep matching linear in the input, and JavaScript rejects `(?i)`. A
-      pattern outside the subset is **not portable**, and a configuration that relies on
-      one is not conformant across SDKs.
-   d. **A pattern that does not compile MUST NOT be discarded in silence.** The
-      implementation **MUST** emit a diagnostic naming the pattern and the engine's
-      error, once per configuration load, and `validate_config()` (A12, §9.3) **MUST**
-      report it as a validation error. Rationale: a skipped pattern is indistinguishable
-      from a rule that is working, and on a redaction surface the consequence is
-      plaintext credentials in a log.
-
-##### What this section does not change
-
-This section fixes the matching *language*, not the *policy*. It sets no default value,
-changes no key's meaning, and adds no pattern to any surface; each value's semantics are
-defined by the section its row cites.
-
-#### 9.2.4 Deprecated Configuration Keys
-
-The keys below are declared in the canonical schemas, validated, accepted under
-`_config.strict`, and environment-overridable — and no implementation reads them, so
-setting one has no effect. They are deprecated and will be removed. This table is the
-authoritative list.
-
-| Key | Declared | Migrate to | Removed |
-|---|---|---|---|
-| `acl.default_effect` | §9.1.1 | The ACL file's `default_effect` (§6.1). An ACL's default effect comes from the ACL file (§9.1.3 requirement 3) | Not before v2.0 |
-| `acl.audit.enabled` | §9.1 | The ACL file's `audit.enabled` (§6.3.2, §9.2.4.1) | Not before v2.0 |
-| `acl.audit.include_denied` | §9.1 | The ACL file's `audit.include_denied` (§6.3.2, §9.2.4.1) | Not before v2.0 |
-| `acl.audit.log_level` | §9.1 | The ACL file's `audit.log_level` (§6.3.2, §9.2.4.1) | Not before v2.0 |
-| `logging.level` | §9.1 | No replacement key (D-67). apcore does not own the host's logging policy — see below | Not before v2.0 |
-| `logging.format` | §9.1 | No replacement key (D-67) — as above | Not before v2.0 |
-| `observability.metrics.enabled` | §9.1.1 | No replacement key. Metrics come from a `MetricsCollector` supplied to the API | Not before v2.0 |
-| `observability.metrics.exporter` | §9.1.1 | No replacement key. There is no metrics-exporter abstraction; a `MetricsCollector` is supplied as a constructor argument | Not before v2.0 |
-| `middleware.disabled` | §9.1 | No replacement key. Remove a registered middleware with `remove()`, or a pipeline step with `pipeline.remove` (§5.16.1). The built-in middleware it names are not installed (§11.4) (D-137) | Not before v2.0 |
-| `extensions.auto_discover` | §9.1 | No replacement key. Discovery runs when `discover()` is called; the key is read only by §9.3's semantic-validation warning (D-150) | Not before v2.0 |
-
-**Requirements:**
-
-1. When a **loaded configuration document declares** any key in the table above,
-   implementations **MUST** emit a deprecation warning naming every such key present.
-   The table is the whole list: a key not in it **MUST NOT** produce this warning.
-   Emit the warning **once per configuration load**. Each load evaluates the condition independently.
-2. The warning **MUST** be driven by the *declared* document, not the merged view. Every one
-   of these keys has a default. Checking the declared document keeps the warning specific to
-   configurations that actually set a deprecated key.
-3. Deprecation does not change behaviour. The keys parse, validate, appear in `get()`, and
-   remain accepted under `_config.strict`. Nothing may start rejecting them in the 1.x line.
-4. Removal is **not before v2.0**, and not before the two-minor window §13.2 requires and
-   §13.4 restates for `remove_field`. Until then a configuration that sets them stays valid.
-
-**Why a warning and not a deletion.** Every key in the table is accepted under
-`_config.strict: true`. Deleting a declared key turns a currently-valid strict configuration
-into a rejected one, which is the migration §13.2 exists to schedule.
-
-**`logging.level` and `logging.format` are withdrawn with no replacement key** (D-67). The
-reason is a boundary rather than an implementation cost: apcore does not own the host's
-logging policy. Wiring the keys would require either threading the two values through
-`Context` — the object every `Context.logger()` call builds a logger from, which carries no
-reference to a `Config` — or a process-global logger configuration. A global would end the
-isolation apcore has between two `APCore` instances in one process, since every
-`Context.logger()` returns a fresh instance.
-
-**Controlling apcore's log output.** apcore's `ContextLogger` **does not route through the
-host's logging framework**: it writes structured lines directly to standard error
-(`sys.stderr` in Python, `console.error` in TypeScript, a stderr writer in Rust), so
-configuring the host language's logging API has no effect on apcore's output. The supported
-path is the API argument: construct a `ContextLogger` with the level, format and sink you
-want and hand it to the middleware that emits — `ObsLoggingMiddleware(logger=…)` in every
-SDK, whose precedence (the supplied logger, else a default) is the §9.1.3 requirement 2
-contract.
-
-!!! warning "`Context.logger()` is deprecated, and is not the answer to this"
-    The path above covers the middleware. It does **not** cover `Context.logger()`, which
-    constructs a default logger per access — output always stderr, `info`, JSON, in every SDK.
-    Withdrawing `logging.*` makes §9.1.3's rule hold, because the keys stop naming a mechanism
-    they cannot reach; it does not hand the host control of *that* path.
-
-    **It is not given one.** `Context.logger()` is deprecated and is removed at v2.0. Module
-    code SHOULD log through the host application's own logger, which is the same boundary
-    D-67 draws: level, format, sink, sampling and per-instance policy stay with the host.
-    `ObsLoggingMiddleware` is **not** the migration target — it emits apcore's execution
-    events, a different facility, and moving ad-hoc logging onto it would change record shape
-    and volume.
-
-##### 9.2.4.1 The ACL file's `audit:` block
-
-`schemas/acl-config.schema.json` declares an `audit` block at the root of an **ACL policy
-file**, with the same meaning as the deprecated `acl.audit.*` keys above. **The ACL file's
-block is the declaration that is read** (§6.3.2, decision D-66). `acl.audit.*` in
-`apcore.yaml` stays in §9.2.4's table with the ACL file's block named as its migration
-target, and is deleted at v2.0.
-
-Rationale: the ACL loader already parses the document the block lives in, so the setting is
-read where it is written; reading `acl.audit.*` instead would require the `apcore.yaml`
-loader to reach into ACL construction.
-
-5. An ACL file carrying a root-level `audit` block **MUST NOT** produce a deprecation
-   warning: the block has a delivery contract and is read (§6.3.2). A key that has a
-   consumer is not announced as going away, for the same reason §9.2.4 requirement 1 says
-   the table is the whole list. The notices that apply to the block are narrower and point
-   the other way — §6.3.2 requirement 6's for `include_denied: false`, and requirement 1's
-   for a block overridden by a callback.
-
-   §6.3.2 requirement 8 validates the `audit` **subtree** and nothing else. An ACL file is
-   not validated against `acl-config.schema.json` as a whole, so every other unrecognised
-   root key in an ACL file is ignored. This is not unknown-key closure for ACL files.
-
-### 9.3 Configuration Validation Algorithm
-
-Implementations **MUST** validate configuration at startup:
-
-```text
-Algorithm: validate_config(config)
-
-Input:
-  config — Merged configuration object (env + file + defaults)
-
-Output:
-  validated_config — Validated configuration, or throw CONFIG_INVALID error
-
-Steps:
-  1. For each required field — `version` and `project.name`, the only two keys
-     with no canonical default (§9.1):
-     If missing from the DECLARED document (before the default table is merged)
-       → Throw CONFIG_INVALID with the missing field path
-     A key that carries a default in defaults.schema.json is NEVER required;
-     checking it after merging defaults is a no-op and MUST NOT be relied on.
-  2. Type validation:
-     For each field, validate value type conforms to Schema definition
-  3. Constraint validation:
-     - extensions.root MUST be valid directory path
-     - schema.root MUST be valid directory path
-     - acl.default_effect MUST be "allow" or "deny"
-     - observability.tracing.sampling_rate MUST be in [0.0, 1.0] range
-     - extensions.max_depth MUST be in [1, 16] range
-  4. Semantic validation:
-     - If extensions.auto_discover == true and extensions.root doesn't exist → Warning
-     - If schema.strategy == "yaml_only" and schema.root doesn't exist → Error
-  5. Return validated_config
-```
-
-### 9.4 Config Bus Architecture
-
-The apcore configuration system serves as a **Config Bus** — shared infrastructure that any package in the apcore ecosystem (or external packages) can register with, without being forced to adopt it.
-
-#### 9.4.1 Design Principles
-
-| Principle | Description |
-|-----------|-------------|
-| **Bus, not center** | apcore.Config does not own or mandate configuration; it provides registration, loading, validation, and access infrastructure. Packages that never call `register_namespace` are unaffected. |
-| **Zero-cost adoption** | Existing `apcore.yaml` files continue to work without modification. Namespace mode activates only when the file contains an `apcore:` top-level key. |
-| **Gradual integration** | Projects choose their integration depth: (1) apcore-only, (2) apcore + ecosystem packages, (3) apcore + third-party mount, (4) full unified file. Each level is independently valid. |
-| **Cross-language consistency** | All SDK implementations (Python, TypeScript, Rust) **MUST** implement the same namespace registration, loading, and validation semantics defined in this section. |
-| **Strict and flexible coexistence** | Strict mode enforces that every namespace is registered; flexible mode (default) passes through unknown namespaces with a warning. Both modes coexist within a single deployment. |
-
-#### 9.4.2 Terminology
-
-| Term | Definition |
-|------|------------|
-| **Namespace** | A top-level key in the unified configuration file (e.g., `apcore`, `apflow`, `apcore-mcp`). Each namespace is owned by exactly one package. |
-| **Schema** | A JSON Schema (Draft 2020-12) document that describes the structure, types, defaults, and constraints for a namespace's configuration. |
-| **Config Bus** | The `Config` class acting as shared infrastructure: it stores registered namespaces, loads configuration files, applies environment overrides per namespace, validates registered namespaces, and provides unified access. |
-| **Mount** | The act of attaching an external configuration source (file or dict) to a namespace in the Config Bus, without requiring a unified configuration file. |
-| **Legacy mode** | Backward-compatible behavior where the entire YAML file is treated as the `apcore` namespace. Activated when no `apcore:` top-level key is detected. |
-| **Namespace mode** | The file is partitioned by top-level keys, each representing a registered (or unregistered) namespace. Activated when an `apcore:` top-level key is present. |
-
-### 9.5 Namespace Registration
-
-#### 9.5.1 Registration API
-
-All SDK implementations **MUST** expose a namespace registration method on the `Config` class (or its language-idiomatic equivalent).
-
-**Canonical signature (pseudocode):**
-
-```text
-Config.register_namespace(
-    name:        string,                            # MUST — namespace identifier
-    schema:      JSONSchema | path | nil,           # MAY  — validation schema
-    env_prefix:  string | nil,                      # MAY  — env var prefix (nil = auto-derive from name)
-    defaults:    map | nil,                          # MAY  — default values for this namespace
-    env_style:   "nested" | "flat" | "auto" | nil,  # MAY  — env var key conversion strategy
-    max_depth:   int | nil,                          # MAY  — max nesting depth for env conversion
-    env_map:     map<string, string> | nil,          # MAY  — bare env var → config key mapping
-)
-```
-
-**Parameters:**
-
-| Parameter | Required | Description |
-|-----------|----------|-------------|
-| `name` | MUST | Namespace identifier. Pattern: `^[a-z][a-z0-9]*(-[a-z0-9]+)*$` (lowercase, hyphens allowed). Examples: `apcore`, `apflow`, `apcore-mcp`, `my-billing`. |
-| `schema` | MAY | JSON Schema document (inline object or file path). When provided, the namespace section is validated against this schema during `Config.validate()`. When `nil`, the namespace is registered for isolation and env override only — no structural validation is performed. |
-| `env_prefix` | MAY | Uppercase prefix for environment variable overrides (e.g., `APFLOW`). When `nil`, auto-derived from `name` via `name.upper().replace("-", "_")` (e.g., `name="apcore-mcp"` → `env_prefix="APCORE_MCP"`). When an explicit string, used as-is. Must match pattern: `^[A-Z][A-Z0-9]*(_[A-Z0-9]+)*$`. |
-| `defaults` | MAY | Default configuration values for this namespace. Merged before file data (lowest priority). |
-| `env_style` | MAY | Controls how environment variable suffixes are converted to config keys. `"auto"` (default): matches the suffix against the `defaults` tree structure to determine the correct interpretation — flat keys match flat, nested paths match nested. When `defaults` is `nil`, falls back to `"nested"` behavior. `"nested"`: single `_` → `.` (section separator), double `__` → literal `_` — suitable for purely hierarchical config structures. `"flat"`: no conversion, suffix is lowercased as-is — suitable for purely flat snake_case config keys where `_` is part of the key name, not a hierarchy separator. When `nil`, defaults to `"auto"`. |
-| `max_depth` | MAY | Maximum nesting depth for environment variable key conversion. Applies to `"nested"` and `"auto"` styles; ignored for `"flat"`. After reaching `max_depth` levels, remaining `_` characters are preserved as literal underscores instead of being converted to `.` separators. Default: `5`. Example: `A_B_C_D_E_F_G` with `max_depth=5` → `a.b.c.d.e_f_g` (5 segments). |
-| `env_map` | MAY | Explicit mapping of bare (unprefixed) environment variable names to config keys within this namespace. Each key is an exact env var name (e.g., `"REDIS_URL"`), each value is the target config key (e.g., `"cache_url"`). Only explicitly listed env vars are captured. Same priority as `env_prefix` overrides. An env var name **MUST NOT** appear in more than one `env_map` (global or namespace) — duplicates raise `CONFIG_ENV_MAP_CONFLICT`. When `nil`, no bare env var mapping is applied. |
-
-**Registration rules:**
-
-1. `register_namespace` **MUST** be callable before `Config.load()`. Implementations **may** also allow registration after load (see §9.5.3).
-2. Registering the same namespace name twice **MUST** raise `CONFIG_NAMESPACE_DUPLICATE`.
-3. The namespace `apcore` is implicitly registered by the framework itself. Attempting to register `apcore` externally **MUST** raise `CONFIG_NAMESPACE_RESERVED`.
-4. The reserved namespace `_config` **MUST NOT** be registerable. It is used for Config Bus meta-configuration (see §9.6.3). Attempting to register it **MUST** raise `CONFIG_NAMESPACE_RESERVED`.
-5. Namespace registration is permanent for the process lifetime. There is no `unregister_namespace` API in this version of the specification. This simplifies thread safety and avoids invalidation cascades across Config instances.
-
-#### 9.5.2 Cross-Language Registration Examples
-
-**Python:**
-
-```python
-from apcore import Config
-
-# Nested style (default) — hierarchical config with _ → . conversion
-Config.register_namespace(
-    "apflow",
-    schema="schemas/apflow.schema.json",
-    env_prefix="APFLOW",
-    defaults={"api": {"timeout": 30.0}},
-)
-
-# Flat style — flat snake_case config, no _ → . conversion
-Config.register_namespace(
-    "reach",
-    env_prefix="REACHFORGE",
-    env_style="flat",
-    defaults={"devto_api_key": "", "llm_model": "gemini-pro"},
-)
-
-# Auto style — mixed flat keys + nested sections, resolved via defaults
-Config.register_namespace(
-    "myapp",
-    env_prefix="MYAPP",
-    env_style="auto",
-    defaults={"devto_api_key": "", "publish": {"delay": 5, "retry": 3}},
-)
-```
-
-**TypeScript:**
-
-```typescript
-import { Config } from 'apcore-js/config';
-
-// Nested style (default)
-Config.registerNamespace({
-  name: 'apflow',
-  schema: 'schemas/apflow.schema.json',
-  envPrefix: 'APFLOW',
-  defaults: { api: { timeout: 30.0 } },
-});
-
-// Flat style
-Config.registerNamespace({
-  name: 'reach',
-  envPrefix: 'REACHFORGE',
-  envStyle: 'flat',
-  defaults: { devto_api_key: '', llm_model: 'gemini-pro' },
-});
-
-// Auto style
-Config.registerNamespace({
-  name: 'myapp',
-  envPrefix: 'MYAPP',
-  envStyle: 'auto',
-  defaults: { devto_api_key: '', publish: { delay: 5, retry: 3 } },
-});
-```
-
-**Rust:**
-
-```rust
-use apcore::Config;
-
-// Nested style (default)
-Config::register_namespace(NamespaceRegistration {
-    name: "apflow",
-    schema: Some("schemas/apflow.schema.json".into()),
-    env_prefix: Some("APFLOW"),
-    defaults: Some(serde_json::json!({"api": {"timeout": 30.0}})),
-    env_style: EnvStyle::Nested,
-    max_depth: 5,
-})?;
-
-// Flat style
-Config::register_namespace(NamespaceRegistration {
-    name: "reach",
-    env_prefix: Some("REACHFORGE"),
-    env_style: EnvStyle::Flat,
-    defaults: Some(serde_json::json!({"devto_api_key": "", "llm_model": "gemini-pro"})),
-    schema: None,
-    max_depth: 5,
-})?;
-
-// Auto style
-Config::register_namespace(NamespaceRegistration {
-    name: "myapp",
-    env_prefix: Some("MYAPP"),
-    env_style: EnvStyle::Auto,
-    defaults: Some(serde_json::json!({"devto_api_key": "", "publish": {"delay": 5, "retry": 3}})),
-    schema: None,
-    max_depth: 5,
-})?;
-```
-
-**Java:**
-
-```java
-import dev.apcore.Config;
-
-Config.registerNamespace(NamespaceRegistration.builder()
-    .name("apflow")
-    .schema("schemas/apflow.schema.json")
-    .envPrefix("APFLOW")
-    .defaults(Map.of("api", Map.of("timeout", 30.0)))
-    .build());
-```
-
-#### 9.5.3 Registration Lifecycle
-
-**Namespace registration is global (class-level), not per-instance.** The registry of namespaces is shared across all `Config` instances within a process. This matches the real-world pattern: a package registers its namespace once at import time, and any `Config` instance can then load, validate, and serve that namespace's data.
-
-```text
-┌──────────────────────────────────────────────────────────────────────────┐
-│                      Config Bus Lifecycle                                │
-│                                                                          │
-│  Phase 1: Registration (global)   Phase 2: Loading       Phase 3: Usage │
-│  ──────────────────────────────   ───────────────────    ─────────────── │
-│                                                                          │
-│  Config.register_namespace(...)   Config.load(path)      config.get(...) │
-│  Config.register_namespace(...)   ├─ read global registry config.set(...)│
-│  Config.register_namespace(...)   ├─ detect mode         config.mount()  │
-│  ...                              ├─ parse YAML          config.reload() │
-│                                   ├─ merge defaults      config.bind()   │
-│                                   ├─ apply env overrides                 │
-│                                   ├─ validate (A12-NS)                   │
-│                                   └─ return Config instance              │
-└──────────────────────────────────────────────────────────────────────────┘
-```
-
-**Config instances are independent.** Each `Config.load()` call returns a new instance with its own data tree and lock. Multiple Config instances may coexist (e.g., in tests), but they all share the same global namespace registry.
-
-**Late registration** (calling `register_namespace` after one or more `Config.load()` calls) is permitted with these constraints:
-
-1. The namespace is added to the global registry immediately.
-2. **Already-loaded Config instances are not retroactively modified.** The new namespace takes effect on the next `Config.load()` or `config.reload()` call. This avoids surprising mutations to instances that callers may already be using.
-3. If the caller_id needs the new namespace to apply immediately to an existing instance, they **MUST** call `config.reload()` explicitly. The reload will pick up the newly registered namespace, apply its defaults and env overrides, and validate.
-4. Late registration **MUST NOT** invalidate previously loaded data in other namespaces.
-
-### 9.6 Unified Configuration File
-
-#### 9.6.1 Mode Detection Algorithm
-
-When `Config.load(path)` is called, implementations **MUST** detect the file mode:
-
-```text
-Algorithm: detect_config_mode(parsed_yaml)
-
-Input:
-  parsed_yaml — Top-level mapping from the YAML file
-
-Output:
-  mode — "legacy" or "namespace"
-
-Steps:
-  1. If parsed_yaml contains a top-level key "apcore":
-       → Return "namespace"
-  2. Else:
-       → Return "legacy"
-```
-
-> **Note — Detection rationale:** This algorithm relies on the fact that `apcore` is not a valid top-level key in the legacy §9.1 schema (the legacy schema uses `version`, `extensions`, `schema`, `acl`, `project`, etc. — never `apcore` as a wrapper). A file that contains `apcore:` as a top-level key is unambiguously a namespace-mode file.
->
-> **Consequence:** A namespace-mode file that omits the `apcore:` section (e.g., contains only `apflow:` and `apcore-mcp:`) will be misdetected as legacy mode and fail validation. This is by design — the `apcore:` namespace section is **required** in namespace mode because it contains framework-critical fields (`version`, `extensions.root`, etc.). Users who want namespace mode without apcore core configuration should use `apcore:` with minimal required fields, or use the mount mechanism (§9.7) instead.
-
-**Legacy mode** — the entire file is the `apcore` namespace (backward compatible with §9.1):
-
-```yaml
-# apcore.yaml — legacy mode (no "apcore:" key)
-version: "1.0.0"
-extensions:
-  root: ./extensions
-executor:
-  default_timeout: 5000
-```
-
-**Namespace mode** — each top-level key is a namespace:
-
-```yaml
-# project.yaml — namespace mode ("apcore:" key present)
-apcore:
-  version: "1.0.0"
-  extensions:
-    root: ./extensions
-
-apflow:
-  api:
-    server_url: http://localhost:8000
-
-apcore-mcp:
-  transport: streamable-http
-  port: 8000
-```
-
-#### 9.6.2 Merge Priority (Namespace Mode)
-
-For each registered namespace, the merge priority (highest wins) is:
-
-| Priority | Source | Description |
-|----------|--------|-------------|
-| 1 (Highest) | Environment variables | `{ENV_PREFIX}_{SECTION}_{KEY}` |
-| 2 | Configuration file | Namespace section from YAML |
-| 3 | Mount data | Data supplied via `config.mount()` |
-| 4 (Lowest) | Registered defaults | Defaults from `register_namespace()` |
-
-For the `apcore` namespace, legacy merge rules (§9.2) apply unchanged, using the `APCORE_` prefix.
-
-#### 9.6.3 Config Bus Meta-Configuration
-
-The reserved `_config` namespace controls Config Bus behavior itself. It **MUST NOT** be registerable by external packages.
-
-```yaml
-_config:
-  strict: false          # SHOULD, default: false
-  allow_unknown: true    # SHOULD, default: true (only relevant when strict: false)
-```
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `strict` | boolean | `false` | When `true`: (a) every top-level key (except `_config`) **MUST** correspond to a registered namespace — unknown namespaces cause a `ConfigError`; and (b) every key inside a framework section of the `apcore` namespace **MUST** be declared by `schemas/apcore-config.schema.json`, which is `additionalProperties: false` for all of them. See the `reject_unknown_framework_keys` sub-algorithm in §9.10. Clause (b) applies in legacy mode too, where the whole file *is* the `apcore` namespace. |
-| `allow_unknown` | boolean | `true` | When `strict` is `false` and `allow_unknown` is `true`, unknown namespace data is stored and accessible via `get()` but not validated. When `allow_unknown` is `false`, unknown namespaces are silently ignored (not stored). |
-
-**Behavior matrix:**
-
-| `strict` | `allow_unknown` | Unknown namespace in YAML | Result |
-|-----------|-----------------|---------------------------|--------|
-| `true`    | *(ignored)*     | `billing: {db: ...}`      | `ConfigError`: namespace `billing` not registered |
-| `false`   | `true`          | `billing: {db: ...}`      | Stored, accessible, WARN logged, not validated |
-| `false`   | `false`         | `billing: {db: ...}`      | Silently ignored, not stored |
-
-**Requirements** (D-69):
-
-1. **Namespace mode only.** This field governs *namespaces*, and a legacy
-   document has none — its root **is** the `apcore` namespace, so an
-   unrecognised top-level key there is a framework key governed by §9.10's walk
-   under `strict`. `strict`'s clause (b) says it "applies in legacy mode too";
-   clause (a), and this field with it, do not. An implementation **MUST NOT**
-   drop a top-level key from a legacy document on the strength of
-   `allow_unknown`.
-
-2. **`allow_unknown: false` drops.** When `strict` is false and `allow_unknown`
-   is false, an unregistered top-level namespace **MUST NOT** be stored:
-   `get()` answers as though the document never carried it. This applies only
-   to a configuration that explicitly sets `allow_unknown: false`; the default
-   is `true`.
-
-3. **`allow_unknown: true` warns.** The namespace is stored and readable, and
-   the implementation **MUST** emit one diagnostic per configuration load naming
-   every unregistered namespace it retained, stating that they are not
-   validated. The presence of an unregistered namespace in the loaded document triggers the notice.
-
-4. **An absent `_config` takes the defaults.** The matrix describes the default
-   pair (`strict: false`, `allow_unknown: true`), so a document that declares an
-   unregistered namespace and no `_config` block at all is requirement 3's row.
-   Reading an absent block as an exemption would make the documented default
-   unreachable.
-
-#### 9.6.4 File Format Examples
-
-**Scenario 1 — Pure apcore (legacy, zero migration):**
-
-```yaml
-# apcore.yaml — legacy mode (no "apcore:" key)
-version: "1.0.0"
-extensions:
-  root: ./extensions
-schema:
-  root: ./schemas
-acl:
-  root: ./acl                 # default_effect is set in the ACL file itself (§6.1)
-project:
-  name: my-project
-```
-
-**Scenario 2 — apcore + ecosystem packages:**
-
-```yaml
-# project.yaml
-apcore:
-  version: "1.0.0"
-  extensions:
-    root: ./extensions
-  schema:
-    root: ./schemas
-  acl:
-    root: ./acl
-  project:
-    name: my-project
-
-apflow:
-  api:
-    server_url: http://localhost:8000
-    timeout: 30.0
-  governance:
-    default_policy: auto-downgrade
-  durability:
-    max_attempts: 3
-    backoff_strategy: exponential
-
-apcore-mcp:
-  transport: streamable-http
-  port: 8000
-  auth:
-    enabled: true
-
-apcore-a2a:
-  name: "My Agent"
-  url: http://localhost:9000
-  skills:
-    - name: data-analysis
-      module: executor.analyze
-
-apcore-cli:
-  theme: minimal
-  output_format: json
-```
-
-**Scenario 3 — Third-party project with mount (separate files):**
-
-```yaml
-# apcore.yaml — only apcore's own config
-apcore:
-  version: "1.0.0"
-  extensions:
-    root: ./extensions
-  project:
-    name: saas-platform
-```
-
-```python
-# Third-party project mounts its own config files
-config = Config.load("apcore.yaml")
-config.mount("billing", from_file="config/billing.yaml")
-config.mount("notifications", from_file="config/notifications.yaml")
-```
-
-**Scenario 4 — Strict mode for new projects:**
-
-```yaml
-# project.yaml
-_config:
-  strict: true
-
-apcore:
-  version: "1.0.0"
-  extensions:
-    root: ./extensions
-  project:
-    name: greenfield-app
-
-apflow:
-  api:
-    server_url: http://localhost:8000
-
-apcore-mcp:
-  transport: streamable-http
-```
-
-**Scenario 5 — Framework integration (Django, FastAPI):**
-
-```yaml
-# project.yaml — framework integration registers its own namespace automatically
-apcore:
-  version: "1.0.0"
-  extensions:
-    root: ./extensions
-  project:
-    name: django-app
-
-django-apcore:
-  auto_register_modules: true
-  url_prefix: /api/apcore
-  middleware:
-    enabled: true
-
-fastapi-apcore:
-  auto_register_modules: true
-  route_prefix: /apcore
-  openapi:
-    include: true
-```
-
-### 9.7 Mount Mechanism
-
-The mount mechanism allows attaching external configuration sources to the Config Bus without requiring a unified configuration file. This is the primary integration path for third-party projects with existing configuration systems.
-
-#### 9.7.1 Mount API
-
-**Canonical signature (pseudocode):**
-
-```text
-config.mount(
-    namespace:  string,           # MUST — target namespace
-    from_file:  path | nil,       # MAY  — load from file
-    from_dict:  map  | nil,       # MAY  — load from in-memory dict
-)
-```
-
-Exactly one of `from_file` or `from_dict` **MUST** be provided.
-
-**Mount rules:**
-
-1. The target namespace **may** or **may not** be previously registered via `register_namespace`.
-   - If registered: mount data is merged (file/dict < env overrides), then validated against the registered schema.
-   - If not registered: mount data is stored as-is, accessible via `get()`, but not validated. A WARN **SHOULD** be logged.
-2. Mounting to a namespace that already has data (from the unified file or a prior mount) **MUST** deep-merge the mount data into the existing data. Mount data has lower priority than file data (see §9.6.2). This means the unified file is the authoritative source when both exist. If the caller_id intends the mounted file to be the authoritative source for a namespace, the namespace section **SHOULD NOT** appear in the unified file.
-3. Mounting to the `apcore` namespace is permitted but **SHOULD** log a WARN (it overrides framework configuration).
-4. Mounting to `_config` **MUST** raise a `CONFIG_MOUNT_ERROR`.
-
-#### 9.7.2 Cross-Language Mount Examples
-
-**Python:**
-
-```python
-config = Config.load("apcore.yaml")
-
-# Mount from file
-config.mount("billing", from_file="config/billing.yaml")
-
-# Mount from dict (e.g., loaded by a third-party library)
-config.mount("notifications", from_dict={"provider": "ses", "region": "us-east-1"})
-```
-
-**TypeScript:**
-
-```typescript
-const config = await Config.load('apcore.yaml');
-
-config.mount('billing', { fromFile: 'config/billing.yaml' });
-config.mount('notifications', { fromDict: { provider: 'ses', region: 'us-east-1' } });
-```
-
-**Rust:**
-
-```rust
-let mut config = Config::load("apcore.yaml")?;
-
-config.mount("billing", MountSource::File("config/billing.yaml".into()))?;
-config.mount("notifications", MountSource::Dict(serde_json::json!({
-    "provider": "ses", "region": "us-east-1"
-})))?;
-```
-
-**Go:**
-
-```go
-cfg, _ := config.Load("apcore.yaml")
-
-cfg.Mount("billing", config.FromFile("config/billing.yaml"))
-cfg.Mount("notifications", config.FromDict(map[string]any{
-    "provider": "ses", "region": "us-east-1",
-}))
-```
-
-**Java:**
-
-```java
-Config config = Config.load("apcore.yaml");
-
-config.mount("billing", MountSource.fromFile("config/billing.yaml"));
-config.mount("notifications", MountSource.fromDict(Map.of(
-    "provider", "ses", "region", "us-east-1"
-)));
-```
-
-#### 9.7.3 Mount vs Unified File Decision Guide
-
-| Criterion | Unified File | Mount |
-|-----------|--------------|-------|
-| New project, full apcore adoption | Recommended | — |
-| Existing project adding apcore | — | Recommended |
-| Config managed by external tool (Ansible, Terraform) | — | Recommended |
-| Single-file deployment simplicity | Recommended | — |
-| Team owns all config schemas | Recommended | — |
-| Third-party config with unknown schema | — | Recommended |
-
-Both approaches produce the same namespace tree at runtime. The choice is purely organizational.
-
-### 9.8 Environment Variable Override (Namespace Mode)
-
-#### 9.8.1 Per-Namespace Env Prefix
-
-In namespace mode, each registered namespace with an `env_prefix` has its own environment variable scope.
-
-**Naming convention:**
-
-The env variable convention depends on the `env_style` setting of the namespace registration (see §9.5.1). The default style is `"auto"`.
-
-**Nested style** (`env_style = "nested"`) — follows the same rules defined in §9.2:
-
-```text
-{ENV_PREFIX}_{SECTION}_{KEY}
-
-Rules:
-  1. Prefix is the registered env_prefix (uppercase), followed by _
-  2. Single _ → . (section separator), up to max_depth levels
-  3. Double __ → literal _ (within key names)
-  4. All letters uppercase
-  5. After max_depth segments, remaining _ are preserved as literal _
-
-Examples (namespace "apflow", env_prefix "APFLOW", env_style "nested"):
-  APFLOW_API_SERVER__URL=http://...    → apflow.api.server_url
-  APFLOW_API_TIMEOUT=60                → apflow.api.timeout
-  APFLOW_GOVERNANCE_DEFAULT__POLICY=x  → apflow.governance.default_policy
-
-Examples (namespace "apcore-mcp", env_prefix "APCORE_MCP", env_style "nested"):
-  APCORE_MCP_TRANSPORT=stdio          → apcore-mcp.transport
-  APCORE_MCP_PORT=9000                → apcore-mcp.port
-
-Examples (namespace "apcore", env_prefix "APCORE" — unchanged from §9.2):
-  APCORE_EXECUTOR_DEFAULT__TIMEOUT=5000 → apcore.executor.default_timeout
-```
-
-**Flat style** (`env_style = "flat"`) — the suffix after the prefix is lowercased without any separator conversion. Underscores in the suffix are preserved as literal underscores in the config key. This is designed for namespaces whose config keys are flat snake_case identifiers (e.g., `devto_api_key`, `llm_model`) rather than hierarchical paths.
-
-```text
-{ENV_PREFIX}_{KEY}
-
-Rules:
-  1. Prefix is the registered env_prefix (uppercase), followed by _
-  2. Suffix is lowercased as-is (no _ → . conversion, no __ escaping needed)
-  3. All letters uppercase in the env var
-
-Examples (namespace "reach", env_prefix "REACHFORGE", env_style "flat"):
-  REACHFORGE_DEVTO_API_KEY=abc123     → reach.devto_api_key
-  REACHFORGE_LLM_MODEL=gemini-pro     → reach.llm_model
-  REACHFORGE_PUBLISH_DELAY=5          → reach.publish_delay
-
-Examples (namespace "myapp", env_prefix "MYAPP", env_style "flat"):
-  MYAPP_DATABASE_URL=postgres://...    → myapp.database_url
-  MYAPP_MAX_RETRIES=3                  → myapp.max_retries
-```
-
-**Auto style** (`env_style = "auto"`) — resolves each env var suffix by matching against the registered `defaults` tree structure. This handles namespaces that mix flat snake_case keys with nested sub-sections, without requiring the user to escape underscores.
-
-```text
-Algorithm: auto_resolve(suffix, defaults_tree, depth, max_depth)
-
-  1. Try full suffix (lowercased) as a flat key in the current tree level.
-     If found → return suffix (flat match).
-
-  2. If depth >= max_depth → return suffix as flat key (depth limit).
-
-  3. For each underscore position in suffix (left to right):
-     Split into (prefix, remainder).
-     If prefix exists in tree AND is a dict/map:
-       Recurse: sub_key ← auto_resolve(remainder, tree[prefix], depth+1, max_depth)
-       If sub_key is not nil → return prefix + "." + sub_key
-
-  4. No match found → fall back to nested conversion (with max_depth).
-
-Examples (namespace "reach", env_prefix "REACHFORGE", env_style "auto",
-          defaults {"devto_api_key": "", "publish": {"delay": 5, "retry": 3}}):
-
-  REACHFORGE_DEVTO_API_KEY=abc  → "devto_api_key" in defaults? Yes → reach.devto_api_key
-  REACHFORGE_PUBLISH_DELAY=5    → "publish_delay" in defaults? No
-                                → split "publish" + "delay"
-                                → "publish" is dict? Yes → "delay" in it? Yes
-                                → reach.publish.delay
-  REACHFORGE_PUBLISH_RETRY=3    → same logic → reach.publish.retry
-  REACHFORGE_NEW_UNKNOWN=x      → no match in defaults → nested fallback → reach.new.unknown
-```
-
-> **When to use each style:** Use `"nested"` when your config is purely hierarchical (e.g., `api.server.url`, `executor.default_timeout`). Use `"flat"` when your config is a flat set of snake_case keys without any nesting (e.g., `devto_api_key`, `llm_model`). Use `"auto"` — the default — when your config mixes flat snake_case keys with nested sub-sections; it is the recommended style for most real-world applications. `"auto"` requires `defaults` to be provided for accurate resolution; keys not found in `defaults` fall back to `"nested"` behavior.
-
-**max_depth** (default: 5) — limits the nesting depth for `"nested"` and `"auto"` styles. After `max_depth` segments are produced, remaining `_` characters are preserved as literal underscores. This prevents excessively deep nesting from long env var names. Ignored for `"flat"` style.
-
-```text
-Examples (max_depth=5):
-  A_B_C_D_E=1       → a.b.c.d.e          (5 segments — within limit)
-  A_B_C_D_E_F_G=1   → a.b.c.d.e_f_g      (5 segments — F_G kept as literal)
-  A_B_C_D_E_F_G_H=1 → a.b.c.d.e_f_g_h    (5 segments — F_G_H kept as literal)
-```
-
-**Type coercion** follows the same rules as §9.2: `"true"`/`"false"` → boolean, numeric strings → int/float, otherwise string.
-
-> **Note — apflow env var compatibility:** apflow's own convention is a simpler one where dots become single underscores without the double-underscore escape (e.g., `api.server_url` → `APFLOW_API_SERVER_URL`). This works because apflow's config keys do not contain literal underscores. When migrating to the Config Bus, apflow **SHOULD** adopt the §9.2 convention (`APFLOW_API_SERVER__URL`) for consistency, but implementations **may** accept both forms during a transition period by attempting double-underscore parsing first and falling back to the simpler form.
-
-#### 9.8.2 Env Prefix Conflict Prevention
-
-Env prefix conflicts arise when one registered prefix is a string prefix of another, making it ambiguous which namespace owns a given env var. The following rules prevent this:
-
-1. Each `env_prefix` **MUST** be unique across all registered namespaces. Attempting to register a duplicate `env_prefix` **MUST** raise `CONFIG_ENV_PREFIX_CONFLICT`.
-2. An `env_prefix` that begins with `APCORE_` — `APCORE_MCP`, `APCORE_OBSERVABILITY`, `APCORE_SYS` — is permitted; a conflict is a duplicate (rule 1), not a shared leading string. Such a prefix and the `apcore` namespace's `APCORE` both match its variables, and implementations resolve that by longest-prefix match (dispatch algorithm below).
-3. The exact prefix `APCORE` is reserved for the `apcore` namespace. Attempting to register it for another namespace **MUST** raise `CONFIG_NAMESPACE_RESERVED` (D-146).
-4. An environment variable is dispatched to **one** namespace: the one whose prefix is the longest match. An `APCORE_` variable that matches no registered prefix belongs to the `apcore` namespace and is read through §9.2's conversion. Implementations **MUST NOT** write one variable into two namespaces — a variable dispatched to a namespace whose prefix begins with `APCORE_` is not also applied to the `apcore` namespace (D-146).
-
-**Resolving the `APCORE` / `APCORE_MCP` ambiguity:**
-
-A naive prefix scheme would make `APCORE_MCP` (for apcore-mcp) collide with `APCORE_` (for apcore, key path `mcp.*`). The ecosystem convention resolves this by requiring apcore ecosystem packages to use a double-underscore separator between `APCORE` and the sub-package name in their env prefix:
-
-| Package | Namespace | Env Prefix | Why safe |
-|---------|-----------|------------|----------|
-| apcore | `apcore` | `APCORE` | Base prefix |
-| apcore-mcp | `apcore-mcp` | `APCORE_MCP` | Longest-prefix match; no apcore key begins with `mcp.` |
-| apcore-a2a | `apcore-a2a` | `APCORE_A2A` | Longest-prefix match; no apcore key begins with `a2a.` |
-| apcore-cli | `apcore-cli` | `APCORE_CLI` | Longest-prefix match; no apcore key begins with `cli.` |
-| apflow | `apflow` | `APFLOW` | Completely disjoint prefix |
-| django-apcore | `django-apcore` | `DJANGO_APCORE` | No `DJANGO` namespace registered — no prefix collision |
-
-`APCORE_MCP_TRANSPORT` begins with both `APCORE_` and `APCORE_MCP_`. Among registered prefixes the longer one wins, so the variable is dispatched to `apcore-mcp` as `transport`. Read through §9.2's conversion instead, the same variable names `mcp.transport`, which is no apcore key. A package prefix of the form `APCORE_<X>` is therefore safe exactly when no apcore key begins with `<x>.`.
-
-However, this convention introduces complexity. Implementations **MUST** use **longest-prefix-match** when dispatching env vars to namespaces:
-
-```text
-Algorithm: dispatch_env_var(env_key, registered_prefixes)
-
-Input:
-  env_key             — Environment variable name (e.g., "APCORE_MCP_TRANSPORT")
-  registered_prefixes — List of (env_prefix + "_", namespace_name) tuples,
-                        sorted by prefix length descending
-
-Output:
-  (namespace_name, suffix) or nil
-
-Steps:
-  1. For each (prefix, ns_name) in registered_prefixes (longest first):
-       If env_key starts with prefix:
-         → Return (ns_name, env_key[len(prefix):])
-  2. If env_key starts with "APCORE_":
-       → Return ("apcore", env_key[len("APCORE_"):])   # §9.2 conversion applies
-  3. Return nil (env var does not match any namespace)
-
-Each env_key is dispatched once; the result names the only namespace it is written to (rule 4).
-```
-
-#### 9.8.3 Env Override Application Algorithm
-
-```text
-Algorithm: apply_namespace_env_overrides(config_data, registered_namespaces)
-
-Input:
-  config_data           — Merged configuration tree (all namespaces)
-  registered_namespaces — Map of namespace name → registration info
-
-Output:
-  config_data with env overrides applied per namespace
-
-Steps:
-  0. Build prefix table (with auto-derive):
-       registered_prefixes ← []
-       For each (name, registration) in registered_namespaces:
-         prefix ← registration.env_prefix
-         If prefix is nil:
-           prefix ← name.upper().replace("-", "_")     # auto-derive
-         registered_prefixes.append((prefix + "_", name, registration))
-       Sort registered_prefixes by prefix length descending (longest first)
-
-  1. Build env_map lookup (global + per-namespace):
-       global_env_map ← Config._global_env_map           # from Config.env_map()
-       ns_env_maps ← {}                                   # env_var → (ns_name, config_key)
-       For each (name, registration) in registered_namespaces:
-         If registration.env_map is not nil:
-           For each (env_var, config_key) in registration.env_map:
-             ns_env_maps[env_var] ← (name, config_key)
-
-  2. For each (env_key, env_value) in environment variables:
-       coerced ← coerce_env_value(env_value)
-
-       # 2a. Check global env_map (bare env var → top-level key)
-       If env_key in global_env_map:
-         config_data[global_env_map[env_key]] ← coerced
-         continue
-
-       # 2b. Check namespace env_map (bare env var → namespace key)
-       If env_key in ns_env_maps:
-         (ns_name, config_key) ← ns_env_maps[env_key]
-         set config_data[ns_name][config_key] ← coerced
-         continue
-
-       # 2c. Prefix-based dispatch (dispatch_env_var, §9.8.2)
-       match ← dispatch_env_var(env_key, registered_prefixes)
-       If match is nil → skip
-       (ns_name, suffix, registration) ← match
-       max_depth ← registration.max_depth or 5
-       If registration.env_style == "flat":
-         key ← lowercase(suffix)
-         set config_data[ns_name][key] ← coerced
-       Else if registration.env_style == "auto":
-         key ← auto_resolve(suffix, registration.defaults, 0, max_depth)
-         set config_data[ns_name] via key (flat or nested depending on resolution)
-       Else:  # "nested"
-         dot_path ← convert suffix (single _ → ., double __ → _), lowercase,
-                     stopping at max_depth segments
-         set config_data[ns_name][dot_path] ← coerced (nested via set_nested)
-
-  3. Return config_data
-```
-
-### 9.9 Namespace-Aware Access API
-
-#### 9.9.1 Unified Access
-
-In namespace mode, `get()` and `set()` use dot-paths where the first segment is the namespace:
-
-```text
-config.get("apcore.executor.default_timeout")   → 30000
-config.get("apflow.api.timeout")                 → 30.0
-config.get("apcore-mcp.transport")               → "streamable-http"
-config.get("billing.db.host")                    → "localhost"
-```
-
-In legacy mode, `get()` behaves as before (no namespace prefix):
-
-```text
-config.get("executor.default_timeout")           → 30000
-```
-
-**Implementations MUST NOT break legacy mode access patterns.** When the config is in legacy mode, `get("executor.default_timeout")` **MUST** continue to work without requiring an `apcore.` prefix.
-
-**Dot-path namespace resolution algorithm:**
-
-Because namespace names may contain hyphens (e.g., `apcore-mcp`), implementations **MUST NOT** naively split on the first `.` to extract the namespace. Instead:
-
-```text
-Algorithm: resolve_namespace_path(dot_path, mode, known_namespaces)
-
-Input:
-  dot_path         — Full dot-path string (e.g., "apcore-mcp.transport")
-  mode             — "legacy" or "namespace"
-  known_namespaces — Set of registered + loaded namespace names
-
-Output:
-  (namespace, remainder) or (nil, dot_path) for legacy mode
-
-Steps:
-  1. If mode == "legacy":
-       → Return (nil, dot_path)   // entire path is within apcore namespace
-
-  2. Extract candidate ← substring before the first "."
-     remainder ← substring after the first "."
-     // candidate = "apcore-mcp", remainder = "transport"
-     // Hyphens are legal in namespace names but NOT in config key segments,
-     // so this split is unambiguous.
-
-  3. If candidate is in known_namespaces:
-       → Return (candidate, remainder)
-
-  4. Else:
-       → Return (candidate, remainder)
-       // Unknown namespace — behavior depends on strict/allow_unknown settings.
-       // The get() method should look up candidate as a top-level key in the
-       // config data tree; if absent, return the provided default.
-```
-
-> **Why this is unambiguous:** Namespace names allow hyphens (`^[a-z][a-z0-9]*(-[a-z0-9]+)*$`) but the §9.1 config keys within a namespace use underscores, not hyphens (e.g., `default_timeout`, `max_depth`). The first `.` is always the boundary between namespace and config path. A dot-path like `apcore-mcp.transport` can only mean namespace `apcore-mcp`, key `transport` — never namespace `apcore`, key `mcp.transport` (because `apcore` in namespace mode would require `apcore.mcp.transport`).
-
-#### 9.9.2 Namespace Accessor
-
-Implementations **SHOULD** provide a convenience method to retrieve the entire configuration subtree for a namespace:
-
-```text
-config.namespace("apflow")
-→ {"api": {"server_url": "...", "timeout": 30.0}, "governance": {...}}
-```
-
-This returns a deep copy. Mutations to the returned object **MUST NOT** affect the Config Bus.
-
-#### 9.9.3 Typed Access
-
-Implementations **SHOULD** provide typed access methods appropriate to the language:
-
-**Statically typed languages (Rust, Go, Java, TypeScript):**
-
-```text
-config.bind<T>("apflow")  → T    // Deserialize namespace into typed struct
-```
-
-**Python:**
-
-```python
-# Option A: runtime type check
-timeout: float = config.get_typed("apflow.api.timeout", float)
-
-# Option B: Pydantic / dataclass binding (Pydantic as optional dependency)
-settings: ApflowSettings = config.bind("apflow", ApflowSettings)
-```
-
-**Binding rules:**
-
-1. `bind()` deserializes the namespace subtree into the target type.
-2. If the namespace has a registered JSON Schema, validation **SHOULD** have already occurred at load time. `bind()` performs structural deserialization only — it **SHOULD NOT** re-validate.
-3. If deserialization fails (missing fields, type mismatch), `bind()` **MUST** raise a `ConfigError` with a clear message indicating the namespace and the failing field.
-4. The model type used in `bind()` is owned by the downstream package, not by apcore. apcore provides the mechanism, not the types.
-
-#### 9.9.4 Registered Namespace Introspection
-
-Implementations **SHOULD** expose a method to list registered namespaces:
-
-```text
-Config.registered_namespaces()
-→ [
-    {name: "apcore",     env_prefix: "APCORE",      has_schema: true},
-    {name: "apflow",     env_prefix: "APFLOW",      has_schema: true},
-    {name: "apcore-mcp", env_prefix: "APCORE_MCP", has_schema: true},
-    {name: "billing",    env_prefix: "BILLING",      has_schema: false},
-  ]
-```
-
-This is useful for diagnostic tools, CLI introspection, and IDE plugins.
-
-#### 9.9.5 Reserved Namespace Query
-
-§9.5.1 (rules 3 and 4) defines a set of namespace names that are reserved by the framework and **MUST NOT** be registered by external callers (`apcore` is owned by the framework itself; `_config` is used for Config Bus meta-configuration per §9.6.3).
-
-Implementations **MUST** expose a public, read-only query API returning the set of reserved top-level namespace names.
-
-**Canonical signature (pseudocode):**
-
-```text
-Config.reserved_namespaces()
-→ frozen_set<string>   # MUST be immutable from the caller's perspective
-```
-
-**Requirements:**
-
-1. The returned set **MUST** include at minimum `apcore` and `_config`.
-2. The returned set **MUST** be the same set used by `register_namespace` to enforce `CONFIG_NAMESPACE_RESERVED` (single source of truth — implementations **MUST NOT** maintain two separate lists).
-3. The returned set **MUST** be immutable from the caller's perspective. Languages without immutable set types **MUST** return a defensive copy or a read-only view.
-4. The API **MUST** be callable without instantiating `Config` (class-level or module-level access) — diagnostic tools may query reserved names before any config file is loaded.
-5. The method name follows language idiom (snake_case for Python/Rust, camelCase getter or method for TypeScript). Concrete names are non-normative; semantics are normative.
-
-**Cross-language examples:**
-
-=== "Python"
-    ```python
-    from apcore import Config
-
-    # Class-level query — no Config instance needed
-    reserved = Config.reserved_namespaces()
-    assert "apcore" in reserved
-    assert "_config" in reserved
-
-    # Pre-validate user input before register_namespace
-    def register_user_namespace(name: str) -> None:
-        if name in Config.reserved_namespaces():
-            raise ValueError(
-                f"Namespace '{name}' is reserved by the apcore framework. "
-                f"Pick a different name (e.g., 'my-{name}')."
-            )
-        Config.register_namespace(name)
-    ```
-
-=== "TypeScript"
-    ```typescript
-    import { Config } from 'apcore-js/config';
-
-    // Static getter — no Config instance needed
-    const reserved: ReadonlySet<string> = Config.reservedNamespaces;
-    console.assert(reserved.has('apcore'));
-    console.assert(reserved.has('_config'));
-
-    // Pre-validate user input before registerNamespace
-    function registerUserNamespace(name: string): void {
-      if (Config.reservedNamespaces.has(name)) {
-        throw new Error(
-          `Namespace '${name}' is reserved by the apcore framework. ` +
-          `Pick a different name (e.g., 'my-${name}').`,
-        );
-      }
-      Config.registerNamespace(name);
-    }
-    ```
-
-=== "Rust"
-    ```rust
-    use apcore::Config;
-
-    // Module-level query — no Config instance needed.
-    // Returned as `&'static [&'static str]` (idiomatic Rust for a small,
-    // compile-time-known reserved set; inherently immutable, zero runtime
-    // initialisation cost).
-    let reserved: &'static [&'static str] = Config::reserved_namespaces();
-    assert!(reserved.contains(&"apcore"));
-    assert!(reserved.contains(&"_config"));
-
-    // Pre-validate user input before register_namespace.
-    fn register_user_namespace(name: &str) -> Result<(), String> {
-        if Config::reserved_namespaces().iter().any(|&s| s == name) {
-            return Err(format!(
-                "Namespace '{}' is reserved by the apcore framework. \
-                 Pick a different name (e.g., 'my-{}').",
-                name, name,
-            ));
-        }
-        // Real call site: Config::register_namespace takes a NamespaceRegistration
-        // struct and returns Result<(), ModuleError>. Omitted here for brevity;
-        // see §9.5.1.
-        Ok(())
-    }
-    ```
-
-**Intended audience:** This API is for third-party consumers (custom CLIs, framework integrations, application code) that accept user-supplied namespace names. Official downstream packages in the apcore ecosystem (`apcore-cli-*`, `apcore-mcp-*`, `apcore-toolkit-*`) do not call `Config.set()` or `register_namespace()` with user input and therefore do not need to consume this API.
-
-### 9.10 Validation Algorithm (Namespace-Aware A12-NS)
-
-Algorithm A12 (§9.3) is extended for namespace mode:
-
-```text
-Algorithm: validate_config_ns(config_data, mode, registered_namespaces, meta_config)
-
-Input:
-  config_data           — Full configuration tree
-  mode                  — "legacy" or "namespace"
-  registered_namespaces — Map of namespace name → registration info
-  meta_config           — Parsed _config section (strict, allow_unknown)
-
-Output:
-  validated config, or throw CONFIG_INVALID error
-
-Steps:
-  1. If mode == "legacy":
-       → Run original A12 algorithm on config_data (unchanged behavior)
-       → Run reject_unknown_framework_keys(config_data, meta_config)
-       → Return
-
-  2. Validate the "apcore" namespace:
-       apcore_data ← config_data["apcore"]
-       Run original A12 algorithm on apcore_data
-       Run reject_unknown_framework_keys(apcore_data, meta_config)
-
-  3. For each top-level key (ns_name) in config_data:
-       If ns_name == "_config" → skip (meta-configuration)
-       If ns_name == "apcore" → skip (already validated in step 2)
-
-       a. If ns_name is in registered_namespaces:
-            registration ← registered_namespaces[ns_name]
-            If registration.schema is not nil:
-              Validate config_data[ns_name] against registration.schema
-              Collect errors with namespace prefix: "{ns_name}: {error}"
-
-       b. Else (unknown namespace):
-            If meta_config.strict == true:
-              Error: "Unknown namespace '{ns_name}' (strict mode enabled)"
-            Else if meta_config.allow_unknown == true:
-              Log WARN: "Namespace '{ns_name}' is not registered; data stored but not validated"
-            Else:
-              Remove config_data[ns_name] from the tree (silently ignore)
-
-  4. If any errors collected → throw CONFIG_INVALID with all errors
-  5. Return validated config_data
-```
-
-```text
-Sub-algorithm: reject_unknown_framework_keys(apcore_data, meta_config)
-
-Steps:
-  1. If meta_config.strict != true:
-       → Return (the key is retained and readable; see below)
-
-  2. declared ← union of the canonical config schemas, as a set of full
-     dot-paths (see below). Every object in those schemas is
-     `additionalProperties: false`, at EVERY level — not only at the section
-     root — so the walk is recursive:
-
-     walk(data, prefix):
-       For each (key, value) in data:
-         path ← prefix + "." + key
-         If path is not a declared prefix of any entry in `declared`:
-           Collect error: "Unknown key '{path}' (strict mode enabled)"
-           Continue          (do not descend into an undeclared subtree)
-         If value is an object AND path names a declared CONTAINER:
-           walk(value, path)
-         (a declared leaf ends the walk whatever its value is; a declared
-          container holding a non-object is a type error Algorithm A12's
-          constraint table owns, not an undeclared key)
-
-     For each framework section in declared:
-       walk(apcore_data[section], section)
-
-  3. If any errors collected → throw CONFIG_INVALID with ALL of them
-```
-
-**Unknown keys inside the `apcore` namespace.** Every framework section in
-`schemas/apcore-config.schema.json` is `additionalProperties: false`. That
-closedness is enforced **only** under `_config.strict: true`.
-
-!!! warning "The walk is recursive"
-    `additionalProperties: false` holds at every level of those schemas, not
-    just at the section root — `observability.tracing`, `acl.audit`,
-    `validation.binding` and `obs.redaction` are each closed in their own right.
-    A walk that iterated only `apcore_data[section]`'s direct children would
-    leave strict mode blind exactly where a typo is hardest to spot:
-    `observability.tracing.sampling_rat` would pass (its parent `tracing` is
-    declared) while the canonical schema rejects it, and the misspelled sampling
-    rate would silently fall back to its default.
-
-- **Default (`strict: false`).** An unknown key inside a framework section
-  **MUST** be retained and readable through `get()`. Implementations **MUST NOT**
-  silently discard it. This is a cross-language requirement: an SDK that models a
-  section as a typed record still has to keep what the record does not model,
-  because "the operator wrote it and it vanished" is indistinguishable from "the
-  operator never wrote it".
-- **`strict: true`.** The key **MUST** cause `CONFIG_INVALID`, and the error
-  **MUST** enumerate every offending key rather than failing on the first, so one
-  restart is enough to see the whole problem.
-
-`allow_unknown` does **not** apply here. It is defined in §9.6.3 for unknown
-top-level *namespaces*, and stretching one field across two granularities would
-make its meaning depend on where it is read.
-
-**The declared surface is the union of the canonical schemas, not one file.**
-`schemas/apcore-config.schema.json` is the root, but sections that own a separate
-file declare their keys there — `$defs/SysModulesConfig` stops at `enabled` while
-`schemas/sys-modules.schema.json` declares `control.*`, `error_history.*` and
-`events.*` under §9.15.3. Implementations **MUST** derive the surface from the
-same set `conformance/generate_config_key_governance.py` reads, which is the
-authoritative list and is pinned by `conformance/fixtures/config_key_governance.json`.
-
-Taking the root file alone would reject `sys_modules.events.enabled` — a documented
-key that every SDK's constraint table validates.
-
-!!! note "Why `strict` and not a warning"
-    `strict` already means "every top-level key must correspond to a registered
-    namespace" (§9.6.3). Extending it to the keys *inside* the framework namespace
-    is the same promise one level down, for operators who have already asked for it.
-    A key with no declaration is either a typo — in which case the operator is
-    looking at a default they believe they overrode — or dead configuration. Both
-    are worth a startup failure to someone who opted into strictness, and neither
-    is worth one to someone who did not.
-
-### 9.11 Hot-Reload (Namespace Mode)
-
-`config.reload()` **MUST** support namespace mode:
-
-1. Re-read the YAML file.
-2. Re-detect mode (legacy vs namespace).
-3. Re-apply all registered namespace defaults.
-4. Re-apply all environment variable overrides per registered namespace.
-5. Re-validate per A12-NS — **but only if the originating `load()` validated.** An SDK whose `load()` accepts a validation opt-out (`validate=False` / `{validate: false}`) **MUST** carry that choice forward to `reload()`. Silently re-imposing validation on a config the caller deliberately loaded without it is a behaviour change disguised as a refresh; conversely an SDK with no such opt-out **MUST** always re-validate here. Reload is a refresh of the same config, not a stricter reload of it.
-6. Atomically replace the config data tree.
-7. Re-apply mount data for namespaces that were mounted (mount sources **SHOULD** be remembered).
-
-If a mount source was `from_file`, the file **SHOULD** also be re-read during reload. If the mount source was `from_dict`, the original dict is re-applied (not re-read).
-
-### 9.12 Cross-Language Implementation Requirements
-
-#### 9.12.1 Required API Surface
-
-All SDK implementations claiming Config Bus conformance **MUST** implement:
-
-| Method | Requirement Level | Description |
-|--------|-------------------|-------------|
-| `Config.register_namespace()` | MUST | Static/class method for namespace registration |
-| `Config.env_map()` | MUST | Static/class method to register global bare env var → top-level config key mappings |
-| `Config.load()` | MUST | Load with mode detection (legacy/namespace) |
-| `Config.from_defaults()` | MUST | Create from defaults (apcore namespace only, legacy compatible) |
-| `config.get(dot_path)` | MUST | Namespace-aware dot-path access |
-| `config.set(dot_path, value)` | MUST | Namespace-aware dot-path mutation |
-| `config.mount(ns, source)` | MUST | Attach external config source |
-| `config.validate()` | MUST | A12-NS validation |
-| `config.reload()` | MUST | Hot-reload with namespace support |
-| `config.namespace(name)` | SHOULD | Retrieve full namespace subtree |
-| `config.bind(ns, type)` | SHOULD | Typed deserialization |
-| `config.get_typed(path, type)` | SHOULD | Single-value typed access |
-| `Config.registered_namespaces()` | SHOULD | Introspection |
-
-#### 9.12.2 Language-Idiomatic Naming
-
-| Concept | Python | TypeScript | Rust |
-|---------|--------|------------|------|
-| Register | `register_namespace()` | `registerNamespace()` | `register_namespace()` |
-| Load | `Config.load()` | `Config.load()` | `Config::load()` |
-| Get | `config.get()` | `config.get()` | `config.get()` |
-| Mount | `config.mount()` | `config.mount()` | `config.mount()` |
-| Bind | `config.bind()` | `config.bind<T>()` | `config.bind::<T>()` |
-| Namespace | `config.namespace()` | `config.namespace()` | `config.namespace()` |
-
-> **Parameter passing style:** Each language uses its idiomatic parameter passing convention. Python uses keyword arguments (`mount("ns", from_file="path")`), TypeScript uses an options object (`mount('ns', { fromFile: 'path' })`), and Rust uses enum variants (`mount("ns", MountSource::File(...))`). The semantic contract is identical; only the surface syntax varies.
-
-#### 9.12.3 Thread Safety
-
-All Config Bus methods **MUST** be thread-safe / concurrency-safe:
-
-- `register_namespace()` **MUST** use a global lock or atomic registry (registrations can happen from multiple threads during framework startup).
-- `get()`, `set()`, `mount()`, `reload()` **MUST** be synchronized per Config instance (same requirement as §12.7).
-- `bind()` reads a snapshot — the returned object is independent and needs no synchronization.
-
-#### 9.12.4 Error Types
-
-Implementations **MUST** use the following error codes (extensions to §8). All config errors inherit from the base error type (`ModuleError` in Python, equivalent in other languages) and are non-retryable (`retryable = false`), consistent with `CONFIG_NOT_FOUND` and `CONFIG_INVALID` (§8.2, §8.6):
-
-| Error Code | Trigger | Defined in |
-|------------|---------|------------|
-| `CONFIG_NOT_FOUND` | Configuration file not found | §8.2 |
-| `CONFIG_INVALID` | Validation failure, including namespace-level schema validation errors and strict-mode unknown namespace errors | §8.2 |
-| `CONFIG_NAMESPACE_DUPLICATE` | `register_namespace` called twice for the same namespace name | This section |
-| `CONFIG_NAMESPACE_RESERVED` | Attempt to register `apcore` or `_config` | This section |
-| `CONFIG_ENV_PREFIX_CONFLICT` | An `env_prefix` already registered by another namespace (§9.8.2 rule 1) | This section |
-| `CONFIG_MOUNT_ERROR` | Mount source file not found, invalid YAML in mount file, or mount to `_config` | This section |
-| `CONFIG_BIND_ERROR` | Typed deserialization failure in `bind()` — missing fields or type mismatch between namespace data and target type | This section |
-| `CONFIG_ENV_MAP_CONFLICT` | An env var name in `env_map` is already claimed by another `env_map` (global or namespace) | This section |
-
-### 9.13 Ecosystem Integration Patterns
-
-#### 9.13.1 apcore Ecosystem Packages
-
-Packages in the apcore ecosystem (apcore-mcp, apcore-a2a, apcore-cli, apflow, framework integrations) **SHOULD** follow this pattern:
-
-```python
-# In package __init__.py or equivalent entry point
-
-from apcore import Config
-
-# Register at import time — before Config.load() is called by the application
-Config.register_namespace(
-    "apcore-mcp",
-    schema=_resolve_schema_path("apcore-mcp.schema.json"),
-    env_prefix="APCORE_MCP",   # shares APCORE_ with the apcore namespace; longest-prefix match dispatches it (§9.8.2)
-    defaults={"transport": "streamable-http", "port": 8000},
-)
-```
-
-**Convention for apcore ecosystem packages:**
-
-| Package | Namespace | Env Prefix | Conflict? | Schema |
-|---------|-----------|------------|-----------|--------|
-| apcore (core) | `apcore` | `APCORE` | — | `apcore-config.schema.json` |
-| apcore-mcp | `apcore-mcp` | `APCORE_MCP` | Shared leading `APCORE_`, resolved by longest-prefix match (§9.8.2) | `apcore-mcp.schema.json` |
-| apcore-a2a | `apcore-a2a` | `APCORE_A2A` | Same as above | `apcore-a2a.schema.json` |
-| apcore-cli | `apcore-cli` | `APCORE_CLI` | Same as above | `apcore-cli.schema.json` |
-| apflow | `apflow` | `APFLOW` | No — disjoint from `APCORE_` | `apflow.schema.json` |
-| django-apcore | `django-apcore` | `DJANGO_APCORE` | No — no `DJANGO` namespace registered | `django-apcore.schema.json` |
-| fastapi-apcore | `fastapi-apcore` | `FASTAPI_APCORE` | No — no `FASTAPI` namespace registered | `fastapi-apcore.schema.json` |
-| flask-apcore | `flask-apcore` | `FLASK_APCORE` | No — no `FLASK` namespace registered | `flask-apcore.schema.json` |
-| nestjs-apcore | `nestjs-apcore` | `NESTJS_APCORE` | No — no `NESTJS` namespace registered | `nestjs-apcore.schema.json` |
-| axum-apcore | `axum-apcore` | `AXUM_APCORE` | No — no `AXUM` namespace registered | `axum-apcore.schema.json` |
-
-> **Why `APCORE_MCP` can share `APCORE_`.** The prefix `APCORE_` (for the `apcore` namespace) is a string prefix of `APCORE_MCP_`, so `APCORE_MCP_TRANSPORT` could be read as `apcore → mcp.transport` or as `apcore-mcp → transport`. Dispatch among registered prefixes is by longest match (§9.8.2), which gives it to `apcore-mcp`, and no apcore key begins with `mcp.`, so the other reading names no apcore key. Framework integrations like `DJANGO_APCORE` do not meet the question at all: no `DJANGO` namespace is registered, so `DJANGO_APCORE_*` is unambiguous.
-
-#### 9.13.2 Third-Party Package Integration
-
-Third-party packages that want to participate in the Config Bus **SHOULD** follow this pattern:
-
-```python
-# In third-party package setup
-from apcore import Config
-
-# Schema is optional — register for namespace isolation and env override only
-Config.register_namespace(
-    "my-billing",
-    env_prefix="BILLING",
-    # No schema — existing config structure is not constrained by apcore
-)
-```
-
-Third-party packages **MUST NOT** assume that apcore.Config is the only configuration source. The registration is additive — if the application does not use the Config Bus, the package must fall back to its own configuration mechanism:
-
-```python
-# Defensive integration pattern for third-party packages
-def get_billing_config(apcore_config=None):
-    """Return billing config from Config Bus if available, else standalone."""
-    if apcore_config is not None:
-        try:
-            return apcore_config.namespace("my-billing")
-        except KeyError:
-            pass
-
-    # Fallback: use own config mechanism
-    return load_billing_config_standalone()
-```
-
-#### 9.13.3 Framework Integration Auto-Registration
-
-Framework integrations (django-apcore, fastapi-apcore, etc.) **SHOULD** auto-register their namespace when the framework loads them:
-
-**Django:**
-
-```python
-# django_apcore/apps.py
-from django.apps import AppConfig as DjangoAppConfig
-
-class DjangoApcoreConfig(DjangoAppConfig):
-    name = "django_apcore"
-
-    def ready(self):
-        from apcore import Config
-        Config.register_namespace(
-            "django-apcore",
-            schema=self._resolve_schema(),
-            env_prefix="DJANGO_APCORE",
-            defaults={"auto_register_modules": True, "url_prefix": "/api/apcore"},
-        )
-```
-
-**FastAPI:**
-
-```python
-# fastapi_apcore/__init__.py
-from apcore import Config
-
-Config.register_namespace(
-    "fastapi-apcore",
-    schema=_resolve_schema(),
-    env_prefix="FASTAPI_APCORE",
-    defaults={"auto_register_modules": True, "route_prefix": "/apcore"},
-)
-```
-
-**NestJS:**
-
-**NestJS** (no `NESTJS` namespace exists — single underscore is safe):
-
-```typescript
-// nestjs-apcore/src/index.ts
-import { Config } from 'apcore-js/config';
-
-Config.registerNamespace({
-  name: 'nestjs-apcore',
-  schema: resolveSchema(),
-  envPrefix: 'NESTJS_APCORE',
-  defaults: { autoRegisterModules: true, routePrefix: '/apcore' },
-});
-```
-
-### 9.14 Config Discovery (Optional)
-
-Implementations **may** support automatic configuration file discovery. When `Config.load()` is called without a path argument, the following search order **SHOULD** be used:
-
-```text
-Algorithm: discover_config_file()
-
-Search order (first match wins):
-  1. $APCORE_CONFIG_FILE          — explicit override via env var
-  2. ./project.yaml               — project root
-  3. ./project.yml
-  4. ./apcore.yaml                — apcore-specific
-  5. ./apcore.yml
-  6. ~/.config/apcore/config.yaml — user-level (XDG on Linux, ~/Library/Application Support on macOS)
-  7. ~/.apcore/config.yaml        — legacy user-level
-
-If no file is found:
-  → Use Config.from_defaults() (apcore namespace only, no error)
-```
-
-This is a **MAY**-level feature. Implementations that do not support discovery **MUST** require an explicit path in `Config.load()`.
-
-> **Note:** The file name does not influence mode detection. A file named `project.yaml` may contain legacy-mode content, and a file named `apcore.yaml` may contain namespace-mode content. Mode is always determined by the presence of the `apcore:` top-level key (see §9.6.1).
-
-### 9.15 apcore Built-in Namespace Registrations
-
-The framework pre-registers three namespaces for its own subsystems at startup, before any application `Config.load()` call: `observability` (§9.15.2), `sys_modules` (§9.15.3) and `obs` (§9.15.4). Every implementation **MUST** register all three (D-144). This applies the Config Bus pattern (§9.4) to apcore's own internal configuration — the same mechanism apcore exposes to third parties is used by apcore itself.
-
-The namespaces promote existing flat keys that already live inside the `apcore` namespace into dedicated, independently-configurable namespaces. The migration is strictly additive: legacy mode files continue to work unchanged.
-
-#### 9.15.1 Bootstrap Order
-
-```text
-┌─────────────────────────────────────────────────────────────┐
-│                Framework Bootstrap Order                    │
-│                                                             │
-│  1. Config.register_namespace("observability", ...)         │
-│  2. Config.register_namespace("sys_modules", ...)           │
-│     Config.register_namespace("obs", ...)                   │
-│  3. [Application / ecosystem packages register their own]   │
-│  4. Config.load(path)                                       │
-│  5. register_sys_modules(config)                            │
-└─────────────────────────────────────────────────────────────┘
-```
-
-Third-party packages **SHOULD** register their namespaces after step 2 and before step 4 (at import time). The order of the three built-in registrations among themselves is not significant.
-
-#### 9.15.2 `observability` Namespace
-
-Extracts the existing `observability.*` flat keys from the `apcore` namespace into a dedicated Config Bus namespace. This makes observability configuration independently addressable and allows ecosystem adapters to read a single authoritative source.
-
-**The value sets below are not declared here.** `schemas/apcore-config.schema.json` is the
-canonical declaration of every `observability.*` key, its type, its enum and its default, and
-this registration **MUST** agree with it. The namespace has no schema file of its own: a
-second declaration of one surface would be free to disagree with the first. `in_memory` is not
-a configurable exporter value (§10.1.1 requirement 2).
-
-```python
-Config.register_namespace(
-    "observability",
-    # Types, enums and defaults: schemas/apcore-config.schema.json $defs/ObservabilityConfig.
-    env_prefix="APCORE_OBSERVABILITY",
-    defaults={
-        "tracing": {
-            "enabled": False,
-            "strategy": "full",        # §10.7
-            "sampling_rate": 1.0,
-            "exporter": "stdout",      # §10.1.1 requirement 2
-            "otlp_endpoint": None,     # §10.1.1 requirement 3
-        },
-        "metrics": {
-            "enabled": False,          # Deprecated, no effect — see §9.2.4
-            "exporter": "stdout",      # Deprecated, no effect — see §9.2.4
-        },
-    },
-)
-```
-
-The namespace **MUST** declare `tracing` and `metrics` only — the two blocks `$defs/ObservabilityConfig`
-declares — and **MUST NOT** register any other block under `observability` (D-144). The settings
-those other blocks would name live elsewhere: error-history bounds in `sys_modules.error_history.*`,
-the platform-notify thresholds in `sys_modules.events.thresholds.*` (§9.15.3), and redaction in
-`obs.redaction.*` (§10.6.1).
-
-**Migration:** Existing `apcore.observability.*` flat keys map 1:1 to `observability.*` namespace keys. No changes required to existing configuration files.
-
-**Environment variable examples (`env_prefix = APCORE_OBSERVABILITY`):**
-
-```text
-APCORE_OBSERVABILITY_TRACING_STRATEGY=error_first
-APCORE_OBSERVABILITY_TRACING_ENABLED=true
-APCORE_OBSERVABILITY_TRACING_SAMPLING_RATE=0.25
-```
-
-**Ecosystem adoption** — adapter packages **SHOULD** read from this namespace rather than maintaining their own observability defaults:
-
-| Package | Keys to read |
-|---------|-------------|
-| apcore (core) | Full namespace — owns all keys |
-| apcore-mcp | `tracing.strategy` |
-| apcore-a2a | `tracing.strategy` |
-| apcore-cli | `tracing.strategy` |
-| Third-party | `tracing.*` (MAY) — read-only |
-
-`logging.level` and `logging.format` are not listed: both are withdrawn (§9.2.4, D-67), and no
-apcore code path acts on either, so an adapter reading them would read a value with no effect.
-
-#### 9.15.3 `sys_modules` Namespace
-
-Promotes the existing `sys_modules.*` flat keys — currently read directly by `register_sys_modules()` — into a dedicated namespace, making system module configuration independently overridable without touching the `apcore` namespace.
-
-```python
-Config.register_namespace(
-    "sys_modules",
-    schema="schemas/sys-modules.schema.json",
-    env_prefix="APCORE_SYS",
-    defaults={
-        # The two activation flags default to False, matching
-        # schemas/sys-modules.schema.json and §6.6.3. The per-module sub-flags
-        # below stay True: they select WHICH modules register once activation
-        # has happened, they do not activate anything on their own.
-        "enabled": False,
-        "health":   {"enabled": True},
-        "manifest": {"enabled": True},
-        "usage": {
-            "enabled": True,
-            "retention_hours": 168,          # Retention for usage records in hourly buckets
-            "bucketing_strategy": "hourly",  # Supported granularity
-        },
-        "control":  {"enabled": True},
-        "error_history": {
-            "max_entries_per_module": 50,
-            "max_total_entries": 1000,
-        },
-        "events": {
-            "enabled": False,
-            "subscribers": [],
-            "thresholds": {
-                "error_rate": 0.1,
-                "latency_p99_ms": 5000.0,
-            },
-        },
-    },
-)
-```
-
-!!! warning "These defaults are off, and §6.6.3 is the reason"
-    `enabled` and `events.enabled` are the two flags §6.6.3 describes as the
-    0 / 7 / 10 activation ladder, and both default to **false**. Registering
-    this namespace with `enabled: True` would stand the system modules up in
-    every project that never asked for them, and `events.enabled: True` would
-    additionally stand up the three `system.control.*` **write** modules —
-    the approval-gated control plane — by default. The same defaults are
-    declared by `schemas/sys-modules.schema.json` and pinned by
-    `conformance/fixtures/config_defaults.json`.
-
-**Migration:** `register_sys_modules()` **MUST** prefer `config.namespace("sys_modules")` in namespace mode, falling back to `config.get("sys_modules.*")` in legacy mode.
-
-**Environment variable examples (`env_prefix = APCORE_SYS`):**
-
-```text
-APCORE_SYS_ENABLED=true
-APCORE_SYS_EVENTS_THRESHOLDS_ERROR_RATE=0.05
-APCORE_SYS_EVENTS_ENABLED=false
-```
-
-
-#### 9.15.4 `obs` Namespace
-
-Carries the configured redaction rules of §10.6.1. Its declaration is `$defs/ObsConfig` in
-`schemas/apcore-config.schema.json`, and the registration **MUST** agree with it (D-144).
-
-```python
-Config.register_namespace(
-    "obs",
-    # Types and defaults: schemas/apcore-config.schema.json $defs/ObsConfig.
-    env_prefix="APCORE_OBS",
-    defaults={
-        "redaction": {
-            "regex_patterns": [],
-            "sensitive_keys": [...],          # the canonical default list, §10.6.1
-            "replacement": "***REDACTED***",
-        },
-    },
-)
-```
-
----
-
-### 9.16 Event Type Naming Convention and Canonical Definitions
-
-!!! info "0.35 Transition — Event System"
-    In `apcore 0.35.0`, a minimal in-memory `EventEmitter` migrates to **`apcore-kit/runtime`**, while external subscribers (`SubscriberFactory`, HTTP webhooks, and the event-layer circuit breaker) are retired. Core uses thin observer callbacks. See [0.35 Migration Ledger](./0.35-migration-ledger.md).
-
-This section defines the canonical event type names, their payload contracts, and the naming convention for the ecosystem. Each event type names exactly one event with one payload shape.
-
-#### 9.16.1 Naming Convention
-
-Event type names **MUST** use dot-namespaced format. The prefix identifies ownership:
-
-| Prefix | Owner | Examples |
-|--------|-------|---------|
-| `apcore.*` | Core framework | `apcore.registry.module_registered`, `apcore.config.updated` |
-| `apcore-mcp.*` | apcore-mcp | `apcore-mcp.tool_called` |
-| `apcore-a2a.*` | apcore-a2a | `apcore-a2a.task_submitted` |
-| `apcore-cli.*` | apcore-cli | `apcore-cli.command_invoked` |
-| `apflow.*` | apflow | `apflow.step_completed` |
-| Custom | Third-party | `billing.invoice_generated` |
-
-The `apcore.*` prefix is reserved. Ecosystem packages **MUST NOT** emit events with this prefix.
-
-#### 9.16.2 Canonical Core Event Types
-
-The following are the canonical event type names, payload keys, and severity for all events emitted by apcore SDKs. Implementations **MUST** use these names, and **MUST NOT** emit the retired names in the second column. Each retired name either named two different events with different payloads (`module_health_changed`, `config_changed`), and is replaced by one canonical name per event, or broke the `apcore.<subsystem>.<event>` convention, where the subsystem segment names the **emitter**: registry events belong to `apcore.registry.*`, not `apcore.module.*`, and the threshold events belong to `apcore.health.*` — the health-monitoring `PlatformNotifyMiddleware` — because `error` and `latency` are categories, not subsystems. [features/event-system.md](../features/event-system.md#deprecation-legacy-event-names) lists each retired name with its replacement.
-
-| Canonical Name | Retired name | Severity | Emitted by | Payload Keys |
-|----------------|--------------|----------|------------|--------------|
-| `apcore.registry.module_registered` | `module_registered`, `apcore.module.registered` | `info` | Registry bridge | `module_id` |
-| `apcore.registry.module_unregistered` | `module_unregistered`, `apcore.module.unregistered` | `info` | Registry bridge | `module_id` |
-| `apcore.registry.module_drain_started` | — | `info` | Registry | `operation_id`, `reason_kind`, `drain_timeout_ms` |
-| `apcore.registry.module_drain_timed_out` | — | `warn` | Registry | `operation_id`, `reason_kind`, `action`, `active_count` |
-| `apcore.registry.module_drain_recovered` | — | `info` (ready) / `error` (unavailable) | Registry | `operation_id`, `abort_reason`, `outcome` |
-| `apcore.registry.module_reload_failed` | — | `error` | Registry | `operation_id`, `phase`, `error_code`, `compensation` |
-| `apcore.client.shutdown_resources_completed` | — | `info` (completed) / `error` (failed) | APCore client | `operation_id`, `registry_outcome`, `forced_count`, `failure_count` |
-| `apcore.module.toggled` | `module_health_changed` (toggle usage) | `info`/`warn` | `system.control.toggle_feature` | `module_id`, `enabled` |
-| `apcore.module.reloaded` | `config_changed` (reload usage) | `info` | `system.control.reload_module` | `module_id`, `previous_version`, `new_version` |
-| `apcore.config.updated` | `config_changed` (key-update usage) | `info` | `system.control.update_config` | `key`, `old_value`, `new_value` |
-| `apcore.config.reloaded` | — | `info` | `system.control.reload_module` with `reload_config: true`, in an implementation that offers it (D-44) | `reason` |
-| `apcore.health.error_threshold_exceeded` | `apcore.error.threshold_exceeded` | `error` | `PlatformNotifyMiddleware` | `module_id`, `error_rate`, `threshold` |
-| `apcore.health.latency_threshold_exceeded` | `apcore.latency.threshold_exceeded` | `warn` | `PlatformNotifyMiddleware` | `module_id`, `p99_latency_ms`, `threshold` |
-| `apcore.health.recovered` | `module_health_changed` (recovery usage) | `info` | `PlatformNotifyMiddleware` | `module_id`, `error_rate` |
-| `apcore.approval.decision` | — | `info` (approved/pending) / `warn` (rejected/timeout) | Approval Gate (§7) | `module_id`, `status`, `approved_by`, `reason`, `approval_id` (non-secret `audit_id` or null), `trace_id` |
-| `apcore.policy.override` | — | `info` | Approval Gate (§7) | `module_id`, `pattern`, `requires_approval`, `destructive`, `needs_approval`, `reason`, `trace_id` |
-| `apcore.acl.denied` | — | `warn` | ACL Check (§6) | `module_id`, `caller_id`, `reason`, `trace_id` |
-| `apcore.acl.audit` | — | `observability`-independent: the ACL file's `audit.log_level`, default `info` | ACL Check (§6) — the **default sink** of §6.3.2 only, never a supplied callback | all thirteen §6.3.1 `AuditEntry` fields, under their `snake_case` wire names |
-| `apcore.stream.post_validation_failed` | — | `error` | Executor (streaming Phase 3) | `error_type`, `message`, `trace_id` |
-| `apcore.registry.module_load_failed` | — | `error` | Registry | `module_id`, `callback_name`, `error_type`, `error_message` |
-| `apcore.circuit.opened` | — | `warn` | `CircuitBreakerMiddleware` | `module_id`, `caller_id`, `error_rate` |
-| `apcore.circuit.closed` | — | `info` | `CircuitBreakerMiddleware` | `module_id`, `caller_id`, `error_rate` |
-| `apcore.subscriber.circuit_opened` | — | `warn` | Event delivery (per-subscriber breaker) | `subscriber_id`, `subscriber_type`, `consecutive_failures` |
-| `apcore.subscriber.circuit_closed` | — | `info` | Event delivery (per-subscriber breaker) | `subscriber_id`, `subscriber_type`, `recovery_attempt` |
-| `apcore.event.delivery_failed` | — | `error` | Event bus (dead-letter path) | `subscriber_type`, `subscriber_id`, `original_event`, `error`, `attempt_count`, `timestamp` — the full payload is specified in [features/event-system.md](../features/event-system.md#dead-letter-event-apcoreeventdelivery_failed) § Dead-Letter Event on Permanent Failure, which is authoritative |
-
-The payloads of `apcore.subscriber.circuit_opened` and `apcore.subscriber.circuit_closed` **MUST** carry
-`subscriber_id`, the ID of the subscriber whose breaker changed state, beside `subscriber_type`: two
-subscribers of one type are otherwise indistinguishable (D-145).
-
-> **Governance events.** `apcore.approval.decision`, `apcore.policy.override`, and `apcore.acl.denied` make the governance chain (ACL → policy → approval) observable on the event bus. They are emitted **only** when an event emitter is configured, are best-effort side channels (execution outcome **MUST NOT** depend on their delivery), and follow the skip contract: the approval gate emits `apcore.approval.decision` only when it actually adjudicates (never on a skipped gate), and `apcore.acl.denied` is **NOT** emitted during a dry-run `validate()` preflight. See §7.9 (Execution Policy) for the policy layer that drives `apcore.policy.override`.
-
-#### 9.16.3 Event Pattern Matching
-
-A subscriber's `event_pattern`, and the `include_events` / `exclude_events` lists of a
-`filter` subscriber, are **glob-dialect patterns matched with A25** (§9.2.3) against the
-event type, **case-sensitively**. Event types are lower-case by §9.16.1's convention, so a
-case fold would change no decision and is not applied.
-
-1. `event_pattern` selects what a subscriber receives. `"*"` — the default — receives
-   everything.
-2. `include_events`, when present, is an allow-list and is **decisive**: the event is
-   forwarded when **any** entry matches and discarded otherwise, and `exclude_events` is
-   not consulted. `exclude_events` applies only when `include_events` is absent, and then
-   an event matching **any** entry is discarded.
-3. **`exclude_events` is why the algorithm has to be named here.** A pattern that fails to
-   match means the event is *delivered*, so a matcher that understands fewer
-   metacharacters than the operator wrote does not narrow the filter — it **opens** it: a
-   subscriber excluding `secret.?vent` would receive that event from a matcher that
-   supports only `*`, with nothing to indicate the pattern had not been understood.
-   `include_events` fails the safe way round, withholding events instead.
-4. A pattern is never rejected and never warned about on syntactic grounds (§9.2.3
-   requirement 2).
+## 9. Configuration Specification {#9-configuration-specification}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#9-configuration-specification).
+
+### 9.1 Framework Configuration {#91-framework-configuration}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#91-framework-configuration).
+
+#### 9.1.1 Default Values Summary {#911-default-values-summary}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#911-default-values-summary).
+
+#### 9.1.2 Declarative Validation Limits (`validation.*`) {#912-declarative-validation-limits-validation}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#912-declarative-validation-limits-validation).
+
+#### 9.1.3 A Declared Key MUST Reach Its Mechanism From a `Config` {#913-a-declared-key-must-reach-its-mechanism-from-a-config}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#913-a-declared-key-must-reach-its-mechanism-from-a-config).
+
+### 9.2 Environment Variable Override {#92-environment-variable-override}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#92-environment-variable-override).
+
+#### 9.2.1 Path-Typed Configuration Keys {#921-path-typed-configuration-keys}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#921-path-typed-configuration-keys).
+
+#### 9.2.2 Path Resolution Base {#922-path-resolution-base}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#922-path-resolution-base).
+
+#### 9.2.3 Pattern-Valued Values {#923-pattern-valued-values}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#923-pattern-valued-values).
+
+#### 9.2.4 Deprecated Configuration Keys {#924-deprecated-configuration-keys}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#924-deprecated-configuration-keys).
+
+##### 9.2.4.1 The ACL file's `audit:` block {#9241-the-acl-files-audit-block}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#9241-the-acl-files-audit-block).
+
+### 9.3 Configuration Validation Algorithm {#93-configuration-validation-algorithm}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#93-configuration-validation-algorithm).
+
+### 9.4 Config Bus Architecture {#94-config-bus-architecture}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#94-config-bus-architecture).
+
+#### 9.4.1 Design Principles {#941-design-principles}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#941-design-principles).
+
+#### 9.4.2 Terminology {#942-terminology}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#942-terminology).
+
+### 9.5 Namespace Registration {#95-namespace-registration}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#95-namespace-registration).
+
+#### 9.5.1 Registration API {#951-registration-api}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#951-registration-api).
+
+#### 9.5.2 Cross-Language Registration Examples {#952-cross-language-registration-examples}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#952-cross-language-registration-examples).
+
+#### 9.5.3 Registration Lifecycle {#953-registration-lifecycle}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#953-registration-lifecycle).
+
+### 9.6 Unified Configuration File {#96-unified-configuration-file}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#96-unified-configuration-file).
+
+#### 9.6.1 Mode Detection Algorithm {#961-mode-detection-algorithm}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#961-mode-detection-algorithm).
+
+#### 9.6.2 Merge Priority (Namespace Mode) {#962-merge-priority-namespace-mode}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#962-merge-priority-namespace-mode).
+
+#### 9.6.3 Config Bus Meta-Configuration {#963-config-bus-meta-configuration}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#963-config-bus-meta-configuration).
+
+#### 9.6.4 File Format Examples {#964-file-format-examples}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#964-file-format-examples).
+
+### 9.7 Mount Mechanism {#97-mount-mechanism}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#97-mount-mechanism).
+
+#### 9.7.1 Mount API {#971-mount-api}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#971-mount-api).
+
+#### 9.7.2 Cross-Language Mount Examples {#972-cross-language-mount-examples}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#972-cross-language-mount-examples).
+
+#### 9.7.3 Mount vs Unified File Decision Guide {#973-mount-vs-unified-file-decision-guide}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#973-mount-vs-unified-file-decision-guide).
+
+### 9.8 Environment Variable Override (Namespace Mode) {#98-environment-variable-override-namespace-mode}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#98-environment-variable-override-namespace-mode).
+
+#### 9.8.1 Per-Namespace Env Prefix {#981-per-namespace-env-prefix}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#981-per-namespace-env-prefix).
+
+#### 9.8.2 Env Prefix Conflict Prevention {#982-env-prefix-conflict-prevention}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#982-env-prefix-conflict-prevention).
+
+#### 9.8.3 Env Override Application Algorithm {#983-env-override-application-algorithm}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#983-env-override-application-algorithm).
+
+### 9.9 Namespace-Aware Access API {#99-namespace-aware-access-api}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#99-namespace-aware-access-api).
+
+#### 9.9.1 Unified Access {#991-unified-access}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#991-unified-access).
+
+#### 9.9.2 Namespace Accessor {#992-namespace-accessor}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#992-namespace-accessor).
+
+#### 9.9.3 Typed Access {#993-typed-access}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#993-typed-access).
+
+#### 9.9.4 Registered Namespace Introspection {#994-registered-namespace-introspection}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#994-registered-namespace-introspection).
+
+#### 9.9.5 Reserved Namespace Query {#995-reserved-namespace-query}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#995-reserved-namespace-query).
+
+### 9.10 Validation Algorithm (Namespace-Aware A12-NS) {#910-validation-algorithm-namespace-aware-a12-ns}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#910-validation-algorithm-namespace-aware-a12-ns).
+
+### 9.11 Hot-Reload (Namespace Mode) {#911-hot-reload-namespace-mode}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#911-hot-reload-namespace-mode).
+
+### 9.12 Cross-Language Implementation Requirements {#912-cross-language-implementation-requirements}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#912-cross-language-implementation-requirements).
+
+#### 9.12.1 Required API Surface {#9121-required-api-surface}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#9121-required-api-surface).
+
+#### 9.12.2 Language-Idiomatic Naming {#9122-language-idiomatic-naming}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#9122-language-idiomatic-naming).
+
+#### 9.12.3 Thread Safety {#9123-thread-safety}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#9123-thread-safety).
+
+#### 9.12.4 Error Types {#9124-error-types}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#9124-error-types).
+
+### 9.13 Ecosystem Integration Patterns {#913-ecosystem-integration-patterns}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#913-ecosystem-integration-patterns).
+
+#### 9.13.1 apcore Ecosystem Packages {#9131-apcore-ecosystem-packages}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#9131-apcore-ecosystem-packages).
+
+#### 9.13.2 Third-Party Package Integration {#9132-third-party-package-integration}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#9132-third-party-package-integration).
+
+#### 9.13.3 Framework Integration Auto-Registration {#9133-framework-integration-auto-registration}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#9133-framework-integration-auto-registration).
+
+### 9.14 Config Discovery (Optional) {#914-config-discovery-optional}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#914-config-discovery-optional).
+
+### 9.15 apcore Built-in Namespace Registrations {#915-apcore-built-in-namespace-registrations}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#915-apcore-built-in-namespace-registrations).
+
+#### 9.15.1 Bootstrap Order {#9151-bootstrap-order}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#9151-bootstrap-order).
+
+#### 9.15.2 `observability` Namespace {#9152-observability-namespace}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#9152-observability-namespace).
+
+#### 9.15.3 `sys_modules` Namespace {#9153-sys_modules-namespace}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#9153-sys_modules-namespace).
+
+#### 9.15.4 `obs` Namespace {#9154-obs-namespace}
+
+See the [Kit configuration specification](https://apcore-kit.apstack.org/spec/config/#9154-obs-namespace).
+
+### 9.16 Event Type Naming Convention and Canonical Definitions {#916-event-type-naming-convention-and-canonical-definitions}
+
+See the [Kit event system specification](https://apcore-kit.apstack.org/spec/events/#916-event-type-naming-convention-and-canonical-definitions).
+
+#### 9.16.1 Naming Convention {#9161-naming-convention}
+
+See the [Kit event system specification](https://apcore-kit.apstack.org/spec/events/#9161-naming-convention).
+
+#### 9.16.2 Canonical Core Event Types {#9162-canonical-core-event-types}
+
+See the [Kit event system specification](https://apcore-kit.apstack.org/spec/events/#9162-canonical-core-event-types).
+
+#### 9.16.3 Event Pattern Matching {#9163-event-pattern-matching}
+
+See the [Kit event system specification](https://apcore-kit.apstack.org/spec/events/#9163-event-pattern-matching).
 
 ---
 
 ## 10. Observability Specification
 
 !!! info "0.35 Transition — Observability & `perception/`"
-    In `apcore 0.35.0`, W3C `trace_id` propagation (§10.5) and `x-sensitive` redaction (§10.6) remain in **Core**, alongside opt-in pure-memory `perception/` (`ErrorHistory`, `UsageCollector`, `ThresholdAlertMiddleware`). `MetricsCollector`, Prometheus export, `ContextLogger`, and `UsageExporter` migrate to **`apcore-kit/ops`**. Self-built OTLP/tracing/span processors and `StorageBackend` (§10.1, §10.7–§10.8) are retired in favor of standard OpenTelemetry SDKs or `AuditSink`. See [0.35 Core Contracts §3 & §6](./0.35-core-contracts.md) and [0.35 Migration Ledger](./0.35-migration-ledger.md).
+    W3C `trace_id` propagation (§10.5) and `x-sensitive` redaction (§10.6) remain in
+    **Core**, alongside opt-in pure-memory `perception/` (`ErrorHistory`,
+    `UsageCollector`, `ThresholdAlertMiddleware`). `MetricsCollector`, Prometheus
+    export, `ContextLogger`, and `UsageExporter` moved to **`apcore-kit/ops`**. Bundled
+    OTLP/tracing, sampling and span naming are retired in favor of host OpenTelemetry
+    SDKs or `AuditSink`. The normative contract for the moved surfaces is the
+    [Kit Observability Specification](https://apcore-kit.apstack.org/spec/observability/).
+    See [0.35 Core Contracts §3 & §6](./0.35-core-contracts.md) and the
+    [0.35 Migration Ledger](./0.35-migration-ledger.md).
 
 ### 10.1 Tracing
 
-Based on OpenTelemetry specification:
-
-```yaml
-tracing:
-  # Trace context
-  context:
-    trace_id:
-      format: "32-char lowercase hex (W3C Trace Context compatible)"
-      propagation: "Must propagate in call chain"
-    span_id:
-      format: "16 character hexadecimal"
-    parent_span_id:
-      format: "16 character hexadecimal"
-
-  # Span creation rules
-  spans:
-    - name: "apcore.module.execute"
-      attributes: [module_id, method, duration_ms, success]
-
-  # Propagation methods
-  propagation:
-    - "Auto-propagate through context parameter"
-    - "Use W3C Trace Context for HTTP calls"
-```
-
-`apcore.module.execute` is the one span the specification defines. `Executor.validate()` (§12.8) is
-not traced (D-143).
-
-Each execution span records the calling invocation's span ID as its parent. At the entry to a local call tree, the parent is the validated remote parent ID when a `TraceParent` supplied the trace ID. Concurrent calls in the same trace retain individual start times and parent links. See [Tracing architecture](../features/observability.md#tracing-architecture) and the `trace_context` conformance fixture.
+Hosts own tracing instrumentation and export. Core retains W3C trace propagation
+(§10.5), observers, and the audit contract. See the
+[Kit Observability Specification](https://apcore-kit.apstack.org/spec/observability/#1-tracing).
 
 #### 10.1.1 Tracing from Configuration (`observability.tracing.*`)
 
-The five `observability.tracing.*` keys (`enabled`, `strategy`, `sampling_rate`, `exporter`,
-`otlp_endpoint`) are one unit, because they depend on one another: `sampling_rate` is
-consulted only under a strategy that uses it; the strategy and rate configure a tracing
-middleware, which has an effect only once it is installed; and installing it requires an
-exporter, which is an object rather than a name. Rationale: a key in this chain that is
-honoured without the others reads configuration and changes nothing an operator can observe.
-
-The keys are declared — types, enums and defaults — in `schemas/apcore-config.schema.json`,
-which is canonical; §9.15.2's `observability` namespace registration references that
-declaration and does not carry its own.
-
-**Requirements:**
-
-1. **Installation.** When the loaded configuration declares
-   `observability.tracing.enabled: true`, implementations **MUST** install a tracing
-   middleware built from `observability.tracing.*` at client construction. When the key is
-   absent or `false` — the default — implementations **MUST** install nothing: a project that
-   does not ask for tracing is untouched.
-
-2. **The exporter is selected by name.** `observability.tracing.exporter` **MUST** select the
-   exporter the middleware is built with:
-
-   | Value | Exporter | Target |
-   |---|---|---|
-   | `stdout` (default) | the implementation's stdout span exporter | the process's standard output |
-   | `otlp` | the implementation's OTLP span exporter | `observability.tracing.otlp_endpoint`, or `http://localhost:4318/v1/traces` when it is `null` |
-   | `jaeger` | none — see requirement 4 | — |
-
-   The enum is closed and this table is the whole of it. An implementation's in-memory or test
-   span exporter **MUST NOT** be reachable by name from configuration. Rationale: a caller who
-   selects one this way has no standardised way to reach the spans it holds, so it would take
-   effect and produce nothing an operator can see.
-
-3. **`otlp_endpoint` reaches the exporter, or the configuration is rejected.** When the
-   effective exporter is `otlp`, `observability.tracing.otlp_endpoint` **MUST** be passed to
-   it; when it is `null`, the implementation's default endpoint applies. When
-   `otlp_endpoint` is set to a non-null value and the effective exporter is **not** `otlp`,
-   implementations **MUST** reject the configuration at load with a
-   `CONFIG_INVALID` error naming both keys. Rationale: accepting it would leave an operator
-   with an endpoint they wrote down and nothing reading it.
-
-4. **A named exporter that this implementation cannot build installs nothing, and says so.**
-   When `exporter` names something the implementation cannot construct, it **MUST** emit a
-   diagnostic naming the value and what to use instead, **MUST NOT** install a tracing
-   middleware, and **MUST NOT** substitute a different exporter. Tracing is then off, and the
-   operator learns why nothing is being exported. Two cases exist:
-
-   - `jaeger` names no implementation. It stays in the enum for the 1.x line and is removed at
-     v2.0 under §13.4's window, because narrowing an enum rejects a configuration that is
-     otherwise accepted.
-   - `otlp` where the implementation's OTLP support is an optional dependency or build feature
-     that is not present. Installing a middleware whose exporter discards every span would be
-     worse than installing none: the operator would see tracing "enabled" and no traces, with
-     nothing to read.
-
-5. **Sampling reaches the decision.** `observability.tracing.strategy` and
-   `observability.tracing.sampling_rate` **MUST** reach the middleware's sampling decision as
-   §10.7 defines it. An operator who writes `strategy: proportional` with
-   `sampling_rate: 0.1` **MUST** get approximately 10% of call chains sampled, not all of them.
-
-6. **Precedence, and never two middlewares.** A tracing middleware the caller supplied in code
-   wins: when one is already present in the chain, implementations **MUST NOT** install a
-   second from configuration. A `span_exporter` extension **MUST** reconfigure the
-   installed middleware rather than adding one, so the ordering is *extension-supplied exporter
-   object* > `observability.tracing.exporter` > the default. This follows the general rule that
-   an API argument beats `Config` (§9.1.3).
-
-7. **No deprecation warning.** None of the five `observability.tracing.*` keys is deprecated.
-   Implementations **MUST NOT** emit the §9.2.4 deprecation warning for any of them.
+The bundled tracing middleware and its configuration are retired. Configure the host
+tracing SDK directly and propagate W3C headers through Core. See the
+[Kit Observability Specification](https://apcore-kit.apstack.org/spec/observability/#1-tracing).
 
 ### 10.2 Logging
 
-```yaml
-logging:
-  levels: [trace, debug, info, warn, error, fatal]
-
-  # Structured logging
-  format:
-    timestamp: "ISO 8601"
-    level: string
-    message: string
-    trace_id: string
-    module_id: string
-    extra: object
-
-  # Sensitive data
-  sensitive_data:
-    - "x-sensitive fields auto-redacted"
-    - "Passwords, tokens not logged"
-```
+Kit `ops` owns structured logging (`ContextLogger`, `ObsLoggingMiddleware`), including
+the rule that logging emits captured redacted values rather than raw inputs/outputs.
+See the [Kit Observability Specification](https://apcore-kit.apstack.org/spec/observability/#2-structured-logging).
 
 ### 10.3 Metrics
 
-```yaml
-metrics:
-  - name: "apcore_module_calls_total"
-    type: counter
-    labels: [module_id, status]
-
-  - name: "apcore_module_duration_seconds"
-    type: histogram
-    labels: [module_id]
-
-  - name: "apcore_module_errors_total"
-    type: counter
-    labels: [module_id, error_code]
-```
+Kit `ops` owns `MetricsCollector`, `MetricsMiddleware`, and the Prometheus text
+renderer. See the [Kit Observability Specification](https://apcore-kit.apstack.org/spec/observability/#3-metrics).
 
 ### 10.4 Usage Tracking
 
-Implementations **SHOULD** provide a `UsageCollector` that tracks per-module call statistics for the `system.usage.*` system modules:
-
-```yaml
-usage:
-  storage: "in-memory"              # In-memory bucketed storage
-  bucket_duration: "1h"             # Hourly buckets for trend data
-  per_module:
-    - call_count: counter           # Total calls
-    - error_count: counter          # Total errors
-    - latency_ms: histogram         # Call duration histogram
-    - last_called_at: timestamp     # Last call time
-  aggregate:
-    - total_calls: counter
-    - total_errors: counter
-    - avg_latency_ms: gauge
-```
-
-A `UsageMiddleware` **SHOULD** automatically record call data into the `UsageCollector` during Step 10 (Middleware After). The collected data is consumed by `system.usage.summary` and `system.usage.module` system modules.
+Core `perception/UsageCollector` records pure-memory usage snapshots; Kit `ops` consumes
+them for `system.usage.*` and host-selected exporters. See the
+[Kit Observability Specification](https://apcore-kit.apstack.org/spec/observability/#4-usage-collection-and-export) and the
+[Kit System Module Specification](https://apcore-kit.apstack.org/spec/system-modules/#usage-module-output-contract).
 
 ### 10.5 Trace ID Format
 
@@ -8714,7 +5105,9 @@ and g bounds the schema views visited per data node
 #### 10.6.1 Configured Redaction Rules (`obs.redaction.*`)
 
 §10.6 covers redaction driven by the **schema** (`x-sensitive`). This section covers
-redaction driven by **configuration** (D-53).
+redaction driven by **configuration** (D-53). The configuration keys and their matching
+semantics are specified in the
+[Kit Configuration Specification](https://apcore-kit.apstack.org/spec/config/#1061-configured-redaction-rules-obsredaction).
 
 Redaction is applied as the **union** of three independent rules: (a) `x-sensitive` schema
 annotations (§10.6), (b) `obs.redaction.sensitive_keys` matched against field **names**,
@@ -8818,7 +5211,7 @@ descended into, and sensitive fields inside it are still redacted.
 
 3. Where the capture point cannot reach a configuration — a directly constructed executor
    with none supplied — the default `obs.redaction.sensitive_keys` list (declared in
-   `schemas/apcore-config.schema.json`) applies, exactly as at log emission. "No
+   `https://github.com/apstack/apcore-kit/blob/main/schemas/apcore-config.schema.json`) applies, exactly as at log emission. "No
    configuration" means *the defaults*, never *no redaction*.
 
 4. §10.6's `redact_sensitive(data, schema)` states the schema-driven rule only. An
@@ -8835,46 +5228,14 @@ descended into, and sensitive fields inside it are still redacted.
 
 ### 10.7 Sampling Strategy
 
-Implementations **MUST** support the following four sampling strategies, named by
-`observability.tracing.strategy` (§9.1.1) and reaching the decision through §10.1.1
-requirement 5. The strategy chooses **whether the rate is consulted at all**, which is why the
-rate alone cannot express this table:
-
-| `strategy` | Decision | `sampling_rate` |
-|---|---|---|
-| `full` (default) | every call chain is recorded (**recommended** for development) | not consulted |
-| `proportional` | recorded with probability `sampling_rate` | consulted |
-| `error_first` | errors always recorded, successful calls with probability `sampling_rate` | consulted |
-| `off` | nothing is recorded | not consulted |
-
-`sampling_rate` is a probability only; it is never an on/off switch. The configuration key
-that names the strategy is `strategy`.
-
-Sampling decision **MUST** be made at call chain root node, child calls **MUST** inherit parent call's sampling decision.
+Sampling is a host tracing policy. Core propagates the W3C trace flags received with
+the request. See the [Kit Observability Specification](https://apcore-kit.apstack.org/spec/observability/#1-tracing).
 
 ### 10.8 Span Naming Convention
 
-Implementations **SHOULD** follow these Span naming conventions:
-
-```yaml
-span_naming:
-  pattern: "apcore.{component}.{operation}"
-  examples:
-    module_execute: "apcore.module.execute"
-    acl_check: "apcore.acl.check"
-    middleware_before: "apcore.middleware.before"
-    middleware_after: "apcore.middleware.after"
-    schema_validate: "apcore.schema.validate"
-    registry_discover: "apcore.registry.discover"
-
-  attributes:
-    - "module_id"        # MUST
-    - "method"           # MUST (execute|describe)
-    - "duration_ms"      # MUST
-    - "success"          # MUST (boolean)
-    - "error_code"       # SHOULD (when failed)
-    - "caller_id"     # SHOULD
-```
+Span naming is a host instrumentation policy. Core observers and the
+[audit contract](./0.35-core-contracts.md) supply protocol-level invocation data. See
+the [Kit Observability Specification](https://apcore-kit.apstack.org/spec/observability/#6-retired-surfaces).
 
 ---
 
@@ -8903,8 +5264,11 @@ middleware:
 
 ### 11.2 Middleware Registration and Priority
 
-Middleware is registered in code, on the client or on the Executor. No key in `apcore.yaml` registers a
-middleware; the one middleware configuration can install is the tracing middleware of §10.1.1.
+Middleware instances are registered in code, on the client or on the Executor. No Core
+configuration key registers a middleware instance directly. Kit's config layer may
+compile declarative `middleware` / `pipeline` entries through a registered factory
+registry, but the resulting instances are still supplied to Core explicitly. The former
+tracing middleware configuration is retired (§10.1.1).
 
 ```yaml
 middleware_registration:
@@ -8931,99 +5295,16 @@ middleware_registration:
 Each SDK's method names and the duplicate-registration rules are in
 [middleware-system.md § Registration and Removal](../features/middleware-system.md#registration-and-removal).
 
-### 11.3 Custom Extension Points
+### 11.3 Custom Extension Points {#113-custom-extension-points}
 
-!!! info "0.35 Transition — `ExtensionManager` Retired"
-    In `apcore 0.35.0`, `ExtensionManager` (§11.3, §11.6–§11.7) is retired in favor of direct typed Core interfaces (`Authorizer`, `ApprovalHandler`, `AuditSink`, `ModuleReloader`, `Clock`, `Middleware`). See [0.35 Migration Ledger](./0.35-migration-ledger.md).
-
-```yaml
-extension_points:
-  # Extension point definitions
-  points:
-    schema_loader:
-      description: "Custom Schema loading method"
-      interface: "load(module_id: str) -> Schema"
-      use_case: "Load Schema from remote service/database; Binding file Schema loading"
-      default: "YAMLSchemaLoader"
-
-    id_converter:
-      description: "Custom ID conversion rules"
-      interface: "to_canonical(local_id, lang) -> str"
-      use_case: "Support new programming language"
-      default: "DefaultIDConverter"
-
-    module_loader:
-      description: "Custom module loading method"
-      interface: "load(module_id: str) -> Module"
-      use_case: "Remote loading, dynamic compilation; Function-based module loading; Binding file target resolution and module loading"
-      default: "DirectoryModuleLoader"
-
-    executor:
-      description: "Custom execution method"
-      interface: "execute(module, method, input, context) -> output"
-      use_case: "Distributed execution, sandbox isolation"
-      default: "LocalExecutor"
-
-    acl_checker:
-      description: "Custom permission checking"
-      interface: "check(caller, target, action, context) -> bool"
-      use_case: "Integrate external permission system"
-      default: "YAMLACLChecker"
-
-  # Extension point registration (code only)
-  registration:
-    code:
-      example: |
-        extensions = ExtensionManager()
-        extensions.register("discoverer", RemoteDiscoverer(url="https://..."))
-        extensions.apply(registry, executor)
-```
-
-Extensions are registered in code. No key in `apcore.yaml` registers an extension, and the
-implementations registered for one point are not chained (§11.7) (D-143).
-
-> **NOTE — `ExtensionManager` Extension Point Names:**
-> The extension point names above (`schema_loader`, `id_converter`, `module_loader`, `executor`, `acl_checker`) are the conceptual taxonomy. `ExtensionManager` registers the following built-in extension points:
->
-> | Conceptual name | `ExtensionManager` name | Rationale |
-> |---------------------|--------------------------|-----------|
-> | `schema_loader`     | `discoverer`             | Unified discovery replaces separate schema/module loading |
-> | `module_loader`     | `module_validator`       | Validation is the primary customization need at load time |
-> | `acl_checker`       | `acl`                    | Shortened for ergonomic API use |
-> | *(no equivalent)*   | `middleware`             | First-class middleware extension point for runtime pipeline customization |
-> | *(no equivalent)*   | `span_exporter`          | Observability export as a dedicated extension point |
-> | *(no equivalent)*   | `approval_handler`       | The approval gate's handler (§7) as an extension point |
-> | *(no equivalent)*   | `policy_evaluator`       | Opt-in evaluation of validated execution arguments (§7.4.1) |
-> | *(no equivalent)*   | `capability_search_provider` | Optional ranking of capability candidates (§6.10) |
-> | `id_converter`      | *(not an extension point)* | Not a common runtime customization need |
-> | `executor`          | *(not an extension point)* | Local execution covers the supported use cases |
->
-> Implementations declaring Level 2 conformance use the `ExtensionManager` names in the table.
+The extension manager is retired. Assemble applications using typed Core interfaces such as the authorizer, approval handler, audit sink, and loader. See [Core Contracts](./0.35-core-contracts.md).
 
 ### 11.4 Framework Built-in Middleware
 
-Validation and access control are not middleware. They are steps of the execution pipeline (§7.4):
-`acl_check` (Step 4), `approval_gate` (Step 5), `input_validation` (Step 7) and `output_validation`
-(Step 9). Each of them is removable, through `pipeline.remove` (§5.16.1) or a custom strategy, and removing
-`acl_check` or `approval_gate` warns (§5.16 requirement 7). `context_creation`, `module_lookup`, `execute`
-and `return_result` cannot be removed.
-
-No middleware is installed by default. An implementation installs middleware the application did not
-register itself only in these cases:
-
-| Middleware | Installed when |
-|---|---|
-| Tracing middleware | The loaded configuration sets `observability.tracing.enabled: true` (§10.1.1) |
-| Usage and error-history middleware | `sys_modules.enabled: true` (§9.15.3) |
-| Platform-notify middleware | `sys_modules.events.enabled: true` (§9.15.3) |
-
-Every other middleware an implementation ships — logging, metrics, retry, circuit breaker — is installed
-by the application with `use()` (§11.2). See
-[middleware-system.md § Built-in Middleware](../features/middleware-system.md#built-in-middleware).
-
-`middleware.disabled` is deprecated (§9.2.4). It names built-in middleware that are not installed, and
-no implementation reads it; declaring it warns once per configuration load. Remove a registered
-middleware with `remove()`, or a pipeline step with `pipeline.remove` (D-137).
+Kit `runtime` owns circuit breaker, retry, and logging middleware, plus the
+dependency-free factory callbacks registered into the config layer. Retry follows the
+settled Core audit outcome and requires a retryable result confirmed as `not_executed`.
+See the [Kit Runtime Specification](https://apcore-kit.apstack.org/spec/runtime/#8-resilience-and-logging-middleware).
 
 ### 11.5 Middleware Execution State Machine
 
@@ -9056,97 +5337,46 @@ Rules:
   - on_error phase: If middleware returns non-None → Use as fallback result, stop error propagation
 ```
 
-### 11.6 Extension Point Interface Formalization
+### 11.6 Extension Point Interface Formalization {#116-extension-point-interface-formalization}
 
-Implementations **SHOULD** support the following extension points. Each supported extension point **MUST** define a clear interface contract:
+The extension point interface is retired. Install an implementation of the typed interface required by the Core or Kit feature.
 
-```text
-Extension Point: SchemaLoader
-  load(module_id: String) → Schema
-  supports(module_id: String) → Boolean
-  priority: Integer
+### 11.7 Extension Loading Order {#117-extension-loading-order}
 
-Extension Point: ModuleLoader
-  load(module_id: String) → Module
-  supports(file_path: String) → Boolean
-  priority: Integer
+Extension loading order is retired. The host composes and installs its dependencies explicitly.
 
-Extension Point: IDConverter
-  to_canonical(local_id: String, language: String) → String
-  from_canonical(canonical_id: String, language: String) → String
+### 11.8 Edge Case Handling {#118-edge-case-handling}
 
-Extension Point: ACLChecker
-  check(caller_id: String, target_id: String, context: Context) → Boolean
+**Superseded under Governed Assembly.** Legacy `on_error` recovery and
+post-execution output replacement are not normative for governed execution. Core's
+[0.35 Core Contracts §2.5.C](https://apcore.apstack.org/spec/0.35-core-contracts/#25-merged-approval-gate-single-use-credentials-and-mutation-integrity) and
+[§3.3](https://apcore.apstack.org/spec/0.35-core-contracts/#33-post-dispatch-audit-failure-and-unified-execution-state-contract) require audit
+finalization before observer hooks, observer-only post-approval middleware, and
+pre-observer audit settlement. The legacy behaviors below apply only inside the
+prerelease Legacy Compatibility Assembly Mode and retire with it.
 
-Extension Point: Executor
-  execute(module: Module, method: String, inputs: Map, context: Context) → Map
-```
+#### 11.8.1 on_error Cascade {#1181-on_error-cascade}
 
-> **NOTE:** The interface contracts above use the conceptual names. See the mapping table in §11.3 for the `ExtensionManager` names.
+Legacy-only. Under Governed Assembly, a failed governed attempt is settled by the
+governed pipeline; `on_error` recovery past a governance gate **MUST NOT** replace the
+audited outcome. See Core Contracts §2.5.C.
 
-### 11.7 Extension Loading Order
+#### 11.8.2 before() Edges {#1182-before-edges}
 
-Extensions are registered in code with `ExtensionManager.register(point_name, extension)` and wired
-with `apply(registry, executor)` (§11.3):
+Legacy-only. Input replacement by `before()` remains an onion-middleware behavior, but
+it **MUST NOT** run past a governance gate or alter the frozen `InvocationSnapshot`.
+See Core Contracts §2.5.C and §3.3.
 
-1. A single-valued point (`discoverer`, `acl`, `module_validator`, `approval_handler`, `policy_evaluator`, `capability_search_provider`) holds one
-   implementation; registering another replaces it.
-2. A multi-valued point (`middleware`, `span_exporter`) holds every registered implementation in
-   registration order.
-3. `apply()` **MUST** install every registered implementation — the one a single-valued point holds,
-   and each implementation of a multi-valued point in registration order. A point with no registered
-   implementation keeps the framework default.
+#### 11.8.3 after() Edges {#1183-after-edges}
 
-There is no priority ordering among the implementations of one point, no chaining strategy
-(`first_success`, `all`, `fallback`), and no registration from `apcore.yaml` (D-143). Algorithm A16
-describes `apply()`.
+Legacy-only. Post-approval middleware is observer-only: it may observe the settled
+result but **MUST NOT** replace it after governance. Output validation and audit
+finalization precede any observer. See Core Contracts §3.3.
 
-### 11.8 Edge Case Handling
+#### 11.8.4 Timeout Related {#1184-timeout-related}
 
-Implementations **MUST** handle middleware edge cases according to the following table:
-
-#### 11.8.1 on_error Cascade
-
-| Scenario | Behavior | Level |
-|------|------|------|
-| `on_error()` itself throws exception | Log ERROR, continue to next `on_error()` in chain | **MUST** |
-| `on_error()` returns non-`None` value | Stop propagation, use return value as module final output | **MUST** |
-| `on_error()` returns `None` | Continue propagating error downward | **MUST** |
-| All `on_error()` return `None` | Throw original error to caller_id | **MUST** |
-
-#### 11.8.2 before() Edges
-
-| Scenario | Behavior | Level |
-|------|------|------|
-| `before()` returns `None` | Keep `inputs` unchanged, continue chain | **MUST** |
-| `before()` returns partial field dict | Replace `inputs` entirely | **MUST** |
-| `before()` returns non-dict type | Throw `GENERAL_INTERNAL_ERROR` | **MUST** |
-| `before()` throws `ModuleError` | Trigger `on_error()` chain, skip module execution | **MUST** |
-| `before()` modifies `context.data` | Allowed, modifications visible to subsequent middleware and module | **MUST** |
-
-#### 11.8.3 after() Edges
-
-| Scenario | Behavior | Level |
-|------|------|------|
-| `after()` returns `None` | Keep `result` unchanged, continue chain | **MUST** |
-| `after()` returns partial field dict | Replace `result` entirely | **MUST** |
-| `after()` throws `ModuleError` | Trigger `on_error()` chain, replace original result | **MUST** |
-| `after()` returns value not matching `output_schema` | Returned as is. `output_validation` (Step 9) runs before `middleware_after` (Step 10), so a replacement output from `after()` is not validated against `output_schema` (§7.4); a middleware that replaces the output owns its shape | **MUST** |
-
-#### 11.8.4 Timeout Related
-
-| Scenario | Behavior | Level |
-|------|------|------|
-| `before()` runs past the global deadline | `before()` is not interrupted. `execute` (Step 8) checks the deadline before invoking the module and throws `MODULE_TIMEOUT`; the `on_error()` chain runs | **MUST** |
-| `execute()` exceeds its timeout | Throw `MODULE_TIMEOUT` (§12.7.5); the `on_error()` chain runs | **MUST** |
-| `after()` runs past the global deadline | `after()` is not interrupted and no `MODULE_TIMEOUT` is thrown | **MUST** |
-| `on_error()` is slow | `on_error()` is not timed | **MUST** |
-
-**Note**:
-- The per-module timeout covers the module's `execute()` only. The global deadline is set by `context_creation` (Step 1) and inherited by nested calls, so time spent in Steps 2–7, `before()` included, consumes it
-- Timeout enforcement algorithm see §12.7.5 and algorithms.md A22
-
----
+Timeout semantics remain as specified in §12.7.5; the legacy `on_error` recovery rules
+around them are confined to Legacy Compatibility Assembly Mode.
 
 ## 12. SDK Implementation Guide
 
@@ -9972,86 +6202,7 @@ class DatabaseModule:
 
 #### 12.7.9 Managed Module Lifecycle
 
-Managed lifecycle operations bind each selected module ID to its loaded generation (D-153).
-An owned operation **MUST** continue when a caller stops waiting or its wait budget expires.
-An expired wait **MUST** return a snapshot, including pending phases. Clients sharing a Registry
-**MUST** join the same Registry shutdown and run teardown once per generation. Each client
-owns its event flush budget and outcome.
-
-The host interfaces use independent monotonic budgets measured in integer milliseconds from
-0 through 2147483647. A wait budget is optional and applies to one waiter. A drain budget
-applies to one generation and defaults to 5000 ms. A batch's optional operation budget
-limits dispatch and caps each entry's drain wait by the remaining time. The coordinator
-**MUST** report an entry that was never dispatched as `not_started` and continue to account
-for any started entry. A shutdown event flush budget defaults to 5000 ms and applies to one
-client's delivery stage. An explicit cancellation grace applies only to `cancel_then_force`
-and defaults to 1000 ms.
-
-When managed shutdown, removal, or reload starts draining a generation, the Registry **MUST**
-close admission before invoking the optional drain hook. Existing invocations retain their
-leases during the drain. The hook receives the operation ID, module ID, reason (`shutdown`,
-`unregister`, or `reload`), a monotonic remaining-time query, and a hook-scoped cancellation
-signal. A successful drain requires both hook settlement and release of the existing leases.
-If the deadline expires while the hook is active, the Registry **MUST** signal that hook and
-await its settlement before recovery, suspension, or unload. Expiry of a caller's wait budget
-**MUST NOT** signal the hook or cancel the operation. A `continue_waiting` policy treats drain
-expiry as an observation threshold and keeps draining. A host that explicitly chooses
-`cancel_then_force` authorizes the Registry to signal only the admitted invocations of the
-retiring generation when drain time expires. The Registry waits up to the configured grace
-for lease release before unloading, and **MUST** report any remaining leases at unload.
-The coordinator **MUST** keep tracking those executions and their finalizers until settlement.
-The cancellation signal **MUST NOT** propagate to the parent invocation or other generations.
-
-For managed reload, a drain-hook failure or an expired deadline under `abort_reload` selects
-recovery before `on_suspend` or `on_unload`. If both observations first occur together, drain
-failure takes priority. A module providing a drain hook **MUST** also expose the paired
-recovery hook to participate in managed reload. The Registry **MUST** validate the selected
-capabilities before closing admission and recheck generation ownership before acting. Recovery
-receives the operation ID, module ID, a fresh hook signal, and the abort reason `drain_timeout`
-or `drain_error`. Admission **MUST** stay closed until recovery completes successfully and the
-same generation still owns the ID in an open Registry. A recovery failure leaves the old
-generation unavailable for calls and available for explicit cleanup. The original generation
-keeps its in-memory state and skips `on_load` during this pre-unload recovery.
-
-After a successful reload drain, existing suspend, unload, load, and resume hooks retain their
-order and semantics (§12.7.3 and §12.7.4). The replacement **MUST NOT** accept calls before load
-and applicable resume have settled. The Registry **MUST** check that it still owns the
-replacement slot and is open before publishing. A replacement load failure after detaching
-the old generation follows D-112 compensation, including a new `on_load` on the old instance
-before republishing it. A managed report records primary failure and compensation separately.
-Async hook adapters **MUST** preserve sequencing and admission boundaries when a hook awaits.
-
-The optional `lifecycle` input of `system.control.reload_module` is a closed object with these
-fields. Normal Executor ACL, approval, validation, and audit apply.
-
-| Field | Type | Default | Meaning |
-|---|---|---|---|
-| `drain_timeout_ms` | Integer from 0 through 2147483647 | 5000 | Per-generation drain deadline in milliseconds. |
-| `on_drain_timeout` | `abort_reload` or `continue_waiting` | `abort_reload` | Recover the original generation or continue draining. |
-
-The Executor **MUST** preserve invocation errors, including absent exact selectors, conflicting
-selectors, failed governance, and invalid lifecycle options. A request selecting a module
-with an unpaired drain hook **MUST** fail with `GENERAL_INVALID_INPUT` before admission changes.
-Omitting `lifecycle` preserves the existing wire result and `RELOAD_FAILED` semantics. For an
-accepted managed reload, a terminal failure **MUST** return normal output with `success: false`
-and `lifecycle_report`. A successful or no-match operation **MUST** return `success: true` and
-`lifecycle_report`. Single-module output carries the exact `module_id`. Bulk output carries
-`module_id: null` and lists only successfully replaced IDs in `reloaded_modules`. A failure
-for one bulk target **MUST NOT** prevent attempts on subsequent targets. The report
-follows `../../schemas/sys-control-reload-module.schema.json`, includes a stable operation ID,
-an ordered row for each selected generation, and records `event_flush` as
-`not_applicable`. A timed-out Executor invocation keeps its regular invocation error. The owned
-operation continues after the caller stops waiting. Reports and lifecycle event data **MUST NOT**
-include call inputs, migration state, cancellation tokens, or hook exception text.
-
-An enabled EventEmitter uses the canonical events in §9.16.2. The Registry emits drain start
-after admission closes, timeout after the deadline wins, recovery after its disposition is
-known, and replacement failure after any compensation settles. It **MUST** emit each
-transition at most once per operation and generation. Module events use the event envelope's
-`module_id`. Each participating client **MUST** emit its resources-completed event once to its
-own enabled emitter before shutting it down. That event carries the shared Registry operation
-ID, and each client report records its own event flush outcome. The `Registry.on()` callback
-set remains the closed set in D-80.
+Kit Runtime coordinates managed drain and reload. Core retains slot-qualified generation ownership, leases, cancellation, and conditional replacement. A host may cancel a draining generation, and existing invocations retain their leases until termination. See [Core lifecycle contracts](./0.35-core-contracts.md) and [Kit Runtime](https://apcore-kit.apstack.org/spec/0.3-layer-architecture/).
 
 ### 12.8 Executor.validate() Cross-Language Implementation Guide
 
@@ -10493,6 +6644,7 @@ The specification and the SDK have independent version numbers. `CHANGELOG.md` r
 
 | Version | Date | Summary | Records |
 |---|---|---|---|
+| 2.0.0 (draft revision 6) | Unreleased | Move the official ACL rule-engine sections to the APCore Kit specification while preserving every public section anchor as a forwarding stub (§6.1–§6.5). | 0.35 migration ledger §8, [Changelog](https://github.com/apstack/apcore/blob/main/CHANGELOG.md) |
 | 2.0.0 (draft revision 5) | Unreleased | Define in-process call budgets, progress and elicitation, and limit configured regex scans (§5.7.1, §7.4.2, §8.2, §10.6.1). | [#244](https://github.com/aiperceivable/apcore/issues/244), [Changelog](https://github.com/aiperceivable/apcore/blob/main/CHANGELOG.md) |
 | 2.0.0 (draft revision 4) | Unreleased | Define trusted identity delegation, ACL scope enforcement, and authority binding for discovery and approvals (§6.11, §7.4.1). | D-155, [Changelog](https://github.com/aiperceivable/apcore/blob/main/CHANGELOG.md) |
 | 2.0.0 (draft revision 3) | Unreleased | Add silent ACL visibility, caller-scoped summaries and schema lookup, and `system.manifest.search` (§6.10, §11.3). | D-154, [Changelog](https://github.com/aiperceivable/apcore/blob/main/CHANGELOG.md) |

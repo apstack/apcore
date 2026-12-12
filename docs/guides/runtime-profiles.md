@@ -11,16 +11,14 @@ description: "Choose the in-memory or full APCore runtime and migrate approval, 
 | Your situation | Use this profile | What you install / import |
 |---|---|---|
 | Learning apcore, writing unit tests, registering modules in code, or running in a browser / edge / WASM runtime | **In-memory (default)** | `apcore` / `apcore-js` / default Rust features |
-| Running a service that loads `apcore.yaml`, scans `extensions/` or `acl/` files, exports OTLP traces, or enables `system.*` control modules | **Full assembly** | `apcore[all]` (`from apcore.full import APCore`) · `apcore-js/full` · Rust `features = ["full"]` |
+| Running a service that loads `apcore.yaml`, scans `extensions/` or `acl/` files, exports OTLP traces, or enables `system.*` control modules | **Host assembly** | Python `apcore-kit[app]` · TypeScript `apcore-kit/app` · Rust `features = ["full"]` |
 
 The default Core Profile registers and runs modules in memory — including preflight, approval, cancellation, managed lifecycle, and streaming completion. Choose explicit extras or the full assembly when your application reads configuration or discovers modules from disk.
 
 ## Assemble the application
 
 === "Python"
-    Install the base distribution for the in-memory client. Install
-    `apcore[all]` for the full assembly or select `config`, `discovery`,
-    `observability`, and `events` separately.
+    Install `apcore` for the in-memory client or `apcore-kit[app]` to compose the Python host.
 
     ```python
     from apcore import APCore
@@ -29,16 +27,17 @@ The default Core Profile registers and runs modules in memory — including pref
     ```
 
     ```python
-    from apcore.full import APCore, Config
+    from apcore_kit.app import create_app
+    from apcore_kit.config import Config
+    from apcore_kit.toolkit import create_discovery_registry
 
-    client = APCore(config=Config.load("apcore.yaml"))
-    client.discover()
+    config = Config.load("apcore.yaml")
+    client = create_app(config=config, registry=create_discovery_registry(config=config))
     ```
 
 === "TypeScript"
-    Import the in-memory assembly from `apcore-js`. On Node, import the full
-    assembly or compose the `config`, `discovery`, `sys-modules`, and
-    `events` subpaths.
+    Import the in-memory assembly from `apcore-js`. Install `apcore-kit` and
+    `js-yaml@^4.3.2` to load YAML configuration on Node.
 
     ```typescript
     import { APCore } from "apcore-js";
@@ -47,11 +46,13 @@ The default Core Profile registers and runs modules in memory — including pref
     ```
 
     ```typescript
-    import { Config } from "apcore-js/config";
-    import { APCore } from "apcore-js/full";
+    import { createApp } from "apcore-kit/app";
+    import { Config } from "apcore-kit/config";
+    import { createDiscoveryRegistry } from "apcore-kit/toolkit";
 
-    const client = new APCore({ config: Config.load("apcore.yaml") });
-    await client.discover();
+    const config = Config.load("apcore.yaml");
+    const registry = await createDiscoveryRegistry(undefined, { config });
+    const client = await createApp({ config, registry });
     ```
 
 === "Rust"
@@ -73,14 +74,12 @@ The default Core Profile registers and runs modules in memory — including pref
 
     ```rust
     use std::path::Path;
-    use apcore::{APCore, APCoreOptions, Config};
+    use std::sync::Arc;
+    use apcore_kit::{app::AppBuilder, config::Config};
 
     fn main() -> Result<(), Box<dyn std::error::Error>> {
-        let _client = APCore::try_start(APCoreOptions {
-            config: Some(Config::load(Path::new("apcore.yaml"))?),
-            fail_on_error: true,
-            ..Default::default()
-        })?;
+        let config = Config::load_from_path(Some(Path::new("apcore.yaml")), None)?;
+        let _app = AppBuilder::new().with_config(Arc::new(config)).build()?;
         Ok(())
     }
     ```

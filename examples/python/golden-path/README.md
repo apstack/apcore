@@ -1,28 +1,28 @@
 # Python Golden Path
 
-Register an application function as an APCore module and invoke it through a typed Python handle and through MCP. The two executors use the same notebook, module definitions, and governance policy. Each uses an in-memory approval store. The MCP server binds to a temporary loopback port and uses the local process as its trust boundary.
+Register an application function as an APCore module and invoke it through a typed Python handle and through MCP. The two governed executors use the same notebook, module definitions, ACL rules, and audit sink. Each uses an in-memory approval store. The MCP server binds to a temporary loopback port and uses a fixed example identity.
 
 ## Run the example
 
-Use Python 3.11 or newer. From this directory, create a clean environment and install a compatible Core and MCP pair. To test a release candidate, install its two wheels explicitly so the resolver uses the intended builds.
+Use Python 3.11 or newer. From this directory, create a clean environment and install the Core and Kit wheel pair with Kit's `config` and `mcp` extras. For a release candidate, supply the two exact wheels.
 
 ```bash
 python -m venv .venv
 . .venv/bin/activate
-python -m pip install "$APCORE_WHEEL" "$APCORE_MCP_WHEEL"
+python -m pip install "$APCORE_WHEEL" "apcore-kit[config,mcp] @ file://$APCORE_KIT_WHEEL"
 python -m pip check
 python verify.py
 ```
 
-Set `APCORE_WHEEL` and `APCORE_MCP_WHEEL` to the absolute paths of the Core and MCP wheels. The verification runs in seconds once the dependencies are installed.
+Set `APCORE_WHEEL` and `APCORE_KIT_WHEEL` to the absolute paths of the Core and Kit wheels. The verification runs in seconds once the dependencies are installed.
 
 ## Follow a call
 
 1. `app.py` registers the notebook's archive operation with an input type inferred from the function signature and an output schema inferred from `ArchiveResult`. It marks the operation as destructive and configures `ExecutionPolicy(strict=True, gate_destructive=True)`.
 2. `verify.py` checks a normal lookup, an ACL denial, and invalid input through both entry points. An archive request stays pending until the reviewer records a decision.
-3. In Python, the verifier resolves the pending result's public `audit_id` in the store. It passes the private `approval_id` to `archive.with_approval_token(...)` and invokes the handle again with the same business argument. The handle returns an `ArchiveResult` model.
+3. In Python, the pending error contains the public `audit_id`. The trusted review handler resolves that ID in the store and delivers the private resume credential directly to the caller. The caller passes it to `archive.with_approval_token(...)` and invokes the handle again with the same business argument. The handle returns an `ArchiveResult` model.
 4. Through MCP, the verifier reads `approvalId` and `resumeToken` from the pending tool result's `_meta.apcore.approval`. It polls `__apcore_approval_check` with the public ID, resolves the request, and checks that the status changes to approved. It then retries the original tool arguments with the private token in request `_meta.approvalId`.
-5. The verifier checks that each archive executes once and prints the ACL decisions with trace ID, caller ID, and target ID. The approval credential stays out of the audit output.
+5. The verifier checks that each archive executes once and prints governance outcomes with trace ID, caller ID, and module ID. The pending, intent, and outcome records share the public approval ID. The approval credential stays private.
 
 The in-memory stores are for this local example. A deployed application can use an authenticated review service and a persistent scoped approval store.
 

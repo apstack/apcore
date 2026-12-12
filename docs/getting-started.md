@@ -56,7 +56,7 @@ In 5 minutes, you will install an apcore SDK, define a governed business capabil
 
 The `APCore` client is the recommended entry point. It manages the `Registry` and `Executor` for you.
 
-This example defines `billing.refund` as a `destructive` module, verifies that it fails closed without an approval handler, attaches a handler, executes a valid call, and confirms that a zero-cent refund is rejected before the function runs.
+This example defines `billing.refund` as a `destructive` module, verifies that it fails closed without an approval handler, then configures approval and executes a valid call. A zero-cent refund is rejected before the function runs. The in-memory authorization, audit, and approval components are for this local example.
 
 === "Python"
 
@@ -65,10 +65,15 @@ This example defines `billing.refund` as a `destructive` module, verifies that i
     ```python
     from typing import Annotated
 
-    from apcore import APCore, ApprovalDeniedError, AutoApproveHandler, SchemaValidationError
+    from apcore import (
+        APCore, APCoreOptions, AllowAllAuthorizer, ApprovalDeniedError,
+        InMemoryGovernedApprovalHandler, NoopAuditSink, SchemaValidationError,
+    )
     from pydantic import Field
 
-    client = APCore()
+    authorizer = AllowAllAuthorizer()
+    audit_sink = NoopAuditSink()
+    client = APCore(options=APCoreOptions(authorizer=authorizer, audit_sink=audit_sink))
 
 
     @client.module(
@@ -87,8 +92,13 @@ This example defines `billing.refund` as a `destructive` module, verifies that i
     except ApprovalDeniedError as err:
         print(f"Blocked without handler: {err.code}")
 
-    # 2. Attach an approval handler (use a real review policy in production).
-    client.executor.set_approval_handler(AutoApproveHandler())
+    # 2. Configure approval for calls through the same registry.
+    client = APCore(options=APCoreOptions(
+        registry=client.registry,
+        authorizer=authorizer,
+        audit_sink=audit_sink,
+        approval_handler=InMemoryGovernedApprovalHandler(default_decision="approved"),
+    ))
 
     # 3. Valid calls run and return validated output.
     result = client.call("billing.refund", {"order_id": "ord-1", "amount_cents": 2500})
@@ -114,13 +124,17 @@ This example defines `billing.refund` as a `destructive` module, verifies that i
     import { Type } from '@sinclair/typebox';
     import {
       APCore,
+      AllowAllAuthorizer,
       ApprovalDeniedError,
-      AutoApproveHandler,
+      InMemoryGovernedApprovalHandler,
+      NoopAuditSink,
       SchemaValidationError,
       createAnnotations,
     } from 'apcore-js';
 
-    const client = new APCore();
+    const authorizer = new AllowAllAuthorizer();
+    const auditSink = new NoopAuditSink();
+    const client = new APCore({ authorizer, auditSink });
 
     const refund = client.module({
       id: 'billing.refund',
@@ -148,17 +162,22 @@ This example defines `billing.refund` as a `destructive` module, verifies that i
       ApprovalDeniedError,
     );
 
-    // 2. Attach an approval handler (use a real review policy in production).
-    client.executor.setApprovalHandler(new AutoApproveHandler());
+    // 2. Configure approval for calls through the same registry.
+    const reviewed = new APCore({
+      registry: client.registry,
+      authorizer,
+      auditSink,
+      approvalHandler: new InMemoryGovernedApprovalHandler('approved'),
+    });
 
     // 3. Valid calls run and return validated output.
-    const result = await client.call('billing.refund', { order_id: 'ord-1', amount_cents: 2500 });
+    const result = await reviewed.call('billing.refund', { order_id: 'ord-1', amount_cents: 2500 });
     assert.deepEqual(result, { refunded: 'ord-1', amount_cents: 2500 });
     console.log(result);
 
     // 4. Invalid inputs are rejected before your function ever executes.
     await assert.rejects(
-      () => client.call('billing.refund', { order_id: 'ord-1', amount_cents: 0 }),
+      () => reviewed.call('billing.refund', { order_id: 'ord-1', amount_cents: 0 }),
       SchemaValidationError,
     );
     ```
@@ -177,10 +196,12 @@ This example defines `billing.refund` as a `destructive` module, verifies that i
     ```rust
     use apcore::errors::ModuleError;
     use apcore::{
-        APCore, APCoreOptions, AutoApproveHandler, Context, ErrorCode, Module, ModuleAnnotations,
+        APCore, AllowAllAuthorizer, Context, ErrorCode, GovernedClientOptions,
+        GovernedConfig, InMemoryGovernedApprovalHandler, Module, ModuleAnnotations, NoopAuditSink,
     };
     use async_trait::async_trait;
     use serde_json::{json, Value};
+    use std::sync::Arc;
 
     struct RefundModule;
 
@@ -230,9 +251,15 @@ This example defines `billing.refund` as a `destructive` module, verifies that i
     #[tokio::main]
     async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // 1. Destructive modules fail closed until an approval handler is configured.
-        let ungated = APCore::new();
-        ungated.register("billing.refund", Box::new(RefundModule))?;
-        let denied = ungated
+        let mut governance = GovernedConfig::default();
+        governance.authorizer = Some(Arc::new(AllowAllAuthorizer));
+        governance.audit_sink = Some(Arc::new(NoopAuditSink));
+        let without_approval = APCore::in_memory_governed(GovernedClientOptions {
+            governed_config: governance.clone(),
+            ..Default::default()
+        });
+        without_approval.register("billing.refund", Box::new(RefundModule))?;
+        let denied = without_approval
             .call(
                 "billing.refund",
                 json!({"order_id": "ord-1", "amount_cents": 2500}),
@@ -243,11 +270,12 @@ This example defines `billing.refund` as a `destructive` module, verifies that i
             .unwrap_err();
         assert_eq!(denied.code, ErrorCode::ApprovalDenied);
 
-        // 2. Configure an approval handler (use a real review policy in production).
-        let client = APCore::try_start(APCoreOptions {
-            approval_handler: Some(Box::new(AutoApproveHandler)),
+        // 2. Configure a governed approval handler.
+        governance.approval_handler = Some(Arc::new(InMemoryGovernedApprovalHandler::new("approved")));
+        let client = APCore::in_memory_governed(GovernedClientOptions {
+            governed_config: governance,
             ..Default::default()
-        })?;
+        });
         client.register("billing.refund", Box::new(RefundModule))?;
 
         // 3. Valid calls run and return validated output.

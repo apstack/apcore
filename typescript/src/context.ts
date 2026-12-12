@@ -3,12 +3,13 @@
  */
 
 import { uuidV4 as uuidv4 } from './utils/uuid.js';
-import { awaitContextOperation, type CancelToken } from './cancel.js';
+import { attachAuditCapture, copyAuditState } from './audit-capture.js';
+import type { AuditRecoveryPayload, ExecutionState } from './audit.js';
+import { awaitContextOperation, CancelToken } from './cancel.js';
 import type { Clock } from './clock.js';
 import { attachBudget, inheritBudget, recordBudgetCost, type CallBudget } from './call-budget.js';
 import { ContextBindingError, InvalidInputError } from './errors.js';
-import { copyObservationState, inheritObservationParent, setRemoteSpanParent } from './execution-lifetime.js';
-import { ContextLogger } from './observability/context-logger.js';
+import { addCallCleanup, copyObservationState, governedDuration } from './execution-lifetime.js';
 import type { TraceParent } from './trace-context.js';
 
 import { hasScopeCeiling, identityFromWire, identityToWire, type Identity } from './identity.js';
@@ -44,9 +45,7 @@ export class Context<T = null> {
   readonly clock: Clock | null;
   private _progressReporter: ProgressReporter | null = null;
   private _elicitationHandler: ElicitationHandler | null = null;
-  private _logger: ContextLogger | null = null;
   /** One notice per process: this accessor can be hit once per module call. */
-  private static _loggerDeprecationWarned = false;
 
   /**
    * Never-aborted fallback signal returned when no `cancelToken` is bound.
@@ -150,7 +149,7 @@ export class Context<T = null> {
         ctxData['_apcore.trace.state'] = tracestate;
       }
     }
-    const context = new Context<S>(
+    return new Context<S>(
       traceId,
       null,
       [],
@@ -162,11 +161,6 @@ export class Context<T = null> {
       services ?? (null as S),
       globalDeadline ?? null,
     );
-    if (traceParent && traceParent.traceId === traceId &&
-        /^[0-9a-f]{16}$/.test(traceParent.parentId) && traceParent.parentId !== '0'.repeat(16)) {
-      setRemoteSpanParent(context, traceParent.parentId);
-    }
-    return context;
   }
 
   /**
@@ -234,11 +228,27 @@ export class Context<T = null> {
     return this._derive({ cancelToken });
   }
 
+  /** Derive a child cancellation scope. Call dispose after its work settles to detach it from its parent. */
+  deriveCancellationScope(): { context: Context<T>; cancelToken: CancelToken; dispose: () => void } {
+    const cancelToken = new CancelToken(this.cancelToken);
+    return { context: this._withCancellationScope(cancelToken), cancelToken, dispose: () => cancelToken.dispose() };
+  }
+
   /** Derive a context that shares a call-tree budget, or clear it with null. */
   withBudget(budget: CallBudget | null): Context<T> {
     const context = this._derive();
     attachBudget(context, budget);
     return context;
+  }
+
+  /** Elapsed business execution time, available to governed outcome observers. */
+  get executionDurationMs(): number | undefined {
+    return governedDuration(this);
+  }
+
+  /** Register cleanup from an invocation hook. Runs after the invocation and its pending execution settle. */
+  onExecutionSettled(cleanup: () => void): () => void {
+    return addCallCleanup(this.cancelToken ?? this, cleanup);
   }
 
   /** Settle the active invocation's estimated cost with its actual cost once. */
@@ -297,6 +307,16 @@ export class Context<T = null> {
     return this._derive({ idempotencyKey });
   }
 
+  /** Derive a context with a read-only diagnostic for its next governed invocation. */
+  withAuditDiagnosticCapture(): {
+    context: Context<T>;
+    diagnostic: () => AuditRecoveryPayload | null;
+    settledExecutionState: () => ExecutionState | null;
+  } {
+    const context = this._derive();
+    return { context, ...attachAuditCapture(context) };
+  }
+
   /** Derive a context carrying an injectable Clock instance. */
   withClock(clock: Clock | null): Context<T> {
     return this._derive({ clock });
@@ -333,6 +353,7 @@ export class Context<T = null> {
     this._inheritCapabilities(bound);
     inheritBudget(this, bound, true);
     copyObservationState(this, bound);
+    copyAuditState(this, bound);
     return bound;
   }
 
@@ -462,49 +483,6 @@ export class Context<T = null> {
   }
 
   /**
-   * Lazily-built, cached ContextLogger for this Context. Reuses the same
-   * instance on subsequent accesses so middleware that logs repeatedly does
-   * not allocate a new logger per call.
-   */
-  /**
-   * @deprecated Use the host application's logger (apcore#121). Removed at v2.0.
-   *
-   * Application and module code SHOULD log through the logger the host
-   * application has already configured. To emit automatic apcore execution
-   * events instead, install `ObsLoggingMiddleware` explicitly — that is a
-   * different facility, not a drop-in replacement for ad-hoc logging.
-   *
-   * This accessor has no configuration door and cannot acquire one without
-   * paying for it somewhere the framework should not: its logger is built from
-   * a `Context`, which carries no `Config` in any SDK, and the only route that
-   * avoids threading one through `Context`'s pinned six-parameter contract is a
-   * process-global logger — which would end the multi-instance isolation apcore
-   * currently gets for free. So the output is fixed at stderr / `info` / JSON,
-   * bypassing whatever the host has configured. Per PROTOCOL_SPEC §9.2.4's D-67
-   * boundary, apcore does not own the host's logging policy.
-   *
-   * Note also that this SDK **memoises** the logger per `Context` while
-   * apcore-python and apcore-rust rebuild it per access — a divergence with no
-   * observable effect only because the logger is stateless and unconfigurable.
-   */
-  get logger(): ContextLogger {
-    if (!Context._loggerDeprecationWarned) {
-      Context._loggerDeprecationWarned = true;
-      console.warn(
-        '[apcore] Context.logger is deprecated and will be removed in version 2.0. ' +
-          "Application and module code SHOULD use the host application's logger; its " +
-          "output is under the host's control, and this one's is not (always stderr, " +
-          'info, JSON). To emit automatic apcore execution events, install ' +
-          'ObsLoggingMiddleware explicitly. See apcore#121.',
-      );
-    }
-    if (this._logger === null) {
-      this._logger = ContextLogger.fromContext(this, this.callerId ?? 'unknown');
-    }
-    return this._logger;
-  }
-
-  /**
    * Create a child Context for a downstream module call.
    *
    * **Invariant — `data` is shared by reference.** The child inherits the
@@ -533,7 +511,6 @@ export class Context<T = null> {
     );
     this._inheritCapabilities(child);
     inheritBudget(this, child, false);
-    inheritObservationParent(this, child);
     return child;
   }
 }

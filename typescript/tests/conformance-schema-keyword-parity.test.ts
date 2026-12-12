@@ -18,7 +18,7 @@ import { describe, it, expect, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { Type } from '@sinclair/typebox';
-import { APCore } from '../src/full.js';
+import { APCore } from './fixtures/node-host.js';
 import { jsonSchemaToTypeBox } from '../src/schema/loader-pure.js';
 import { SchemaValidator } from '../src/schema/validator.js';
 import { findFixturesRoot } from './spec-repo.js';
@@ -129,6 +129,6 @@ describe('Conformance: JSON Schema keyword parity at the validation boundary', (
   });
 
   it('drives every fixture case', () => {
-    expect(fixture.test_cases.length).toBe(142);
+    expect(fixture.test_cases.length).toBe(148);
   });
 });

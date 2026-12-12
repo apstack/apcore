@@ -1,3 +1,6 @@
+import { APCore as FullAPCore } from './fixtures/node-host.js';
+import { AllowAllAuthorizer } from '../src/authorizer.js';
+import { InMemoryAuditSink } from '../src/audit.js';
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import {
   APCore,
@@ -80,27 +83,22 @@ function schemas() {
 
 describe('APCore.define', () => {
   it.each(['input', 'output'] as const)('retains a thrown %s validator cause for local diagnostics', async (direction) => {
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const { input, output } = schemas();
     const sensitiveValue = 'private-validator-payload';
     const cause = new TypeError(sensitiveValue);
     if (direction === 'input') vi.spyOn(input['~standard'], 'validate').mockImplementation(() => { throw cause; });
     else vi.spyOn(output['~standard'], 'validate').mockRejectedValue(cause);
-    const observed = vi.fn();
-    client.addStepMiddleware({ onStepError(step, _state, error) { observed(step, error); } });
     const module = await client.define({ id, description: 'Quote an order', input, output,
       execute: ({ units }) => ({ total: String(units) }) });
 
-    await expect(module.invoke({ units: '2' })).rejects.toMatchObject({
+    const failure = module.invoke({ units: '2' });
+    await expect(failure).rejects.toMatchObject({
       code: 'SCHEMA_VALIDATION_ERROR',
       userFixable: false,
       validatorCause: cause,
     });
-    expect(observed).toHaveBeenCalledExactlyOnceWith(
-      direction === 'input' ? 'input_validation' : 'execute',
-      expect.objectContaining({ userFixable: false, validatorCause: cause }),
-    );
-    const error = observed.mock.calls[0]![1];
+    const error: unknown = await failure.catch((failure: unknown) => failure);
     const json = JSON.parse(JSON.stringify(error));
     expect(json.cause).toBeUndefined();
     expect(json.user_fixable).toBe(false);
@@ -124,7 +122,7 @@ describe('APCore.define', () => {
   });
 
   it('infers the types on both sides of validation and registers canonical schemas for both entry points', async () => {
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const { input, output, nativeInput, nativeOutput } = schemas();
     const module = await client.define({ id, description: 'Quote an order', readonly: true, input, output, execute(args) {
       expectTypeOf(args).toEqualTypeOf<ParsedInput>();
@@ -143,7 +141,7 @@ describe('APCore.define', () => {
   });
 
   it('awaits registration and uses an explicit schema in place of native conversion', async () => {
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const { input, output, nativeInput, nativeOutput } = schemas();
     let finish!: (errors: string[]) => void;
     client.registry.setValidator({ validate: () => new Promise(resolve => { finish = resolve; }) });
@@ -161,7 +159,7 @@ describe('APCore.define', () => {
   });
 
   it('rejects a stale handle while leaving ordinary calls and preflight on the replacement', async () => {
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const { input, output } = schemas();
     const original = await client.define({ id, description: 'Quote an order', input, output,
       execute: ({ units }) => ({ total: String(units) }) });
@@ -185,7 +183,7 @@ describe('APCore.define', () => {
   });
 
   it.each(['module_lookup', 'execute'])('rejects replacement while the old invocation waits at %s', async step => {
-    const client = new APCore();
+    const client = new FullAPCore();
     const { input, output } = schemas();
     const execute = vi.fn(({ units }: ParsedInput) => ({ total: String(units) }));
     const original = await client.define({ id, description: 'Quote an order', input, output, execute });
@@ -221,7 +219,7 @@ describe('APCore.define', () => {
   });
 
   it('keeps a completed validation from certifying an unregistered generation', async () => {
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const { input, output } = schemas();
     const schema = input['~standard'];
     const validationStarted = deferred();
@@ -251,7 +249,7 @@ describe('APCore.define', () => {
   });
 
   it('rejects declarations without compatible validation and export contracts', async () => {
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const { input, output } = schemas();
     const options = { id, description: 'Quote an order', input, output, execute: () => ({ total: '0' }) };
     const validationOnly = { '~standard': { ...input['~standard'], jsonSchema: undefined } };
@@ -266,7 +264,7 @@ describe('APCore.define', () => {
   });
 
   it('exposes safe Standard Schema issues and retains vendor diagnostics locally', async () => {
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const { input, output } = schemas();
     const execute = vi.fn(() => ({ total: '-1' }));
     const module = await client.define({
@@ -322,7 +320,7 @@ describe('APCore.define', () => {
     executor.addStepMiddleware({ beforeStep(name, state) {
       if (name === 'execute') state.context.inputs = { units: 300 };
     } });
-    const client = new APCore({ registry, executor });
+    const client = new FullAPCore({ registry, executor });
     const { input, output } = schemas();
     const execute = vi.fn(({ units }: ParsedInput) => ({ total: String(units) }));
     const module = await client.define({ id, description: 'Quote an order', input, output, execute });
@@ -347,7 +345,7 @@ describe('APCore.define', () => {
       observations.push(['middleware', args['units']]);
       return { units: '4' };
     });
-    const client = new APCore({ registry, executor });
+    const client = new FullAPCore({ registry, executor });
     const { input, output } = schemas();
     const module = await client.define({
       id, description: 'Quote an order', input, output, annotations: { requiresApproval: true },
@@ -362,14 +360,14 @@ describe('APCore.define', () => {
 
   it('rejects non-wire results and skips execution when the validation step is unavailable', async () => {
     const registry = new Registry();
-    const client = new APCore({ registry, executor: new Executor({ registry, strategy: 'minimal' }) });
+    const client = new FullAPCore({ registry, executor: new Executor({ registry, strategy: 'minimal' }) });
     const { input, output } = schemas();
     const execute = vi.fn(() => ({ total: '1' }));
     const module = await client.define({ id, description: 'Quote an order', input, output, execute });
     await expect(module.invoke({ units: '1' })).rejects.toThrow('requires built-in input validation');
     expect(execute).not.toHaveBeenCalled();
 
-    const normalClient = new APCore();
+    const normalClient = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const invalidOutput: StandardSchemaV1<RawOutput, { time: Date }> = {
       '~standard': { version: 1, vendor: 'test-validator', validate: () => ({ value: { time: new Date() } }) },
     };

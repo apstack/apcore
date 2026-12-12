@@ -3,19 +3,15 @@ import { mkdtempSync, writeFileSync, rmSync, mkdirSync, realpathSync } from 'nod
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { EventEmitter as NodeEventEmitter } from 'node:events';
-import type { FSWatcher } from 'node:fs';
-import { createRegistryFilesystem } from '../../src/registry/node-filesystem.js';
+import { createRegistryFilesystem } from '../fixtures/node-registry-filesystem.js';
 import { Type } from '@sinclair/typebox';
-import { Registry } from '../../src/full.js';
+import { Registry } from '../fixtures/node-host.js';
 import { MAX_MODULE_ID_LENGTH } from '../../src/registry/registry.js';
 import { FunctionModule } from '../../src/decorator.js';
-import { DuplicateModuleIdError, InvalidInputError, ModuleNotFoundError, ReloadFailedError } from '../../src/errors.js';
-import { Config } from '../../src/config.js';
+import { DuplicateModuleIdError, InvalidInputError, ModuleNotFoundError } from '../../src/errors.js';
+import { TestConfig as Config } from '../fixtures/settings-input.js';
 import { createAnnotations } from '../../src/module.js';
-import { EventEmitter } from '../../src/events/emitter.js';
-import type { ApCoreEvent } from '../../src/events/emitter.js';
-import { ReloadModule } from '../../src/sys-modules/control.js';
+import type { ObservationEvent } from '../../src/observer.js';
 
 function createMod(id: string): FunctionModule {
   return new FunctionModule({
@@ -938,7 +934,7 @@ describe('Registry register() onLoad callback', () => {
   it('re-deletes module and rejects when onLoad throws', async () => {
     // v0.22.0 A-D-REG-001: register() always returns a Promise; sync onLoad
     // failures now surface as a rejection (and emit
-    // apcore.registry.module_load_failed) so the strong-guarantee invariant
+    // registry.module_load_failed) so the strong-guarantee invariant
     // holds uniformly across sync and async onLoad.
     const registry = new Registry();
     const loadError = new Error('onLoad failed');
@@ -1242,7 +1238,7 @@ describe('Registry discover() onLoad failure during _registerInOrder', () => {
  * The discover path MUST mirror the public register() deferred-publish
  * contract: a module is NEVER published to the registry until its onLoad
  * (sync or async) has succeeded, and any onLoad failure (sync throw OR
- * async rejection) emits `apcore.registry.module_load_failed` instead of
+ * async rejection) emits `registry.module_load_failed` instead of
  * publishing the module.
  * --------------------------------------------------------- */
 
@@ -1281,12 +1277,9 @@ describe('Registry discover() deferred-publish + module_load_failed (D11-001/D10
     );
 
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const emitter = new EventEmitter();
-    const events: ApCoreEvent[] = [];
-    emitter.subscribe({ onEvent: (e) => { events.push(e); } });
-
     const registry = new Registry({ extensionsDir: tempDir });
-    registry.setEventEmitter(emitter);
+    const events: ObservationEvent[] = [];
+    registry.addObserver((event) => { events.push(event); });
 
     const count = await registry.discover();
 
@@ -1298,7 +1291,7 @@ describe('Registry discover() deferred-publish + module_load_failed (D11-001/D10
 
     // module_load_failed emitted for the failing module.
     const failEvents = events.filter(
-      (e) => e.eventType === 'apcore.registry.module_load_failed' && e.moduleId === 'syncfail',
+      (e) => e.eventType === 'registry.module_load_failed' && e.moduleId === 'syncfail',
     );
     expect(failEvents).toHaveLength(1);
 
@@ -1329,12 +1322,9 @@ describe('Registry discover() deferred-publish + module_load_failed (D11-001/D10
     );
 
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const emitter = new EventEmitter();
-    const events: ApCoreEvent[] = [];
-    emitter.subscribe({ onEvent: (e) => { events.push(e); } });
-
     const registry = new Registry({ extensionsDir: tempDir });
-    registry.setEventEmitter(emitter);
+    const events: ObservationEvent[] = [];
+    registry.addObserver((event) => { events.push(event); });
 
     // Must resolve without an unhandled promise rejection.
     const count = await registry.discover();
@@ -1345,7 +1335,7 @@ describe('Registry discover() deferred-publish + module_load_failed (D11-001/D10
     expect(count).toBe(1);
 
     const failEvents = events.filter(
-      (e) => e.eventType === 'apcore.registry.module_load_failed' && e.moduleId === 'asyncfail',
+      (e) => e.eventType === 'registry.module_load_failed' && e.moduleId === 'asyncfail',
     );
     expect(failEvents).toHaveLength(1);
 
@@ -1365,12 +1355,9 @@ describe('Registry discover() deferred-publish + module_load_failed (D11-001/D10
       'utf-8',
     );
 
-    const emitter = new EventEmitter();
-    const events: ApCoreEvent[] = [];
-    emitter.subscribe({ onEvent: (e) => { events.push(e); } });
-
     const registry = new Registry({ extensionsDir: tempDir });
-    registry.setEventEmitter(emitter);
+    const events: ObservationEvent[] = [];
+    registry.addObserver((event) => { events.push(event); });
 
     const count = await registry.discover();
 
@@ -1379,7 +1366,7 @@ describe('Registry discover() deferred-publish + module_load_failed (D11-001/D10
     expect(count).toBe(1);
 
     const failEvents = events.filter(
-      (e) => e.eventType === 'apcore.registry.module_load_failed',
+      (e) => e.eventType === 'registry.module_load_failed',
     );
     expect(failEvents).toHaveLength(0);
   });
@@ -1558,7 +1545,7 @@ describe('Registry discover() with idMapPath', () => {
     }
   });
 
-  it('loads source changes on the public control reload path', async () => {
+  it('rediscovers updated source with a fresh entry point', async () => {
     const source = join(tempDir, 'module.js');
     const writeModule = (version: string): void => {
       writeFileSync(source, `export default {
@@ -1569,10 +1556,9 @@ describe('Registry discover() with idMapPath', () => {
     writeModule('first');
     const registry = new Registry({ extensionsDir: tempDir });
     expect(await registry.discover()).toBe(1);
-    const reload = new ReloadModule(registry, new EventEmitter());
     writeModule('second');
-    await expect(reload.execute({ module_id: 'module', reason: 'update' }, null))
-      .resolves.toMatchObject({ success: true });
+    expect(await registry.safeUnregister('module')).toBe(true);
+    expect(await registry.discover({ reloadFiles: [realpathSync(source)] })).toBe(1);
     const module = registry.get('module') as { execute(): { version: string } };
     expect(module.execute()).toEqual({ version: 'second' });
   });
@@ -1844,334 +1830,23 @@ describe('Registry.describe()', () => {
   });
 });
 
-/* -----------------------------------------------------------
- * Hot Reload (watch/unwatch)
- * --------------------------------------------------------- */
-
-describe('Registry hot reload (watch/unwatch)', () => {
-  let tempDir: string;
-
-  beforeEach(() => {
-    tempDir = mkdtempSync(join(tmpdir(), 'apcore-registry-hotreload-'));
-  });
-
-  afterEach(() => {
-    rmSync(tempDir, { recursive: true, force: true });
-  });
-
-  it('watch() does not throw when called with a valid directory', () => {
-    const registry = new Registry({ extensionsDir: tempDir });
-    expect(() => registry.watch()).not.toThrow();
-    registry.unwatch();
-  });
-
-  /* ---------------------------------------------------------
-   * D-80 (spec v1.49.0) — `file_changed` is part of the closed
-   * registry event set, because this SDK's notify-only `watch()`
-   * emits it. Before the fix `on('file_changed', ...)` threw
-   * InvalidInputError, so the callback list was permanently empty
-   * and EVERY hot-reload notification was silently discarded.
-   * --------------------------------------------------------- */
-
-  it("D-80: on() accepts 'file_changed' — an SDK must accept every event it can emit", () => {
+describe('Registry event names', () => {
+  it('accepts subscription to each active registry event', () => {
     const registry = new Registry();
-    expect(() => registry.on('file_changed', () => {})).not.toThrow();
-  });
-
-  it("D-80: off() accepts 'file_changed' and removes the subscription", () => {
-    const registry = new Registry();
-    const cb = (): void => {};
-    registry.on('file_changed', cb);
-    expect(registry.off('file_changed', cb)).toBe(true);
-    // Removing it twice reports "was not subscribed", not an invalid event.
-    expect(registry.off('file_changed', cb)).toBe(false);
-  });
-
-  it('D-80: the event set stays closed — an unknown name is still rejected', () => {
-    const registry = new Registry();
-    // registry-system.md's own example used to tell readers to call these.
-    for (const bogus of ['change', 'add', 'remove', 'fille_changed']) {
-      expect(() => registry.on(bogus, () => {})).toThrow(InvalidInputError);
-      expect(() => registry.off(bogus, () => {})).toThrow(InvalidInputError);
+    for (const event of ['register', 'unregister']) {
+      const callback = () => {};
+      expect(() => registry.on(event, callback)).not.toThrow();
+      expect(registry.off(event, callback)).toBe(true);
+      expect(registry.off(event, callback)).toBe(false);
     }
   });
 
-  it('D-80: a watched file change unregisters and reports the exact discovered module', async () => {
-    for (const dir of ['first', 'second']) {
-      mkdirSync(join(tempDir, dir));
-      writeFileSync(join(tempDir, dir, 'echo.js'), `export default {
-        execute() { return {}; }, description: '${dir}',
-        inputSchema: { type: 'object' }, outputSchema: { type: 'object' },
-      };`);
-    }
-    const registryNodeFilesystem = createRegistryFilesystem();
-    const registry = new Registry({ filesystem: registryNodeFilesystem, extensionsDir: tempDir });
-    await expect(registry.discover()).resolves.toBe(2);
-    const onChange = vi.fn();
-    registry.on('file_changed', onChange);
-
-    let notify!: (eventType: string, filename: string) => void;
-    const watcher = Object.assign(new NodeEventEmitter(), { close: vi.fn() });
-    const watch = vi.spyOn(registryNodeFilesystem.fs, 'watch').mockImplementation((_root, _opts, listener) => {
-      notify = listener as typeof notify;
-      return watcher as unknown as FSWatcher;
-    });
-    try {
-      await registry.watch();
-      notify('change', join('second', 'echo.js'));
-      await Promise.resolve();
-
-      expect(registry.moduleIds).toEqual(['first.echo']);
-      expect(onChange).toHaveBeenCalledWith('second.echo', { filePath: expect.stringContaining(join('second', 'echo.js')) });
-    } finally {
-      registry.unwatch();
-      watch.mockRestore();
-    }
-  });
-
-  it('keeps the discovered source associated with a restored registration', async () => {
-    const filename = 'watched_module.js';
-    writeFileSync(join(tempDir, filename), `export default {
-      execute() { return {}; }, description: 'Watched source',
-      inputSchema: { type: 'object' }, outputSchema: { type: 'object' },
-    };`);
-    const registryNodeFilesystem = createRegistryFilesystem();
-    const registry = new Registry({ filesystem: registryNodeFilesystem, extensionsDirs: [{ root: tempDir, namespace: 'ns' }] });
-    await expect(registry.discover()).resolves.toBe(1);
-    vi.spyOn(registry, 'discover').mockResolvedValue(0);
-    const reload = new ReloadModule(registry, new EventEmitter());
-    await expect(reload.execute({ module_id: 'ns.watched_module', reason: 'restore test' }, null))
-      .rejects.toBeInstanceOf(ReloadFailedError);
-    expect(registry.has('ns.watched_module')).toBe(true);
-
-    const onChange = vi.fn();
-    registry.on('file_changed', onChange);
-    let notify!: (eventType: string, filename: string | null) => void;
-    const watcher = Object.assign(new NodeEventEmitter(), { close: vi.fn() });
-    const watch = vi.spyOn(registryNodeFilesystem.fs, 'watch').mockImplementation((_root, _opts, listener) => {
-      notify = listener;
-      return watcher as unknown as FSWatcher;
-    });
-    try {
-      await registry.watch();
-      notify('change', filename);
-      expect(registry.has('ns.watched_module')).toBe(false);
-      await Promise.resolve();
-      expect(onChange).toHaveBeenCalledWith('ns.watched_module', { filePath: expect.stringContaining(filename) });
-    } finally {
-      registry.unwatch();
-      watch.mockRestore();
-    }
-  });
-
-  it('waits for active cleanup before publishing repeated notifications for the same source', async () => {
-    const filename = 'active_module.js';
-    writeFileSync(join(tempDir, filename), `export default {
-      execute() { return {}; }, description: 'Watched source',
-      inputSchema: { type: 'object' }, outputSchema: { type: 'object' },
-    };`);
-    const registryNodeFilesystem = createRegistryFilesystem();
-    const registry = new Registry({ filesystem: registryNodeFilesystem, extensionsDirs: [{ root: tempDir, namespace: 'ns' }] });
-    await expect(registry.discover()).resolves.toBe(1);
-    const moduleId = 'ns.active_module';
-    const module = registry.get(moduleId) as Record<string, unknown>;
-    const onUnload = vi.fn();
-    module['onUnload'] = onUnload;
-    const release = registry.acquireExecution(moduleId, module);
-
-    const onChange = vi.fn();
-    registry.on('file_changed', onChange);
-    let notify!: (eventType: string, filename: string | null) => void;
-    const watcher = Object.assign(new NodeEventEmitter(), { close: vi.fn() });
-    const watch = vi.spyOn(registryNodeFilesystem.fs, 'watch').mockImplementation((_root, _opts, listener) => {
-      notify = listener;
-      return watcher as unknown as FSWatcher;
-    });
-    vi.useFakeTimers();
-    try {
-      await registry.watch();
-      notify('change', filename);
-      expect(registry.has(moduleId)).toBe(false);
-      await vi.advanceTimersByTimeAsync(400);
-      notify('change', filename);
-      expect(onChange).not.toHaveBeenCalled();
-      expect(onUnload).not.toHaveBeenCalled();
-      release();
-      await vi.waitFor(() => expect(onChange).toHaveBeenCalledTimes(2));
-      expect(onChange.mock.calls.map(([id]) => id)).toEqual([moduleId, moduleId]);
-      expect(onUnload).toHaveBeenCalledOnce();
-    } finally {
-      release();
-      registry.unwatch();
-      watch.mockRestore();
-      vi.useRealTimers();
-    }
-  });
-
-  it('honors managed watcher drain options and leaves replacement to the host', async () => {
-    const filename = 'managed_watch.js';
-    writeFileSync(join(tempDir, filename), `export default {
-      execute() { return {}; }, description: 'Managed watch source',
-      inputSchema: { type: 'object' }, outputSchema: { type: 'object' },
-    };`);
-    const registryNodeFilesystem = createRegistryFilesystem();
-    const registry = new Registry({ filesystem: registryNodeFilesystem, extensionsDir: tempDir });
-    await expect(registry.discover()).resolves.toBe(1);
-    const moduleId = 'managed_watch';
-    const old = registry.get(moduleId) as Record<string, unknown>;
-    const onDrain = vi.fn();
-    const onSuspend = vi.fn();
-    const onUnload = vi.fn();
-    Object.assign(old, { onDrain, onSuspend, onUnload });
-    const release = registry.acquireExecution(moduleId, old);
-    const changed = vi.fn();
-    const registered = vi.fn();
-    registry.on('file_changed', changed);
-    registry.on('register', registered);
-    let notify!: (eventType: string, filename: string | null) => void;
-    const watcher = Object.assign(new NodeEventEmitter(), { close: vi.fn() });
-    const watch = vi.spyOn(registryNodeFilesystem.fs, 'watch').mockImplementation((_root, _opts, listener) => {
-      notify = listener;
-      return watcher as unknown as FSWatcher;
-    });
-    try {
-      await registry.watch({ drainTimeoutMs: 0 });
-      notify('change', filename);
-      await vi.waitFor(() => expect(onDrain).toHaveBeenCalledOnce());
-      expect(registry.has(moduleId)).toBe(false);
-      expect(changed).not.toHaveBeenCalled();
-      expect(onUnload).not.toHaveBeenCalled();
-      release();
-      await vi.waitFor(() => expect(changed).toHaveBeenCalledOnce());
-      expect(onUnload).toHaveBeenCalledOnce();
-      expect(onSuspend).not.toHaveBeenCalled();
-      expect(registered).not.toHaveBeenCalled();
-      expect(registry.has(moduleId)).toBe(false);
-    } finally {
-      release();
-      registry.unwatch();
-      watch.mockRestore();
-    }
-  });
-
-  it('unwatch() is safe to call when not watching', () => {
+  it('rejects retired and unknown event names', () => {
     const registry = new Registry();
-    expect(() => registry.unwatch()).not.toThrow();
-    // Call again to verify idempotent
-    expect(() => registry.unwatch()).not.toThrow();
-  });
-
-  it('watch() is idempotent (calling twice does not throw)', () => {
-    const registry = new Registry({ extensionsDir: tempDir });
-    registry.watch();
-    expect(() => registry.watch()).not.toThrow();
-    registry.unwatch();
-  });
-
-  it('forgets expired debounce entries and clears current entries on unwatch', async () => {
-    const registryNodeFilesystem = createRegistryFilesystem();
-    const registry = new Registry({ filesystem: registryNodeFilesystem, extensionsDir: tempDir });
-    const onChange = vi.fn();
-    registry.on('file_changed', onChange);
-    let notify!: (eventType: string, filename: string | null) => void;
-    const watcher = Object.assign(new NodeEventEmitter(), { close: vi.fn() });
-    const watch = vi.spyOn(registryNodeFilesystem.fs, 'watch').mockImplementation((_root, _opts, listener) => {
-      notify = listener;
-      return watcher as unknown as FSWatcher;
-    });
-    vi.useFakeTimers();
-    try {
-      await registry.watch();
-      notify('change', 'transient.js');
-      notify('change', 'transient.js');
-      expect(onChange).toHaveBeenCalledOnce();
-      expect(vi.getTimerCount()).toBe(1);
-
-      await vi.advanceTimersByTimeAsync(300);
-      expect(vi.getTimerCount()).toBe(0);
-      notify('change', 'transient.js');
-      expect(onChange).toHaveBeenCalledTimes(2);
-      expect(vi.getTimerCount()).toBe(1);
-      registry.unwatch();
-      expect(vi.getTimerCount()).toBe(0);
-    } finally {
-      registry.unwatch();
-      vi.useRealTimers();
-      watch.mockRestore();
+    for (const event of ['file_changed', 'change', 'add', 'remove', '']) {
+      expect(() => registry.on(event, () => {})).toThrow(InvalidInputError);
+      expect(() => registry.off(event, () => {})).toThrow(InvalidInputError);
     }
-  });
-
-  it('matches a namespaced source by its discovered file path', async () => {
-    const filePath = join(realpathSync.native(tempDir), 'my_module.js');
-    writeFileSync(filePath, `export default {
-      execute() { return {}; }, description: 'Namespaced source',
-      inputSchema: { type: 'object' }, outputSchema: { type: 'object' },
-    };`);
-    const registry = new Registry({ extensionsDirs: [{ root: tempDir, namespace: 'ns' }] });
-    await expect(registry.discover()).resolves.toBe(1);
-
-    const removal = (registry as any)._unregisterWatchedFile(filePath);
-    expect(removal).toMatchObject({ moduleId: 'ns.my_module' });
-    await expect(removal.completion).resolves.toBe(true);
-    expect(registry.has('ns.my_module')).toBe(false);
-  });
-
-  it('does not unregister a module for an unknown file', () => {
-    const registry = new Registry();
-    const mod = {
-      execute: async () => ({}),
-      description: 'Test module',
-      inputSchema: { type: 'object' },
-      outputSchema: { type: 'object' },
-    };
-    registry.register('my_module', mod);
-    const result = (registry as any)._unregisterWatchedFile('/some/path/unknown_file.ts');
-    expect(result).toBeNull();
-    expect(registry.has('my_module')).toBe(true);
-  });
-
-  it('_handleFileDeletion unregisters a discovered module and calls onUnload once', async () => {
-    const registry = new Registry({ extensionsDir: tempDir });
-    const filePath = join(realpathSync.native(tempDir), 'deletable.js');
-    writeFileSync(filePath, `export default {
-      execute() { return {}; }, onUnload() {}, description: 'Deletable module',
-      inputSchema: { type: 'object' }, outputSchema: { type: 'object' },
-    };`);
-    await expect(registry.discover()).resolves.toBe(1);
-    const mod = registry.get('deletable') as { onUnload(): void };
-    const onUnload = vi.spyOn(mod, 'onUnload');
-
-    rmSync(filePath);
-    await (registry as any)._handleFileDeletion(filePath);
-
-    expect(registry.has('deletable')).toBe(false);
-    expect(onUnload).toHaveBeenCalledOnce();
-  });
-
-  it('_handleFileDeletion does nothing for an unknown file', () => {
-    const registry = new Registry();
-    const mod = {
-      execute: async () => ({}),
-      description: 'Existing module',
-      inputSchema: { type: 'object' },
-      outputSchema: { type: 'object' },
-    };
-    registry.register('existing', mod);
-    // Should not throw, should not affect existing modules
-    (registry as any)._handleFileDeletion('/some/path/unknown.ts');
-    expect(registry.has('existing')).toBe(true);
-  });
-
-  it('does not unload a programmatically registered module on a matching filename', async () => {
-    const registry = new Registry();
-    registry.register('watched', createMod('watched'));
-    const onChange = vi.fn();
-    registry.on('file_changed', onChange);
-
-    await (registry as any)._handleFileChange('/extensions/watched.js');
-
-    expect(registry.has('watched')).toBe(true);
-    expect(onChange).toHaveBeenCalledWith('watched', { filePath: '/extensions/watched.js' });
   });
 });
 

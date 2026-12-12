@@ -1,14 +1,11 @@
-"""Metadata and ID map loading for the registry system."""
+"""In-memory module metadata and dependency declarations."""
 
 from __future__ import annotations
 
 import dataclasses
 import logging
-import os
-from pathlib import Path
 from typing import Any
 
-from apcore.errors import ConfigError, ConfigNotFoundError
 from apcore.module import ModuleAnnotations
 from apcore.registry.types import DependencyInfo
 from apcore.schema.annotations import merge_annotations, merge_examples
@@ -16,34 +13,9 @@ from apcore.schema.annotations import merge_annotations, merge_examples
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    "load_metadata",
     "parse_dependencies",
     "merge_module_metadata",
-    "load_id_map",
 ]
-
-
-def load_metadata(meta_path: Path) -> dict[str, Any]:
-    """Load a *_meta.yaml companion metadata file.
-
-    Returns empty dict if file does not exist (metadata is optional).
-    """
-    if not meta_path.exists():
-        return {}
-
-    import yaml
-
-    content = meta_path.read_text(encoding="utf-8")
-    try:
-        parsed = yaml.safe_load(content)
-    except yaml.YAMLError as e:
-        raise ConfigError(message=f"Invalid YAML in metadata file: {meta_path}") from e
-
-    if parsed is None:
-        return {}
-    if not isinstance(parsed, dict):
-        raise ConfigError(message=f"Metadata file must be a YAML mapping: {meta_path}")
-    return parsed
 
 
 def parse_dependencies(deps_raw: Any) -> list[DependencyInfo]:
@@ -170,36 +142,3 @@ def merge_module_metadata(module: Any, meta: dict[str, Any]) -> dict[str, Any]:
             else (code_deps if isinstance(code_deps, list) else [])
         ),
     }
-
-
-def load_id_map(id_map_path: str | os.PathLike[str]) -> dict[str, dict[str, Any]]:
-    """Load an ID Map YAML file for canonical ID overrides.
-
-    Raises ConfigNotFoundError if file does not exist (ID map is explicitly requested).
-    """
-    import yaml
-
-    try:
-        with open(id_map_path, encoding="utf-8") as source:
-            parsed = yaml.safe_load(source)
-    except (FileNotFoundError, NotADirectoryError) as exc:
-        raise ConfigNotFoundError(config_path=os.fspath(id_map_path)) from exc
-    except yaml.YAMLError as e:
-        raise ConfigError(message=f"Invalid YAML in ID map file: {id_map_path}") from e
-
-    if not isinstance(parsed, dict) or "mappings" not in parsed:
-        raise ConfigError(message="ID map must contain a 'mappings' list")
-
-    mappings = parsed["mappings"]
-    if not isinstance(mappings, list):
-        raise ConfigError(message="ID map must contain a 'mappings' list")
-
-    result: dict[str, dict[str, Any]] = {}
-    for entry in mappings:
-        file_path = entry.get("file")
-        if not file_path:
-            logger.warning("ID map entry missing 'file' field, skipping")
-            continue
-        # An entry carries `file` and `id` only (protocol-spec §2.2, D-138).
-        result[file_path] = {"id": entry.get("id", file_path)}
-    return result

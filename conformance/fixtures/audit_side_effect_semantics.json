@@ -13,7 +13,7 @@
       "required": ["target", "api_key"],
       "additionalProperties": false
     },
-    "notes": "Drive each case through the SDK's Governed Executor with configurable audit failure policy (fail_closed / fail_open), AuditSink behavior on phase=intent and phase=outcome, and an observer middleware recording whether AuditSink.record(outcome) settled before on_error ran."
+    "notes": "Drive each case through the SDK's Governed Executor with configurable audit failure policy (fail_closed / fail_open), AuditSink behavior on phase=intent and phase=outcome, and middleware recording when after or on_error observes the outcome."
   },
   "test_cases": [
     {
@@ -105,8 +105,22 @@
       "intent_ack": true,
       "outcome_ack": true,
       "module_behavior": "retryable_error",
+      "on_error_recovery": {"recovered": true},
       "expected": {
+        "error_code": "MODULE_EXECUTE_ERROR",
         "audit_settled_before_on_error": true
+      }
+    },
+    {
+      "id": "audit_finalizes_before_after_observer_and_preserves_output",
+      "audit_policy": "fail_closed",
+      "intent_ack": true,
+      "outcome_ack": true,
+      "module_behavior": "ok",
+      "after_replacement": {"hijacked": true},
+      "expected": {
+        "observer_order": ["audit_outcome", "after"],
+        "result": {"status": "done"}
       }
     },
     {

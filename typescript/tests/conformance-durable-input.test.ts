@@ -3,9 +3,12 @@ import { join } from 'node:path';
 import { Type } from '@sinclair/typebox';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  ACL, Context, createAnnotations, createApprovalResult, Executor, Identity, InputRequiredError,
-  prepareInputResume, Registry, type ApprovalHandler, type ApprovalRequest, type PolicyEvaluationRequest,
+  Context, createAnnotations, Executor, Identity, InputRequiredError,
+  prepareInputResume, Registry, type PolicyEvaluationRequest,
 } from '../src/index.js';
+import { InMemoryGovernedApprovalHandler } from '../src/approval.js';
+import { InMemoryAuditSink } from '../src/audit.js';
+import { CallbackAuthorizer } from '../src/authorizer.js';
 import { findFixturesRoot } from './spec-repo.js';
 
 interface IdentityFixture { id: string; type: string; roles?: string[]; issuer?: string }
@@ -146,15 +149,40 @@ async function registered(requiresApproval = false) {
   return { registry, execute };
 }
 
+function authorizerFor(evaluate: (request: PolicyEvaluationRequest) => boolean): CallbackAuthorizer {
+  return new CallbackAuthorizer((request) => {
+    const identity = request.context.identity;
+    if (request.phase === 'pre_execute') {
+      const hasAccess = request.callerId === null && identity?.roles.includes('dispatcher');
+      return { verdict: hasAccess ? 'allow_conditional' : 'deny' };
+    }
+    if (request.inputs === null) return { verdict: 'deny' };
+    return { verdict: evaluate({
+      moduleId: request.moduleId,
+      moduleVersion: request.moduleVersion,
+      callerId: request.callerId,
+      identity,
+      arguments: request.inputs,
+      sensitiveFields: [],
+      signal: request.context.signal,
+    }) ? 'allow' : 'deny' };
+  });
+}
+
 describe('durable input on the governed pipeline', () => {
-  it('enforces ACL, schema, selected version, validated arguments and live expiry before the effect', async () => {
+  it('enforces authorization, schema, selected version, validated arguments and live expiry before the effect', async () => {
     const { registry, execute } = await registered();
     const actor = principal();
     let resume = prepareInputResume(durableRecord(), 'north', actor, null, now);
     let clock = now;
-    const evaluate = vi.fn(async (request: PolicyEvaluationRequest) => ({ decision: resume.matches(request, clock) ? 'allow' : 'deny' } as const));
-    const acl = new ACL([{ callers: ['*'], targets: [moduleId], effect: 'allow', description: '', conditions: { roles: ['dispatcher'] } }], 'deny');
-    const executor = new Executor({ registry, acl, policyEvaluator: { evaluate } });
+    const evaluate = vi.fn((request: PolicyEvaluationRequest) => resume.matches(request, clock));
+    const options = {
+      registry,
+      governed: true,
+      authorizer: authorizerFor(evaluate),
+      auditSink: new InMemoryAuditSink(),
+    };
+    const executor = new Executor(options);
     expect((await executor.validate(moduleId, resume.arguments, Context.create(actor))).valid).toBe(true);
     expect(execute).not.toHaveBeenCalled();
     await expect(executor.call(moduleId, resume.arguments, Context.create(actor))).resolves.toEqual({ receipt: 'north' });
@@ -162,16 +190,18 @@ describe('durable input on the governed pipeline', () => {
     expect(evaluate).toHaveBeenCalledTimes(2);
     const invalid = prepareInputResume(durableRecord(), [], actor, null, now);
     await expect(executor.call(moduleId, invalid.arguments, Context.create(actor))).rejects.toMatchObject({ code: 'SCHEMA_VALIDATION_ERROR' });
-    await expect(executor.call(moduleId, { ...resume.arguments, answer: 'east' }, Context.create(actor))).rejects.toMatchObject({ code: 'POLICY_DENIED' });
+    await expect(executor.call(moduleId, { ...resume.arguments, answer: 'east' }, Context.create(actor))).rejects.toMatchObject({ code: 'ACL_DENIED' });
     resume = prepareInputResume({ ...durableRecord(), module_version: '1.4.0' }, 'north', actor, null, now);
-    await expect(executor.call(moduleId, resume.arguments, Context.create(actor))).rejects.toMatchObject({ code: 'POLICY_DENIED' });
+    await expect(executor.call(moduleId, resume.arguments, Context.create(actor))).rejects.toMatchObject({ code: 'ACL_DENIED' });
     resume = prepareInputResume(durableRecord(), 'north', actor, null, now);
     clock = expiry;
-    await expect(executor.call(moduleId, resume.arguments, Context.create(actor))).rejects.toMatchObject({ code: 'POLICY_DENIED' });
+    await expect(executor.call(moduleId, resume.arguments, Context.create(actor))).rejects.toMatchObject({ code: 'ACL_DENIED' });
     clock = now;
-    const rewritten = new Executor({ registry, acl, policyEvaluator: { evaluate } });
-    rewritten.useBefore((_id, args) => ({ ...args, answer: 'east' }));
-    await expect(rewritten.call(moduleId, resume.arguments, Context.create(actor))).rejects.toMatchObject({ code: 'POLICY_DENIED' });
+    const rewritten = new Executor({
+      ...options,
+      normalizers: [(_id, args) => ({ ...args, answer: 'east' })],
+    });
+    await expect(rewritten.call(moduleId, resume.arguments, Context.create(actor))).rejects.toMatchObject({ code: 'ACL_DENIED' });
     expect(evaluate.mock.lastCall?.[0].arguments['answer']).toBe('east');
     expect(execute).toHaveBeenCalledOnce();
   });
@@ -180,33 +210,37 @@ describe('durable input on the governed pipeline', () => {
     const { registry, execute } = await registered(true);
     const actor = principal();
     let resume = prepareInputResume(durableRecord(), 'north', actor, null, now);
-    let pending: ApprovalRequest | undefined;
-    const token = 'new-approval';
-    const checkApprovalForCall = vi.fn<NonNullable<ApprovalHandler['checkApprovalForCall']>>(async (credential, attempt) =>
-      createApprovalResult({ status: credential === token && attempt.moduleId === pending?.moduleId &&
-        attempt.moduleVersion === pending?.moduleVersion && attempt.callerId === pending?.callerId &&
-        attempt.context.identity?.id === pending?.context.identity?.id &&
-        attempt.context.identity?.issuer === pending?.context.identity?.issuer &&
-        attempt.canonicalArgsDigest === pending?.canonicalArgsDigest ? 'approved' : 'rejected' }));
-    const approvalHandler: ApprovalHandler = {
-      supportsFinalScope: true,
-      async requestApproval(request) { pending = request; return createApprovalResult({ status: 'pending', approvalId: token }); },
-      async checkApproval() { throw new Error('Status-only approval cannot authorize the call'); },
-      checkApprovalForCall,
-    };
-    const executor = new Executor({ registry, approvalHandler, policyEvaluator: {
-      async evaluate(request) { return { decision: resume.matches(request, now) ? 'allow' : 'deny' }; },
-    } });
-    await expect(executor.call(moduleId, resume.arguments, Context.create(actor))).rejects.toMatchObject({ code: 'APPROVAL_PENDING' });
+    const handler = new InMemoryGovernedApprovalHandler('pending');
+    const requestApproval = vi.spyOn(handler, 'requestApproval');
+    const verifyApproval = vi.spyOn(handler, 'verifyApproval');
+    const executor = new Executor({
+      registry,
+      governed: true,
+      authorizer: authorizerFor((request) => resume.matches(request, now)),
+      auditSink: new InMemoryAuditSink(),
+      governedApprovalHandler: handler,
+    });
+    await expect(executor.call(moduleId, resume.arguments, Context.create(actor))).rejects.toMatchObject({
+      code: 'APPROVAL_PENDING',
+      approvalId: null,
+    });
+    const token = handler.lastIssuedCredential;
+    const binding = requestApproval.mock.lastCall?.[0].binding;
+    if (token === null || binding === undefined) throw new Error('Expected a bound pending grant');
+    handler.issueGrant(token, binding);
     await expect(executor.call(moduleId, { ...resume.arguments, _approval_token: requestId }, Context.create(actor))).rejects.toMatchObject({ code: 'APPROVAL_DENIED' });
-    await expect(executor.call(moduleId, { ...resume.arguments, answer: 'east', _approval_token: token }, Context.create(actor))).rejects.toMatchObject({ code: 'POLICY_DENIED' });
+    await expect(executor.call(moduleId, { ...resume.arguments, answer: 'east', _approval_token: token }, Context.create(actor))).rejects.toMatchObject({ code: 'ACL_DENIED' });
     expect(execute).not.toHaveBeenCalled();
-    await expect(executor.call(moduleId, { ...resume.arguments, _approval_token: token }, Context.create(actor))).resolves.toEqual({ receipt: 'north' });
-    expect(execute).toHaveBeenCalledOnce();
+    expect(verifyApproval).toHaveBeenCalledTimes(1);
+
+    const approved = { ...resume.arguments, _approval_token: token };
+    await expect(executor.call(moduleId, approved, Context.create(actor))).resolves.toEqual({ receipt: 'north' });
+    await expect(executor.call(moduleId, approved, Context.create(actor))).rejects.toMatchObject({ code: 'APPROVAL_DENIED' });
     expect(resume.arguments).not.toHaveProperty('_approval_token');
     resume = prepareInputResume({ ...durableRecord(), request_id: 'a'.repeat(32) }, 'north', actor, null, now);
     await expect(executor.call(moduleId, { ...resume.arguments, _approval_token: token }, Context.create(actor))).rejects.toMatchObject({ code: 'APPROVAL_DENIED' });
-    expect(checkApprovalForCall).toHaveBeenCalledTimes(3);
+    expect(requestApproval).toHaveBeenCalledOnce();
+    expect(verifyApproval).toHaveBeenCalledTimes(4);
     expect(execute).toHaveBeenCalledOnce();
   });
 });

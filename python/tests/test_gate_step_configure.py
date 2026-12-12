@@ -12,10 +12,9 @@ from typing import Any
 
 import pytest
 
-from apcore import Config, Executor, Registry
+from apcore import Executor, Registry
 from apcore.builtin_steps import BuiltinACLCheck, BuiltinApprovalGate, build_standard_strategy
 from apcore.pipeline import ConfigurationError
-from apcore.pipeline_config import build_strategy_from_config
 
 
 def _gate(kind: type) -> Any:
@@ -58,31 +57,9 @@ def test_default_values_and_timeout_stay_configurable(kind: type) -> None:
     assert (gate.ignore_errors, gate.match_modules, gate.pure, gate.timeout_ms) == (False, None, False, 500)
 
 
-def test_acl_check_default_pure_true_is_accepted() -> None:
-    """``acl_check`` is pure by default (validate() runs it); writing the default is accepted."""
-    strategy = build_strategy_from_config({"configure": {"acl_check": {"pure": True}}}, registry=Registry())
-    gate = next(step for step in strategy.steps if isinstance(step, BuiltinACLCheck))
-    assert gate.pure is True
-
-
-def test_config_error_names_every_offending_key() -> None:
-    with pytest.raises(ConfigurationError) as excinfo:
-        build_strategy_from_config(
-            {"configure": {"approval_gate": {"ignore_errors": True, "match_modules": ["x.*"], "pure": True}}},
-            registry=Registry(),
-        )
-    message = str(excinfo.value)
-    for needle in ("approval_gate", "ignore_errors", "match_modules", "pure"):
-        assert needle in message
-
-
-def test_executor_pipeline_section_rejects_a_weakened_gate() -> None:
-    """The apcore.yaml path: the Executor builds its strategy from ``pipeline:`` and fails the load."""
-    config = Config({"pipeline": {"configure": {"acl_check": {"ignore_errors": True}}}})
-    with pytest.raises(ConfigurationError) as excinfo:
-        Executor(Registry(), config=config)
-    assert excinfo.value.code == "PIPELINE_CONFIGURATION_ERROR"
-    assert "acl_check" in str(excinfo.value) and "ignore_errors" in str(excinfo.value)
+def test_executor_requires_host_pipeline_compilation() -> None:
+    with pytest.raises(TypeError, match="config"):
+        Executor(Registry(), config={"pipeline": {"strategy": "standard"}})
 
 
 def test_non_gate_step_programmatic_assignment_unaffected() -> None:

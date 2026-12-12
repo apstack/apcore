@@ -1,0 +1,301 @@
+{
+  "profile": "core",
+  "description": "Core schema-directed redaction and field or value pattern matching. Schema cases compare redacted values against the supplied JSON Schema. Pattern cases also check that correlation fields survive.",
+  "test_cases": [
+    {
+      "id": "x_sensitive_inside_an_any_of_branch_is_redacted",
+      "_why": "D-152, the shape an optional field takes (`Secret | None` puts the marker in anyOf[0]). `note` is the control on the same object.",
+      "redaction_config": {
+        "use_defaults": false,
+        "regex_patterns": [],
+        "sensitive_keys": [],
+        "replacement": "***REDACTED***"
+      },
+      "schema": {
+        "type": "object",
+        "properties": {
+          "pin": {
+            "anyOf": [
+              {
+                "type": "string",
+                "x-sensitive": true
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "note": {
+            "type": "string"
+          }
+        }
+      },
+      "input": {
+        "pin": "4711",
+        "note": "hello"
+      },
+      "expected": {
+        "pin": "***REDACTED***",
+        "note": "hello"
+      }
+    },
+    {
+      "id": "x_sensitive_in_any_branch_redacts_the_value_whichever_branch_it_matches",
+      "_why": "D-152: a value described by several branches is redacted when ANY of them marks it; the walk does not decide which branch matched. The value is an integer, matching the UNMARKED branch \u2014 an implementation that redacts only when the marked branch validates leaks it.",
+      "redaction_config": {
+        "use_defaults": false,
+        "regex_patterns": [],
+        "sensitive_keys": [],
+        "replacement": "***REDACTED***"
+      },
+      "schema": {
+        "type": "object",
+        "properties": {
+          "account_ref": {
+            "oneOf": [
+              {
+                "type": "string",
+                "x-sensitive": true
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          }
+        }
+      },
+      "input": {
+        "account_ref": 5500123
+      },
+      "expected": {
+        "account_ref": "***REDACTED***"
+      }
+    },
+    {
+      "id": "x_sensitive_in_an_all_of_branch_is_redacted",
+      "redaction_config": {
+        "use_defaults": false,
+        "regex_patterns": [],
+        "sensitive_keys": [],
+        "replacement": "***REDACTED***"
+      },
+      "schema": {
+        "type": "object",
+        "properties": {
+          "pin_code": {
+            "allOf": [
+              {
+                "type": "string"
+              },
+              {
+                "x-sensitive": true
+              }
+            ]
+          }
+        }
+      },
+      "input": {
+        "pin_code": "abc"
+      },
+      "expected": {
+        "pin_code": "***REDACTED***"
+      }
+    },
+    {
+      "id": "properties_declared_inside_a_branch_are_walked",
+      "_why": "D-152: a property declared inside a combinator branch is a field of the object like one declared directly. `code` sits in the sibling branch, unmarked, and stays visible.",
+      "redaction_config": {
+        "use_defaults": false,
+        "regex_patterns": [],
+        "sensitive_keys": [],
+        "replacement": "***REDACTED***"
+      },
+      "schema": {
+        "type": "object",
+        "anyOf": [
+          {
+            "properties": {
+              "otp": {
+                "type": "string",
+                "x-sensitive": true
+              }
+            }
+          },
+          {
+            "properties": {
+              "code": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "input": {
+        "otp": "123456",
+        "code": "abc"
+      },
+      "expected": {
+        "otp": "***REDACTED***",
+        "code": "abc"
+      }
+    },
+    {
+      "id": "a_combinator_without_a_marker_stays_visible",
+      "_why": "The over-correction guard: a field whose branches carry no marker is not sensitive because it is a union. A marked field whose value is null stays null.",
+      "redaction_config": {
+        "use_defaults": false,
+        "regex_patterns": [],
+        "sensitive_keys": [],
+        "replacement": "***REDACTED***"
+      },
+      "schema": {
+        "type": "object",
+        "properties": {
+          "contact": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pin": {
+            "anyOf": [
+              {
+                "type": "string",
+                "x-sensitive": true
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "input": {
+        "contact": "alice@example.com",
+        "pin": null
+      },
+      "expected": {
+        "contact": "alice@example.com",
+        "pin": null
+      }
+    },
+    {
+      "id": "array_items_marked_inside_a_branch_are_redacted",
+      "redaction_config": {
+        "use_defaults": false,
+        "regex_patterns": [],
+        "sensitive_keys": [],
+        "replacement": "***REDACTED***"
+      },
+      "schema": {
+        "type": "object",
+        "properties": {
+          "cards": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "x-sensitive": true
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            }
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "input": {
+        "cards": [
+          "4111",
+          "5500"
+        ],
+        "labels": [
+          "home"
+        ]
+      },
+      "expected": {
+        "cards": [
+          "***REDACTED***",
+          "***REDACTED***"
+        ],
+        "labels": [
+          "home"
+        ]
+      }
+    },
+    {
+      "id": "redaction_field_pattern_match",
+      "description": "A field named 'user_password' matches the glob pattern '*password*' and its value is replaced with the configured replacement string.",
+      "input": {
+        "redaction_config": {
+          "field_patterns": [
+            "*password*"
+          ],
+          "value_patterns": [],
+          "replacement": "***REDACTED***"
+        },
+        "log_entry": {
+          "module_id": "executor.auth.login",
+          "caller_id": "api.gateway",
+          "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+          "inputs": {
+            "username": "alice",
+            "user_password": "hunter2"
+          }
+        }
+      },
+      "expected": {
+        "logged_inputs": {
+          "username": "alice",
+          "user_password": "***REDACTED***"
+        },
+        "trace_id_present": true,
+        "caller_id_present": true,
+        "module_id_present": true
+      }
+    },
+    {
+      "id": "redaction_value_pattern_match",
+      "description": "A field value 'Bearer abc123xyz' matches the regex '^Bearer .*' and is replaced with the configured replacement string.",
+      "input": {
+        "redaction_config": {
+          "field_patterns": [],
+          "value_patterns": [
+            "^Bearer .*"
+          ],
+          "replacement": "***REDACTED***"
+        },
+        "log_entry": {
+          "module_id": "executor.http.request",
+          "caller_id": "api.gateway",
+          "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+          "inputs": {
+            "url": "https://api.example.com/data",
+            "authorization": "Bearer abc123xyz"
+          }
+        }
+      },
+      "expected": {
+        "logged_inputs": {
+          "url": "https://api.example.com/data",
+          "authorization": "***REDACTED***"
+        },
+        "trace_id_present": true,
+        "caller_id_present": true,
+        "module_id_present": true
+      }
+    }
+  ]
+}

@@ -471,101 +471,109 @@ class CollectingEmitter:
 class TestGovernanceEvents:
     def test_approved_decision_event(self, registry: Registry) -> None:
         emitter = CollectingEmitter()
-        executor = Executor(registry=registry, approval_handler=AutoApproveHandler(), event_emitter=emitter)
+        executor = Executor(registry=registry, approval_handler=AutoApproveHandler())
+        executor.add_observer(emitter.emit)
         executor.call("admin.reset")
 
-        events = emitter.of_type("apcore.approval.decision")
+        events = emitter.of_type("approval.decision")
         assert len(events) == 1
         event = events[0]
         assert event.module_id == "admin.reset"
         assert event.severity == "info"
-        assert event.data["status"] == "approved"
-        assert event.data["approved_by"] == "auto"
-        assert event.data["trace_id"]
+        assert event.payload["status"] == "approved"
+        assert event.payload["approved_by"] == "auto"
+        assert event.payload["trace_id"]
 
     def test_rejected_decision_event_severity_warn(self, registry: Registry) -> None:
         emitter = CollectingEmitter()
-        executor = Executor(registry=registry, approval_handler=AlwaysDenyHandler(), event_emitter=emitter)
+        executor = Executor(registry=registry, approval_handler=AlwaysDenyHandler())
+        executor.add_observer(emitter.emit)
         with pytest.raises(ApprovalDeniedError):
             executor.call("admin.reset")
 
-        events = emitter.of_type("apcore.approval.decision")
+        events = emitter.of_type("approval.decision")
         assert len(events) == 1
         assert events[0].severity == "warn"
-        assert events[0].data["status"] == "rejected"
+        assert events[0].payload["status"] == "rejected"
 
     def test_strict_fail_closed_emits_decision_event(self, registry: Registry) -> None:
         emitter = CollectingEmitter()
-        executor = Executor(registry=registry, policy=ExecutionPolicy(strict=True), event_emitter=emitter)
+        executor = Executor(registry=registry, policy=ExecutionPolicy(strict=True))
+        executor.add_observer(emitter.emit)
         with pytest.raises(ApprovalDeniedError):
             executor.call("admin.reset")
 
-        events = emitter.of_type("apcore.approval.decision")
+        events = emitter.of_type("approval.decision")
         assert len(events) == 1
         assert events[0].severity == "warn"
-        assert events[0].data["status"] == "rejected"
+        assert events[0].payload["status"] == "rejected"
 
     def test_policy_override_event(self, registry: Registry) -> None:
         emitter = CollectingEmitter()
         policy = ExecutionPolicy([PolicyRule("orders.delete_*", requires_approval=True, reason="sign-off")])
         executor = Executor(
-            registry=registry, approval_handler=AutoApproveHandler(), policy=policy, event_emitter=emitter
+            registry=registry, approval_handler=AutoApproveHandler(), policy=policy
         )
+        executor.add_observer(emitter.emit)
         executor.call("orders.delete_order")
 
-        overrides = emitter.of_type("apcore.policy.override")
+        overrides = emitter.of_type("policy.override")
         assert len(overrides) == 1
-        data = overrides[0].data
+        data = overrides[0].payload
         assert data["module_id"] == "orders.delete_order"
         assert data["pattern"] == "orders.delete_*"
         assert data["requires_approval"] is True
         assert data["needs_approval"] is True
         assert data["reason"] == "sign-off"
         # The final adjudication is a separate event.
-        assert len(emitter.of_type("apcore.approval.decision")) == 1
+        assert len(emitter.of_type("approval.decision")) == 1
 
     def test_no_events_when_gate_not_involved(self, registry: Registry) -> None:
         emitter = CollectingEmitter()
-        executor = Executor(registry=registry, approval_handler=AutoApproveHandler(), event_emitter=emitter)
+        executor = Executor(registry=registry, approval_handler=AutoApproveHandler())
+        executor.add_observer(emitter.emit)
         executor.call("orders.list_orders")
-        assert emitter.of_type("apcore.approval.decision") == []
-        assert emitter.of_type("apcore.policy.override") == []
+        assert emitter.of_type("approval.decision") == []
+        assert emitter.of_type("policy.override") == []
 
     def test_no_decision_event_when_gate_skipped_without_handler(self, registry: Registry) -> None:
         """Non-strict skip (spec §7.4) emits no decision event — parity with the
         'no audit log when gate skipped' contract."""
         emitter = CollectingEmitter()
-        executor = Executor(registry=registry, event_emitter=emitter, policy=ExecutionPolicy(strict=False))
+        executor = Executor(registry=registry, policy=ExecutionPolicy(strict=False))
+        executor.add_observer(emitter.emit)
         executor.call("admin.reset")
-        assert emitter.of_type("apcore.approval.decision") == []
+        assert emitter.of_type("approval.decision") == []
 
     def test_acl_denied_event(self, registry: Registry) -> None:
-        from apcore.acl import ACL
+        from acl_provider_fixture import MemoryAclProvider
         from apcore.errors import ACLDeniedError
 
         emitter = CollectingEmitter()
-        executor = Executor(registry=registry, acl=ACL(rules=[], default_effect="deny"), event_emitter=emitter)
+        executor = Executor(registry=registry, acl=MemoryAclProvider(rules=[], default_effect="deny"))
+        executor.add_observer(emitter.emit)
         with pytest.raises(ACLDeniedError):
             executor.call("orders.list_orders")
 
-        events = emitter.of_type("apcore.acl.denied")
+        events = emitter.of_type("acl.denied")
         assert len(events) == 1
         assert events[0].severity == "warn"
-        assert events[0].data["module_id"] == "orders.list_orders"
+        assert events[0].payload["module_id"] == "orders.list_orders"
         # caller_id mirrors what the ACL used to decide — None at a top-level
         # entry (no upstream caller in the call chain); the field carries the
         # calling module on inter-module calls, which is the ACL's real subject.
-        assert "caller_id" in events[0].data
-        assert events[0].data["trace_id"]
+        assert "caller_id" in events[0].payload
+        assert events[0].payload["trace_id"]
 
     def test_acl_denied_event_not_emitted_in_preflight(self, registry: Registry) -> None:
         """validate() runs the ACL step in dry_run — it must NOT emit a denial event."""
-        from apcore.acl import ACL
+        from acl_provider_fixture import MemoryAclProvider
 
         emitter = CollectingEmitter()
-        executor = Executor(registry=registry, acl=ACL(rules=[], default_effect="deny"), event_emitter=emitter)
+        executor = Executor(registry=registry, acl=MemoryAclProvider(rules=[], default_effect="deny"))
+        executor.add_observer(emitter.emit)
         executor.validate("orders.list_orders", {})
-        assert emitter.of_type("apcore.acl.denied") == []
+        assert emitter.of_type("acl.denied") == []
 
 
 # ---------------------------------------------------------------------------

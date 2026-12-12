@@ -7,7 +7,17 @@ import sys
 from pathlib import Path
 
 
-def test_in_memory_registry_does_not_load_filesystem_or_hot_reload(tmp_path: Path) -> None:
+def test_registry_has_no_core_filesystem_watcher() -> None:
+    from importlib.util import find_spec
+
+    from apcore import Registry
+
+    assert not hasattr(Registry, "watch")
+    assert not hasattr(Registry, "unwatch")
+    assert find_spec("apcore.registry.watcher") is None
+
+
+def test_in_memory_registry_does_not_load_filesystem_or_managed_removal(tmp_path: Path) -> None:
     code = """
 import sys
 from apcore import Registry
@@ -20,18 +30,18 @@ class Module:
     def execute(self, inputs, context):
         return inputs
 
-registry = Registry(extensions_dir=sys.argv[1])
+registry = Registry()
 registry.register("test.module", Module())
 assert registry.has("test.module")
 assert registry.unregister("test.module")
 assert "apcore.registry.filesystem_discovery" not in sys.modules
-assert "apcore.registry.hot_reload_drain" not in sys.modules
+assert "apcore.registry.managed_removal" not in sys.modules
 assert "watchdog" not in sys.modules
 assert "yaml" not in sys.modules
 
-assert registry.discover() == 0
-assert "apcore.registry.filesystem_discovery" in sys.modules
-assert "apcore.registry.hot_reload_drain" not in sys.modules
+assert not hasattr(registry, "discover")
+assert "apcore.registry.filesystem_discovery" not in sys.modules
+assert "apcore.registry.managed_removal" not in sys.modules
 assert "watchdog" not in sys.modules
 """
     result = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True, check=False)

@@ -1,15 +1,11 @@
-// Integration tests for pipeline fail-fast configuration (Issue #33 §1.2 / §2.1).
+// Integration tests for programmatic pipeline fail-fast validation (Issue #33 §2.1).
 //
-// §1.2: YAML referring to a nonexistent step (in `remove` or `configure`)
-//       MUST surface an error rather than a silent `tracing::warn!`.
 // §2.1: Strategy construction with unmet `requires`/`provides` MUST fail
 //       with a `PipelineDependencyError`-style error rather than a warning.
 
 use apcore::errors::{ErrorCode, ModuleError};
 use apcore::pipeline::{ExecutionStrategy, PipelineContext, Step, StepResult};
-use apcore::pipeline_config::build_strategy_from_config;
 use async_trait::async_trait;
-use serde_json::{json, Value};
 
 // ---------------------------------------------------------------------------
 // Test step helpers
@@ -98,61 +94,3 @@ async fn strategy_new_succeeds_when_provides_satisfies_requires() {
 // ---------------------------------------------------------------------------
 // §1.2 YAML config fail-fast on nonexistent step
 // ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn build_strategy_from_config_remove_unknown_step_returns_error() {
-    let config: Value = json!({
-        "remove": ["__nonexistent_step__"],
-    });
-    let result = build_strategy_from_config(&config);
-    let err = result.expect_err("remove of unknown step must fail-fast");
-    // Either PipelineConfigInvalid or PipelineStepNotFound is acceptable;
-    // both signal a structural YAML/config error.
-    assert!(
-        matches!(
-            err.code,
-            ErrorCode::PipelineConfigInvalid
-                | ErrorCode::PipelineStepNotFound
-                | ErrorCode::PipelineConfigurationError
-        ),
-        "expected PipelineConfigInvalid, PipelineStepNotFound, or PipelineConfigurationError, got {:?}",
-        err.code
-    );
-    assert!(err.message.contains("__nonexistent_step__"));
-}
-
-#[tokio::test]
-async fn build_strategy_from_config_configure_unknown_step_returns_error() {
-    let config: Value = json!({
-        "configure": {
-            "__nonexistent_step__": {"timeout_ms": 1000}
-        }
-    });
-    let result = build_strategy_from_config(&config);
-    let err = result.expect_err("configure of unknown step must fail-fast");
-    assert!(
-        matches!(
-            err.code,
-            ErrorCode::PipelineConfigInvalid
-                | ErrorCode::PipelineStepNotFound
-                | ErrorCode::PipelineConfigurationError
-        ),
-        "expected PipelineConfigInvalid, PipelineStepNotFound, or PipelineConfigurationError, got {:?}",
-        err.code
-    );
-    assert!(err.message.contains("__nonexistent_step__"));
-}
-
-#[tokio::test]
-async fn build_strategy_from_config_step_without_anchor_returns_error() {
-    // Custom step inserted without `after`/`before` anchors must fail-fast
-    // rather than silently warn-and-skip.
-    let config: Value = json!({
-        "steps": [{
-            "name": "orphan",
-            "type": "__never_registered__",
-        }]
-    });
-    let result = build_strategy_from_config(&config);
-    assert!(result.is_err(), "step without anchor must surface an error");
-}

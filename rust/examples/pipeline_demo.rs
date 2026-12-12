@@ -12,7 +12,6 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use apcore::config::Config;
 use apcore::context::{Context, Identity};
 use apcore::errors::ModuleError;
 use apcore::module::Module;
@@ -271,21 +270,12 @@ fn print_steps(strategy: &ExecutionStrategy, show_custom: bool) {
     }
 }
 
-fn build_executor(
-    registry: Arc<Registry>,
-    config: Arc<Config>,
-    strategy: ExecutionStrategy,
-) -> Executor {
-    Executor::with_strategy(registry, config, strategy)
-}
-
 #[tokio::main]
 // `ModuleError` is large by design; boxing it in an example `main` adds noise without value.
 #[allow(clippy::result_large_err)]
 async fn main() -> Result<(), ModuleError> {
     let registry = Arc::new(Registry::new());
     registry.register_module("math.add", Box::new(AddModule))?;
-    let config = Arc::new(Config::default());
     let identity = Identity::new(
         "demo-user".into(),
         "user".into(),
@@ -305,7 +295,7 @@ async fn main() -> Result<(), ModuleError> {
     banner("Section 2: Middleware tracing — one call through 11 steps");
     let mut strategy = build_standard_strategy();
     strategy.add_step_middleware(Arc::new(TracingMiddleware::new()));
-    let executor = build_executor(registry.clone(), config.clone(), strategy);
+    let executor = Executor::with_strategy_default(registry.clone(), strategy);
     let result = executor
         .call("math.add", json!({"a": 10, "b": 5}), Some(&ctx), None)
         .await?;
@@ -327,7 +317,7 @@ async fn main() -> Result<(), ModuleError> {
     );
     print_steps(&strategy, true);
     println!("\ncalling with the inserted audit step:");
-    let executor = build_executor(registry.clone(), config.clone(), strategy);
+    let executor = Executor::with_strategy_default(registry.clone(), strategy);
     executor
         .call("math.add", json!({"a": 2, "b": 3}), Some(&ctx), None)
         .await?;
@@ -347,7 +337,7 @@ async fn main() -> Result<(), ModuleError> {
         strategy.steps().len()
     );
     println!("\ncalling with the quiet replacement:");
-    let executor = build_executor(registry, config, strategy);
+    let executor = Executor::with_strategy_default(registry, strategy);
     executor
         .call("math.add", json!({"a": 7, "b": 9}), Some(&ctx), None)
         .await?;

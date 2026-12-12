@@ -1,3 +1,4 @@
+import { testAccessProvider } from './access-provider.js';
 /**
  * Cross-language conformance driver for `gate_provider_binding.json`
  * (PROTOCOL_SPEC 6.6.5.5, decision D-129).
@@ -19,14 +20,7 @@ import { describe, expect, it } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import {
-  ACL,
-  AlwaysDenyHandler,
-  ExecutionPolicy,
-  Executor,
-  Registry,
-  buildStandardStrategy,
-} from '../src/full.js';
+import { AlwaysDenyHandler, ExecutionPolicy, Executor, Registry, buildStandardStrategy } from './fixtures/node-host.js';
 import { MiddlewareManager } from '../src/middleware/manager.js';
 import { ModuleError } from '../src/errors.js';
 import { findFixturesRoot } from './spec-repo.js';
@@ -53,10 +47,10 @@ const fixture: { test_cases: Case[]; driver_contract: Record<string, string> } =
   fs.readFileSync(path.join(findFixturesRoot(), 'gate_provider_binding.json'), 'utf-8'),
 );
 
-function makeAcl(name: AclName): ACL | null {
+function makeAcl(name: AclName): ReturnType<typeof testAccessProvider> | null {
   if (name === null) return null;
-  if (name === 'deny_all') return new ACL([], 'deny');
-  return new ACL([{ callers: ['*'], targets: ['*'], effect: 'allow', description: 'allow all' }], 'deny');
+  if (name === 'deny_all') return testAccessProvider('deny');
+  return testAccessProvider('allow');
 }
 
 async function build(setup: Setup): Promise<Executor> {
@@ -86,7 +80,7 @@ async function build(setup: Setup): Promise<Executor> {
     // strategy's own ACL. The executor's providers reach the instance only
     // through the Executor constructor — which is the path D-129 is about.
     const strategy = buildStandardStrategy({
-      config: null,
+      settings: null,
       registry,
       acl: form === 'instance:own_acl' ? makeAcl(setup.strategy_acl) : null,
       approvalHandler: null,
@@ -124,7 +118,7 @@ describe('conformance: gate_provider_binding.json', () => {
       execute: () => ({ ok: true }),
     });
     const strategy = buildStandardStrategy({
-      registry, config: null, acl: null, approvalHandler: null,
+      registry, settings: null, acl: null, approvalHandler: null,
       middlewareManager: new MiddlewareManager(),
     });
     Executor.registerStrategy('shared-provider-test', strategy);

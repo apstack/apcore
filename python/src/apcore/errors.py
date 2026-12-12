@@ -19,16 +19,7 @@ from typing import Any, Literal, TypeGuard
 __all__ = [
     "ModuleError",
     "StreamingInterfaceError",
-    "ConfigNotFoundError",
-    "ConfigError",
-    "ConfigKeyRestrictedError",
-    "ConfigNamespaceDuplicateError",
-    "ConfigNamespaceReservedError",
-    "ConfigEnvPrefixConflictError",
-    "ConfigMountError",
-    "ConfigBindError",
     "ErrorFormatterDuplicateError",
-    "ACLRuleError",
     "ACLDeniedError",
     "ApprovalError",
     "ApprovalDeniedError",
@@ -56,33 +47,18 @@ __all__ = [
     "ContextBindingError",
     "FuncMissingTypeHintError",
     "FuncMissingReturnTypeError",
-    "BindingInvalidTargetError",
-    "BindingModuleNotFoundError",
-    "BindingCallableNotFoundError",
-    "BindingNotCallableError",
-    "BindingSchemaMissingError",
-    "BindingSchemaInferenceFailedError",
-    "BindingSchemaModeConflictError",
-    "BindingStrictSchemaIncompatibleError",
-    "BindingFileInvalidError",
     "CircularDependencyError",
     "ModuleLoadError",
     "ModuleExecuteError",
     "ReloadFailedError",
     "ModuleReloadConflictError",
-    "SysModuleRegistrationError",
-    "SysModulesDisabledError",
     "DependencyNotFoundError",
     "DependencyVersionMismatchError",
-    "TaskLimitExceededError",
-    "TaskStoreError",
     "VersionConstraintError",
     "InternalError",
     "ModuleIdConflictError",
     "InvalidSegmentError",
     "IdTooLongError",
-    "CircuitBreakerOpenError",
-    "CircuitOpenError",
     "ErrorCodes",
     "ErrorCodeCollisionError",
     "ErrorCodeRegistry",
@@ -184,115 +160,6 @@ class ModuleError(Exception):
         return d
 
 
-class ConfigNotFoundError(ModuleError):
-    """Raised when a configuration file cannot be found."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, config_path: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="CONFIG_NOT_FOUND",
-            message=f"Configuration file not found: {config_path}",
-            details={"config_path": config_path},
-            **kwargs,
-        )
-
-
-class ConfigError(ModuleError):
-    """Raised when configuration is invalid."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, message: str, **kwargs: Any) -> None:
-        super().__init__(code="CONFIG_INVALID", message=message, **kwargs)
-
-
-class ConfigKeyRestrictedError(ModuleError):
-    """Raised when a caller attempts to read or mutate a restricted configuration key."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, message: str, *, key: str | None = None, **kwargs: Any) -> None:
-        details = dict(kwargs.pop("details", None) or {})
-        if key is not None:
-            details.setdefault("key", key)
-        super().__init__(code="CONFIG_KEY_RESTRICTED", message=message, details=details, **kwargs)
-
-
-class ConfigNamespaceDuplicateError(ModuleError):
-    """Raised when a namespace name is already registered."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, name: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="CONFIG_NAMESPACE_DUPLICATE",
-            message=f"Namespace already registered: {name!r}",
-            details={"name": name},
-            **kwargs,
-        )
-
-
-class ConfigNamespaceReservedError(ModuleError):
-    """Raised when a namespace name is reserved by the framework."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, name: str, message: str | None = None, **kwargs: Any) -> None:
-        super().__init__(
-            code="CONFIG_NAMESPACE_RESERVED",
-            message=message or f"Namespace name is reserved: {name!r}",
-            details={"name": name},
-            **kwargs,
-        )
-
-
-class ConfigEnvPrefixConflictError(ModuleError):
-    """Raised when a namespace env_prefix conflicts with an existing one."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, env_prefix: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="CONFIG_ENV_PREFIX_CONFLICT",
-            message=f"Environment prefix conflicts with existing registration: {env_prefix!r}",
-            details={"env_prefix": env_prefix},
-            **kwargs,
-        )
-
-
-class ConfigEnvMapConflictError(ModuleError):
-    """Raised when an env_map key is already claimed by another mapping."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, env_var: str, owner: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="CONFIG_ENV_MAP_CONFLICT",
-            message=f"Environment variable {env_var!r} is already mapped by {owner!r}",
-            details={"env_var": env_var, "owner": owner},
-            **kwargs,
-        )
-
-
-class ConfigMountError(ModuleError):
-    """Raised when a namespace mount operation is invalid."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, message: str, **kwargs: Any) -> None:
-        super().__init__(code="CONFIG_MOUNT_ERROR", message=message, **kwargs)
-
-
-class ConfigBindError(ModuleError):
-    """Raised when binding a namespace to a model class fails."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, message: str, **kwargs: Any) -> None:
-        super().__init__(code="CONFIG_BIND_ERROR", message=message, **kwargs)
-
-
 class ErrorFormatterDuplicateError(ModuleError):
     """Raised when an error formatter is registered for an already-registered adapter."""
 
@@ -305,15 +172,6 @@ class ErrorFormatterDuplicateError(ModuleError):
             details={"adapter_name": adapter_name},
             **kwargs,
         )
-
-
-class ACLRuleError(ModuleError):
-    """Raised when an ACL rule is invalid."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, message: str, **kwargs: Any) -> None:
-        super().__init__(code="ACL_RULE_ERROR", message=message, **kwargs)
 
 
 class ACLDeniedError(ModuleError):
@@ -545,58 +403,6 @@ class ModuleTimeoutError(ModuleError):
     def timeout_ms(self) -> int:
         """The timeout value in milliseconds."""
         return self.details["timeout_ms"]
-
-
-class CircuitBreakerOpenError(ModuleError):
-    """Raised when CircuitBreakerMiddleware rejects a call because the circuit is open.
-
-    Canonical name and code per cross-language spec (sync A-001):
-    Python/TypeScript/Rust converge on ``CircuitBreakerOpenError`` /
-    ``CIRCUIT_BREAKER_OPEN``. The legacy :class:`CircuitOpenError` is
-    retained as a backwards-compatible subclass alias.
-    """
-
-    _default_retryable: bool | None = True
-
-    def __init__(self, module_id: str, caller_id: str | None = None, **kwargs: Any) -> None:
-        kwargs.setdefault(
-            "ai_guidance",
-            f"Module '{module_id}' is temporarily unavailable (circuit open). "
-            "The circuit will enter HALF_OPEN after the recovery window elapses. "
-            "Retry the request after a short delay.",
-        )
-        # Allow subclasses (e.g. CircuitOpenError legacy alias) to override
-        # the wire code via kwargs without breaking signature compatibility.
-        code = kwargs.pop("code", "CIRCUIT_BREAKER_OPEN")
-        super().__init__(
-            code=code,
-            message=f"Circuit open for module '{module_id}' — call rejected",
-            details={"module_id": module_id, "caller_id": caller_id},
-            **kwargs,
-        )
-
-    @property
-    def module_id(self) -> str:
-        """The module whose circuit is open."""
-        return self.details["module_id"]
-
-    @property
-    def caller_id(self) -> str | None:
-        """The caller whose (module_id, caller_id) circuit is open, if known."""
-        return self.details.get("caller_id")
-
-
-class CircuitOpenError(CircuitBreakerOpenError):
-    """Deprecated alias for :class:`CircuitBreakerOpenError` (sync A-001).
-
-    Kept as a subclass so existing ``except CircuitOpenError`` blocks continue
-    to work. New code SHOULD raise and catch :class:`CircuitBreakerOpenError`
-    directly. Will be removed in a future major release.
-
-    Note: instances of this legacy class still emit the canonical
-    ``CIRCUIT_BREAKER_OPEN`` error code on the wire — only the Python class
-    name is retained for backwards compatibility.
-    """
 
 
 class SchemaValidationError(ModuleError):
@@ -920,206 +726,6 @@ class FuncMissingReturnTypeError(ModuleError):
         )
 
 
-class BindingInvalidTargetError(ModuleError):
-    """Raised when a binding target string does not contain a ':' separator."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, *, target: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="BINDING_INVALID_TARGET",
-            message=f"Invalid binding target '{target}'. Expected format: 'module.path:callable_name'.",
-            details={"target": target},
-            **kwargs,
-        )
-
-
-class BindingModuleNotFoundError(ModuleError):
-    """Raised when a binding target module cannot be imported."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, *, module_path: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="BINDING_MODULE_NOT_FOUND",
-            message=f"Cannot import module '{module_path}'.",
-            details={"module_path": module_path},
-            **kwargs,
-        )
-
-
-class BindingCallableNotFoundError(ModuleError):
-    """Raised when a callable cannot be found in the target module."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, *, callable_name: str, module_path: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="BINDING_CALLABLE_NOT_FOUND",
-            message=f"Cannot find callable '{callable_name}' in module '{module_path}'.",
-            details={"callable_name": callable_name, "module_path": module_path},
-            **kwargs,
-        )
-
-
-class BindingNotCallableError(ModuleError):
-    """Raised when a resolved binding target is not callable."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, *, target: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="BINDING_NOT_CALLABLE",
-            message=f"Resolved target '{target}' is not callable.",
-            details={"target": target},
-            **kwargs,
-        )
-
-
-class BindingSchemaInferenceFailedError(ModuleError):
-    """Raised when auto-schema mode (explicit or implicit) cannot infer a schema from the target.
-
-    See protocol-spec §5.12.2 and §5.12.5.
-    """
-
-    _default_retryable: bool | None = False
-
-    def __init__(
-        self,
-        *,
-        target: str,
-        module_id: str | None = None,
-        file_path: str | None = None,
-        line: int | None = None,
-        remediation: str | None = None,
-        **kwargs: Any,
-    ) -> None:
-        loc = ""
-        if file_path is not None:
-            loc = f"{file_path}"
-            if line is not None:
-                loc += f":{line}"
-            loc += ": "
-        mod_part = f"binding '{module_id}' " if module_id else ""
-        rem = (
-            remediation
-            or "target function lacks complete type hints. Add type annotations to all parameters and the return type, or specify input_schema/output_schema explicitly."
-        )
-        super().__init__(
-            code="BINDING_SCHEMA_INFERENCE_FAILED",
-            message=(
-                f"{loc}{mod_part}auto schema inference failed for target '{target}'. {rem} See protocol-spec §5.12.5"
-            ),
-            details={
-                "target": target,
-                "module_id": module_id,
-                "file_path": file_path,
-                "line": line,
-            },
-            **kwargs,
-        )
-
-
-# Deprecated alias kept for backward compatibility in 0.19.x; canonical name is
-# BindingSchemaInferenceFailedError per protocol-spec §5.12.8.
-BindingSchemaMissingError = BindingSchemaInferenceFailedError
-
-
-class BindingSchemaModeConflictError(ModuleError):
-    """Raised when a binding entry specifies multiple schema modes simultaneously.
-
-    See protocol-spec §5.12.2.
-    """
-
-    _default_retryable: bool | None = False
-
-    def __init__(
-        self,
-        *,
-        module_id: str,
-        modes_listed: list[str],
-        file_path: str | None = None,
-        line: int | None = None,
-        **kwargs: Any,
-    ) -> None:
-        loc = ""
-        if file_path is not None:
-            loc = f"{file_path}"
-            if line is not None:
-                loc += f":{line}"
-            loc += ": "
-        modes_str = ", ".join(modes_listed)
-        super().__init__(
-            code="BINDING_SCHEMA_MODE_CONFLICT",
-            message=(
-                f"{loc}binding '{module_id}' specifies multiple schema modes ({modes_str}). "
-                "Choose one. See protocol-spec §5.12.2"
-            ),
-            details={
-                "module_id": module_id,
-                "modes_listed": modes_listed,
-                "file_path": file_path,
-                "line": line,
-            },
-            **kwargs,
-        )
-
-
-class BindingStrictSchemaIncompatibleError(ModuleError):
-    """Raised when auto_schema: strict is requested but inferred schema contains incompatible features.
-
-    See protocol-spec §5.12.5.
-    """
-
-    _default_retryable: bool | None = False
-
-    def __init__(
-        self,
-        *,
-        module_id: str,
-        features_listed: list[str],
-        file_path: str | None = None,
-        line: int | None = None,
-        **kwargs: Any,
-    ) -> None:
-        loc = ""
-        if file_path is not None:
-            loc = f"{file_path}"
-            if line is not None:
-                loc += f":{line}"
-            loc += ": "
-        features_str = ", ".join(features_listed)
-        super().__init__(
-            code="BINDING_STRICT_SCHEMA_INCOMPATIBLE",
-            message=(
-                f"{loc}binding '{module_id}' uses auto_schema: strict but inferred schema "
-                f"contains incompatible features: {features_str}. "
-                "See protocol-spec §5.12.5"
-            ),
-            details={
-                "module_id": module_id,
-                "features_listed": features_listed,
-                "file_path": file_path,
-                "line": line,
-            },
-            **kwargs,
-        )
-
-
-class BindingFileInvalidError(ModuleError):
-    """Raised when a binding file has parse errors, missing required fields, or is empty."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, *, file_path: str, reason: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="BINDING_FILE_INVALID",
-            message=f"Invalid binding file '{file_path}': {reason}",
-            details={"file_path": file_path, "reason": reason},
-            **kwargs,
-        )
-
-
 class CircularDependencyError(ModuleError):
     """Raised when circular dependencies are detected among modules."""
 
@@ -1235,98 +841,6 @@ class ModuleReloadConflictError(ModuleError):
         super().__init__(
             code="MODULE_RELOAD_CONFLICT",
             message=message or "'module_id' and 'path_filter' are mutually exclusive",
-            **kwargs,
-        )
-
-
-class SysModuleRegistrationError(ModuleError):
-    """Raised when a system module fails to register and fail_on_error=True."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, module_id: str, reason: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="SYS_MODULE_REGISTRATION_FAILED",
-            message=f"System module '{module_id}' failed to register: {reason}",
-            details={"module_id": module_id, "reason": reason},
-            **kwargs,
-        )
-
-
-class SysModulesDisabledError(ModuleError):
-    """Raised when an APCore client method requires sys_modules to be enabled.
-
-    Cross-language equivalent of Rust's ``ErrorCode::SysModulesDisabled``.
-    Replaces bare ``RuntimeError`` in ``APCore.on``/``off``/``disable``/``enable``
-    so callers can dispatch on ``error.code == "SYS_MODULES_DISABLED"`` instead
-    of catching the generic ``Exception`` base.
-    """
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, message: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="SYS_MODULES_DISABLED",
-            message=message,
-            **kwargs,
-        )
-
-
-class TaskLimitExceededError(ModuleError):
-    """Raised when ``AsyncTaskManager.submit`` is called at the task-slot limit.
-
-    Callers that caught the prior ``RuntimeError("Task limit reached ...")``
-    should either catch ``TaskLimitExceededError`` specifically or catch the
-    ``ModuleError`` base. The typed form makes the failure dispatchable via
-    ``error.code == ErrorCodes.TASK_LIMIT_EXCEEDED`` across language SDKs.
-    """
-
-    _default_retryable: bool | None = True
-
-    def __init__(self, max_tasks: int, **kwargs: Any) -> None:
-        super().__init__(
-            code="TASK_LIMIT_EXCEEDED",
-            message=f"Task limit reached ({max_tasks})",
-            details={"max_tasks": max_tasks},
-            **kwargs,
-        )
-
-
-class TaskStoreError(ModuleError):
-    """Raised when a ``TaskStore`` backend is unreachable or refuses an operation.
-
-    Spec v1.50.0, D-92. ``async-tasks.md`` declares
-    ``TaskStoreError(code=TASK_STORE_UNAVAILABLE)`` on eight surfaces — every
-    ``TaskStore`` method and every ``AsyncTaskManager`` method that touches the
-    store — and no SDK defined it, so no caller could ever catch it. A declared
-    error type that no implementation can raise is the "declared surface
-    reaches no mechanism" shape PROTOCOL_SPEC §9.1.3 forbids for configuration
-    keys, here applied to an error contract.
-
-    The bundled :class:`~apcore.async_task.InMemoryTaskStore` cannot fail and
-    therefore never raises this; that is exactly why the type is **exported**
-    rather than merely raised internally. The hosts who need it are the ones
-    writing the network-backed stores the contract was written for: they raise
-    it, and ``AsyncTaskManager`` propagates it (D-81) rather than mapping a
-    store outage onto "task not found" / an empty list / a ``cancel`` that
-    returns ``True`` for a save that never landed.
-    """
-
-    _default_retryable: bool | None = True
-
-    def __init__(self, operation: str = "", reason: str = "", **kwargs: Any) -> None:
-        detail = f"TaskStore operation '{operation}' failed" if operation else "TaskStore is unavailable"
-        if reason:
-            detail = f"{detail}: {reason}"
-        details: dict[str, Any] = {}
-        if operation:
-            details["operation"] = operation
-        if reason:
-            details["reason"] = reason
-        super().__init__(
-            code="TASK_STORE_UNAVAILABLE",
-            message=detail,
-            details=details or None,
             **kwargs,
         )
 
@@ -1489,17 +1003,7 @@ class ErrorCodes:
             handle_not_found()
     """
 
-    CONFIG_NOT_FOUND = "CONFIG_NOT_FOUND"
-    CONFIG_INVALID = "CONFIG_INVALID"
-    CONFIG_KEY_RESTRICTED = "CONFIG_KEY_RESTRICTED"
-    CONFIG_NAMESPACE_DUPLICATE = "CONFIG_NAMESPACE_DUPLICATE"
-    CONFIG_NAMESPACE_RESERVED = "CONFIG_NAMESPACE_RESERVED"
-    CONFIG_ENV_PREFIX_CONFLICT = "CONFIG_ENV_PREFIX_CONFLICT"
-    CONFIG_MOUNT_ERROR = "CONFIG_MOUNT_ERROR"
-    CONFIG_BIND_ERROR = "CONFIG_BIND_ERROR"
-    CONFIG_ENV_MAP_CONFLICT = "CONFIG_ENV_MAP_CONFLICT"
     ERROR_FORMATTER_DUPLICATE = "ERROR_FORMATTER_DUPLICATE"
-    ACL_RULE_ERROR = "ACL_RULE_ERROR"
     ACL_DENIED = "ACL_DENIED"
     MODULE_NOT_FOUND = "MODULE_NOT_FOUND"
     MODULE_DISABLED = "MODULE_DISABLED"
@@ -1529,19 +1033,9 @@ class ErrorCodes:
     DUPLICATE_MODULE_ID = "DUPLICATE_MODULE_ID"
     FUNC_MISSING_TYPE_HINT = "FUNC_MISSING_TYPE_HINT"
     FUNC_MISSING_RETURN_TYPE = "FUNC_MISSING_RETURN_TYPE"
-    BINDING_INVALID_TARGET = "BINDING_INVALID_TARGET"
-    BINDING_MODULE_NOT_FOUND = "BINDING_MODULE_NOT_FOUND"
-    BINDING_CALLABLE_NOT_FOUND = "BINDING_CALLABLE_NOT_FOUND"
-    BINDING_NOT_CALLABLE = "BINDING_NOT_CALLABLE"
-    BINDING_SCHEMA_MISSING = "BINDING_SCHEMA_MISSING"
-    BINDING_SCHEMA_INFERENCE_FAILED = "BINDING_SCHEMA_INFERENCE_FAILED"
-    BINDING_SCHEMA_MODE_CONFLICT = "BINDING_SCHEMA_MODE_CONFLICT"
-    BINDING_STRICT_SCHEMA_INCOMPATIBLE = "BINDING_STRICT_SCHEMA_INCOMPATIBLE"
-    BINDING_FILE_INVALID = "BINDING_FILE_INVALID"
     CIRCULAR_DEPENDENCY = "CIRCULAR_DEPENDENCY"
     MIDDLEWARE_CHAIN_ERROR = "MIDDLEWARE_CHAIN_ERROR"
     CIRCUIT_OPEN = "CIRCUIT_OPEN"  # Deprecated: use CIRCUIT_BREAKER_OPEN (sync A-001)
-    CIRCUIT_BREAKER_OPEN = "CIRCUIT_BREAKER_OPEN"
     APPROVAL_DENIED = "APPROVAL_DENIED"
     APPROVAL_TIMEOUT = "APPROVAL_TIMEOUT"
     APPROVAL_PENDING = "APPROVAL_PENDING"
@@ -1553,9 +1047,6 @@ class ErrorCodes:
     DEPENDENCY_NOT_FOUND = "DEPENDENCY_NOT_FOUND"
     DEPENDENCY_VERSION_MISMATCH = "DEPENDENCY_VERSION_MISMATCH"
     VERSION_CONSTRAINT_INVALID = "VERSION_CONSTRAINT_INVALID"
-    TASK_LIMIT_EXCEEDED = "TASK_LIMIT_EXCEEDED"
-    TASK_STORE_UNAVAILABLE = "TASK_STORE_UNAVAILABLE"
-    REAPER_ALREADY_RUNNING = "REAPER_ALREADY_RUNNING"
     PIPELINE_STEP_ERROR = "PIPELINE_STEP_ERROR"
     PIPELINE_STEP_NOT_FOUND = "PIPELINE_STEP_NOT_FOUND"
     # The pipeline/step/strategy codes below are raised from `apcore.pipeline`,
@@ -1579,8 +1070,6 @@ class ErrorCodes:
     INVALID_SEGMENT = "INVALID_SEGMENT"
     ID_TOO_LONG = "ID_TOO_LONG"
     MODULE_RELOAD_CONFLICT = "MODULE_RELOAD_CONFLICT"
-    SYS_MODULE_REGISTRATION_FAILED = "SYS_MODULE_REGISTRATION_FAILED"
-    SYS_MODULES_DISABLED = "SYS_MODULES_DISABLED"
     STREAMING_INTERFACE_MISMATCH = "STREAMING_INTERFACE_MISMATCH"
     CONTEXT_BINDING_ERROR = "CONTEXT_BINDING_ERROR"
     # W3C Trace Context (decision D-51): a `parent_id` override passed to

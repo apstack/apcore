@@ -5,7 +5,7 @@
  * Timeout uses Promise.race instead of threading.
  */
 
-import type { AclProvider, VisibilityDecision } from './acl.js';
+import type { AclProvider, VisibilityDecision } from './acl-provider.js';
 import {
   createRedactionReferenceContext,
   resolveRedactionReference,
@@ -64,22 +64,18 @@ import {
   isBudgetControlError, releaseBudgetReservation,
 } from './call-budget.js';
 import { finishCall, trackExecution } from './execution-lifetime.js';
-import { buildStrategyFromConfigSync, ConfigurationError } from './pipeline-config.js';
-// Import directly from emitter.js (browser-safe) — NOT events/index.js, which
-// re-exports subscribers.ts (Node-only: node:fs, process) and would drag
-// Node-only code into the browser dependency graph.
+import { DEFAULT_STREAM_MERGE_DEPTH, ExecutorSettings } from './executor-settings.js';
 import { createObservationEvent, type Observer, ObserverRegistry } from './observer.js';
-import { type EventEmitter, createEvent } from './events/emitter.js';
 import { Context } from './context.js';
 import { hasScopeCeiling } from './identity.js';
-import { assertScopeGate, assertScopedInvocation, beginScopedInvocation, isScopedAdmissionError, isStockScopeAcl } from './scoped-invocation.js';
+import { isScopedAdmissionError, rejectLegacyScopedIdentity } from './scoped-invocation.js';
 import {
   assertDeclarationDispatch, assertDeclarationInvocation, beginDeclarationInvocation, isDeclarationAdmissionError,
   type BoundDeclaration,
 } from './declaration-invocation.js';
 import { governanceUnion } from './schema/annotations.js';
 import { sourceSchemaFor } from './schema/loader-pure.js';
-import { RedactionConfig, type ConfigLookup } from './observability/context-logger.js';
+import { RedactionConfig, type RedactionRules } from './utils/redaction-rules.js';
 import {
   ContextBindingError,
   ErrorCodes,
@@ -115,6 +111,7 @@ import type {
 import {
   ExecutionStrategy,
   PipelineAbortError,
+  ConfigurationError,
   PipelineEngine,
   PipelineStepError,
   StrategyNotFoundError,
@@ -125,14 +122,12 @@ import type { Registry } from './registry/registry.js';
 import type { ModuleDescriptor } from './registry/types.js';
 import { matchesVersionHint } from './registry/version.js';
 import { createStreamExecution, StreamCompletionTracker, type StreamExecution } from './stream-completion.js';
-import { DEFAULT_TOGGLE_STATE, type ToggleState } from './sys-modules/toggle.js';
 import { propagateError } from './utils/error-propagation.js';
 import { normalizeModuleObject } from './utils/module-output.js';
 
 export const REDACTED_VALUE: string = '***REDACTED***';
 
 /** Steps whose removal withdraws a protection (PROTOCOL_SPEC §5.16 req 7). */
-const SECURITY_STEPS = ['acl_check', 'approval_gate'] as const;
 
 function matchesDiscoveryVersion(version: string, hint: string | null): boolean {
   if (hint === null || hint === '') return true;
@@ -147,7 +142,6 @@ function matchesDiscoveryVersion(version: string, hint: string | null): boolean 
   }
 }
 
-/** The `pipeline:` block of a loaded configuration, or `null`. */
 /**
  * A per-callback identity for the `useBefore` / `useAfter` wrappers.
  *
@@ -169,44 +163,6 @@ function callbackIdentity(kind: 'before' | 'after', callback: object): string {
   return `apcore.${kind}.${id}`;
 }
 
-function pipelineSectionOf(config: ConfigLookup | null): Record<string, unknown> | null {
-  if (config === null) return null;
-  const section = config.get('pipeline');
-  if (section === null || typeof section !== 'object' || Array.isArray(section)) return null;
-  return Object.keys(section).length > 0 ? (section as Record<string, unknown>) : null;
-}
-
-/**
- * §5.16 requirement 7 — removing `acl_check` or `approval_gate` warns.
- *
- * The reason is the TRANSITION, not the steady state. Requirement 6 makes a
- * previously ignored section take effect, so a configuration that has been
- * carrying `remove: [acl_check]` while ACL was enforced anyway starts having
- * ACL genuinely removed. That is the operator getting what they asked for, and
- * equally the one direction in which honouring configuration can withdraw a
- * protection that was in place a moment earlier.
- *
- * A notice, never a refusal: the configuration is valid and was written
- * deliberately, and rejecting it would break projects whose `pipeline:` block
- * is harmless.
- */
-function warnRemovedSecuritySteps(section: Record<string, unknown>): void {
-  const remove = Array.isArray(section['remove']) ? (section['remove'] as unknown[]) : [];
-  const removed = remove.filter((n): n is string =>
-    (SECURITY_STEPS as readonly string[]).includes(n as string),
-  );
-  if (removed.length === 0) return;
-  const consequence = removed.includes('acl_check')
-    ? 'Inter-module calls are no longer access-checked'
-    : 'Calls requiring approval are no longer gated';
-  console.warn(
-    `[apcore] pipeline.remove takes ${removed.map((n) => `'${n}'`).join(' and ')} out of the ` +
-      'execution pipeline. Until spec v1.43.0 a `pipeline:` section was accepted and then ' +
-      'ignored, so this removal may not have been in effect before this release even though ' +
-      `it was configured. ${consequence}. See PROTOCOL_SPEC 5.16 requirement 7.`,
-  );
-}
-
 /**
  * @deprecated Nothing reads or writes this key any more. Spec v1.50.0 D-100
  * makes the first-class `Context.globalDeadline` field the storage for the
@@ -220,7 +176,6 @@ function warnRemovedSecuritySteps(section: Record<string, unknown>): void {
 export const CTX_GLOBAL_DEADLINE = '_apcore.executor.global_deadline';
 
 /** Well-known context.data keys used internally by the runtime. */
-export const CTX_TRACING_SPANS = '_apcore.mw.tracing.spans';
 
 /**
  * Redact for the executor's input/output capture point.
@@ -241,7 +196,7 @@ export const CTX_TRACING_SPANS = '_apcore.mw.tracing.spans';
 export function redactSensitive(
   data: Record<string, unknown>,
   schemaDict: Record<string, unknown>,
-  rules?: RedactionConfig | null,
+  rules?: Pick<RedactionRules, 'redact'> | null,
 ): Record<string, unknown> {
   const redacted = (captureRedactableValue(data, new Set()) ?? {}) as Record<string, unknown>;
   const sourceSchema = sourceSchemaFor(schemaDict);
@@ -452,33 +407,6 @@ function redactSecretPrefixInList(items: unknown[]): void {
   }
 }
 
-const MAX_MERGE_DEPTH = 32;
-
-/**
- * Resolve `stream.max_merge_depth` (PROTOCOL_SPEC §5; canonical default 32).
- *
- * §5 calls 32 the *canonical default*, which implies an override — and until
- * now there was none: the key was declared, schema-documented and read by no
- * code path (apcore#118), so the constant WAS the contract.
- *
- * A non-positive or non-integer value falls back to the canonical default
- * rather than disabling the cap. The cap exists to prevent stack exhaustion
- * from adversarial chunk shapes, so a misconfiguration must not remove it.
- */
-export function resolveMergeDepth(config: ConfigLookup | null | undefined): number {
-  if (config == null) return MAX_MERGE_DEPTH;
-  let value: unknown;
-  try {
-    value = config.get('stream.max_merge_depth');
-  } catch {
-    return MAX_MERGE_DEPTH;
-  }
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
-    return MAX_MERGE_DEPTH;
-  }
-  return value;
-}
-
 function isMergeRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object') return false;
   const proto = Object.getPrototypeOf(value);
@@ -503,7 +431,7 @@ export function deepMergeChunk(
   base: Record<string, unknown>,
   overlay: Record<string, unknown>,
   depth = 0,
-  maxDepth: number = MAX_MERGE_DEPTH,
+  maxDepth: number = DEFAULT_STREAM_MERGE_DEPTH,
 ): void {
   for (const [key, value] of Object.entries(overlay)) {
     if (
@@ -602,16 +530,15 @@ export class Executor {
   private _registry: Registry;
   private _middlewareManager: MiddlewareManager;
   private _aclProvider: AclProvider | null;
-  private _config: ConfigLookup | null;
+  private readonly _settings: ExecutorSettings;
+  private readonly _settingsProvider?: () => ExecutorSettings;
   private _approvalHandler: ApprovalHandler | null;
   private _policy: ExecutionPolicy | null;
   private _policyEvaluator: PolicyEvaluator | null = null;
   private _capabilitySearchProvider: CapabilitySearchProvider | null = null;
   private readonly _capabilityCursors = new CapabilityCursorStore();
-  private _toggleState: ToggleState | null;
-  private _eventEmitter: EventEmitter | null;
   private readonly _coreObservers = new ObserverRegistry();
-  private _eventEmitterConfigured: boolean;
+  private readonly _observe: Observer = (event) => this._coreObservers.notify(event);
   private _strategy: ExecutionStrategy;
   private _pipelineEngine: PipelineEngine;
   private readonly _governed: boolean;
@@ -625,15 +552,16 @@ export class Executor {
     strategy?: ExecutionStrategy | string | null;
     middlewares?: Middleware[] | null;
     acl?: AclProvider | null;
-    config?: ConfigLookup | null;
+    settings?: Partial<ExecutorSettings> | null;
+    settingsProvider?: () => ExecutorSettings;
     approvalHandler?: ApprovalHandler | null;
     policy?: ExecutionPolicy | null;
     policyEvaluator?: PolicyEvaluator | null;
     capabilitySearchProvider?: CapabilitySearchProvider | null;
-    toggleState?: ToggleState | null;
-    eventEmitter?: EventEmitter | null;
     // 0.35 Governed Assembly Mode options
     governed?: boolean;
+    maxCallDepth?: number;
+    maxModuleRepeat?: number;
     authorizer?: Authorizer | null;
     auditSink?: AuditSink | null;
     auditFailurePolicy?: AuditFailurePolicy;
@@ -644,18 +572,19 @@ export class Executor {
     this._registry = options.registry;
     this._middlewareManager = new MiddlewareManager();
     this._aclProvider = options.acl ?? null;
-    this._config = options.config ?? null;
     this._approvalHandler = options.approvalHandler ?? null;
     this._policy = options.policy ?? null;
     this._governed = options.governed ?? false;
-    this._toggleState =
-      options.toggleState !== undefined
-        ? options.toggleState
-        : this._governed && options.config == null
-          ? null
-          : DEFAULT_TOGGLE_STATE;
-    this._eventEmitter = options.eventEmitter ?? null;
-    this._eventEmitterConfigured = this._eventEmitter !== null;
+    if (options.settingsProvider !== undefined
+      && (!this._governed || options.settings != null || options.maxCallDepth !== undefined || options.maxModuleRepeat !== undefined)) {
+      throw new InvalidInputError('A settings provider requires governed execution and takes the place of static settings');
+    }
+    this._settingsProvider = options.settingsProvider;
+    this._settings = new ExecutorSettings({
+      ...options.settings,
+      maxCallDepth: options.maxCallDepth ?? options.settings?.maxCallDepth,
+      maxModuleRepeat: options.maxModuleRepeat ?? options.settings?.maxModuleRepeat,
+    });
     this._governedConfig = this._governed
       ? {
           authorizer: options.authorizer ?? null,
@@ -678,37 +607,9 @@ export class Executor {
     // Resolve strategy option (default to standard)
     const strategyOpt = options.strategy;
     if (strategyOpt === undefined || strategyOpt === null) {
-      if (this._governed && this._config === null) {
-        // Pure-memory governed assembly skips legacy pipeline/ToggleState singletons.
-        this._strategy = new ExecutionStrategy('governed', []);
-      } else {
-        // PROTOCOL_SPEC §5.16 requirement 6: a configured `pipeline:` section MUST
-        // be applied. `buildStrategyFromConfig` has always existed and takes the
-        // section as an object, but nothing extracted that object from a loaded
-        // Config — so `pipeline: remove: [acl_check]` in apcore.yaml left all
-        // eleven steps in place and a declared custom step silently never ran
-        // (apcore#118, decision D-72).
-        //
-        // Only when the caller supplied no explicit strategy: an explicit one is
-        // an API argument and wins over configuration, per D-73.
-        const pipelineSection = pipelineSectionOf(options.config ?? null);
-        if (pipelineSection !== null) {
-          warnRemovedSecuritySteps(pipelineSection);
-          const { strategy, deferred } = buildStrategyFromConfigSync(
-            pipelineSection,
-            this._buildStrategyDeps(),
-          );
-          if (deferred.length > 0) {
-            throw new ConfigurationError(
-              `The Executor cannot load asynchronous pipeline handlers during construction: ${deferred.join(', ')}. ` +
-                'Use await buildStrategyFromConfig() and pass the completed strategy as options.strategy.',
-            );
-          }
-          this._strategy = strategy;
-        } else {
-          this._strategy = buildStandardStrategy(this._buildStrategyDeps());
-        }
-      }
+      this._strategy = this._governed
+        ? new ExecutionStrategy('governed', [])
+        : buildStandardStrategy(this._buildStrategyDeps());
     } else if (typeof strategyOpt === 'string') {
       // Resolve by name from the global registry
       const resolved = Executor._strategyRegistry.get(strategyOpt);
@@ -737,7 +638,7 @@ export class Executor {
     }
 
     // PROTOCOL_SPEC 6.6.5.5 (D-129): however the strategy arrived — default,
-    // preset name, `pipeline:` section, a registered name or a pre-built
+    // preset name, a registered name or a pre-built
     // instance — the executor's providers MUST end up in its built-in gates.
     // The instance and registered-name branches above never passed them, so a
     // deny-all ACL given here let every call through while governanceState()
@@ -769,13 +670,13 @@ export class Executor {
     return strategy.mapSteps((step) => {
       if (step instanceof BuiltinACLCheck) {
         const gate = step.copy();
-        if (this._eventEmitterConfigured) gate.setEventEmitter(this._eventEmitter);
+        gate.setObserver(this._observe);
         if (this._aclProvider !== null) gate.setAcl(this._aclProvider);
         return gate;
       }
       if (step instanceof BuiltinApprovalGate) {
         const gate = step.copy();
-        if (this._eventEmitterConfigured) gate.setEventEmitter(this._eventEmitter);
+        gate.setObserver(this._observe);
         if (this._approvalHandler !== null) gate.setApprovalHandler(this._approvalHandler);
         if (this._policy !== null) gate.setPolicy(this._policy);
         return gate;
@@ -787,14 +688,12 @@ export class Executor {
   /** Build the dependency bag for strategy factories. */
   private _buildStrategyDeps(): StandardStrategyDeps {
     return {
-      config: this._config,
+      settings: this._settings,
       registry: this._registry,
       acl: this._aclProvider,
       approvalHandler: this._approvalHandler,
       middlewareManager: this._middlewareManager,
-      toggleState: this._toggleState ?? DEFAULT_TOGGLE_STATE,
       policy: this._policy,
-      eventEmitter: this._eventEmitter,
     };
   }
 
@@ -864,12 +763,6 @@ export class Executor {
   /** Get the current execution strategy. */
   get currentStrategy(): ExecutionStrategy {
     return this._strategy;
-  }
-
-  /** @internal State used by the current strategy's built-in module lookup. */
-  get toggleState(): ToggleState {
-    const lookup = this._strategy.steps.find((step) => step instanceof BuiltinModuleLookup);
-    return lookup?.toggleState ?? this._toggleState ?? DEFAULT_TOGGLE_STATE;
   }
 
   private _moduleGovernanceAnnotations(moduleId: string): ModuleAnnotations | null {
@@ -978,14 +871,14 @@ export class Executor {
         !stepMatchesModule(createContext, moduleId) || contextIndex >= lookupIndex) return null;
     if (!(lookup instanceof BuiltinModuleLookup) || Object.getPrototypeOf(lookup) !== BuiltinModuleLookup.prototype ||
         lookup.execute !== BuiltinModuleLookup.prototype.execute || !stepMatchesModule(lookup, moduleId) ||
-        !lookup.usesRegistry(this._registry) || lookup.toggleState.isDisabled(moduleId)) return null;
+        !lookup.usesRegistry(this._registry)) return null;
     const generation = this._registry.publicGeneration(moduleId);
-    if (generation === null) return null;
+    if (generation === null || !this._registry.isEnabled(moduleId)) return null;
     const gates = steps.filter(step => (step.name === 'acl_check' || step instanceof BuiltinACLCheck) &&
       stepMatchesModule(step, moduleId));
     if (gates.length === 0 || steps.indexOf(gates[0]) <= lookupIndex) return null;
     const target = parent.child(moduleId);
-    if (hasScopeCeiling(target.identity) && !this._hasScopeGate(this._strategy, moduleId)) return null;
+    if (hasScopeCeiling(target.identity)) return null;
     let approvalRequired = false;
     let approvalConditional = false;
     for (const gate of gates) {
@@ -996,7 +889,7 @@ export class Executor {
       approvalRequired ||= result.approvalRequired;
       approvalConditional ||= result.approvalConditional;
     }
-    return this._registry.publicGeneration(moduleId) === generation
+    return this._registry.publicGeneration(moduleId) === generation && this._registry.isEnabled(moduleId)
       ? { generation, approvalRequired, approvalConditional } : null;
   }
 
@@ -1218,11 +1111,11 @@ export class Executor {
     registry: Registry,
     middlewares?: Middleware[] | null,
     acl?: AclProvider | null,
-    config?: ConfigLookup | null,
+    settings?: Partial<ExecutorSettings> | null,
     approvalHandler?: ApprovalHandler | null,
     policy?: ExecutionPolicy | null,
   ): Executor {
-    return new Executor({ registry, middlewares, acl, config, approvalHandler, policy });
+    return new Executor({ registry, middlewares, acl, settings, approvalHandler, policy });
   }
 
   get registry(): Registry {
@@ -1269,23 +1162,13 @@ export class Executor {
     }
   }
 
-  /** Set the emitter for governance and post-stream validation events. */
+  /** Register a Core observer. */
   addObserver(observer: Observer): void {
     this._coreObservers.add(observer);
   }
 
   removeObserver(observer: Observer): boolean {
     return this._coreObservers.remove(observer);
-  }
-
-  setEventEmitter(emitter: EventEmitter | null): void {
-    this._eventEmitter = emitter;
-    this._eventEmitterConfigured = true;
-    for (const step of this._strategy.steps) {
-      if (step instanceof BuiltinACLCheck || step instanceof BuiltinApprovalGate) {
-        step.setEventEmitter(emitter);
-      }
-    }
   }
 
   /**
@@ -1309,7 +1192,7 @@ export class Executor {
   setPolicyEvaluator(evaluator: PolicyEvaluator | null): void {
     if (evaluator !== null) {
       if (typeof evaluator.evaluate !== 'function') throw new TypeError('A policy evaluator must provide an evaluate method');
-      withPostValidationPolicy(this._strategy, evaluator, this._eventEmitter);
+      withPostValidationPolicy(this._strategy, evaluator, this._observe);
     }
     this._policyEvaluator = evaluator;
   }
@@ -1325,28 +1208,7 @@ export class Executor {
 
   private _strategyForInvocation(strategy = this._strategy): ExecutionStrategy {
     if (strategy !== this._strategy) strategy = this._bindProviders(strategy);
-    return this._policyEvaluator === null ? strategy : withPostValidationPolicy(strategy, this._policyEvaluator, this._eventEmitter);
-  }
-
-  private _hasScopeGate(strategy: ExecutionStrategy, moduleId: string): boolean {
-    const steps = strategy.steps.filter(step => stepMatchesModule(step, moduleId));
-    const create = steps.findIndex(step => step.name === 'context_creation');
-    const lookup = steps.findIndex(step => step.name === 'module_lookup');
-    const dispatch = steps.findIndex(step => step.name === 'execute');
-    const check = steps.findIndex(step => step.name === 'acl_check');
-    const gate = steps[check];
-    const execute = steps[dispatch];
-    return create >= 0 && create < lookup && lookup < check && check < dispatch &&
-      Object.getPrototypeOf(steps[create]) === BuiltinContextCreation.prototype &&
-      steps[create].execute === BuiltinContextCreation.prototype.execute &&
-      Object.getPrototypeOf(steps[lookup]) === BuiltinModuleLookup.prototype &&
-      steps[lookup].execute === BuiltinModuleLookup.prototype.execute &&
-      gate.ignoreErrors !== true && gate instanceof BuiltinACLCheck &&
-      Object.getPrototypeOf(gate) === BuiltinACLCheck.prototype &&
-      gate.execute === BuiltinACLCheck.prototype.execute && gate.pure &&
-      isStockScopeAcl(gate.acl) && execute instanceof BuiltinExecute &&
-      Object.getPrototypeOf(execute) === BuiltinExecute.prototype &&
-      execute.execute === BuiltinExecute.prototype.execute;
+    return this._policyEvaluator === null ? strategy : withPostValidationPolicy(strategy, this._policyEvaluator, this._observe);
   }
 
   private _assertBudgetStrategy(context: Context, strategy: ExecutionStrategy, moduleId: string): void {
@@ -1448,9 +1310,27 @@ export class Executor {
     return this._governed && this._governedConfig !== null;
   }
 
+  /** Bind a governed approval provider once during host assembly. */
+  bindGovernedApprovalHandler(handler: GovernedApprovalHandler): void {
+    const config = this._governedConfig;
+    if (config === null || typeof handler?.requestApproval !== 'function' ||
+        typeof handler.verifyApproval !== 'function' || typeof handler.consumeApproval !== 'function') {
+      throw new InvalidInputError('A governed executor and a governed approval handler are required');
+    }
+    if (config.approvalHandler !== null) {
+      throw new InvalidInputError('The supplied Core executor already has an approval handler');
+    }
+    config.approvalHandler = handler;
+  }
+
   /** @internal Access the governed assembly configuration (including last diagnostic). */
   get governedConfig(): GovernedConfig | null {
     return this._governedConfig;
+  }
+
+  private _settingsForInvocation(): ExecutorSettings {
+    const settings = this._settingsProvider?.();
+    return settings === undefined ? this._settings : new ExecutorSettings(settings);
   }
 
   private async _callWithTrace(
@@ -1475,18 +1355,20 @@ export class Executor {
     if (this._governed && this._governedConfig !== null) {
       let ctx = context ?? Context.create();
       ctx = bindExecutorToCtx(ctx, this);
-      const redactionRules = this._config !== null ? RedactionConfig.fromConfig(this._config) : null;
+      const settings = this._settingsForInvocation();
       let output: Record<string, unknown>;
       try {
         output = await runGovernedCall({
           registry: this._registry,
           config: this._governedConfig,
           middlewareManager: this._middlewareManager,
-          redactFn: (data, schema) => redactSensitive(data, schema ?? {}, redactionRules),
+          redactFn: (data, schema) => redactSensitive(data, schema ?? {}, settings.auditRedaction),
           moduleId,
           inputs,
           context: ctx,
           versionHint,
+          declaration,
+          ...settings,
         });
       } catch (err) {
         this._coreObservers.notify(
@@ -1523,7 +1405,7 @@ export class Executor {
     // is enforced regardless of how the caller built the Context.
     let ctx = context ?? Context.create();
     ctx = bindExecutorToCtx(ctx, this);
-    if (hasScopeCeiling(ctx.identity)) assertScopeGate(ctx, moduleId, this._hasScopeGate(strategy, moduleId));
+    rejectLegacyScopedIdentity(ctx, moduleId);
     this._assertBudgetStrategy(ctx, strategy, moduleId);
     const pipeCtx: PipelineContext = {
       moduleId,
@@ -1548,14 +1430,12 @@ export class Executor {
         try {
           beginBudgetAttempt(pipeCtx);
           beginDeclarationInvocation(pipeCtx, declaration);
-          beginScopedInvocation(pipeCtx);
           if (protectedCall) {
             beginPolicyInvocation(pipeCtx);
             pipeCtx.inputs = policyIngressInputs(pipeCtx.inputs, moduleId);
           }
           prepareApprovalInputs(pipeCtx);
           const [output, trace] = await this._pipelineEngine.run(strategy, pipeCtx);
-          assertScopedInvocation(pipeCtx, true);
           assertDeclarationDispatch(pipeCtx);
           assertBudgetDispatch(pipeCtx);
           if (protectedCall && !policyInvocationOf(pipeCtx)?.dispatched) throw new PolicyEvaluationError(moduleId);
@@ -1607,7 +1487,7 @@ export class Executor {
             throw underlying;
           }
           const wrapped = propagateError(underlying, moduleId, ctxObj);
-          if (isScopedAdmissionError(pipeCtx, underlying) || isDeclarationAdmissionError(pipeCtx, underlying) ||
+          if (isScopedAdmissionError(underlying) || isDeclarationAdmissionError(pipeCtx, underlying) ||
             isBudgetControlError(underlying)) {
             this._coreObservers.notify(
               createObservationEvent('executor.call_failed', moduleId, {
@@ -1764,7 +1644,10 @@ export class Executor {
     const parent = context ?? Context.create();
     const token = new CancelToken(parent.cancelToken);
     const strategy = this._strategyForInvocation();
-    const tracker = new StreamCompletionTracker(strategy.steps.map((step) => step.name));
+    const configuredSteps = this._governed
+      ? ['output_validation', 'middleware_after']
+      : strategy.steps.map((step) => step.name);
+    const tracker = new StreamCompletionTracker(configuredSteps);
     const chunks = this._stream(moduleId, inputs, parent._withCancellationScope(token), versionHint, tracker, strategy);
     return createStreamExecution(chunks, token, moduleId, tracker, parent.globalDeadline, this._governed);
   }
@@ -1791,28 +1674,20 @@ export class Executor {
     if (this._governed && this._governedConfig !== null) {
       let ctx = context ?? Context.create();
       ctx = bindExecutorToCtx(ctx, this);
-      const accumulated: Record<string, unknown> = {};
-      const mergeDepthCap = resolveMergeDepth(this._config);
-      const redactionRules = this._config !== null ? RedactionConfig.fromConfig(this._config) : null;
-      for await (const chunk of runGovernedStream({
+      const settings = this._settingsForInvocation();
+      yield* runGovernedStream({
         registry: this._registry,
         config: this._governedConfig,
         middlewareManager: this._middlewareManager,
-        redactFn: (data, schema) => redactSensitive(data, schema ?? {}, redactionRules),
+        redactFn: (data, schema) => redactSensitive(data, schema ?? {}, settings.auditRedaction),
         moduleId,
         inputs,
         context: ctx,
         versionHint,
-        auditObserver: tracker ? (meta) => tracker.recordAuditMetadata(meta) : undefined,
-      })) {
-        if (chunk && typeof chunk === 'object') {
-          deepMergeChunk(accumulated, chunk, 0, mergeDepthCap);
-        }
-        yield chunk;
-      }
-      if (tracker && tracker.output === null) {
-        tracker.output = copyChunkValue(accumulated) as Record<string, unknown>;
-      }
+        ...settings,
+        mergeDepthCap: settings.maxStreamMergeDepth,
+        observation: tracker,
+      });
       return;
     }
     const protectedCall = strategy !== this._strategy && strategy.findStepIndex('post_validation_policy') !== undefined;
@@ -1820,7 +1695,7 @@ export class Executor {
     // Issue #66: auto-bind executor (see call() for rationale).
     let ctx = context ?? Context.create();
     ctx = bindExecutorToCtx(ctx, this);
-    if (hasScopeCeiling(ctx.identity)) assertScopeGate(ctx, moduleId, this._hasScopeGate(strategy, moduleId));
+    rejectLegacyScopedIdentity(ctx, moduleId);
     this._assertBudgetStrategy(ctx, strategy, moduleId);
     const pipeCtx: PipelineContext = {
       moduleId,
@@ -1862,14 +1737,12 @@ export class Executor {
       // Run through producer creation, or finish the unary fallback.
       try {
         beginBudgetAttempt(pipeCtx);
-        beginScopedInvocation(pipeCtx);
         if (protectedCall) {
           beginPolicyInvocation(pipeCtx);
           pipeCtx.inputs = policyIngressInputs(pipeCtx.inputs, moduleId);
         }
         prepareApprovalInputs(pipeCtx);
         await pipeline.next();
-        assertScopedInvocation(pipeCtx, true);
         assertBudgetDispatch(pipeCtx, true);
         const invocation = policyInvocationOf(pipeCtx);
         if (protectedCall && !invocation?.dispatched && !invocation?.producer) throw new PolicyEvaluationError(moduleId);
@@ -1887,7 +1760,7 @@ export class Executor {
           unwrapped instanceof MiddlewareChainError ? unwrapped.original : (unwrapped as Error);
         if (underlying instanceof ExecutionCancelledError) throw underlying;
         const wrapped = propagateError(underlying, moduleId, ctxObj);
-        if (isScopedAdmissionError(pipeCtx, underlying) || isBudgetControlError(underlying)) throw wrapped;
+        if (isScopedAdmissionError(underlying) || isBudgetControlError(underlying)) throw wrapped;
         if (protectedCall && !policyInvocationOf(pipeCtx)?.dispatched) throw wrapped;
         if (pipeCtx.executedMiddlewares && pipeCtx.executedMiddlewares.length > 0) {
           const recovery = await this._middlewareManager.executeOnError(
@@ -1924,12 +1797,7 @@ export class Executor {
 
       // Phase 2: Iterate stream, accumulate chunks
       const accumulated: Record<string, unknown> = {};
-      // PROTOCOL_SPEC §5: resolved ONCE per stream, not per chunk. A
-      // configuration mutated mid-stream — `system.control.update_config` can do
-      // exactly that — must not change the cap of a stream already in flight.
-      // This used to be called inside the chunk loop, which contradicted the
-      // guarantee its own commit message stated.
-      const mergeDepthCap = resolveMergeDepth(this._config);
+      const mergeDepthCap = this._settings.maxStreamMergeDepth;
       let chunkIndex = 0;
       try {
         for await (const chunk of streamWithinDeadline(
@@ -1965,7 +1833,7 @@ export class Executor {
         if (exc instanceof ExecutionCancelledError) throw exc;
         const ctxObj = pipeCtx.context;
         const wrapped = propagateError(exc as Error, moduleId, ctxObj);
-        if (isScopedAdmissionError(pipeCtx, exc) || isBudgetControlError(exc)) throw wrapped;
+        if (isScopedAdmissionError(exc) || isBudgetControlError(exc)) throw wrapped;
         if (protectedCall && !policyInvocationOf(pipeCtx)?.dispatched) throw wrapped;
         if (exc instanceof ModuleTimeoutError && ctxObj.signal.aborted) throw wrapped;
         if (pipeCtx.executedMiddlewares && pipeCtx.executedMiddlewares.length > 0) {
@@ -2024,19 +1892,15 @@ export class Executor {
             (failed.name === 'output_validation' || failed.name === 'middleware_after');
           if (!reportedStep) tracker.terminalErrorCode = wrapped.code;
         }
-        // A-D-006: when an EventEmitter is wired, emit the post-validation-failed
-        // event so observers/trace exporters surface the failure (mirrors
-        // apcore-python executor.py:1096).
-        if (this._eventEmitter !== null) {
-          const cause = unwrappedPost instanceof Error ? unwrappedPost : (wrapped as Error);
-          this._eventEmitter.emit(
-            createEvent('apcore.stream.post_validation_failed', moduleId, 'error', {
-              error_type: cause.constructor?.name ?? 'Error',
-              message: cause.message,
-              trace_id: ctxObj?.traceId ?? null,
-            }),
-          );
-        }
+        const cause = unwrappedPost instanceof Error ? unwrappedPost : wrapped;
+        const payload = {
+          error_type: cause.constructor.name,
+          message: cause.message,
+          trace_id: ctxObj.traceId ?? null,
+        };
+        this._coreObservers.notify(
+          createObservationEvent('executor.stream_post_validation_failed', moduleId, { ...payload }),
+        );
         // Sync finding A-D-011: phase-3 errors must NOT invoke middleware
         // `on_error` once chunks have already been yielded. The middleware
         // recovery contract is "produce a recovery output before any output is
@@ -2123,13 +1987,16 @@ export class Executor {
         }
         throw e;
       }
+      const settings = this._settingsForInvocation();
       return runGovernedPreflight({
         registry: this._registry,
         config: this._governedConfig,
-        redactFn: (data, schema) => redactSensitive(data, schema ?? {}),
+        redactFn: (data, schema) => redactSensitive(data, schema ?? {}, settings.auditRedaction),
         moduleId,
         inputs,
         context: validateCtx,
+        declaration,
+        ...settings,
       });
     }
 
@@ -2181,16 +2048,12 @@ export class Executor {
     };
     if (protectedCall) beginPolicyInvocation(pipeCtx);
     beginDeclarationInvocation(pipeCtx, declaration);
-    beginScopedInvocation(pipeCtx);
 
     try {
       let trace: PipelineTrace | null = null;
       try {
-        if (hasScopeCeiling(validateCtx.identity)) {
-          assertScopeGate(validateCtx, moduleId, this._hasScopeGate(strategy, moduleId));
-        }
+        rejectLegacyScopedIdentity(validateCtx, moduleId);
         const [, t] = await this._pipelineEngine.run(strategy, pipeCtx);
-        if (!t.steps.some(step => step.error !== undefined)) assertScopedInvocation(pipeCtx, true);
         trace = t;
       } catch (e) {
         // Step raised a domain error (ModuleNotFoundError, ACLDeniedError, etc.)

@@ -2,7 +2,7 @@
  *  Execution pipeline types for configurable step-based module invocation.
  */
 
-import type { GovernanceProjection } from './acl-handlers.js';
+import type { GovernanceProjection } from './acl-provider.js';
 import type { Context } from './context.js';
 import { isDeclarationAdmissionError } from './declaration-invocation.js';
 import { isBudgetControlError } from './call-budget.js';
@@ -363,9 +363,7 @@ export interface GovernanceState {
  * it is public API, and matches apcore-python's `ConfigurationError`
  * (src/apcore/pipeline.py) and apcore-rust's `PipelineError::Configuration`.
  *
- * Defined here rather than in `pipeline-config.ts` (which re-exports it) so
- * that {@link ExecutionStrategy} can raise it for a weakened gate without an
- * import cycle through the built-in steps.
+ * {@link ExecutionStrategy} also raises it for a weakened programmatic gate.
  */
 export class ConfigurationError extends ModuleError {
   static override readonly DEFAULT_RETRYABLE: boolean | null = false;
@@ -1265,7 +1263,7 @@ export class PipelineEngine {
 
         // 3 b onStepError hooks: reverse registration order (onion model),
         //     first non-null recovery wins and short-circuits the rest (§2.2).
-        const isGovernanceGate = governanceGateOf(step) !== null || isScopedAdmissionError(ctx, cause) ||
+        const isGovernanceGate = governanceGateOf(step) !== null || isScopedAdmissionError(cause) ||
           isDeclarationAdmissionError(ctx, cause) || isBudgetControlError(cause) ||
           (policyInvocation !== undefined && !policyInvocation.dispatched);
         const observedCancellation = observeStep !== undefined &&

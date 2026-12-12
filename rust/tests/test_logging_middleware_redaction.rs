@@ -1,23 +1,13 @@
-//! D-131 regression tests (PROTOCOL_SPEC §10.6.1 "Where the rules apply",
-//! requirement 5): the built-in logging middlewares log `context.redacted_inputs`
-//! / `context.redacted_output`, never the raw values they are handed, so an
-//! `x-sensitive` field is redacted in the log line whether or not a
-//! `RedactionConfig` was supplied.
-//!
-//! Each test runs a real call through a real `Executor` — the capture point that
-//! fills the redacted fields is a pipeline step, so a middleware driven by hand
-//! would test a context the pipeline never produces.
+//! Executor diagnostic coverage.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use apcore::config::Config;
+use apcore::executor::ExecutorSettings;
 use apcore::context::Context;
 use apcore::errors::ModuleError;
-use apcore::executor::{Executor, REDACTED_VALUE};
-use apcore::middleware::LoggingMiddleware;
+use apcore::executor::Executor;
 use apcore::module::Module;
-use apcore::observability::logging::{ContextLogger, ObsLoggingMiddleware};
 use apcore::registry::registry::{ModuleDescriptor, Registry, DEFAULT_MODULE_VERSION};
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -106,7 +96,7 @@ fn executor_with_schema(declares_schema: bool) -> Executor {
     };
     reg.register(MODULE_ID, Box::new(login), descriptor)
         .expect("register");
-    Executor::new(reg, Arc::new(Config::default()))
+    Executor::with_settings(reg, ExecutorSettings::default())
 }
 
 #[derive(Clone, Default)]
@@ -146,97 +136,6 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for Buf {
 
 fn inputs() -> Value {
     json!({"username": "alice", "passphrase": INPUT_SECRET})
-}
-
-fn assert_redacted(log: &str) {
-    assert!(
-        !log.contains(INPUT_SECRET),
-        "x-sensitive input leaked: {log}"
-    );
-    assert!(
-        !log.contains(OUTPUT_SECRET),
-        "x-sensitive output leaked: {log}"
-    );
-    assert!(
-        log.matches(REDACTED_VALUE).count() >= 2,
-        "both the input and the output field carry the marker: {log}"
-    );
-    assert!(
-        log.contains("alice"),
-        "non-sensitive fields are still logged: {log}"
-    );
-}
-
-/// `ObsLoggingMiddleware` with NO `RedactionConfig`: the schema's
-/// `x-sensitive` rule still applies, because it logs the captured values.
-#[tokio::test]
-async fn obs_logging_middleware_logs_redacted_values_without_config() {
-    let buf = Buf::default();
-    let mut logger = ContextLogger::new("test");
-    logger.set_writer(Box::new(buf.clone()));
-    let executor = executor();
-    executor
-        .use_middleware(Box::new(ObsLoggingMiddleware::new(logger)))
-        .expect("add middleware");
-
-    let out = executor
-        .call(MODULE_ID, inputs(), None, None)
-        .await
-        .expect("call succeeds");
-    // The caller still receives the real value; only the log is redacted.
-    assert_eq!(out["session"], OUTPUT_SECRET);
-
-    assert_redacted(&buf.text());
-}
-
-#[tokio::test]
-async fn logging_middleware_logs_redacted_values() {
-    let buf = Buf::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(buf.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::TRACE)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-
-    let executor = executor();
-    executor
-        .use_middleware(Box::new(LoggingMiddleware::with_defaults()))
-        .expect("add middleware");
-    executor
-        .call(MODULE_ID, inputs(), None, None)
-        .await
-        .expect("call succeeds");
-
-    let log = buf.text();
-    assert!(log.contains("START demo.login"), "middleware logged: {log}");
-    assert_redacted(&log);
-}
-
-#[tokio::test]
-async fn test_logging_schema_independent_redaction() {
-    let buf = Buf::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(buf.clone())
-        .with_ansi(false)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    let executor = executor_with_schema(false);
-    executor
-        .use_middleware(Box::new(LoggingMiddleware::with_defaults()))
-        .unwrap();
-
-    executor
-        .call(
-            MODULE_ID,
-            json!({"username": "alice", "_secret_passphrase": INPUT_SECRET}),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-
-    assert_redacted(&buf.text());
 }
 
 #[tokio::test]

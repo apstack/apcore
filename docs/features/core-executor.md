@@ -332,9 +332,9 @@ See [Execution Pipeline](./execution-pipeline.md) for all three.
 
 === "Python"
     ```python
-    from apcore import APCore, Config
+    from apcore_kit.app import create_app
 
-    client = APCore(config=Config())
+    client = create_app()
     state = client.executor.governance_state()
 
     # An attached ACL that no step consults.
@@ -572,9 +572,12 @@ Callers that need a wall-clock deadline to cross process boundaries SHOULD store
     ```python
     import asyncio
 
-    from apcore import APCore, Config
+    from apcore import APCore, APCoreOptions, AllowAllAuthorizer, InMemoryAuditSink
 
-    client = APCore(config=Config())
+    client = APCore(options=APCoreOptions(
+        authorizer=AllowAllAuthorizer(),
+        audit_sink=InMemoryAuditSink(),
+    ))
 
     @client.module(id="math.add", description="Add two numbers")
     def add(a: int, b: int) -> dict:

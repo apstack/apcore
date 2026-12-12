@@ -7,11 +7,12 @@ from typing import Annotated
 import pytest
 from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, ValidationError
 
-from apcore import APCore, ArtifactContent, ArtifactRef, Identity, read_artifact
-from apcore.config import Config
+from apcore import APCore, APCoreOptions, ArtifactContent, ArtifactRef, Identity, read_artifact
+from apcore.audit import InMemoryAuditSink
+from apcore.authorizer import AllowAllAuthorizer
 from apcore.errors import SchemaParseError, SchemaValidationError
 from apcore.schema.hardening import validate_schema_dict
-from apcore.schema.loader import SchemaLoader
+from apcore.schema.model import SchemaModelCompiler
 from apcore.schema.validator import SchemaValidator
 
 _FIXTURE = Path(__file__).resolve().parents[2] / "conformance" / "fixtures" / "artifact_reference.json"
@@ -37,7 +38,7 @@ def test_shared_raw_schemas(case: dict) -> None:
 
 def test_public_validator_checks_generated_models_and_preserves_declaration() -> None:
     source = {"type": "object", "properties": {"ref": {"x-artifact-ref": True}}, "required": ["ref"]}
-    model = SchemaLoader(Config()).generate_model(source, "ArtifactInput")
+    model = SchemaModelCompiler().generate_model(source, "ArtifactInput")
     validator = SchemaValidator()
     assert model.model_json_schema() == source
     assert validator.validate_input({"ref": _GOOD}, model) == {"ref": _GOOD}
@@ -111,7 +112,7 @@ async def test_native_artifact_assertions_follow_pydantic_field_resolution() -> 
         def execute(self, inputs, context):
             return {"ref": _GOOD}
 
-    core = APCore()
+    core = APCore(options=APCoreOptions(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink()))
     core.register("artifact.aliases", Module())
     validator = SchemaValidator()
     try:
@@ -174,7 +175,7 @@ def test_unexportable_model_rejects_explicit_artifact_annotations() -> None:
 
 
 async def test_pipeline_checks_annotated_inputs_and_outputs() -> None:
-    core = APCore()
+    core = APCore(options=APCoreOptions(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink()))
     calls = []
 
     @core.module("artifact.checked")
@@ -196,7 +197,7 @@ async def test_pipeline_checks_annotated_inputs_and_outputs() -> None:
 
 
 async def test_native_artifact_values_remain_typed_at_module_entry() -> None:
-    core = APCore()
+    core = APCore(options=APCoreOptions(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink()))
 
     @core.module("artifact.typed")
     def accept(reference: ArtifactRef) -> ArtifactRef:

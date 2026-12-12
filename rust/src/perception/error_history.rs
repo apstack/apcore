@@ -40,11 +40,14 @@ pub struct ErrorHistoryEntry {
 #[derive(Debug)]
 pub struct ErrorHistory {
     max_entries: usize,
+    max_entries_per_module: Option<usize>,
     clock: Arc<dyn Clock>,
     entries: Mutex<VecDeque<ErrorHistoryEntry>>,
 }
 
-fn normalize_message(message: &str) -> String {
+/// Normalize variable parts of a message before computing its fingerprint.
+#[must_use]
+pub fn normalize_message(message: &str) -> String {
     let step1 = UUID_RE.replace_all(message, "<UUID>");
     let step2 = TIMESTAMP_RE.replace_all(&step1, "<TIMESTAMP>");
     let step3 = NUMERIC_ID_RE.replace_all(&step2, "<ID>");
@@ -68,11 +71,30 @@ impl ErrorHistory {
     #[must_use]
     pub fn new(max_entries: usize, clock: Option<Arc<dyn Clock>>) -> Self {
         assert!(max_entries > 0, "max_entries must be positive");
+        Self::with_optional_module_limit(max_entries, None, clock)
+    }
+
+    fn with_optional_module_limit(
+        max_entries: usize,
+        max_entries_per_module: Option<usize>,
+        clock: Option<Arc<dyn Clock>>,
+    ) -> Self {
         Self {
             max_entries,
+            max_entries_per_module,
             clock: clock.unwrap_or_else(|| Arc::new(SystemClock::new())),
             entries: Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// Create a history with total and per-module limits. Zero disables retention.
+    #[must_use]
+    pub fn with_limits(
+        max_entries: usize,
+        max_entries_per_module: usize,
+        clock: Option<Arc<dyn Clock>>,
+    ) -> Self {
+        Self::with_optional_module_limit(max_entries, Some(max_entries_per_module), clock)
     }
 
     pub fn record(
@@ -88,19 +110,6 @@ impl ErrorHistory {
         let fp = fingerprint
             .unwrap_or_else(|| compute_error_fingerprint(&error_code, &module_id, &message));
         let now_ms = self.clock.monotonic_ms();
-
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = guard.iter_mut().find(|e| e.fingerprint == fp) {
-            existing.count += 1;
-            existing.last_seen_ms = now_ms;
-            return existing.clone();
-        }
-        while guard.len() >= self.max_entries {
-            guard.pop_front();
-        }
         let entry = ErrorHistoryEntry {
             error_code,
             module_id,
@@ -110,6 +119,39 @@ impl ErrorHistory {
             first_seen_ms: now_ms,
             last_seen_ms: now_ms,
         };
+        if self.max_entries == 0 || self.max_entries_per_module == Some(0) {
+            return entry;
+        }
+
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(index) = guard
+            .iter()
+            .position(|e| e.fingerprint == entry.fingerprint)
+        {
+            let mut existing = guard
+                .remove(index)
+                .expect("entry position is within the queue");
+            existing.count += 1;
+            existing.last_seen_ms = now_ms;
+            guard.push_back(existing.clone());
+            return existing;
+        }
+        if let Some(limit) = self.max_entries_per_module {
+            let mut matches = guard
+                .iter()
+                .enumerate()
+                .filter(|(_, candidate)| candidate.module_id == entry.module_id);
+            let oldest = matches.next().map(|(index, _)| index);
+            if let Some(index) = oldest.filter(|_| matches.take(limit - 1).count() == limit - 1) {
+                guard.remove(index);
+            }
+        }
+        while guard.len() >= self.max_entries {
+            guard.pop_front();
+        }
         guard.push_back(entry.clone());
         entry
     }
@@ -166,7 +208,7 @@ impl ErrorHistoryPerceptionMiddleware {
 #[async_trait]
 impl Middleware for ErrorHistoryPerceptionMiddleware {
     fn name(&self) -> &'static str {
-        "perception.error_history"
+        "error_history"
     }
 
     async fn before(

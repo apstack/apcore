@@ -5,9 +5,9 @@ description: "Observability overview: config-driven and programmatic tracing, sa
 # Observability
 
 !!! info "0.35 Architecture Transition"
-    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, W3C `trace_id` propagation and `x-sensitive` redaction remain in **Core** alongside the unified `AuditSink` contract ([0.35 Core Contracts §3](../spec/0.35-core-contracts.md#3-p0-2-unified-audit-contract-and-real-side-effect-failure-semantics)); `ContextLogger` migrates to **`apcore-kit/ops`**; and the self-built OTLP/tracing/span/storage stack is **retired** in favor of standard OpenTelemetry SDKs or host sinks. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+    This page documents historical `0.34.x` behavior. In `apcore 0.35.0`, W3C `trace_id` propagation and `x-sensitive` redaction stay in **Core** alongside the unified `AuditSink` contract. `ContextLogger` migrates to **`apcore-kit/ops`**. Core Python and Rust no longer ship the historical OTLP exporter. Hosts can use standard OpenTelemetry SDKs or supply an `AuditSink`. See [0.35 Core Contracts §3](../spec/0.35-core-contracts.md#3-p0-2-unified-audit-contract-and-real-side-effect-failure-semantics) and the [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
 
-> **Normative spec:** [protocol-spec §10 Observability](../spec/protocol-spec.md#10-observability-specification). This page describes how the three SDKs implement it.
+> **Normative spec:** [Kit Observability Specification](https://apcore-kit.apstack.org/spec/observability/) for logging, metrics, and usage export; Core [protocol-spec §10.5](../spec/protocol-spec.md#105-trace-id-format) and [§10.6](../spec/protocol-spec.md#106-sensitive-data-redaction) for trace IDs and `x-sensitive` redaction. This page describes the historical `0.34.x` implementation.
 
 apcore instruments module calls through ordinary middleware, so observability plugs into the same [middleware pipeline](./middleware-system.md) as everything else. Each concern has one page:
 
@@ -41,7 +41,7 @@ Keys that do not exist and are often guessed: a top-level `tracing:` block, `obs
 
 ## Quick start
 
-Turn on tracing without writing code:
+This legacy configuration shape applies to older SDK releases:
 
 ```yaml
 # apcore.yaml
@@ -57,7 +57,7 @@ observability:
     otlp_endpoint: "http://otel-collector:4318/v1/traces"
 ```
 
-Pass the loaded file to the client — Python `APCore(config=Config.load("apcore.yaml"))`, TypeScript `new APCore({ config: Config.load("apcore.yaml") })`, Rust `APCore::from_path("apcore.yaml")?`.
+For Rust 0.35, supply tracing middleware or an OpenTelemetry integration through the host. The Core client assembles in memory.
 
 Or build the stack yourself. Register the middlewares outermost first — tracing, then metrics, then logging — so each one wraps the next:
 

@@ -13,20 +13,14 @@ from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationError, f
 from typing_extensions import TypedDict
 
 from apcore import (
-    ACL,
-    ACLRule,
     APCore,
+    APCoreOptions,
     ApprovalRequest,
     ApprovalResult,
-    AutoApproveHandler,
     Context,
-    Executor,
     Identity,
-    PolicyEvaluationRequest,
-    PolicyVerdict,
     PreflightResult,
     PreviewResult,
-    Registry,
 )
 from apcore.errors import (
     ACLDeniedError,
@@ -36,11 +30,24 @@ from apcore.errors import (
     ModuleError,
     ModuleExecuteError,
     ModuleTimeoutError,
-    PolicyDeniedError,
     PolicyEvaluationError,
     SchemaValidationError,
 )
 from apcore.module import Change
+from apcore.audit import InMemoryAuditSink
+from apcore.approval import InMemoryGovernedApprovalHandler
+from apcore.authorizer import AccessDecision, AllowAllAuthorizer, AuthorizationRequest, DenyAllAuthorizer
+
+
+def _client(
+    authorizer: AllowAllAuthorizer | DenyAllAuthorizer | None = None,
+    approval_handler: InMemoryGovernedApprovalHandler | None = None,
+) -> APCore:
+    return APCore(options=APCoreOptions(
+        authorizer=authorizer or AllowAllAuthorizer(),
+        approval_handler=approval_handler,
+        audit_sink=InMemoryAuditSink(),
+    ))
 
 
 class Order(BaseModel):
@@ -92,7 +99,7 @@ class ValidatorProbe(BaseModel):
 def test_validator_exception_is_local_to_the_typed_module_failure(
     direction: str, probe: str, error_type: type[ModuleError], native_type: type[Exception], message: str
 ) -> None:
-    client = APCore()
+    client = _client()
 
     @client.module("probe.validate")
     def validate(payload: ValidatorProbe) -> ValidatorProbe:
@@ -122,7 +129,7 @@ def test_validator_exception_is_local_to_the_typed_module_failure(
     ],
 )
 def test_preflight_hides_unexpected_validator_text(value: str, code: str, message: str) -> None:
-    client = APCore()
+    client = _client()
 
     @client.module("probe.validate")
     def validate(payload: ValidatorProbe) -> dict[str, str]:
@@ -152,7 +159,7 @@ def test_preflight_hides_unexpected_validator_text(value: str, code: str, messag
 
 
 def test_explicit_validator_errors_preserve_schema_and_domain_classification() -> None:
-    client = APCore()
+    client = _client()
 
     @client.module("probe.validate")
     def validate(payload: ValidatorProbe) -> dict[str, str]:
@@ -167,7 +174,7 @@ def test_explicit_validator_errors_preserve_schema_and_domain_classification() -
 
 
 def test_bound_module_preserves_native_results_and_callable_metadata() -> None:
-    client = APCore()
+    client = _client()
 
     def save(order: Order, /, quantity: int = 1, *, multiplier: int = 2) -> Receipt:
         """Save an order."""
@@ -202,7 +209,7 @@ class Coordinates(TypedDict):
 
 
 async def test_bound_module_typed_dict_has_direct_validated_wire_shape() -> None:
-    client = APCore()
+    client = _client()
 
     @client.module("shape.coordinates")
     async def coordinates() -> Coordinates:
@@ -216,7 +223,7 @@ async def test_bound_module_typed_dict_has_direct_validated_wire_shape() -> None
 
 
 def test_bound_module_root_models_preserve_native_and_wire_shapes() -> None:
-    client = APCore()
+    client = _client()
 
     @client.module("shape.list")
     def list_root() -> RootModel[list[int]]:
@@ -232,8 +239,8 @@ def test_bound_module_root_models_preserve_native_and_wire_shapes() -> None:
     assert client.call("shape.mapping", {}) == {"count": 2}
 
 
-def test_bound_module_keeps_the_native_union_branch() -> None:
-    client = APCore()
+def test_bound_module_keeps_the_raw_native_union_branch() -> None:
+    client = _client()
 
     @client.module("payload.classify")
     def classify(payload: NativePayload) -> str:
@@ -242,20 +249,20 @@ def test_bound_module_keeps_the_native_union_branch() -> None:
     value = UUID("23416db0-3d95-44b0-8072-578bed43391a")
     payload = NativePayload(value=value)
     assert classify.raw(payload) == "UUID"
-    assert client.call("payload.classify", {"payload": payload}) == {"result": "UUID"}
-    assert classify.invoke(payload) == "UUID"
     assert classify.invoke(NativePayload(value=str(value))) == "str"
 
 
 def test_final_policy_rejects_a_native_union_branch_with_a_colliding_json_projection() -> None:
     calls: list[dict[str, Any]] = []
 
-    class Evaluator:
-        async def evaluate(self, request: PolicyEvaluationRequest) -> PolicyVerdict:
-            calls.append(request.arguments)
-            return PolicyVerdict("allow")
+    class RecordingAuthorizer(AllowAllAuthorizer):
+        async def authorize(self, request: AuthorizationRequest) -> AccessDecision:
+            if request.phase == "post_validation":
+                assert request.inputs is not None
+                calls.append(request.inputs)
+            return AccessDecision("allow")
 
-    client = APCore(executor=Executor(Registry(), policy_evaluator=Evaluator()))
+    client = _client(RecordingAuthorizer())
 
     @client.module("payload.classify")
     def classify(payload: NativePayload) -> str:
@@ -275,8 +282,19 @@ def test_final_policy_rejects_a_native_union_branch_with_a_colliding_json_projec
 
 
 def test_bound_module_routes_acl_approval_and_preview_through_executor() -> None:
-    executor = Executor(Registry())
-    client = APCore(executor=executor)
+    class SystemAuthorizer(AllowAllAuthorizer):
+        async def authorize(self, request: AuthorizationRequest) -> AccessDecision:
+            identity = request.context.identity
+            return AccessDecision("allow" if identity is not None and identity.type == "system" else "deny")
+
+    class SwitchableApproval(InMemoryGovernedApprovalHandler):
+        approved = False
+
+        async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
+            return ApprovalResult("approved" if self.approved else "rejected")
+
+    handler = SwitchableApproval()
+    client = _client(SystemAuthorizer(), handler)
     executions: list[int] = []
     previews: list[int] = []
 
@@ -290,7 +308,6 @@ def test_bound_module_routes_acl_approval_and_preview_through_executor() -> None
         executions.append(quantity)
         return quantity
 
-    executor.set_acl(ACL([ACLRule(callers=["@system"], targets=["inventory.update"], effect="allow")]))
     assert not update.validate(3).valid
     assert update.preview(3).changes == []
     with pytest.raises(ACLDeniedError):
@@ -307,14 +324,14 @@ def test_bound_module_routes_acl_approval_and_preview_through_executor() -> None
         authorized.invoke(3)
     assert executions == []
 
-    executor.set_approval_handler(AutoApproveHandler())
+    handler.approved = True
     assert authorized.invoke(3) == 3
     assert update.raw(4) == 4
     assert executions == [3, 4]
 
 
 async def test_async_bound_method_preserves_raw_awaitability_and_governed_result() -> None:
-    client = APCore()
+    client = _client()
 
     class Greeter:
         prefix = "hello"
@@ -333,8 +350,8 @@ async def test_async_bound_method_preserves_raw_awaitability_and_governed_result
 
 
 def test_multiple_bindings_of_same_function_keep_independent_clients() -> None:
-    first = APCore(executor=Executor(Registry(), acl=ACL()))
-    second = APCore()
+    first = _client(DenyAllAuthorizer())
+    second = _client()
 
     def get() -> int:
         return 1
@@ -349,7 +366,7 @@ def test_multiple_bindings_of_same_function_keep_independent_clients() -> None:
 
 
 def test_bound_module_injects_typed_context_outside_the_input_schema() -> None:
-    client = APCore()
+    client = _client()
 
     @client.module("test.identify")
     def identify(context: Context[Any], /, fallback: str = "anonymous") -> str:
@@ -370,33 +387,26 @@ async def test_bound_module_reuses_the_final_policy_and_approval_snapshot() -> N
     decisions: list[str] = []
     invocations: list[Receipt] = []
 
-    class Evaluator:
-        async def evaluate(self, request: PolicyEvaluationRequest) -> PolicyVerdict:
+    class SnapshotAuthorizer(AllowAllAuthorizer):
+        async def authorize(self, request: AuthorizationRequest) -> AccessDecision:
+            if request.phase == "pre_execute":
+                return AccessDecision("allow_conditional")
             decision: Literal["require_approval", "deny"] = (
-                "require_approval" if request.arguments == expected else "deny"
+                "require_approval" if request.inputs == expected else "deny"
             )
             decisions.append(decision)
-            return PolicyVerdict(decision)
+            return AccessDecision(decision)
 
-    class Handler:
-        supports_final_scope = True
-        digest: str | None = None
-
+    class Handler(InMemoryGovernedApprovalHandler):
         async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
             assert request.arguments == expected
-            self.digest = request.canonical_args_digest
-            assert self.digest is not None
-            return ApprovalResult("pending", approval_id="pending-1")
+            assert request.binding is not None
+            assert request.canonical_args_digest == request.binding.canonical_args_digest
+            correlation_id = self.issue_grant("resume-test", request.binding)
+            return ApprovalResult("pending", audit_id=correlation_id)
 
-        async def check_approval(self, approval_id: str) -> ApprovalResult:
-            raise AssertionError("Final approval requires a scoped check")
-
-        async def check_approval_for_call(self, approval_id: str, request: ApprovalRequest) -> ApprovalResult:
-            assert request.arguments == expected
-            assert request.canonical_args_digest == self.digest
-            return ApprovalResult("approved" if approval_id == "pending-1" else "rejected")
-
-    client = APCore(executor=Executor(Registry(), policy_evaluator=Evaluator(), approval_handler=Handler()))
+    handler = Handler()
+    client = _client(SnapshotAuthorizer(), handler)
 
     @client.module("orders.process", destructive=True)
     def process(order: Order, quantity: int) -> Receipt:
@@ -405,12 +415,13 @@ async def test_bound_module_reuses_the_final_policy_and_approval_snapshot() -> N
         return result
 
     assert (await process.validate_async(order, 3)).requires_approval
-    with pytest.raises(PolicyDeniedError):
+    with pytest.raises(ACLDeniedError):
         await process.invoke_async(order, 4)
     with pytest.raises(ApprovalPendingError) as pending:
         await process.invoke_async(order, 3)
     assert invocations == []
-    assert pending.value.approval_id == "pending-1"
-    receipt = await process.with_approval_token(pending.value.approval_id).invoke_async(order, 3)
+    assert pending.value.approval_id is None
+    receipt = await process.with_approval_token("resume-test").invoke_async(order, 3)
+    assert handler.is_consumed("resume-test")
     assert invocations == [receipt] == [Receipt(order=order, quantity=3)]
     assert decisions == ["require_approval", "deny", "require_approval", "require_approval"]

@@ -9,6 +9,7 @@ import time
 import weakref
 from collections.abc import Coroutine
 from concurrent.futures import Future
+from contextvars import copy_context
 from typing import Any
 
 from apcore.errors import ErrorCodes, ModuleError, ModuleTimeoutError
@@ -63,7 +64,19 @@ class _SyncBridge:
             raise
 
         try:
-            return owner.loop.run_until_complete(coro)
+            task = owner.loop.create_task(coro)
+            try:
+                return owner.loop.run_until_complete(task)
+            except KeyboardInterrupt as interrupt:
+                if task.done():
+                    raise
+                # Let the invocation settle its outcome audit before the CLI exits.
+                task.cancel()
+                try:
+                    owner.loop.run_until_complete(task)
+                except asyncio.CancelledError:
+                    raise interrupt from None
+                raise
         finally:
             with self._lock:
                 owner.active = False
@@ -80,6 +93,7 @@ class _SyncBridge:
                 task.add_done_callback(invocations.discard)
 
     def _run_on_worker(self, coro: Coroutine[Any, Any, Any], module_id: str, wait: float | None) -> Any:
+        caller_context = copy_context()
         deadline = None if wait is None else time.monotonic() + wait
         reentrant = getattr(_worker_thread, "active", False)
         # A worker waiting for another slot could deadlock the bridge. It can
@@ -111,7 +125,7 @@ class _SyncBridge:
                     return
                 loop = asyncio.new_event_loop()
                 try:
-                    task = loop.create_task(coro)
+                    task = loop.create_task(coro, context=caller_context)
                     worker = loop, task
                     if expired.is_set():
                         task.cancel()

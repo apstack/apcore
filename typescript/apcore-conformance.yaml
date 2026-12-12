@@ -13,18 +13,16 @@ conformance:
   date: "2026-12-10"
   fixture_results:
     scope: issue-123-and-canonicalize-name
-    fixtures: 8
+    fixtures: 6
     fixture_names:
-      - binding_file_validation
-      - env_prefix_dispatch
       - ephemeral_modules
       - error_details_shape
       - json_input_native_types
       - preflight_check_reporting
       - timeout_cancellation
       - canonicalize_name
-    cases: 74
-    passed: 74
+    cases: 61
+    passed: 61
     failed: 0
     skipped: 0
     report:

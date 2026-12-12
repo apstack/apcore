@@ -6,7 +6,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
-from importlib import import_module
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _get_version
 from typing import Any
@@ -71,10 +70,8 @@ from apcore.context import (
 )
 from apcore.context_key import ContextKey
 from apcore.context_keys import (
-    LOGGING_START,
     METRICS_STARTS,
     REDACTED_OUTPUT,
-    RETRY_COUNT_BASE,
     TRACING_SAMPLED,
     TRACING_SPANS,
 )
@@ -88,16 +85,14 @@ from apcore.registry import (
     GenerationHandle,
     Registry,
     ReloadReservation,
-    class_name_to_segment,
-    discover_multi_class,
 )
-from apcore.registry.conflicts import (
+from apcore.registry.validation import (
     ConflictResult as ConflictResult,
     ConflictSeverity as ConflictSeverity,
     ConflictType as ConflictType,
     detect_id_conflicts as detect_id_conflicts,
 )
-from apcore.registry.registry import Discoverer, ModuleValidator
+from apcore.registry.registry import ModuleValidator
 from apcore.client import APCore, APCoreOptions
 from apcore.observer import ObservationEvent, Observer, ObserverRegistry
 from apcore.bound_module import AsyncBoundModule, BoundModule
@@ -108,13 +103,11 @@ from apcore.lifecycle import (
     LifecycleModuleReport,
     LifecycleOperation,
     LifecycleReport,
-    ReloadOptions,
     ShutdownOptions,
     UnregisterOptions,
 )
-from apcore.registry.types import DependencyInfo, DiscoveredModule, ModuleDescriptor
-from apcore.events.emitter import EventSubscriber
-from apcore.executor import Executor
+from apcore.registry.types import DependencyInfo, ModuleDescriptor
+from apcore.executor import Executor, ExecutorSettings
 from apcore.durable_input import InputResume, prepare_input_resume
 from apcore.utils.redaction import REDACTED_VALUE, redact_sensitive
 
@@ -145,38 +138,17 @@ from apcore.streaming import (
 from apcore.errors import (
     ACLDeniedError,
     StreamingInterfaceError,
-    ACLRuleError,
     ApprovalDeniedError,
     ApprovalError,
     ApprovalPendingError,
     ApprovalTimeoutError,
     AuditPostCommitError,
     AuditReservationError,
-    BindingCallableNotFoundError,
-    BindingFileInvalidError,
-    BindingInvalidTargetError,
-    BindingModuleNotFoundError,
-    BindingNotCallableError,
-    BindingSchemaInferenceFailedError,
-    BindingSchemaMissingError,
-    BindingSchemaModeConflictError,
-    BindingStrictSchemaIncompatibleError,
     CallDepthExceededError,
     CallBudgetExceededError,
     CallFrequencyExceededError,
     CircularCallError,
     CircularDependencyError,
-    CircuitBreakerOpenError,
-    CircuitOpenError,
-    ConfigBindError,
-    ConfigEnvMapConflictError,
-    ConfigEnvPrefixConflictError,
-    ConfigError,
-    ConfigKeyRestrictedError,
-    ConfigMountError,
-    ConfigNamespaceDuplicateError,
-    ConfigNamespaceReservedError,
-    ConfigNotFoundError,
     ContextBindingError,
     DependencyNotFoundError,
     DependencyVersionMismatchError,
@@ -208,27 +180,12 @@ from apcore.errors import (
     PolicyDeniedError,
     PolicyEvaluationError,
     ReloadFailedError,
-    SysModuleRegistrationError,
-    SysModulesDisabledError,
     SchemaCircularRefError,
     SchemaMaxDepthExceededError,
     SchemaNotFoundError,
     SchemaParseError,
     SchemaValidationError,
-    TaskLimitExceededError,
-    TaskStoreError,
     VersionConstraintError,
-)
-
-# ACL
-from apcore.acl import (
-    ACL,
-    AccessDecision,
-    ACLRule,
-    AuditEntry,
-    ConditionOutcome,
-    RuleValidationFinding,
-    VisibilityDecision,
 )
 
 # Execution-time governance policy (apcore#76 RFC pilot)
@@ -243,52 +200,24 @@ from apcore.policy import (
 
 # Middleware
 from apcore.middleware import (
-    APCORE_KEY_PREFIX,
-    EXT_KEY_PREFIX,
     AfterMiddleware,
     BeforeMiddleware,
-    CircuitBreakerMiddleware,
-    CircuitBreakerState,
-    ErrorHistoryMiddleware,
-    LoggingMiddleware,
     Middleware,
     MiddlewareChainError,
     MiddlewareManager,
-    NamespaceCheck,
-    PlatformNotifyMiddleware,
-    RetryConfig,
-    RetryMiddleware,
     RetrySignal,
-    validate_context_key,
 )
 
 # Decorators
 from apcore.decorator import FunctionModule
 from apcore._docstrings import parse_docstring as parse_docstring
 
-# Extensions
-from apcore.extensions import ExtensionManager, ExtensionPoint
-
-# Async tasks
-from apcore.async_task import (
-    AsyncTaskManager,
-    BackoffStrategy,
-    InMemoryTaskStore,
-    RetryConfig as AsyncRetryConfig,
-    RetryPolicy,
-    TaskInfo,
-    TaskStatus,
-    TaskStore,
-)
-
 # Schema
 from apcore.schema import (
-    SchemaLoader as SchemaLoader,
     SchemaStrategy as SchemaStrategy,
     SchemaValidator as SchemaValidator,
     SchemaExporter as SchemaExporter,
     InMemoryRefResolver as InMemoryRefResolver,
-    RefResolver as RefResolver,
     to_strict_schema as to_strict_schema,
 )
 
@@ -311,15 +240,6 @@ from apcore.utils.normalize import (
     normalize_to_canonical_id as normalize_to_canonical_id,
 )
 from apcore.utils.pattern import calculate_specificity as calculate_specificity
-
-# NOTE (audit D1-003, 2026-05-28): the events-layer circuit-breaker types
-# `CircuitBreakerWrapper` / `CircuitState` are intentionally NOT re-exported at
-# the top level. TypeScript and Rust export them at the package/crate root, but
-# Python deliberately keeps them under `apcore.events.circuit_breaker` to avoid
-# resurrecting a top-level `CircuitState` name (the middleware enum of that name
-# was renamed to `CircuitBreakerState`; a top-level `CircuitState` would be
-# ambiguous). This divergence is enforced by
-# tests/test_circuit_breaker_middleware.py::test_old_middleware_circuit_state_name_is_gone.
 
 # Pipeline
 from apcore.pipeline import (
@@ -345,14 +265,6 @@ from apcore.pipeline import (
     GovernanceState,
     StrategyInfo,
     StrategyNotFoundError,
-)
-
-# Pipeline Configuration
-from apcore.pipeline_config import (
-    build_strategy_from_config,
-    register_step_type,
-    registered_step_types,
-    unregister_step_type,
 )
 
 # Pipeline Preset Builders (parity with apcore-typescript and apcore-rust)
@@ -431,73 +343,13 @@ def close() -> None:
         client.registry._stop_admission()
         for module_id in client.registry.list(visibility=["public", "hidden"]):
             client.registry.unregister(module_id)
-        client._close_owned_resources(terminal=True)
-
-
-# Explicit imports of extension names remain available during migration.
-_EXTENSION_EXPORTS = {
-    "ApCoreEvent": "apcore.events",
-    "BindingLoader": "apcore.bindings",
-    "Config": "apcore.config",
-    "ContextLogger": "apcore.observability",
-    "ErrorEntry": "apcore.observability",
-    "ErrorHistory": "apcore.observability",
-    "EventEmitter": "apcore.events",
-    "EventRetryConfig": "apcore.events",
-    "FileOverridesStore": "apcore.sys_modules.overrides",
-    "FileSubscriber": "apcore.events",
-    "FilterSubscriber": "apcore.events",
-    "HealthModule": "apcore.sys_modules.health",
-    "HealthSummaryModule": "apcore.sys_modules.health",
-    "InMemoryExporter": "apcore.observability",
-    "InMemoryOverridesStore": "apcore.sys_modules.overrides",
-    "InMemoryStorageBackend": "apcore.observability",
-    "METRIC_CALLS_TOTAL": "apcore.observability.metrics",
-    "METRIC_DURATION_SECONDS": "apcore.observability.metrics",
-    "ManifestFullModule": "apcore.sys_modules.manifest",
-    "ManifestModule": "apcore.sys_modules.manifest",
-    "MetricsCollector": "apcore.observability",
-    "MetricsMiddleware": "apcore.observability",
-    "NoopUsageExporter": "apcore.observability",
-    "OTLPExporter": "apcore.observability",
-    "ObsLoggingMiddleware": "apcore.observability",
-    "OverridesStore": "apcore.sys_modules.overrides",
-    "PeriodicUsageExporter": "apcore.observability",
-    "RESERVED_NAMESPACES": "apcore.config",
-    "ReloadModule": "apcore.sys_modules.control",
-    "Span": "apcore.observability",
-    "SpanExporter": "apcore.observability",
-    "StdoutExporter": "apcore.observability",
-    "StdoutSubscriber": "apcore.events",
-    "StorageBackend": "apcore.observability",
-    "SysModulesContext": "apcore.sys_modules.registration",
-    "ToggleFeatureModule": "apcore.sys_modules.control",
-    "ToggleState": "apcore.sys_modules.control",
-    "TracingMiddleware": "apcore.observability",
-    "UpdateConfigModule": "apcore.sys_modules.control",
-    "UsageCollector": "apcore.observability",
-    "UsageExporter": "apcore.observability",
-    "UsageMiddleware": "apcore.observability",
-    "UsageModule": "apcore.sys_modules.usage",
-    "UsageSummaryModule": "apcore.sys_modules.usage",
-    "WebhookSubscriber": "apcore.events",
-    "classify_health_status": "apcore.sys_modules.health",
-    "create_span": "apcore.observability",
-    "create_subscriber_from_config": "apcore.events",
-    "discover_config_file": "apcore.config",
-    "register_sys_modules": "apcore.sys_modules.registration",
-}
+        client.close()
 
 
 def __getattr__(name: str) -> Any:
-    """Lazily resolve the default client and explicit extension imports."""
+    """Allocate the process-default client only when explicitly requested."""
     if name == "_default_client":
         return _get_default_client()
-    extension = _EXTENSION_EXPORTS.get(name)
-    if extension is not None:
-        value = getattr(import_module(extension), name)
-        globals()[name] = value
-        return value
     raise AttributeError(f"module 'apcore' has no attribute {name!r}")
 
 
@@ -605,34 +457,9 @@ def remove(middleware: Any) -> bool:
     return _get_default_client().remove(middleware)
 
 
-def discover() -> int:
-    """Global convenience for _default_client.discover()."""
-    return _get_default_client().discover()
-
-
 def list_modules(tags: list[str] | None = None, prefix: str | None = None) -> list[str]:
     """Global convenience for _default_client.list_modules()."""
     return _get_default_client().list_modules(tags=tags, prefix=prefix)
-
-
-def on(event_type: str, handler: Any) -> EventSubscriber:
-    """Global convenience for _default_client.on()."""
-    return _get_default_client().on(event_type, handler)
-
-
-def off(subscriber: EventSubscriber) -> None:
-    """Global convenience for _default_client.off()."""
-    _get_default_client().off(subscriber)
-
-
-def disable(module_id: str, reason: str = "Disabled via APCore client") -> dict[str, Any]:
-    """Global convenience for _default_client.disable()."""
-    return _get_default_client().disable(module_id, reason)
-
-
-def enable(module_id: str, reason: str = "Enabled via APCore client") -> dict[str, Any]:
-    """Global convenience for _default_client.enable()."""
-    return _get_default_client().enable(module_id, reason)
 
 
 try:
@@ -641,14 +468,11 @@ except PackageNotFoundError:
     __version__ = "unknown"
 
 __all__ = [
-    "ACL",
-    "ACLRule",
     "APCore",
     "APCoreOptions",
     "ObservationEvent",
     "Observer",
     "ObserverRegistry",
-    "ConfigKeyRestrictedError",
     "InMemoryRefResolver",
     "OFFICIAL_LAYER_IDS",
     "OFFICIAL_LAYER_RESERVED_CODES",
@@ -675,7 +499,6 @@ __all__ = [
     "CapabilityPage",
     "CapabilitySearchProvider",
     "ModuleSummary",
-    "VisibilityDecision",
     "Context",
     "ElicitationHandler",
     "ElicitationResult",
@@ -688,6 +511,7 @@ __all__ = [
     "PolicyVerdict",
     "ExecutionStrategy",
     "Executor",
+    "ExecutorSettings",
     "Identity",
     "InputRequiredError",
     "InputResume",
@@ -700,7 +524,6 @@ __all__ = [
     "PreviewResult",
     "ProgressReporter",
     "Registry",
-    "ReloadOptions",
     "SchemaExporter",
     "SchemaValidator",
     "ScopedApprovalHandler",

@@ -10,15 +10,16 @@
 //! recomputes it from the other eight is green against an implementation that
 //! never computes it at all.
 
+use crate::access_provider::TestAccessProvider;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use apcore::config::Config;
+use apcore::executor::ExecutorSettings;
 use apcore::context::Context;
 use apcore::module::{Module, ModuleAnnotations};
 use apcore::pipeline::{ExecutionStrategy, PipelineContext, Step, StepResult};
 use apcore::registry::registry::{ModuleDescriptor, Registry};
-use apcore::{ExecutionPolicy, Executor, GovernanceState, ACL};
+use apcore::{ExecutionPolicy, Executor, GovernanceState,};
 use serde_json::{json, Value};
 
 use crate::conformance_env::find_fixtures_root;
@@ -139,22 +140,22 @@ fn build(setup: &Value) -> Executor {
         register(&registry, "system.health.summary", false);
     }
 
-    let config = Arc::new(Config::default());
+    let config = ExecutorSettings::default();
     let strategy = setup["strategy"].as_str().expect("strategy");
     let mut executor = match strategy {
-        "standard" => Executor::new(registry, config),
+        "standard" => Executor::with_settings(registry, config),
         "lookalike_acl_check" => {
             let s =
                 ExecutionStrategy::new("lookalike_acl_check", vec![Box::new(LookalikeAclCheck)])
                     .expect("strategy should build");
-            Executor::with_strategy(registry, config, s)
+            Executor::with_settings_and_strategy(registry, config, s)
         }
         other => Executor::with_strategy_name(registry, config, other)
             .unwrap_or_else(|_| panic!("preset {other} must exist")),
     };
 
     if setup["acl_attached"].as_bool().unwrap_or(false) {
-        executor.set_acl(ACL::new(vec![], "deny", None));
+        executor.set_acl(TestAccessProvider::new("deny", false));
     }
     if setup["approval_handler_attached"]
         .as_bool()
@@ -261,7 +262,7 @@ fn conformance_approval_startup_report() {
     for case in fixture["test_cases"].as_array().unwrap() {
         let mut executor = Executor::with_strategy_name(
             Arc::clone(&registry),
-            Arc::new(Config::default()),
+            ExecutorSettings::default(),
             case["strategy"].as_str().unwrap(),
         )
         .unwrap();
@@ -309,7 +310,7 @@ fn driver_contract_liveness() {
     });
     let mut executor = build(&setup);
     let before = executor.governance_state();
-    executor.set_acl(ACL::new(vec![], "deny", None));
+    executor.set_acl(TestAccessProvider::new("deny", false));
     let after = executor.governance_state();
 
     assert!(!before.acl_configured);

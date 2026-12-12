@@ -4,7 +4,7 @@
  * code-side annotations even though it never reads YAML files).
  *
  * The filesystem-touching counterparts (`loadMetadata`, `loadIdMap`)
- * live in `./metadata.ts` and statically import `node:fs`. Browser
+ * live in the Kit host layer. Browser
  * consumers re-export from here directly.
  */
 

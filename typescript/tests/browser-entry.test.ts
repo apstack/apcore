@@ -16,6 +16,7 @@
  * Patterned after `apcore-toolkit-typescript/tests/browser-entry.test.ts`.
  */
 
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -170,7 +171,6 @@ describe('browser entry point', () => {
       'TraceContext',
       'createIdentity',
       'jsonSchemaToTypeBox',
-      'ACL',
       'canonicalizeName',
     ];
     for (const name of expected) {
@@ -202,9 +202,9 @@ describe('browser entry point', () => {
     expect(walkBrowserGraph(resolve(SRC_ROOT, 'index.ts'), ['js-yaml', 'uuid'])).toEqual([]);
   });
 
-  it('observability subpath has no Node-only imports or globals', () => {
-    const entry = resolve(SRC_ROOT, 'observability', 'portable.ts');
-    expect(walkBrowserGraph(entry)).toEqual([]);
+  it('perception subpath has no Node, YAML, or Node-conditioned UUID dependencies', () => {
+    const entry = resolve(SRC_ROOT, 'perception', 'index.ts');
+    expect(walkBrowserGraph(entry, ['js-yaml', 'uuid'])).toEqual([]);
   });
 
   // ── Runtime contracts ─────────────────────────────────────────────
@@ -213,9 +213,9 @@ describe('browser entry point', () => {
   // to maintain so apwebsite (and any future browser consumer) keeps
   // working through future refactors.
 
-  it('ACL file load gives portable callers the explicit configuration path', async () => {
-    await import('../src/full.js');
-    expect(() => browser.ACL.load('/whatever.yaml')).toThrow(/apcore-js\/config/);
+  it('keeps concrete ACL policy engines off the browser entry point', async () => {
+    await import('./fixtures/node-host.js');
+    expect(browser).not.toHaveProperty('ACL');
   });
 
   it('Registry + FunctionModule + Executor + AutoApproveHandler runs end-to-end', async () => {
@@ -242,23 +242,17 @@ describe('browser entry point', () => {
     expect(result).toEqual({ r: 10 });
   });
 
-  it('contentHashAsync output matches the Node-only sync contentHash', async () => {
-    // Cross-language parity (PROTOCOL_SPEC §schema-system §4.15.5):
-    // sha256 of canonical-form JSON. WebCrypto must agree byte-for-byte
-    // with `node:crypto` — any divergence breaks Node↔browser↔Python↔Rust
-    // cache-key alignment.
-    const node = await import('../src/full.js');
-    const fixtures: unknown[] = [
-      { a: 1, b: 2 },
-      { z: 'last', a: 'first', m: [3, 1, 2] },
-      { nested: { c: true, b: null, a: [{ inner: 'x' }] } },
-      [],
-      'plain string',
+  it('hashes canonical JSON with SHA-256 in the browser entry', async () => {
+    const fixtures: [unknown, string][] = [
+      [{ a: 1, b: 2 }, '{"a":1,"b":2}'],
+      [{ z: 'last', a: 'first', m: [3, 1, 2] }, '{"a":"first","m":[3,1,2],"z":"last"}'],
+      [{ nested: { c: true, b: null, a: [{ inner: 'x' }] } }, '{"nested":{"a":[{"inner":"x"}],"b":null,"c":true}}'],
+      [[], '[]'],
+      ['plain string', '"plain string"'],
     ];
-    for (const f of fixtures) {
-      const sync = node.contentHash(f);
-      const async_ = await browser.contentHashAsync(f);
-      expect(async_, `digest mismatch for ${JSON.stringify(f)}`).toBe(sync);
+    for (const [schema, canonical] of fixtures) {
+      const expected = createHash('sha256').update(canonical).digest('hex');
+      expect(await browser.contentHashAsync(schema)).toBe(expected);
     }
   });
 });

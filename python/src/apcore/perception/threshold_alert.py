@@ -159,11 +159,9 @@ class ThresholdAlertMiddleware(Middleware):
         return None
 
     def _pop_duration(self, context: Any) -> float:
-        data = getattr(context, "data", None)
-        if isinstance(data, dict):
-            gov_dur = data.get("_apcore.governed.duration_ms")
-            if isinstance(gov_dur, (int, float)) and not isinstance(gov_dur, bool):
-                return float(max(0.0, float(gov_dur)))
+        duration = getattr(context, "execution_duration_ms", None)
+        if duration is not None:
+            return float(duration)
         now_ms = time.monotonic_ns() // 1_000_000
         with self._lock:
             start_ms = self._starts.pop(id(context), now_ms)

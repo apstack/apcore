@@ -141,6 +141,8 @@ export class ErrorHistory {
     if (existing) {
       existing.count += 1;
       existing.lastSeenMs = nowMs;
+      this._entries.delete(fp);
+      this._entries.set(fp, existing);
       return existing;
     }
     while (this._entries.size >= this._maxEntries) {

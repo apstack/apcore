@@ -25,7 +25,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use apcore::approval::{ApprovalHandler, ApprovalRequest, ApprovalResult};
-use apcore::config::Config;
 use apcore::context::{Context, Identity};
 use apcore::errors::ModuleError;
 use apcore::executor::Executor;
@@ -156,7 +155,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Fail closed if approval is required and no handler is configured.
     .with_strict(true);
 
-    let mut executor = Executor::new(Arc::clone(&registry), Config::from_defaults());
+    let mut executor = Executor::new_default(Arc::clone(&registry));
     executor.set_policy(Some(policy));
     executor.set_approval_handler(Box::new(PrintingApprovalHandler));
 
@@ -176,7 +175,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `strict = true` with NO approval handler fails closed rather than
     // silently proceeding — a misconfigured governance control must never
     // read as "allow".
-    let mut unguarded = Executor::new(Arc::clone(&registry), Config::from_defaults());
+    let mut unguarded = Executor::new_default(Arc::clone(&registry));
     unguarded.set_policy(Some(
         ExecutionPolicy::new(vec![PolicyRule::new("executor.payments.*")?
             .with_requires_approval(true)

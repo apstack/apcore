@@ -6,16 +6,28 @@ from collections.abc import Awaitable, Callable
 
 import httpx2
 from anthropic import AsyncAnthropic
-from anthropic.types import MessageParam, TextBlockParam, ToolUseBlock, ToolUseBlockParam
+from anthropic.types import (
+    MessageParam,
+    TextBlockParam,
+    ToolUseBlock,
+    ToolUseBlockParam,
+)
 from apcore import BoundModule
+from apcore.audit import InMemoryAuditSink
 from apcore.errors import ApprovalPendingError
-from apcore_mcp import InMemoryApprovalStore, StorageBackedApprovalHandler
-from app import ArchiveResult, Notebook, build_app
-from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai import (
+    Agent,
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 import anthropic_tool
 import pydantic_ai_tool
+from app import ArchiveResult, DirectReview, Notebook, build_app
 
 
 async def call_pydantic_ai(archive: BoundModule[[str], ArchiveResult], note_id: str) -> None:
@@ -90,20 +102,18 @@ async def verify_approval(
     dispatch: Callable[[BoundModule[[str], ArchiveResult], str], Awaitable[None]], note_id: str
 ) -> None:
     notebook = Notebook()
-    client, archive = build_app(notebook, [])
-    reviews = InMemoryApprovalStore()
-    client.executor.set_approval_handler(StorageBackedApprovalHandler(reviews))
+    review = DirectReview()
+    client, archive = build_app(notebook, InMemoryAuditSink(), review)
     try:
         try:
             await dispatch(archive, note_id)
         except ApprovalPendingError as pending:
             approval_id = pending.result.audit_id
-            resume_token = pending.approval_id
-            assert approval_id and resume_token and approval_id != resume_token
+            assert approval_id and pending.approval_id is None
         else:
             raise AssertionError("Expected approval to be pending")
         assert notebook.archived == []
-        assert await reviews.resolve(approval_id, approved=True)
+        resume_token = await review.approve(approval_id)
         await dispatch(archive.with_approval_token(resume_token), note_id)
         assert notebook.archived == [note_id]
     finally:

@@ -144,8 +144,8 @@ async fn stream_phase1_failure_yields_middleware_on_error_recovery() {
         )
         .unwrap();
 
-    let config = Arc::new(apcore::Config::from_defaults());
-    let executor = Executor::new(Arc::clone(&registry), config);
+    let config = apcore::executor::ExecutorSettings::default();
+    let executor = Executor::with_settings(Arc::clone(&registry), config);
     executor
         .use_middleware(Box::new(RecoveryMiddleware))
         .unwrap();

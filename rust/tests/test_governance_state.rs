@@ -10,12 +10,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use apcore::config::Config;
+use apcore::executor::ExecutorSettings;
 use apcore::context::Context;
 use apcore::module::{Module, ModuleAnnotations};
 use apcore::pipeline::{ExecutionStrategy, PipelineContext, Step, StepResult};
 use apcore::registry::registry::{ModuleDescriptor, Registry};
-use apcore::{ExecutionPolicy, Executor, ACL};
+use apcore::{ExecutionPolicy, Executor};
+use crate::access_provider::TestAccessProvider;
 use serde_json::json;
 
 fn registry_with(control: &[(&str, bool)], read: bool) -> Arc<Registry> {
@@ -76,11 +77,11 @@ fn register(registry: &Arc<Registry>, id: &str, requires_approval: bool) {
 }
 
 fn executor(registry: Arc<Registry>) -> Executor {
-    Executor::new(registry, Arc::new(Config::default()))
+    Executor::with_settings(registry, ExecutorSettings::default())
 }
 
-fn deny_all() -> ACL {
-    ACL::new(vec![], "deny", None)
+fn deny_all() -> TestAccessProvider {
+    TestAccessProvider::new("deny", false)
 }
 
 #[test]
@@ -132,7 +133,7 @@ fn acl_configured_but_the_internal_strategy_has_no_acl_step() {
     // The case the accessor exists for. `acl.is_some()` reports this as
     // protected; it is not.
     let registry = registry_with(&[("system.control.reload_module", true)], true);
-    let mut ex = Executor::with_strategy_name(registry, Arc::new(Config::default()), "internal")
+    let mut ex = Executor::with_strategy_name(registry, ExecutorSettings::default(), "internal")
         .expect("internal preset must exist");
     ex.set_acl(deny_all());
     let state = ex.governance_state();
@@ -173,7 +174,7 @@ fn a_custom_step_named_acl_check_is_not_the_builtin_gate() {
     let registry = registry_with(&[("system.control.reload_module", true)], true);
     let strategy = ExecutionStrategy::new("lookalike", vec![Box::new(LookalikeAclCheck)])
         .expect("strategy should build");
-    let mut ex = Executor::with_strategy(registry, Arc::new(Config::default()), strategy);
+    let mut ex = Executor::with_settings_and_strategy(registry, ExecutorSettings::default(), strategy);
     ex.set_acl(deny_all());
 
     let state = ex.governance_state();

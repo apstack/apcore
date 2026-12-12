@@ -1,10 +1,10 @@
+import { testAccessProvider } from './access-provider.js';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { Kind, Type, TypeRegistry } from '@sinclair/typebox';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  ACL,
   CancelToken,
   Context,
   createAnnotations,
@@ -18,9 +18,7 @@ import {
   type ApprovalRequest,
   type PolicyEvaluationRequest,
 } from '../src/index.js';
-import { ExtensionManager } from '../src/full.js';
-import { EventEmitter } from '../src/events/emitter.js';
-import { InMemoryExporter, TracingMiddleware } from '../src/observability/tracing.js';
+import { EventEmitter } from './legacy-events/emitter.js';
 import { Middleware } from '../src/middleware/index.js';
 import { findFixturesRoot } from './spec-repo.js';
 
@@ -159,48 +157,11 @@ describe('post_validation_policy.json', () => {
 });
 
 describe('post-validation policy executor integration', () => {
-  it.each([true, false])('records scoped policy audit data with event emitter enabled: %s', async (enableEvents) => {
-    const { registry } = await makeRegistry();
-    const exporter = new InMemoryExporter();
-    const emitter = enableEvents ? new EventEmitter() : null;
-    const onEvent = vi.fn();
-    emitter?.subscribe({ onEvent, eventPattern: 'apcore.policy.decision' });
-    const acl = new ACL([{
-      callers: ['@external'], targets: [moduleId], effect: 'allow', description: '', conditions: { scopes: ['execute'] },
-    }]);
-    const executor = new Executor({
-      registry, acl, eventEmitter: emitter, middlewares: [new TracingMiddleware(exporter)],
-      policyEvaluator: { async evaluate() { return { decision: 'allow', ruleId: 'orders.rule-1' }; } },
-    });
-    const subject = createIdentity('subject', 'user', [], { hidden: 'subject-attribute' }, { scopes: ['execute'] });
-    const actor = createIdentity('actor', 'agent', [], { hidden: 'actor-attribute' });
-    const context = Context.create(subject.delegate(actor, ['execute']));
-    const expected = {
-      decision: 'allow', rule_id: 'orders.rule-1', sensitive_fields: ['/secret'],
-      actor_id: 'actor', subject_id: 'subject', delegation_depth: 1,
-    };
-
-    await executor.validate(moduleId, input, context);
-    expect(onEvent).not.toHaveBeenCalled();
-    expect(exporter.getSpans().flatMap(span => span.events)).not.toContainEqual(
-      expect.objectContaining({ name: 'apcore.policy.decision' }),
-    );
-
-    await executor.call(moduleId, input, context);
-    await emitter?.flush();
-    if (enableEvents) {
-      expect(onEvent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-        eventType: 'apcore.policy.decision', data: expected,
-      }));
-    }
-    expect(exporter.getSpans().flatMap(span => span.events))
-      .toContainEqual({ name: 'apcore.policy.decision', ...expected });
-  });
 
   it('does not expose an ACL-rejected preflight to the evaluator or preview', async () => {
     const { registry, preview } = await makeRegistry();
     const evaluate = vi.fn(async () => ({ decision: 'allow' as const }));
-    const executor = new Executor({ registry, acl: new ACL([], 'deny'), policyEvaluator: { evaluate } });
+    const executor = new Executor({ registry, acl: testAccessProvider('deny'), policyEvaluator: { evaluate } });
     const report = await executor.validate(moduleId, input);
     expect(report.valid).toBe(false);
     expect(evaluate).not.toHaveBeenCalled();
@@ -324,11 +285,11 @@ describe('post-validation policy executor integration', () => {
 
   it('registers a code-only evaluator on just one executor', async () => {
     const { registry } = await makeRegistry();
-    const enabled = new Executor({ registry });
+    const enabled = new Executor({
+      registry,
+      policyEvaluator: { async evaluate() { return { decision: 'deny' }; } },
+    });
     const normal = new Executor({ registry });
-    const manager = new ExtensionManager();
-    manager.register('policy_evaluator', { async evaluate() { return { decision: 'deny' }; } });
-    manager.apply(registry, enabled);
     await expect(enabled.call(moduleId, input)).rejects.toMatchObject({ code: 'POLICY_DENIED' });
     await expect(normal.call(moduleId, input)).resolves.toEqual(input);
   });

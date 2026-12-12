@@ -1,9 +1,5 @@
 /**
- * Browser-safe portion of the schema loader.
- *
- * Contains the runtime-neutral pieces — JSON-Schema-to-TypeBox conversion and
- * canonical-form async hashing — used by both the Node-side `SchemaLoader` and
- * the browser entry point.
+ * Portable schema conversion and canonical hashing.
  *
  * No `node:*` imports may be added here. The transitive import graph is
  * audited by `tests/browser-entry.test.ts`.
@@ -11,23 +7,29 @@
 
 import { Kind, OptionalKind, ReadonlyKind, TransformKind, Type, TypeRegistry, type TSchema } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
-import { applicatorFailure, containsNeedsEvaluator, hasApplicatorKeyword } from './applicators.js';
+import { applicatorFailure, containsNeedsEvaluator, hasApplicatorKeyword, needsOwnProperties } from './applicators.js';
 import { SchemaCircularRefError, SchemaNotFoundError } from '../errors.js';
 import { compareCodePoints } from '../utils/compare-code-points.js';
 import { sha256Hex } from '../utils/sha256.js';
 import {
   createRedactionReferenceContext,
+  localDynamicAnchorName,
+  resolveLocalDynamicSchemaReference,
   resolveLocalSchemaReference,
+  schemaResourceUri,
+  selectDynamicAnchor,
   type RedactionReferenceContext,
 } from '../utils/redaction-references.js';
 import { KEYWORD_MARKER } from './constants.js';
 import { CONVERTED_ARTIFACT_DOCUMENT, lowerArtifactReferences } from './artifact-reference.js';
+import { DRAFT_2020_12_METASCHEMAS } from './draft-2020-12-metaschemas.js';
 
 const sourceSchemas = new WeakMap<TSchema, Record<string, unknown>>();
 const artifactValidationSchemas = new WeakMap<TSchema, TSchema>();
 const artifactValidation = new WeakSet<TSchema>();
 const nativeArtifactRoots = new WeakMap<Record<string, unknown>, TSchema>();
 const referenceContexts = new WeakMap<Record<string, unknown>, RedactionReferenceContext>();
+let standardReferenceContext: RedactionReferenceContext | undefined;
 
 /** @internal Return the original schema document for schema-aware capture. */
 export function sourceSchemaFor(schema: Record<string, unknown>): Record<string, unknown> {
@@ -110,19 +112,19 @@ function _compileArtifactValidation(lowered: ReturnType<typeof lowerArtifactRefe
   return compiled;
 }
 
-function _convert(schema: Record<string, unknown> | boolean, root: Record<string, unknown>): TSchema {
+function _convert(schema: Record<string, unknown> | boolean, root: Record<string, unknown>, applicators = true): TSchema {
   if (typeof schema === 'boolean') return schema ? Type.Unknown() : Type.Never();
   if (nativeArtifactRoots.has(root) && Kind in schema) {
     return _convertNativeArtifactNode(schema as TSchema, root);
   }
   const ref = typeof schema['$ref'] === 'string' ? _convertRef(schema['$ref'], schema, root) : null;
+  const dynamic = typeof schema['$dynamicRef'] === 'string'
+    ? _convertRef(schema['$dynamicRef'], schema, root, true)
+    : null;
 
   const rawType = schema['type'];
   const schemaType = rawType as string | undefined;
 
-  // A `type` array converts each branch through `_convert`, so every branch
-  // already carries the applicator keywords; adding them once more on the union
-  // node would only duplicate the work.
   const isTypeUnion = Array.isArray(rawType);
 
   let result: TSchema;
@@ -138,7 +140,7 @@ function _convert(schema: Record<string, unknown> | boolean, root: Record<string
     // No `type` at all — the combinator and bare constraint keywords are the
     // whole schema.
     const typed = _convertTypeless(schema, root);
-    const result = ref === null ? typed : Type.Intersect([ref, typed]);
+    const result = _withReferences(typed, ref, dynamic);
     return _annotate(_withApplicators(result, schema, root), schema);
   }
 
@@ -148,9 +150,16 @@ function _convert(schema: Record<string, unknown> | boolean, root: Record<string
   // `{type: ["string","boolean"], enum: ["always","auto","never"]}` accepted any
   // string at all — apcore-rust and apcore-python both reject a non-member.
   result = _intersectWithCombinator(result, schema, root);
-  if (ref !== null) result = Type.Intersect([ref, result]);
+  result = _withReferences(result, ref, dynamic);
 
-  return _annotate(isTypeUnion ? result : _withApplicators(result, schema, root), schema);
+  return _annotate(applicators ? _withApplicators(result, schema, root) : result, schema);
+}
+
+function _withReferences(schema: TSchema, ref: TSchema | null, dynamic: TSchema | null): TSchema {
+  if (dynamic !== null) {
+    return ref === null ? Type.Intersect([dynamic, schema]) : Type.Intersect([ref, dynamic, schema]);
+  }
+  return ref === null ? schema : Type.Intersect([ref, schema]);
 }
 
 /**
@@ -214,7 +223,7 @@ function _convertTypeUnion(
   const branchSchema = _typeBranchSchema(schema);
   const branches = types
     .filter((t): t is string => typeof t === 'string')
-    .map((t) => _convert({ ...branchSchema, type: t }, root));
+    .map((t) => _convert({ ...branchSchema, type: t }, root, false));
   return branches.length > 0 ? Type.Union(branches) : Type.Unknown();
 }
 
@@ -226,7 +235,7 @@ function _convertTypeUnion(
  */
 function _typeBranchSchema(schema: Record<string, unknown>): Record<string, unknown> {
   const branchSchema: Record<string, unknown> = { ...schema };
-  for (const keyword of ['description', 'title', '$ref', ...COMBINATOR_KEYWORDS]) {
+  for (const keyword of ['description', 'title', '$ref', '$dynamicRef', ...COMBINATOR_KEYWORDS]) {
     delete branchSchema[keyword];
   }
   return branchSchema;
@@ -244,7 +253,6 @@ function _typeBranchSchema(schema: Record<string, unknown>): Record<string, unkn
  * `APPLICATOR_KEYWORDS` — are asserted by `./applicators.js` through the custom
  * kind {@link APPLICATOR_KIND}.
  */
-const STRING_CONSTRAINTS: readonly string[] = ['minLength', 'maxLength', 'pattern', 'format'];
 const NUMERIC_CONSTRAINTS: readonly string[] = [
   'minimum',
   'maximum',
@@ -272,6 +280,7 @@ function _convertObject(
 ): TSchema {
   const properties = schema['properties'] as Record<string, Record<string, unknown> | boolean> | undefined;
   const required = new Set((schema['required'] as string[]) ?? []);
+  if (needsOwnProperties(schema)) return Type.Object({}, _constraintOptions(schema, OBJECT_CONSTRAINTS));
   const additional = _additionalPropertiesOption(schema, root);
   const opts = { ..._constraintOptions(schema, OBJECT_CONSTRAINTS), ...additional };
 
@@ -344,7 +353,7 @@ function _convertArray(
 }
 
 function _convertString(schema: Record<string, unknown>): TSchema {
-  const opts = _constraintOptions(schema, STRING_CONSTRAINTS);
+  const opts = _constraintOptions(schema, ['format']);
   // The `format` value is carried through verbatim: JSON Schema 2020-12 §7.2.1
   // makes it an annotation, so it belongs on the schema but must not become an
   // assertion (apexe#32). Neutralising it for TypeBox's structural check is the
@@ -377,21 +386,21 @@ function _convertNumeric(
  * way constantly, and dropping them made every such condition vacuously true.
  */
 const BARE_CONSTRAINT_GROUPS: readonly {
-  readonly type: string;
   readonly keywords: readonly string[];
   readonly node: () => TSchema;
+  readonly constrain: (schema: RawSchema, root: RawSchema) => TSchema;
 }[] = [
-  { type: 'string', keywords: STRING_CONSTRAINTS, node: () => Type.String() },
-  { type: 'number', keywords: NUMERIC_CONSTRAINTS, node: () => Type.Number() },
+  { keywords: ['format'], node: () => Type.String(), constrain: _convertString },
+  { keywords: NUMERIC_CONSTRAINTS, node: () => Type.Number(), constrain: (schema) => _convertNumeric(schema, Type.Number) },
   {
-    type: 'array',
     keywords: [...ARRAY_CONSTRAINTS, 'items', 'contains'],
     node: () => Type.Array(Type.Unknown()),
+    constrain: _convertArray,
   },
   {
-    type: 'object',
     keywords: [...OBJECT_CONSTRAINTS, 'properties', 'required', 'additionalProperties'],
     node: () => Type.Object({}),
+    constrain: _convertObject,
   },
 ];
 
@@ -434,11 +443,12 @@ function _bareConstraintMembers(
   schema: Record<string, unknown>,
   root: Record<string, unknown>,
 ): TSchema[] {
-  const branchSchema = _typeBranchSchema(schema);
   const members: TSchema[] = [];
   for (const group of BARE_CONSTRAINT_GROUPS) {
-    if (!group.keywords.some((keyword) => keyword in branchSchema)) continue;
-    const constrained = _convert({ ...branchSchema, type: group.type }, root);
+    if (!group.keywords.some((keyword) => keyword in schema)) continue;
+    // Applicators run once against the original node, with its sibling
+    // references and branches available to collect evaluation annotations.
+    const constrained = group.constrain(schema, root);
     members.push(Type.Union([constrained, Type.Not(group.node())]));
   }
   return members;
@@ -549,6 +559,45 @@ const REF_KIND = 'apcore:Ref';
 /** Converted `$ref` targets, keyed by target sub-schema then by root document. */
 const _refTargetCache = new WeakMap<object, WeakMap<object, TSchema>>();
 
+type RawSchema = Record<string, unknown>;
+
+interface ReferenceEvaluation {
+  readonly scopes: Set<string>;
+  readonly activeTargets: Readonly<{ schema: RawSchema; value: unknown; resourceCount: number }>[];
+}
+
+const referenceEvaluations = new WeakMap<RawSchema, ReferenceEvaluation>();
+
+function _referencesFor(root: RawSchema): RedactionReferenceContext {
+  let references = referenceContexts.get(root);
+  if (references === undefined) {
+    standardReferenceContext ??= createRedactionReferenceContext(DRAFT_2020_12_METASCHEMAS);
+    references = createRedactionReferenceContext(root, standardReferenceContext);
+    referenceContexts.set(root, references);
+  }
+  return references;
+}
+
+function _withReferenceScope<T>(root: RawSchema, from: RawSchema, evaluate: () => T): T {
+  const context = _referencesFor(root);
+  if (!context.hasDynamicReferences) return evaluate();
+  const scope = schemaResourceUri(context, from);
+  let evaluation = referenceEvaluations.get(root);
+  const initial = evaluation === undefined;
+  if (evaluation === undefined) {
+    evaluation = { scopes: new Set([context.rootUri]), activeTargets: [] };
+    referenceEvaluations.set(root, evaluation);
+  }
+  const entered = !evaluation.scopes.has(scope);
+  if (entered) evaluation.scopes.add(scope);
+  try {
+    return evaluate();
+  } finally {
+    if (entered) evaluation.scopes.delete(scope);
+    if (initial) referenceEvaluations.delete(root);
+  }
+}
+
 function _checkRef(
   target: Record<string, unknown>,
   root: Record<string, unknown>,
@@ -571,10 +620,34 @@ function _checkRef(
 if (!TypeRegistry.Has(REF_KIND)) {
   TypeRegistry.Set(REF_KIND, (schema, value): boolean => {
     const node = schema as {
-      apcoreRefTarget: Record<string, unknown>;
-      apcoreRefRoot: Record<string, unknown>;
+      apcoreRefTarget: RawSchema | boolean;
+      apcoreRefRoot: RawSchema;
+      apcoreRefFrom?: RawSchema;
+      apcoreRefName?: string;
+      apcoreDynamicAnchor?: string;
     };
-    return _checkRef(node.apcoreRefTarget, node.apcoreRefRoot, value);
+    const { apcoreRefRoot: root, apcoreRefFrom: from, apcoreRefName: name } = node;
+    const initial = node.apcoreRefTarget;
+    if (from === undefined) return typeof initial === 'boolean' ? initial : _checkRef(initial, root, value);
+    return _withReferenceScope(root, from, () => {
+      const evaluation = referenceEvaluations.get(root)!;
+      const anchor = node.apcoreDynamicAnchor;
+      const target = anchor === undefined
+        ? initial
+        : selectDynamicAnchor(_referencesFor(root), anchor, evaluation.scopes) ?? initial;
+      if (typeof target === 'boolean') return target;
+      const resourceCount = evaluation.scopes.size;
+      if (evaluation.activeTargets.some((frame) =>
+        frame.schema === target && frame.resourceCount === resourceCount && Object.is(frame.value, value))) {
+        throw new SchemaCircularRefError(name ?? '');
+      }
+      evaluation.activeTargets.push({ schema: target, value, resourceCount });
+      try {
+        return _checkRef(target, root, value);
+      } finally {
+        evaluation.activeTargets.pop();
+      }
+    });
   });
 }
 
@@ -582,25 +655,35 @@ function _resolveRefTarget(
   ref: string,
   schema: Record<string, unknown>,
   root: Record<string, unknown>,
+  dynamic = false,
 ): Record<string, unknown> | boolean | undefined {
-  let references = referenceContexts.get(root);
-  if (references === undefined) {
-    references = createRedactionReferenceContext(root);
-    referenceContexts.set(root, references);
-  }
-  return resolveLocalSchemaReference(ref === '#/' ? '#' : ref, references, schema);
+  const context = _referencesFor(root);
+  return dynamic
+    ? resolveLocalDynamicSchemaReference(ref, context, schema, referenceEvaluations.get(root)?.scopes ?? [context.rootUri])
+    : resolveLocalSchemaReference(ref === '#/' ? '#' : ref, context, schema);
 }
 
 function _convertRef(
   ref: string,
   schema: Record<string, unknown>,
   root: Record<string, unknown>,
+  dynamic = false,
 ): TSchema {
-  const target = _resolveRefTarget(ref, schema, root);
+  const target = dynamic
+    ? resolveLocalSchemaReference(ref, _referencesFor(root), schema)
+    : _resolveRefTarget(ref, schema, root);
   if (target === undefined) throw new SchemaNotFoundError(ref);
-  if (target === schema) throw new SchemaCircularRefError(ref);
+  if (target === schema && !dynamic) throw new SchemaCircularRefError(ref);
   if (typeof target === 'boolean') return _convert(target, root);
-  return Type.Unsafe({ [Kind]: REF_KIND, apcoreRefTarget: target, apcoreRefRoot: root });
+  const anchor = dynamic ? localDynamicAnchorName(ref, target) : undefined;
+  return Type.Unsafe({
+    [Kind]: REF_KIND,
+    apcoreRefTarget: target,
+    apcoreRefRoot: root,
+    ...(_referencesFor(root).hasDynamicReferences && {
+      apcoreRefFrom: schema, apcoreRefName: ref, apcoreDynamicAnchor: anchor,
+    }),
+  });
 }
 
 /**
@@ -657,7 +740,10 @@ export function convertedApplicatorFailure(node: unknown, value: unknown): strin
   const { apcoreSchema, apcoreRoot } = applicator;
   return applicatorFailure(
     apcoreSchema, value, _subSchemaChecker(apcoreRoot),
-    (reference, fromSchema) => _resolveRefTarget(reference, fromSchema, apcoreRoot),
+    {
+      resolve: (reference, fromSchema, dynamic) => _resolveRefTarget(reference, fromSchema, apcoreRoot, dynamic),
+      within: (fromSchema, evaluate) => _withReferenceScope(apcoreRoot, fromSchema, evaluate),
+    },
   );
 }
 

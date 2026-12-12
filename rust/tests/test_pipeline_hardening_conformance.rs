@@ -578,7 +578,7 @@ async fn assert_timeout_case(id: &str) {
     strategy
         .insert_after(custom["after"].as_str().unwrap(), Box::new(step))
         .unwrap();
-    let executor = apcore::Executor::with_strategy(registry, apcore::Config::default(), strategy);
+    let executor = apcore::Executor::with_settings_and_strategy(registry, apcore::executor::ExecutorSettings::default(), strategy);
     let result = executor
         .call("fixture.module", serde_json::json!({}), None, None)
         .await;

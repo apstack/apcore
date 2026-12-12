@@ -6,17 +6,29 @@ from typing import Any
 
 import pytest
 
-from apcore import APCore, CallBudget, CancelToken, Context, Executor, Middleware, Registry
-from apcore.approval import ApprovalRequest, ApprovalResult, CallbackApprovalHandler
+from apcore import (
+    APCore, APCoreOptions, AllowAllAuthorizer, CallBudget, CancelToken, Context, InMemoryAuditSink, Middleware,
+)
+from apcore.approval import ApprovalRequest, ApprovalResult, InMemoryGovernedApprovalHandler
+from apcore.audit import AuditRecord
 from apcore.errors import ApprovalPendingError, CallBudgetExceededError, InvalidInputError, ModuleError
 from apcore.middleware.base import RetrySignal
-from apcore.pipeline import ConfigurationError
 from conformance.canonical_fixtures import load_fixture
+
+
+def _client(
+    *, approval_handler: InMemoryGovernedApprovalHandler | None = None, audit_sink: InMemoryAuditSink | None = None
+) -> APCore:
+    return APCore(options=APCoreOptions(
+        authorizer=AllowAllAuthorizer(),
+        audit_sink=audit_sink if audit_sink is not None else InMemoryAuditSink(),
+        approval_handler=approval_handler,
+    ))
 
 
 @pytest.mark.parametrize("case", load_fixture("call_budget.json")["test_cases"], ids=lambda case: case["id"])
 async def test_canonical_call_budget(case: dict[str, Any]) -> None:
-    client = APCore()
+    client = _client()
     module_id = case["module_id"]
 
     @client.module(module_id)
@@ -47,7 +59,7 @@ async def test_canonical_call_budget(case: dict[str, Any]) -> None:
 
 
 async def test_large_aggregate_snapshot_stays_in_the_portable_integer_range() -> None:
-    client = APCore()
+    client = _client()
     maximum = (1 << 53) - 1
     budget = CallBudget()
     root = Context.create().with_budget(budget)
@@ -64,7 +76,7 @@ async def test_large_aggregate_snapshot_stays_in_the_portable_integer_range() ->
 
 
 async def test_budget_preflight_is_free_and_actual_cost_replaces_the_estimate() -> None:
-    client = APCore()
+    client = _client()
 
     @client.module("budget.calculate")
     def calculate(actual: int, ctx: Context[Any]) -> int:
@@ -95,7 +107,7 @@ async def test_budget_preflight_is_free_and_actual_cost_replaces_the_estimate() 
 
 @pytest.mark.parametrize("max_calls, max_cost", [(0, None), (None, 0)])
 async def test_preflight_ignores_budget_limits(max_calls: int | None, max_cost: int | None) -> None:
-    client = APCore()
+    client = _client()
 
     @client.module("budget.preflight")
     def target() -> bool:
@@ -109,7 +121,7 @@ async def test_preflight_ignores_budget_limits(max_calls: int | None, max_cost: 
 
 
 async def test_handler_can_preserve_its_result_after_a_reported_cost_overrun() -> None:
-    client = APCore()
+    client = _client()
     budget = CallBudget(max_cost=1)
     context = Context.create().with_budget(budget)
 
@@ -127,13 +139,7 @@ async def test_handler_can_preserve_its_result_after_a_reported_cost_overrun() -
 
 
 async def test_pending_approval_precedes_the_dispatch_cost_check() -> None:
-    executor = Executor(Registry())
-    client = APCore(executor=executor)
-
-    async def approve(request: ApprovalRequest) -> ApprovalResult:
-        return ApprovalResult("pending", approval_id="cost-review")
-
-    executor.set_approval_handler(CallbackApprovalHandler(approve))
+    client = _client(approval_handler=InMemoryGovernedApprovalHandler(default_decision="pending"))
 
     @client.module("budget.review", requires_approval=True)
     def review() -> bool:
@@ -148,16 +154,15 @@ async def test_pending_approval_precedes_the_dispatch_cost_check() -> None:
 
 
 async def test_budget_holds_a_concurrent_slot_then_releases_on_pending() -> None:
-    executor = Executor(Registry())
-    client = APCore(executor=executor)
     entered, unblock = asyncio.Event(), asyncio.Event()
 
-    async def approve(request: ApprovalRequest) -> ApprovalResult:
-        entered.set()
-        await unblock.wait()
-        return ApprovalResult("pending", approval_id="review-1")
+    class PendingHandler(InMemoryGovernedApprovalHandler):
+        async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
+            entered.set()
+            await unblock.wait()
+            return await super().request_approval(request)
 
-    executor.set_approval_handler(CallbackApprovalHandler(approve))
+    client = _client(approval_handler=PendingHandler(default_decision="pending"))
 
     @client.module("budget.pending", requires_approval=True)
     def pending() -> int:
@@ -182,9 +187,8 @@ async def test_budget_holds_a_concurrent_slot_then_releases_on_pending() -> None
     assert await client.call_async("budget.direct", {}, ctx) == {"result": 1}
 
 
-async def test_budget_charges_started_retries_and_counts_streams_once() -> None:
-    executor = Executor(Registry())
-    client = APCore(executor=executor)
+async def test_budget_charges_distinct_invocations_and_counts_streams_once() -> None:
+    client = _client()
 
     @client.module("budget.retry")
     def fail(retry: bool) -> bool:
@@ -201,7 +205,10 @@ async def test_budget_charges_started_retries_and_counts_streams_once() -> None:
     client.use(RetryOnce())
     budget = CallBudget(max_calls=3, estimated_costs={"budget.retry": 2, "budget.stream": 1})
     ctx: Context[Any] = Context.create().with_budget(budget)
-    assert (await executor.call_async_with_trace("budget.retry", {"retry": False}, ctx))[0] == {"result": True}
+    with pytest.raises(ModuleError):
+        await client.call_async("budget.retry", {"retry": False}, ctx)
+    assert budget.snapshot().calls_used == 1
+    assert await client.call_async("budget.retry", {"retry": True}, ctx) == {"result": True}
     assert budget.snapshot().calls_used == 2
     assert budget.snapshot().cost_used == 4
 
@@ -229,18 +236,20 @@ async def test_budget_charges_started_retries_and_counts_streams_once() -> None:
 async def test_budget_releases_a_reservation_on_pre_dispatch_cancellation() -> None:
     from apcore.cancel import ExecutionCancelledError
 
-    client = APCore()
     token = CancelToken()
+
+    class CancelBeforeDispatch(InMemoryAuditSink):
+        async def record(self, entry: AuditRecord):
+            if entry.phase == "intent":
+                token.cancel()
+            return await super().record(entry)
+
+    client = _client(audit_sink=CancelBeforeDispatch())
 
     @client.module("budget.cancel")
     def never() -> int:
         raise AssertionError("Cancelled execution must not dispatch")
 
-    class Cancel(Middleware):
-        def before(self, module_id: str, inputs: dict[str, Any], context: Context[Any]) -> None:
-            token.cancel()
-
-    client.use(Cancel())
     budget = CallBudget(max_calls=1)
     base: Context[Any] = Context.create(cancel_token=token)
     with pytest.raises(ExecutionCancelledError):
@@ -248,9 +257,8 @@ async def test_budget_releases_a_reservation_on_pre_dispatch_cancellation() -> N
     assert budget.snapshot().calls_reserved == budget.snapshot().calls_used == 0
 
 
-async def test_budget_rejects_missing_guard_and_is_shared_by_nested_calls() -> None:
-    executor = Executor(Registry())
-    client = APCore(executor=executor)
+async def test_budget_is_shared_by_nested_governed_calls() -> None:
+    client = _client()
     entered: list[str] = []
 
     @client.module("budget.parent")
@@ -266,9 +274,6 @@ async def test_budget_rejects_missing_guard_and_is_shared_by_nested_calls() -> N
 
     budget = CallBudget(max_calls=1)
     ctx: Context[Any] = Context.create().with_budget(budget)
-    with pytest.raises(ConfigurationError):
-        await executor.call_async_with_trace("budget.parent", {}, ctx, strategy="minimal")
-    assert entered == []
     with pytest.raises(CallBudgetExceededError):
         await client.call_async("budget.parent", {}, ctx)
     assert entered == ["parent"]

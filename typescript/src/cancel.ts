@@ -122,7 +122,7 @@ export class CancelToken {
     return this._signal;
   }
 
-  /** @internal The invocation owner can still cancel recovery after this attempt timed out. */
+  /** The parent's signal, which can still cancel recovery after this token's own deadline expires. */
   get parentSignal(): AbortSignal | undefined {
     return this._parent?.signal;
   }

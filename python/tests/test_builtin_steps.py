@@ -389,10 +389,9 @@ class TestModuleBoundaryDoesNotCoerceTypes:
 
     @staticmethod
     def _model(name: str) -> Any:
-        from apcore.config import Config
-        from apcore.schema.loader import SchemaLoader
+        from apcore.schema.model import SchemaModelCompiler
 
-        return SchemaLoader(Config({})).generate_model(
+        return SchemaModelCompiler().generate_model(
             {
                 "type": "object",
                 "properties": {"a": {"type": "integer"}},
@@ -423,10 +422,9 @@ class TestModuleBoundaryDoesNotCoerceTypes:
 
     @staticmethod
     def _bool_model(name: str) -> Any:
-        from apcore.config import Config
-        from apcore.schema.loader import SchemaLoader
+        from apcore.schema.model import SchemaModelCompiler
 
-        return SchemaLoader(Config({})).generate_model(
+        return SchemaModelCompiler().generate_model(
             {
                 "type": "object",
                 "properties": {"flag": {"type": "boolean"}},
@@ -592,10 +590,9 @@ class TestFormatWarningAtTheValidationBoundary:
     """
 
     def _model(self, tmp_path: Path, name: str) -> Any:
-        from apcore.config import Config
-        from apcore.schema.loader import SchemaLoader
+        from apcore.schema.model import SchemaModelCompiler
 
-        loader = SchemaLoader(Config({}), schemas_dir=tmp_path)
+        loader = SchemaModelCompiler()
         return loader.generate_model(
             {
                 "type": "object",

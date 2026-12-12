@@ -8,12 +8,12 @@ import { CancelToken } from '../src/cancel.js';
 import { MiddlewareManager } from '../src/middleware/manager.js';
 import { BeforeMiddleware, AfterMiddleware } from '../src/middleware/index.js';
 import { Registry } from '../src/registry/registry.js';
-import { Config } from '../src/config.js';
+import { TestConfig as Config } from './fixtures/settings-input.js';
 import { CTX_GLOBAL_DEADLINE } from '../src/executor.js';
 import type { PipelineContext, StepResult } from '../src/pipeline.js';
 import type { ApprovalHandler, ApprovalResult } from '../src/approval.js';
 import { createApprovalResult } from '../src/approval.js';
-import type { ACL } from '../src/acl.js';
+import type { AclProvider } from '../src/acl-provider.js';
 import {
   BuiltinContextCreation,
   BuiltinCallChainGuard,
@@ -67,11 +67,11 @@ function makeRegistry(modules: Record<string, Record<string, unknown>> = {}): Re
   return reg;
 }
 
-function makeMockACL(allowed: boolean): ACL {
+function makeMockACL(allowed: boolean): AclProvider {
   return {
     check: vi.fn().mockReturnValue(allowed),
     asyncCheck: vi.fn().mockResolvedValue(allowed),
-  } as unknown as ACL;
+  } as unknown as AclProvider;
 }
 
 function makeMockApprovalHandler(result: ApprovalResult): ApprovalHandler {
@@ -687,7 +687,7 @@ describe('buildStandardStrategy', () => {
     const reg = makeRegistry();
     const mm = new MiddlewareManager();
     const strategy = buildStandardStrategy({
-      config: null,
+      settings: null,
       registry: reg,
       acl: null,
       approvalHandler: null,
@@ -702,7 +702,7 @@ describe('buildStandardStrategy', () => {
     const reg = makeRegistry();
     const mm = new MiddlewareManager();
     const strategy = buildStandardStrategy({
-      config: null,
+      settings: null,
       registry: reg,
       acl: null,
       approvalHandler: null,
@@ -729,7 +729,7 @@ describe('buildStandardStrategy', () => {
     const reg = makeRegistry();
     const mm = new MiddlewareManager();
     const strategy = buildStandardStrategy({
-      config: null,
+      settings: null,
       registry: reg,
       acl: null,
       approvalHandler: null,

@@ -6,8 +6,7 @@ from typing import Any
 
 import pytest
 
-from apcore.acl import ACL, ACLRule
-from apcore.config import Config
+from acl_provider_fixture import MemoryAclProvider, ProviderRule
 from apcore.context import Context, Identity
 from apcore.errors import (
     ACLDeniedError,
@@ -17,8 +16,8 @@ from apcore.errors import (
     ModuleExecuteError,
     ModuleTimeoutError,
 )
-from apcore.executor import Executor
-from apcore.middleware import LoggingMiddleware, Middleware
+from apcore.executor import Executor, ExecutorSettings
+from apcore.middleware import Middleware
 from apcore.registry import Registry
 
 
@@ -44,16 +43,10 @@ class TestFullPipeline:
 
     def test_full_pipeline_with_acl_allow(self, mock_registry: Registry) -> None:
         """ACL allow rule permits the call."""
-        acl = ACL(rules=[ACLRule(callers=["*"], targets=["*"], effect="allow")])
+        acl = MemoryAclProvider(rules=[ProviderRule(callers=["*"], targets=["*"], effect="allow")])
         ex = Executor(registry=mock_registry, acl=acl)
         result = ex.call("test.sync_module", {"name": "Bob"})
         assert result == {"greeting": "Hello, Bob!"}
-
-    def test_full_pipeline_with_logging_middleware(self, mock_registry: Registry) -> None:
-        """LoggingMiddleware does not interfere with the pipeline."""
-        ex = Executor(registry=mock_registry, middlewares=[LoggingMiddleware()])
-        result = ex.call("test.sync_module", {"name": "Charlie"})
-        assert result == {"greeting": "Hello, Charlie!"}
 
 
 # === Call Chain Tests ===
@@ -81,8 +74,8 @@ class TestCallChain:
     def test_depth_exceeded(self, mock_registry: Registry, chain_module_factory: Any) -> None:
         """Self-recursive call chain exceeds max_call_depth."""
         chain_module_factory("mod.recursive", calls="mod.recursive")
-        config = Config(data={"executor": {"max_call_depth": 5, "max_module_repeat": 100}})
-        ex = Executor(registry=mock_registry, config=config)
+        config = ExecutorSettings(max_call_depth=5, max_module_repeat=100)
+        ex = Executor(registry=mock_registry, settings=config)
         with pytest.raises(CallDepthExceededError):
             ex.call("mod.recursive", {"name": "deep"})
 
@@ -95,7 +88,7 @@ class TestACLIntegration:
 
     def test_acl_denial(self, mock_registry: Registry) -> None:
         """ACL deny-all rule raises ACLDeniedError."""
-        acl = ACL(rules=[ACLRule(callers=["*"], targets=["*"], effect="deny")])
+        acl = MemoryAclProvider(rules=[ProviderRule(callers=["*"], targets=["*"], effect="deny")])
         ex = Executor(registry=mock_registry, acl=acl)
         with pytest.raises(ACLDeniedError) as exc_info:
             ex.call("test.sync_module", {"name": "test"})
@@ -103,9 +96,9 @@ class TestACLIntegration:
 
     def test_acl_context_conditions(self, mock_registry: Registry) -> None:
         """ACL with identity_types condition enforces correctly."""
-        acl = ACL(
+        acl = MemoryAclProvider(
             rules=[
-                ACLRule(
+                ProviderRule(
                     callers=["*"],
                     targets=["test.*"],
                     effect="allow",
@@ -200,8 +193,8 @@ class TestTimeoutIntegration:
 
     def test_timeout_with_slow_module(self, mock_registry: Registry) -> None:
         """Short timeout with slow module raises ModuleTimeoutError."""
-        config = Config(data={"executor": {"default_timeout": 100}})
-        ex = Executor(registry=mock_registry, config=config)
+        config = ExecutorSettings(default_timeout_ms=100)
+        ex = Executor(registry=mock_registry, settings=config)
         with pytest.raises(ModuleTimeoutError) as exc_info:
             ex.call("test.slow_module", {})
         assert exc_info.value.module_id == "test.slow_module"
@@ -210,8 +203,8 @@ class TestTimeoutIntegration:
     @pytest.mark.asyncio
     async def test_async_timeout_with_slow_module(self, mock_registry: Registry) -> None:
         """Async timeout with slow module raises ModuleTimeoutError."""
-        config = Config(data={"executor": {"default_timeout": 100}})
-        ex = Executor(registry=mock_registry, config=config)
+        config = ExecutorSettings(default_timeout_ms=100)
+        ex = Executor(registry=mock_registry, settings=config)
         with pytest.raises(ModuleTimeoutError):
             await ex.call_async("test.slow_module", {})
 
@@ -228,10 +221,10 @@ class TestPublicAPIExports:
         assert Executor is not None
 
     def test_acl_importable(self) -> None:
-        from apcore import ACL, ACLRule
+        from acl_provider_fixture import MemoryAclProvider, ProviderRule
 
-        assert ACL is not None
-        assert ACLRule is not None
+        assert MemoryAclProvider is not None
+        assert ProviderRule is not None
 
     def test_middleware_importable(self) -> None:
         from apcore import Middleware, MiddlewareManager
@@ -244,11 +237,6 @@ class TestPublicAPIExports:
 
         assert BeforeMiddleware is not None
         assert AfterMiddleware is not None
-
-    def test_logging_middleware_importable(self) -> None:
-        from apcore import LoggingMiddleware
-
-        assert LoggingMiddleware is not None
 
     def test_redact_sensitive_importable(self) -> None:
         from apcore import redact_sensitive

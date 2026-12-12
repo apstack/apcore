@@ -20,19 +20,16 @@ Framework: pytest + pytest-asyncio (asyncio_mode=auto).
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 from typing import Any
 
 import pytest
 from pydantic import BaseModel
 
 from apcore.errors import (
-    ConfigNotFoundError,
     InvalidInputError,
     ModuleNotFoundError,
 )
 from apcore.registry.registry import MODULE_ID_PATTERN, Registry
-from apcore.registry.scanner import scan_extensions
 from apcore.registry.types import ModuleDescriptor
 
 
@@ -325,87 +322,6 @@ def test_register_side_effect_ordering_load_then_event() -> None:
 # ===========================================================================
 # Contract: Scanner.scan_extensions
 # ===========================================================================
-
-
-def test_scan_extensions_input_root_missing_rejected(tmp_path: Path) -> None:
-    """registry_system.scan_extensions.input.root.missing"""
-    missing = tmp_path / "does_not_exist"
-    with pytest.raises(ConfigNotFoundError) as exc:
-        scan_extensions(missing)
-    assert exc.value.code == "CONFIG_NOT_FOUND"
-
-
-def test_scan_extensions_error_config_not_found(tmp_path: Path) -> None:
-    """registry_system.scan_extensions.error.CONFIG_NOT_FOUND"""
-    with pytest.raises(ConfigNotFoundError) as exc:
-        scan_extensions(tmp_path / "nope")
-    assert exc.value.code == "CONFIG_NOT_FOUND"
-
-
-def test_scan_extensions_return_ordered_records(tmp_path: Path) -> None:
-    """registry_system.scan_extensions.return.discovered_modules
-
-    On success returns a sequence of DiscoveredModule records (path + derived
-    module id) in stable filesystem-traversal order.
-    """
-    ext = tmp_path / "ext"
-    ext.mkdir()
-    (ext / "hello.py").write_text("class HelloModule: ...\n")
-    (ext / "greet.py").write_text("class GreetModule: ...\n")
-
-    results = scan_extensions(ext)
-    ids = {dm.canonical_id for dm in results}
-    assert ids == {"hello", "greet"}
-    # Records expose a concrete file path.
-    assert all(dm.file_path.suffix == ".py" for dm in results)
-
-
-def test_scan_extensions_property_async_false() -> None:
-    """registry_system.scan_extensions.property.async
-
-    Contract declares async: false.
-    """
-    import inspect
-
-    assert not inspect.iscoroutinefunction(scan_extensions)
-
-
-def test_scan_extensions_property_pure_false_reads_filesystem(tmp_path: Path) -> None:
-    """registry_system.scan_extensions.property.pure
-
-    Contract declares pure: false (reads the filesystem). Adding a file
-    changes the output for the same root argument.
-    """
-    ext = tmp_path / "ext"
-    ext.mkdir()
-    (ext / "a.py").write_text("class A: ...\n")
-    first = {dm.canonical_id for dm in scan_extensions(ext)}
-    (ext / "b.py").write_text("class B: ...\n")
-    second = {dm.canonical_id for dm in scan_extensions(ext)}
-    assert first == {"a"}
-    assert second == {"a", "b"}
-
-
-def test_scan_extensions_property_thread_safe(tmp_path: Path) -> None:
-    """registry_system.scan_extensions.property.thread_safe
-
-    Contract declares thread_safe: true (no shared mutable state). Concurrent
-    scans of the same root return consistent results.
-    """
-    ext = tmp_path / "ext"
-    ext.mkdir()
-    for i in range(5):
-        (ext / f"m{i}.py").write_text(f"class M{i}: ...\n")
-
-    async def run() -> list[set[str]]:
-        outs = await asyncio.gather(
-            *(asyncio.to_thread(lambda: {dm.canonical_id for dm in scan_extensions(ext)}) for _ in range(8))
-        )
-        return list(outs)
-
-    results = asyncio.run(run())
-    expected = {f"m{i}" for i in range(5)}
-    assert all(r == expected for r in results)
 
 
 # ===========================================================================

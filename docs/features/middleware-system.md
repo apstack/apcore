@@ -158,7 +158,7 @@ observability:
 
 ### RetryMiddleware
 
-`RetryMiddleware` acts in `on_error`: when the error is retryable (`error.retryable` is true), it waits for the backoff delay and returns a `RetrySignal` with the original inputs, so the Executor re-runs the pipeline. After `max_retries` retries, or for a non-retryable error, it returns nothing and the error propagates. The retry count is kept in `context.data["_apcore.mw.retry.count.{module_id}"]` and cleared on success.
+`RetryMiddleware` requests a retry for a retryable error with a confirmed `not_executed` state. It waits for the configured backoff and returns a `RetrySignal` with the original inputs. Governed execution treats error hooks as observers. A host that retries an eligible failure starts a fresh invocation with its own admission and audit records. The middleware keeps its count in `context.data["_apcore.mw.retry.count.{module_id}"]` and clears it on success.
 
 | `RetryConfig` field | Default | Meaning |
 |---------------------|---------|---------|
@@ -171,14 +171,15 @@ observability:
 === "Python"
     ```python
     from apcore import APCore
-    from apcore.middleware import RetryConfig, RetryMiddleware
+    from apcore_kit.runtime import RetryConfig, RetryMiddleware
 
     client = APCore()
     client.use(RetryMiddleware(RetryConfig(max_retries=5, strategy="fixed", base_delay_ms=200)))
     ```
 === "TypeScript"
     ```typescript
-    import { APCore, RetryMiddleware } from "apcore-js";
+    import { APCore } from "apcore-js";
+    import { RetryMiddleware } from "apcore-kit/runtime";
 
     const client = new APCore();
     client.use(new RetryMiddleware({ maxRetries: 5, strategy: "fixed", baseDelayMs: 200 }));
@@ -186,17 +187,17 @@ observability:
 === "Rust"
     ```rust
     use apcore::errors::ModuleError;
-    use apcore::middleware::{RetryConfig, RetryMiddleware};
     use apcore::APCore;
+    use apcore_kit::runtime::{RetryConfig, RetryMiddleware};
 
     fn main() -> Result<(), ModuleError> {
-        let mut config = RetryConfig::default(); // #[non_exhaustive]: start from Default
+        let mut config = RetryConfig::default();
         config.max_retries = 5;
         config.strategy = "fixed".to_string();
         config.base_delay_ms = 200;
 
         let client = APCore::new();
-        client.use_middleware(Box::new(RetryMiddleware::new(config)))?;
+        client.use_middleware(Box::new(RetryMiddleware::new(config, 100)))?;
         Ok(())
     }
     ```
@@ -213,7 +214,7 @@ observability:
 === "Python"
     ```python
     from apcore import APCore
-    from apcore.middleware import CircuitBreakerMiddleware
+    from apcore_kit.runtime import CircuitBreakerMiddleware
 
     client = APCore()
     client.use(CircuitBreakerMiddleware(
@@ -236,8 +237,8 @@ observability:
 === "Rust"
     ```rust
     use apcore::errors::ModuleError;
-    use apcore::middleware::CircuitBreakerMiddleware;
     use apcore::APCore;
+    use apcore_kit::runtime::CircuitBreakerMiddleware;
 
     fn main() -> Result<(), ModuleError> {
         let client = APCore::new();

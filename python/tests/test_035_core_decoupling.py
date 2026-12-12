@@ -12,7 +12,6 @@ from apcore import (
     AllowAllAuthorizer,
     APCore,
     APCoreOptions,
-    ConfigKeyRestrictedError,
     Context,
     ErrorCodeCollisionError,
     ErrorCodeRegistry,
@@ -33,8 +32,25 @@ from apcore import (
     SchemaMaxDepthExceededError,
     SchemaNotFoundError,
 )
-from apcore.registry.conflicts import detect_id_conflicts as legacy_detect_id_conflicts
 from apcore.registry.validation import ConflictSeverity, ConflictType, detect_id_conflicts
+
+
+def test_client_defaults_to_pure_governed_assembly() -> None:
+    assert APCore().executor.is_governed
+    assert not hasattr(APCore, "discover")
+    assert not hasattr(APCore, "discover_async")
+    with pytest.raises(TypeError, match="config"):
+        APCore(config={"acl": {"root": "./acl"}})
+
+
+@pytest.mark.asyncio
+async def test_constructor_accepts_typed_governance_options() -> None:
+    registry = Registry()
+    audit = InMemoryAuditSink()
+    client = APCore(options=APCoreOptions(registry=registry, authorizer=AllowAllAuthorizer(), audit_sink=audit))
+    client.register("test.echo", _EchoMod())
+    assert client.registry is registry
+    assert await client.call_async("test.echo", {"x": "hello"}) == {"y": "hello"}
 
 
 class _EchoMod:
@@ -51,13 +67,6 @@ class _EchoMod:
 
 
 class TestErrorCodeRegistryOfficialLayer:
-    def test_config_key_restricted_parity(self) -> None:
-        assert ErrorCodes.CONFIG_KEY_RESTRICTED == "CONFIG_KEY_RESTRICTED"
-        err = ConfigKeyRestrictedError("restricted", key="acl.secret")
-        assert err.code == "CONFIG_KEY_RESTRICTED"
-        assert err.retryable is False
-        assert err.details["key"] == "acl.secret"
-
     def test_public_register_blocks_official_layer_codes_before_layer_init(self) -> None:
         reg = ErrorCodeRegistry()
         for code in ("PACK_SIGNATURE_INVALID", "PACK_ROLLBACK_DETECTED", "CIRCUIT_OPEN", "TASK_STORE_UNAVAILABLE", "SYS_MODULES_DISABLED"):
@@ -145,6 +154,15 @@ class TestErrorCodeRegistryOfficialLayer:
 
 
 class TestObserverAndReplaceAndInMemoryClient:
+    def test_apcore_facade_has_no_host_system_module_surface(self) -> None:
+        import apcore
+
+        client = APCore.in_memory()
+        for name in ("events", "on", "off", "enable", "disable", "sys_modules_errors", "toggle_state", "metrics_collector"):
+            assert not hasattr(client, name), name
+        for name in ("on", "off", "enable", "disable", "register_sys_modules", "ToggleState", "SysModuleRegistrationError", "SysModulesDisabledError", "ACLRuleError"):
+            assert not hasattr(apcore, name), name
+
     def test_registry_observer_and_atomic_replace(self) -> None:
         reg = Registry()
         events: list[ObservationEvent] = []
@@ -184,8 +202,7 @@ class TestObserverAndReplaceAndInMemoryClient:
                 audit_sink=sink,
             )
         )
-        assert client.config is None
-        assert client.metrics_collector is None
+        assert not hasattr(client, "config")
 
         exec_events: list[ObservationEvent] = []
         client.executor.add_observer(exec_events.append)
@@ -195,17 +212,16 @@ class TestObserverAndReplaceAndInMemoryClient:
         assert out == {"y": "hi!"}
         assert any(e.event_type == "executor.call_completed" and e.module_id == "demo.echo" for e in exec_events)
 
-        # In-memory enable/disable works directly through Registry without sys_modules
-        res = client.disable("demo.echo")
-        assert res == {"success": True, "module_id": "demo.echo", "enabled": False}
+        previous = client.registry.current_generation_handle("demo.echo")
+        disabled = client.registry.disable("demo.echo")
+        assert previous is not None and disabled.generation > previous.generation
         with pytest.raises(ModuleDisabledError):
             await client.call_async("demo.echo", {"x": "hi"})
         assert any(e.event_type == "executor.call_failed" and e.module_id == "demo.echo" for e in exec_events)
 
-        res_en = client.enable("demo.echo")
-        assert res_en == {"success": True, "module_id": "demo.echo", "enabled": True}
+        enabled = client.registry.enable("demo.echo")
+        assert enabled.generation > disabled.generation
         assert await client.call_async("demo.echo", {"x": "ok"}) == {"y": "ok!"}
-        assert client.toggle_state is None
 
         # Reject legacy executor or governed=False in APCore.in_memory()
         with pytest.raises(InvalidInputError):
@@ -239,8 +255,7 @@ class TestObserverAndReplaceAndInMemoryClient:
 
 
 class TestValidationConflictFoldAndInMemoryRefResolver:
-    def test_detect_id_conflicts_folded_into_validation_and_reexported(self) -> None:
-        assert legacy_detect_id_conflicts is detect_id_conflicts
+    def test_detect_id_conflicts_lives_in_validation(self) -> None:
         dup = detect_id_conflicts("a.b", {"a.b"}, frozenset({"system"}))
         assert dup is not None and dup.type == ConflictType.DUPLICATE_ID and dup.severity == ConflictSeverity.ERROR
         res = detect_id_conflicts("system.foo", set(), frozenset({"system"}))

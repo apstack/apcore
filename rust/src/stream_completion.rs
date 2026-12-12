@@ -310,6 +310,7 @@ struct CompletionState {
     sender: Option<oneshot::Sender<StreamCompletion>>,
     result: StreamCompletion,
     boundary_captured: bool,
+    governed_fallback: bool,
 }
 
 impl CompletionState {
@@ -338,6 +339,7 @@ impl StreamRecorder {
             sender: Some(sender),
             result: StreamCompletion::pending(validation_configured, after_configured),
             boundary_captured: false,
+            governed_fallback: false,
         };
         (
             Self(Arc::new(Mutex::new(state))),
@@ -364,6 +366,42 @@ impl StreamRecorder {
         if !state.boundary_captured && state.result.output.is_none() && output.is_object() {
             state.result.output = Some(output.clone());
         }
+    }
+
+    pub(crate) fn mark_governed_fallback(&self) {
+        self.0.lock().governed_fallback = true;
+    }
+
+    pub(crate) fn record_governed_output(&self, output: &Value, valid: Option<bool>) {
+        let mut state = self.0.lock();
+        if !state.governed_fallback {
+            state.result.output = output.is_object().then(|| output.clone());
+            state.boundary_captured = true;
+        }
+        state.result.output_validation = match valid {
+            Some(true) => StreamStepOutcome::Passed,
+            Some(false) => StreamStepOutcome::Failed {
+                disposition: StreamFailureDisposition::Unhandled,
+            },
+            None => StreamStepOutcome::Skipped {
+                reason: StreamSkipReason::NotConfigured,
+            },
+        };
+    }
+
+    pub(crate) fn record_governed_observers(&self, failed: bool, output: &Value) {
+        let mut state = self.0.lock();
+        if state.governed_fallback {
+            state.result.output = output.is_object().then(|| output.clone());
+            state.boundary_captured = true;
+        }
+        state.result.middleware_after = if failed {
+            StreamStepOutcome::Failed {
+                disposition: StreamFailureDisposition::Ignored,
+            }
+        } else {
+            StreamStepOutcome::Passed
+        };
     }
 
     pub(crate) fn record_steps(&self, steps: &[StepTrace]) {

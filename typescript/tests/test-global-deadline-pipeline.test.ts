@@ -23,10 +23,11 @@
  *   no test standing on it.
  */
 
+import { legacyExecutorSettings } from './fixtures/node-host.js';
 import { describe, it, expect, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Context } from '../src/context.js';
-import { Config } from '../src/config.js';
+import { TestConfig as Config } from './fixtures/settings-input.js';
 import { Registry } from '../src/registry/registry.js';
 import { Executor, CTX_GLOBAL_DEADLINE } from '../src/executor.js';
 import { ModuleTimeoutError } from '../src/errors.js';
@@ -54,7 +55,7 @@ function build(globalTimeoutMs?: number) {
     globalTimeoutMs === undefined
       ? null
       : new Config({ executor: { global_timeout: globalTimeoutMs } });
-  const executor = new Executor({ registry, config });
+  const executor = new Executor({ registry, settings: legacyExecutorSettings(config) });
   return { registry, executor };
 }
 

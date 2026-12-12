@@ -1,7 +1,7 @@
-//! Tests for RefResolver — JSON $ref resolution, self-reference preservation
+//! Tests for InMemoryRefResolver — JSON $ref resolution, self-reference preservation
 //! and circular reference detection (PROTOCOL_SPEC §4.15).
 
-use apcore::schema::RefResolver;
+use apcore::schema::InMemoryRefResolver;
 use serde_json::json;
 
 // ---------------------------------------------------------------------------
@@ -10,7 +10,7 @@ use serde_json::json;
 
 #[test]
 fn test_schema_resolver_resolve_local_ref() {
-    let resolver = RefResolver::new();
+    let resolver = InMemoryRefResolver::default();
     let schema = json!({
         "$defs": {
             "name": { "type": "string" }
@@ -25,7 +25,7 @@ fn test_schema_resolver_resolve_local_ref() {
 
 #[test]
 fn test_schema_resolver_resolve_definitions_path() {
-    let resolver = RefResolver::new();
+    let resolver = InMemoryRefResolver::default();
     let schema = json!({
         "definitions": {
             "count": { "type": "integer" }
@@ -45,7 +45,7 @@ fn test_schema_resolver_resolve_root_ref_is_preserved_lazily() {
     // reference so the validator can bind it recursively — inlining it would
     // never terminate, and rejecting it would make every recursive data
     // structure unusable.
-    let resolver = RefResolver::new();
+    let resolver = InMemoryRefResolver::default();
     let schema = json!({
         "type": "object",
         "properties": {
@@ -64,8 +64,8 @@ fn test_schema_resolver_resolve_root_ref_is_preserved_lazily() {
 
 #[test]
 fn test_schema_resolver_resolve_registered_uri() {
-    let mut resolver = RefResolver::new();
-    resolver.register(
+    let mut resolver = InMemoryRefResolver::default();
+    resolver.add_document(
         "https://example.com/schemas/address",
         json!({
             "type": "object",
@@ -90,7 +90,7 @@ fn test_schema_resolver_resolve_registered_uri() {
 
 #[test]
 fn test_schema_resolver_resolve_unregistered_uri_error() {
-    let resolver = RefResolver::new();
+    let resolver = InMemoryRefResolver::default();
     let schema = json!({
         "properties": {
             "x": { "$ref": "https://missing.example.com/schema" }
@@ -100,7 +100,7 @@ fn test_schema_resolver_resolve_unregistered_uri_error() {
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert_eq!(err.code, apcore::errors::ErrorCode::SchemaNotFound);
-    assert!(err.message.contains("Referenced schema not found"));
+    assert!(err.message.contains("https://missing.example.com/schema"));
 }
 
 // ---------------------------------------------------------------------------
@@ -109,7 +109,7 @@ fn test_schema_resolver_resolve_unregistered_uri_error() {
 
 #[test]
 fn test_schema_resolver_resolve_local_ref_not_found() {
-    let resolver = RefResolver::new();
+    let resolver = InMemoryRefResolver::default();
     let schema = json!({
         "properties": {
             "x": { "$ref": "#/$defs/nonexistent" }
@@ -119,7 +119,7 @@ fn test_schema_resolver_resolve_local_ref_not_found() {
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert_eq!(err.code, apcore::errors::ErrorCode::SchemaNotFound);
-    assert!(err.message.contains("Local $ref not found"));
+    assert!(err.message.contains("#/$defs/nonexistent"));
 }
 
 // ---------------------------------------------------------------------------
@@ -127,8 +127,8 @@ fn test_schema_resolver_resolve_local_ref_not_found() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn test_schema_resolver_has_circular_refs_false() {
-    let resolver = RefResolver::new();
+fn test_schema_resolver_accepts_non_circular_refs() {
+    let resolver = InMemoryRefResolver::default();
     let schema = json!({
         "$defs": {
             "name": { "type": "string" }
@@ -137,7 +137,7 @@ fn test_schema_resolver_has_circular_refs_false() {
             "x": { "$ref": "#/$defs/name" }
         }
     });
-    assert!(!resolver.has_circular_refs(&schema));
+    assert!(resolver.resolve(&schema).is_ok());
 }
 
 // PROTOCOL_SPEC §4.15: a `$ref` re-entered by *structural descent* (through
@@ -150,8 +150,8 @@ fn test_schema_resolver_has_circular_refs_false() {
 // `true` for every recursive schema `resolve` accepted. The predicate now
 // delegates to `resolve`, so both agree.
 #[test]
-fn test_schema_resolver_has_circular_refs_false_for_structural_self_ref() {
-    let resolver = RefResolver::new();
+fn test_schema_resolver_structural_self_ref_is_accepted() {
+    let resolver = InMemoryRefResolver::default();
     let schema = json!({
         "$defs": {
             "node": {
@@ -166,7 +166,7 @@ fn test_schema_resolver_has_circular_refs_false_for_structural_self_ref() {
         }
     });
     assert!(resolver.resolve(&schema).is_ok());
-    assert!(!resolver.has_circular_refs(&schema));
+    assert!(resolver.resolve(&schema).is_ok());
 }
 
 #[test]
@@ -174,7 +174,7 @@ fn test_schema_resolver_resolve_self_referencing_def_is_preserved_lazily() {
     // `#/$defs/node` re-entered through `properties` is a recursive data
     // structure, not a cycle: the first occurrence is inlined and the one inside
     // it stays a `$ref` for the validator to bind (PROTOCOL_SPEC §4.15.2).
-    let resolver = RefResolver::new();
+    let resolver = InMemoryRefResolver::default();
     let schema = json!({
         "$defs": {
             "node": {
@@ -203,7 +203,7 @@ fn test_schema_resolver_resolve_ref_only_cycle_returns_error() {
     // A `$ref` → `$ref` chain reaches no schema body, so there is nothing to
     // defer to and resolution cannot terminate. That is the *circular* case
     // PROTOCOL_SPEC §4.15.2 still requires SCHEMA_CIRCULAR_REF for.
-    let resolver = RefResolver::new();
+    let resolver = InMemoryRefResolver::default();
     let schema = json!({
         "$ref": "#/$defs/a",
         "$defs": {
@@ -224,7 +224,7 @@ fn test_schema_resolver_resolve_ref_only_cycle_returns_error() {
 
 #[test]
 fn test_schema_resolver_resolve_refs_in_array() {
-    let resolver = RefResolver::new();
+    let resolver = InMemoryRefResolver::default();
     let schema = json!({
         "$defs": {
             "tag": { "type": "string" }
@@ -246,7 +246,7 @@ fn test_schema_resolver_resolve_refs_in_array() {
 
 #[test]
 fn test_schema_resolver_resolve_chained_refs() {
-    let resolver = RefResolver::new();
+    let resolver = InMemoryRefResolver::default();
     let schema = json!({
         "$defs": {
             "base": { "type": "string" },
@@ -266,7 +266,7 @@ fn test_schema_resolver_resolve_chained_refs() {
 
 #[test]
 fn test_schema_resolver_resolve_no_refs_returns_same() {
-    let resolver = RefResolver::new();
+    let resolver = InMemoryRefResolver::default();
     let schema = json!({
         "type": "object",
         "properties": {
@@ -283,7 +283,7 @@ fn test_schema_resolver_resolve_no_refs_returns_same() {
 
 #[test]
 fn test_schema_resolver_resolve_scalar_values() {
-    let resolver = RefResolver::new();
+    let resolver = InMemoryRefResolver::default();
     assert_eq!(resolver.resolve(&json!("hello")).unwrap(), json!("hello"));
     assert_eq!(resolver.resolve(&json!(42)).unwrap(), json!(42));
     assert_eq!(resolver.resolve(&json!(true)).unwrap(), json!(true));
@@ -296,7 +296,7 @@ fn test_schema_resolver_resolve_scalar_values() {
 
 #[test]
 fn test_schema_resolver_default() {
-    let resolver = RefResolver::default();
+    let resolver = InMemoryRefResolver::default();
     let schema = json!({ "type": "string" });
     assert_eq!(resolver.resolve(&schema).unwrap(), schema);
 }
@@ -306,23 +306,25 @@ fn test_schema_resolver_default() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn test_schema_resolver_has_circular_refs_with_unresolvable_uri() {
-    let resolver = RefResolver::new();
+fn test_schema_resolver_missing_uri_is_distinct_from_a_cycle() {
+    let resolver = InMemoryRefResolver::default();
     let schema = json!({
         "properties": {
             "x": { "$ref": "https://missing.com/not-here" }
         }
     });
-    // unresolvable URI => lookup fails, so no circular detected
-    assert!(!resolver.has_circular_refs(&schema));
+    assert_eq!(
+        resolver.resolve(&schema).unwrap_err().code,
+        apcore::ErrorCode::SchemaNotFound
+    );
 }
 
 #[test]
-fn test_schema_resolver_has_circular_refs_false_for_scalars() {
-    let resolver = RefResolver::new();
-    assert!(!resolver.has_circular_refs(&json!(42)));
-    assert!(!resolver.has_circular_refs(&json!("hello")));
-    assert!(!resolver.has_circular_refs(&json!(null)));
+fn test_schema_resolver_accepts_scalar_schemas() {
+    let resolver = InMemoryRefResolver::default();
+    assert!(resolver.resolve(&json!(42)).is_ok());
+    assert!(resolver.resolve(&json!("hello")).is_ok());
+    assert!(resolver.resolve(&json!(null)).is_ok());
 }
 
 // Same §4.15 rule reached through an array: descending into `items` is a
@@ -330,8 +332,8 @@ fn test_schema_resolver_has_circular_refs_false_for_scalars() {
 // cycle. A genuine `$ref` → `$ref` chain inside an array still answers `true`
 // (second half of this test).
 #[test]
-fn test_schema_resolver_has_circular_refs_in_array() {
-    let resolver = RefResolver::new();
+fn test_schema_resolver_checks_references_inside_arrays() {
+    let resolver = InMemoryRefResolver::default();
     let self_ref = json!({
         "$defs": {
             "node": {
@@ -346,7 +348,6 @@ fn test_schema_resolver_has_circular_refs_in_array() {
         ]
     });
     assert!(resolver.resolve(&self_ref).is_ok());
-    assert!(!resolver.has_circular_refs(&self_ref));
 
     let ref_only_cycle = json!({
         "$ref": "#/$defs/a",
@@ -355,7 +356,10 @@ fn test_schema_resolver_has_circular_refs_in_array() {
             "b": { "$ref": "#/$defs/a" }
         }
     });
-    assert!(resolver.has_circular_refs(&ref_only_cycle));
+    assert_eq!(
+        resolver.resolve(&ref_only_cycle).unwrap_err().code,
+        apcore::ErrorCode::SchemaCircularRef
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -366,7 +370,7 @@ fn test_schema_resolver_has_circular_refs_in_array() {
 fn test_schema_resolver_default_max_depth_is_32() {
     // Cross-language parity: apcore-python and apcore-typescript both default
     // to schema.max_ref_depth = 32.
-    let resolver = RefResolver::new();
+    let resolver = InMemoryRefResolver::default();
     assert_eq!(resolver.max_depth(), 32);
 }
 
@@ -376,7 +380,7 @@ fn test_schema_resolver_rejects_chain_exceeding_max_depth() {
     //   #/$defs/level0 -> #/$defs/level1 -> ... -> #/$defs/level39
     // With max_depth=32 this MUST fail with SchemaMaxDepthExceeded (A-D-038):
     // depth-cap exhaustion is distinct from an actual cycle.
-    let resolver = RefResolver::with_max_depth(32);
+    let resolver = InMemoryRefResolver::new(std::collections::HashMap::new(), 32);
     let mut defs = serde_json::Map::new();
     for i in 0..40usize {
         let body = if i + 1 < 40 {
@@ -397,7 +401,10 @@ fn test_schema_resolver_rejects_chain_exceeding_max_depth() {
     assert!(
         err.message.to_lowercase().contains("max_depth")
             || err.message.to_lowercase().contains("max-depth")
-            || err.message.to_lowercase().contains("recursion"),
+            || err
+                .message
+                .to_lowercase()
+                .contains("maximum reference depth"),
         "error should mention the depth cap; got: {}",
         err.message
     );
@@ -405,7 +412,7 @@ fn test_schema_resolver_rejects_chain_exceeding_max_depth() {
 
 #[test]
 fn test_schema_resolver_with_max_depth_constructor_round_trip() {
-    let resolver = RefResolver::with_max_depth(8);
+    let resolver = InMemoryRefResolver::new(std::collections::HashMap::new(), 8);
     assert_eq!(resolver.max_depth(), 8);
 }
 
@@ -415,7 +422,7 @@ fn test_schema_resolver_output_still_validates_recursively() {
     // resolved document must validate a deep tree and still reject a type error
     // at depth. A resolver that dropped or widened the reference would make the
     // recursive positions of the contract assert nothing.
-    let resolver = RefResolver::new();
+    let resolver = InMemoryRefResolver::default();
     let schema = json!({
         "$id": "TreeNode",
         "type": "object",

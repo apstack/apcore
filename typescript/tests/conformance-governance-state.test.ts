@@ -1,3 +1,5 @@
+import { legacyExecutorSettings } from './fixtures/node-host.js';
+import { testAccessProvider } from './access-provider.js';
 /**
  * Cross-language conformance driver for `governance_state.json`
  * (PROTOCOL_SPEC 6.6.5 — configured vs. actually wired).
@@ -15,8 +17,8 @@ import { describe, expect, it } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import { ACL, ExecutionPolicy, Executor, Registry } from '../src/full.js';
-import { Config } from '../src/config.js';
+import { ExecutionPolicy, Executor, Registry } from './fixtures/node-host.js';
+import { TestConfig as Config } from './fixtures/settings-input.js';
 import { ExecutionStrategy } from '../src/pipeline.js';
 import type { PipelineContext, Step, StepResult } from '../src/pipeline.js';
 import { findFixturesRoot } from './spec-repo.js';
@@ -111,16 +113,16 @@ function build(setup: Setup): Executor {
   if (setup.strategy === 'lookalike_acl_check') {
     executor = new Executor({
       registry,
-      config,
+      settings: legacyExecutorSettings(config),
       strategy: new ExecutionStrategy('lookalike_acl_check', [new LookalikeACLCheck()]),
     });
   } else if (setup.strategy === 'standard') {
-    executor = new Executor({ registry, config });
+    executor = new Executor({ registry, settings: legacyExecutorSettings(config) });
   } else {
-    executor = new Executor({ registry, config, strategy: setup.strategy });
+    executor = new Executor({ registry, settings: legacyExecutorSettings(config), strategy: setup.strategy });
   }
 
-  if (setup.acl_attached) executor.setAcl(new ACL([], 'deny'));
+  if (setup.acl_attached) executor.setAcl(testAccessProvider('deny'));
   if (setup.approval_handler_attached) executor.setApprovalHandler(neverCalledHandler);
   executor.setPolicy(new ExecutionPolicy([], { strict: setup.policy_strict }));
   return executor;
@@ -167,7 +169,7 @@ describe('conformance: governance_state.json', () => {
       policy_strict: false,
     });
     const before = executor.governanceState();
-    executor.setAcl(new ACL([], 'deny'));
+    executor.setAcl(testAccessProvider('deny'));
     const after = executor.governanceState();
 
     expect(before.aclConfigured).toBe(false);

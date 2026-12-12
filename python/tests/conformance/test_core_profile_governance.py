@@ -6,8 +6,9 @@ from typing import Any
 
 import pytest
 
-from apcore.acl import ACL, ACLRule
-from apcore.client import APCore
+from apcore.audit import InMemoryAuditSink
+from apcore.authorizer import AccessDecision, AllowAllAuthorizer, CallbackAuthorizer
+from apcore.client import APCore, APCoreOptions
 from apcore.context import Context
 from apcore.errors import ModuleError
 from apcore.executor import Executor
@@ -28,13 +29,16 @@ async def test_approval_defaults_follow_preflight(case: dict[str, Any]) -> None:
     if source == "policy_rule":
         policy_data = {"rules": [{"pattern": module_id, "requires_approval": True}]}
     policy = ExecutionPolicy.from_dict(policy_data) if policy_data is not None else None
+    authorizer = (
+        CallbackAuthorizer(lambda _: AccessDecision(verdict="allow", approval_required=True))
+        if source == "acl"
+        else AllowAllAuthorizer()
+    )
+    audit_sink = InMemoryAuditSink()
     if case["input"]["client"] == "injected_executor":
-        client = APCore(executor=Executor(Registry(), policy=policy))
+        client = APCore(executor=Executor(Registry(), policy=policy, governed=True, authorizer=authorizer, audit_sink=audit_sink))
     else:
-        client = APCore(policy=policy)
-
-    if source == "acl":
-        client.executor.set_acl(ACL([ACLRule(["@external"], [module_id], "allow", approval="required")]))
+        client = APCore(options=APCoreOptions(policy=policy, authorizer=authorizer, audit_sink=audit_sink))
 
     calls = 0
 
@@ -47,7 +51,7 @@ async def test_approval_defaults_follow_preflight(case: dict[str, Any]) -> None:
         calls += 1
         return calls
 
-    expected = case["expected"]
+    expected = case.get("governed_expected", case["expected"])
     try:
         preflight = await client.validate_async(module_id)
         assert preflight.valid

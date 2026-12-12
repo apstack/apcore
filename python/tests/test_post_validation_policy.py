@@ -9,15 +9,14 @@ from typing import Any
 import pytest
 
 import apcore._post_validation_policy as post_validation_policy
+from acl_provider_fixture import MemoryAclProvider
 from apcore import (
-    ACL,
     ApprovalPendingError,
     ApprovalRequest,
     ApprovalResult,
     CancelToken,
     Context,
     Executor,
-    ExtensionManager,
     Identity,
     ModuleAnnotations,
     ModuleError,
@@ -69,7 +68,7 @@ async def test_denied_acl_prevents_provider_and_preview_disclosure() -> None:
             pytest.fail("ACL denial must not disclose validated inputs to the evaluator")
 
     registry, module = await _registered()
-    with Executor(registry, acl=ACL([]), policy_evaluator=DoNotRead()) as executor:
+    with Executor(registry, acl=MemoryAclProvider([]), policy_evaluator=DoNotRead()) as executor:
         report = await executor.validate_async("demo.observe", {"amount": 1})
         assert any(error["code"] == "ACL_DENIED" for error in report.errors)
         with pytest.raises(ModuleError) as denied:
@@ -155,16 +154,13 @@ async def test_step_middleware_cannot_bypass_the_final_gate(action: str) -> None
 
 
 @pytest.mark.asyncio
-async def test_extension_applies_only_to_its_executor_and_requires_safe_strategy() -> None:
+async def test_direct_policy_applies_only_to_its_executor_and_requires_safe_strategy() -> None:
     class Deny:
         async def evaluate(self, request: PolicyEvaluationRequest) -> PolicyVerdict:
             return PolicyVerdict("deny")
 
     registry, module = await _registered()
-    manager = ExtensionManager()
-    manager.register("policy_evaluator", Deny())
-    with Executor(registry) as configured, Executor(registry) as other:
-        manager.apply(registry, configured)
+    with Executor(registry, policy_evaluator=Deny()) as configured, Executor(registry) as other:
         with pytest.raises(ModuleError) as rejected:
             await configured.call_async("demo.observe", {"amount": 1})
         assert rejected.value.code == "POLICY_DENIED"

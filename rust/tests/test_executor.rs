@@ -1,5 +1,8 @@
 //! Tests for Executor, MiddlewareManager, and APCore client integration.
 
+#[path = "legacy_client.rs"]
+mod legacy_client;
+
 use apcore::context::Context;
 use apcore::errors::{ErrorCode, ModuleError};
 use apcore::middleware::base::Middleware;
@@ -149,10 +152,9 @@ async fn test_global_deadline_set_by_context_creation() {
     // Spec (A-D-201): when executor.global_timeout > 0, BuiltinContextCreation
     // MUST populate ctx.global_deadline with now + global_timeout (fractional
     // seconds since UNIX epoch — same unit BuiltinExecute reads at line 500).
-    let mut config = apcore::config::Config::default();
-    config.set("sys_modules.enabled", json!(false));
-    config.set("executor.global_timeout", json!(60_000_u64));
-    let client = APCore::with_config(config);
+    let mut config = apcore::executor::ExecutorSettings::default();
+    config.global_timeout = 60_000_u64;
+    let client = APCore::with_executor(apcore::Executor::with_settings(apcore::Registry::new(), config));
     client
         .register("probe.deadline", Box::new(DeadlineProbeModule))
         .unwrap();
@@ -180,10 +182,9 @@ async fn test_global_deadline_set_by_context_creation() {
 #[tokio::test]
 async fn test_global_deadline_unset_when_timeout_zero() {
     // executor.global_timeout = 0 means "no global deadline" — leave it None.
-    let mut config = apcore::config::Config::default();
-    config.set("sys_modules.enabled", json!(false));
-    config.set("executor.global_timeout", json!(0_u64));
-    let client = APCore::with_config(config);
+    let mut config = apcore::executor::ExecutorSettings::default();
+    config.global_timeout = 0_u64;
+    let client = APCore::with_executor(apcore::Executor::with_settings(apcore::Registry::new(), config));
     client
         .register("probe.deadline", Box::new(DeadlineProbeModule))
         .unwrap();
@@ -200,7 +201,7 @@ async fn test_global_deadline_unset_when_timeout_zero() {
 
 #[tokio::test]
 async fn test_apcore_register_and_call() {
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
 
     let result = client
@@ -213,7 +214,7 @@ async fn test_apcore_register_and_call() {
 
 #[tokio::test]
 async fn test_apcore_call_missing_module() {
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     let err = client
         .call("nonexistent", json!({}), None, None)
         .await
@@ -224,7 +225,7 @@ async fn test_apcore_call_missing_module() {
 
 #[tokio::test]
 async fn test_apcore_middleware_before_and_after() {
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
     client.use_middleware(Box::new(PrefixMiddleware)).unwrap();
 
@@ -241,7 +242,7 @@ async fn test_apcore_middleware_before_and_after() {
 
 #[tokio::test]
 async fn test_apcore_remove_middleware() {
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
     client.use_middleware(Box::new(PrefixMiddleware)).unwrap();
 
@@ -261,7 +262,7 @@ async fn test_apcore_remove_middleware() {
 
 #[tokio::test]
 async fn test_apcore_list_modules() {
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
 
     let modules = client.list_modules(None, None);
@@ -270,7 +271,7 @@ async fn test_apcore_list_modules() {
 
 #[tokio::test]
 async fn test_apcore_describe_module() {
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
 
     // describe() returns the cross-SDK Markdown envelope (0.27), not the bare
@@ -282,11 +283,7 @@ async fn test_apcore_describe_module() {
 
 #[tokio::test]
 async fn test_apcore_registry_accessor() {
-    // Disable auto-registration of sys_modules so the registry only holds
-    // what this test registers explicitly.
-    let mut config = apcore::config::Config::default();
-    config.set("sys_modules.enabled", json!(false));
-    let client = APCore::with_config(config);
+    let client = legacy_client::legacy_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
 
     assert!(client.registry().has("math.add"));
@@ -294,14 +291,14 @@ async fn test_apcore_registry_accessor() {
 }
 
 #[tokio::test]
-async fn test_apcore_with_components() {
-    use apcore::config::Config;
+async fn test_apcore_with_executor() {
+    use apcore::executor::ExecutorSettings;
     use apcore::registry::registry::Registry;
 
     let registry = Registry::new();
-    // Verify with_components builds a working client from registry + config
-    let config = Config::default();
-    let client = APCore::with_components(registry, config);
+    // Verify the client runs against the supplied executor
+    let config = ExecutorSettings::default();
+    let client = APCore::with_executor(apcore::Executor::with_settings(registry, config));
     client.register("math.add", Box::new(AddModule)).unwrap();
 
     let result = client
@@ -313,25 +310,12 @@ async fn test_apcore_with_components() {
 
 #[tokio::test]
 async fn test_apcore_disable_enable() {
-    // Enable sys_modules (opt-in; default is false per spec — sync finding
-    // A-D-11) and sys_modules.events so the control modules get registered.
-    let mut config = apcore::config::Config::default();
-    config.set("sys_modules.enabled", json!(true));
-    config.set("sys_modules.events.enabled", json!(true));
-    let client = APCore::try_start(apcore::APCoreOptions {
-        config: Some(config),
-        approval_handler: Some(Box::new(apcore::AutoApproveHandler)),
-        ..Default::default()
-    })
-    .unwrap();
-    // Unique module id: the disabled-set is a process-global ToggleState (sync
-    // finding A-D-12), so a shared id could leak into other tests in this
-    // binary while this test transiently disables it.
+    let client = legacy_client::legacy_client();
     let module_id = "math.add.toggle_test";
     client.register(module_id, Box::new(AddModule)).unwrap();
 
-    // Disable through the pipeline.
-    let result = client.disable(module_id, Some("test")).await;
+    // Registry enablement is visible to the pipeline.
+    let result = client.registry().disable(module_id);
     assert!(result.is_ok(), "disable should succeed: {result:?}");
 
     // Next call should fail with ModuleDisabled.
@@ -342,7 +326,7 @@ async fn test_apcore_disable_enable() {
     assert_eq!(call_err.code, ErrorCode::ModuleDisabled);
 
     // Re-enable and call should succeed again.
-    let result = client.enable(module_id, Some("test")).await;
+    let result = client.registry().enable(module_id);
     assert!(result.is_ok(), "enable should succeed: {result:?}");
 
     let ok = client
@@ -354,27 +338,17 @@ async fn test_apcore_disable_enable() {
 
 #[tokio::test]
 async fn test_apcore_disable_nonexistent_module() {
-    // System modules are opt-in (default false; sync finding A-D-11).
-    let mut config = apcore::config::Config::default();
-    config.set("sys_modules.enabled", json!(true));
-    config.set("sys_modules.events.enabled", json!(true));
-    let client = APCore::try_start(apcore::APCoreOptions {
-        config: Some(config),
-        approval_handler: Some(Box::new(apcore::AutoApproveHandler)),
-        ..Default::default()
-    })
-    .unwrap();
-
+    let client = legacy_client::legacy_client();
     let err = client
-        .disable("nonexistent.module", None)
-        .await
+        .registry()
+        .disable("nonexistent.module")
         .expect_err("disable on nonexistent should fail");
     assert_eq!(err.code, ErrorCode::ModuleNotFound);
 }
 
 #[tokio::test]
 async fn test_apcore_middleware_chaining() {
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
 
     // Verify middleware methods are truly chainable via Result<&mut Self>
@@ -401,12 +375,7 @@ async fn test_apcore_middleware_chaining() {
 
 #[tokio::test]
 async fn test_apcore_list_modules_with_tags() {
-    // Disable auto-registration so sys_modules don't add unexpected
-    // `system.*` modules to the list.
-    let mut config = apcore::config::Config::default();
-    config.set("sys_modules.enabled", json!(false));
-    let client = APCore::with_config(config);
-
+    let client = legacy_client::legacy_client();
     // Verify list_modules accepts &[&str] for tags
     let modules = client.list_modules(Some(&["math"]), None);
     assert!(modules.is_empty());
@@ -421,7 +390,7 @@ async fn test_apcore_list_modules_with_tags() {
 async fn test_call_with_trace_returns_output_and_trace() {
     use apcore::pipeline::PipelineTrace;
 
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
 
     let (output, trace): (serde_json::Value, PipelineTrace) = client
@@ -453,7 +422,7 @@ async fn test_call_with_trace_returns_output_and_trace() {
 async fn test_describe_pipeline_returns_strategy_info() {
     use apcore::pipeline::StrategyInfo;
 
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     let info: StrategyInfo = client.executor().describe_pipeline();
 
     // The default strategy has a non-empty name.
@@ -490,7 +459,7 @@ async fn test_describe_pipeline_returns_strategy_info() {
 async fn test_validate_accepts_optional_context() {
     use apcore::context::{Context, Identity};
 
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
 
     // Path 1: validate with no context — anonymous external context synthesized internally.
@@ -532,7 +501,7 @@ async fn test_validate_accepts_optional_context() {
 // Rust with apcore-python and apcore-typescript.
 #[tokio::test]
 async fn test_validate_returns_preflight_failure_for_invalid_module_id() {
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     let result = client
         .validate("INVALID_UPPERCASE_ID", &json!({}), None)
         .await

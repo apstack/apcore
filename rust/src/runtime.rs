@@ -48,3 +48,47 @@ where
         tokio::spawn(async move { task() })
     }
 }
+
+#[cfg(test)]
+mod boundary_tests {
+    use std::path::{Path, PathBuf};
+
+    fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Artifact check for 0.35 Core Contracts §1.2 option (b): the lazy
+    /// `background_runtime()` is the sole permitted runtime constructor in
+    /// Core. Without this test the documented exception can silently grow a
+    /// second process-global runtime helper.
+    #[test]
+    fn background_runtime_is_the_only_runtime_constructor() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs(&src, &mut files);
+        let offenders: Vec<_> = files
+            .into_iter()
+            .filter(|path| path.file_name().is_some_and(|name| name != "runtime.rs"))
+            .filter(|path| {
+                let text = std::fs::read_to_string(path).unwrap_or_default();
+                text.contains("new_multi_thread")
+                    || text.contains("Runtime::new(")
+                    || text.contains("new_current_thread")
+            })
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "Core must not construct a Tokio runtime outside runtime.rs: {offenders:?}"
+        );
+    }
+}

@@ -3,19 +3,80 @@
 from __future__ import annotations
 
 import inspect
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel
 
+from apcore.errors import ErrorCodes, InvalidInputError
+
 __all__ = [
     "validate_module",
+    "validate_module_id",
     "detect_id_conflicts",
     "ConflictResult",
     "ConflictSeverity",
     "ConflictType",
 ]
+
+
+MODULE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$")
+MAX_MODULE_ID_LENGTH = 192
+RESERVED_WORDS = frozenset({"system", "internal", "core", "apcore", "plugin", "schema", "acl"})
+
+
+def validate_module_id(module_id: str, *, allow_reserved: bool = False) -> None:
+    """Validate a module ID against PROTOCOL_SPEC §2.7 in canonical order.
+
+    Order: empty → pattern → length → reserved (first-segment).
+    Duplicate detection is the caller's responsibility (it requires registry
+    state).
+
+    Args:
+        module_id: Candidate module ID to validate.
+        allow_reserved: When True, the first-segment reserved word check is
+            skipped — used by ``Registry.register_internal`` to allow sys
+            modules to use the ``system.*`` prefix. All other validations
+            (empty, pattern, length) still apply.
+
+    Raises:
+        InvalidInputError: On any validation failure.
+
+    Aligned with ``apcore-typescript._validateModuleId`` and
+    ``apcore::registry::registry::validate_module_id``.
+    """
+    # 1. empty check
+    if not isinstance(module_id, str) or not module_id:
+        raise InvalidInputError(
+            message="module_id must be a non-empty string",
+            code=ErrorCodes.INVALID_MODULE_ID,
+        )
+
+    # 2. EBNF pattern check
+    if not MODULE_ID_PATTERN.fullmatch(module_id):
+        raise InvalidInputError(
+            f"Invalid module ID: '{module_id}'. Must match pattern: "
+            f"{MODULE_ID_PATTERN.pattern} (lowercase, digits, underscores, dots only; no hyphens)",
+            code=ErrorCodes.INVALID_MODULE_ID,
+        )
+
+    # 3. length check
+    if len(module_id) > MAX_MODULE_ID_LENGTH:
+        raise InvalidInputError(
+            f"Module ID exceeds maximum length of {MAX_MODULE_ID_LENGTH}: {len(module_id)}",
+            code=ErrorCodes.INVALID_MODULE_ID,
+        )
+
+    # 4. reserved word first-segment check (skipped for register_internal)
+    if not allow_reserved:
+        first_segment = module_id.split(".")[0]
+        if first_segment in RESERVED_WORDS:
+            raise InvalidInputError(
+                f"Module ID contains reserved word: '{first_segment}'",
+                code=ErrorCodes.INVALID_MODULE_ID,
+            )
 
 
 class ConflictSeverity(StrEnum):

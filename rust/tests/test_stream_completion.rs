@@ -1,3 +1,6 @@
+#[path = "legacy_client.rs"]
+mod legacy_client;
+
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
@@ -5,7 +8,7 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use apcore::{
-    build_strategy_from_config, APCore, CancelToken, Config, Context, ErrorCode, Executor,
+    build_standard_strategy, APCore, CancelToken, ExecutorSettings, Context, ErrorCode, Executor,
     Middleware, Module, ModuleError, PipelineState, Registry, StepMiddleware, StreamEndReason,
 };
 use async_stream::stream;
@@ -203,17 +206,29 @@ impl StepMiddleware for WaitOnExecuteError {
 }
 
 fn client_for_case(input: &Value, calls: Arc<AtomicUsize>) -> (APCore, Arc<Notify>) {
-    let mut config = Config::default();
+    let mut config = ExecutorSettings::default();
     if let Some(depth) = input.get("max_merge_depth") {
-        config.set("stream.max_merge_depth", depth.clone());
+        config.apply("stream.max_merge_depth", depth).unwrap();
     }
-    let pipeline = match input["validation"].as_str().unwrap() {
-        "removed" => json!({"remove": ["output_validation"]}),
-        "no_match" => json!({"configure": {"output_validation": {"match_modules": ["other.*"]}}}),
-        "ignored" => json!({"configure": {"output_validation": {"ignore_errors": true}}}),
-        _ => json!({}),
-    };
-    let mut strategy = build_strategy_from_config(&pipeline).unwrap();
+    let mut strategy = build_standard_strategy();
+    match input["validation"].as_str().unwrap() {
+        "removed" => strategy.remove("output_validation").unwrap(),
+        "no_match" => strategy.apply_step_overrides(
+            "output_validation",
+            apcore::pipeline::StepOverrides {
+                match_modules: Some(vec!["other.*".into()]),
+                ..Default::default()
+            },
+        ).unwrap(),
+        "ignored" => strategy.apply_step_overrides(
+            "output_validation",
+            apcore::pipeline::StepOverrides {
+                ignore_errors: Some(true),
+                ..Default::default()
+            },
+        ).unwrap(),
+        _ => (),
+    }
     if input["validation"] == "recovered" {
         strategy.add_step_middleware(Arc::new(RecoverValidation));
     }
@@ -224,11 +239,11 @@ fn client_for_case(input: &Value, calls: Arc<AtomicUsize>) -> (APCore, Arc<Notif
         strategy.add_step_middleware(Arc::new(FailBeforeStep("output_validation")));
     }
     if input["action"] == "timeout_with_step_error_hook" {
-        config.set("executor.default_timeout", json!(25));
+        config.default_timeout = 25;
         strategy.add_step_middleware(Arc::new(WaitOnExecuteError));
     }
-    let executor = Executor::with_strategy(Registry::new(), config, strategy);
-    let client = APCore::with_options(None, Some(executor), None, None);
+    let executor = Executor::with_settings_and_strategy(Registry::new(), config, strategy);
+    let client = APCore::with_executor(executor);
     client
         .register(
             MODULE_ID,
@@ -475,7 +490,7 @@ async fn completion_snapshot_is_bound_to_the_actual_validation_entry() {
 
 #[tokio::test]
 async fn dropping_completion_chunks_cancels_producer_without_cancelling_parent() {
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     let cancel_seen = Arc::new(AtomicBool::new(false));
     let calls = Arc::new(AtomicUsize::new(0));
     client

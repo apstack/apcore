@@ -413,11 +413,12 @@ Point `bindings.dir` (default `./bindings`) and `bindings.pattern` (default `*.b
 === "Python"
 
     ```python
-    from apcore.full import APCore, Config
-    from apcore import BindingLoader
+    from apcore_kit.app import create_app
+    from apcore_kit.config import Config
+    from apcore_kit.toolkit import BindingLoader
 
     config = Config.load("apcore.yaml")
-    client = APCore(config=config)
+    client = create_app(config=config)
     BindingLoader().load_binding_dir(registry=client.registry, config=config)
     ```
 
@@ -435,29 +436,28 @@ Point `bindings.dir` (default `./bindings`) and `bindings.pattern` (default `*.b
 
     ```rust
     use std::collections::HashMap;
-    use std::sync::Arc;
+    use std::path::Path;
 
-    use apcore::errors::ModuleError;
-    use apcore::{APCore, BindingHandler, BindingLoader, Config};
-    use serde_json::json;
+    use apcore::{APCore, ModuleError};
+    use apcore_kit::{config::Config, toolkit::{typed_handler, BindingLoader}};
+    use serde_json::{json, Value};
 
     pub fn load_bindings() -> Result<APCore, ModuleError> {
-        let config = Config::load(std::path::Path::new("apcore.yaml"))?;
-        let mut loader = BindingLoader::new();
-        loader.load_binding_dir_with_config(None, None, Some(&config))?;
+        let config = Config::load_from_path(Some(Path::new("apcore.yaml")), None)?;
+        let loader = BindingLoader::with_config(&config)?;
+        let handlers = HashMap::from([
+            (
+                "myapp.services.email:send_email".to_string(),
+                typed_handler(|_: Value| Ok(json!({"success": true, "message_id": "msg_123"}))),
+            ),
+            (
+                "myapp.services.email:EmailService.send_template".to_string(),
+                typed_handler(|_: Value| Ok(json!({"success": true}))),
+            ),
+        ]);
 
-        let mut handlers: HashMap<String, BindingHandler> = HashMap::new();
-        handlers.insert(
-            "myapp.services.email:send_email".to_string(),
-            Arc::new(|_inputs, _ctx| Box::pin(async move { Ok(json!({ "success": true, "message_id": "msg_123" })) })),
-        );
-        handlers.insert(
-            "myapp.services.email:EmailService.send_template".to_string(),
-            Arc::new(|_inputs, _ctx| Box::pin(async move { Ok(json!({ "success": true })) })),
-        );
-
-        let client = APCore::with_config(config);
-        loader.register_into_with_handlers(client.registry(), handlers)?;
+        let client = APCore::new();
+        loader.register_directory(None, client.registry(), &handlers, false, None)?;
         Ok(client)
     }
     ```
@@ -515,13 +515,21 @@ Name files in `snake_case` (camelCase filenames like `sendEmail.ts` are skipped 
             return {"success": True, "message_id": "msg_123"}
     ```
 
-    Discover and call it with the full runtime (`apcore[all]`):
+    Discover and call it in a local example with `apcore-kit[app]`:
 
     ```python
-    from apcore.full import APCore, Config
+    from apcore import AllowAllAuthorizer, InMemoryAuditSink
+    from apcore_kit.app import create_app
+    from apcore_kit.config import Config
+    from apcore_kit.toolkit import create_discovery_registry
 
-    client = APCore(config=Config.load("apcore.yaml"))
-    client.discover()
+    config = Config.load("apcore.yaml")
+    client = create_app(
+        config=config,
+        registry=create_discovery_registry(config=config),
+        authorizer=AllowAllAuthorizer(),
+        audit_sink=InMemoryAuditSink(),
+    )
     result = client.call("executor.email.send_email", {"to": "a@b.com", "subject": "Hi", "body": "Hello"})
     ```
 

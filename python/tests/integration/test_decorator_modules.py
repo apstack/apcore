@@ -14,7 +14,7 @@ class TestDecoratorModules:
     """Decorator module integration tests."""
 
     def test_decorated_function_callable_via_executor(self, tmp_path):
-        registry = Registry(extensions_dir=str(tmp_path))
+        registry = Registry()
 
         @module(id="test.add", registry=registry)
         def add(a: int, b: int) -> dict:
@@ -25,7 +25,7 @@ class TestDecoratorModules:
         assert result == {"sum": 7}
 
     def test_auto_generated_schemas_validate_inputs(self, tmp_path):
-        registry = Registry(extensions_dir=str(tmp_path))
+        registry = Registry()
 
         @module(id="test.typed", registry=registry)
         def typed_func(x: int) -> dict:
@@ -36,7 +36,7 @@ class TestDecoratorModules:
         assert result == {"result": 42}
 
     def test_auto_generated_schemas_reject_invalid_inputs(self, tmp_path):
-        registry = Registry(extensions_dir=str(tmp_path))
+        registry = Registry()
 
         @module(id="test.strict", registry=registry)
         def strict_func(x: int) -> dict:
@@ -48,7 +48,7 @@ class TestDecoratorModules:
 
     @pytest.mark.asyncio
     async def test_async_decorated_function_via_executor(self, tmp_path):
-        registry = Registry(extensions_dir=str(tmp_path))
+        registry = Registry()
 
         @module(id="test.async_double", registry=registry)
         async def async_double(n: int) -> dict:

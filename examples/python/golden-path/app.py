@@ -2,14 +2,21 @@
 
 from dataclasses import dataclass, field
 
-from apcore import ACL, ACLRule, APCore, BoundModule, ExecutionPolicy
-from apcore.acl import AuditEntry
-from apcore_mcp import APCoreMCP, InMemoryApprovalStore
+from apcore import APCore, APCoreOptions, BoundModule, ExecutionPolicy, Identity
+from apcore.approval import ApprovalRequest, ApprovalResult, GovernedApprovalHandler
+from apcore.audit import AuditSink
+from apcore_kit.config import ACL, ACLAuthorizer, ACLRule
+from apcore_kit.mcp import (
+    APCoreMCP,
+    InMemoryApprovalStore,
+    StorageBackedApprovalHandler,
+)
 from pydantic import BaseModel
 
 ARCHIVE = "notes.archive"
 LOOKUP = "notes.lookup"
 RESTRICTED = "notes.restricted"
+LOCAL_AUTHORIZATION = "Bearer local-notebook-example"
 
 
 class ArchiveResult(BaseModel):
@@ -25,13 +32,39 @@ class Notebook:
         return ArchiveResult(archived=note_id)
 
 
-def build_app(notebook: Notebook, audit: list[AuditEntry]) -> tuple[APCore, BoundModule[[str], ArchiveResult]]:
-    client = APCore(policy=ExecutionPolicy(strict=True, gate_destructive=True))
-    client.executor.set_acl(
-        ACL(
-            [ACLRule(callers=["@external"], targets=[ARCHIVE, LOOKUP], effect="allow")],
-            default_effect="deny",
-            audit_logger=audit.append,
+class DirectReview(StorageBackedApprovalHandler):
+    """Deliver the resume credential privately to the local Python host."""
+
+    def __init__(self) -> None:
+        self.reviews = InMemoryApprovalStore()
+        self._credentials: dict[str, str] = {}
+        super().__init__(self.reviews)
+
+    async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
+        result = await super().request_approval(request)
+        if result.status == "pending" and result.audit_id and result.approval_id:
+            self._credentials[result.audit_id] = result.approval_id
+        return result
+
+    async def approve(self, correlation_id: str) -> str:
+        if not await self.reviews.resolve(correlation_id, approved=True):
+            raise RuntimeError("The pending review could not be approved")
+        return self._credentials.pop(correlation_id)
+
+
+def build_app(
+    notebook: Notebook, audit: AuditSink, approval_handler: GovernedApprovalHandler | None = None
+) -> tuple[APCore, BoundModule[[str], ArchiveResult]]:
+    acl = ACL(
+        [ACLRule(callers=["@external"], targets=[ARCHIVE, LOOKUP], effect="allow")],
+        default_effect="deny",
+    )
+    client = APCore(
+        options=APCoreOptions(
+            authorizer=ACLAuthorizer(acl),
+            approval_handler=approval_handler,
+            audit_sink=audit,
+            policy=ExecutionPolicy(strict=True, gate_destructive=True),
         )
     )
 
@@ -51,4 +84,12 @@ def build_app(notebook: Notebook, audit: list[AuditEntry]) -> tuple[APCore, Boun
 
 
 def build_mcp(client: APCore, reviews: InMemoryApprovalStore) -> APCoreMCP:
-    return APCoreMCP(client.executor, approval_store=reviews, require_auth=False, async_tasks=False)
+    class LocalAuthenticator:
+        def authenticate(self, headers: dict[str, str]) -> Identity | None:
+            if headers.get("authorization") == LOCAL_AUTHORIZATION:
+                return Identity("notebook-reviewer", "user", issuer="golden-path")
+            return None
+
+    return APCoreMCP(
+        client.executor, approval_store=reviews, authenticator=LocalAuthenticator(), async_tasks=False
+    )

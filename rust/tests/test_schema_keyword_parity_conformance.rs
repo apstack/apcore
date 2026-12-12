@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use apcore::executor::validate_against_schema;
-use apcore::{Config, Context, ErrorCode, Executor, Module, ModuleError, Registry};
+use apcore::{ExecutorSettings, Context, ErrorCode, Executor, Module, ModuleError, Registry};
 
 use crate::conformance_env::find_fixtures_root;
 
@@ -139,7 +139,7 @@ async fn conformance_schema_keyword_parity_through_public_module_boundary() {
                 }),
             )
             .unwrap();
-        let executor = Executor::new(registry, Config::default());
+        let executor = Executor::with_settings(registry, ExecutorSettings::default());
 
         for (id, executions_on_rejection) in [("parity.input", 0), ("parity.output", 1)] {
             let result = executor.call(id, input.clone(), None, None).await;

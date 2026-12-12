@@ -16,6 +16,35 @@ use apcore::{
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+#[tokio::test]
+async fn default_clients_are_governed_without_implicit_authority() {
+    let clients = [
+        APCore::new(),
+        APCore::default(),
+        APCore::in_memory(),
+        APCore::from_options(apcore::APCoreOptions::default()),
+    ];
+    for client in clients {
+        let governance = client
+            .executor()
+            .governed_config()
+            .expect("governed default");
+        assert!(governance.authorizer.is_none());
+        assert!(governance.audit_sink.is_none());
+        client
+            .register("demo.echo", Box::new(EchoModule::new("default")))
+            .unwrap();
+        assert_eq!(
+            client
+                .call("demo.echo", json!({}), None, None)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::ACLDenied
+        );
+    }
+}
+
 struct EchoModule {
     tag: &'static str,
     input_schema: Value,
@@ -187,14 +216,9 @@ fn official_layer_error_code_seam_and_reservations() {
 fn validation_conflict_fold_and_redaction_relocation() {
     let existing: HashSet<String> = ["math.add".to_string()].into_iter().collect();
 
-    // Both `registry::validation` and compatibility `registry::conflicts` resolve cleanly.
     let conflict =
         detect_id_conflicts("math.add", &existing, &[], None).expect("duplicate detected");
     assert_eq!(conflict.conflict_type, ConflictType::DuplicateId);
-
-    let compat = apcore::registry::conflicts::detect_id_conflicts("math.add", &existing, &[], None)
-        .expect("compat duplicate detected");
-    assert_eq!(compat.conflict_type, ConflictType::DuplicateId);
 
     // Redaction lives in Core utils::redaction (and compatibility re-export in observability::redaction).
     let cfg = apcore::RedactionConfig::default();
@@ -417,12 +441,11 @@ async fn pure_memory_governed_client_observers_and_atomic_replace() {
         .expect("call v2");
     assert_eq!(out2, json!({"tag": "v2", "x": 8}));
 
-    // Pure-memory disable() / enable() delegate directly to Registry (no sys_modules needed).
-    let dis = client
-        .disable("demo.echo", Some("maintenance"))
-        .await
-        .expect("in-memory disable");
-    assert_eq!(dis["enabled"], json!(false));
+    let disabled = client
+        .registry()
+        .disable_slot("demo.echo", None)
+        .expect("disable");
+    assert!(disabled.generation > gen_after_replace.generation);
 
     let disabled_err = client
         .call("demo.echo", json!({"x": 9}), None, None)
@@ -430,11 +453,11 @@ async fn pure_memory_governed_client_observers_and_atomic_replace() {
         .expect_err("disabled module must fail");
     assert_eq!(disabled_err.code, ErrorCode::ModuleDisabled);
 
-    let en = client
-        .enable("demo.echo", Some("back online"))
-        .await
-        .expect("in-memory enable");
-    assert_eq!(en["enabled"], json!(true));
+    let enabled = client
+        .registry()
+        .enable_slot("demo.echo", None)
+        .expect("enable");
+    assert!(enabled.generation > disabled.generation);
 
     let out3 = client
         .call("demo.echo", json!({"x": 10}), None, None)
@@ -468,6 +491,115 @@ async fn pure_memory_governed_client_observers_and_atomic_replace() {
     assert!(client.registry().remove_observer(reg_obs_id));
     assert!(client.executor().remove_observer(exec_obs_id));
     assert!(!audit.records().is_empty());
+}
+
+#[tokio::test]
+async fn shutdown_does_not_wait_for_an_unowned_reload_reservation() {
+    let client = APCore::new();
+    let module_id = "demo.echo";
+    client
+        .register(module_id, Box::new(EchoModule::new("installed")))
+        .unwrap();
+    let reservation = client.registry().begin_reload(module_id, None).unwrap();
+    let shutdown = client.start_shutdown(None).unwrap();
+    let report = tokio::time::timeout(std::time::Duration::from_secs(1), shutdown.wait(None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.status, apcore::LifecycleStatus::Completed);
+    client.registry().abort_reload(reservation);
+}
+
+#[tokio::test]
+async fn shutdown_rejects_new_slot_reload_reservations() {
+    let client = APCore::new();
+    let registry = client.registry();
+    let module_id = "demo.echo";
+    client
+        .register(module_id, Box::new(EchoModule::new("installed")))
+        .unwrap();
+    let previous = registry.current_generation_handle(module_id, None).unwrap();
+
+    let lease = registry.acquire_generation_lease(&previous, None).unwrap();
+    let operation = client.start_shutdown(None).unwrap();
+    let error = registry.begin_reload(module_id, None).unwrap_err();
+    assert_eq!(error.code, ErrorCode::ModuleReloadConflict);
+    assert_eq!(
+        registry.close_admissions(&previous).unwrap_err().code,
+        ErrorCode::ModuleReloadConflict
+    );
+    assert!(!registry.admissions_open(&previous));
+    assert_eq!(
+        registry.current_generation_handle(module_id, None).unwrap(),
+        previous
+    );
+    drop(lease);
+    operation.wait(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_rejects_late_slot_replacement_without_publication() {
+    struct ClosingCandidate(Arc<APCore>);
+
+    #[async_trait]
+    impl Module for ClosingCandidate {
+        fn input_schema(&self) -> Value {
+            self.0.start_shutdown(None).unwrap();
+            json!({"type": "object"})
+        }
+
+        fn output_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn description(&self) -> &str {
+            "Candidate that starts shutdown during validation"
+        }
+
+        async fn execute(&self, _: Value, _: &Context<Value>) -> Result<Value, ModuleError> {
+            unreachable!("a rejected candidate cannot be invoked")
+        }
+    }
+
+    let client = Arc::new(APCore::new());
+    let registry = client.registry();
+    let module_id = "demo.echo";
+    client
+        .register(module_id, Box::new(EchoModule::new("installed")))
+        .unwrap();
+    let (original, _, previous) = registry.resolve_slot_snapshot(module_id, None).unwrap();
+    let lease = registry.acquire_generation_lease(&previous, None).unwrap();
+    let reservation = registry.begin_reload(module_id, None).unwrap();
+    registry.close_admissions(&reservation.handle).unwrap();
+    let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observer_published = Arc::clone(&published);
+    registry.add_observer(Arc::new(move |event: &ObservationEvent| {
+        if event.event_type == "registry.replaced" {
+            observer_published.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }));
+
+    let error = registry
+        .commit_replace(
+            reservation.clone(),
+            Arc::new(ClosingCandidate(Arc::clone(&client))),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ModuleReloadConflict);
+    let (active, _, current) = registry.resolve_slot_snapshot(module_id, None).unwrap();
+    assert!(Arc::ptr_eq(&active, &original));
+    assert_eq!(current, previous);
+    assert!(!published.load(std::sync::atomic::Ordering::Relaxed));
+
+    registry.abort_reload(reservation);
+    assert!(!registry.admissions_open(&previous));
+    drop(lease);
+    client
+        .start_shutdown(None)
+        .unwrap()
+        .wait(None)
+        .await
+        .unwrap();
 }
 
 #[test]

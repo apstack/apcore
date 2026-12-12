@@ -40,14 +40,14 @@ export function guardCallChain(
   // `instanceof ModuleError` handler and carries no code from the registry, so a
   // misconfigured `executor.max_call_depth: 0` surfaced through preflight as an
   // error whose `code` was not an apcore code at all.
-  if (maxCallDepth < 1) {
+  if (!Number.isSafeInteger(maxCallDepth) || maxCallDepth < 1) {
     throw new InvalidInputError(
       `maxCallDepth must be >= 1, got ${maxCallDepth}`,
       undefined,
       ErrorCodes.GENERAL_INVALID_INPUT,
     );
   }
-  if (maxModuleRepeat < 1) {
+  if (!Number.isSafeInteger(maxModuleRepeat) || maxModuleRepeat < 1) {
     throw new InvalidInputError(
       `maxModuleRepeat must be >= 1, got ${maxModuleRepeat}`,
       undefined,

@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 from apcore import Context, Executor, Identity, ModuleAnnotations, Registry
-from apcore.acl import ACL, ACLRule
+from acl_provider_fixture import MemoryAclProvider, ProviderRule
 from conformance.canonical_fixtures import case_ids, load_fixture
 
 FIXTURE = "capability_discovery.json"
@@ -45,8 +45,11 @@ class Approval:
 @pytest.mark.parametrize("case", load_fixture(FIXTURE)["test_cases"], ids=case_ids(FIXTURE))
 def test_capability_discovery(case: dict[str, Any]) -> None:
     case_input, expected = case["input"], case["expected"]
-    audits = []
-    acl = ACL(rules=[ACLRule(**rule) for rule in case_input["rules"]], audit_logger=audits.append)
+    class DiscoveryProvider(MemoryAclProvider):
+        def check_access(self, *args, **kwargs):
+            pytest.fail("Discovery must not evaluate invocation access")
+
+    acl = DiscoveryProvider(rules=[ProviderRule(**rule) for rule in case_input["rules"]])
     registry = Registry()
     for row in load_fixture(FIXTURE)["driver_contract"]["modules"]:
         registry.register(row["module_id"], Operation(row))
@@ -67,7 +70,7 @@ def test_capability_discovery(case: dict[str, Any]) -> None:
     for item in page.items:
         assert "input_schema" not in asdict(item)
         assert item.version == "1.0.0"
-    assert len(audits) == expected["audit_entries"]
+    assert expected["audit_entries"] == 0
     assert [entry.module_id for entry in definitions] == expected.get(
         "definitions", [item["module_id"] for item in expected["items"]]
     )

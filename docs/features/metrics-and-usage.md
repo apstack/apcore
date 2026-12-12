@@ -7,7 +7,7 @@ description: "MetricsCollector and MetricsMiddleware, Prometheus export, per-mod
 !!! info "0.35 Architecture Transition"
     This page documents current `0.34.x` behavior. In `apcore 0.35.0`, `UsageCollector` + `UsageMiddleware` and `ThresholdAlertMiddleware` (renamed from `PlatformNotifyMiddleware`) remain in **Core under `perception/`** as opt-in, bounded-memory, zero-I/O components (subject to `0.35` field validation before `1.0` freeze). `MetricsCollector`, Prometheus export, `UsageExporter`, and optional persistent storage migrate to **`apcore-kit/ops`**; Core `StorageBackend` is **retired**. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
 
-> **Normative spec:** [protocol-spec §10.3 Metrics](../spec/protocol-spec.md#103-metrics), [§10.4 Usage Tracking](../spec/protocol-spec.md#104-usage-tracking) and [§6.7.1 usage output contract](../spec/protocol-spec.md#671-usage-module-output-contract). Tracing and logging are on the [Observability](./observability.md) page.
+> **Normative spec:** [Kit Observability Specification](https://apcore-kit.apstack.org/spec/observability/) and the [Kit System Module Specification](https://apcore-kit.apstack.org/spec/system-modules/#usage-module-output-contract). This page describes the historical `0.34.x` implementation; it is retained for migration context.
 
 apcore has two collectors for call statistics:
 
@@ -66,7 +66,7 @@ counter for `rate()` or `increase()`.
 
 === "TypeScript"
     ```typescript
-    import { MetricsCollector, UsageCollector, renderPrometheusMetrics } from "apcore-js/observability";
+    import { MetricsCollector, UsageCollector, renderPrometheusMetrics } from "apcore-kit/ops";
 
     const metrics = new MetricsCollector();
     const usage = new UsageCollector();

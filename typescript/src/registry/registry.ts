@@ -3,26 +3,22 @@
  */
 
 import { Kind } from '@sinclair/typebox';
-import type { Config } from '../config.js';
-import { getDefault } from '../config-defaults.js';
 import type { Context } from '../context.js';
-import { createEvent, type ApCoreEvent, type EventEmitter } from '../events/emitter.js';
 import type { CancelReason, CancelToken } from '../cancel.js';
 import { type Clock, SystemClock } from '../clock.js';
 import { uuidV4 } from '../utils/uuid.js';
 import {
-  DependencyVersionMismatchError,
   DuplicateModuleIdError,
   ErrorCodes,
   InvalidInputError,
   ModuleError,
-  ModuleLoadError,
   ModuleNotFoundError,
   ModuleReloadConflictError,
   StreamingInterfaceError,
 } from '../errors.js';
 import {
   type DrainAbortReason,
+  type DrainContext,
   LifecycleCallbacks,
   LifecycleCompletion,
   lifecycleError,
@@ -31,24 +27,105 @@ import {
   type ModuleLifecycleProgress,
   type ShutdownOptions,
   type UnregisterOptions,
-  type WatchOptions,
   validateLifecycleOptions,
 } from '../lifecycle.js';
 import { createObservationEvent, type Observer, ObserverRegistry } from '../observer.js';
 import { isStreamingModule } from '../streaming.js';
 import type { Module, ModuleAnnotations, ModuleExample } from '../module.js';
-import { resolveDependencies } from './dependencies.js';
-import { resolveEntryPoint } from './entry-point.js';
 import { mergeModuleMetadata, parseDependencies, snapshotRegistryData } from './metadata-pure.js';
 import { governanceUnion } from '../schema/annotations.js';
 import { jsonSchemaToTypeBox, sortedKeysStringify, sourceSchemaFor } from '../schema/loader-pure.js';
-import { _discoverMultiClass } from './multi-class.js';
 import { getSchema } from './schema-query.js';
 import { toStrictSchema } from '../schema/strict.js';
-import type { DependencyInfo, DiscoveredModule, ModuleDescriptor, OutputDeclaration } from './types.js';
+import type { DependencyInfo, ModuleDescriptor, OutputDeclaration } from './types.js';
 import { detectIdConflicts, validateModule } from './validation.js';
 import { matchesVersionHint } from './version.js';
-import { type ManagedDrainPolicy, runManagedDrain } from './managed-drain.js';
+
+/** @internal Opt-in policy for one generation. */
+export interface ManagedDrainPolicy {
+  readonly timeoutMs: number;
+  readonly action: 'continue_waiting' | 'abort_reload' | 'cancel_then_force';
+  readonly cancelGraceMs?: number;
+}
+
+interface DrainOptions {
+  readonly owner: LifecycleProgress;
+  readonly callbackOwner: object;
+  readonly module: Module;
+  readonly progress: ModuleLifecycleProgress;
+  readonly policy: ManagedDrainPolicy;
+  readonly activeCount: () => number;
+  readonly idle: Promise<unknown>;
+  readonly cancelExecutions: () => void;
+  readonly reportTimeout: (activeCount: number) => void;
+}
+
+/** @internal Stop or wait for exactly the executions retained by one removal. */
+export async function runManagedDrain(options: DrainOptions): Promise<{ forced: boolean; abort?: DrainAbortReason }> {
+  const { owner, callbackOwner, module, progress, policy, activeCount, idle } = options;
+  const deadline = performance.now() + policy.timeoutMs;
+  const signal = new AbortController();
+  const decision = new LifecycleCompletion();
+  const isReload = owner.report.kind === 'reload';
+  const canAdvance = (): boolean => progress.activeHook === undefined &&
+    ((isReload && progress.error !== undefined) || activeCount() === 0);
+  const wakeIfReady = (): void => { if (canAdvance()) decision.settle(); };
+  const context: DrainContext = {
+    operationId: owner.report.operationId, moduleId: progress.moduleId,
+    reasonKind: owner.report.kind === 'unregister_many' ? 'unregister' : owner.report.kind, signal: signal.signal,
+    remainingMs: () => Math.max(0, Math.floor(deadline - performance.now())),
+  };
+  void idle.then(wakeIfReady);
+  const hook = invokeDrainHook(module, context, progress, owner.callbacks, [callbackOwner, owner], wakeIfReady);
+  wakeIfReady();
+  await decision.wait(Math.max(0, Math.ceil(deadline - performance.now())));
+
+  // Resolve simultaneous failure/deadline observations as drain_error.
+  if (isReload && progress.error) return { forced: false, abort: 'drain_error' };
+  if (canAdvance()) return { forced: false };
+
+  progress.drainTimedOut = true;
+  options.reportTimeout(activeCount());
+  if (progress.activeHook === 'on_drain') signal.abort();
+  if (policy.action === 'abort_reload') {
+    await hook;
+    return { forced: false, abort: 'drain_timeout' };
+  }
+  if (policy.action === 'cancel_then_force') {
+    const grace = new LifecycleCompletion();
+    void idle.then(() => grace.settle());
+    options.cancelExecutions();
+    await Promise.all([hook, grace.wait(policy.cancelGraceMs ?? 1_000)]);
+    return { forced: activeCount() > 0 };
+  }
+  await decision.wait();
+  return isReload && progress.error ? { forced: false, abort: 'drain_error' } : { forced: false };
+}
+
+function invokeDrainHook(
+  module: Module,
+  context: DrainContext,
+  progress: ModuleLifecycleProgress,
+  callbacks: LifecycleCallbacks,
+  owners: readonly object[],
+  onSettle: () => void,
+): void | Promise<void> {
+  const finish = (): void => { delete progress.activeHook; onSettle(); };
+  const fail = (error: unknown): void => {
+    progress.error = lifecycleError(error, 'draining');
+    finish();
+  };
+  try {
+    const hook = module.onDrain;
+    if (typeof hook !== 'function') return;
+    progress.activeHook = 'on_drain';
+    const work = callbacks.run(owners, () => hook.call(module, context));
+    if (work !== undefined) return Promise.resolve(work).then(finish, fail);
+    finish();
+  } catch (error) {
+    fail(error);
+  }
+}
 
 /** Capture data properties without invoking getters or serialization hooks. */
 function snapshotOutputSchema(value: unknown, visiting = new Set<object>()): unknown {
@@ -92,40 +169,7 @@ export interface RegistrationSnapshot {
   readonly generation: ExecutionGeneration;
 }
 
-/** Filesystem services supplied by a discovery extension. */
-export interface RegistryFilesystem {
-  fs: {
-    accessSync(path: string): void;
-    realpathSync: { native(path: string): string };
-    watch(
-      path: string,
-      options: { recursive: boolean },
-      listener: (event: string, filename: string | null) => void,
-    ): { close(): void; on(event: 'error', listener: (error: Error) => void): unknown };
-  };
-  path: {
-    isAbsolute(path: string): boolean;
-    resolve(...paths: string[]): string;
-    join(...paths: string[]): string;
-    basename(path: string, suffix?: string): string;
-    extname(path: string): string;
-  };
-  entryPointSpecifier(filePath: string, reload: boolean): string;
-  loadIdMap(idMapPath: string): Record<string, Record<string, unknown>>;
-  loadMetadata(metaPath: string): Record<string, unknown>;
-  scanExtensions(root: string, maxDepth?: number, followSymlinks?: boolean, ignorePatterns?: readonly string[]): DiscoveredModule[];
-  scanMultiRoot(
-    roots: Array<Record<string, unknown>>, maxDepth?: number, followSymlinks?: boolean, ignorePatterns?: readonly string[],
-  ): DiscoveredModule[];
-}
-
 export interface RegistryOptions {
-  config?: Config | null;
-  extensionsDir?: string | null;
-  extensionsDirs?: Array<string | Record<string, unknown>> | null;
-  idMapPath?: string | null;
-  /** Pass a capability to enable discovery explicitly, or null to use only in-memory operations. */
-  filesystem?: RegistryFilesystem | null;
   lifecycleCallbacks?: LifecycleCallbacks;
   /** Explicit namespace identifier used for 9-field approval bindings. */
   registryNamespace?: string | null;
@@ -151,12 +195,6 @@ export interface SlotReloadReservation {
 export interface GenerationLease {
   readonly handle: GenerationHandle;
   release(): void;
-}
-
-interface DiscoveredRegistration {
-  readonly sourceFile: string;
-  readonly module: unknown;
-  readonly metadata: Record<string, unknown>;
 }
 
 interface ExecutionGeneration {
@@ -195,60 +233,10 @@ interface RegistryShutdown {
 
 type BeforePublish = (moduleId: string, module: unknown) => void | Promise<void>;
 
-interface ReloadReservation {
-  readonly moduleId: string;
-  readonly sourceFile?: string;
-  readonly settled: LifecycleCompletion;
-  publishedVersion?: string;
-}
-
-/**
- * One-shot deprecation flag for the legacy 4-arg
- * `Registry.discoverMultiClass(filePath, classes, extensionsRoot, multiClassEnabled)`
- * call shape. Cleared per process so the warning fires at most once even
- * across many invocations from the same caller. See apcore decision-log
- * D-06 (apcore commit 973410b).
- *
- * @internal exported for tests so they can reset between cases.
- */
-let _multiClassEnabledDeprecationWarned = false;
-
-/**
- * Reset the one-shot deprecation flag for the legacy 4-arg
- * `Registry.discoverMultiClass` overload. Test-only — production callers
- * never need this.
- *
- * @internal
- */
-export function _resetMultiClassEnabledDeprecationWarned(): void {
-  _multiClassEnabledDeprecationWarned = false;
-}
-
-function warnMultiClassEnabledDeprecated(): void {
-  if (_multiClassEnabledDeprecationWarned) return;
-  _multiClassEnabledDeprecationWarned = true;
-  console.warn(
-    '[apcore:registry] DEPRECATION: the `multiClassEnabled` argument to ' +
-    '`Registry.discoverMultiClass()` is deprecated and ignored under apcore ' +
-    'decision-log D-06. Mark each `ClassDescriptor` with `multiClass: true` ' +
-    'instead. The 4-arg overload will be removed in v0.22.0.',
-  );
-}
-
-/**
- * Standard registry event names.
- *
- * The set is **closed** (spec v1.49.0, D-80): `on`/`off` reject anything outside
- * it, and — the half that was missing here — an implementation MUST accept every
- * name it can itself emit. `file_changed` is emitted by {@link Registry.watch},
- * which is notify-only in this SDK, so it belongs in the set; while it was
- * absent, `on("file_changed", ...)` threw and every hot-reload notification was
- * fired into an empty callback list.
- */
+/** Registry events emitted for changes to published registrations. */
 export const REGISTRY_EVENTS = Object.freeze({
   REGISTER: "register",
   UNREGISTER: "unregister",
-  FILE_CHANGED: "file_changed",
 } as const);
 
 /**
@@ -309,7 +297,8 @@ export function isEphemeralModuleId(moduleId: string): boolean {
  *
  * @internal
  */
-function validateModuleId(moduleId: string, allowReserved: boolean): void {
+/** @internal Validate an identifier before publishing a registration. */
+export function validateModuleId(moduleId: string, allowReserved: boolean): void {
   // 1. empty check (message byte-aligned with apcore-python and apcore-rust)
   if (!moduleId || typeof moduleId !== 'string') {
     throw new InvalidInputError(
@@ -352,27 +341,13 @@ function validateModuleId(moduleId: string, allowReserved: boolean): void {
 }
 
 /**
- * Interface for custom module discovery.
- */
-export interface Discoverer {
-  discover(roots: string[]): Array<{ moduleId: string; module: unknown }> | Promise<Array<{ moduleId: string; module: unknown }>>;
-}
-
-/**
  * Interface for custom module validation.
  */
 export interface ModuleValidator {
   validate(module: unknown): string[] | Promise<string[]>;
 }
 
-/**
- * Registry event callback.
- *
- * The second argument is the module instance for `register` / `unregister`. For
- * `file_changed` it is the change payload (`{ filePath }`) — no module instance
- * exists, because the whole point of that event is that this SDK's notify-only
- * `watch()` did not construct one (spec v1.49.0, D-80).
- */
+/** Registry event callback for a published module. */
 type EventCallback = (moduleId: string, module: unknown) => void;
 
 /** First non-empty `dependencies` list among the merged views. */
@@ -384,103 +359,16 @@ function _pickDependencies(meta: Record<string, unknown>): Array<Record<string, 
   return [];
 }
 
-/** `id_map.overrides` resolved against the project root, or `null`. */
-function idMapFromConfig(config: Config | null): string | null {
-  if (config === null) return null;
-  const declared = config.get('id_map.overrides');
-  if (typeof declared !== 'string' || declared.trim() === '') return null;
-  return config.resolvePath(declared);
-}
-
-
-/**
- * `extensions.roots` if declared, else `extensions.root`, else the default.
- *
- * Both element shapes `$defs/ExtensionsConfig` admits are accepted: a bare path
- * string and an object carrying an explicit `namespace`.
- *
- * **Every entry gets a namespace here**, derived from the last path segment
- * when the entry does not name one — the same value `scanMultiRoot` would
- * derive. Deriving it at this door rather than leaving it to the scanner is
- * what makes a ONE-element `roots` list behave like an n-element one: the scan
- * dispatches on "more than one root or any namespace", so a lone
- * `roots: ['./beta']` would otherwise take the single-root branch and prefix
- * nothing. Nothing in the schema makes a one-element list special, and `roots`
- * versus `root` is the whole distinction between namespaced and
- * backward-compatible mode.
- *
- * A `roots` list that is present but yields no usable entry falls through to
- * the single-root branch rather than scanning nothing: an empty list is a
- * configuration that discovers no modules, and silently discovering none is the
- * failure this whole audit is about.
- */
-function lastSegment(p: string): string {
-  const trimmed = p.replace(/[\\/]+$/, '');
-  const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
-  return idx === -1 ? trimmed : trimmed.slice(idx + 1);
-}
-
-function rootsFromConfig(config: Config): Array<Record<string, unknown>> {
-  const declared = config.get('extensions.roots');
-  if (Array.isArray(declared)) {
-    const entries: Array<Record<string, unknown>> = [];
-    for (const item of declared) {
-      if (typeof item === 'string' && item.trim() !== '') {
-        const root = config.resolvePath(item);
-        entries.push({ root, namespace: lastSegment(root) });
-      } else if (item !== null && typeof item === 'object') {
-        const record = item as Record<string, unknown>;
-        if (typeof record['root'] === 'string' && record['root'] !== '') {
-          const root = config.resolvePath(record['root']);
-          const explicit = record['namespace'];
-          entries.push({
-            root,
-            namespace:
-              typeof explicit === 'string' && explicit !== ''
-                ? explicit
-                : lastSegment(root),
-          });
-        }
-      }
-    }
-    if (entries.length > 0) return entries;
-    if (declared.length > 0) {
-      console.warn(
-        `[apcore:registry] extensions.roots is declared with ${declared.length} ` +
-          `entry/entries and none of them names a root, so it was ignored and ` +
-          `extensions.root is used instead. An entry is either a path string or an ` +
-          `object with a 'root' key.`,
-      );
-    }
-  }
-  const extRoot = config.get('extensions.root');
-  const root = typeof extRoot === 'string' && extRoot !== ''
-    ? extRoot
-    : (getDefault('extensions.root') as string);
-  return [{ root: config.resolvePath(root) }];
-}
-
-
 export class Registry {
-  private _extensionRoots: Array<Record<string, unknown>>;
   private _modules: Map<string, unknown> = new Map();
   private _moduleMeta: Map<string, Record<string, unknown>> = new Map();
   private _callbacks: Map<string, EventCallback[]> = new Map([
     [REGISTRY_EVENTS.REGISTER, []],
     [REGISTRY_EVENTS.UNREGISTER, []],
-    [REGISTRY_EVENTS.FILE_CHANGED, []],
   ]);
-  private _idMap: Record<string, Record<string, unknown>> = {};
   private _lowercaseMap: Map<string, string> = new Map();
   private _schemaCache: Map<string, Record<string, unknown>> = new Map();
-  private _config: Config | null;
-  private _watchers?: Array<{ close(): void }>;
-  private _watchGeneration = 0;
-  private _debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private _customDiscoverer: Discoverer | null = null;
   private _customValidator: ModuleValidator | null = null;
-  private _idMapPath: string | null = null;
-  private _idMapLoaded = false;
 
   /**
    * `<moduleId>@<version>@<canonical x-deprecation>` keys already warned about
@@ -493,8 +381,7 @@ export class Registry {
    * The NOTICE is part of the key (D-89, spec v1.59.0), and the key is never
    * cleared on `unregister`. Keying on `<moduleId>@<version>` alone made this
    * SDK swallow a genuinely new or changed deprecation block on a
-   * re-registered module — `watch()` re-runs discovery as an unregister +
-   * re-register, so the replacement's notice was silently deduped against the
+   * re-registered module. The replacement's notice was silently deduped against the
    * one it replaced. Clearing on unregister is the other wrong answer: it
    * re-warns for every deprecated module on every hot reload, which is the
    * traffic-proportional spam D-89 exists to prevent.
@@ -507,8 +394,6 @@ export class Registry {
   private readonly _manualReferences = new Map<string, Map<ExecutionGeneration, number>>();
   private readonly _removals = new Map<string, Set<ModuleRemoval>>();
   private _draining: Set<string> = new Set();
-  private readonly _managedReloads = new Map<string, ReloadReservation>();
-  private readonly _unavailable = new Set<string>();
   private _shutdown: RegistryShutdown | undefined;
 
   /**
@@ -519,18 +404,8 @@ export class Registry {
    */
   private _inFlight: Map<string, Promise<void>> = new Map();
 
-  /**
-   * Optional EventEmitter for the ephemeral.* registry-side audit emits
-   * (protocol-spec §2.5.1 "Audit events"). Set via {@link setEventEmitter}; when null, ephemeral audit
-   * events are warn-logged so they never silently disappear.
-   *
-   * Mirrors apcore-python `Registry._event_emitter` /
-   * `Registry.set_event_emitter`.
-   */
-  private _eventEmitter: EventEmitter | null = null;
   private readonly _coreObservers = new ObserverRegistry();
 
-  private readonly _filesystem: RegistryFilesystem | null;
   /** @internal Used by components that share this registry's lifecycle. */
   readonly lifecycleCallbacks: LifecycleCallbacks;
   /** Namespace identifier used for 9-field approval bindings. */
@@ -542,6 +417,7 @@ export class Registry {
   private readonly _slotGenerations = new Map<string, number>();
   private readonly _slotDisabled = new Set<string>();
   private readonly _slotReservations = new Map<string, SlotReloadReservation>();
+  private readonly _ownedReloads = new Set<Promise<void>>();
   private readonly _slotClosedAdmissions = new Set<string>();
   private readonly _genLeases = new Map<string, number>();
   private readonly _genTokens = new Map<string, Set<CancelToken>>();
@@ -549,484 +425,12 @@ export class Registry {
   private readonly _genDrainWaiters = new Map<string, Set<() => void>>();
 
   constructor(options?: RegistryOptions) {
-    this._filesystem = options?.filesystem ?? null;
     this.lifecycleCallbacks = options?.lifecycleCallbacks ?? new LifecycleCallbacks();
     this.registryNamespace = options?.registryNamespace ?? `reg-${uuidV4().replace(/-/g, '').slice(0, 12)}`;
-    const config = options?.config ?? null;
-    const extensionsDir = options?.extensionsDir ?? null;
-    const extensionsDirs = options?.extensionsDirs ?? null;
-
-    if (extensionsDir !== null && extensionsDirs !== null) {
-      throw new InvalidInputError('Cannot specify both extensionsDir and extensionsDirs');
-    }
-
-    if (extensionsDir !== null) {
-      this._extensionRoots = [{ root: extensionsDir }];
-    } else if (extensionsDirs !== null) {
-      this._extensionRoots = extensionsDirs.map((item) =>
-        typeof item === 'string' ? { root: item } : item,
-      );
-    } else if (config !== null) {
-      // `extensions.roots` before `extensions.root`: §9.1.1 declares both and
-      // `$defs/ExtensionsConfig` puts them in exclusive `oneOf` branches, so a
-      // document carrying `roots` is in multi-root mode and `root` is only its
-      // single-root sibling.
-      //
-      // apcore#118 decision D-70. This key was read by apcore-rust alone, so a
-      // multi-root project worked on one SDK of three, silently. `scanMultiRoot`
-      // has always been able to do the work — including the namespace prefixing
-      // `roots` exists for — and nothing extracted the list from a `Config`.
-      this._extensionRoots = rootsFromConfig(config);
-    } else {
-      this._extensionRoots = [{ root: getDefault('extensions.root') as string }];
-    }
-
-    this._config = config;
-    // The ID map: explicit argument > `id_map.overrides` > none.
-    //
-    // PROTOCOL_SPEC §9.1.1 declares `id_map.overrides` and nothing read it
-    // (apcore#118, decision D-71). The MECHANISM was implemented in all three
-    // SDKs — `_applyIdMapOverrides` is stage 2 of discovery — and the map
-    // arrived only through this constructor's `idMapPath`. Measured before the
-    // fix: with `id_map.overrides` pointing at a map that renames
-    // `executor/orig/mod.py`, discovery still registered `executor.orig.mod`.
-    //
-    // The precedence is D-73's, and the same one `extensions.root` follows
-    // above: an API argument beats `Config`.
-    this._idMapPath = options?.idMapPath ?? idMapFromConfig(config);
-  }
-
-  private _requireFilesystem(): RegistryFilesystem {
-    const filesystem = this._filesystem;
-    if (filesystem === null) {
-      throw new Error('Filesystem registry operations require a discovery extension. Register modules programmatically without it.');
-    }
-    return filesystem;
-  }
-
-  /** Lazily load the ID map from disk on first discover(). */
-  private async _ensureIdMap(): Promise<void> {
-    if (this._idMapLoaded || this._idMapPath === null) return;
-    this._idMap = this._requireFilesystem().loadIdMap(this._idMapPath);
-    this._idMapLoaded = true;
-  }
-
-  setDiscoverer(discoverer: Discoverer): void {
-    this._customDiscoverer = discoverer;
   }
 
   setValidator(validator: ModuleValidator): void {
     this._customValidator = validator;
-  }
-
-  discover(options?: { reloadFiles?: readonly string[] }): Promise<number>;
-  /** @internal */
-  discover(options?: { reloadFiles?: readonly string[]; beforePublish?: BeforePublish; managed?: ReloadReservation }): Promise<number>;
-  async discover(options?: { reloadFiles?: readonly string[]; beforePublish?: BeforePublish; managed?: ReloadReservation }): Promise<number> {
-    this._assertOpen();
-    if (this._customDiscoverer !== null) {
-      return this._discoverCustom(options?.beforePublish, options?.managed);
-    }
-    return this._discoverDefault(new Set(options?.reloadFiles), options?.beforePublish, options?.managed);
-  }
-
-  private async _discoverCustom(beforePublish?: BeforePublish, managed?: ReloadReservation): Promise<number> {
-    const rootPaths = this._extensionRoots.map((r) => r['root'] as string);
-    const customModules = await this._customDiscoverer!.discover(rootPaths);
-
-    if (!Array.isArray(customModules)) {
-      console.warn(
-        `[apcore:registry] Custom discoverer returned non-array (${typeof customModules}); expected Array<{moduleId, module}>. Ignoring.`,
-      );
-      return 0;
-    }
-
-    let count = 0;
-    for (const entry of customModules) {
-      if (entry === null || typeof entry !== 'object') {
-        console.warn(
-          `[apcore:registry] Malformed entry from custom discoverer (expected object, got ${entry === null ? 'null' : typeof entry}); skipping.`,
-        );
-        continue;
-      }
-
-      const { moduleId, module: mod } = entry as { moduleId?: unknown; module?: unknown };
-      if (managed && moduleId !== managed.moduleId) continue;
-      if (typeof moduleId !== 'string' || mod === undefined) {
-        console.warn(
-          `[apcore:registry] Malformed entry from custom discoverer (missing 'moduleId' string or 'module'); skipping.`,
-        );
-        continue;
-      }
-
-      // Apply custom validator if set
-      if (this._customValidator !== null) {
-        const errors = await this._customValidator.validate(mod);
-        if (errors.length > 0) {
-          console.warn(
-            `[apcore:registry] Custom validator rejected module '${moduleId}': ${errors.join('; ')}`,
-          );
-          continue;
-        }
-      }
-
-      // PROTOCOL_SPEC §2.7 ID validation — sync finding A-D-102.
-      // Mirrors apcore-python `Registry._discover_custom` which calls
-      // `_validate_module_id` before registration. Invalid IDs are skipped
-      // with a warning rather than aborting the whole discover run.
-      try {
-        validateModuleId(moduleId, false);
-      } catch (e) {
-        console.warn(
-          `[apcore:registry] Skipping custom-discovered module with invalid ID '${moduleId}': ${(e as Error).message}`,
-        );
-        continue;
-      }
-
-      // protocol-spec §2.5.1: filesystem /
-      // discoverer paths MUST reject `ephemeral.*` IDs. The custom
-      // discoverer is functionally a discovery path too, so the same
-      // contract applies — ephemeral.* must land via Registry.register().
-      if (isEphemeralModuleId(moduleId)) {
-        console.warn(
-          `[apcore:registry] Skipping custom-discovered module '${moduleId}': ` +
-          `'ephemeral.*' is reserved for programmatic registration via ` +
-          `Registry.register(). See protocol-spec §2.5.1`,
-        );
-        continue;
-      }
-
-      try {
-        this._assertModuleStructure(moduleId, mod);
-        this._assertNoIdConflict(moduleId, RESERVED_WORDS, managed);
-        await this._registerWithOnLoad(moduleId, mod, null, null, { beforePublish, managed });
-        count++;
-      } catch (e) {
-        if (managed) throw e;
-        console.warn(`[apcore:registry] Failed to register custom-discovered module '${moduleId}':`, e);
-      }
-    }
-
-    return count;
-  }
-
-  /**
-   * Default discovery pipeline (D-32 — 8 canonical stages, mirroring
-   * apcore-rust `default_discoverer.rs`):
-   *
-   *   1. _ensureIdMap            — lazy-load the optional id_map.json
-   *   2. _scanRoots              — walk extension roots
-   *   3. _applyIdMapOverrides    — rewrite canonical IDs from the map
-   *   4. _loadAllMetadata        — load each module's `module.yaml`
-   *   5. _resolveAllEntryPoints  — import the JS/TS entry point
-   *   6. _validateAll            — run module/custom validators
-   *   7. _filterIdConflicts      — batch-drop conflicting / invalid IDs
-   *   8. _resolveLoadOrder + _registerInOrder
-   *                              — topological sort then register.
-   */
-  private async _discoverDefault(reloadFiles: ReadonlySet<string>, beforePublish?: BeforePublish, managed?: ReloadReservation): Promise<number> {
-    await this._ensureIdMap();
-    const discovered = await this._scanRoots();
-    await this._applyIdMapOverrides(discovered);
-    this._rejectEphemeralDiscoveries(discovered);
-
-    const rawMetadata = await this._loadAllMetadata(discovered);
-    const resolvedModules = await this._resolveAllEntryPoints(discovered, rawMetadata, reloadFiles);
-    const validModules = await this._validateAll(resolvedModules);
-    const filteredModules = this._filterIdConflicts(validModules);
-    const loadOrder = this._resolveLoadOrder(filteredModules);
-    return this._registerInOrder(loadOrder, filteredModules, beforePublish, managed);
-  }
-
-  private async _scanRoots(): Promise<import('./types.js').DiscoveredModule[]> {
-    let maxDepth = 8;
-    let followSymlinks = false;
-    let ignorePatterns: readonly string[] = [];
-    if (this._config !== null) {
-      maxDepth = (this._config.get('extensions.max_depth', 8) as number);
-      followSymlinks = (this._config.get('extensions.follow_symlinks', false) as boolean);
-      ignorePatterns = (this._config.get('extensions.ignore_patterns', []) as string[]) ?? [];
-    }
-
-    const hasNamespace = this._extensionRoots.some((r) => 'namespace' in r);
-    if (this._extensionRoots.length > 1 || hasNamespace) {
-      return this._requireFilesystem().scanMultiRoot(this._extensionRoots, maxDepth, followSymlinks, ignorePatterns);
-    }
-    return this._requireFilesystem().scanExtensions(
-      this._extensionRoots[0]['root'] as string,
-      maxDepth,
-      followSymlinks,
-      ignorePatterns,
-    );
-  }
-
-  /**
-   * Reject filesystem-derived IDs that fall in the reserved `ephemeral.*`
-   * namespace.
-   *
-   * Per protocol-spec §2.5.1, `ephemeral.*` is reserved for
-   * programmatically-registered modules synthesized at runtime. Any
-   * filesystem layout that produces such an ID is a configuration error —
-   * either the directory is misnamed or the namespace prefix is being
-   * misused. We surface this as an `InvalidInputError` so callers cannot
-   * accidentally pollute the registry with filesystem-rooted ephemerals.
-   *
-   * Mirrors apcore-python `Registry._reject_ephemeral_discoveries`.
-   */
-  private _rejectEphemeralDiscoveries(
-    discovered: import('./types.js').DiscoveredModule[],
-  ): void {
-    const offenders = discovered.filter((dm) => isEphemeralModuleId(dm.canonicalId));
-    if (offenders.length === 0) return;
-    const ids = [...new Set(offenders.map((dm) => dm.canonicalId))].sort();
-    throw new InvalidInputError(
-      `Filesystem discovery produced module ID(s) in the reserved ` +
-      `'ephemeral.*' namespace: ${JSON.stringify(ids)}. The ephemeral.* ` +
-      `namespace is reserved for programmatically-registered modules and ` +
-      `may only be used via Registry.register(). Rename the offending ` +
-      `directory or extension namespace.`,
-      undefined,
-      ErrorCodes.INVALID_MODULE_ID,
-    );
-  }
-
-  private async _applyIdMapOverrides(discovered: import('./types.js').DiscoveredModule[]): Promise<void> {
-    if (Object.keys(this._idMap).length === 0) return;
-
-    const { fs: nodeFs, path: nodePath } = this._requireFilesystem();
-    const resolvedRoots = this._extensionRoots.map((entry) => {
-      const root = entry['root'] as string;
-      return nodePath.isAbsolute(root) ? root : nodePath.resolve(root);
-    });
-    for (const dm of discovered) {
-      for (const root of resolvedRoots) {
-        try {
-          // D-127: `filePath` is a canonical REAL path, so the root it is
-          // measured against has to be one too. `resolve()` normalises `..` and
-          // makes a path absolute; it does not resolve symlinks — so under a
-          // root with a symlinked ancestor (`/var` -> `/private/var` on macOS)
-          // the prefix test failed and every override was silently skipped.
-          // A silently-skipped override is the worst shape for this surface:
-          // the map loads, the discovery succeeds, and the IDs are simply not
-          // the ones the operator declared.
-          let rootReal: string;
-          try {
-            rootReal = nodeFs.realpathSync.native(root);
-          } catch {
-            rootReal = root;
-          }
-          const relPath = dm.filePath.startsWith(rootReal)
-            ? dm.filePath.slice(rootReal.length + 1)
-            : null;
-          if (relPath && relPath in this._idMap) {
-            const rawId = this._idMap[relPath]['id'];
-            if (typeof rawId === 'string' && rawId.length > 0) {
-              dm.canonicalId = rawId;
-            } else {
-              console.warn(`[apcore:registry] ID map entry for '${relPath}' has invalid 'id' field (got ${typeof rawId}), skipping override`);
-            }
-            break;
-          }
-        } catch (e) {
-          console.warn(`[apcore:registry] Failed to apply ID map for ${dm.canonicalId}:`, e);
-          continue;
-        }
-      }
-    }
-  }
-
-  private async _loadAllMetadata(
-    discovered: DiscoveredModule[],
-  ): Promise<Map<DiscoveredModule, Record<string, unknown>>> {
-    const rawMetadata = new Map<DiscoveredModule, Record<string, unknown>>();
-    for (const dm of discovered) {
-      rawMetadata.set(dm, dm.metaPath ? this._requireFilesystem().loadMetadata(dm.metaPath) : {});
-    }
-    return rawMetadata;
-  }
-
-  private async _resolveAllEntryPoints(
-    discovered: DiscoveredModule[],
-    rawMetadata: Map<DiscoveredModule, Record<string, unknown>>,
-    reloadFiles: ReadonlySet<string>,
-  ): Promise<Array<[string, DiscoveredRegistration]>> {
-    const resolvedModules: Array<[string, DiscoveredRegistration]> = [];
-    for (const dm of discovered) {
-      const metadata = rawMetadata.get(dm) ?? {};
-      try {
-        const specifier = this._requireFilesystem().entryPointSpecifier(dm.filePath, reloadFiles.has(dm.filePath));
-        const module = await resolveEntryPoint(dm.filePath, metadata, specifier);
-        resolvedModules.push([dm.canonicalId, { module, metadata, sourceFile: dm.filePath }]);
-      } catch (e) {
-        console.warn(`[apcore:registry] Failed to resolve entry point for ${dm.canonicalId}:`, e);
-      }
-    }
-    return resolvedModules;
-  }
-
-  private async _validateAll(
-    resolvedModules: Array<[string, DiscoveredRegistration]>,
-  ): Promise<Array<[string, DiscoveredRegistration]>> {
-    const validModules: Array<[string, DiscoveredRegistration]> = [];
-    for (const entry of resolvedModules) {
-      const { module } = entry[1];
-      if (this._customValidator !== null) {
-        const errors = await this._customValidator.validate(module);
-        if (errors.length === 0) {
-          validModules.push(entry);
-        }
-      } else if (validateModule(module, { allowStaticSchemas: false }).length === 0) {
-        validModules.push(entry);
-      }
-    }
-    return validModules;
-  }
-
-  /**
-   * Stage 7 (D-32) — batch-drop modules with invalid or conflicting IDs.
-   *
-   * Mirrors apcore-python `_filter_id_conflicts` and apcore-rust
-   * `default_discoverer::filter_id_conflicts`. Two failure modes drop a
-   * module here (warn + skip) rather than aborting the whole batch:
-   *   - PROTOCOL_SPEC §2.7 ID validation (empty / pattern / length /
-   *     reserved-word first segment), and
-   *   - Algorithm A03 conflict detection (duplicate against an existing
-   *     registration, lowercase collision, reserved-word collision).
-   *
-   * Soft-severity conflicts (e.g. case-insensitive match against an
-   * already-registered ID at `warn` level) are NOT dropped here — the
-   * warning is logged and the module flows through to registration so
-   * existing behaviour is preserved. Only `error`-severity conflicts and
-   * invalid IDs are filtered out.
-   *
-   * Keep candidates distinct until this stage so repeated IDs cannot erase
-   * an earlier module or its metadata before conflict detection.
-   */
-  private _filterIdConflicts<T>(validModules: Iterable<[string, T]>): Map<string, T> {
-    const filtered = new Map<string, T>();
-    // Track within-batch IDs (case-insensitive) so two newly-discovered
-    // modules whose IDs collide on lowercase don't both slip through.
-    const batchLowercase = new Map<string, string>(this._lowercaseMap);
-    const batchIds = new Set<string>(this._modules.keys());
-
-    for (const [modId, mod] of validModules) {
-      try {
-        validateModuleId(modId, false);
-      } catch (e) {
-        console.warn(
-          `[apcore:registry] Skipping discovered module with invalid ID '${modId}': ${(e as Error).message}`,
-        );
-        continue;
-      }
-
-      const conflict = detectIdConflicts(
-        modId,
-        batchIds,
-        RESERVED_WORDS,
-        batchLowercase,
-      );
-      if (conflict !== null) {
-        if (conflict.severity === 'error') {
-          console.warn(
-            `[apcore:registry] Skipping discovered module '${modId}' due to ID conflict: ${conflict.message}`,
-          );
-          continue;
-        }
-        // Soft severity — log but keep the module.
-        console.warn(`[apcore:registry] ID conflict: ${conflict.message}`);
-      }
-
-      filtered.set(modId, mod);
-      batchIds.add(modId);
-      batchLowercase.set(modId.toLowerCase(), modId);
-    }
-
-    return filtered;
-  }
-
-  private _resolveLoadOrder(
-    validModules: Map<string, DiscoveredRegistration>,
-  ): string[] {
-    const modulesWithDeps: Array<[string, DependencyInfo[]]> = [];
-    const moduleVersions = new Map<string, string>();
-    for (const [modId, { module, metadata: meta }] of validModules) {
-      const depsRaw = (meta['dependencies'] as Array<Record<string, unknown>>) ?? [];
-      modulesWithDeps.push([modId, depsRaw.length > 0 ? parseDependencies(depsRaw) : []]);
-      const yamlVersion = meta['version'];
-      const codeVersion = (module as { version?: unknown })?.version;
-      const resolvedVersion =
-        (typeof yamlVersion === 'string' && yamlVersion) ||
-        (typeof codeVersion === 'string' && codeVersion) ||
-        '1.0.0';
-      moduleVersions.set(modId, resolvedVersion);
-    }
-    // Include already-registered modules so inter-batch version constraints
-    // resolve against the live registry too.
-    for (const [existingId, existingMod] of this._modules.entries()) {
-      if (!moduleVersions.has(existingId)) {
-        const existingVersion = (existingMod as { version?: unknown })?.version;
-        if (typeof existingVersion === 'string') {
-          moduleVersions.set(existingId, existingVersion);
-        }
-      }
-    }
-    const knownIds = new Set([
-      ...modulesWithDeps.map(([id]) => id),
-      ...this._modules.keys(),
-    ]);
-    return resolveDependencies(modulesWithDeps, knownIds, moduleVersions);
-  }
-
-  private async _registerInOrder(
-    loadOrder: string[],
-    validModules: Map<string, DiscoveredRegistration>,
-    beforePublish?: BeforePublish,
-    managed?: ReloadReservation,
-  ): Promise<number> {
-    let count = 0;
-    for (const moduleId of loadOrder) {
-      if (managed && moduleId !== managed.moduleId) continue;
-      const candidate = validModules.get(moduleId);
-      if (candidate === undefined) continue;
-      const { module, metadata, sourceFile } = candidate;
-      try {
-        const dependencies = parseDependencies((metadata['dependencies'] as Array<Record<string, unknown>>) ?? []);
-        const dependencyFailure = () => this._discoveryDependencyError(moduleId, dependencies);
-        const error = dependencyFailure();
-        if (error) {
-          if (!managed) this._emitModuleLoadFailed(moduleId, error);
-          throw error;
-        }
-        for (const dep of dependencies) {
-          if (dep.optional && validModules.has(dep.moduleId) && !this.has(dep.moduleId)) {
-            console.warn(`[apcore:registry] Module '${moduleId}' is loading without optional dependency '${dep.moduleId}'`);
-          }
-        }
-        this._assertModuleStructure(moduleId, module);
-        this._assertNoIdConflict(moduleId, RESERVED_WORDS, managed);
-        await this._registerWithOnLoad(moduleId, module, null, metadata, { sourceFile, dependencyFailure, beforePublish, managed });
-        count++;
-      } catch (error) {
-        if (managed) throw error;
-        console.warn(`[apcore:registry] Failed to load ${moduleId}, skipping:`, error);
-      }
-    }
-    return count;
-  }
-
-  private _discoveryDependencyError(moduleId: string, dependencies: DependencyInfo[]): ModuleError | null {
-    for (const dependency of dependencies) {
-      if (dependency.optional) continue;
-      if (!this.has(dependency.moduleId)) {
-        return new ModuleLoadError(moduleId, `Required dependency '${dependency.moduleId}' did not load`);
-      }
-      const version = this._moduleMeta.get(dependency.moduleId)?.['version'];
-      const actual = typeof version === 'string' ? version : '1.0.0';
-      if (dependency.version && !matchesVersionHint(actual, dependency.version)) {
-        return new DependencyVersionMismatchError(moduleId, dependency.moduleId, dependency.version, actual);
-      }
-    }
-    return null;
   }
 
   /**
@@ -1064,8 +468,7 @@ export class Registry {
     validateModuleId(moduleId, false);
 
     // ephemeral.* registrations only land via this programmatic path —
-    // the filesystem discoverer rejects matching IDs upstream (see
-    // `_rejectEphemeralDiscoveries`). When invoked here protocol-spec
+    // host discovery rejects matching IDs upstream. When invoked here protocol-spec
     // §2.5.1 recommends `requires_approval=true` so a human gates execution of
     // agent-synthesized code; we soft-warn but never refuse.
     const ephemeral = isEphemeralModuleId(moduleId);
@@ -1105,7 +508,7 @@ export class Registry {
           if (errors.length > 0) {
             throw new InvalidInputError(`Custom validator rejected module '${moduleId}': ${errors.join('; ')}`);
           }
-          this._assertNoIdConflict(moduleId, RESERVED_WORDS, undefined, version);
+          this._assertNoIdConflict(moduleId);
           return this._registerWithOnLoad(moduleId, module, version, metadata, options, ephemeral);
         });
       }
@@ -1115,7 +518,7 @@ export class Registry {
     }
 
     // 4. Duplicate detection (sync — preserves backward compat with `.toThrow()` tests)
-    this._assertNoIdConflict(moduleId, RESERVED_WORDS, undefined, version);
+    this._assertNoIdConflict(moduleId);
 
     return this._registerWithOnLoad(moduleId, module, version, metadata, options, ephemeral);
   }
@@ -1138,11 +541,7 @@ export class Registry {
   private _assertNoIdConflict(
     moduleId: string,
     reservedWords: ReadonlySet<string> = RESERVED_WORDS,
-    managed?: ReloadReservation,
-    version?: string | null,
   ): void {
-    const reservation = this._managedReloads.get(moduleId);
-    if (reservation !== undefined && reservation !== managed) throw new DuplicateModuleIdError(moduleId);
     const conflict = detectIdConflicts(
       moduleId,
       new Set([...this._modules.keys(), ...this._inFlight.keys()]),
@@ -1178,9 +577,7 @@ export class Registry {
       sourceFile?: string;
       throwSyncLoadFailure?: boolean;
       mergedMetadata?: Record<string, unknown>;
-      dependencyFailure?: () => ModuleError | null;
       beforePublish?: BeforePublish;
-      managed?: ReloadReservation;
     },
     ephemeral?: boolean,
   ): Promise<void> {
@@ -1195,17 +592,14 @@ export class Registry {
 
     const onLoad = mod['onLoad'];
     const assertPublicationOpen = (): void => {
-      if (options?.managed || this._shutdown?.force === false) this._assertOpen();
+      if (this._shutdown?.force === false) this._assertOpen();
     };
     const failLoad = (error: unknown): void => {
       this._inFlight.delete(moduleId);
-      if (!options?.managed) this._emitModuleLoadFailed(moduleId, error);
+      this._emitModuleLoadFailed(moduleId, error);
     };
     const commit = (): void => {
       assertPublicationOpen();
-      if (options?.managed && this._managedReloads.get(moduleId) !== options.managed) {
-        throw new ModuleReloadConflictError();
-      }
       this._inFlight.delete(moduleId);
       this._modules.set(moduleId, module);
       this._executionGenerations.set(moduleId, {
@@ -1224,18 +618,14 @@ export class Registry {
       this._slotGenerations.set(slotKey, (this._slotGenerations.get(slotKey) ?? 0) + 1);
       this._lowercaseMap.set(moduleId.toLowerCase(), moduleId);
       if (options?.sourceFile !== undefined) this._sourceFiles.set(moduleId, options.sourceFile);
-      if (options?.managed) options.managed.publishedVersion = String(merged['version'] ?? '1.0.0');
-      this._triggerEvent(REGISTRY_EVENTS.REGISTER, moduleId, module);
-      if (ephemeral) {
-        this._emitEphemeralAudit('apcore.registry.module_registered', moduleId, options?.context ?? null);
-      }
+      this._triggerEvent(REGISTRY_EVENTS.REGISTER, moduleId, module, options?.context);
     };
     const failPublication = (error: unknown): never | Promise<void> => {
       const fail = (): never => {
         failLoad(error);
         throw error;
       };
-      const cleanup = typeof onLoad === 'function' || options?.managed && options.beforePublish
+      const cleanup = typeof onLoad === 'function'
         ? this.lifecycleCallbacks.run([this], () => this._runOnUnload(moduleId, module)) : undefined;
       if (cleanup === undefined) return fail();
       const failedPublication = cleanup.then(fail);
@@ -1245,8 +635,6 @@ export class Registry {
     const publish = (): void | Promise<void> => {
       try {
         assertPublicationOpen();
-        const error = options?.dependencyFailure?.();
-        if (error) throw error;
         if (options?.beforePublish) {
           if (!this._inFlight.has(moduleId)) this._inFlight.set(moduleId, Promise.resolve());
           const before = this.lifecycleCallbacks.run([this], () => options.beforePublish!(moduleId, module));
@@ -1292,7 +680,7 @@ export class Registry {
    * waits for them to finish. Use safeUnregister to await cleanup.
    */
   unregister(moduleId: string, options?: { context?: Context | null }): boolean {
-    if (this._shutdown?.force === false || this._managedReloads.has(moduleId)) return false;
+    if (this._shutdown?.force === false) return false;
     const generation = this._executionGenerations.get(moduleId);
     if (generation === undefined) return false;
     this._startRemoval(moduleId, generation, { context: options?.context });
@@ -1345,7 +733,7 @@ export class Registry {
       }
       const generation = generations[index];
       const id = row.moduleId;
-      if (generation && generation === this._executionGenerations.get(id) && !this._shutdown && !this._managedReloads.has(id)) {
+      if (generation && generation === this._executionGenerations.get(id) && !this._shutdown) {
         await this._startRemoval(id, generation, {
           managed: { ...policy, timeoutMs: Math.min(policy.timeoutMs, Math.ceil(remaining)) }, progress: row, owner: lifecycle,
         }).completion;
@@ -1369,7 +757,6 @@ export class Registry {
     this._lowercaseMap.delete(moduleId.toLowerCase());
 
     this._draining.delete(moduleId);
-    this._unavailable.delete(moduleId);
     this._executionGenerations.delete(moduleId);
     // Advance all slot generations for moduleId and cancel in-flight commit tokens so
     // no stale Step 8 admission can lease or dispatch a removed registration.
@@ -1391,14 +778,7 @@ export class Registry {
   }
 
   private _notifyUnregister(moduleId: string, module: unknown, context?: Context | null): void {
-    this._triggerEvent(REGISTRY_EVENTS.UNREGISTER, moduleId, module);
-    if (isEphemeralModuleId(moduleId)) {
-      this._emitEphemeralAudit(
-        'apcore.registry.module_unregistered',
-        moduleId,
-        context ?? null,
-      );
-    }
+    this._triggerEvent(REGISTRY_EVENTS.UNREGISTER, moduleId, module, context);
   }
 
   private _runOnUnload(moduleId: string, module: unknown, onError?: (error: unknown) => void): Promise<void> | undefined {
@@ -1715,7 +1095,7 @@ export class Registry {
     const module = this._modules.get(moduleId);
     if (module == null) return null;
     // INVARIANT: every registration site (`register`, `registerInternal`,
-    // `_discoverDefault`) populates `_moduleMeta` via `mergeModuleMetadata`,
+    // explicit registration) populates `_moduleMeta` via `mergeModuleMetadata`,
     // so `meta` always contains the full set of canonical keys including
     // an `annotations` slot. Read fields directly from it. The schemas
     // come straight from the module instance because they are not part
@@ -1897,12 +1277,18 @@ export class Registry {
     return true;
   }
 
-  async reload(): Promise<number> {
-    return this.discover();
-  }
-
-  private _triggerEvent(event: string, moduleId: string, module: unknown): void {
-    this._coreObservers.notify(createObservationEvent(`registry.${event}`, moduleId));
+  private _triggerEvent(event: string, moduleId: string, module: unknown, context?: Context | null): void {
+    const observeIdentity = (event === REGISTRY_EVENTS.REGISTER || event === REGISTRY_EVENTS.UNREGISTER)
+      && isEphemeralModuleId(moduleId);
+    let payload: Record<string, unknown> | undefined;
+    if (observeIdentity) {
+      try {
+        payload = this._buildEphemeralAuditPayload(context ?? null);
+      } catch {
+        payload = { caller_id: '@external', identity: null, namespace_class: 'ephemeral' };
+      }
+    }
+    this._coreObservers.notify(createObservationEvent(`registry.${event}`, moduleId, payload));
     const callbacks = this._callbacks.get(event) ?? [];
     for (const cb of [...callbacks]) {
       try {
@@ -1911,146 +1297,6 @@ export class Registry {
         console.warn(`[apcore:registry] Event callback error for '${event}' on ${moduleId}:`, e);
       }
     }
-  }
-
-  /**
-   * Watch the configured extension roots for filesystem changes and
-   * unregister any module whose source file is modified or deleted.
-   *
-   * **Cross-language divergence (sync finding A-D-104):** unlike apcore-python
-   * (which re-imports the file via `importlib.reload`) and apcore-rust (which
-   * triggers full rediscovery), the TypeScript SDK is **event-only**. On a
-   * file change the registry:
-   *   1. unregisters the previously-loaded module (calling its `onUnload`),
-   *   2. emits a `'file_changed'` event with `{ filePath }` payload.
-   *
-   * Consumers are expected to subscribe and re-register the module
-   * themselves (e.g. by calling `registry.discover()` or registering a fresh
-   * import). ES module specifiers are immutable in Node — there is no
-   * portable "reload from disk" primitive — so a transparent dynamic
-   * `import()` would silently return the cached old module on every
-   * invocation. A workaround using a cache-busting query (`?v=Date.now()`)
-   * leaks the old module each reload and breaks browser bundlers, so it is
-   * intentionally **not** offered here.
-   *
-   * If your application needs Python-style hot-reload semantics, listen for
-   * `'file_changed'` and re-discover or re-import explicitly.
-   */
-  async watch(options?: WatchOptions): Promise<void> {
-    this._assertOpen();
-    if (options !== undefined) validateLifecycleOptions(options);
-    if (this._watchers && this._watchers.length > 0) {
-      return; // Already watching
-    }
-
-    const generation = this._watchGeneration;
-    const drainOptions = options === undefined ? undefined : { ...options };
-    const { fs, path: nodePath } = this._requireFilesystem();
-    const { join } = nodePath;
-
-    this._watchers = [];
-    for (const root of this._extensionRoots) {
-      const rootPath = typeof root === "string" ? root : (root as Record<string, unknown>).root as string;
-      if (!rootPath) continue;
-
-      try {
-        const watchedDir = fs.realpathSync.native(rootPath);
-        const watcher = fs.watch(watchedDir, { recursive: true }, (eventType: string, filename: string | null) => {
-          if (this._watchGeneration !== generation || !filename) return;
-          if (!filename.endsWith(".ts") && !filename.endsWith(".js")) return;
-
-          const fullPath = join(watchedDir, filename);
-          if (this._debounceTimers.has(fullPath)) return;
-          const debounce = setTimeout(() => { this._debounceTimers.delete(fullPath); }, 300);
-          debounce.unref?.();
-          this._debounceTimers.set(fullPath, debounce);
-
-          const handle = (p: Promise<void>): void => {
-            p.catch((e: unknown) => {
-              console.warn(`[apcore:registry] Watch handler failed for ${fullPath}:`, e);
-            });
-          };
-
-          if (eventType === "rename") {
-            // Could be create or delete
-            try {
-              fs.accessSync(fullPath);
-              handle(this._handleFileChange(fullPath, drainOptions));
-            } catch {
-              handle(this._handleFileDeletion(fullPath, drainOptions));
-            }
-          } else {
-            handle(this._handleFileChange(fullPath, drainOptions));
-          }
-        });
-        watcher.on('error', (error) => {
-          console.warn(`[apcore:registry] Filesystem watch failed for '${rootPath}':`, error);
-        });
-        this._watchers.push(watcher);
-      } catch (e) {
-        // Surface real failures (EMFILE, EACCES, Linux kernels < 4.7 without
-        // recursive support, etc.). A silently non-functional watch misleads
-        // users who expect hot-reload to be active.
-        console.warn(
-          `[apcore:registry] fs.watch failed for '${rootPath}' — hot-reload disabled for this root:`,
-          e,
-        );
-      }
-    }
-  }
-
-  unwatch(): void {
-    this._watchGeneration += 1;
-    if (this._watchers) {
-      for (const watcher of this._watchers) {
-        watcher.close();
-      }
-      this._watchers = [];
-    }
-    for (const timer of this._debounceTimers.values()) clearTimeout(timer);
-    this._debounceTimers.clear();
-  }
-
-  private async _handleFileChange(filePath: string, options?: WatchOptions): Promise<void> {
-    const watchGeneration = this._watchGeneration;
-    const { path: nodePath } = this._requireFilesystem();
-    const { basename, extname } = nodePath;
-    const removal = this._unregisterWatchedFile(filePath, options);
-    if (removal !== null) await removal.completion;
-    if (this._watchGeneration !== watchGeneration) return;
-
-    // Re-import is complex in ES modules — tell consumers that a watched file
-    // changed so they can re-import and re-register. The earlier design
-    // emitted a 'register' event with a null module, which crashed any
-    // consumer that accessed fields on the module argument.
-    this._triggerEvent(
-      REGISTRY_EVENTS.FILE_CHANGED,
-      removal?.moduleId ?? basename(filePath, extname(filePath)),
-      { filePath },
-    );
-  }
-
-  private async _handleFileDeletion(path: string, options?: WatchOptions): Promise<void> {
-    await this._unregisterWatchedFile(path, options)?.completion;
-  }
-
-  private _unregisterWatchedFile(filePath: string, options?: WatchOptions): { moduleId: string; completion: Promise<unknown> } | null {
-    for (const reservation of this._managedReloads.values()) {
-      if (reservation.sourceFile === filePath) return { moduleId: reservation.moduleId, completion: reservation.settled.wait() };
-    }
-    for (const [moduleId, sourceFile] of this._sourceFiles) {
-      if (sourceFile === filePath) {
-        const completion = options === undefined ? this.safeUnregister(moduleId) : this.startUnregisterMany([moduleId], options).wait();
-        return { moduleId, completion };
-      }
-    }
-    for (const [moduleId, removals] of this._removals) {
-      const pending = Array.from(removals).filter(({ sourceFile }) => sourceFile === filePath);
-      if (pending.length > 0) {
-        return { moduleId, completion: Promise.all(pending.map(({ completion }) => completion)) };
-      }
-    }
-    return null;
   }
 
   /**
@@ -2117,163 +1363,26 @@ export class Registry {
   }
 
   /** @internal Republish a previous registration after its load hook completes. */
-  async restoreRegistration(snapshot: RegistrationSnapshot, beforePublish?: BeforePublish, managed?: ReloadReservation): Promise<void> {
+  async restoreRegistration(snapshot: RegistrationSnapshot, beforePublish?: BeforePublish): Promise<void> {
     const { moduleId, module, metadata, sourceFile } = snapshot;
     validateModuleId(moduleId, true);
     this._assertModuleStructure(moduleId, module, false);
-    this._assertNoIdConflict(moduleId, new Set(), managed);
+    this._assertNoIdConflict(moduleId, new Set());
     await this._registerWithOnLoad(moduleId, module, null, null, {
       sourceFile,
       mergedMetadata: metadata,
       beforePublish,
-      managed,
     }, isEphemeralModuleId(moduleId));
-  }
-
-  /** @internal Legacy reload cannot take over a managed replacement. */
-  isManagedReloading(moduleId: string): boolean {
-    return this._managedReloads.has(moduleId);
-  }
-
-  /** @internal Run an opt-in reload against the selected registration only. */
-  async reloadManagedRegistration(
-    snapshot: RegistrationSnapshot,
-    policy: ManagedDrainPolicy,
-    owner: LifecycleProgress,
-    row: ModuleLifecycleProgress,
-    emitter: EventEmitter,
-  ): Promise<string | undefined> {
-    const { moduleId, generation, sourceFile } = snapshot;
-    const module = snapshot.module as Module;
-    if (this._shutdown || this._managedReloads.has(moduleId) || this._draining.has(moduleId) ||
-        this._executionGenerations.get(moduleId) !== generation) {
-      row.phase = 'done';
-      row.outcome = 'failed';
-      row.compensation = 'not_required';
-      row.error = lifecycleError(new ModuleReloadConflictError(), 'draining');
-      return;
-    }
-
-    const reservation: ReloadReservation = { moduleId, sourceFile, settled: new LifecycleCompletion() };
-    this._managedReloads.set(moduleId, reservation);
-    this._draining.add(moduleId);
-    try {
-      const { abort } = await this._runManagedDrain(module, generation, owner, row, policy, emitter);
-      if (abort) {
-        await this._recoverManagedReload(module, owner, row, abort, emitter);
-      } else if (this._shutdown) {
-        row.phase = 'done';
-        row.outcome = 'failed';
-        row.compensation = 'not_required';
-        row.error = lifecycleError(new ModuleReloadConflictError(), 'draining');
-      } else {
-        return await this._replaceManagedRegistration(snapshot, reservation, sourceFile, owner, row, emitter);
-      }
-    } finally {
-      this._managedReloads.delete(moduleId);
-      reservation.settled.settle();
-    }
-  }
-
-  private async _recoverManagedReload(
-    module: Module, owner: LifecycleProgress, row: ModuleLifecycleProgress, abortReason: DrainAbortReason, emitter: EventEmitter,
-  ): Promise<void> {
-    const { moduleId } = row;
-    row.phase = 'recovering';
-    row.abortReason = abortReason;
-    try {
-      if (typeof module.onDrain === 'function' && typeof module.onDrainAborted === 'function') {
-        row.activeHook = 'on_drain_aborted';
-        await this.lifecycleCallbacks.run([this, owner], () => module.onDrainAborted!({
-          operationId: owner.report.operationId, moduleId, signal: new AbortController().signal, abortReason,
-        }));
-      }
-      if (!this._shutdown) {
-        this._draining.delete(moduleId);
-        row.outcome = 'retained_ready';
-      }
-    } catch (error) {
-      row.error = lifecycleError(error, 'recovering');
-    } finally {
-      delete row.activeHook;
-    }
-    if (!row.outcome) {
-      this._unavailable.add(moduleId);
-      row.outcome = 'retained_unavailable';
-    }
-    row.phase = 'done';
-    row.compensation = 'not_required';
-    this._emitLifecycleEvent(emitter, 'module_drain_recovered', owner, row,
-      row.outcome === 'retained_ready' ? 'info' : 'error', { abort_reason: abortReason, outcome: row.outcome });
-  }
-
-  private async _replaceManagedRegistration(
-    snapshot: RegistrationSnapshot, reservation: ReloadReservation, sourceFile: string | undefined,
-    owner: LifecycleProgress, row: ModuleLifecycleProgress, emitter: EventEmitter,
-  ): Promise<string | undefined> {
-    const { moduleId, generation } = snapshot;
-    let state: Record<string, unknown> | null = null;
-    row.phase = 'unloading';
-    const removalProgress: ModuleLifecycleProgress = { moduleId, phase: 'unloading' };
-    await this._startRemoval(moduleId, generation, {
-      owner, progress: removalProgress,
-      beforeUnload: async module => {
-        const instance = module as Module;
-        if (!instance.onSuspend) return;
-        row.activeHook = 'on_suspend';
-        try { state = await instance.onSuspend(); } finally { delete row.activeHook; }
-      },
-    }).completion;
-    const beforePublish: BeforePublish = async (_, candidate) => {
-      const instance = candidate as Module;
-      if (state == null || !instance.onResume) return;
-      row.phase = 'resuming';
-      row.activeHook = 'on_resume';
-      try {
-        await this.lifecycleCallbacks.run([this, owner], () => instance.onResume!(state!));
-      } catch (error) {
-        console.warn(`[apcore:registry] onResume failed for ${moduleId}:`, error);
-      } finally {
-        delete row.activeHook;
-      }
-    };
-    try {
-      if (removalProgress.error) throw new ModuleError(removalProgress.error.code, 'Module unload failed');
-      row.phase = 'loading';
-      await this.discover({ reloadFiles: sourceFile === undefined ? [] : [sourceFile], beforePublish, managed: reservation });
-      if (reservation.publishedVersion === undefined) throw new ModuleLoadError(moduleId, 'The selected replacement was not discovered');
-      row.outcome = 'reloaded';
-      row.compensation = 'not_required';
-      return reservation.publishedVersion;
-    } catch (error) {
-      const phase = row.phase === 'unloading' ? 'unloading' : 'loading';
-      const cause = phase === 'loading' && !(error instanceof ModuleError) ? new ModuleLoadError(moduleId, 'Replacement load failed') : error;
-      row.error = lifecycleError(cause, phase);
-      row.outcome = 'failed';
-      row.compensation = 'failed';
-      try {
-        await this.restoreRegistration(snapshot, beforePublish, reservation);
-        row.compensation = 'restored';
-      } catch (compensationError) {
-        console.warn(`[apcore:registry] Failed to restore '${moduleId}' after reload failed:`, compensationError);
-      }
-      this._emitLifecycleEvent(emitter, 'module_reload_failed', owner, row, 'error', {
-        phase: row.error.phase, error_code: row.error.code, compensation: row.compensation,
-      });
-    } finally {
-      row.phase = 'done';
-      delete row.activeHook;
-    }
   }
 
   private async _runManagedDrain(
     module: Module, generation: ExecutionGeneration, owner: LifecycleProgress, row: ModuleLifecycleProgress,
-    policy: ManagedDrainPolicy, emitter: EventEmitter | null = this._eventEmitter,
+    policy: ManagedDrainPolicy,
   ): Promise<{ forced: boolean; abort?: DrainAbortReason }> {
     row.phase = 'draining';
     const reason = owner.report.kind === 'unregister_many' ? 'unregister' : owner.report.kind;
     const drain = generation.references > 0 ? this._waitForDrain(generation) : undefined;
-    this._emitLifecycleEvent(emitter, 'module_drain_started', owner, row, 'info', {
+    this._emitLifecycleObservation('module_drain_started', owner, row, {
       reason_kind: reason, drain_timeout_ms: policy.timeoutMs,
     });
     try {
@@ -2282,7 +1391,7 @@ export class Registry {
         activeCount: () => generation.references,
         idle: drain?.completion ?? Promise.resolve(),
         cancelExecutions: () => { for (const token of generation.executions?.keys() ?? []) token.cancel(); },
-        reportTimeout: activeCount => this._emitLifecycleEvent(emitter, 'module_drain_timed_out', owner, row, 'warn', {
+        reportTimeout: activeCount => this._emitLifecycleObservation('module_drain_timed_out', owner, row, {
           reason_kind: reason, action: policy.action, active_count: activeCount,
         }),
       });
@@ -2291,18 +1400,12 @@ export class Registry {
     }
   }
 
-  private _emitLifecycleEvent(
-    emitter: EventEmitter | null, name: string, owner: LifecycleProgress, row: ModuleLifecycleProgress,
-    severity: ApCoreEvent['severity'], data: Record<string, unknown>,
+  private _emitLifecycleObservation(
+    name: string, owner: LifecycleProgress, row: ModuleLifecycleProgress, data: Record<string, unknown>,
   ): void {
-    if (!emitter) return;
-    try {
-      this.lifecycleCallbacks.run([this, owner], () => emitter.emit(createEvent(`apcore.registry.${name}`, row.moduleId, severity, {
-        operation_id: owner.report.operationId, ...data,
-      })));
-    } catch (error) {
-      console.warn(`[apcore:registry] Lifecycle event ${name} failed:`, error);
-    }
+    this.lifecycleCallbacks.run([this, owner], () => this._coreObservers.notify(
+      createObservationEvent(`registry.${name}`, row.moduleId, { operation_id: owner.report.operationId, ...data }),
+    ));
   }
 
   /**
@@ -2332,62 +1435,6 @@ export class Registry {
   }
 
   // ── Safe Hot-Reload (F09 / Algorithm A21) ───────────────────────
-
-  /**
-   * Discover module IDs for the classes in a single file under multi-class
-   * mode (PROTOCOL_SPEC §2.1.1).
-   *
-   * D-15: cross-language alignment with Python `Registry.discover_multi_class`
-   * and the Rust trait method. Internally delegates to the free function
-   * {@link discoverMultiClass} (re-exported as `_discoverMultiClass` for
-   * scanner internals), so behaviour is identical.
-   *
-   * **apcore decision-log D-06**: the per-class `ClassDescriptor.multiClass`
-   * flag is the sole opt-in mechanism for multi-class discovery. When any
-   * qualifying class sets `multiClass: true`, the discovery routine derives
-   * a distinct module ID per class; otherwise whole-file mode is used.
-   *
-   * @param filePath - Source file path (relative to project root).
-   * @param classes - Class descriptors; each may carry `multiClass: true`
-   *   to opt into per-class module ID derivation.
-   * @param extensionsRoot - Extensions root directory (defaults to
-   *   `'extensions'`).
-   *
-   * **Deprecated 4-arg overload**: passing a `multiClassEnabled` boolean as
-   * the fourth argument is retained for backward compatibility through one
-   * minor release and will be removed in v0.22.0. The argument is now
-   * functionally inert — the per-class `multiClass` field is the source of
-   * truth. A one-shot deprecation notice is emitted on first use.
-   */
-  discoverMultiClass(
-    filePath: string,
-    classes: readonly import('./multi-class.js').ClassDescriptor[],
-    extensionsRoot?: string,
-  ): import('./multi-class.js').MultiClassEntry[];
-  /** @deprecated Pass `multiClass: true` on each `ClassDescriptor` instead. The `multiClassEnabled` argument will be removed in v0.22.0. */
-  discoverMultiClass(
-    filePath: string,
-    classes: readonly import('./multi-class.js').ClassDescriptor[],
-    extensionsRoot: string,
-    multiClassEnabled: boolean,
-  ): import('./multi-class.js').MultiClassEntry[];
-  discoverMultiClass(
-    filePath: string,
-    classes: readonly import('./multi-class.js').ClassDescriptor[],
-    extensionsRoot: string = 'extensions',
-    multiClassEnabled?: boolean,
-  ): import('./multi-class.js').MultiClassEntry[] {
-    if (multiClassEnabled !== undefined) {
-      warnMultiClassEnabledDeprecated();
-      // The argument is functionally inert under D-06: the per-class
-      // `multiClass` field is the source of truth. We intentionally ignore
-      // `multiClassEnabled` and recompute from the descriptors below.
-    }
-    // The free function now resolves the per-class opt-in itself (spec
-    // v1.50.0 D-107), so the boolean is not forwarded — forwarding it would
-    // trip its own deprecation notice on every call through this method.
-    return _discoverMultiClass(filePath, classes, extensionsRoot);
-  }
 
   /**
    * Number of in-flight executions per module.
@@ -2429,6 +1476,10 @@ export class Registry {
       throw new ModuleNotFoundError(moduleId);
     }
     const generation = this._acquireGeneration(moduleId);
+    return this._trackExecution(generation, token);
+  }
+
+  private _trackExecution(generation: ExecutionGeneration, token?: CancelToken | null): () => void {
     if (token) {
       generation.executions ??= new Map();
       generation.executions.set(token, (generation.executions.get(token) ?? 0) + 1);
@@ -2515,7 +1566,7 @@ export class Registry {
    * Remove a draining mark set by beginDrain. Existing references remain valid.
    */
   endDrain(moduleId: string): void {
-    if (!this._managedReloads.has(moduleId) && !this._unavailable.has(moduleId)) this._draining.delete(moduleId);
+    this._draining.delete(moduleId);
   }
 
   /**
@@ -2560,26 +1611,6 @@ export class Registry {
   }
 
   // ── Ephemeral namespace pilot (protocol-spec §2.5.1) ──────
-
-  /**
-   * Wire an EventEmitter for registry-side audit emits.
-   *
-   * Per protocol-spec §2.5.1 "Audit events", `ephemeral.*` registrations and
-   * unregistrations emit a single `apcore.registry.module_registered` /
-   * `apcore.registry.module_unregistered` event with the D-35 contextual
-   * payload. When no emitter is wired, the event is logged at INFO so it
-   * never silently disappears — useful for the v1 pilot where most
-   * callers will not have an emitter attached.
-   *
-   * Pilot scope: only `ephemeral.*` registrations trigger registry-side
-   * emits. The pre-existing bridge in
-   * `sys-modules/registration.ts` continues to emit empty-payload events
-   * for non-ephemeral modules and short-circuits for ephemerals so the
-   * single-emit rule holds.
-   */
-  setEventEmitter(emitter: EventEmitter | null): void {
-    this._eventEmitter = emitter;
-  }
 
   /**
    * Soft-warn when an `ephemeral.*` module is registered without
@@ -2639,90 +1670,16 @@ export class Registry {
     return { caller_id: callerId, identity: snapshot, namespace_class: 'ephemeral' };
   }
 
-  /**
-   * Emit `apcore.registry.module_load_failed` when onLoad raises (spec #65).
-   * Delivered synchronously if the emitter is wired; logged as warn otherwise.
-   */
+  /** Report an onLoad failure after rolling back the in-flight registration. */
   private _emitModuleLoadFailed(moduleId: string, err: unknown): void {
     const error = err instanceof Error ? err : new Error(String(err));
-    const payload: Record<string, unknown> = {
+    this._coreObservers.notify(createObservationEvent('registry.module_load_failed', moduleId, {
       module_id: moduleId,
       callback_name: 'module.onLoad',
       error_type: error.constructor?.name ?? 'Error',
       error_message: error.message,
       timestamp: new Date().toISOString(),
-    };
-
-    const emitter = this._eventEmitter;
-    if (emitter === null) {
-      console.warn(
-        `[apcore:registry] module_load_failed module_id=${moduleId} ` +
-        `error_type=${payload['error_type']} message=${error.message}`,
-      );
-      return;
-    }
-
-    const event: ApCoreEvent = {
-      eventType: 'apcore.registry.module_load_failed',
-      moduleId,
-      timestamp: new Date().toISOString(),
-      severity: 'error',
-      data: payload,
-    };
-    try {
-      emitter.emit(event);
-    } catch (emitErr) {
-      console.error('[apcore:registry] Failed to emit module_load_failed:', emitErr);
-    }
-  }
-
-  /**
-   * Emit the canonical ephemeral.* audit event to the wired EventEmitter
-   * (or warn-log if none is wired). The bridge in
-   * `sys-modules/registration.ts` short-circuits on ephemeral.* IDs so
-   * exactly one event lands per registration / unregistration.
-   */
-  private _emitEphemeralAudit(
-    eventType: string,
-    moduleId: string,
-    context: Context | null,
-  ): void {
-    let payload: Record<string, unknown>;
-    try {
-      payload = this._buildEphemeralAuditPayload(context);
-    } catch (e) {
-      console.warn(
-        `[apcore:registry] Failed to extract audit payload for ephemeral '${moduleId}': ${(e as Error).message}. ` +
-        `Falling back to caller_id='@external'.`,
-      );
-      payload = { caller_id: '@external', identity: null, namespace_class: 'ephemeral' };
-    }
-
-    const emitter = this._eventEmitter;
-    if (emitter === null) {
-      console.info(
-        `[apcore:registry] ephemeral audit event ${eventType} module_id=${moduleId} ` +
-        `payload=${JSON.stringify(payload)} (no EventEmitter wired; call ` +
-        `Registry.setEventEmitter to capture)`,
-      );
-      return;
-    }
-
-    const event: ApCoreEvent = {
-      eventType,
-      moduleId,
-      timestamp: new Date().toISOString(),
-      severity: 'info',
-      data: payload,
-    };
-    try {
-      emitter.emit(event);
-    } catch (e) {
-      console.error(
-        `[apcore:registry] EventEmitter.emit failed for ephemeral audit event ` +
-        `${eventType} on '${moduleId}':`, e,
-      );
-    }
+    }));
   }
 
   /** Drain and remove the current registration. An absent or already detached ID returns false. */
@@ -2734,7 +1691,7 @@ export class Registry {
     timeoutMs: number = 5000,
     beforeUnload?: RemovalOptions['beforeUnload'],
   ): Promise<boolean> {
-    if (this._shutdown?.force === false || this._managedReloads.has(moduleId)) return Promise.resolve(false);
+    if (this._shutdown?.force === false) return Promise.resolve(false);
     const generation = this._executionGenerations.get(moduleId);
     if (generation === undefined) return Promise.resolve(false);
     return this._startRemoval(moduleId, generation, { forceAfterMs: timeoutMs, beforeUnload }).completion;
@@ -2848,7 +1805,13 @@ export class Registry {
     unload();
   }
 
-  /** @internal Start or join teardown for APCore and its client-owned event stage. */
+  /** Reject a blocking lifecycle wait from a callback that owns this registry's progress. */
+  assertLifecycleWaitAllowed(): void {
+    const error = this.lifecycleCallbacks.waitError([this]);
+    if (error) throw error;
+  }
+
+  /** Start or join shutdown of registered modules. Hosts manage their own event flush. */
   startShutdown(options: Omit<ShutdownOptions, 'eventFlushTimeoutMs'> = {}): LifecycleOperation {
     validateLifecycleOptions(options);
     if (this._shutdown) {
@@ -2880,9 +1843,8 @@ export class Registry {
     for (const removal of removals) rows.set(removal.generation, removal.progress);
     const lifecycle = new LifecycleProgress('shutdown', [...rows.values()], [this], this.lifecycleCallbacks);
     const completion = lifecycle.run(async () => {
-      this.unwatch();
+      await Promise.all(this._ownedReloads);
       this._scheduleShutdownRemovals(lifecycle, rows, removals, timeoutMs, policy);
-      await Promise.all([...this._managedReloads.values()].map(reservation => reservation.settled.wait()));
       await Promise.allSettled(this._inFlight.values());
       this._scheduleShutdownRemovals(lifecycle, rows, removals, timeoutMs, policy);
       await Promise.all([...removals].map(removal => removal.completion));
@@ -2905,7 +1867,6 @@ export class Registry {
     policy?: ManagedDrainPolicy,
   ): void {
     for (const [id, generation] of this._executionGenerations) {
-      if (this._managedReloads.has(id)) continue;
       const row = rows.get(generation) ?? { moduleId: id, phase: 'pending' };
       if (!rows.has(generation)) lifecycle.report.modules.push(row);
       rows.set(generation, row);
@@ -2994,7 +1955,7 @@ export class Registry {
         examples: [],
         metadata: { ...slotMeta },
         sunsetDate: null,
-        dependencies: [],
+        dependencies: parseDependencies(_pickDependencies(slotMeta)),
       };
     } else {
       descriptor = this.getDefinition(mid);
@@ -3113,6 +2074,7 @@ export class Registry {
   }
 
   beginReload(moduleId: string, versionSlot?: string | null): SlotReloadReservation {
+    if (this._shutdown) throw new ModuleReloadConflictError('The module registry is shut down');
     const [mid, slot] = this._resolveSlot(moduleId, versionSlot);
     const key = this._slotKey(mid, slot);
     if (this._slotReservations.has(key)) {
@@ -3128,7 +2090,27 @@ export class Registry {
     return reservation;
   }
 
+  /** Join candidate cleanup and retirement callbacks before completing shutdown. */
+  async ownReload<T>(
+    moduleId: string,
+    versionSlot: string | null,
+    reload: (reservation: SlotReloadReservation) => Promise<T>,
+  ): Promise<T> {
+    const reservation = this.beginReload(moduleId, versionSlot);
+    let complete!: () => void;
+    const pending = new Promise<void>(resolve => { complete = resolve; });
+    this._ownedReloads.add(pending);
+    try {
+      return await this.lifecycleCallbacks.run([this], () => reload(reservation));
+    } finally {
+      this.abortReload(reservation, false);
+      this._ownedReloads.delete(pending);
+      complete();
+    }
+  }
+
   closeAdmissions(handle: GenerationHandle): void {
+    if (this._shutdown) throw new ModuleReloadConflictError('The module registry is shut down');
     const key = this._slotKey(handle.moduleId, handle.versionSlot);
     if (this._slotGeneration(key) !== handle.generation) {
       throw new ModuleReloadConflictError(`Stale GenerationHandle for '${handle.moduleId}'`);
@@ -3139,6 +2121,9 @@ export class Registry {
   admissionsOpen(handle: GenerationHandle): boolean {
     const key = this._slotKey(handle.moduleId, handle.versionSlot);
     return (
+      !this._shutdown &&
+      this._slotStillRegistered(handle) &&
+      !this._draining.has(handle.moduleId) &&
       !this._slotClosedAdmissions.has(key) &&
       this._slotGeneration(key) === handle.generation
     );
@@ -3217,9 +2202,8 @@ export class Registry {
     const hKey = this._handleKey(handle);
     this._genLeases.set(hKey, (this._genLeases.get(hKey) ?? 0) + 1);
     const execGen = this._executionGenerations.get(handle.moduleId);
-    if (execGen) {
-      execGen.references += 1;
-    }
+    if (execGen) execGen.references++;
+    const releaseExecution = execGen ? this._trackExecution(execGen, cancelToken) : undefined;
     if (cancelToken) {
       let tokens = this._genTokens.get(hKey);
       if (!tokens) {
@@ -3234,12 +2218,7 @@ export class Registry {
       release: () => {
         if (released) return;
         released = true;
-        if (execGen) {
-          execGen.references = Math.max(0, execGen.references - 1);
-          if (execGen.references === 0) {
-            for (const wake of [...execGen.drainWaiters]) wake();
-          }
-        }
+        releaseExecution?.();
         if (cancelToken) {
           const tokens = this._genTokens.get(hKey);
           if (tokens) {
@@ -3497,6 +2476,7 @@ export class Registry {
   }
 
   commitReplace(reservation: SlotReloadReservation, newModule: unknown): GenerationHandle {
+    if (this._shutdown) throw new ModuleReloadConflictError('The module registry is shut down');
     // Validate candidate module structure and schemas before publishing.
     this._assertModuleStructure(reservation.handle.moduleId, newModule);
     const modRec = newModule as Record<string, unknown>;
@@ -3563,12 +2543,17 @@ export class Registry {
     return handle;
   }
 
-  abortReload(reservation: SlotReloadReservation): void {
+  /** Release reload ownership. Keep the slot closed if readiness could not be restored. */
+  abortReload(reservation: SlotReloadReservation, reopenAdmissions = true): void {
     const slotKey = this._slotKey(reservation.handle.moduleId, reservation.handle.versionSlot);
     const active = this._slotReservations.get(slotKey);
     if (active && active.reservationId === reservation.reservationId) {
       this._slotReservations.delete(slotKey);
-      this._slotClosedAdmissions.delete(slotKey);
+      if (reopenAdmissions) {
+        this._slotClosedAdmissions.delete(slotKey);
+      } else if (this._slotGeneration(slotKey) === reservation.handle.generation) {
+        this._slotClosedAdmissions.add(slotKey);
+      }
     }
   }
 }

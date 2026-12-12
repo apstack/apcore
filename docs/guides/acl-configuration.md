@@ -4,7 +4,7 @@ description: "How to write and wire apcore ACL files: callers, targets, allow/de
 
 # ACL Configuration Guide
 
-> Configure access control rules between modules.
+> Configure access control rules with APCore 0.35 and APCore Kit 0.3.
 
 !!! tip "First time setting up ACL?"
     Copy the minimal `global_acl.yaml` in **[§2 Quick Start](#2-quick-start)** (always keep `default_effect: deny` and the `audit:` block) and verify your rules using **[§10.2 Testing ACL](#102-testing-acl)**. Come back to **§4–§9** when you need role conditions, call-depth limits, or dynamic runtime rules.
@@ -66,135 +66,70 @@ Every call not allowed by a rule is denied by `default_effect: deny`.
 
 ### 2.2 Wire it through `apcore.yaml` (recommended)
 
-Point `acl.root` at the directory that holds the file. When `APCore` is built with a `Config`, it loads `<acl.root>/global_acl.yaml` and attaches it:
-
-```yaml
-# apcore.yaml
-version: "1.0.0"
-project:
-  name: my-app
-acl:
-  root: ./acl   # the default; relative to apcore.yaml
-```
-
-=== "Python"
-
-    ```python
-    from apcore import APCore, Config
-
-    client = APCore(config=Config.load("apcore.yaml"))
-    ```
-
-=== "TypeScript"
-
-    ```typescript
-    import { APCore, Config } from 'apcore-js/full';
-
-    const client = new APCore({ config: Config.load('apcore.yaml') });
-    ```
-
-=== "Rust"
-
-    ```rust
-    use apcore::{APCore, ModuleError};
-
-    fn build_client() -> Result<APCore, ModuleError> {
-        APCore::from_path("apcore.yaml")
-    }
-    ```
-
-If the file does not exist, **no ACL is attached and no call is checked** — the SDK does not invent a deny-all ACL. `default_effect` and `audit:` belong in the ACL file; the `acl.default_effect` and `acl.audit.*` keys in `apcore.yaml` have no effect. Discovery is skipped when you pass your own `Executor` to `APCore`.
+Set `acl.root` to the directory containing `global_acl.yaml`. The ACL file
+owns `default_effect` and `audit`. Pass the loaded Kit configuration to
+`ACL.discover` when the host needs discovery and verify that the rule file is
+present before accepting remote calls. The explicit path below works across all
+three SDKs.
 
 ### 2.3 Wire it in code
 
-Load the file yourself when you need a custom audit destination or build the `Executor` yourself. `audit_logger` receives every decision; when you pass one, drop the `audit:` block from the file (the SDK warns that its settings no longer apply).
+Use Kit's YAML ACL engine as the Core two-phase authorizer. The host supplies the
+audit sink separately to record admission and execution outcomes.
 
 === "Python"
 
     ```python
-    import logging
+    from apcore import APCore, APCoreOptions
+    from apcore.audit import InMemoryAuditSink
+    from apcore_kit.config import ACL, ACLAuthorizer
 
-    from apcore import APCore
-    from apcore.acl import ACL, AuditEntry
-
-    audit_log = logging.getLogger("acl.audit")
-
-
-    def log_decision(entry: AuditEntry) -> None:
-        audit_log.info(
-            "ACL %s: %s -> %s (%s, rule=%s)",
-            entry.decision, entry.caller_id, entry.target_id, entry.reason, entry.matched_rule,
-        )
-
-
-    client = APCore()
-    client.executor.set_acl(ACL.load("./acl/global_acl.yaml", audit_logger=log_decision))
+    acl = ACL.load("./acl/global_acl.yaml")
+    client = APCore(options=APCoreOptions(
+        authorizer=ACLAuthorizer(acl),
+        audit_sink=InMemoryAuditSink(),
+    ))
     ```
 
 === "TypeScript"
 
     ```typescript
-    import { ACL, APCore } from 'apcore-js/full';
-    import type { AuditEntry } from 'apcore-js';
+    import { APCore, InMemoryAuditSink } from "apcore-js";
+    import { ACL, ACLAuthorizer } from "apcore-kit/config";
 
-    const logDecision = (entry: AuditEntry): void => {
-      console.info(
-        `ACL ${entry.decision}: ${entry.callerId} -> ${entry.targetId} (${entry.reason}, rule=${entry.matchedRule})`,
-      );
-    };
-
-    const client = new APCore();
-    client.executor.setAcl(ACL.load('./acl/global_acl.yaml', logDecision));
+    const acl = ACL.load("./acl/global_acl.yaml");
+    const client = new APCore({
+      authorizer: new ACLAuthorizer(acl),
+      auditSink: new InMemoryAuditSink(),
+    });
     ```
 
 === "Rust"
 
     ```rust
-    use apcore::{APCore, AuditEntry, Config, Executor, ModuleError, Registry, ACL};
     use std::sync::Arc;
 
-    fn build_client() -> Result<APCore, ModuleError> {
-        let mut acl = ACL::load("./acl/global_acl.yaml")?;
-        acl.set_audit_logger(|entry: &AuditEntry| {
-            println!(
-                "ACL {}: {} -> {} ({}, rule={:?})",
-                entry.decision, entry.caller_id, entry.target_id, entry.reason, entry.matched_rule
-            );
-        });
+    use apcore::{APCore, GovernedClientOptions, ModuleError};
+    use apcore::audit::InMemoryAuditSink;
+    use apcore_kit::config::{ACL, ACLAuthorizer};
 
-        // APCore::executor() is read-only, so attach the ACL before handing the Executor over.
-        let mut executor = Executor::new(Arc::new(Registry::new()), Arc::new(Config::default()));
-        executor.set_acl(acl);
-        Ok(APCore::with_options(None, Some(executor), None, None))
+    fn build_client() -> Result<APCore, ModuleError> {
+        let acl = ACL::load("./acl/global_acl.yaml")?;
+        let mut options = GovernedClientOptions::default();
+        options.governed_config.authorizer = Some(Arc::new(ACLAuthorizer::new(acl)));
+        options.governed_config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
+        Ok(APCore::in_memory_governed(options))
     }
     ```
 
 ### 2.4 Check that the ACL is enforced
 
-An attached ACL is only consulted by strategies that contain the `acl_check` step. The `standard` strategy (the default) has it; the `internal`, `testing` and `minimal` strategies do not, so an ACL attached there is never evaluated. `governance_state()` reports both facts:
-
-=== "Python"
-
-    ```python
-    state = client.executor.governance_state()
-    assert state.acl_configured and state.builtin_acl_gate_wired
-    ```
-
-=== "TypeScript"
-
-    ```typescript
-    const state = client.executor.governanceState();
-    console.assert(state.aclConfigured && state.builtinAclGateWired);
-    ```
-
-=== "Rust"
-
-    ```rust
-    let state = client.executor().governance_state();
-    assert!(state.acl_configured && state.builtin_acl_gate_wired);
-    ```
-
----
+Exercise the assembled executor with a registered capability and a caller
+that the ACL denies. The call should return `ACL_DENIED` before executing the
+capability. Test an allowed call and an approval-required call separately.
+Governed assembly invokes the authorizer at both admission phases. For
+deployments that require auditing, use a host-approved durable audit sink in
+place of the in-memory example sink.
 
 ## 3. Configuration Format
 
@@ -217,7 +152,7 @@ rules:                  # required; evaluated top to bottom, first match wins
     description: "Optional rule description"
 ```
 
-The file is validated against [`schemas/acl-config.schema.json`](https://github.com/apstack/apcore/blob/main/schemas/acl-config.schema.json). An invalid file — including an unknown rule key or an `effect` other than `allow`/`deny` — fails to load with `ACL_RULE_ERROR`.
+The file is validated against [`https://github.com/apstack/apcore-kit/blob/main/schemas/acl-config.schema.json`](https://github.com/apstack/apcore-kit/blob/main/schemas/acl-config.schema.json). An invalid file — including an unknown rule key or an `effect` other than `allow`/`deny` — fails to load with `ACL_RULE_ERROR`.
 
 ### 3.2 Rule Fields
 
@@ -511,7 +446,7 @@ Result: allow
 
 | Scenario | Result |
 |------|------|
-| No ACL file under `acl.root` (or no ACL attached in code) | No ACL check at all — the ACL step lets every call through |
+| No ACL file under `acl.root` (or no ACL attached in code) | Explicitly choose a fail-closed authorizer for hosts requiring ACL enforcement; discovery alone does not install a policy |
 | ACL file with an empty `rules` list | Every call gets `default_effect` |
 | `caller_id` is null (top-level call) | Matched as `@external` |
 | Module calls itself | Checked like any other call; the call-chain guard limits recursion separately |
@@ -525,18 +460,11 @@ Result: allow
 
 ### 7.1 Check Timing
 
-```text
-client.call(module_id, inputs, context)
-    │
-    ├─ 1–3. Context creation, call-chain guard, module lookup
-    │
-    ├─ 4. ACL check
-    │      └─ caller_id = context.caller_id (null → @external)
-    │      └─ acl.check(caller_id, target_id, context)
-    │      └─ denied → ACLDeniedError (ACL_DENIED)
-    │
-    └─ 5. Approval gate, then middleware, validation, execution…
-```
+Core first authorizes the selected capability and caller before validating
+input. It then validates and normalizes arguments and calls the authorizer
+again with the final arguments. The merged approval requirement, if any, is
+checked before dispatch. Either authorization phase can deny a call with
+`ACL_DENIED`.
 
 ### 7.2 Error Handling
 
@@ -582,29 +510,10 @@ client.call(module_id, inputs, context)
 
 ### 7.3 Debug Logging
 
-Python and TypeScript ACLs have a `debug` flag that logs each rule evaluation inside `check()` — useful while writing rules, too noisy for production:
-
-=== "Python"
-
-    ```python
-    from apcore.acl import ACL
-
-    acl = ACL.load("./acl/global_acl.yaml")
-    acl.debug = True
-    ```
-
-=== "TypeScript"
-
-    ```typescript
-    import { ACL } from 'apcore-js/full';
-
-    const acl = ACL.load('./acl/global_acl.yaml');
-    acl.debug = true;
-    ```
-
-For a record of decisions rather than evaluation steps, use the audit block or an audit callback (section 3.4).
-
----
+Python and TypeScript expose `debug` on the Kit ACL object for rule evaluation
+logs. Turn it on locally while debugging a policy. The ACL file's audit block
+or audit callback records rule decisions. The Core audit sink records the
+governed operation lifecycle.
 
 ## 8. Dynamic ACL
 
@@ -613,7 +522,7 @@ For a record of decisions rather than evaluation steps, use the audit block or a
 === "Python"
 
     ```python
-    from apcore.acl import ACL, ACLRule
+    from apcore_kit.config import ACL, ACLRule
 
     acl = ACL.load("./acl/global_acl.yaml")
 
@@ -635,7 +544,7 @@ For a record of decisions rather than evaluation steps, use the audit block or a
 === "TypeScript"
 
     ```typescript
-    import { ACL } from 'apcore-js/full';
+    import { ACL } from 'apcore-kit/config';
 
     const acl = ACL.load('./acl/global_acl.yaml');
 
@@ -657,7 +566,8 @@ For a record of decisions rather than evaluation steps, use the audit block or a
 === "Rust"
 
     ```rust
-    use apcore::{ACLRule, ModuleError, ACL};
+    use apcore::ModuleError;
+    use apcore_kit::config::{ACLRule, ACL};
 
     fn adjust_rules() -> Result<(), ModuleError> {
         let mut acl = ACL::load("./acl/global_acl.yaml")?;
@@ -665,7 +575,7 @@ For a record of decisions rather than evaluation steps, use the audit block or a
         // ACLRule is #[non_exhaustive]: build it with new() and set optional fields.
         let mut rule = ACLRule::new(vec!["temp.module".to_string()], vec!["executor.*".to_string()], "allow");
         rule.description = Some("Temporary debug rule".to_string());
-        acl.add_rule(rule); // inserted at position 0 — highest priority
+        acl.try_add_rule(rule)?; // inserted at position 0 — highest priority
 
         // Remove the first rule with these callers and targets.
         let removed: bool = acl.remove_rule(&["temp.module".to_string()], &["executor.*".to_string()]);
@@ -677,7 +587,7 @@ For a record of decisions rather than evaluation steps, use the audit block or a
     }
     ```
 
-An ACL attached to an executor is shared: changes made through the object you attached apply to later calls.
+Python and TypeScript retain the ACL instance passed to `ACLAuthorizer`. Rust's authorizer takes ownership of the ACL. Prepare Rust rule changes before building the authorizer or build a replacement authorizer for the host.
 
 ### 8.2 Custom Conditions
 
@@ -689,7 +599,7 @@ For decisions that depend on time, identity attributes or external lookups, regi
     from datetime import datetime
     from typing import Any
 
-    from apcore.acl import ACL
+    from apcore_kit.config import ACL
     from apcore.context import Context
 
 
@@ -709,7 +619,8 @@ For decisions that depend on time, identity attributes or external lookups, regi
 === "TypeScript"
 
     ```typescript
-    import { ACL, Context } from 'apcore-js';
+    import { Context } from 'apcore-js';
+    import { ACL } from 'apcore-kit/config';
 
     class TimeWindowHandler {
       evaluate(value: unknown, _context: Context): boolean {
@@ -727,7 +638,8 @@ For decisions that depend on time, identity attributes or external lookups, regi
 
     ```rust
     // Cargo.toml: apcore, async-trait, chrono, serde_json
-    use apcore::{ACLConditionHandler, Context, ACL};
+    use apcore::Context;
+    use apcore_kit::config::{acl_handlers::ACLConditionHandler, ACL};
     use async_trait::async_trait;
     use chrono::{Local, Timelike};
     use serde_json::Value;
@@ -1031,7 +943,7 @@ rules:
 
 **Issue 3: The rules have no effect at all**
 
-Nothing is being checked. Either no ACL is attached — the file is not at `<acl.root>/global_acl.yaml`, or you passed your own `Executor` to `APCore` — or the running strategy has no `acl_check` step. `governance_state()` tells you which (section 2.4).
+Verify that the host loaded the expected rule file and passed an `ACLAuthorizer` in the governed assembly options. Then run a call known to be denied, as described in section 2.4.
 
 **Issue 4: `default_effect` or audit settings in `apcore.yaml` are ignored**
 
@@ -1046,7 +958,7 @@ Test the file you ship, with the decisions you expect. This checks the §9.1 fil
     ```python
     import pytest
 
-    from apcore.acl import ACL
+    from apcore_kit.config import ACL
 
     ACL_FILE = "./acl/global_acl.yaml"
 
@@ -1070,7 +982,7 @@ Test the file you ship, with the decisions you expect. This checks the §9.1 fil
 
     ```typescript
     import { describe, expect, it } from 'vitest';
-    import { ACL } from 'apcore-js/full';
+    import { ACL } from 'apcore-kit/config';
 
     const acl = ACL.load('./acl/global_acl.yaml');
 
@@ -1091,7 +1003,7 @@ Test the file you ship, with the decisions you expect. This checks the §9.1 fil
 === "Rust"
 
     ```rust
-    use apcore::ACL;
+    use apcore_kit::config::ACL;
 
     #[test]
     fn acl_decisions() {
@@ -1117,6 +1029,6 @@ Rules with `conditions` need a `Context` carrying the identity and call chain th
 ## Next Steps
 
 - [ACL System](../features/acl-system.md) — evaluation semantics, audit records, API contracts
-- [Core Executor](../features/core-executor.md) — where the ACL step sits in the pipeline
+- [Core Executor](../features/core-executor.md) — the Core execution path
 - [Cookbook — Approval-Gated Modules](./cookbook-approval-flow.md) — handling `approval: required`
 - [Architecture](../architecture.md) — overall system architecture

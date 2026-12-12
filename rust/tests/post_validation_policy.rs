@@ -4,16 +4,17 @@ use std::sync::{Arc, Mutex};
 use apcore::approval::{ApprovalHandler, ApprovalRequest, ApprovalResult};
 use apcore::errors::ErrorCode;
 use apcore::middleware::Middleware;
-use apcore::pipeline::{PipelineContext, PipelineState, Step, StepMiddleware, StepResult};
+use apcore::pipeline::{PipelineState, StepMiddleware};
 use apcore::registry::ModuleDescriptor;
 use apcore::{
-    ChunkStream, Config, Context, Executor, Identity, Module, ModuleAnnotations, ModuleError,
-    PolicyEffect, PolicyEvaluationRequest, PolicyEvaluator, PolicyVerdict, Registry, ACL,
+    ChunkStream, Context, Executor, Identity, Module, ModuleAnnotations, ModuleError, PolicyEffect,
+    PolicyEvaluationRequest, PolicyEvaluator, PolicyVerdict, Registry,
 };
 use async_trait::async_trait;
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
 
+use super::access_provider::TestAccessProvider;
 use super::conformance_env;
 
 struct Probe {
@@ -323,7 +324,7 @@ async fn post_validation_policy_matches_shared_fixture() {
             scope: Mutex::new(None),
             checks: AtomicUsize::new(0),
         });
-        let mut executor = Executor::new(registry, Config::in_memory());
+        let mut executor = Executor::new_default(registry);
         executor
             .set_policy_evaluator(Some(evaluator.clone()))
             .unwrap();
@@ -454,143 +455,18 @@ fn delegated_context(subject: &str, scopes: &[&str]) -> Context<Value> {
     )
 }
 
-fn read_scoped_acl() -> ACL {
-    ACL::new(
-        serde_json::from_value(json!([{
-            "effect": "allow", "callers": ["@external"], "targets": ["demo.policy"],
-            "conditions": {"scopes": ["read"]}
-        }]))
-        .unwrap(),
-        "deny",
-        None,
-    )
-}
-
-struct AlternateFlow;
-
-struct SubstituteRegistration(Arc<dyn Module>);
-
-#[async_trait]
-impl Step for SubstituteRegistration {
-    fn name(&self) -> &'static str {
-        "substitute_registration"
-    }
-
-    fn description(&self) -> &'static str {
-        "Substitute the selected module"
-    }
-
-    fn removable(&self) -> bool {
-        true
-    }
-
-    fn replaceable(&self) -> bool {
-        true
-    }
-
-    fn pure(&self) -> bool {
-        true
-    }
-
-    async fn execute(&self, ctx: &mut PipelineContext) -> Result<StepResult, ModuleError> {
-        ctx.module = Some(Arc::clone(&self.0));
-        Ok(StepResult::continue_step())
-    }
-}
-
-#[tokio::test]
-async fn scoped_invocation_remains_bound_to_stock_module_lookup() {
-    let target = "demo.policy";
-    let replacement = probe_registry("2.0.0").get(target).unwrap().unwrap();
-    let context = delegated_context("subject", &["read"]);
-    for before in ["acl_check", "execute"] {
-        let mut strategy = apcore::builtin_steps::build_standard_strategy();
-        strategy
-            .insert_before(
-                before,
-                Box::new(SubstituteRegistration(Arc::clone(&replacement))),
-            )
-            .unwrap();
-        let mut executor =
-            Executor::with_strategy(probe_registry("1.0.0"), Config::in_memory(), strategy);
-        executor.set_acl(read_scoped_acl());
-        let call = executor.call(target, json!({}), Some(&context), None).await;
-        assert_eq!(call.unwrap_err().code, ErrorCode::ACLDenied);
-        let stream = executor
-            .stream(target, json!({}), Some(&context), None)
-            .next()
-            .await
-            .unwrap();
-        assert_eq!(stream.unwrap_err().code, ErrorCode::ACLDenied);
-    }
-}
-
-#[async_trait]
-impl Step for AlternateFlow {
-    fn name(&self) -> &'static str {
-        "alternate_flow"
-    }
-
-    fn description(&self) -> &'static str {
-        "Route to execution after lookup"
-    }
-
-    fn removable(&self) -> bool {
-        true
-    }
-
-    fn replaceable(&self) -> bool {
-        true
-    }
-
-    fn pure(&self) -> bool {
-        true
-    }
-
-    async fn execute(&self, _: &mut PipelineContext) -> Result<StepResult, ModuleError> {
-        Ok(StepResult::skip_to("execute"))
-    }
-}
-
-#[tokio::test]
-async fn scoped_invocation_requires_observed_acl_admission_on_the_active_path() {
-    let mut strategy = apcore::builtin_steps::build_standard_strategy();
-    strategy
-        .insert_before("acl_check", Box::new(AlternateFlow))
-        .unwrap();
-    let mut executor =
-        Executor::with_strategy(probe_registry("1.0.0"), Config::in_memory(), strategy);
-    executor.set_acl(read_scoped_acl());
-    let target = "demo.policy";
-    let context = delegated_context("subject", &["read"]);
-    let call = executor.call(target, json!({}), Some(&context), None).await;
-    assert_eq!(call.unwrap_err().code, ErrorCode::ACLDenied);
-    let stream = executor
-        .stream(target, json!({}), Some(&context), None)
-        .next()
-        .await
-        .unwrap();
-    assert_eq!(stream.unwrap_err().code, ErrorCode::ACLDenied);
-    assert!(
-        !executor
-            .validate(target, &json!({}), Some(&context))
-            .await
-            .unwrap()
-            .valid
-    );
-}
-
 #[tokio::test]
 async fn scoped_calls_streams_preflights_and_discovery_require_the_enforcing_gate() {
     let registry = probe_registry("1.0.0");
     let target = "demo.policy";
     let context = delegated_context("subject", &["read"]);
-    let absent = Executor::new(Arc::clone(&registry), Config::in_memory());
+    let absent = Executor::new_default(Arc::clone(&registry));
     let mut removed =
-        Executor::with_strategy_name(Arc::clone(&registry), Config::in_memory(), "minimal")
-            .unwrap();
-    removed.set_acl(read_scoped_acl());
-    for executor in [&absent, &removed] {
+        Executor::with_strategy_name_default(Arc::clone(&registry), "minimal").unwrap();
+    removed.set_acl(TestAccessProvider::new("allow", false));
+    let mut attached = Executor::new_default(registry);
+    attached.set_acl(TestAccessProvider::new("allow", false));
+    for executor in [&absent, &removed, &attached] {
         assert_eq!(
             executor
                 .call(target, json!({}), Some(&context), None)
@@ -623,147 +499,18 @@ async fn scoped_calls_streams_preflights_and_discovery_require_the_enforcing_gat
             .get_callable_descriptor(target, None, Some(&context))
             .is_none());
     }
-    let mut guarded = Executor::new(registry, Config::in_memory());
-    guarded.set_acl(read_scoped_acl());
-    assert!(guarded
-        .call(target, json!({}), Some(&context), None)
-        .await
-        .is_ok());
-    assert!(guarded
-        .stream(target, json!({}), Some(&context), None)
-        .next()
-        .await
-        .unwrap()
-        .is_ok());
-    assert!(
-        guarded
-            .validate(target, &json!({}), Some(&context))
-            .await
-            .unwrap()
-            .valid
-    );
-    assert!(guarded
-        .get_callable_descriptor(target, None, Some(&context))
-        .is_some());
-    assert_eq!(
-        guarded
-            .call(
-                target,
-                json!({"_approval_token": TEST_CREDENTIAL}),
-                Some(&context),
-                None
-            )
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::ApprovalDenied
-    );
-}
-
-#[tokio::test]
-async fn scoped_approval_cannot_resume_under_a_different_subject_or_ceiling() {
-    let mut executor = Executor::new(probe_registry("1.0.0"), Config::in_memory());
-    executor.set_acl(read_scoped_acl());
-    let policy = spy_evaluator("require_approval");
-    executor.set_policy_evaluator(Some(policy.clone())).unwrap();
-    let target = "demo.policy";
-    let original = delegated_context("subject", &["read", "write"]);
-    let unsupported = pending_approver(true);
-    executor.set_approval_handler_shared(unsupported.clone());
-    assert_eq!(
-        executor
-            .call(target, json!({}), Some(&original), None)
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::ApprovalDenied
-    );
-    let credential = json!({"_approval_token": TEST_CREDENTIAL});
-    assert_eq!(
-        executor
-            .call(target, credential.clone(), Some(&original), None)
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::ApprovalDenied
-    );
-    assert_eq!(unsupported.checks.load(Ordering::Relaxed), 0);
-
-    let mut handler = pending_approver(true);
-    Arc::get_mut(&mut handler).unwrap().supports_authority_scope = true;
-    executor.set_approval_handler_shared(handler.clone());
-    let pending = executor
-        .call(target, json!({}), Some(&original), None)
-        .await
-        .unwrap_err();
-    assert_eq!(pending.code, ErrorCode::ApprovalPending);
-    assert_eq!(pending.details["approval_id"], TEST_CREDENTIAL);
-    let original_key = original.identity.as_ref().unwrap().authority_key();
-    assert_eq!(
-        handler.requested.lock().unwrap()[0].authority_key(),
-        original_key
-    );
-    assert_eq!(
-        policy.observed.lock().unwrap()[0].authority_key(),
-        original_key
-    );
-    for different in [
-        delegated_context("other-subject", &["read", "write"]),
-        delegated_context("subject", &["read"]),
-    ] {
-        assert_eq!(
-            executor
-                .call(target, credential.clone(), Some(&different), None)
-                .await
-                .unwrap_err()
-                .code,
-            ErrorCode::ApprovalDenied
-        );
-        assert!(handler.scope.lock().unwrap().is_some());
-    }
-    executor
-        .set_policy_evaluator(Some(spy_evaluator("allow")))
-        .unwrap();
-    assert!(executor
-        .call(target, credential.clone(), Some(&original), None)
-        .await
-        .is_ok());
-    assert!(handler.scope.lock().unwrap().is_none());
-    assert_eq!(
-        executor
-            .call(target, credential, Some(&original), None)
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::ApprovalDenied
-    );
-    assert_eq!(handler.checks.load(Ordering::Relaxed), 4);
-    assert_eq!(handler.requested.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
 async fn atlas_audit_policy_event_only_includes_safe_rule_ids() {
-    use apcore::events::{ApCoreEvent, EventEmitter, EventSubscriber};
-
-    #[derive(Debug, Default)]
-    struct Events(Arc<Mutex<Vec<Value>>>);
-
-    #[async_trait]
-    impl EventSubscriber for Events {
-        async fn on_event(&self, event: &ApCoreEvent) -> Result<(), ModuleError> {
-            if event.event_type == "apcore.policy.decision" {
-                self.0.lock().unwrap().push(event.data["rule_id"].clone());
-            }
-            Ok(())
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::clone(&captured);
+    let mut executor = Executor::new_default(probe_registry("1.0.0"));
+    executor.add_observer(Arc::new(move |event| {
+        if event.event_type == "policy.decision" {
+            events.lock().unwrap().push(event.payload["rule_id"].clone());
         }
-    }
-
-    let events = Events::default();
-    let captured = Arc::clone(&events.0);
-    let emitter = EventEmitter::new();
-    emitter.subscribe(Box::new(events));
-    let mut executor = Executor::new(probe_registry("1.0.0"), Config::in_memory());
-    executor.set_event_emitter(Some(Arc::new(emitter)));
+    }));
     for label in [
         "fixture.rule-1",
         "invalid label",
@@ -794,18 +541,10 @@ async fn atlas_audit_policy_event_only_includes_safe_rule_ids() {
 
 #[tokio::test]
 async fn preflight_after_acl_denial_reaches_neither_policy_nor_preview() {
-    let mut executor = Executor::new(probe_registry("1.0.0"), Config::in_memory());
+    let mut executor = Executor::new_default(probe_registry("1.0.0"));
     let evaluator = spy_evaluator("allow");
-    let mut extensions = apcore::ExtensionManager::new();
-    extensions
-        .register(
-            "policy_evaluator",
-            apcore::ExtensionKind::PolicyEvaluator(evaluator.clone()),
-        )
-        .unwrap();
-    let registry = Arc::clone(&executor.registry);
-    extensions.apply(&registry, &mut executor).unwrap();
-    executor.set_acl(ACL::new(vec![], "deny", None));
+    executor.set_policy_evaluator(Some(evaluator.clone())).unwrap();
+    executor.set_acl(TestAccessProvider::new("deny", false));
     let report = executor
         .validate("demo.policy", &json!({}), None)
         .await
@@ -823,8 +562,7 @@ async fn installed_policy_refuses_an_unguarded_strategy() {
     let registry = probe_registry("1.0.0");
     let evaluator = spy_evaluator("allow");
     let mut incompatible =
-        Executor::with_strategy_name(Arc::clone(&registry), Config::in_memory(), "minimal")
-            .unwrap();
+        Executor::with_strategy_name_default(Arc::clone(&registry), "minimal").unwrap();
     assert_eq!(
         incompatible
             .set_policy_evaluator(Some(evaluator.clone()))
@@ -832,7 +570,7 @@ async fn installed_policy_refuses_an_unguarded_strategy() {
             .code,
         ErrorCode::PipelineConfigurationError
     );
-    let mut executor = Executor::new(registry, Config::in_memory());
+    let mut executor = Executor::new_default(registry);
     executor
         .set_policy_evaluator(Some(evaluator.clone()))
         .unwrap();
@@ -856,7 +594,7 @@ async fn installed_policy_refuses_an_unguarded_strategy() {
 #[tokio::test]
 async fn final_resume_checks_the_current_version_even_after_allow() {
     let registry = probe_registry("1.0.0");
-    let mut executor = Executor::new(Arc::clone(&registry), Config::in_memory());
+    let mut executor = Executor::new_default(Arc::clone(&registry));
     let handler = pending_approver(true);
     executor.set_approval_handler_shared(handler.clone());
     executor
@@ -889,7 +627,7 @@ async fn final_resume_checks_the_current_version_even_after_allow() {
 
 #[tokio::test]
 async fn unsupported_handler_cannot_expose_a_final_scope_credential() {
-    let mut executor = Executor::new(probe_registry("1.0.0"), Config::in_memory());
+    let mut executor = Executor::new_default(probe_registry("1.0.0"));
     executor
         .set_policy_evaluator(Some(spy_evaluator("require_approval")))
         .unwrap();
@@ -932,7 +670,7 @@ impl PolicyEvaluator for PendingPolicy {
 async fn policy_timeout_is_distinct_from_caller_cancellation() {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    let mut executor = Executor::new(probe_registry("1.0.0"), Config::in_memory());
+    let mut executor = Executor::new_default(probe_registry("1.0.0"));
     let entered = Arc::new(tokio::sync::Notify::new());
     executor
         .set_policy_evaluator(Some(Arc::new(PendingPolicy(Arc::clone(&entered)))))
@@ -1016,7 +754,7 @@ async fn a_late_nonyielding_verdict_cannot_advance_admission() {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     let (registry, starts) = counted_policy_probe();
-    let mut executor = Executor::new(registry, Config::in_memory());
+    let mut executor = Executor::new_default(registry);
     let approver = pending_approver(true);
     executor.set_approval_handler_shared(approver.clone());
     for entry in ["call", "stream", "preflight"] {
@@ -1075,7 +813,7 @@ async fn a_late_nonyielding_verdict_cannot_advance_admission() {
 #[tokio::test]
 async fn module_recovery_is_gated_by_successful_final_admission() {
     let (registry, starts) = counted_policy_probe();
-    let mut executor = Executor::new(registry, Config::in_memory());
+    let mut executor = Executor::new_default(registry);
     let evaluator = spy_evaluator("allow");
     executor
         .set_policy_evaluator(Some(evaluator.clone()))
@@ -1157,7 +895,7 @@ async fn step_recovery_cannot_advance_a_failed_normalization_to_policy() {
     let observer = Arc::new(StepRecovery(AtomicUsize::new(0)));
     let mut strategy = apcore::builtin_steps::build_standard_strategy();
     strategy.add_step_middleware(observer.clone());
-    let mut executor = Executor::with_strategy(registry, Config::in_memory(), strategy);
+    let mut executor = Executor::with_strategy_default(registry, strategy);
     let evaluator = spy_evaluator("allow");
     executor
         .set_policy_evaluator(Some(evaluator.clone()))

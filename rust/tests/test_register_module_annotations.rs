@@ -16,13 +16,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 
-use apcore::acl_handlers::ACLConditionHandler;
 use apcore::approval::AlwaysDenyHandler;
 use apcore::context::Context;
 use apcore::errors::{ErrorCode, ModuleError};
 use apcore::module::{Module, ModuleAnnotations};
 use apcore::registry::registry::{ModuleDescriptor, Registry};
-use apcore::{ACLRule, APCore, Config, Executor, ACL};
+use apcore::acl_provider::AccessDecision;
+use apcore::{AclProvider, Executor, ExecutorSettings};
 
 /// A sensitive tool that declares it requires approval via the trait method.
 #[derive(Debug)]
@@ -74,7 +74,7 @@ fn register_module_preserves_module_annotations() {
 
 #[test]
 fn client_register_preserves_module_annotations() {
-    let client = APCore::new();
+    let client = apcore::APCore::new();
     let id = "executor.crm.delete";
     client.register(id, Box::new(SensitiveModule)).unwrap();
     let descriptor = client.registry().get_definition(id).unwrap().unwrap();
@@ -100,29 +100,36 @@ impl Module for PlainModule {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct PauseAcl {
     entered: Notify,
     resume: Notify,
 }
 
 #[async_trait]
-impl ACLConditionHandler for PauseAcl {
-    async fn evaluate(&self, _value: &Value, _ctx: &Context<Value>) -> bool {
+impl AclProvider for PauseAcl {
+    fn as_any(&self) -> &dyn std::any::Any { self }
+
+    fn check_access(&self, _: Option<&str>, _: &str, _: Option<&Context<Value>>, _: Option<&Value>) -> AccessDecision {
+        AccessDecision::new("deny", false, None, "only the async fixture path grants")
+    }
+
+    async fn check_access_async(&self, _: Option<&str>, _: &str, _: Option<&Context<Value>>, _: Option<&Value>) -> AccessDecision {
         self.entered.notify_one();
         self.resume.notified().await;
-        true
+        AccessDecision::new("allow", false, None, "fixture resumed")
+    }
+
+    fn evaluate_visibility(&self, _: Option<&str>, _: &str, _: Option<&Context<Value>>) -> Option<apcore::AccessHint> {
+        None
     }
 }
 
 #[tokio::test]
 async fn invocation_keeps_its_descriptor_while_waiting_for_acl() {
     let condition = Arc::new(PauseAcl::default());
-    ACL::register_async_condition("__registered_version_pause__", condition.clone());
     let id = "test.versioned";
-    let mut rule = ACLRule::new(vec!["*".to_owned()], vec![id.to_owned()], "allow");
-    rule.conditions = Some(json!({"__registered_version_pause__": true}));
-    let acl = ACL::new(vec![rule], "deny", None);
+    let acl: Arc<dyn AclProvider> = condition.clone();
     let registry = Arc::new(Registry::new());
     let descriptor: ModuleDescriptor = serde_json::from_value(json!({
         "module_id": id,
@@ -139,7 +146,7 @@ async fn invocation_keeps_its_descriptor_while_waiting_for_acl() {
         .unwrap();
     let executor = Executor::with_options(
         registry.clone(),
-        Config::default(),
+        ExecutorSettings::default(),
         None,
         Some(acl),
         Some(Box::new(AlwaysDenyHandler)),
@@ -188,7 +195,7 @@ async fn approval_gate_fires_after_register_module() {
         .register_module("executor.crm.delete", Box::new(SensitiveModule))
         .expect("register_module");
 
-    let mut executor = Executor::new(registry, Config::default());
+    let mut executor = Executor::with_settings(registry, ExecutorSettings::default());
     executor.set_approval_handler(Box::new(AlwaysDenyHandler));
 
     let result = executor

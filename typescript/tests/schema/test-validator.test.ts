@@ -4,7 +4,7 @@ import { Value } from '@sinclair/typebox/value';
 import { SchemaValidator } from '../../src/schema/validator.js';
 import { SchemaValidationError } from '../../src/errors.js';
 import { validationResultToError } from '../../src/schema/types.js';
-import { jsonSchemaToTypeBox } from '../../src/schema/loader.js';
+import { jsonSchemaToTypeBox } from '../../src/schema/loader-pure.js';
 import {
   FORMAT_VALIDATORS,
   collectSchemaFormats,

@@ -8,6 +8,10 @@
 //!   4. Schema validation failures in Phase 3 are surfaced as the final
 //!      `Err` item of the output stream.
 
+#[path = "legacy_client.rs"]
+mod legacy_client;
+
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,7 +20,7 @@ use apcore::context::Context;
 use apcore::errors::ErrorCode;
 use apcore::module::{Module, ModuleAnnotations};
 use apcore::{
-    build_strategy_from_config, APCore, ChunkStream, Config, Executor, Middleware, ModuleError,
+    build_standard_strategy, APCore, ChunkStream, ExecutorSettings, Executor, Middleware, ModuleError,
     PipelineContext, PipelineState, Registry, Step, StepMiddleware, StepResult, StreamingModule,
 };
 use async_stream::stream;
@@ -106,7 +110,7 @@ impl Module for OverwritingStream {
 
 #[tokio::test]
 async fn streaming_overwrites_repeated_values_and_keeps_the_chunk_index() {
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     let module_id = "test.overwriting_stream";
     client
         .register(module_id, Box::new(OverwritingStream))
@@ -196,15 +200,15 @@ impl Step for ReplacementExecute {
 async fn test_stream_uses_the_configured_execute_step() {
     let replacements = Arc::new(AtomicUsize::new(0));
     let opens = Arc::new(AtomicUsize::new(0));
-    let mut strategy = build_strategy_from_config(&json!({})).unwrap();
+    let mut strategy = build_standard_strategy();
     strategy
         .replace(
             "execute",
             Box::new(ReplacementExecute(replacements.clone())),
         )
         .unwrap();
-    let executor = Executor::with_strategy(Registry::new(), Config::default(), strategy);
-    let client = APCore::with_options(None, Some(executor), None, None);
+    let executor = Executor::with_settings_and_strategy(Registry::new(), ExecutorSettings::default(), strategy);
+    let client = APCore::with_executor(executor);
     client
         .register(
             "test.strategy_stream",
@@ -270,7 +274,7 @@ impl StreamingModule for TypedOnlyStream {
 #[tokio::test]
 async fn test_stream_uses_the_typed_hook_without_a_legacy_override() {
     let opens = Arc::new(AtomicUsize::new(0));
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     client
         .register(
             "test.typed_stream",
@@ -291,12 +295,16 @@ async fn test_stream_uses_the_typed_hook_without_a_legacy_override() {
 #[tokio::test]
 async fn test_unmatched_execute_step_does_not_open_a_stream() {
     let opens = Arc::new(AtomicUsize::new(0));
-    let strategy = build_strategy_from_config(&json!({
-        "configure": {"execute": {"match_modules": ["other.*"]}}
-    }))
-    .unwrap();
-    let executor = Executor::with_strategy(Registry::new(), Config::default(), strategy);
-    let client = APCore::with_options(None, Some(executor), None, None);
+    let mut strategy = build_standard_strategy();
+    strategy.apply_step_overrides(
+        "execute",
+        apcore::pipeline::StepOverrides {
+            match_modules: Some(vec!["other.*".into()]),
+            ..Default::default()
+        },
+    ).unwrap();
+    let executor = Executor::with_settings_and_strategy(Registry::new(), ExecutorSettings::default(), strategy);
+    let client = APCore::with_executor(executor);
     client
         .register(
             "test.unmatched_stream",
@@ -353,10 +361,10 @@ impl StepMiddleware for RecordStreamSteps {
 async fn test_stream_runs_execute_hooks_once_and_preserves_prior_step_outputs() {
     let steps = Arc::new(Mutex::new(Vec::new()));
     let opens = Arc::new(AtomicUsize::new(0));
-    let mut strategy = build_strategy_from_config(&json!({})).unwrap();
+    let mut strategy = build_standard_strategy();
     strategy.add_step_middleware(Arc::new(RecordStreamSteps(steps.clone())));
-    let executor = Executor::with_strategy(Registry::new(), Config::default(), strategy);
-    let client = APCore::with_options(None, Some(executor), None, None);
+    let executor = Executor::with_settings_and_strategy(Registry::new(), ExecutorSettings::default(), strategy);
+    let client = APCore::with_executor(executor);
     client
         .register(
             "test.hooked_stream",
@@ -384,7 +392,7 @@ async fn test_stream_runs_execute_hooks_once_and_preserves_prior_step_outputs() 
 
 #[tokio::test]
 async fn test_stream_deadline_while_awaiting_next_chunk() {
-    let apcore = APCore::new();
+    let apcore = legacy_client::legacy_client();
     apcore
         .register(
             "gated.stream",
@@ -417,7 +425,7 @@ async fn test_stream_deadline_while_awaiting_next_chunk() {
 
 #[tokio::test]
 async fn test_expired_deadline_leaves_stream_producer_unopened() {
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     let opens = Arc::new(AtomicUsize::new(0));
     client
         .register(
@@ -444,7 +452,7 @@ async fn test_expired_deadline_leaves_stream_producer_unopened() {
 
 #[tokio::test]
 async fn test_stream_wait_observes_cancellation_from_its_parent() {
-    let apcore = APCore::new();
+    let apcore = legacy_client::legacy_client();
     apcore
         .register(
             "gated.stream",
@@ -492,7 +500,7 @@ impl Module for NonStreamingModule {
 
 #[tokio::test]
 async fn test_null_output_fails_unary_call_and_stream_fallback() {
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     let module_id = "test.null_output";
     client
         .register(module_id, Box::new(NonStreamingModule(Value::Null)))
@@ -550,7 +558,7 @@ impl Module for BadSchemaStreamingModule {
 
 #[tokio::test]
 async fn first_chunk_arrives_before_stream_completes() {
-    let apcore = APCore::new();
+    let apcore = legacy_client::legacy_client();
     apcore
         .register("slow.stream", Box::<SlowStreamingModule>::default())
         .unwrap();
@@ -579,7 +587,7 @@ async fn first_chunk_arrives_before_stream_completes() {
 
 #[tokio::test]
 async fn all_chunks_arrive_in_order() {
-    let apcore = APCore::new();
+    let apcore = legacy_client::legacy_client();
     apcore
         .register("slow.stream", Box::<SlowStreamingModule>::default())
         .unwrap();
@@ -602,7 +610,7 @@ async fn all_chunks_arrive_in_order() {
 /// (executor.py:862-865) and apcore-typescript (executor.ts:519-522).
 #[tokio::test]
 async fn streaming_falls_back_to_execute_when_module_does_not_support_streaming() {
-    let apcore = APCore::new();
+    let apcore = legacy_client::legacy_client();
     apcore
         .register(
             "plain.mod",
@@ -633,7 +641,7 @@ async fn streaming_global_deadline_aborts_between_chunks() {
 async fn assert_streaming_deadline(idempotent: bool) {
     use apcore::context::Identity;
 
-    let apcore = APCore::new();
+    let apcore = legacy_client::legacy_client();
     apcore
         .register("slow.stream", Box::new(SlowStreamingModule { idempotent }))
         .unwrap();
@@ -693,7 +701,7 @@ async fn phase3_validation_failure_is_swallowed_chunks_still_delivered() {
     // stream Err item. They are logged via tracing::warn and the stream
     // ends cleanly. Matches apcore-python's `apcore.stream.post_validation_failed`
     // event-emit-and-swallow and apcore-typescript's console.warn-and-swallow.
-    let apcore = APCore::new();
+    let apcore = legacy_client::legacy_client();
     apcore
         .register("bad.stream", Box::new(BadSchemaStreamingModule))
         .unwrap();
@@ -724,24 +732,20 @@ async fn phase3_validation_failure_emits_post_validation_event() {
     // tracing::warn-logged it (comment-only stub).
     use std::sync::Arc;
 
-    use apcore::config::Config;
     use parking_lot::Mutex;
-
-    let mut config = Config::default();
-    config.set("sys_modules.enabled", json!(true));
-    config.set("sys_modules.events.enabled", json!(true));
-    let mut apcore = APCore::with_options(None, None, Some(config), None);
-    apcore
-        .register("bad.stream", Box::new(BadSchemaStreamingModule))
-        .unwrap();
 
     let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&captured);
+    let executor = apcore::Executor::new_default(apcore::Registry::new());
+    executor.add_observer(Arc::new(move |event| {
+        if event.event_type == "stream.post_validation_failed" {
+            sink.lock().push(event.payload.clone());
+        }
+    }));
+    let apcore = APCore::with_executor(executor);
     apcore
-        .on("apcore.stream.post_validation_failed", move |event| {
-            sink.lock().push(event.data.clone());
-        })
-        .expect("events enabled");
+        .register("bad.stream", Box::new(BadSchemaStreamingModule))
+        .unwrap();
 
     let mut s = apcore.stream("bad.stream", json!({}), None, None);
     let mut chunks = 0;
@@ -751,7 +755,6 @@ async fn phase3_validation_failure_emits_post_validation_event() {
     }
     assert_eq!(chunks, 2);
 
-    apcore.events().unwrap().flush_default().await.unwrap();
 
     let events = captured.lock();
     assert_eq!(
@@ -845,10 +848,15 @@ async fn test_stream_post_processing_failure_contract() {
     for case in fixture["test_cases"].as_array().unwrap() {
         let input = &case["input"];
         let expected = &case["expected"];
-        let mut config = Config::default();
-        config.set("sys_modules.enabled", json!(true));
-        config.set("sys_modules.events.enabled", json!(true));
-        let mut client = APCore::with_options(None, None, Some(config), None);
+        let executor = apcore::Executor::new_default(apcore::Registry::new());
+        let event_count = Arc::new(AtomicUsize::new(0));
+        let captured = Arc::clone(&event_count);
+        executor.add_observer(Arc::new(move |event| {
+            if event.event_type == "stream.post_validation_failed" {
+                captured.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+        let client = APCore::with_executor(executor);
         client
             .register(
                 "test.stream",
@@ -866,13 +874,6 @@ async fn test_stream_post_processing_failure_contract() {
                 on_error_calls: Arc::clone(&on_error_calls),
             }))
             .unwrap();
-        let event_count = Arc::new(AtomicUsize::new(0));
-        let captured = Arc::clone(&event_count);
-        client
-            .on("apcore.stream.post_validation_failed", move |_| {
-                captured.fetch_add(1, Ordering::Relaxed);
-            })
-            .unwrap();
         let mut stream = client.stream("test.stream", json!({}), None, None);
         let mut chunks = Vec::new();
         let mut error_code = Value::Null;
@@ -882,7 +883,6 @@ async fn test_stream_post_processing_failure_contract() {
                 Err(error) => error_code = json!(error.code.wire_str()),
             }
         }
-        client.events().unwrap().flush_default().await.unwrap();
         assert_eq!(json!(chunks), expected["chunks"], "{}", case["id"]);
         assert_eq!(error_code, expected["error_code"], "{}", case["id"]);
         assert_eq!(
@@ -905,7 +905,7 @@ async fn streaming_pre_cancelled_token_aborts_before_first_chunk() {
     use apcore::cancel::CancelToken;
     use apcore::context::Identity;
 
-    let apcore = APCore::new();
+    let apcore = legacy_client::legacy_client();
     apcore
         .register("slow.stream", Box::<SlowStreamingModule>::default())
         .unwrap();

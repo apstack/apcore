@@ -18,8 +18,9 @@ from typing import Any
 
 import pytest
 
-from apcore import ACL, Executor, ExecutionPolicy, ModuleAnnotations, Registry
-from apcore.acl import ACLRule
+from apcore import Executor, ExecutionPolicy, ModuleAnnotations, Registry
+from acl_provider_fixture import MemoryAclProvider
+from acl_provider_fixture import ProviderRule
 from apcore.approval import AlwaysDenyHandler
 from apcore.builtin_steps import build_standard_strategy
 from apcore.errors import ModuleError
@@ -45,14 +46,14 @@ class _DemoTarget:
         return {"ok": True}
 
 
-def _acl(kind: str | None) -> ACL | None:
+def _acl(kind: str | None) -> MemoryAclProvider | None:
     """``driver_contract.providers`` — build the named ACL."""
     if kind is None:
         return None
     if kind == "deny_all":
-        return ACL(rules=[], default_effect="deny")
+        return MemoryAclProvider(rules=[], default_effect="deny")
     if kind == "allow_all":
-        return ACL(rules=[ACLRule(callers=["*"], targets=["*"], effect="allow")], default_effect="deny")
+        return MemoryAclProvider(rules=[ProviderRule(callers=["*"], targets=["*"], effect="allow")], default_effect="deny")
     raise AssertionError(f"unknown ACL kind in fixture: {kind!r}")
 
 

@@ -53,6 +53,7 @@ Components that enable AI agents to inspect failures and runtime behavior are pa
 ### 2.1 Five Iron Laws
 
 1. **Pure Memory, Zero I/O, Zero Network, Zero Global State**: `apcore` **MUST NOT** introduce disk reads/writes, YAML parsing, HTTP/socket clients, OS filesystem watchers, or process-global environment variable buses (`APCORE_*`). Any language-specific runtime helper (such as Rust's async background helper) **MUST** be either host-injected or explicitly bounded and documented ([0.35 Core Contracts §1.2](spec/0.35-core-contracts.md#12-target-three-language-dependency-floor-and-rust-runtime-boundary)).
+   - **Documented exception — Python module-level convenience client.** Python's `apcore.call()` / `apcore.module()` / `apcore.close()` helpers are backed by one lazily created process-default `APCore` singleton (`_CACHED_DEFAULT_CLIENT`). It performs no file/network/environment I/O, is absent from TypeScript and Rust, and is explicitly Python-only syntactic sugar, not part of the cross-language protocol. It **MUST NOT** grow config/ACL/discovery assembly; hosts that need deterministic lifecycle use an explicit `APCore` instance.
 2. **Strict PEP / PDP Separation**: Following standard security architectures (Linux LSM, Kubernetes, Envoy, OPA, Cedar), `apcore` owns only the **unbypassable Policy Enforcement Point (PEP) pipeline**, the **Policy Decision Point (PDP) interface (`Authorizer`)**, and minimal in-memory stubs. Rule-engine DSLs (including the official `ACL` engine, handlers, and file loaders) live in `apcore-kit/config` or external host engines (OPA, Cedar, OpenFGA, or static embedded bitmasks).
 3. **Contracts in Core, Heavy Implementations in Kit or Host**: Authorization rule engines, durable approval stores, persistent audit sinks, managed drain orchestrators, and OS sandbox enforcers follow one rule: Core defines the minimal interface and invariants; `apcore-kit` or the host provides concrete implementations.
 4. **Tiered Cross-Language Consistency**: `apcore` maintains strict **100% behavioral parity across Python, TypeScript, and Rust** backed by shared conformance fixtures. `apcore-kit` maintains three-language alignment for existing components while allowing new host capabilities to validate in a lead language before porting.
@@ -129,6 +130,22 @@ Before adding any file, public API, or dependency to `apcore`, it **MUST** pass 
 | **`toolkit` & `packs`** | Deduplicated `BindingLoader` (metadata-only scan + direct register), file-based `SchemaLoader` & file `$ref` resolution, shared zero-heavy-dep `openai_strict` validator, basic filesystem discovery/scanner, OpenAPI importer, TypeScript `compiler`, Packs distribution |
 | **`app`** | Top-level full-stack host composition (`create_app` / `createApp`) wiring `config`, `runtime`, `ops`, and `toolkit` together without introducing inter-layer cycles |
 | **`surfaces`** | Protocol & operator surfaces: **MCP**, **A2A**, **CLI** |
+
+### 4.3a Documented Process-Wide State in 0.35
+
+The zero-global-state rule has a small, audited exception list. Every entry is
+inventoried in `conformance/check_global_state.py`; adding a new one requires a
+SCOPE.md justification and an allowlist update.
+
+| State | Scope | Why it is allowed | Required hygiene |
+|---|---|---|---|
+| Python default `APCore` client (`_CACHED_DEFAULT_CLIENT`) | Python-only convenience | `apcore.call()` / `apcore.module()` sugar; no I/O | Explicit hosts use an `APCore` instance; it must not grow config/ACL/discovery assembly |
+| Named strategy registries (`Executor._registered_strategies`, `Executor._strategyRegistry`, Rust `STRATEGY_REGISTRY`) | Process-wide | Named-strategy registration/introspection; not per-call business state | Tests must clean up; prefer explicit strategy objects or built-in presets where isolation matters |
+| `ErrorFormatterRegistry._registry` | Process-wide | Adapter error-format registration | Thread-safe registration; no per-call mutation |
+| Rust `background_runtime()` | Process-wide, non-WASM | Documented single lazy Tokio runtime exception (Core Contracts §1.2 option b) | Artifact check enforces no other runtime constructor |
+
+These exceptions are **not** permission to add configuration buses, ACL engines,
+filesystem discovery, or per-host execution state to Core.
 
 ### 4.3 Experimental (Non-Normative in 0.35, NOT 1.0 Core MUST)
 

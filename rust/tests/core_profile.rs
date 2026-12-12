@@ -4,20 +4,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use apcore::{
-    ACLRule, APCore, APCoreOptions, ApprovalRequirement, ChunkStream, Config, Context,
-    ExecutionPolicy, Executor, Module, ModuleAnnotations, ModuleError, Registry, StreamEndReason,
-    ACL,
+    APCore, AllowAllAuthorizer, AuthorizationDecision, CallbackAuthorizer, ChunkStream, Context,
+    DecisionVerdict, ExecutionPolicy, Executor, GovernedClientOptions, GovernedConfig, Module,
+    ModuleAnnotations, ModuleError, NoopAuditSink, Registry, StreamEndReason, StreamingModule,
 };
 use async_trait::async_trait;
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
 
+mod access_provider;
 mod call_budget;
 mod capability_discovery;
 mod conformance_035_core_contracts;
 #[path = "conformance_env.rs"]
 mod conformance_env;
 mod core_decoupling_035;
+mod durable_input_spec;
 mod post_validation_policy;
 mod realtime_context;
 
@@ -54,20 +56,25 @@ impl Module for Report {
         Ok(json!({"report": inputs}))
     }
 
-    fn stream(&self, _inputs: Value, _context: &Context<Value>) -> Option<ChunkStream> {
-        Some(Box::pin(stream::iter([
+    fn as_streaming(&self) -> Option<&dyn StreamingModule> {
+        Some(self)
+    }
+}
+
+impl StreamingModule for Report {
+    fn stream_typed(&self, _inputs: Value, _context: &Context<Value>) -> ChunkStream {
+        Box::pin(stream::iter([
             Ok(json!({"report": 1})),
             Ok(json!({"report": 2})),
-        ])))
+        ]))
     }
 }
 
 #[tokio::test]
 async fn in_memory_assembly_invokes_streams_and_shuts_down() {
-    let client = APCore::new();
-    assert_eq!(client.config.project_root(), std::path::Path::new("."));
+    let client = governance_client(&json!({}));
     assert_eq!(client.list_modules(None, None), Vec::<String>::new());
-    assert!(!client.executor().governance_state().acl_configured);
+    assert!(client.executor().governed_config().is_some());
     client
         .register("demo.report", Box::new(Report::default()))
         .unwrap();
@@ -90,30 +97,6 @@ async fn in_memory_assembly_invokes_streams_and_shuts_down() {
     assert_eq!(client.list_modules(None, None), Vec::<String>::new());
 }
 
-#[cfg(not(feature = "config"))]
-#[tokio::test]
-async fn missing_file_configuration_feature_disables_configured_acl_calls() {
-    use apcore::{APCoreStartupError, ErrorCode};
-
-    let mut options = Config::in_memory();
-    options.set("acl.root", json!("acl.yaml"));
-    let startup = APCore::try_start(APCoreOptions {
-        config: Some(options.clone()),
-        ..APCoreOptions::default()
-    });
-    assert!(matches!(
-        startup,
-        Err(APCoreStartupError::AclLoadFailed { .. })
-    ));
-
-    let client = APCore::with_config(options);
-    client
-        .register("demo.report", Box::new(Report::default()))
-        .unwrap();
-    let result = client.call("demo.report", json!({}), None, None).await;
-    assert_eq!(result.unwrap_err().code, ErrorCode::ConfigInvalid);
-}
-
 #[tokio::test]
 async fn core_profile_governance_matches_shared_fixture() {
     let path = conformance_env::find_fixtures_root().join("core_profile_governance.json");
@@ -121,7 +104,7 @@ async fn core_profile_governance_matches_shared_fixture() {
     for case in fixture["test_cases"].as_array().unwrap() {
         let id = case["id"].as_str().unwrap();
         let input = &case["input"];
-        let expected = &case["expected"];
+        let expected = case.get("governed_expected").unwrap_or(&case["expected"]);
         let client = governance_client(input);
         let executions = Arc::new(AtomicUsize::new(0));
         client
@@ -156,44 +139,39 @@ async fn core_profile_governance_matches_shared_fixture() {
 }
 
 fn governance_client(input: &Value) -> APCore {
-    let mut config = Config::in_memory();
-    config.set("acl.root", Value::Null);
     let policy = if input["approval_source"] == "policy_rule" {
         Some(json!({"rules": [{"pattern": "demo.report", "requires_approval": true}]}))
     } else {
         input.get("execution_policy").cloned()
     }
     .map(|policy| ExecutionPolicy::from_value(policy).unwrap());
-    let acl = (input["approval_source"] == "acl").then(|| {
-        let mut rule = ACLRule::new(vec!["*".into()], vec!["demo.report".into()], "allow");
-        rule.approval = Some(ApprovalRequirement::Required);
-        ACL::try_new(vec![rule], "deny", None).unwrap()
-    });
-
-    if acl.is_some() || input["client"] == "injected_executor" {
-        let executor = Executor::with_options(Registry::new(), config.clone(), None, acl, None);
-        APCore::with_options(None, Some(executor), Some(config), None)
-    } else if policy.is_some() {
-        APCore::try_start(APCoreOptions {
-            config: Some(config),
-            policy,
-            ..APCoreOptions::default()
-        })
-        .unwrap()
+    let mut governed_config = GovernedConfig::default();
+    governed_config.authorizer = if input["approval_source"] == "acl" {
+        Some(Arc::new(CallbackAuthorizer::new(|_| async {
+            Ok(AuthorizationDecision::new(DecisionVerdict::RequireApproval))
+        })))
     } else {
-        APCore::new()
+        Some(Arc::new(AllowAllAuthorizer))
+    };
+    governed_config.audit_sink = Some(Arc::new(NoopAuditSink));
+    governed_config.policy = policy.map(Arc::new);
+    if input["client"] == "injected_executor" {
+        return APCore::with_executor(Executor::in_memory_governed(
+            Registry::new(),
+            governed_config,
+        ));
     }
+    APCore::in_memory_governed(GovernedClientOptions {
+        governed_config,
+        ..GovernedClientOptions::default()
+    })
 }
 
 #[test]
 fn a_custom_strategy_without_the_builtin_gate_reports_that_boundary() {
     use apcore::build_minimal_strategy;
 
-    let executor = Executor::with_strategy(
-        Registry::new(),
-        Config::in_memory(),
-        build_minimal_strategy(),
-    );
+    let executor = Executor::with_strategy_default(Registry::new(), build_minimal_strategy());
     let state = executor.governance_state();
     assert!(!state.policy_strict);
     assert!(!state.builtin_approval_gate_wired);

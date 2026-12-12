@@ -174,7 +174,7 @@ class TestRegistryVersionNegotiation:
         assert reg.get_module_metadata("mod.versioned")["version"] == "2.0.0"
 
     def test_module_declares_version(self) -> None:
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         mod = _VersionedModule(version="1.2.0")
         reg.register("mod.versioned", mod, version="1.2.0")
         defn = reg.get_definition("mod.versioned")
@@ -182,7 +182,7 @@ class TestRegistryVersionNegotiation:
         assert defn.version == "1.2.0"
 
     def test_module_declares_compatible_versions(self) -> None:
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         mod = _VersionedModule(version="1.0.0")
         reg.register(
             "mod.compat",
@@ -195,7 +195,7 @@ class TestRegistryVersionNegotiation:
         assert defn.metadata.get("x-compatible-versions") == [">=1.0.0", "<2.0.0"]
 
     def test_module_declares_deprecation(self) -> None:
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         mod = _VersionedModule(version="1.0.0")
         deprecation = {
             "deprecated_since": "1.0.0",
@@ -214,7 +214,7 @@ class TestRegistryVersionNegotiation:
         assert defn.metadata["x-deprecation"]["migration_guide"] == "Use mod.new instead."
 
     def test_call_with_version_hint_selects_matching(self) -> None:
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         mod_v1 = _VersionedModule(version="1.0.0")
         mod_v2 = _VersionedModule(version="2.0.0")
         reg.register("mod.multi", mod_v1, version="1.0.0")
@@ -224,7 +224,7 @@ class TestRegistryVersionNegotiation:
         assert module.version == "1.0.0"
 
     def test_call_without_version_hint_selects_latest(self) -> None:
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         mod_v1 = _VersionedModule(version="1.0.0")
         mod_v2 = _VersionedModule(version="2.0.0")
         reg.register("mod.multi", mod_v1, version="1.0.0")
@@ -234,7 +234,7 @@ class TestRegistryVersionNegotiation:
         assert module.version == "2.0.0"
 
     def test_call_with_semver_range_hint(self) -> None:
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         mod_v1 = _VersionedModule(version="1.0.0")
         mod_v2 = _VersionedModule(version="2.0.0")
         reg.register("mod.multi", mod_v1, version="1.0.0")
@@ -244,7 +244,7 @@ class TestRegistryVersionNegotiation:
         assert module.version == "1.0.0"
 
     def test_call_version_hint_no_match(self) -> None:
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         mod_v1 = _VersionedModule(version="1.0.0")
         mod_v2 = _VersionedModule(version="2.0.0")
         reg.register("mod.multi", mod_v1, version="1.0.0")
@@ -253,7 +253,7 @@ class TestRegistryVersionNegotiation:
         assert module is None
 
     def test_deprecated_module_logs_warning(self, caplog: pytest.LogCaptureFixture) -> None:
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         mod = _VersionedModule(version="1.0.0")
         deprecation = {
             "deprecated_since": "1.0.0",
@@ -271,7 +271,7 @@ class TestRegistryVersionNegotiation:
         assert any("deprecated" in r.message.lower() for r in caplog.records)
 
     def test_deprecated_module_includes_migration_guide(self, caplog: pytest.LogCaptureFixture) -> None:
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         mod = _VersionedModule(version="1.0.0")
         deprecation = {
             "deprecated_since": "1.0.0",
@@ -289,7 +289,7 @@ class TestRegistryVersionNegotiation:
         assert any("Use mod.new instead." in r.message for r in caplog.records)
 
     def test_multiple_versions_registered(self) -> None:
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         for v in ["1.0.0", "1.5.0", "2.0.0"]:
             reg.register("mod.multi", _VersionedModule(version=v), version=v)
         for v in ["1.0.0", "1.5.0", "2.0.0"]:
@@ -298,7 +298,7 @@ class TestRegistryVersionNegotiation:
             assert m.version == v
 
     def test_version_hint_partial_match(self) -> None:
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         reg.register("mod.partial", _VersionedModule(version="1.2.3"), version="1.2.3")
         reg.register("mod.partial", _VersionedModule(version="2.0.0"), version="2.0.0")
         m = reg.get("mod.partial", version_hint="1")
@@ -306,14 +306,14 @@ class TestRegistryVersionNegotiation:
         assert m.version == "1.2.3"
 
     def test_module_without_version_defaults(self) -> None:
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         mod = _VersionedModule(version="1.0.0")
         reg.register("mod.noversion", mod)  # no explicit version param
         m = reg.get("mod.noversion")
         assert m is not None
 
     def test_compatible_versions_validation(self) -> None:
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         mod = _VersionedModule(version="1.5.0")
         reg.register(
             "mod.compat",
@@ -330,7 +330,7 @@ class TestRegistryVersionNegotiation:
             assert matches_version_hint(version_str, constraint) is True
 
     def test_version_negotiation_thread_safe(self) -> None:
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         for v in ["1.0.0", "2.0.0", "3.0.0"]:
             reg.register("mod.threaded", _VersionedModule(version=v), version=v)
 
@@ -356,7 +356,7 @@ class TestRegistryVersionNegotiation:
         assert results.get("3.0.0") == "3.0.0"
 
     def test_list_returns_unique_module_ids(self) -> None:
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         reg.register("mod.listed", _VersionedModule(version="1.0.0"), version="1.0.0")
         reg.register("mod.listed", _VersionedModule(version="2.0.0"), version="2.0.0")
         ids = reg.list()
@@ -374,7 +374,7 @@ class TestExecutorVersionHint:
     def test_executor_call_with_version_hint(self) -> None:
         from apcore.executor import Executor
 
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         mod_v1 = _VersionedModule(version="1.0.0")
         mod_v1.input_schema = None
         mod_v1.output_schema = None
@@ -391,7 +391,7 @@ class TestExecutorVersionHint:
     def test_executor_call_without_version_hint_uses_latest(self) -> None:
         from apcore.executor import Executor
 
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         mod_v1 = _VersionedModule(version="1.0.0")
         mod_v1.input_schema = None
         mod_v1.output_schema = None
@@ -496,7 +496,7 @@ class TestDeprecationWarningCadence:
         )
 
     def test_repeated_reads_warn_once(self, caplog: pytest.LogCaptureFixture) -> None:
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         self._register(reg, "cadence.once")
 
         with caplog.at_level(logging.WARNING):
@@ -507,7 +507,7 @@ class TestDeprecationWarningCadence:
 
     def test_the_dedupe_key_includes_the_version(self, caplog: pytest.LogCaptureFixture) -> None:
         """A newly registered version is a new key, so it warns again."""
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         self._register(reg, "cadence.versions", version="1.0.0")
 
         with caplog.at_level(logging.WARNING):
@@ -523,7 +523,7 @@ class TestDeprecationWarningCadence:
         assert "v2.0.0" in warnings[1]
 
     def test_distinct_modules_warn_separately(self, caplog: pytest.LogCaptureFixture) -> None:
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         self._register(reg, "cadence.first")
         self._register(reg, "cadence.second")
 
@@ -535,8 +535,8 @@ class TestDeprecationWarningCadence:
         assert len(self._deprecation_warnings(caplog)) == 2
 
     def test_the_dedupe_is_per_registry_instance(self, caplog: pytest.LogCaptureFixture) -> None:
-        reg_a = Registry(extensions_dir="/tmp/fake_ext")
-        reg_b = Registry(extensions_dir="/tmp/fake_ext")
+        reg_a = Registry()
+        reg_b = Registry()
         self._register(reg_a, "cadence.instance")
         self._register(reg_b, "cadence.instance")
 
@@ -556,7 +556,7 @@ class TestDeprecationWarningCadence:
         apcore-rust emitted at registration; this is the assertion that pins
         the adjudicated answer rather than merely the SDK that had it.
         """
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
 
         with caplog.at_level(logging.WARNING):
             self._register(reg, "cadence.read_path")
@@ -577,7 +577,7 @@ class TestDeprecationWarningCadence:
         traffic-proportional spam D-89 exists to prevent, arriving through the
         door its wording did not close.
         """
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         self._register(reg, "cadence.same_notice")
 
         with caplog.at_level(logging.WARNING):
@@ -596,7 +596,7 @@ class TestDeprecationWarningCadence:
         apcore-typescript and apcore-rust did, swallowing a genuinely new
         notice. The block is in the key, so a changed notice is a new key.
         """
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         self._register(reg, "cadence.changed_notice")
 
         with caplog.at_level(logging.WARNING):
@@ -620,7 +620,7 @@ class TestDeprecationWarningCadence:
 
     def test_a_notice_ADDED_on_re_registration_warns(self, caplog: pytest.LogCaptureFixture) -> None:
         """A module that was not deprecated and now is must be announced."""
-        reg = Registry(extensions_dir="/tmp/fake_ext")
+        reg = Registry()
         self._register(reg, "cadence.added_notice", deprecation={})
 
         with caplog.at_level(logging.WARNING):

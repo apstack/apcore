@@ -2,11 +2,22 @@ import { describe, it, expect } from 'vitest';
 import { TraceContext } from '../src/trace-context.js';
 import type { TraceParent } from '../src/trace-context.js';
 import { Context } from '../src/context.js';
-import type { Span } from '../src/observability/tracing.js';
 
 const TRACEPARENT_RE = /^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/;
 
 describe('TraceContext.inject()', () => {
+  it('propagates inbound trace identity and flags with an explicit host span ID across a child call', () => {
+    const incoming = TraceContext.fromTraceparent('00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00');
+    const child = Context.create(null, incoming).child('demo.child');
+    const headers = TraceContext.inject(child, 'abcdef0123456789');
+
+    expect(TraceContext.extract(headers)).toMatchObject({
+      traceId: incoming.traceId,
+      traceFlags: '00',
+      parentId: 'abcdef0123456789',
+    });
+  });
+
   it('produces a valid traceparent format', () => {
     const ctx = Context.create();
     const headers = TraceContext.inject(ctx);
@@ -34,26 +45,6 @@ describe('TraceContext.inject()', () => {
     const ctx = Context.create();
     const headers = TraceContext.inject(ctx);
     expect(headers.traceparent.endsWith('-01')).toBe(true);
-  });
-
-  it('uses spanId from tracing stack when available', () => {
-    const ctx = Context.create();
-    const fakeSpan: Span = {
-      traceId: ctx.traceId,
-      name: 'test',
-      startTime: 0,
-      spanId: 'abcdef0123456789',
-      parentSpanId: null,
-      attributes: {},
-      endTime: null,
-      status: 'ok',
-      events: [],
-    };
-    ctx.data['_apcore.mw.tracing.spans'] = [fakeSpan];
-
-    const headers = TraceContext.inject(ctx);
-    const parts = headers.traceparent.split('-');
-    expect(parts[2]).toBe('abcdef0123456789');
   });
 
   it('generates random parentId when no spans exist', () => {
@@ -439,25 +430,6 @@ describe('TraceContext.inject() — parentId override', () => {
     expect(() => TraceContext.inject(ctx, '0123456789ABCDEF')).toThrow();
   });
 
-  it('still derives parentId from spans when override not provided', () => {
-    const ctx = Context.create();
-    const fakeSpan: Span = {
-      traceId: ctx.traceId,
-      name: 'test',
-      startTime: 0,
-      spanId: 'abcdef0123456789',
-      parentSpanId: null,
-      attributes: {},
-      endTime: null,
-      status: 'ok',
-      events: [],
-    };
-    ctx.data['_apcore.mw.tracing.spans'] = [fakeSpan];
-
-    const headers = TraceContext.inject(ctx);
-    const parts = headers.traceparent.split('-');
-    expect(parts[2]).toBe('abcdef0123456789');
-  });
 });
 
 describe('Context.create() with traceParent', () => {

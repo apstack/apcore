@@ -92,20 +92,18 @@ jobs:
       - name: Get a short-lived crates.io token
         id: auth
         uses: rust-lang/crates-io-auth-action@v1
-      - name: Publish missing crates in dependency order
+      - name: Publish the tested Core crate
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
-          for crate in apcore-macros apcore; do
-            missing=$(python .github/scripts/registry-release.py missing crates dist "$crate" "$RELEASE_VERSION")
-            if [[ -n "$missing" ]]; then
-              source="$RUNNER_TEMP/release-source/rust"
-              cargo package --manifest-path "$source/Cargo.toml" --locked --all-features --no-verify --package "$crate"
-              cmp "$source/target/package/$missing" "dist/$missing"
-              cargo publish --manifest-path "$source/Cargo.toml" --locked --all-features --no-verify --package "$crate"
-            fi
-            python .github/scripts/registry-release.py verify crates dist "$crate" "$RELEASE_VERSION"
-          done
+          missing=$(python .github/scripts/registry-release.py missing crates dist apcore "$RELEASE_VERSION")
+          if [[ -n "$missing" ]]; then
+            source="$RUNNER_TEMP/release-source/rust"
+            cargo package --manifest-path "$source/Cargo.toml" --locked --all-features --no-verify --package apcore
+            cmp "$source/target/package/$missing" "dist/$missing"
+            cargo publish --manifest-path "$source/Cargo.toml" --locked --all-features --no-verify --package apcore
+          fi
+          python .github/scripts/registry-release.py verify crates dist apcore "$RELEASE_VERSION"
 
   verify:
     needs: [plan, build, publish]
@@ -129,13 +127,11 @@ jobs:
           path: dist
       - name: Verify the public distribution
         run: |
-          for crate in apcore-macros apcore; do
-            python .github/scripts/registry-release.py verify crates dist "$crate" "$RELEASE_VERSION"
-          done
+          python .github/scripts/registry-release.py verify crates dist apcore "$RELEASE_VERSION"
           probe=$(mktemp -d)
           cd "$probe"
           cargo init --quiet --bin --name release_probe
-          cargo add "apcore@=$RELEASE_VERSION"
+          cargo add "apcore@=$RELEASE_VERSION" --features macros
           cargo check --locked
 
   release:
@@ -185,5 +181,9 @@ jobs:
             fi
             exit 0
           fi
-          gh release create "$RELEASE_TAG" --verify-tag \
+          release_flags=()
+          if [[ "$RELEASE_VERSION" == *-rc.* ]]; then
+            release_flags+=(--prerelease --latest=false)
+          fi
+          gh release create "$RELEASE_TAG" --verify-tag "${release_flags[@]}" \
             --title "apcore (Rust) v$RELEASE_VERSION" --generate-notes

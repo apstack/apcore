@@ -190,13 +190,8 @@ impl UsageMiddleware {
     }
 
     fn pop_duration(&self, ctx: &Context<Value>) -> f64 {
-        if let Some(dur) = ctx
-            .data
-            .read()
-            .get("_apcore.governed.duration_ms")
-            .and_then(Value::as_f64)
-        {
-            return dur.max(0.0);
+        if let Some(duration) = ctx.execution_duration_ms() {
+            return duration;
         }
         let now = self.clock.monotonic_ms();
         let mut guard = self

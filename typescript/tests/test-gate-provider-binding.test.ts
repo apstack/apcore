@@ -1,3 +1,4 @@
+import { testAccessProvider } from './access-provider.js';
 /**
  * PROTOCOL_SPEC 6.6.5.5 "Providers reach the gate they configure" (D-129).
  *
@@ -9,14 +10,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import {
-  ACL,
-  AlwaysDenyHandler,
-  ExecutionPolicy,
-  Executor,
-  Registry,
-  buildStandardStrategy,
-} from '../src/full.js';
+import { AlwaysDenyHandler, ExecutionPolicy, Executor, Registry, buildStandardStrategy } from './fixtures/node-host.js';
 import { MiddlewareManager } from '../src/middleware/manager.js';
 import { ModuleError } from '../src/errors.js';
 
@@ -34,7 +28,7 @@ async function registryWithTarget(requiresApproval = false): Promise<Registry> {
 
 function bareStandard(registry: Registry) {
   return buildStandardStrategy({
-    config: null,
+    settings: null,
     registry,
     acl: null,
     approvalHandler: null,
@@ -57,7 +51,7 @@ describe('D-129: an executor binds its providers into the strategy it runs', () 
     const registry = await registryWithTarget();
     const executor = new Executor({
       registry,
-      acl: new ACL([], 'deny'),
+      acl: testAccessProvider('deny'),
       strategy: bareStandard(registry),
     });
 
@@ -90,7 +84,7 @@ describe('D-129: an executor binds its providers into the strategy it runs', () 
     Executor.registerStrategy('d129-registered-standard', bareStandard(registry));
     const executor = new Executor({
       registry,
-      acl: new ACL([], 'deny'),
+      acl: testAccessProvider('deny'),
       strategy: 'd129-registered-standard',
     });
 
@@ -99,7 +93,7 @@ describe('D-129: an executor binds its providers into the strategy it runs', () 
 
   it('binds providers into a per-call strategy passed to callWithTrace', async () => {
     const registry = await registryWithTarget();
-    const executor = new Executor({ registry, acl: new ACL([], 'deny'), strategy: 'internal' });
+    const executor = new Executor({ registry, acl: testAccessProvider('deny'), strategy: 'internal' });
 
     // The running strategy has no gate: the call runs, as reported.
     expect(await errorCodeOf(executor.call('demo.target', {}))).toBe('ok');
@@ -115,9 +109,9 @@ describe('D-129: an executor binds its providers into the strategy it runs', () 
   it('reports what the running gate holds when the executor holds nothing', async () => {
     const registry = await registryWithTarget();
     const strategy = buildStandardStrategy({
-      config: null,
+      settings: null,
       registry,
-      acl: new ACL([], 'deny'),
+      acl: testAccessProvider('deny'),
       approvalHandler: new AlwaysDenyHandler(),
       middlewareManager: new MiddlewareManager(),
       policy: new ExecutionPolicy([], { strict: true }),

@@ -33,16 +33,6 @@ pub enum AccessHint {
     Conditional,
 }
 
-impl AccessHint {
-    pub(crate) fn from_approval_outcomes(required: bool, not_required: bool) -> Self {
-        match (required, not_required) {
-            (false, _) => Self::Allowed,
-            (true, false) => Self::RequiresApproval,
-            (true, true) => Self::Conditional,
-        }
-    }
-}
-
 /// Filters and pagination controls for capability summaries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -531,35 +521,26 @@ impl Executor {
                 crate::authorizer::VisibilityHint::Denied => None,
             };
         }
-        if self.pipeline_load_error.is_some() || self.acl_load_error.is_some() {
-            return None;
-        }
         let permits_lookup = strategy
             .steps()
             .iter()
-            .find_map(|step| step.builtin_module_is_enabled(module_id));
-        if permits_lookup != Some(true) {
+            .find_map(|step| step.builtin_module_lookup_applies(module_id));
+        if permits_lookup != Some(true)
+            || !self.registry.is_slot_enabled(module_id, None).unwrap_or(false)
+        {
             return None;
         }
-        let scoped = parent
-            .identity
-            .as_ref()
-            .and_then(Identity::scopes)
-            .is_some();
-        if scoped {
-            if !crate::pipeline_config::builtin_scope_gate_applies(strategy, module_id) {
-                return None;
-            }
-        } else {
-            let steps = strategy.steps();
-            let acl_index = steps
-                .iter()
-                .position(|step| step.builtin_gate() == Some(BuiltinGate::Acl))?;
-            if !steps[..acl_index].iter().any(|step| {
-                crate::pipeline_config::builtin_context_creation_applies(step.as_ref(), module_id)
-            }) {
-                return None;
-            }
+        if parent.identity.as_ref().and_then(Identity::scopes).is_some() {
+            return None;
+        }
+        let steps = strategy.steps();
+        let acl_index = steps
+            .iter()
+            .position(|step| step.builtin_gate() == Some(BuiltinGate::Acl))?;
+        if !steps[..acl_index].iter().any(|step| {
+            crate::pipeline::builtin_context_creation_applies(step.as_ref(), module_id)
+        }) {
+            return None;
         }
         if let Some(provider) = &self.acl_provider {
             let prospective = parent.child(module_id);
@@ -569,7 +550,7 @@ impl Executor {
                 Some(&prospective),
             );
         }
-        (!scoped).then_some(AccessHint::Allowed)
+        Some(AccessHint::Allowed)
     }
 
     fn has_discovery_gate(&self, gate: BuiltinGate) -> bool {
@@ -714,11 +695,11 @@ impl Executor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Config, ErrorCode, Registry};
+    use crate::{ErrorCode, Registry};
 
     #[test]
     fn test_capability_discovery_rejects_an_expired_cursor() {
-        let executor = Executor::new(Registry::new(), Config::default());
+        let executor = Executor::new_default(Registry::new());
         let context = Context::anonymous();
         let query = CapabilityQuery::default();
         let token = executor.capability_discovery.save(

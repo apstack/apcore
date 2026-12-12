@@ -13,8 +13,9 @@ from typing import Any
 
 import pytest
 
-from apcore import ACL, Executor, ExecutionPolicy, ModuleAnnotations, Registry
-from apcore.acl import ACLRule
+from apcore import Executor, ExecutionPolicy, ModuleAnnotations, Registry
+from acl_provider_fixture import MemoryAclProvider
+from acl_provider_fixture import ProviderRule
 from apcore.approval import AlwaysDenyHandler
 from apcore.builtin_steps import BuiltinACLCheck, BuiltinApprovalGate, build_standard_strategy
 from apcore.errors import ModuleError
@@ -40,12 +41,12 @@ def _registry(requires_approval: bool = False) -> Registry:
     return registry
 
 
-def _deny_all() -> ACL:
-    return ACL(rules=[], default_effect="deny")
+def _deny_all() -> MemoryAclProvider:
+    return MemoryAclProvider(rules=[], default_effect="deny")
 
 
-def _allow_all() -> ACL:
-    return ACL(rules=[ACLRule(callers=["*"], targets=["*"], effect="allow")], default_effect="deny")
+def _allow_all() -> MemoryAclProvider:
+    return MemoryAclProvider(rules=[ProviderRule(callers=["*"], targets=["*"], effect="allow")], default_effect="deny")
 
 
 def _gate(strategy: ExecutionStrategy, kind: type) -> Any:

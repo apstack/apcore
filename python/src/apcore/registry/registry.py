@@ -6,61 +6,57 @@ import asyncio
 import inspect
 import json
 import logging
-import re
 import threading
 import time
 import uuid as _uuid
 from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
-from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Protocol, runtime_checkable
+from typing import Any, Callable, Iterator, Literal, Protocol, runtime_checkable
 
-from apcore.config import Config
 from apcore.cancel import CancelReason, CancelToken
 from apcore.clock import Clock, SystemClock
 from apcore.errors import (
-    DependencyVersionMismatchError,
     ErrorCodes,
     InvalidInputError,
     ModuleError,
     ModuleLoadError,
+    ModuleDisabledError,
     ModuleNotFoundError,
     ModuleReloadConflictError,
     StreamingInterfaceError,
 )
 from apcore.lifecycle import (
+    DrainContext,
     LifecycleError,
     LifecycleOperation,
-    ReloadOptions,
     UnregisterOptions,
-    _AbortReason,
     _HostDrainAction,
-    _ReloadDrainAction,
     _lifecycle_callback,
     _require_lifecycle_loop,
     _validate_drain_options,
     _validate_duration,
 )
 from apcore.observer import ObservationEvent, Observer, ObserverRegistry
-from apcore.registry.dependencies import resolve_dependencies
-from apcore.registry.entry_point import resolve_entry_point as resolve_entry_point
 from apcore.schema.annotations import governance_union
 from apcore.registry.metadata import (
     merge_module_metadata,
     parse_dependencies,
 )
-from apcore.registry.types import DependencyInfo, ModuleDescriptor
-from apcore.registry.validation import ConflictSeverity, detect_id_conflicts, validate_module
-from apcore.registry.version import VersionedStore, matches_version_hint
-
-if TYPE_CHECKING:
-    from apcore.registry.filesystem_discovery import FilesystemDiscovery
+from apcore.registry.types import ModuleDescriptor
+from apcore.registry.validation import (
+    MAX_MODULE_ID_LENGTH as MAX_MODULE_ID_LENGTH,
+    MODULE_ID_PATTERN as MODULE_ID_PATTERN,
+    RESERVED_WORDS as RESERVED_WORDS,
+    ConflictSeverity,
+    detect_id_conflicts,
+    validate_module,
+    validate_module_id as _validate_module_id,
+)
+from apcore.registry.version import VersionedStore
 
 logger = logging.getLogger(__name__)
-_HookLoopFor = Callable[[str], asyncio.AbstractEventLoop | None]
 
 
 def _has_running_loop() -> bool:
@@ -84,7 +80,6 @@ class _RegistrationSnapshot:
     module: Any
     metadata: dict[str, Any]
     versions: dict[str, _ModuleRegistration]
-    source_path: Path | None
 
     def instances(self) -> Iterator[Any]:
         """Yield the latest instance first, then each distinct older instance."""
@@ -100,15 +95,6 @@ class _RegistrationSnapshot:
             if registration.module is module:
                 return registration.hook_loop
         return None
-
-
-@dataclass
-class _WatchedReplacement:
-    generation: object
-    registration: _RegistrationSnapshot
-    source: Path
-    revision: tuple[int, int, int, int] | None
-    refresh: bool = False
 
 
 @dataclass
@@ -206,21 +192,6 @@ REGISTRY_EVENTS: dict[str, str] = {
     "UNREGISTER": "unregister",
 }
 
-MODULE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$")
-
-
-@runtime_checkable
-class Discoverer(Protocol):
-    """Protocol for custom module discovery."""
-
-    def discover(self, roots: list[str]) -> list[dict[str, Any]]:
-        """Discover modules from the given root directories.
-
-        Returns:
-            List of dicts with at least 'module_id' and 'module' keys.
-        """
-        ...
-
 
 @runtime_checkable
 class ModuleValidator(Protocol):
@@ -235,17 +206,9 @@ class ModuleValidator(Protocol):
         ...
 
 
-MAX_MODULE_ID_LENGTH = 192
-
-# Default version applied to modules registered (manually or via discover()) without
-# an explicit `version=` argument or `version` class/instance attribute. Aligned
-# across `Registry.register`, `_resolve_load_order`, `_register_in_order`, and
-# `ModuleDescriptor.version` default so all registration paths produce
-# equivalent state. Changing this is a BREAKING change — callers relying on a
-# specific unset marker should supply `version="0.0.0"` explicitly.
+# Shared default for registration and ModuleDescriptor when no version is declared.
 DEFAULT_MODULE_VERSION = "1.0.0"
 
-RESERVED_WORDS = frozenset({"system", "internal", "core", "apcore", "plugin", "schema", "acl"})
 
 # Namespace reserved for programmatically-registered modules synthesized at
 # runtime (see protocol-spec §2.5.1). IDs in this
@@ -266,7 +229,6 @@ __all__ = [
     "DEFAULT_MODULE_VERSION",
     "RESERVED_WORDS",
     "EPHEMERAL_NAMESPACE_PREFIX",
-    "Discoverer",
     "ModuleValidator",
 ]
 
@@ -358,68 +320,9 @@ def _validate_streaming_annotation(module_id: str, module: Any, annotations: obj
         _validate_streaming_signature(module_id, module)
 
 
-def _prepare_discovered_module(module_id: str, module: Any, metadata: dict[str, Any]) -> dict[str, Any]:
-    merged_metadata = merge_module_metadata(module, metadata)
-    _validate_streaming_annotation(module_id, module, merged_metadata["annotations"])
-    _ensure_schema_adapter(module)
-    return merged_metadata
-
-
 def _is_ephemeral(module_id: str) -> bool:
     """Return True when ``module_id`` belongs to the reserved ephemeral.* namespace."""
     return module_id == "ephemeral" or module_id.startswith(EPHEMERAL_NAMESPACE_PREFIX)
-
-
-def _validate_module_id(module_id: str, *, allow_reserved: bool = False) -> None:
-    """Validate a module ID against PROTOCOL_SPEC §2.7 in canonical order.
-
-    Order: empty → pattern → length → reserved (first-segment).
-    Duplicate detection is the caller's responsibility (it requires registry
-    state).
-
-    Args:
-        module_id: Candidate module ID to validate.
-        allow_reserved: When True, the first-segment reserved word check is
-            skipped — used by ``Registry.register_internal`` to allow sys
-            modules to use the ``system.*`` prefix. All other validations
-            (empty, pattern, length) still apply.
-
-    Raises:
-        InvalidInputError: On any validation failure.
-
-    Aligned with ``apcore-typescript._validateModuleId`` and
-    ``apcore::registry::registry::validate_module_id``.
-    """
-    # 1. empty check
-    if not isinstance(module_id, str) or not module_id:
-        raise InvalidInputError(
-            message="module_id must be a non-empty string",
-            code=ErrorCodes.INVALID_MODULE_ID,
-        )
-
-    # 2. EBNF pattern check
-    if not MODULE_ID_PATTERN.fullmatch(module_id):
-        raise InvalidInputError(
-            f"Invalid module ID: '{module_id}'. Must match pattern: "
-            f"{MODULE_ID_PATTERN.pattern} (lowercase, digits, underscores, dots only; no hyphens)",
-            code=ErrorCodes.INVALID_MODULE_ID,
-        )
-
-    # 3. length check
-    if len(module_id) > MAX_MODULE_ID_LENGTH:
-        raise InvalidInputError(
-            f"Module ID exceeds maximum length of {MAX_MODULE_ID_LENGTH}: {len(module_id)}",
-            code=ErrorCodes.INVALID_MODULE_ID,
-        )
-
-    # 4. reserved word first-segment check (skipped for register_internal)
-    if not allow_reserved:
-        first_segment = module_id.split(".")[0]
-        if first_segment in RESERVED_WORDS:
-            raise InvalidInputError(
-                f"Module ID contains reserved word: '{first_segment}'",
-                code=ErrorCodes.INVALID_MODULE_ID,
-            )
 
 
 def _run_on_load(module: Any, module_id: str) -> None:
@@ -506,67 +409,131 @@ def _call_lifecycle_hook(
                 raise ModuleLoadError(module_id, f"Lifecycle event loop stopped during {name}") from None
 
 
+@dataclass
+class _DrainProgress:
+    finished: bool = False
+    error: LifecycleError | None = None
+
+
+def run_managed_drain(
+    registry: Registry,
+    operation: LifecycleOperation,
+    index: int,
+    module_id: str,
+    generation: object,
+    registration: _RegistrationSnapshot,
+    ready: threading.Event,
+    deadline: float,
+    drain_timeout_ms: int,
+    reason: Literal["unregister", "shutdown"],
+    *,
+    cancel_grace_ms: int | None = None,
+) -> tuple[LifecycleError | None, bool]:
+    token = CancelToken()
+    context = DrainContext(operation._id, module_id, reason, token, deadline)
+    registry._emit_lifecycle(
+        "module_drain_started",
+        operation,
+        module_id,
+        {
+            "reason_kind": reason,
+            "drain_timeout_ms": drain_timeout_ms,
+        },
+    )
+    progress = _begin_drain_hooks(registry, operation, index, module_id, registration, context)
+    with registry._lifecycle_changed:
+        registry._lifecycle_changed.wait_for(
+            lambda: progress.finished and ready.is_set(),
+            timeout=max(0, deadline - time.monotonic()),
+        )
+        active = registry._ref_counts.get(module_id, 0)
+        timed_out = not progress.finished or active > 0
+        hook_running = not progress.finished
+        scopes = (
+            tuple(registry._invocation_tokens.get(generation, ())) if timed_out and cancel_grace_ms is not None else ()
+        )
+    grace_deadline = None
+    if timed_out:
+        operation._update_module(index, drain_timed_out=True)
+        action = "cancel_then_force" if cancel_grace_ms is not None else "continue_waiting"
+        registry._emit_lifecycle(
+            "module_drain_timed_out",
+            operation,
+            module_id,
+            {
+                "reason_kind": reason,
+                "action": action,
+                "active_count": active,
+            },
+            severity="warn",
+        )
+        if hook_running:
+            _signal_lifecycle_token(token)
+        if cancel_grace_ms is not None:
+            grace_deadline = time.monotonic() + cancel_grace_ms / 1000
+            for scope in scopes:
+                _signal_lifecycle_token(scope)
+    with registry._lifecycle_changed:
+        registry._lifecycle_changed.wait_for(lambda: progress.finished)
+    ready.wait(timeout=None if grace_deadline is None else max(0, grace_deadline - time.monotonic()))
+    return progress.error, timed_out
+
+
+def _signal_lifecycle_token(token: CancelToken) -> None:
+    try:
+        token.cancel()
+    except Exception as error:
+        logger.warning("Lifecycle cancellation listener failed: %s", type(error).__name__)
+
+
+def _begin_drain_hooks(
+    registry: Registry,
+    operation: LifecycleOperation,
+    index: int,
+    module_id: str,
+    registration: _RegistrationSnapshot,
+    context: DrainContext,
+) -> _DrainProgress:
+    progress = _DrainProgress()
+
+    def run() -> None:
+        try:
+            for instance in registration.instances():
+                try:
+                    hook = getattr(instance, "on_drain", None)
+                    if callable(hook):
+                        operation._update_module(index, active_hook="on_drain")
+                        with _lifecycle_callback(registry, operation._id):
+                            _call_lifecycle_hook(
+                                hook, (context,), registration.hook_loop(instance), module_id, "on_drain"
+                            )
+                except BaseException as error:
+                    progress.error = progress.error or LifecycleError._from_exception(error, "draining")
+        finally:
+            operation._update_module(index, active_hook=None)
+            with registry._lifecycle_changed:
+                progress.finished = True
+                registry._lifecycle_changed.notify_all()
+
+    try:
+        if any(callable(getattr(instance, "on_drain", None)) for instance in registration.instances()):
+            threading.Thread(target=run, name="apcore-module-drain", daemon=True).start()
+        else:
+            progress.finished = True
+    except Exception as error:
+        progress.error = LifecycleError._from_exception(error, "draining")
+        progress.finished = True
+    return progress
+
+
 class Registry:
     """Central module registry for discovering, registering, and querying modules."""
 
-    def __init__(
-        self,
-        config: Config | None = None,
-        extensions_dir: str | None = None,
-        extensions_dirs: list[str | dict] | None = None,
-        id_map_path: str | None = None,
-        metrics_collector: Any = None,
-        pre_approval_hook: Callable[[Path], None] | None = None,
-    ) -> None:
-        """Initialize the Registry.
-
-        Args:
-            config: Optional Config object for framework-wide settings.
-            extensions_dir: Single extensions directory path.
-            extensions_dirs: List of extension root configs (mutually exclusive with extensions_dir).
-            id_map_path: Path to ID Map YAML file for overriding canonical IDs.
-            metrics_collector: Optional MetricsCollector. When provided, the
-                registry increments ``apcore_registry_callback_errors_total`` with
-                labels ``{event, module_id, error_type}`` each time an event
-                callback raises, giving ops a per-event error signal beyond
-                the process-local counter exposed by ``get_callback_errors()``.
-            pre_approval_hook: Optional callable invoked with the file path
-                of every extension Python file BEFORE it is imported. The
-                hook may raise to reject the file (wrapped as
-                ``ModuleLoadError``). Use for signature verification,
-                hash-based allowlists, or audit logging of extension loads.
-                Applies to both discovery and hot-reload paths.
-
-        Raises:
-            InvalidInputError: If both extensions_dir and extensions_dirs are specified.
-        """
-        if extensions_dir is not None and extensions_dirs is not None:
-            raise InvalidInputError(message="Cannot specify both extensions_dir and extensions_dirs")
-
-        # Determine extension roots: individual params > config > defaults
-        if extensions_dir is not None:
-            self._extension_roots: list[dict[str, Any]] = [{"root": extensions_dir}]
-        elif extensions_dirs is not None:
-            self._extension_roots = [{"root": item} if isinstance(item, str) else item for item in extensions_dirs]
-        elif config is not None:
-            # `extensions.roots` before `extensions.root`: §9.1.1 declares both
-            # and `$defs/ExtensionsConfig` puts them in exclusive `oneOf`
-            # branches, so a document carrying `roots` is in multi-root mode and
-            # `root` is only its single-root sibling.
-            #
-            # apcore#118 decision D-70. This key was read by apcore-rust alone,
-            # so a multi-root project worked on one SDK of three, silently.
-            # `scan_multi_root` below has always been able to do the work —
-            # including the namespace prefixing `roots` exists for — and nothing
-            # extracted the list from a `Config` to reach it.
-            self._extension_roots = self._filesystem_discovery().roots_from_config(config)
-        else:
-            self._extension_roots = [{"root": Config.get_default("extensions.root")}]
-
+    def __init__(self) -> None:
+        """Initialize an in-memory registry."""
         # Internal state
         self._modules: dict[str, Any] = {}
         self._module_meta: dict[str, dict[str, Any]] = {}
-        self._module_sources: dict[str, Path] = {}
         self._lowercase_map: dict[str, str] = {}
         # Versioned storage for multi-version module support (F18)
         self._versioned_modules: VersionedStore[_ModuleRegistration] = VersionedStore()
@@ -584,13 +551,7 @@ class Registry:
             REGISTRY_EVENTS["UNREGISTER"]: 0,
         }
         self._lock = threading.RLock()
-        self._id_map: dict[str, dict[str, Any]] = {}
         self._schema_cache: dict[str, dict[str, Any]] = {}
-        self._config = config
-        self._logged_follow_symlinks_warning = False
-        self._metrics_collector = metrics_collector
-        self._pre_approval_hook = pre_approval_hook
-        self._custom_discoverer: Discoverer | None = None
         self._custom_validator: ModuleValidator | None = None
 
         # D-89: deprecation warnings are emitted at most once per
@@ -603,11 +564,8 @@ class Registry:
         # new deprecation block on the replacement is not masked.
         self._deprecation_warned: set[tuple[str, str, str]] = set()
 
-        # Optional EventEmitter wired in by callers that want registry-level
-        # audit events for ``ephemeral.*`` registrations (RFC pilot). When
-        # unset, ephemeral audit events are emitted to the standard logger
-        # instead so they are never silently dropped.
-        self._event_emitter: Any = None
+        # Observers receive registry events, including ephemeral audit records.
+        # Ephemeral audit records fall back to the standard logger.
         self._core_observers = ObserverRegistry()
 
         # Safe hot-reload state (F09 / Algorithm A21)
@@ -624,12 +582,6 @@ class Registry:
         self._shutdown_drain_timeout_ms = 5000
         self._shutdown_legacy_force = False
         self._shutdown_cancel_grace_ms: int | None = None
-        self._unavailable: set[str] = set()
-        self._observer: Any = None
-        self._watch_lifecycle: ReloadOptions | None = None
-        self._watch_hook_loop: asyncio.AbstractEventLoop | None = None
-        self._watched_replacements: dict[Path, _WatchedReplacement] = {}
-        self._reload_state: ContextVar[tuple[str, dict[str, Any]] | None] = ContextVar("reload_state", default=None)
 
         # Deferred-publish: module IDs currently executing on_load (not yet visible).
         # Concurrent same-ID registrations see the in-flight set and raise DUPLICATE_MODULE_ID.
@@ -641,467 +593,15 @@ class Registry:
         self._slot_disabled: set[tuple[str, str]] = set()
         self._slot_closed_admissions: set[tuple[str, str]] = set()
         self._slot_reservations: dict[tuple[str, str], ReloadReservation] = {}
+        self._owned_reloads: set[str] = set()
         self._gen_leases: dict[GenerationHandle, int] = {}
         self._gen_tokens: dict[GenerationHandle, set[CancelToken]] = {}
         self._gen_commit_tokens: dict[GenerationHandle, set[CancelToken]] = {}
         self._gen_drain_events: dict[GenerationHandle, threading.Event] = {}
 
-        if id_map_path is not None or config is not None:
-            self._id_map = self._filesystem_discovery().id_map_from_config(config, id_map_path)
-
-    # ----- Custom Discoverer / Validator -----
-
-    def set_discoverer(self, discoverer: Discoverer) -> None:
-        """Set a custom module discoverer."""
-        self._custom_discoverer = discoverer
-
     def set_validator(self, validator: ModuleValidator) -> None:
         """Set a custom module validator."""
         self._custom_validator = validator
-
-    def set_event_emitter(self, emitter: Any) -> None:
-        """Wire an :class:`apcore.events.EventEmitter` for registry audit events.
-
-        When set, ``ephemeral.*`` registrations (and their unregistrations)
-        emit ``apcore.registry.module_registered`` /
-        ``apcore.registry.module_unregistered`` events whose ``data`` payload
-        mirrors the D-35 contextual-auditing shape used by
-        ``system.control.*`` modules: ``caller_id`` (defaulting to
-        ``"@external"`` when no identity is attached) plus a redacted
-        identity snapshot when ``context.identity`` is set on the call site.
-
-        Pilot scope (protocol-spec §2.5.1):
-        only ``ephemeral.*`` registrations trigger registry-side emits. The
-        ``_bridge_registry_events`` helper in ``apcore.sys_modules.registration``
-        continues to emit canonical events for all module registrations via
-        the callback pathway.
-        """
-        self._event_emitter = emitter
-
-    # ----- Discovery -----
-
-    def discover(
-        self,
-        path_filter: str | list[str] | None = None,
-    ) -> int:
-        """Discover and register modules from configured extension directories.
-
-        If a custom discoverer is set via ``set_discoverer()``, it is used
-        instead of the default file-system scanning logic.  If a custom
-        validator is set via ``set_validator()``, it replaces the built-in
-        ``validate_module()`` check.
-
-        Args:
-            path_filter: Optional glob pattern (string) or list of patterns
-                applied to each candidate module file's path.  Only files
-                whose path matches at least one pattern are walked through
-                discovery (Issue #45 §4 — granular reload).  Already-
-                registered modules outside the filter are *not* touched.
-                Patterns are matched against both the absolute file path
-                and its path relative to the extension root, using
-                ``pathlib.PurePath.match``.
-
-        Returns:
-            Number of modules successfully registered in this discovery pass.
-
-        Raises:
-            CircularDependencyError: If circular dependencies detected among modules.
-            ConfigNotFoundError: If a configured extension root does not exist.
-        """
-        return self._discover(path_filter)
-
-    async def discover_async(self, path_filter: str | list[str] | None = None) -> int:
-        """Discover and register modules with lifecycle hooks on the current loop."""
-        loop = asyncio.get_running_loop()
-        return await asyncio.to_thread(self._discover, path_filter, hook_loop_for=lambda _: loop)
-
-    def _discover(
-        self, path_filter: str | list[str] | None = None, *, hook_loop_for: _HookLoopFor | None = None
-    ) -> int:
-        with self._lock:
-            self._require_open()
-        if self._custom_discoverer is not None:
-            return self._discover_custom(hook_loop_for)
-        return self._discover_default(path_filter, hook_loop_for)
-
-    def discover_multi_class(
-        self,
-        file_path: "str | Path",
-        extensions_root: str = "extensions",
-    ) -> "list[tuple[str, type]]":
-        """Discover ``@multi_class`` Module classes in a single file (D-15).
-
-        Method-shaped wrapper around :func:`apcore.registry.multi_class.discover_multi_class`
-        so the multi-class discovery surface matches the protocol spec
-        Registry contract.  The free function remains importable for
-        existing callers; new code SHOULD prefer this method.
-
-        The optional ``pre_approval_hook`` configured on the registry is
-        forwarded to the underlying scanner so signature-verification and
-        audit policies apply uniformly across discovery paths.
-
-        Args:
-            file_path: Path to the Python file to scan.
-            extensions_root: Root directory name used by Algorithm A01 to
-                derive the base module ID.
-
-        Returns:
-            List of ``(module_id, class_ref)`` pairs, one per qualifying
-            class.  Single-class files return ``[(base_id, cls)]`` (no
-            segment appended).
-        """
-        # Lazy import to avoid a circular import at module load time.
-        from apcore.registry.multi_class import discover_multi_class as _discover_multi_class
-
-        return _discover_multi_class(
-            file_path,
-            extensions_root=extensions_root,
-            pre_approval_hook=self._pre_approval_hook,
-        )
-
-    def _discover_custom(self, hook_loop_for: _HookLoopFor | None = None) -> int:
-        """Run discovery using the custom discoverer."""
-        assert self._custom_discoverer is not None  # noqa: S101
-
-        root_paths = [str(r["root"]) for r in self._extension_roots]
-        custom_modules = self._custom_discoverer.discover(root_paths)
-
-        # A-D-014: guard that the discoverer returned a list. A non-list result
-        # (e.g. ``None`` or a scalar) would otherwise raise an uncaught
-        # ``TypeError`` from the loop below. Fail gracefully with a warning and
-        # return 0, matching apcore-typescript's ``!Array.isArray`` guard.
-        if not isinstance(custom_modules, list):
-            logger.warning(
-                "Custom discoverer returned non-list (%s); expected list of {'module_id', 'module'} entries. Ignoring.",
-                type(custom_modules).__name__,
-            )
-            return 0
-
-        registered_count = 0
-        for entry in custom_modules:
-            try:
-                mod_id = entry["module_id"]
-                mod = entry["module"]
-            except (KeyError, TypeError) as e:
-                logger.warning(
-                    "Malformed entry from custom discoverer (expected dict with 'module_id' and 'module' keys): %s",
-                    e,
-                )
-                continue
-
-            # A-D-015: the reserved ``ephemeral.*`` namespace may only be
-            # populated via the explicit Registry.register() path, never via
-            # discovery. The filesystem path enforces this in
-            # ``_reject_ephemeral_discoveries``; mirror it here for the
-            # custom-discoverer path by skipping such entries with a warning
-            # (matching apcore-typescript ``_discoverCustom``).
-            if _is_ephemeral(mod_id):
-                logger.warning(
-                    "Skipping custom-discovered module '%s': the 'ephemeral.*' "
-                    "namespace is reserved for programmatic registration via "
-                    "Registry.register() and may not be populated by discovery.",
-                    mod_id,
-                )
-                continue
-
-            # Apply custom validator if set
-            if self._custom_validator is not None:
-                errors = self._custom_validator.validate(mod)
-                if errors:
-                    logger.warning(
-                        "Custom validator rejected module '%s': %s",
-                        mod_id,
-                        "; ".join(errors),
-                    )
-                    continue
-
-            try:
-                # D11-006: validator already ran inline above; skip the
-                # re-run inside register() so stateful validators see one
-                # call per module (matching apcore-typescript).
-                loop = hook_loop_for(mod_id) if hook_loop_for is not None else None
-                if loop is None:
-                    self.register(mod_id, mod, _skip_custom_validator=True)
-                else:
-                    self._register(mod_id, mod, skip_custom_validator=True, hook_loop=loop)
-                registered_count += 1
-            except Exception as e:
-                logger.warning("Failed to register custom-discovered module '%s': %s", mod_id, e)
-
-        if registered_count == 0 and custom_modules:
-            logger.warning(
-                "No modules successfully registered from %d custom-discovered entries",
-                len(custom_modules),
-            )
-        elif registered_count == 0:
-            logger.warning("No modules discovered by custom discoverer")
-
-        return registered_count
-
-    def _discover_default(
-        self,
-        path_filter: str | list[str] | None = None,
-        hook_loop_for: _HookLoopFor | None = None,
-    ) -> int:
-        """Load filesystem candidates and publish them in dependency order."""
-        discovered_count, selected = self._filesystem_discovery().collect(path_filter)
-        valid_classes = {module_id: candidate.entry_point for module_id, candidate in selected.items()}
-        raw_metadata = {module_id: candidate.metadata for module_id, candidate in selected.items()}
-        load_order = self._resolve_load_order(valid_classes, raw_metadata)
-        valid_classes = self._filter_id_conflicts(load_order, valid_classes)
-        source_paths = {module_id: candidate.source.file_path for module_id, candidate in selected.items()}
-        registered_count = self._register_in_order(load_order, valid_classes, raw_metadata, source_paths, hook_loop_for)
-
-        if registered_count == 0 and discovered_count:
-            logger.warning(
-                "No modules successfully registered from %d discovered files",
-                discovered_count,
-            )
-        elif registered_count == 0:
-            logger.warning("No modules discovered")
-
-        return registered_count
-
-    def _filesystem_discovery(self) -> FilesystemDiscovery:
-        from apcore.registry.filesystem_discovery import FilesystemDiscovery
-
-        return FilesystemDiscovery(self)
-
-    def _scan_params(self) -> tuple[int, bool, list[str]]:
-        return self._filesystem_discovery().scan_params()
-
-    def _resolve_load_order(
-        self,
-        valid_classes: dict[str, type],
-        raw_metadata: dict[str, dict[str, Any]],
-    ) -> list[str]:
-        """Stage 6 + 7 — gather declared dependencies and topo-sort the load order.
-
-        Raises ``CircularDependencyError`` if a cycle is detected.
-        """
-        modules_with_deps: list[tuple[str, list[DependencyInfo]]] = []
-        for mod_id in valid_classes:
-            meta = raw_metadata.get(mod_id, {})
-            deps_raw = meta.get("dependencies", [])
-            deps = parse_dependencies(deps_raw) if deps_raw else []
-            modules_with_deps.append((mod_id, deps))
-
-        module_versions = self._collect_module_versions(valid_classes, raw_metadata)
-        known_ids = {mod_id for mod_id, _ in modules_with_deps} | set(self._modules.keys())
-        return resolve_dependencies(
-            modules_with_deps,
-            known_ids=known_ids,
-            module_versions=module_versions,
-        )
-
-    def _collect_module_versions(
-        self,
-        valid_classes: dict[str, type],
-        raw_metadata: dict[str, dict[str, Any]],
-    ) -> dict[str, str]:
-        """Collect batch-local + live-registry version map for constraint enforcement.
-
-        The returned map is the **highest registered version per module_id**,
-        matching the semantics of ``VersionedStore.list_versions`` +
-        ``select_best_version`` — the map that
-        :func:`resolve_dependencies` uses to satisfy inter-batch version
-        constraints. Live-registry entries come from
-        ``_versioned_modules`` (the authoritative multi-version store), not
-        from the latest-only ``_modules`` view, so modules with multiple
-        registered versions are correctly visible to the check.
-
-        Non-string versions in YAML or on class attributes are coerced via
-        ``str()`` with a warning — silent drops are what the previous
-        revision did and hid misconfigurations.
-        """
-        module_versions: dict[str, str] = {}
-        for mod_id, cls in valid_classes.items():
-            meta = raw_metadata.get(mod_id, {})
-            yaml_version = meta.get("version")
-            code_version = getattr(cls, "version", None)
-            resolved_version = yaml_version or code_version or DEFAULT_MODULE_VERSION
-            if not isinstance(resolved_version, str):
-                logger.warning(
-                    "Module '%s' has non-string version %r (%s); coercing to str. "
-                    "Fix by quoting the version in YAML or setting a str class attr.",
-                    mod_id,
-                    resolved_version,
-                    type(resolved_version).__name__,
-                )
-                resolved_version = str(resolved_version)
-            module_versions[mod_id] = resolved_version
-
-        # Include already-registered modules from the versioned store so
-        # inter-batch constraints resolve against the live registry's
-        # highest registered version per module_id.
-        with self._lock:
-            for existing_id in self._versioned_modules.list_ids():
-                if existing_id in module_versions:
-                    continue
-                versions = self._versioned_modules.list_versions(existing_id)
-                if versions:
-                    module_versions[existing_id] = versions[-1]
-                    continue
-                # Fallback: module in _modules but not _versioned_modules
-                # (legacy path — should not happen after _register_in_order
-                # fix, but guard anyway).
-                existing_mod = self._modules.get(existing_id)
-                if existing_mod is not None:
-                    existing_version = getattr(existing_mod, "version", None)
-                    if isinstance(existing_version, str):
-                        module_versions[existing_id] = existing_version
-            for existing_id, existing_mod in self._modules.items():
-                if existing_id in module_versions:
-                    continue
-                existing_version = getattr(existing_mod, "version", None)
-                if isinstance(existing_version, str):
-                    module_versions[existing_id] = existing_version
-        return module_versions
-
-    def _filter_id_conflicts(
-        self,
-        load_order: list[str],
-        valid_classes: dict[str, type],
-    ) -> dict[str, type]:
-        """Drop discovery candidates that conflict with the published registry."""
-        filtered = dict(valid_classes)
-        with self._lock:
-            existing_ids = set(self._modules)
-            lowercase_map = self._lowercase_map.copy()
-        for mod_id in load_order:
-            conflict = detect_id_conflicts(
-                new_id=mod_id,
-                existing_ids=existing_ids,
-                reserved_words=RESERVED_WORDS,
-                lowercase_map=lowercase_map,
-            )
-            if conflict is not None:
-                if conflict.severity == "error":
-                    logger.warning("Skipping module '%s': %s", mod_id, conflict.message)
-                    filtered.pop(mod_id, None)
-                else:
-                    logger.warning("ID conflict: %s", conflict.message)
-        return filtered
-
-    def _register_in_order(
-        self,
-        load_order: list[str],
-        valid_classes: dict[str, type],
-        raw_metadata: dict[str, dict[str, Any]],
-        source_paths: dict[str, Path] | None = None,
-        hook_loop_for: _HookLoopFor | None = None,
-    ) -> int:
-        """Stage 8 — instantiate, register, and run on_load() for each module.
-
-        Populates both the primary ``_modules`` map AND the multi-version
-        ``_versioned_modules`` store so that
-        ``Registry.get(id, version_hint=...)`` resolves discovered modules
-        identically to manually-registered ones. Prior revisions only wrote
-        to ``_modules``, leaving version-hint queries unable to see
-        auto-discovered modules.
-
-        A-D-REG-003 / Issue #65 — discover paths now apply the same
-        deferred-publish protocol as the public ``register()`` API:
-        reserve an in-flight slot → run ``on_load()`` outside the lock →
-        atomically publish on success. The earlier implementation
-        published into ``_modules`` *before* invoking ``on_load`` and
-        relied on rollback, leaving a window in which ``registry.get()``
-        callers could observe a module whose ``on_load``-installed state
-        (warmed pools, primed caches) was incomplete.
-
-        Returns the number of modules that successfully completed registration
-        (including a successful ``on_load`` call when defined).
-        """
-        registered_count = 0
-        for mod_id in load_order:
-            cls = valid_classes.get(mod_id)
-            if cls is None:
-                continue
-            meta = raw_metadata.get(mod_id, {})
-            try:
-                module = cls()
-            except Exception as e:
-                logger.error("Failed to instantiate module '%s': %s", mod_id, e)
-                continue
-
-            effective_version = self._effective_version(module, meta)
-            try:
-                merged_meta = _prepare_discovered_module(mod_id, module, meta)
-            except Exception as error:
-                logger.warning("Discovery rejected module '%s': %s", mod_id, error)
-                continue
-
-            dependencies = parse_dependencies(meta.get("dependencies"))
-            # Phase 1: reserve in-flight slot. Skip if already in-flight or
-            # visible — concurrent discover invocations must not double-load.
-            with self._lock:
-                self._require_open()
-                if mod_id in self._in_flight or mod_id in self._modules:
-                    logger.warning("Discover skipping '%s' — already registered or in-flight", mod_id)
-                    continue
-                error = self._discovery_dependency_error(mod_id, dependencies)
-                if error is None:
-                    self._in_flight.add(mod_id)
-                failed_optional = [
-                    dep.module_id
-                    for dep in dependencies
-                    if dep.optional and dep.module_id in valid_classes and dep.module_id not in self._modules
-                ]
-            if error is not None:
-                self._emit_module_load_failed(mod_id, error)
-                continue
-            for dependency_id in failed_optional:
-                logger.warning("Module '%s' is loading without optional dependency '%s'", mod_id, dependency_id)
-
-            # Phase 2: run on_load OUTSIDE the lock. Module is NOT visible.
-            loop = hook_loop_for(mod_id) if hook_loop_for is not None else None
-            if not self._invoke_on_load(mod_id, module, hook_loop=loop):
-                # _invoke_on_load already discarded the in-flight slot and
-                # emitted apcore.registry.module_load_failed. Move on.
-                continue
-
-            # Phase 3: atomic publish.
-            with self._ready_to_publish(mod_id, module, hook_loop=loop) as admitted:
-                if not admitted:
-                    continue
-                error = self._discovery_dependency_error(mod_id, dependencies)
-                if error is None:
-                    self._versioned_modules.add(
-                        mod_id, effective_version, _ModuleRegistration(module, merged_meta, meta, loop)
-                    )
-                    self._modules[mod_id] = module
-                    self._module_meta[mod_id] = merged_meta
-                    self._lowercase_map[mod_id.lower()] = mod_id
-                    if source_paths is not None and mod_id in source_paths:
-                        self._module_sources[mod_id] = source_paths[mod_id]
-            if error is not None:
-                with _lifecycle_callback(self):
-                    self._call_on_unload(mod_id, module, hook_loop=loop)
-                self._emit_module_load_failed(mod_id, error)
-                continue
-
-            self._trigger_event("register", mod_id, module)
-            registered_count += 1
-        return registered_count
-
-    def _discovery_dependency_error(self, module_id: str, dependencies: list[DependencyInfo]) -> ModuleError | None:
-        """Check published dependencies while the caller holds the registry lock."""
-        for dependency in dependencies:
-            if dependency.optional:
-                continue
-            provider = self._modules.get(dependency.module_id)
-            if provider is None:
-                return ModuleLoadError(module_id, f"Required dependency '{dependency.module_id}' did not load")
-            if dependency.version:
-                versions = self._versioned_modules.list_versions(dependency.module_id)
-                actual = (
-                    versions[-1]
-                    if versions
-                    else self._effective_version(provider, self._module_meta.get(dependency.module_id, {}))
-                )
-                if not matches_version_hint(actual, dependency.version):
-                    return DependencyVersionMismatchError(module_id, dependency.module_id, dependency.version, actual)
-        return None
 
     @staticmethod
     def _effective_version(module: Any, meta: dict[str, Any]) -> str:
@@ -1113,51 +613,14 @@ class Registry:
             resolved = str(resolved)
         return resolved
 
-    def _invoke_on_load(
-        self,
-        mod_id: str,
-        module: Any,
-        *,
-        clear_reservation_on_error: bool = True,
-        hook_loop: asyncio.AbstractEventLoop | None = None,
-    ) -> bool:
-        """Call ``module.on_load()`` if defined; clean up in-flight slot on failure.
-
-        Returns True when ``on_load`` succeeded (or no callback was defined)
-        and the caller may proceed to publish. Returns False when the
-        callback raised, in which case this helper has already:
-
-          * removed ``mod_id`` from the in-flight set,
-          * emitted ``apcore.registry.module_load_failed`` (A-D-REG-005),
-            mirroring the public ``register()`` path so observers see a
-            uniform DLQ-style signal regardless of which registration
-            path failed,
-          * logged the failure at ERROR.
-
-        Because the deferred-publish refactor (A-D-REG-003) calls this
-        BEFORE the module is inserted into the visible store, there is no
-        rollback of ``_modules`` / ``_versioned_modules`` to do — the
-        invariant is that an on_load failure leaves the registry exactly
-        as it was before the registration attempt began.
-        """
-        try:
-            self._initialize_module(
-                mod_id, module, clear_reservation_on_error=clear_reservation_on_error, hook_loop=hook_loop
-            )
-        except Exception as e:
-            logger.error("on_load() failed for module '%s': %s", mod_id, e)
-            return False
-        return True
-
     def _initialize_module(
         self,
         module_id: str,
         module: Any,
         *,
-        clear_reservation_on_error: bool = True,
         hook_loop: asyncio.AbstractEventLoop | None = None,
     ) -> None:
-        """Run load and any reload state transfer before making a module visible."""
+        """Run the load hook before making a module visible."""
         try:
             with _lifecycle_callback(self):
                 self._validate_hook_adapter(module_id, module, hook_loop)
@@ -1166,13 +629,9 @@ class Registry:
                         _run_on_load(module, module_id)
                     else:
                         _call_lifecycle_hook(module.on_load, (), hook_loop, module_id, "on_load")
-                reload_state = self._reload_state.get()
-                if reload_state is not None and reload_state[0] == module_id:
-                    self._call_on_resume(module_id, module, reload_state[1], hook_loop)
         except BaseException as exc:
-            if clear_reservation_on_error:
-                with self._lock:
-                    self._clear_loading(module_id)
+            with self._lock:
+                self._clear_loading(module_id)
             if isinstance(exc, Exception):
                 self._emit_module_load_failed(module_id, exc)
             raise
@@ -1203,16 +662,7 @@ class Registry:
             # on_load checks both async def and awaitable results with its
             # established synchronous registration diagnostic.
             if name != "on_load" and inspect.iscoroutinefunction(getattr(module, name, None)):
-                raise ModuleLoadError(module_id, f"Module defines async {name}; use register_async or discover_async")
-
-    @contextmanager
-    def _resume_on_load(self, module_id: str, state: dict[str, Any] | None) -> Iterator[None]:
-        """Share the target's reload state only with its own registration operation."""
-        token = self._reload_state.set(None if state is None else (module_id, state))
-        try:
-            yield
-        finally:
-            self._reload_state.reset(token)
+                raise ModuleLoadError(module_id, f"Module defines async {name}; use register_async")
 
     # ----- Manual Registration -----
 
@@ -1224,7 +674,6 @@ class Registry:
         metadata: dict[str, Any] | None = None,
         *,
         context: Any = None,
-        _skip_custom_validator: bool = False,
     ) -> None:
         """Manually register a module instance.
 
@@ -1239,14 +688,6 @@ class Registry:
                 are folded into the audit-event payload (D-35 shape); when
                 absent the sentinel ``"@external"`` is used. Ignored for
                 non-ephemeral modules.
-            _skip_custom_validator: Internal flag — when True, bypass the
-                ``_custom_validator.validate`` call. Used by
-                ``_discover_custom`` (which already validates inline at line
-                442) so stateful validators are invoked exactly once per
-                module, matching apcore-typescript ``_registerImpl`` (which
-                does not run the validator) called from ``_discoverCustom``
-                (which does, once). D11-006.
-
         Raises:
             InvalidInputError: If module_id is empty, malformed, exceeds the
                 length limit, contains a reserved word, or is already
@@ -1261,9 +702,7 @@ class Registry:
         (ordered)", D-86): module_id → structure/streaming → custom validator
         → duplicate.
         """
-        self._register(
-            module_id, module, version, metadata, context=context, skip_custom_validator=_skip_custom_validator
-        )
+        self._register(module_id, module, version, metadata, context=context)
 
     def _register(
         self,
@@ -1273,15 +712,10 @@ class Registry:
         metadata: dict[str, Any] | None = None,
         *,
         context: Any = None,
-        skip_custom_validator: bool = False,
         hook_loop: asyncio.AbstractEventLoop | None = None,
     ) -> None:
         _validate_module_id(module_id, allow_reserved=False)
-        # ``ephemeral.*`` registrations only land via this programmatic
-        # entry point — the filesystem discoverer rejects matching IDs
-        # earlier (see ``_reject_ephemeral_discoveries``). When invoked
-        # here protocol-spec §2.5.1 recommends ``requires_approval=true`` so a
-        # human gates execution of agent-synthesized code.
+        # Protocol §2.5.1 recommends approval for agent-synthesized modules.
         ephemeral = _is_ephemeral(module_id)
         if ephemeral:
             self._warn_if_missing_approval(module_id, module, metadata)
@@ -1299,8 +733,10 @@ class Registry:
         # module that was both streaming-malformed and validator-rejected
         # reported a different error here than in the other two SDKs.
         _validate_streaming_annotation(module_id, module, getattr(module, "annotations", None))
+        if metadata:
+            _validate_streaming_annotation(module_id, module, metadata.get("annotations"))
 
-        if not skip_custom_validator and self._custom_validator is not None:
+        if self._custom_validator is not None:
             errors = self._custom_validator.validate(module)
             if errors:
                 raise InvalidInputError(message=f"Custom validator rejected module '{module_id}': {'; '.join(errors)}")
@@ -1392,13 +828,10 @@ class Registry:
             if latest is not None:
                 self._modules[module_id] = latest.module
                 self._module_meta[module_id] = latest.metadata
-                if latest is registration:
-                    self._module_sources.pop(module_id, None)
             self._lowercase_map[module_id.lower()] = module_id
 
-        self._trigger_event("register", module_id, module)
-        if ephemeral:
-            self._emit_ephemeral_audit("apcore.registry.module_registered", module_id, context)
+        audit_payload = self._build_ephemeral_audit_payload(context) if ephemeral else None
+        self._trigger_event("register", module_id, module, audit_payload=audit_payload)
 
     def register_many(self, entries: Iterable[tuple[str, Any]]) -> None:
         """Register modules in input order. Prior entries remain registered after an error."""
@@ -1472,9 +905,8 @@ class Registry:
         for module in registration.instances():
             current_error = self._call_on_unload(module_id, module, hook_progress, registration.hook_loop(module))
             error = error or current_error
-        self._trigger_event("unregister", module_id, registration.module)
-        if _is_ephemeral(module_id):
-            self._emit_ephemeral_audit("apcore.registry.module_unregistered", module_id, context)
+        audit_payload = self._build_ephemeral_audit_payload(context) if _is_ephemeral(module_id) else None
+        self._trigger_event("unregister", module_id, registration.module, audit_payload=audit_payload)
         return error
 
     # ----- Query Methods -----
@@ -1661,7 +1093,7 @@ class Registry:
     ) -> tuple[_ModuleRegistration, object | None] | None:
         """Snapshot a public registration that can accept new calls, without holding a lease."""
         with self._lock:
-            if self._closed or module_id in self._draining or module_id in self._unavailable:
+            if self._closed or module_id in self._draining:
                 return None
             try:
                 registration = self._resolve_registration(module_id, version_hint)
@@ -1766,13 +1198,8 @@ class Registry:
         for the lifetime of this registry instance (D-89, spec v1.59.0).
 
         The BLOCK is part of the key, and the key is never cleared on
-        ``unregister``. Forgetting on unregister used to be how a re-registered
-        module carrying a NEW notice still warned — but ``watch()`` re-runs
-        discovery as an unregister + re-register, so it also re-warned for every
-        deprecated module on every hot reload: the traffic-proportional spam
-        D-89 exists to prevent, arriving through the door its wording did not
-        close. Keying on the block gives both halves — a re-registration with a
-        CHANGED or newly added notice warns, one with the same notice does not.
+        ``unregister``. A re-registration with a changed or newly added notice
+        warns, while an unchanged notice is deduplicated.
 
         Blocks are compared by canonical value (sorted keys, no incidental
         whitespace), so two structurally equal notices dedupe regardless of how
@@ -1930,7 +1357,9 @@ class Registry:
             except ValueError:
                 return False
 
-    def _trigger_event(self, event: str, module_id: str, module: Any) -> None:
+    def _trigger_event(
+        self, event: str, module_id: str, module: Any, *, audit_payload: dict[str, Any] | None = None
+    ) -> None:
         """Trigger all callbacks for an event.
 
         Callbacks are invoked outside the registry lock on a per-event
@@ -1948,11 +1377,14 @@ class Registry:
         """
         with self._lock:
             callbacks = list(self._callbacks.get(event, []))
+        if audit_payload is not None and not self._core_observers.count():
+            logger.info("ephemeral audit event registry.%s module_id=%s payload=%s", event, module_id, audit_payload)
         self._core_observers.notify(
             ObservationEvent(
                 event_type=f"registry.{event}",
                 module_id=module_id,
-                payload={},
+                payload=audit_payload if audit_payload is not None else {},
+                severity="info",
             )
         )
         for cb in callbacks:
@@ -1967,23 +1399,14 @@ class Registry:
                     module_id,
                     e,
                 )
-                if self._metrics_collector is not None:
-                    self._metrics_collector.increment(
-                        # OBS-007: underscores, not dots. The Prometheus
-                        # exposition format admits `[a-zA-Z_:][a-zA-Z0-9_:]*`
-                        # only, and `export_prometheus` writes the name
-                        # verbatim — so one dotted sample made the WHOLE scrape
-                        # unparseable and every other apcore metric was lost
-                        # with it. `_total` per the counter convention. No
-                        # other SDK carries this metric, so nothing depends on
-                        # the old spelling.
-                        "apcore_registry_callback_errors_total",
-                        {
-                            "event": event,
-                            "module_id": module_id,
-                            "error_type": type(e).__name__,
-                        },
+                self._core_observers.notify(
+                    ObservationEvent(
+                        event_type="registry.callback_failed",
+                        module_id=module_id,
+                        payload={"event": event, "error_type": type(e).__name__},
+                        severity="error",
                     )
+                )
 
     # ----- Ephemeral namespace pilot (protocol-spec §2.5.1) -----
 
@@ -2018,9 +1441,10 @@ class Registry:
             )
 
     def _emit_module_load_failed(self, module_id: str, exc: Exception) -> None:
-        """Emit apcore.registry.module_load_failed when on_load raises (apcore #65)."""
-        emitter = self._event_emitter
-        if emitter is None:
+        """Observe a failed on-load hook (apcore #65)."""
+        from datetime import datetime, timezone
+
+        if not self._core_observers.count():
             logger.error(
                 "apcore.registry.module_load_failed module_id=%s error_type=%s error_message=%s",
                 module_id,
@@ -2029,105 +1453,34 @@ class Registry:
             )
             return
 
-        try:
-            from datetime import datetime, timezone
-
-            from apcore.events.emitter import ApCoreEvent
-
-            ts = datetime.now(timezone.utc).isoformat()
-            emitter.emit(
-                ApCoreEvent(
-                    event_type="apcore.registry.module_load_failed",
-                    module_id=module_id,
-                    timestamp=ts,
-                    severity="error",
-                    data={
-                        "module_id": module_id,
-                        "callback_name": "on_load",
-                        "error_type": type(exc).__name__,
-                        "error_message": str(exc),
-                        "timestamp": ts,
-                    },
-                )
+        self._core_observers.notify(
+            ObservationEvent(
+                event_type="registry.module_load_failed",
+                module_id=module_id,
+                severity="error",
+                payload={
+                    "module_id": module_id,
+                    "callback_name": "on_load",
+                    "error_type": type(exc).__name__,
+                    "error_message": str(exc),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                },
             )
-        except Exception as e:
-            logger.error("Failed to emit module_load_failed event for '%s': %s", module_id, e)
+        )
 
     def _build_ephemeral_audit_payload(self, context: Any) -> dict[str, Any]:
-        """Build the ``caller_id`` (+ optional ``identity``) D-35 payload fragment.
+        """Build the redacted contextual-audit payload for an ephemeral registration."""
+        from apcore._audit_identity import _audit_payload_extras
 
-        Shares the redaction rules used by ``system.control.*`` audit events
-        (see ``apcore.sys_modules.identity._audit_payload_extras``).
-        """
-        from apcore.sys_modules.identity import _audit_payload_extras
-
-        return _audit_payload_extras(context)
-
-    def _emit_ephemeral_audit(
-        self,
-        event_type: str,
-        module_id: str,
-        context: Any,
-    ) -> None:
-        """Emit an audit event for an ephemeral.* register/unregister.
-
-        When :meth:`set_event_emitter` has wired an emitter, the canonical
-        ``apcore.registry.module_registered`` /
-        ``apcore.registry.module_unregistered`` event is emitted with the
-        D-35 contextual-audit payload. When no emitter is wired the event
-        is logged at INFO so it never silently disappears — useful for the
-        v1 pilot where most callers will not have an emitter attached.
-        """
         try:
-            payload = self._build_ephemeral_audit_payload(context)
-        except Exception as e:  # defensive: identity extraction must never break registration
-            logger.warning(
-                "Failed to extract audit payload for ephemeral '%s': %s. Falling back to caller_id='@external'.",
-                module_id,
-                e,
-            )
+            payload = _audit_payload_extras(context)
+        except Exception as exc:  # identity extraction must never break registration
+            logger.warning("Could not extract ephemeral caller identity: %s", exc)
             payload = {"caller_id": "@external", "identity": None}
 
         payload.setdefault("identity", None)
         payload["namespace_class"] = "ephemeral"
-
-        emitter = self._event_emitter
-        if emitter is None:
-            logger.info(
-                "ephemeral audit event %s module_id=%s payload=%s "
-                "(no EventEmitter wired; call Registry.set_event_emitter to capture)",
-                event_type,
-                module_id,
-                payload,
-            )
-            return
-
-        # Lazy import — events package is optional at the registry layer.
-        try:
-            from datetime import datetime, timezone
-
-            from apcore.events.emitter import ApCoreEvent
-        except Exception as e:  # pragma: no cover - extremely defensive
-            logger.warning("Cannot import ApCoreEvent for ephemeral audit emit: %s", e)
-            return
-
-        try:
-            emitter.emit(
-                ApCoreEvent(
-                    event_type=event_type,
-                    module_id=module_id,
-                    timestamp=datetime.now(timezone.utc).isoformat(),
-                    severity="info",
-                    data=payload,
-                )
-            )
-        except Exception as e:
-            logger.error(
-                "EventEmitter.emit failed for ephemeral audit event %s on '%s': %s",
-                event_type,
-                module_id,
-                e,
-            )
+        return payload
 
     def get_callback_errors(self, event: str | None = None) -> dict[str, int] | int:
         """Return callback-exception counts per event.
@@ -2151,14 +1504,23 @@ class Registry:
 
     @contextmanager
     def _acquire_registration(
-        self, module_id: str, version_hint: str | None, cancel_token: CancelToken | None = None
+        self,
+        module_id: str,
+        version_hint: str | None,
+        cancel_token: CancelToken | None = None,
+        *,
+        require_enabled: bool = False,
     ) -> Iterator[_ModuleRegistration]:
         with self._lock:
-            if self._closed or module_id in self._draining or module_id in self._unavailable:
+            if self._closed or module_id in self._draining:
                 raise ModuleNotFoundError(module_id=module_id)
             registration = self._resolve_registration(module_id, version_hint)
             if registration is None:
                 raise ModuleNotFoundError(module_id=module_id)
+            if require_enabled:
+                slot = self._effective_version(registration.module, registration.metadata)
+                if (module_id, slot) in self._slot_disabled:
+                    raise ModuleDisabledError(module_id=module_id)
             generation = self._lease_generations.setdefault(module_id, object())
             self._ref_counts[module_id] = self._ref_counts.get(module_id, 0) + 1
             if cancel_token is not None:
@@ -2276,16 +1638,6 @@ class Registry:
                 index = operation._add_module(pending.module_id)
                 self._shutdown_rows[pending.generation] = index
             operation._update_module(index, **updates)
-
-    def _capture_state_and_unload(self, pending: _PendingUnload, clean: bool) -> dict[str, Any] | None:
-        try:
-            if clean:
-                with _lifecycle_callback(self):
-                    module = pending.registration.module
-                    return self._call_on_suspend(pending.module_id, module, pending.registration.hook_loop(module))
-            return None
-        finally:
-            self._finish_unload(pending)
 
     def is_draining(self, module_id: str) -> bool:
         """Check whether a module is marked for unload (draining).
@@ -2449,7 +1801,7 @@ class Registry:
         if legacy_force:
             ready.wait(timeout=max(0, deadline - time.monotonic()))
         else:
-            _, drain_error, timed_out = self._run_managed_drain(
+            drain_error, timed_out = self._run_managed_drain(
                 operation,
                 index,
                 module_id,
@@ -2497,13 +1849,10 @@ class Registry:
         ready: threading.Event,
         deadline: float,
         drain_timeout_ms: int,
-        reason: Literal["unregister", "reload", "shutdown"],
+        reason: Literal["unregister", "shutdown"],
         *,
-        reload_policy: _ReloadDrainAction = "continue_waiting",
         cancel_grace_ms: int | None = None,
-    ) -> tuple[_AbortReason | None, LifecycleError | None, bool]:
-        from apcore.registry.hot_reload_drain import run_managed_drain
-
+    ) -> tuple[LifecycleError | None, bool]:
         return run_managed_drain(
             self,
             operation,
@@ -2515,45 +1864,19 @@ class Registry:
             deadline,
             drain_timeout_ms,
             reason,
-            reload_policy=reload_policy,
             cancel_grace_ms=cancel_grace_ms,
         )
 
     def _emit_lifecycle(
         self, event: str, operation: LifecycleOperation, module_id: str, data: dict[str, Any], *, severity: str = "info"
     ) -> None:
-        emitter = self._event_emitter
-        if emitter is not None:
-            from datetime import datetime, timezone
-            from apcore.events.emitter import ApCoreEvent
-
-            try:
-                emitter.emit(
-                    ApCoreEvent(
-                        f"apcore.registry.{event}",
-                        module_id,
-                        datetime.now(timezone.utc).isoformat(),
-                        severity,
-                        {"operation_id": operation._id, **data},
-                    )
-                )
-            except Exception as error:
-                logger.warning("Unable to emit lifecycle event %s: %s", event, type(error).__name__)
-
-    def _start_managed_reload(
-        self,
-        module_ids: list[str],
-        drain_timeout_ms: int,
-        policy: _ReloadDrainAction,
-        on_reloaded: Callable[[str, str, str, str], None],
-        *,
-        exact: bool = False,
-        prepared: _WatchedReplacement | None = None,
-    ) -> LifecycleOperation:
-        from apcore.registry.hot_reload_drain import start_managed_reload
-
-        return start_managed_reload(
-            self, module_ids, drain_timeout_ms, policy, on_reloaded, exact=exact, prepared=prepared
+        self._core_observers.notify(
+            ObservationEvent(
+                event_type=f"registry.{event}",
+                module_id=module_id,
+                payload={"operation_id": operation._id, **data},
+                severity=severity,
+            )
         )
 
     def _stop_admission(self) -> None:
@@ -2615,13 +1938,10 @@ class Registry:
     def _run_shutdown(
         self, operation: LifecycleOperation, drain_timeout_ms: int, legacy_force: bool, cancel_grace_ms: int | None
     ) -> None:
-        # Ownership and admission are published under the Registry lock
-        # before the worker can call into an injected watcher.
-        with self._lock:
-            pass
-        self.unwatch()
         with self._lifecycle_changed:
-            self._lifecycle_changed.wait_for(lambda: not self._in_flight and not self._draining)
+            self._lifecycle_changed.wait_for(
+                lambda: not self._in_flight and not self._draining and not self._owned_reloads
+            )
             registrations = self._snapshot_generations(reversed(self._modules))
             self._track_shutdown_registrations(operation, registrations)
         self._run_removals(
@@ -2661,14 +1981,10 @@ class Registry:
         module_id: str,
         *,
         timeout_ms: int = 5000,
-        reserve_replacement: bool = False,
-        source_path: Path | None = None,
     ) -> tuple[_PendingUnload, bool] | None:
         """Detach a module after its active leases have drained, before calling any hooks."""
         with self._lock:
             if module_id not in self._modules or module_id in self._draining:
-                return None
-            if source_path is not None and self._module_sources.get(module_id) != source_path:
                 return None
             if self._ref_counts.get(module_id, 0) and _has_running_loop():
                 raise InvalidInputError(message="Use safe_unregister_async() to drain an active module from asyncio")
@@ -2684,8 +2000,6 @@ class Registry:
             if not clean:
                 pending.active_at_unload = ref_count
                 self._report_shutdown_unload(pending, drain_timed_out=True, active_at_unload=ref_count)
-            if reserve_replacement:
-                self._in_flight.add(module_id)
         if not clean:
             logger.warning(
                 "Force-unloading module %s after %dms timeout (%d in-flight executions)",
@@ -2703,24 +2017,6 @@ class Registry:
             event.set()
         return event
 
-    # ----- Hot Reload -----
-
-    def watch(self, *, lifecycle: ReloadOptions | None = None) -> None:
-        """Start watching extension directories for file changes.
-
-        Requires the optional ``watchdog`` dependency.
-        Raises ImportError if watchdog is not installed.
-        """
-        from apcore.registry.hot_reload_drain import watch
-
-        watch(self, lifecycle=lifecycle)
-
-    def unwatch(self) -> None:
-        """Stop watching extension directories for file changes."""
-        from apcore.registry.hot_reload_drain import unwatch
-
-        unwatch(self)
-
     def _detach_registration(
         self, mid: str, *, context: Any = None, remaining_leases: int = 0
     ) -> _PendingUnload | None:
@@ -2730,7 +2026,6 @@ class Registry:
             return None
         self._modules.pop(mid, None)
         self._module_meta.pop(mid, None)
-        self._module_sources.pop(mid, None)
         self._schema_cache.pop(mid, None)
         self._lowercase_map.pop(mid.lower(), None)
         self._versioned_modules.remove_all(mid)
@@ -2742,7 +2037,6 @@ class Registry:
             for tok in self._gen_commit_tokens.pop(gh, ()):
                 tok.cancel("host_shutdown")
         self._draining.discard(mid)
-        self._unavailable.discard(mid)
         event = self._drain_events.pop(mid, None)
         if event is not None:
             event.set()
@@ -2764,94 +2058,7 @@ class Registry:
                 self._modules[module_id],
                 self._module_meta[module_id],
                 self._versioned_modules.snapshot(module_id),
-                self._module_sources.get(module_id),
             )
-
-    def _restore_registration(
-        self, module_id: str, registration: _RegistrationSnapshot | None, suspended_state: dict[str, Any] | None = None
-    ) -> bool:
-        """Restore a detached registration after reinitializing its unloaded instance."""
-        if registration is None:
-            return False
-        with self._lock:
-            if self._closed or module_id in self._modules or module_id in self._in_flight:
-                return False
-            self._in_flight.add(module_id)
-        module = registration.module
-        loaded = []
-        published = False
-        try:
-            for instance in registration.instances():
-                loop = registration.hook_loop(instance)
-                state = suspended_state if instance is module else None
-                with self._resume_on_load(module_id, state):
-                    if not self._invoke_on_load(module_id, instance, clear_reservation_on_error=False, hook_loop=loop):
-                        return False
-                loaded.append(instance)
-            with self._lock:
-                if self._closed:
-                    return False
-                self._publish_snapshot(module_id, registration)
-                published = True
-            with _lifecycle_callback(self):
-                self._trigger_event("register", module_id, module)
-            return True
-        finally:
-            if not published:
-                with _lifecycle_callback(self):
-                    for instance in reversed(loaded):
-                        self._call_on_unload(module_id, instance, hook_loop=registration.hook_loop(instance))
-            with self._lock:
-                self._clear_loading(module_id)
-
-    def _publish_snapshot(self, module_id: str, registration: _RegistrationSnapshot) -> None:
-        """Publish initialized registrations under the Registry lock."""
-        self._modules[module_id] = registration.module
-        self._module_meta[module_id] = registration.metadata
-        self._lowercase_map[module_id.lower()] = module_id
-        if registration.source_path is not None:
-            self._module_sources[module_id] = registration.source_path
-        for version, entry in registration.versions.items():
-            self._versioned_modules.add(module_id, version, entry)
-
-    def _handle_file_change(self, path: str) -> None:
-        """Apply an extension file modification or creation event."""
-        from apcore.registry.hot_reload_drain import handle_file_change
-
-        handle_file_change(self, path)
-
-    def _defer_watched_change(self, path: str) -> bool:
-        """Keep one pending refresh per source while its replacement owns admission."""
-        from apcore.registry.hot_reload_drain import defer_watched_change
-
-        return defer_watched_change(self, path)
-
-    def _call_on_suspend(
-        self, module_id: str, module: Any, hook_loop: asyncio.AbstractEventLoop | None = None
-    ) -> dict[str, Any] | None:
-        """Call on_suspend on ``module`` outside the registry lock; return state dict or None."""
-        if not (hasattr(module, "on_suspend") and callable(module.on_suspend)):
-            return None
-        try:
-            raw_state: Any = _call_lifecycle_hook(module.on_suspend, (), hook_loop, module_id, "on_suspend")
-        except Exception as e:
-            logger.error(
-                "on_suspend() failed for module '%s' during hot reload: %s",
-                module_id,
-                e,
-            )
-            return None
-        if raw_state is None:
-            return None
-        if isinstance(raw_state, dict):
-            try:
-                json.dumps(raw_state, allow_nan=False)
-            except (TypeError, ValueError):
-                logger.warning("on_suspend() for module '%s' returned non-JSON state; ignoring", module_id)
-            else:
-                return raw_state
-        logger.warning("on_suspend() for module '%s' returned non-dict; ignoring", module_id)
-        return None
 
     def _call_on_unload(
         self,
@@ -2878,21 +2085,6 @@ class Registry:
             )
             return LifecycleError._from_exception(e, "unloading")
         return None
-
-    def _call_on_resume(
-        self, module_id: str, module: Any, state: dict[str, Any], hook_loop: asyncio.AbstractEventLoop | None = None
-    ) -> None:
-        if hasattr(module, "on_resume") and callable(module.on_resume):
-            try:
-                _call_lifecycle_hook(module.on_resume, (state,), hook_loop, module_id, "on_resume")
-            except Exception as exc:
-                logger.error("on_resume() failed for module '%s': %s", module_id, exc)
-
-    def _handle_file_deletion(self, path: str) -> None:
-        """Drain the module, then unload it when its source file is deleted."""
-        from apcore.registry.hot_reload_drain import handle_file_deletion
-
-        handle_file_deletion(self, path)
 
     # ----- Public accessors for internal state -----
 
@@ -2933,7 +2125,7 @@ class Registry:
         All other PROTOCOL_SPEC §2.7 validations (empty, EBNF pattern, length,
         duplicate) still apply. The intended use case is registering modules
         under reserved prefixes like ``system.health`` or
-        ``system.control.toggle_feature`` from ``apcore.sys_modules``.
+        ``system.control.toggle_feature`` supplied by Kit.
 
         Aligned with apcore-typescript ``Registry.registerInternal`` and
         apcore-rust ``Registry::register_internal``.
@@ -3061,9 +2253,16 @@ class Registry:
         self,
         module_id: str,
         version_slot: str | None = None,
+        *,
+        version_hint: str | None = None,
     ) -> tuple[Any, ModuleDescriptor | None, GenerationHandle]:
         """Atomically resolve (module, descriptor, GenerationHandle) for a single slot."""
         with self._lock:
+            if version_hint is not None:
+                registration = self._resolve_registration(module_id, version_hint)
+                if registration is None:
+                    raise ModuleNotFoundError(module_id=module_id)
+                version_slot = registration.metadata["version"]
             slot_key = self._resolve_slot(module_id, version_slot)
             mid, slot = slot_key
             reg = self._versioned_modules.get(mid, slot)
@@ -3072,7 +2271,9 @@ class Registry:
                 raise ModuleNotFoundError(module_id=mid)
             gen = self._slot_generation_locked(slot_key)
             handle = GenerationHandle(module_id=mid, version_slot=slot, generation=gen)
-            desc = self.get_definition(mid, version_hint=slot)
+            # Internal registrations still have a generation slot but are
+            # resolved by bare module ID in the public version lookup.
+            desc = self.get_definition(mid, version_hint=slot if reg is not None else None)
             return mod, desc, handle
 
     def current_generation_handle(self, module_id: str, version_slot: str | None = None) -> GenerationHandle:
@@ -3147,6 +2348,8 @@ class Registry:
     def begin_reload(self, module_id: str, version_slot: str | None = None) -> ReloadReservation:
         """Acquire exclusive reload ownership for (module_id, version_slot)."""
         with self._lock:
+            if self._closed:
+                raise ModuleReloadConflictError("The module registry is shut down")
             slot_key = self._resolve_slot(module_id, version_slot)
             if slot_key in self._slot_reservations:
                 raise ModuleReloadConflictError(
@@ -3158,9 +2361,31 @@ class Registry:
             self._slot_reservations[slot_key] = reservation
             return reservation
 
+    @contextmanager
+    def own_reload(self, module_id: str, version_slot: str | None = None) -> Iterator[ReloadReservation]:
+        """Keep shutdown pending through candidate cleanup and retirement callbacks.
+
+        The owner must commit or abort the reservation and finish cleanup before
+        leaving the scope. Callbacks inside the scope can start shutdown or inspect
+        its progress. Waiting from inside the scope would deadlock the operation.
+        """
+        with self._lock:
+            reservation = self.begin_reload(module_id, version_slot)
+            self._owned_reloads.add(reservation.reservation_id)
+        try:
+            with _lifecycle_callback(self):
+                yield reservation
+        finally:
+            with self._lifecycle_changed:
+                self.abort_reload(reservation, reopen_admissions=False)
+                self._owned_reloads.remove(reservation.reservation_id)
+                self._lifecycle_changed.notify_all()
+
     def close_admissions(self, handle: GenerationHandle) -> None:
         """Stop new dispatches to *handle*'s slot while keeping active leases intact."""
         with self._lock:
+            if self._closed:
+                raise ModuleReloadConflictError("The module registry is shut down")
             slot_key = (handle.module_id, handle.version_slot)
             if self._slot_generation_locked(slot_key) != handle.generation:
                 raise ModuleReloadConflictError(f"Stale GenerationHandle {handle}")
@@ -3171,7 +2396,10 @@ class Registry:
         with self._lock:
             slot_key = (handle.module_id, handle.version_slot)
             return (
-                slot_key not in self._slot_closed_admissions
+                not self._closed
+                and self._slot_still_registered_locked(handle)
+                and handle.module_id not in self._draining
+                and slot_key not in self._slot_closed_admissions
                 and self._slot_generation_locked(slot_key) == handle.generation
             )
 
@@ -3205,7 +2433,6 @@ class Registry:
                 self._closed
                 or not self._slot_still_registered_locked(handle)
                 or handle.module_id in self._draining
-                or handle.module_id in self._unavailable
                 or slot_key in self._slot_closed_admissions
                 or slot_key in self._slot_disabled
                 or self._slot_generation_locked(slot_key) != handle.generation
@@ -3237,7 +2464,6 @@ class Registry:
                 self._closed
                 or not self._slot_still_registered_locked(handle)
                 or handle.module_id in self._draining
-                or handle.module_id in self._unavailable
                 or slot_key in self._slot_closed_admissions
                 or slot_key in self._slot_disabled
                 or self._slot_generation_locked(slot_key) != handle.generation
@@ -3515,6 +2741,8 @@ class Registry:
             )
 
         with self._lock:
+            if self._closed:
+                raise ModuleReloadConflictError("The module registry is shut down")
             slot_key = (reservation.handle.module_id, reservation.handle.version_slot)
             active_res = self._slot_reservations.get(slot_key)
             if active_res is None or active_res.reservation_id != reservation.reservation_id:
@@ -3556,14 +2784,17 @@ class Registry:
         )
         return handle
 
-    def abort_reload(self, reservation: ReloadReservation) -> None:
-        """Abort reload, release reservation, and re-open admissions on the original generation."""
+    def abort_reload(self, reservation: ReloadReservation, *, reopen_admissions: bool = True) -> None:
+        """Release reload ownership and keep admissions closed if readiness could not be restored."""
         with self._lock:
             slot_key = (reservation.handle.module_id, reservation.handle.version_slot)
             active_res = self._slot_reservations.get(slot_key)
             if active_res is not None and active_res.reservation_id == reservation.reservation_id:
                 self._slot_reservations.pop(slot_key, None)
-                self._slot_closed_admissions.discard(slot_key)
+                if reopen_admissions:
+                    self._slot_closed_admissions.discard(slot_key)
+                elif self._slot_generation_locked(slot_key) == reservation.handle.generation:
+                    self._slot_closed_admissions.add(slot_key)
 
     # ----- Cache -----
 

@@ -12,17 +12,25 @@ test('manual release derives its version and tag from the selected commit manife
   });
 });
 
+test('release candidates use the next npm dist-tag, including rc.0', () => {
+  const version = '0.35.0-rc.0';
+  const release = resolveRelease({ commit, manifest: { ...manifest, version }, onMain: true });
+  assert.equal(release.tag, `core/typescript/v${version}`);
+  assert.equal(releaseOutputs(release).dist_tag, 'next');
+  assert.equal(releaseOutputs({ ...release, version: '0.35.0' }).dist_tag, 'latest');
+});
+
 test('release validation rejects wrong refs, packages, and versions', () => {
   const release = { commit, manifest, onMain: true };
   assert.throws(() => resolveRelease({ ...release, commit: 'main' }), /full Git commit SHA/);
   assert.throws(() => resolveRelease({ ...release, onMain: false }), /reachable from main/);
   assert.throws(() => resolveRelease({ ...release, manifest: { ...manifest, name: 'other' } }), /apcore-js/);
-  assert.throws(() => resolveRelease({ ...release, manifest: { ...manifest, version: '0.2.8-rc.1' } }), /stable/);
+  assert.throws(() => resolveRelease({ ...release, manifest: { ...manifest, version: '0.2.8-rc.01' } }), /version/);
 });
 
 test('a version whose tag already exists is skipped instead of republished', () => {
   const release = { commit, version: '0.2.8', tag: 'core/typescript/v0.2.8' };
-  assert.deepEqual(releaseOutputs({ ...release, tagged: undefined }), { ...release, skip: 'false' });
+  assert.deepEqual(releaseOutputs({ ...release, tagged: undefined }), { ...release, dist_tag: 'latest', skip: 'false' });
   const earlier = 'b'.repeat(40);
   for (const tagged of [commit, earlier]) {
     const outputs = releaseOutputs({ ...release, tagged });

@@ -2,12 +2,16 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Type } from '@sinclair/typebox';
 import { describe, expect, it, vi } from 'vitest';
-import { APCore } from '../src/full.js';
+import { APCore as GovernedAPCore } from '../src/client.js';
+import { InMemoryAuditSink, type AuditRecord } from '../src/audit.js';
+import { AllowAllAuthorizer } from '../src/authorizer.js';
+import { APCore } from './fixtures/node-host.js';
 import { CancelToken, ExecutionCancelledError } from '../src/cancel.js';
-import { Config } from '../src/config.js';
+import { TestConfig as Config } from './fixtures/settings-input.js';
 import { Context } from '../src/context.js';
 import { ModuleError, ModuleExecuteError } from '../src/errors.js';
 import { Executor } from '../src/executor.js';
+import { ExecutorSettings } from '../src/executor-settings.js';
 import { Middleware } from '../src/middleware/base.js';
 import { Registry } from '../src/registry/registry.js';
 import type { StreamCompletionReason, StreamStepOutcome } from '../src/stream-completion.js';
@@ -26,6 +30,107 @@ async function collect(chunks: AsyncIterable<Record<string, unknown>>) {
   for await (const chunk of chunks) output.push(chunk);
   return output;
 }
+
+describe('governed stream completion', () => {
+  it('captures one settings snapshot per stream and picks up changes on the next invocation', async () => {
+    const registry = new Registry();
+    let maxStreamMergeDepth = 1;
+    const settingsProvider = vi.fn(() => new ExecutorSettings({ maxStreamMergeDepth }));
+    const executor = new Executor({
+      registry,
+      governed: true,
+      authorizer: new AllowAllAuthorizer(),
+      auditSink: new InMemoryAuditSink(),
+      settingsProvider,
+    });
+    await registry.register(moduleId, {
+      ...moduleDefinition,
+      outputSchema: Type.Object({ outer: Type.Object({ nested: Type.Object({ a: Type.Optional(Type.Number()), b: Type.Number() }) }) }),
+      async *stream() {
+        yield { outer: { nested: { a: 1 } } };
+        yield { outer: { nested: { b: 2 } } };
+      },
+    });
+
+    const first = executor.streamWithCompletion(moduleId);
+    await expect(first.chunks.next()).resolves.toMatchObject({ value: { outer: { nested: { a: 1 } } } });
+    maxStreamMergeDepth = 32;
+    await collect(first.chunks);
+    expect((await first.completion).output).toEqual({ outer: { nested: { b: 2 } } });
+    expect(settingsProvider).toHaveBeenCalledTimes(1);
+
+    const second = executor.streamWithCompletion(moduleId);
+    await collect(second.chunks);
+    expect((await second.completion).output).toEqual({ outer: { nested: { a: 1, b: 2 } } });
+    expect(settingsProvider).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports the validation and observer results after the outcome audit', async () => {
+    const audit = new InMemoryAuditSink();
+    const client = GovernedAPCore.inMemory({ authorizer: new AllowAllAuthorizer(), auditSink: audit });
+    const observe = vi.fn(() => {
+      expect(audit.records.map((record) => record.phase)).toEqual(['intent', 'outcome']);
+      throw new Error('observer failure');
+    });
+    client.useAfter(observe);
+    await client.register(moduleId, {
+      ...moduleDefinition,
+      async *stream() { yield { nested: { a: 1 } }; },
+    });
+    const execution = client.streamWithCompletion(moduleId);
+    expect(await collect(execution.chunks)).toEqual([{ nested: { a: 1 } }]);
+    expect(observe).toHaveBeenCalledOnce();
+    expect(await execution.completion).toMatchObject({
+      reason: 'completed', output: { nested: { a: 1 } }, auditStatus: 'recorded',
+      outputValidation: { status: 'passed' },
+      middlewareAfter: { status: 'failed', disposition: 'ignored' },
+    });
+  });
+
+  it('keeps the native validation boundary and emitted chunks on invalid output', async () => {
+    const audit = new InMemoryAuditSink();
+    const client = GovernedAPCore.inMemory({ authorizer: new AllowAllAuthorizer(), auditSink: audit });
+    const observe = vi.fn();
+    client.useAfter(observe);
+    await client.register(moduleId, {
+      ...moduleDefinition,
+      async *stream() { yield { nested: { a: 'bad' } }; },
+    });
+    const execution = client.streamWithCompletion(moduleId);
+    await expect(execution.chunks.next()).resolves.toEqual({ done: false, value: { nested: { a: 'bad' } } });
+    await expect(execution.chunks.next()).rejects.toMatchObject({ code: 'SCHEMA_VALIDATION_ERROR' });
+    expect(observe).not.toHaveBeenCalled();
+    expect(audit.records.at(-1)?.errorCode).toBe('SCHEMA_VALIDATION_ERROR');
+    expect(await execution.completion).toMatchObject({
+      reason: 'failed', output: { nested: { a: 'bad' } }, auditStatus: 'recorded',
+      outputValidation: { status: 'failed', disposition: 'unhandled' },
+      middlewareAfter: { status: 'skipped', reason: 'not_reached' },
+    });
+  });
+
+  it.each(['validation', 'audit'] as const)('withholds fallback output when %s fails', async (failure) => {
+    class Audit extends InMemoryAuditSink {
+      override async record(record: AuditRecord) {
+        const ack = await super.record(record);
+        return failure === 'audit' && record.phase === 'outcome' ? { acknowledged: false } : ack;
+      }
+    }
+    const client = GovernedAPCore.inMemory({ authorizer: new AllowAllAuthorizer(), auditSink: new Audit() });
+    await client.register(moduleId, {
+      ...moduleDefinition,
+      execute: () => ({ nested: { a: failure === 'validation' ? 'bad' : 1 } }),
+    });
+    const errorCode = failure === 'validation' ? 'SCHEMA_VALIDATION_ERROR' : 'AUDIT_POST_COMMIT_FAILED';
+    const execution = client.streamWithCompletion(moduleId);
+    await expect(execution.chunks.next()).rejects.toMatchObject({ code: errorCode });
+    expect(await execution.completion).toMatchObject({
+      reason: 'failed', output: null, errorCode,
+      outputValidation: failure === 'validation'
+        ? { status: 'failed', disposition: 'unhandled' } : { status: 'passed' },
+      middlewareAfter: { status: 'skipped', reason: 'not_reached' },
+    });
+  });
+});
 
 describe('streamWithCompletion', () => {
   it.each(['stream', 'streamWithCompletion'] as const)('runs return_result once after draining %s', async (method) => {
@@ -331,23 +436,33 @@ interface CompletionCase {
     execution_count: number;
     chunks: Chunk[];
   };
+  governed_expected?: Partial<CompletionCase['expected']>;
 }
 
 const fixture = JSON.parse(
   readFileSync(join(findFixturesRoot(), 'stream_completion.json'), 'utf8'),
 ) as { test_cases: CompletionCase[] };
 
-function createFixtureClient(input: CompletionCase['input'], blockAfter: () => Promise<void>): APCore {
-  const pipeline = input.validation === 'removed' ? { remove: ['output_validation'] }
-    : input.validation === 'no_match' ? { configure: { output_validation: { match_modules: ['other.*'] } } }
-    : input.validation === 'ignored' ? { configure: { output_validation: { ignore_errors: true } } }
-    : {};
-  const client = new APCore({ config: new Config({
-    pipeline,
-    stream: input.max_merge_depth === undefined ? {} : { max_merge_depth: input.max_merge_depth },
-  }) });
-  if (input.validation === 'recovered') {
-    client.addStepMiddleware({ onStepError: (name) => name === 'output_validation' ? { recovered: true } : null });
+function createFixtureClient(input: CompletionCase['input'], blockAfter: () => Promise<void>, governed: boolean) {
+  const settings = { maxStreamMergeDepth: input.max_merge_depth };
+  const client = governed
+    ? new GovernedAPCore({ executor: new Executor({
+      registry: new Registry(),
+      governed: true,
+      settings,
+      authorizer: new AllowAllAuthorizer(),
+      auditSink: new InMemoryAuditSink(),
+    }) })
+    : new APCore({ executor: new Executor({ registry: new Registry(), settings }) });
+  if (!governed && client instanceof APCore) {
+    const strategy = client.executor.currentStrategy;
+    const validation = strategy.steps.find((step) => step.name === 'output_validation')!;
+    if (input.validation === 'removed') strategy.remove(validation.name);
+    if (input.validation === 'no_match') Object.assign(validation, { matchModules: ['other.*'] });
+    if (input.validation === 'ignored') Object.assign(validation, { ignoreErrors: true });
+    if (input.validation === 'recovered') {
+      client.addStepMiddleware({ onStepError: (name) => name === 'output_validation' ? { recovered: true } : null });
+    }
   }
   class CaseMiddleware extends Middleware {
     override async after(_moduleId: string, _inputs: Chunk, output: Chunk): Promise<Chunk | null> {
@@ -366,17 +481,20 @@ function createFixtureClient(input: CompletionCase['input'], blockAfter: () => P
   return client;
 }
 
-describe('conformance: stream_completion', () => {
-  it.each(fixture.test_cases)('$id', async ({ input, expected }) => {
+describe.each([false, true])('conformance: stream_completion (governed=%s)', (governed) => {
+  it.each(fixture.test_cases)('$id', async ({ input, expected: legacyExpected, governed_expected }) => {
+    const expected = governed ? { ...legacyExpected, ...governed_expected } : legacyExpected;
     const timed = input.action === 'timeout_after_first' || input.action === 'timeout_during_after';
     if (timed) vi.useFakeTimers();
     const parent = new CancelToken();
     let afterEntered!: () => void;
     const afterStarted = new Promise<void>((resolve) => { afterEntered = resolve; });
+    let firstChunkSeen!: () => void;
+    const firstChunk = new Promise<void>((resolve) => { firstChunkSeen = resolve; });
     let release!: () => void;
     const blocked = new Promise<void>((resolve) => { release = resolve; });
     try {
-      const client = createFixtureClient(input, () => { afterEntered(); return blocked; });
+      const client = createFixtureClient(input, () => { afterEntered(); return blocked; }, governed);
       let executionCount = 0;
       const chunks = input.chunks.map((chunk) => structuredClone(chunk));
       const execute = (): Chunk => { executionCount++; return chunks[0]; };
@@ -404,6 +522,7 @@ describe('conformance: stream_completion', () => {
         try {
           for await (const chunk of stream.chunks) {
             actualChunks.push(chunk);
+            if (actualChunks.length === 1) firstChunkSeen();
             if (input.action === 'close_after_first') break;
             if (input.action === 'cancel_after_first') parent.cancel();
           }
@@ -413,6 +532,7 @@ describe('conformance: stream_completion', () => {
         }
       })();
       if (input.after === 'block') await afterStarted;
+      if (input.action === 'timeout_after_first') await firstChunk;
       if (input.action === 'cancel_during_after') parent.cancel();
       if (timed) await vi.advanceTimersByTimeAsync(100);
       await consume;

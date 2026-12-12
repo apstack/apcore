@@ -1,9 +1,12 @@
+#[path = "governed_client.rs"]
+mod governed_client;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use apcore::{
-    APCore, CancelToken, Context, ElicitationHandler, ElicitationResult, ErrorCode, Module,
+    CancelToken, Context, ElicitationHandler, ElicitationResult, ErrorCode, Module,
     ModuleError, ProgressReporter,
 };
 use async_trait::async_trait;
@@ -68,7 +71,7 @@ async fn callbacks_are_derived_and_local_to_rust_contexts() {
     wire["runtime"] = json!({"progress_reporter":"untrusted"});
     let decoded: Context<Value> = serde_json::from_value(wire).unwrap();
 
-    let client = APCore::new();
+    let client = governed_client::governed_client();
     client
         .register("test.interaction", Box::new(InteractionModule))
         .unwrap();

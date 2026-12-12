@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::errors::{ErrorCode, ModuleError};
-use crate::events::emitter::ApCoreEvent;
 use crate::executor::{redact_sensitive_with, validate_against_schema};
+use crate::observer::ObservationEvent;
 use crate::pipeline::{BuiltinGate, ExecutionStrategy, PipelineContext, Step, StepResult};
 use crate::policy::{ExecutionPolicy, PolicyDecision, PolicyEffect, PolicyEvaluationRequest};
 
@@ -74,34 +74,10 @@ step_meta!(
     replaceable = true,
     pure = true
 );
-/// Resolve a module from the registry by ID and reject disabled modules.
-///
-/// Unlike the other unit-struct steps, this step carries a per-instance
-/// `Arc<ToggleState>` (issue #71). The strategy factory injects the owning
-/// `APCore` instance's toggle store so that toggling a module on one instance
-/// does not affect another instance in the same process. When no instance
-/// handle is available (e.g. `build_standard_strategy()` called directly, or a
-/// custom strategy built without an `APCore`), it falls back to the
-/// process-global toggle store via [`Default`].
-pub struct BuiltinModuleLookup {
-    toggle_state: std::sync::Arc<crate::sys_modules::ToggleState>,
-}
+/// Resolve an enabled Registry registration by ID.
+#[derive(Default)]
+pub struct BuiltinModuleLookup;
 
-impl BuiltinModuleLookup {
-    /// Build a lookup step bound to a specific toggle store (read path).
-    #[must_use]
-    pub fn new(toggle_state: std::sync::Arc<crate::sys_modules::ToggleState>) -> Self {
-        Self { toggle_state }
-    }
-}
-
-impl Default for BuiltinModuleLookup {
-    /// Fall back to the process-global toggle store, preserving back-compat for
-    /// callers that construct the standard strategy without an `APCore`.
-    fn default() -> Self {
-        Self::new(crate::sys_modules::global_toggle_state_arc())
-    }
-}
 step_meta!(
     BuiltinACLCheck,
     "acl_check",
@@ -223,7 +199,7 @@ impl Step for BuiltinContextCreation {
         // because this step manufactured a principal and `child()` then cloned
         // it down to the module.
         if ctx.context.caller_id.is_none() {
-            ctx.context.caller_id = Some(crate::acl::EXTERNAL_CALLER.to_string());
+            ctx.context.caller_id = Some(crate::acl_provider::EXTERNAL_CALLER.to_string());
         }
 
         // Spec: BuiltinContextCreation MUST set context.global_deadline if
@@ -324,8 +300,8 @@ impl Step for BuiltinCallChainGuard {
 
 #[async_trait]
 impl Step for BuiltinModuleLookup {
-    fn builtin_module_is_enabled(&self, module_id: &str) -> Option<bool> {
-        Some(!self.toggle_state.is_disabled(module_id))
+    fn builtin_module_lookup_applies(&self, _module_id: &str) -> Option<bool> {
+        Some(true)
     }
 
     fn name(&self) -> &'static str {
@@ -360,22 +336,10 @@ impl Step for BuiltinModuleLookup {
             ctx.version_hint.as_deref(),
             ctx.context.cancel_token.as_ref(),
         )?;
-        // Check if the module is disabled before proceeding. Two sources:
-        //   1. The registry descriptor's `enabled` flag (direct registry-level
-        //      disable).
-        //   2. The per-instance ToggleState owned by the `APCore` that built
-        //      this strategy (issue #71). It is the authoritative store written
-        //      by that instance's `ToggleFeatureModule` and survives registry
-        //      reloads (sync finding A-D-12). The pipeline MUST consult it
-        //      because the toggle no longer mutates the descriptor flag, and it
-        //      MUST read the instance store (not the process-global) so toggles
-        //      stay isolated per `APCore`. Mirrors apcore-python
-        //      BuiltinModuleLookup (builtin_steps.py:252).
-        if !lease.enabled || self.toggle_state.is_disabled(&ctx.module_id) {
+        if !lease.enabled {
             return Err(ModuleError::module_disabled(&ctx.module_id));
         }
         ctx.module = Some(module.clone());
-        ctx.record_scope_lookup(&module);
         ctx.module_lease = Some(lease);
 
         // PROTOCOL_SPEC §6.1.8 rule 1: compute the governance projection of the
@@ -389,7 +353,7 @@ impl Step for BuiltinModuleLookup {
         // is safe logging regardless of whether the module declares an input
         // schema. The projection carries the key set and each key's JSON
         // type and has no field that can hold a value.
-        ctx.governance_projection = Some(crate::acl::GovernanceProjection::from_arguments(
+        ctx.governance_projection = Some(crate::acl_provider::GovernanceProjection::from_arguments(
             &ctx.inputs,
         ));
 
@@ -423,7 +387,7 @@ impl Step for BuiltinACLCheck {
     }
 
     async fn execute(&self, ctx: &mut PipelineContext) -> Result<StepResult, ModuleError> {
-        ctx.require_scope_binding(false)?;
+        ctx.require_legacy_unscoped()?;
         let provider = ctx.acl_provider.clone();
         if provider.is_some() {
             let caller_id = ctx.context.caller_id.clone();
@@ -469,43 +433,36 @@ impl Step for BuiltinACLCheck {
                 // probe never emits a spurious denial event; fires only on deny
                 // (allows are high-volume and already covered by tracing spans).
                 if !ctx.dry_run {
-                    if let Some(emitter) = ctx.event_emitter.clone() {
-                        let mut data = serde_json::json!({
-                            "module_id": ctx.module_id,
-                            "caller_id": caller_id,
-                            "reason": "ACL denied",
-                            "trace_id": ctx.context.trace_id,
-                        });
-                        if let Some(identity) = &ctx.context.identity {
-                            identity.enrich_principal_audit(&mut data);
-                        }
-                        let event = ApCoreEvent::with_module(
-                            "apcore.acl.denied",
-                            data,
-                            ctx.module_id.clone(),
-                            "warn",
-                        );
-                        emitter.emit(&event).await;
+                    let mut data = serde_json::json!({
+                        "module_id": ctx.module_id,
+                        "caller_id": caller_id,
+                        "reason": "ACL denied",
+                        "trace_id": ctx.context.trace_id,
+                    });
+                    if let Some(identity) = &ctx.context.identity {
+                        identity.enrich_principal_audit(&mut data);
                     }
+                    let event = ObservationEvent::new(
+                        "acl.denied",
+                        Some(ctx.module_id.clone()),
+                        data,
+                    )
+                    .with_severity("warn");
+                    ctx.observers.notify(&event);
                 }
                 return Err(ModuleError::acl_denied(
                     caller_id.as_deref(),
                     &ctx.module_id,
                 ));
             }
-            ctx.record_scope_grant();
         }
-        ctx.require_scope_grant()?;
+        ctx.require_legacy_unscoped()?;
         Ok(StepResult::continue_step())
     }
 }
 
 impl BuiltinApprovalGate {
-    /// Emit an `approval_decision` audit/observability event for a resolved
-    /// approval. Mirrors apcore-python (`_emit_audit`) and apcore-typescript:
-    /// emits a structured `tracing` log and attaches an `approval_decision`
-    /// event carrying `{module_id, status, approved_by, reason, approval_id}`
-    /// to the active span of this invocation or its enclosing call.
+    /// Report a resolved approval in the structured log.
     fn emit_approval_decision(
         ctx: &PipelineContext,
         result: &crate::approval::ApprovalResult,
@@ -524,32 +481,14 @@ impl BuiltinApprovalGate {
             "approval_decision"
         );
 
-        crate::observability::tracing_middleware::add_context_span_event(
-            &ctx.context,
-            "approval_decision",
-            serde_json::json!({
-                "module_id": ctx.module_id,
-                "status": result.status,
-                "approved_by": approved_by,
-                "reason": reason,
-                "approval_id": approval_id,
-            }),
-        );
     }
 
-    /// Publish `apcore.approval.decision` on the event bus (apcore#77) when an
-    /// event emitter is configured. Emitted for every adjudication (handler
-    /// decisions AND strict fail-closed rejections). Severity mirrors the
-    /// outcome: `approved`/`pending` are `info`; `rejected`/`timeout`
-    /// (governance interventions) are `warn`. Emitted ALONGSIDE the log/span.
-    async fn emit_approval_decision_event(
+    /// Observe decisions from the handler and strict fail-closed rejections.
+    fn emit_approval_decision_event(
         ctx: &PipelineContext,
         result: &crate::approval::ApprovalResult,
         audit_id: Option<&str>,
     ) {
-        let Some(emitter) = ctx.event_emitter.clone() else {
-            return;
-        };
         let severity = if matches!(result.status.as_str(), "approved" | "pending") {
             "info"
         } else {
@@ -566,18 +505,17 @@ impl BuiltinApprovalGate {
         if let Some(identity) = &ctx.context.identity {
             identity.enrich_principal_audit(&mut data);
         }
-        let event = ApCoreEvent::with_module(
-            "apcore.approval.decision",
+        let event = ObservationEvent::new(
+            "approval.decision",
+            Some(ctx.module_id.clone()),
             data,
-            ctx.module_id.clone(),
-            severity,
-        );
-        emitter.emit(&event).await;
+        )
+        .with_severity(severity);
+        ctx.observers.notify(&event);
     }
 
-    /// Audit a policy-driven override: structured log + active-span event.
-    /// Publishes to the bus separately via [`Self::emit_policy_override_event`].
-    fn emit_policy_override(ctx: &PipelineContext, decision: &PolicyDecision) {
+    /// Report a policy-driven override in the structured log.
+    fn emit_policy_override(decision: &PolicyDecision) {
         let pattern = decision.rule.as_ref().map_or("", |r| r.pattern());
         let reason = decision
             .rule
@@ -595,35 +533,20 @@ impl BuiltinApprovalGate {
             "policy_override"
         );
 
-        crate::observability::tracing_middleware::add_context_span_event(
-            &ctx.context,
-            "policy_override",
-            serde_json::json!({
-                "module_id": decision.module_id,
-                "pattern": pattern,
-                "requires_approval": decision.requires_approval,
-                "destructive": decision.destructive,
-                "needs_approval": decision.needs_approval,
-                "reason": reason,
-            }),
-        );
     }
 
-    /// Publish `apcore.policy.override` on the event bus (apcore#77) when an
-    /// event emitter is configured. Emitted whenever a policy rule/gate changed
+    /// Observe changes from policy rules and gates. Emitted when a rule changed
     /// a base governance value (`PolicyDecision::overridden`).
-    async fn emit_policy_override_event(ctx: &PipelineContext, decision: &PolicyDecision) {
-        let Some(emitter) = ctx.event_emitter.clone() else {
-            return;
-        };
+    fn emit_policy_override_event(ctx: &PipelineContext, decision: &PolicyDecision) {
         let pattern = decision.rule.as_ref().map_or("", |r| r.pattern());
         let reason = decision
             .rule
             .as_ref()
             .and_then(|r| r.reason())
             .unwrap_or_default();
-        let event = ApCoreEvent::with_module(
-            "apcore.policy.override",
+        let event = ObservationEvent::new(
+            "policy.override",
+            Some(decision.module_id.clone()),
             serde_json::json!({
                 "module_id": decision.module_id,
                 "pattern": pattern,
@@ -633,10 +556,9 @@ impl BuiltinApprovalGate {
                 "reason": reason,
                 "trace_id": ctx.context.trace_id,
             }),
-            decision.module_id.clone(),
-            "info",
-        );
-        emitter.emit(&event).await;
+        )
+        .with_severity("info");
+        ctx.observers.notify(&event);
     }
 
     /// Log a fail-loud governance warning once per dedup `key`
@@ -706,7 +628,7 @@ impl BuiltinApprovalGate {
     async fn reject_unavailable_handler(ctx: &PipelineContext, reason: &str) -> ModuleError {
         let decision = crate::approval::ApprovalResult::rejected(reason);
         Self::emit_approval_decision(ctx, &decision, None);
-        Self::emit_approval_decision_event(ctx, &decision, None).await;
+        Self::emit_approval_decision_event(ctx, &decision, None);
         Self::approval_error(&ctx.module_id, &decision)
     }
 
@@ -769,7 +691,7 @@ impl BuiltinApprovalGate {
         }
         let audit_id = approval_result.observable_id(approval_token.as_deref());
         Self::emit_approval_decision(ctx, &approval_result, audit_id);
-        Self::emit_approval_decision_event(ctx, &approval_result, audit_id).await;
+        Self::emit_approval_decision_event(ctx, &approval_result, audit_id);
         if approval_result.status != "approved" {
             return Err(Self::approval_error(&ctx.module_id, &approval_result));
         }
@@ -791,7 +713,7 @@ impl Step for BuiltinApprovalGate {
 
     #[allow(clippy::too_many_lines)] // approval gate logic is inherently multi-step; splitting would obscure the protocol flow
     async fn execute(&self, ctx: &mut PipelineContext) -> Result<StepResult, ModuleError> {
-        ctx.require_scope_grant()?;
+        ctx.require_legacy_unscoped()?;
         ctx.validate_approval_credential()?;
 
         let registry = ctx
@@ -882,8 +804,8 @@ impl Step for BuiltinApprovalGate {
 
         // Audit a policy-driven override: log, span, and bus event (apcore#77).
         if decision.overridden {
-            Self::emit_policy_override(ctx, &decision);
-            Self::emit_policy_override_event(ctx, &decision).await;
+            Self::emit_policy_override(&decision);
+            Self::emit_policy_override_event(ctx, &decision);
         }
 
         let mut annotations = module_annotations.unwrap_or_default();
@@ -994,7 +916,7 @@ impl Step for BuiltinPostValidationPolicy {
     }
 
     async fn execute(&self, ctx: &mut PipelineContext) -> Result<StepResult, ModuleError> {
-        ctx.require_scope_grant()?;
+        ctx.require_legacy_unscoped()?;
         let evaluator = ctx
             .policy_evaluator
             .clone()
@@ -1020,7 +942,7 @@ impl Step for BuiltinPostValidationPolicy {
         };
         let verdict = crate::policy::evaluate(evaluator.as_ref(), &request, &ctx.context).await?;
         if !ctx.dry_run {
-            Self::emit_decision(ctx, &request, &verdict).await;
+            Self::emit_decision(ctx, &request, &verdict);
         }
         if verdict.decision == PolicyEffect::Deny {
             return Err(ModuleError::new(
@@ -1081,14 +1003,11 @@ impl BuiltinPostValidationPolicy {
         Ok(())
     }
 
-    async fn emit_decision(
+    fn emit_decision(
         ctx: &PipelineContext,
         request: &PolicyEvaluationRequest,
         verdict: &crate::policy::PolicyVerdict,
     ) {
-        let Some(emitter) = ctx.event_emitter.as_ref() else {
-            return;
-        };
         let rule_id = verdict.rule_id.as_deref().filter(|id| {
             let Some((first, tail)) = id.as_bytes().split_first() else {
                 return false;
@@ -1107,17 +1026,17 @@ impl BuiltinPostValidationPolicy {
         if let Some(identity) = &request.identity {
             identity.enrich_principal_audit(&mut data);
         }
-        let event = ApCoreEvent::with_module(
-            "apcore.policy.decision",
+        let event = ObservationEvent::new(
+            "policy.decision",
+            Some(ctx.module_id.clone()),
             data,
-            ctx.module_id.clone(),
-            if verdict.decision == PolicyEffect::Deny {
-                "warn"
-            } else {
-                "info"
-            },
-        );
-        emitter.emit(&event).await;
+        )
+        .with_severity(if verdict.decision == PolicyEffect::Deny {
+            "warn"
+        } else {
+            "info"
+        });
+        ctx.observers.notify(&event);
     }
 }
 
@@ -1248,7 +1167,7 @@ impl Step for BuiltinExecute {
     }
 
     async fn execute(&self, ctx: &mut PipelineContext) -> Result<StepResult, ModuleError> {
-        ctx.require_scope_grant()?;
+        ctx.require_legacy_unscoped()?;
         ctx.reject_unconsumed_scoped_approval()?;
         ctx.bind_policy_inputs()?;
         let module = ctx
@@ -1525,31 +1444,15 @@ impl Step for BuiltinReturnResult {
 // ---------------------------------------------------------------------------
 
 /// Build the standard 11-step execution strategy.
-///
-/// The `module_lookup` step defaults to the process-global toggle store. To
-/// bind a per-`APCore` toggle store (issue #71) use
-/// [`build_standard_strategy_with_toggle`].
 #[must_use]
 pub fn build_standard_strategy() -> ExecutionStrategy {
-    build_standard_strategy_with_toggle(crate::sys_modules::global_toggle_state_arc())
-}
-
-/// Build the standard 11-step execution strategy bound to a specific toggle
-/// store for the `module_lookup` read path (issue #71).
-///
-/// `APCore::with_options` passes its own `Arc<ToggleState>` here so the
-/// pipeline observes per-instance toggles rather than the process-global store.
-#[must_use]
-pub fn build_standard_strategy_with_toggle(
-    toggle_state: std::sync::Arc<crate::sys_modules::ToggleState>,
-) -> ExecutionStrategy {
     // INVARIANT: all step names are unique literals, so `new()` cannot fail.
     ExecutionStrategy::new(
         "standard",
         vec![
             Box::new(BuiltinContextCreation),
             Box::new(BuiltinCallChainGuard),
-            Box::new(BuiltinModuleLookup::new(toggle_state)),
+            Box::new(BuiltinModuleLookup),
             Box::new(BuiltinACLCheck),
             Box::new(BuiltinApprovalGate),
             Box::new(BuiltinMiddlewareBefore),
@@ -1669,7 +1572,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_executor_timeout_tracks_cleanup_and_manager_cancel_drains() {
+    async fn test_executor_timeout_and_owned_cancellation_drain_execution() {
         use std::sync::atomic::{AtomicBool, Ordering};
         for timeout in [false, true] {
             let started = Arc::new(tokio::sync::Notify::new());
@@ -1686,12 +1589,9 @@ mod tests {
                     }),
                 )
                 .unwrap();
-            let mut config = crate::config::Config::default();
-            config.set(
-                "executor.default_timeout",
-                serde_json::json!(if timeout { 20 } else { 60_000 }),
-            );
-            let executor = Arc::new(crate::executor::Executor::new(registry, Arc::new(config)));
+            let mut config = crate::executor::ExecutorSettings::default();
+            config.default_timeout = if timeout { 20 } else { 60_000 };
+            let executor = Arc::new(crate::executor::Executor::with_settings(registry, config));
             if timeout {
                 let token = crate::cancel::CancelToken::new();
                 let mut context = Context::anonymous();
@@ -1714,13 +1614,19 @@ mod tests {
                 finish.notify_one();
                 token.drain().await;
             } else {
-                let manager = crate::async_task::AsyncTaskManager::new(executor, 1, 100);
-                let task_id = manager
-                    .submit("pending", serde_json::json!({}), None)
-                    .await
-                    .unwrap();
+                let token = crate::cancel::CancelToken::new();
+                let mut context = Context::anonymous();
+                context.cancel_token = Some(token.clone());
+                let invocation = tokio::spawn(async move {
+                    executor
+                        .call("pending", serde_json::json!({}), Some(&context), None)
+                        .await
+                });
                 started.notified().await;
-                assert!(manager.cancel(&task_id).await.unwrap());
+                token.cancel();
+                invocation.abort();
+                assert!(invocation.await.unwrap_err().is_cancelled());
+                token.abort_owned_executions().await;
             }
             assert!(
                 cleaned.load(Ordering::Acquire),
@@ -1744,9 +1650,9 @@ mod tests {
                 }),
             )
             .unwrap();
-        let mut config = crate::config::Config::default();
-        config.set("executor.default_timeout", serde_json::json!(20));
-        let executor = crate::executor::Executor::new(registry.clone(), Arc::new(config));
+        let mut config = crate::executor::ExecutorSettings::default();
+        config.default_timeout = 20;
+        let executor = crate::executor::Executor::with_settings(registry.clone(), config);
         let invocation = tokio::spawn(async move {
             executor
                 .call("pending", serde_json::json!({}), None, None)

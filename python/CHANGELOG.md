@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- Remove dependency extras from the Core distribution. Applications can select host layers through `apcore-kit`. Source-checkout development dependencies are in the `dev` dependency group.
+- Move Python host assembly from `apcore.full` to `apcore_kit.app.create_app`. Use Kit's `Config` and `create_discovery_registry` for filesystem discovery.
+- Move the background task manager, task store APIs, and `TaskStoreError` to `apcore_kit.runtime`. Core still reserves the `TASK_STORE_UNAVAILABLE` wire code.
+- Move `RetryConfig` and `RetryMiddleware` from Core's middleware package to `apcore_kit.runtime`.
+- Move the circuit breaker middleware and its error classes to `apcore_kit.runtime`. Core still reserves the circuit breaker wire error codes.
+- Remove `apcore.events` and the emitter setters on `Registry` and `Executor`. Use Core observers or connect the Kit runtime with `attach_event_emitter`.
+- Move `ErrorHistoryMiddleware` to `apcore.perception` and use the bounded in-memory `ErrorHistory` there.
+- Remove `apcore.observability` and the Registry metrics constructor argument. Use `apcore.perception` for in-memory perception and `apcore_kit.ops` for metrics, Prometheus, and usage exports. W3C trace propagation remains available through `TraceContext`.
+
 ## [0.34.1] - 2026-12-02
 
 ### Fixed

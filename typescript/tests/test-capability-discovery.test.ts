@@ -1,18 +1,18 @@
+import { AllowAllAuthorizer } from '../src/authorizer.js';
+import { InMemoryAuditSink } from '../src/audit.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  ACL, APCore, Context, ExecutionPolicy, Executor, Registry, createAnnotations, createIdentity,
-  type ACLRule, type CapabilitySearchOptions,
+  APCore, Context, ExecutionPolicy, Executor, Registry, createAnnotations, createIdentity,
+  type CapabilitySearchOptions,
 } from '../src/index.js';
-import { Config, ExtensionManager, registerSysModules } from '../src/full.js';
-import { ToggleState } from '../src/sys-modules/toggle.js';
+import { testAccessProvider } from './access-provider.js';
 import { findFixturesRoot } from './spec-repo.js';
 
 interface DiscoveryCase {
   id: string;
   input: {
-    rules: Array<Omit<ACLRule, 'description'>>;
     roles?: string[];
     caller_id?: string;
     policy_evaluator?: boolean;
@@ -63,11 +63,30 @@ function requester(roles: string[] = [], id = 'reader', attrs = {}): Context {
 }
 
 describe('capability_discovery.json', () => {
-  it.each(fixture.test_cases)('$id', async ({ input, expected }) => {
+  it.each(fixture.test_cases)('$id', async ({ id, input, expected }) => {
     const { registry, execute } = await fixtureRegistry();
     const audit = vi.fn();
     const evaluate = vi.fn(async () => ({ decision: 'allow' as const }));
-    const acl = new ACL(input.rules.map(rule => ({ description: '', ...rule })), 'deny', audit);
+    const echoVisible = ![
+      'unauthorized_role_omits_both_levels', 'possible_deny_prevents_disclosure',
+      'argument_only_grant_has_no_authorized_fallback', 'module_requires_approval',
+    ].includes(id);
+    const reviewVisible = ['module_requires_approval', 'hide_definite_approval_from_summaries',
+      'lexical_tag_filter_only_changes_summary'].includes(id);
+    const acl = {
+      checkAccess: audit,
+      evaluateVisibility(caller: string | null, target: string, frame?: Context | null) {
+        const visible = target === 'demo.echo' ? echoVisible
+          && (id !== 'prospective_nested_context_depth' ||
+            (caller === 'worker.reader' && frame?.callChain.length === 2))
+          && (id !== 'authenticated_role_grant' || frame?.identity?.roles.includes('reader') === true)
+          : target === 'demo.review' ? reviewVisible : target === 'demo.hidden';
+        return {
+          visible, approvalRequired: false,
+          approvalConditional: id === 'possible_approval_does_not_prevent_proven_visibility',
+        };
+      },
+    };
     const executor = new Executor({
       registry, acl, policyEvaluator: input.policy_evaluator ? { evaluate } : undefined,
     });
@@ -132,14 +151,23 @@ describe('capability discovery lifecycle and identity', () => {
     'withholds discovery when configured %s does not apply to the target', async step => {
       const { registry, execute } = await fixtureRegistry();
       const context = requester().child('agent.reader');
-      const acl = new ACL([{
-        callers: ['agent.reader'], targets: ['demo.echo'], effect: 'allow', description: '',
-        conditions: { max_call_depth: 2 },
-      }]);
-      const executorFor = (pattern: string): Executor => new Executor({
-        registry, acl,
-        config: new Config({ pipeline: { configure: { [step]: { match_modules: [pattern] } } } }),
-      });
+      const visible = (caller: string | null, target: string, frame?: Context | null) =>
+        caller === 'agent.reader' && target === 'demo.echo' && frame?.callChain.length === 2;
+      const acl = {
+        checkAccess: (caller: string | null, target: string, frame?: Context | null) =>
+          testAccessProvider(visible(caller, target, frame) ? 'allow' : 'deny').checkAccess(caller, target, frame),
+        evaluateVisibility: (caller: string | null, target: string, frame?: Context | null) => ({
+          visible: visible(caller, target, frame),
+          approvalRequired: false,
+          approvalConditional: false,
+        }),
+      };
+      const executorFor = (pattern: string): Executor => {
+        const executor = new Executor({ registry, acl });
+        const configuredStep = executor.currentStrategy.steps.find((entry) => entry.name === step)!;
+        Object.assign(configuredStep, { matchModules: [pattern] });
+        return executor;
+      };
       const skipped = executorFor('other.*');
 
       await expect(skipped.call('demo.echo', { message: 'test' }, context)).rejects.toThrow();
@@ -155,7 +183,7 @@ describe('capability discovery lifecycle and identity', () => {
 
   it('scopes a continuation to principal, attrs, roles, parent frame, executor and filters', async () => {
     const { registry } = await fixtureRegistry();
-    const client = new APCore({ registry });
+    const client = new APCore({ registry, authorizer: new AllowAllAuthorizer() });
     const context = requester(['reader'], 'user', { team: 'east' });
     const page = client.listCallable(context, { query: ' message ', limit: 1 });
     expect(page.items.map(item => item.moduleId)).toEqual(['demo.echo']);
@@ -172,7 +200,7 @@ describe('capability discovery lifecycle and identity', () => {
       expect(() => client.listCallable(invalid, options)).toThrow(/cursor/i);
     }
     expect(() => client.listCallable(context, { ...options, prefix: 'demo.' })).toThrow(/cursor/i);
-    expect(() => new APCore({ registry }).listCallable(context, options)).toThrow(/cursor/i);
+    expect(() => new APCore({ registry, authorizer: new AllowAllAuthorizer() }).listCallable(context, options)).toThrow(/cursor/i);
   });
 
   it('rejects a continuation at its expiry boundary', async () => {
@@ -227,31 +255,11 @@ describe('capability discovery lifecycle and identity', () => {
     expect(() => executor.listCallable()).toThrow(/search must return a list of module IDs/i);
   });
 
-  it.each([
-    ['a proven branch of OR', { $or: [{ roles: ['reader'] }, { arguments: { has_key: ['message'] } }] }, true],
-    ['all false branches of OR', { $or: [{ roles: ['owner'] }, { roles: ['writer'] }] }, false],
-    ['an unknown branch of OR', { $or: [{ roles: ['owner'] }, { arguments: { has_key: ['message'] } }] }, false],
-    ['a false predicate under NOT', { $not: { roles: ['owner'] } }, true],
-    ['an unknown predicate under NOT', { $not: { arguments: { has_key: ['message'] } } }, false],
-  ] as const)('proves discovery outcomes for %s without call arguments', async (_label, conditions, visible) => {
-    const { registry, execute } = await fixtureRegistry();
-    const acl = new ACL([{
-      callers: ['@external'], targets: ['demo.echo'], effect: 'allow', description: '', conditions,
-    }]);
-    const executor = new Executor({ registry, acl });
-    expect(executor.listCallable(requester(['reader'])).items.map(item => item.moduleId))
-      .toEqual(visible ? ['demo.echo'] : []);
-    expect(execute).not.toHaveBeenCalled();
-  });
-
   it('filters revoked, inactive and unknown candidates on every request and returns detached definitions', async () => {
     const { registry } = await fixtureRegistry();
     const search = vi.fn(() => ['demo.hidden', 'demo.echo', 'demo.review', 'demo.unknown', 'demo.echo']);
-    const acl = new ACL([{ callers: ['@external'], targets: ['demo.*'], effect: 'allow', description: '' }]);
-    const executor = new Executor({ registry, acl });
-    const extensions = new ExtensionManager();
-    extensions.register('capability_search_provider', { search });
-    extensions.apply(registry, executor);
+    const acl = testAccessProvider('allow');
+    const executor = new Executor({ registry, acl, capabilitySearchProvider: { search } });
     const first = executor.listCallable(requester(), { limit: 1 });
     expect(first.items.map(item => item.moduleId)).toEqual(['demo.echo']);
     expect(search).toHaveBeenCalledTimes(1);
@@ -262,7 +270,7 @@ describe('capability discovery lifecycle and identity', () => {
     expect(current?.inputSchema).toEqual(inputSchema);
     delete current!.inputSchema['properties'];
     expect(executor.getCallableDefinition('demo.echo', requester())?.inputSchema).toEqual(inputSchema);
-    executor.toggleState.disable('demo.review');
+    registry.disable('demo.review');
     expect(executor.listCallable(requester(), { limit: 1, cursor: first.nextCursor! }).items).toEqual([]);
     expect(executor.getCallableDefinition('demo.review', requester())).toBeNull();
   });
@@ -275,53 +283,21 @@ describe('capability discovery lifecycle and identity', () => {
   ] as CapabilitySearchOptions[])('applies structured filters before ranking: %j', async (options) => {
     const { registry } = await fixtureRegistry();
     const search = vi.fn(() => ['demo.echo', 'demo.review']);
-    const executor = new Executor({ registry, toggleState: new ToggleState(), capabilitySearchProvider: { search } });
+    const executor = new Executor({ registry, capabilitySearchProvider: { search } });
     const expected = options.tags ? 'demo.review' : 'demo.echo';
     const page = executor.listCallable(requester(), { ...options, query: ' Semantic Query ' });
     expect(search).toHaveBeenCalledExactlyOnceWith('semantic query', [expected]);
     expect(page.items.map(({ moduleId }) => moduleId)).toEqual([expected]);
   });
 
-  it('does not invoke custom conditions or disclose a candidate after the provider revokes ACL access', async () => {
+  it('does not invoke the access check while filtering candidate visibility', async () => {
     const { registry } = await fixtureRegistry();
-    const evaluate = vi.fn(async () => false);
-    ACL.registerAsyncCondition('discovery-test-custom', { evaluate });
-    const broad = { callers: ['@external'], targets: ['demo.*'], effect: 'allow', description: '' };
-    const acl = new ACL([{
-      ...broad, targets: ['demo.review'], effect: 'deny', conditions: { 'discovery-test-custom': true },
-    }, broad]);
-    const search = vi.fn(() => {
-      acl.removeRule(broad.callers, broad.targets);
-      return ['demo.echo', 'demo.review'];
-    });
-    const executor = new Executor({ registry, acl, capabilitySearchProvider: { search } });
+    const checkAccess = vi.fn(testAccessProvider('allow').checkAccess);
+    const evaluateVisibility = vi.fn(testAccessProvider('deny').evaluateVisibility!);
+    const executor = new Executor({ registry, acl: { checkAccess, evaluateVisibility } });
     expect(executor.listCallable(requester()).items).toEqual([]);
-    expect(search).toHaveBeenCalledWith(undefined, ['demo.echo']);
-    expect(evaluate).not.toHaveBeenCalled();
+    expect(executor.getCallableDefinition('demo.echo', requester())).toBeNull();
+    expect(evaluateVisibility).toHaveBeenCalled();
+    expect(checkAccess).not.toHaveBeenCalled();
   });
-});
-
-it('authorizes a manifest query on its own ACL and uses only the originating caller for visibility', async () => {
-  const { registry } = await fixtureRegistry();
-  const acl = new ACL([
-    { callers: ['@external'], targets: ['system.manifest.search', 'demo.echo'], effect: 'allow', description: '' },
-    { callers: ['system.manifest.search'], targets: ['demo.review'], effect: 'allow', description: '' },
-  ]);
-  const executor = new Executor({ registry, acl });
-  const config = Config.fromDefaults();
-  config.set('sys_modules.enabled', true);
-  registerSysModules(registry, executor, config);
-  const canonical = JSON.parse(readFileSync(
-    join(findFixturesRoot(), '..', '..', 'schemas', 'sys-manifest-search.schema.json'), 'utf8',
-  )) as Record<string, unknown>;
-  expect(registry.getDefinition('system.manifest.search')?.outputSchema).toEqual({
-    type: canonical.type, additionalProperties: canonical.additionalProperties,
-    required: canonical.required, properties: canonical.properties,
-  });
-  const result = await executor.call('system.manifest.search', { prefix: 'demo.' }, requester());
-  expect(result).toMatchObject({ items: [{ module_id: 'demo.echo', access_hint: 'allowed' }], next_cursor: null });
-  await expect(executor.call('system.manifest.search', { cursor: null }, requester())).rejects.toMatchObject({
-    code: 'SCHEMA_VALIDATION_ERROR',
-  });
-  expect(registry.getDefinition('system.manifest.full')).not.toBeNull();
 });

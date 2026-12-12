@@ -483,122 +483,23 @@ describe('ApprovalGate stream()', () => {
 // Audit event tests
 // ---------------------------------------------------------------------------
 
-describe('ApprovalAuditEvents', () => {
-  it('emits audit span event on approved', async () => {
-    const registry = createTestRegistry();
-    const executor = new Executor({ registry, approvalHandler: new AutoApproveHandler() });
-    // Set up tracing spans on context to capture approval event
-    const ctx = Context.create().child('test.approval_required');
-    const spansStack = [{ events: [] as Record<string, unknown>[] }];
-    ctx.data['_apcore.mw.tracing.spans'] = spansStack;
-    await executor.call('test.approval_required', {}, ctx);
-    const approvalEvents = spansStack[0].events.filter(e => e['name'] === 'approval_decision');
-    expect(approvalEvents).toHaveLength(1);
-    expect(approvalEvents[0]['status']).toBe('approved');
-    expect(approvalEvents[0]['approved_by']).toBe('auto');
-  });
-
-  it('emits audit span event on denied', async () => {
-    const registry = createTestRegistry();
-    const executor = new Executor({ registry, approvalHandler: new AlwaysDenyHandler() });
-    const ctx = Context.create().child('test.approval_required');
-    const spansStack = [{ events: [] as Record<string, unknown>[] }];
-    ctx.data['_apcore.mw.tracing.spans'] = spansStack;
-    await expect(executor.call('test.approval_required', {}, ctx)).rejects.toThrow(ApprovalDeniedError);
-    const approvalEvents = spansStack[0].events.filter(e => e['name'] === 'approval_decision');
-    expect(approvalEvents).toHaveLength(1);
-    expect(approvalEvents[0]['status']).toBe('rejected');
-  });
-
-  it('emits audit span event on pending', async () => {
+describe('Approval decision events', () => {
+  it('reports a pending decision without disclosing the resumption credential', async () => {
     const registry = createTestRegistry();
     const handler = new CallbackApprovalHandler(async () =>
       createApprovalResult({ status: 'pending', approvalId: 'tok-123' }),
     );
+    const emit = vi.fn();
     const executor = new Executor({ registry, approvalHandler: handler });
-    const ctx = Context.create().child('test.approval_required');
-    const spansStack = [{ events: [] as Record<string, unknown>[] }];
-    ctx.data['_apcore.mw.tracing.spans'] = spansStack;
-    await expect(executor.call('test.approval_required', {}, ctx)).rejects.toThrow(ApprovalPendingError);
-    const approvalEvents = spansStack[0].events.filter(e => e['name'] === 'approval_decision');
-    expect(approvalEvents).toHaveLength(1);
-    expect(approvalEvents[0]['status']).toBe('pending');
-    expect(approvalEvents[0]['approval_id']).toBe('');
-  });
-
-  it('does not emit audit log when gate is skipped', async () => {
-    const registry = createTestRegistry();
-    const executor = new Executor({ registry, policy: new ExecutionPolicy([], { strict: false }) });
-    const infoSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      await executor.call('test.approval_required');
-      const approvalLogs = infoSpy.mock.calls.filter(
-        (args) => typeof args[0] === 'string' && args[0].includes('Approval decision'),
-      );
-      expect(approvalLogs).toHaveLength(0);
-    } finally {
-      infoSpy.mockRestore();
-    }
-  });
-
-  it('emits span event when tracing is active', async () => {
-    const registry = createTestRegistry();
-    const mockSpanEvents: Array<Record<string, unknown>> = [];
-    const mockSpan = { events: mockSpanEvents };
-
-    const handler = new CallbackApprovalHandler(async () =>
-      createApprovalResult({ status: 'approved', approvedBy: 'test-user', reason: 'looks good' }),
-    );
-    const executor = new Executor({ registry, approvalHandler: handler });
-    const infoSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-    try {
-      const ctx = Context.create();
-      ctx.data['_apcore.mw.tracing.spans'] = [mockSpan];
-      await executor.call('test.approval_required', {}, ctx);
-
-      expect(mockSpanEvents).toHaveLength(1);
-      const event = mockSpanEvents[0];
-      expect(event['name']).toBe('approval_decision');
-      expect(event['module_id']).toBe('test.approval_required');
-      expect(event['status']).toBe('approved');
-      expect(event['approved_by']).toBe('test-user');
-      expect(event['reason']).toBe('looks good');
-    } finally {
-      infoSpy.mockRestore();
-    }
-  });
-
-  it('emits span event on denied decision', async () => {
-    const registry = createTestRegistry();
-    const mockSpanEvents: Array<Record<string, unknown>> = [];
-    const mockSpan = { events: mockSpanEvents };
-
-    const executor = new Executor({ registry, approvalHandler: new AlwaysDenyHandler() });
-    const infoSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-    try {
-      const ctx = Context.create();
-      ctx.data['_apcore.mw.tracing.spans'] = [mockSpan];
-
-      await expect(executor.call('test.approval_required', {}, ctx)).rejects.toThrow(ApprovalDeniedError);
-
-      expect(mockSpanEvents).toHaveLength(1);
-      expect(mockSpanEvents[0]['status']).toBe('rejected');
-    } finally {
-      infoSpy.mockRestore();
-    }
-  });
-
-  it('works without tracing spans', async () => {
-    const registry = createTestRegistry();
-    const executor = new Executor({ registry, approvalHandler: new AutoApproveHandler() });
-    const infoSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      const result = await executor.call('test.approval_required');
-      expect(result['status']).toBe('executed');
-    } finally {
-      infoSpy.mockRestore();
-    }
+    executor.addObserver((event) => {
+      if (event.eventType === 'approval.decision') emit(event);
+    });
+    await expect(executor.call('test.approval_required')).rejects.toThrow(ApprovalPendingError);
+    expect(emit).toHaveBeenCalledOnce();
+    expect(emit).toHaveBeenCalledWith(expect.objectContaining({
+      eventType: 'approval.decision',
+      payload: expect.objectContaining({ status: 'pending', approval_id: null }),
+    }));
+    expect(JSON.stringify(emit.mock.calls)).not.toContain('tok-123');
   });
 });

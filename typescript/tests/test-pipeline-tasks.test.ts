@@ -43,7 +43,7 @@ function makeRegistry(): Registry {
 
 function makeDeps(registry: Registry): StandardStrategyDeps {
   return {
-    config: null,
+    settings: null,
     registry,
     acl: null,
     approvalHandler: null,

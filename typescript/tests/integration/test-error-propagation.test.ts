@@ -1,20 +1,46 @@
+import { testAccessProvider } from '../access-provider.js';
 import { describe, it, expect } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Executor } from '../../src/executor.js';
+import { AllowAllAuthorizer } from '../../src/authorizer.js';
+import { NoopAuditSink } from '../../src/audit.js';
 import { FunctionModule } from '../../src/decorator.js';
 import { Registry } from '../../src/registry/registry.js';
 import { Middleware } from '../../src/middleware/base.js';
 import { Context, createIdentity } from '../../src/context.js';
-import { InMemoryExporter, TracingMiddleware } from '../../src/observability/tracing.js';
-import { MetricsCollector, MetricsMiddleware } from '../../src/observability/metrics.js';
 import {
   ModuleNotFoundError,
+  ModuleError,
   SchemaValidationError,
   ACLDeniedError,
 } from '../../src/errors.js';
-import { ACL } from '../../src/acl.js';
+
 
 describe('Error Propagation', () => {
+  it('adds invocation context to governed module errors', async () => {
+    const registry = new Registry();
+    const moduleId = 'shop.orders';
+    await registry.register(moduleId, new FunctionModule({
+      execute: () => { throw new ModuleError('GENERAL_INVALID_INPUT', 'Out of stock'); },
+      moduleId,
+      inputSchema: Type.Object({}),
+      outputSchema: Type.Object({}),
+      description: 'Report an order error',
+    }));
+    const executor = new Executor({
+      registry,
+      governed: true,
+      authorizer: new AllowAllAuthorizer(),
+      auditSink: new NoopAuditSink(),
+    });
+    const context = Context.create();
+    await expect(executor.call(moduleId, {}, context)).rejects.toMatchObject({
+      code: 'GENERAL_INVALID_INPUT',
+      traceId: context.traceId,
+      details: { module_id: moduleId, call_chain: [moduleId] },
+    });
+  });
+
   it('ModuleNotFoundError for non-existent module', async () => {
     const registry = new Registry();
     const executor = new Executor({ registry });
@@ -74,7 +100,7 @@ describe('Error Propagation', () => {
     ).rejects.toThrow(SchemaValidationError);
   });
 
-  it('ACLDeniedError with tracing captures error span', async () => {
+  it('propagates ACLDeniedError before middleware', async () => {
     const registry = new Registry();
     registry.register('protected', new FunctionModule({
       execute: () => ({ data: 'secret' }),
@@ -84,23 +110,13 @@ describe('Error Propagation', () => {
       description: 'Protected module',
     }));
 
-    const acl = new ACL([
-      { callers: ['@external'], targets: ['protected'], effect: 'deny', description: 'block externals' },
-    ], 'allow');
+    const acl = testAccessProvider('deny');
 
-    const exporter = new InMemoryExporter();
     const executor = new Executor({
       registry,
-      middlewares: [new TracingMiddleware(exporter)],
       acl,
     });
 
-    // ACL check happens BEFORE middleware before(), so tracing won't capture it
-    // The span is created in before() but ACL check is at step 4 (after middleware before)
-    // Actually looking at executor.call: step 4 is ACL, step 6 is middleware before
-    // Wait - step 6 is middleware before, but step 4 (ACL) happens before middleware
-    // So tracing middleware won't have a span for ACL errors
-    // Let's just verify the error is thrown
     await expect(executor.call('protected')).rejects.toThrow(ACLDeniedError);
   });
 
@@ -173,60 +189,6 @@ describe('Error Propagation', () => {
     // First non-null return wins (MW2)
     expect(callOrder[0]).toBe('mw2');
     expect(result).toEqual({ recoveredBy: 'mw2' });
-  });
-
-  it('MetricsMiddleware records error metrics', async () => {
-    const registry = new Registry();
-    registry.register('error.mod', new FunctionModule({
-      execute: () => { throw new Error('Test error'); },
-      moduleId: 'error.mod',
-      inputSchema: Type.Object({}),
-      outputSchema: Type.Object({}),
-      description: 'Error module',
-    }));
-
-    const metrics = new MetricsCollector();
-    const executor = new Executor({ registry, middlewares: [new MetricsMiddleware(metrics)] });
-
-    await expect(executor.call('error.mod', {})).rejects.toThrow('Test error');
-
-    const snap = metrics.snapshot();
-    const counters = snap['counters'] as Record<string, number>;
-    expect(counters['apcore_module_calls_total|module_id=error.mod,status=error']).toBe(1);
-    // Pipeline wraps raw Error as ModuleExecuteError via propagateError
-    expect(counters['apcore_module_errors_total|error_code=MODULE_EXECUTE_ERROR,module_id=error.mod']).toBe(1);
-  });
-
-  it('full observability stack captures error metrics and tracing', async () => {
-    const registry = new Registry();
-    registry.register('obs.error', new FunctionModule({
-      execute: () => { throw new Error('Observable error'); },
-      moduleId: 'obs.error',
-      inputSchema: Type.Object({}),
-      outputSchema: Type.Object({}),
-      description: 'Observable error module',
-    }));
-
-    const metrics = new MetricsCollector();
-    const exporter = new InMemoryExporter();
-    const executor = new Executor({
-      registry,
-      middlewares: [new MetricsMiddleware(metrics), new TracingMiddleware(exporter)],
-    });
-
-    await expect(executor.call('obs.error', {})).rejects.toThrow('Observable error');
-
-    // Check metrics
-    const snap = metrics.snapshot();
-    const counters = snap['counters'] as Record<string, number>;
-    expect(counters['apcore_module_calls_total|module_id=obs.error,status=error']).toBe(1);
-
-    // Check tracing
-    const spans = exporter.getSpans();
-    expect(spans).toHaveLength(1);
-    expect(spans[0].status).toBe('error');
-    // Pipeline wraps raw Error as ModuleExecuteError
-    expect(spans[0].attributes['error_code']).toBe('MODULE_EXECUTE_ERROR');
   });
 
   it('SchemaValidationError includes field path, code, and message', async () => {

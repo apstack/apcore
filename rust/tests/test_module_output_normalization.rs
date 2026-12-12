@@ -1,7 +1,7 @@
 //! Cross-language coverage for the JSON representation of typed module results.
 
 use apcore::{
-    bindings::typed_handler, ChunkStream, Config, Context, ErrorCode, Executor, FunctionModule,
+    APCore, TypedModuleOptions, ChunkStream, ExecutorSettings, Context, ErrorCode, Executor, FunctionModule,
     Module, ModuleAnnotations, ModuleError, Registry, StreamingModule,
 };
 use async_trait::async_trait;
@@ -82,21 +82,15 @@ async fn typed_module_outputs() {
     for case in fixture["test_cases"].as_array().expect("test_cases array") {
         let output: Output = serde_json::from_value(case["input"].clone()).expect("typed fixture");
         let typed_output = output.clone();
-        let typed = typed_handler::<Input, Output>(move |_| Ok(typed_output.clone()));
-        let handler = typed.handler;
-        let wrapped = FunctionModule::with_description(
-            ModuleAnnotations::default(),
-            typed.input_schema.expect("typed input schema"),
-            typed.output_schema.expect("typed output schema"),
-            "Return a typed object",
-            None,
-            vec![],
-            "1.0.0",
-            Default::default(),
-            vec![],
-            move |inputs, context| handler(inputs, context),
-        );
-        let registry = Registry::new();
+        let mut client = APCore::in_memory();
+        client.typed_module::<Input, Output>(
+            "test.wrapped", "Return a typed object", TypedModuleOptions::default(),
+            move |_, _| {
+                let output = typed_output.clone();
+                Box::pin(async move { Ok(output) })
+            },
+        ).unwrap();
+        let registry = client.registry_arc();
         let native = |streaming| {
             Box::new(NativeModule {
                 output: output.clone(),
@@ -107,12 +101,9 @@ async fn typed_module_outputs() {
             .register_module("test.class", native(false))
             .unwrap();
         registry
-            .register_module("test.wrapped", Box::new(wrapped))
-            .unwrap();
-        registry
             .register_module("test.streaming", native(true))
             .unwrap();
-        let executor = Executor::new(registry, Config::from_defaults());
+        let executor = Executor::with_settings(registry, ExecutorSettings::default());
 
         for module_id in ["test.class", "test.wrapped", "test.streaming"] {
             let result = executor
@@ -154,7 +145,7 @@ async fn execute_rejects_a_non_map_result() {
     registry
         .register_module(module_id, Box::new(invalid))
         .unwrap();
-    let executor = Executor::new(registry, Config::from_defaults());
+    let executor = Executor::with_settings(registry, ExecutorSettings::default());
 
     let result = executor.call(module_id, json!({}), None, None).await;
     assert_eq!(result.unwrap_err().code, ErrorCode::ModuleExecuteError);

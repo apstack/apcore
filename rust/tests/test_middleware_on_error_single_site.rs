@@ -128,9 +128,9 @@ async fn on_error_fires_exactly_once_on_after_failure() {
         .register("test.ok", Box::new(OkModule), dummy_descriptor("test.ok"))
         .unwrap();
 
-    let executor = Executor::new(
+    let executor = Executor::with_settings(
         Arc::clone(&registry),
-        Arc::new(apcore::Config::from_defaults()),
+        apcore::executor::ExecutorSettings::default(),
     );
     executor
         .use_middleware(Box::new(AfterFailsCountingOnError {
@@ -233,9 +233,9 @@ async fn retry_signal_from_before_failure_retries_exactly_once() {
         .register("test.ok", Box::new(OkModule), dummy_descriptor("test.ok"))
         .unwrap();
 
-    let executor = Executor::new(
+    let executor = Executor::with_settings(
         Arc::clone(&registry),
-        Arc::new(apcore::Config::from_defaults()),
+        apcore::executor::ExecutorSettings::default(),
     );
     executor
         .use_middleware(Box::new(RetryOnceFromBefore {

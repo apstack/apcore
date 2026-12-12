@@ -1,3 +1,6 @@
+import { legacyExecutorSettings } from './fixtures/node-host.js';
+import { testAccessProvider } from './access-provider.js';
+import type { AclProvider } from '../src/acl-provider.js';
 /**
  * Executor.governanceState() — configured vs. actually wired.
  *
@@ -7,21 +10,23 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { ACL, APCore, ExecutionPolicy, Executor } from '../src/full.js';
-import { Config } from '../src/config.js';
+import { APCore, ExecutionPolicy, Executor } from './fixtures/node-host.js';
 import { ExecutionStrategy } from '../src/pipeline.js';
 import type { Step, StepResult, PipelineContext } from '../src/pipeline.js';
 
-const SYS_ON = { sys_modules: { enabled: true, events: { enabled: true } } };
-const READ_ONLY = { sys_modules: { enabled: true, events: { enabled: false } } };
-const SYS_OFF = { sys_modules: { enabled: false } };
+const HOST_READ = ['system.manifest.fixture'];
+const HOST_CONTROL = [...HOST_READ, 'system.control.fixture'];
 
-function client(cfg: Record<string, unknown>): APCore {
-  return new APCore({ config: new Config(cfg) });
+function client(moduleIds: readonly string[] = []): APCore {
+  const core = new APCore();
+  for (const id of moduleIds) {
+    registerControlModule(core, id, id.startsWith('system.control.'));
+  }
+  return core;
 }
 
-function denyAll(): ACL {
-  return new ACL([], 'deny');
+function denyAll(): AclProvider {
+  return testAccessProvider('deny');
 }
 
 function registerControlModule(c: APCore, id: string, requiresApproval: boolean): void {
@@ -36,7 +41,7 @@ function registerControlModule(c: APCore, id: string, requiresApproval: boolean)
 
 describe('governanceState — registration observations', () => {
   it('reports nothing when no system modules are registered', () => {
-    const state = client(SYS_OFF).executor.governanceState();
+    const state = client().executor.governanceState();
     expect(state.controlModulesRegistered).toBe(false);
     expect(state.readModulesRegistered).toBe(false);
     expect(state.unprotectedControlSurface).toBe(false);
@@ -46,14 +51,14 @@ describe('governanceState — registration observations', () => {
     // Six read-only modules and no ACL is an information-disclosure question,
     // not a control-plane one. The flag must not fire where there is no write
     // surface at all.
-    const state = client(READ_ONLY).executor.governanceState();
+    const state = client(HOST_READ).executor.governanceState();
     expect(state.readModulesRegistered).toBe(true);
     expect(state.controlModulesRegistered).toBe(false);
     expect(state.unprotectedControlSurface).toBe(false);
   });
 
   it('control modules with no gates is the condition the flag exists for', () => {
-    const c = client(SYS_ON);
+    const c = client(HOST_CONTROL);
     const strategy = new ExecutionStrategy('explicitly-gateless', []);
     const state = new Executor({ registry: c.registry, strategy }).governanceState();
     expect(state.builtinApprovalGateWired).toBe(false);
@@ -65,7 +70,7 @@ describe('governanceState — registration observations', () => {
 
 describe('governanceState — configured is not enforced', () => {
   it('acl attached to a standard strategy is wired', () => {
-    const ex = client(SYS_ON).executor;
+    const ex = client(HOST_CONTROL).executor;
     ex.setAcl(denyAll());
     const state = ex.governanceState();
     expect(state.aclConfigured).toBe(true);
@@ -74,8 +79,8 @@ describe('governanceState — configured is not enforced', () => {
   });
 
   it('acl attached to the internal strategy is NOT wired', () => {
-    const c = client(SYS_ON);
-    const ex = new Executor({ registry: c.registry, config: c.config, strategy: 'internal' });
+    const c = client(HOST_CONTROL);
+    const ex = new Executor({ registry: c.registry, settings: legacyExecutorSettings(c.config), strategy: 'internal' });
     ex.setAcl(denyAll());
     const state = ex.governanceState();
     expect(state.aclConfigured).toBe(true);
@@ -102,9 +107,9 @@ describe('governanceState — gate detection is by type, not by name', () => {
       }
     }
 
-    const c = client(SYS_ON);
+    const c = client(HOST_CONTROL);
     const strategy = new ExecutionStrategy('lookalike', [new LookalikeACLCheck()]);
-    const ex = new Executor({ registry: c.registry, config: c.config, strategy });
+    const ex = new Executor({ registry: c.registry, settings: legacyExecutorSettings(c.config), strategy });
     ex.setAcl(denyAll());
 
     const state = ex.governanceState();
@@ -120,13 +125,13 @@ describe('governanceState — the approval gate is per-module conditional', () =
   // approval, so a wired gate plus a handler gates nothing for an unannotated
   // control module.
 
-  it('the SDK control modules declare requiresApproval', () => {
-    const state = client(SYS_ON).executor.governanceState();
+  it('reads the approval annotation of host control modules', () => {
+    const state = client(HOST_CONTROL).executor.governanceState();
     expect(state.allControlModulesRequireApproval).toBe(true);
   });
 
   it('an unannotated control module leaves the surface unprotected', () => {
-    const c = client(SYS_ON);
+    const c = client(HOST_CONTROL);
     registerControlModule(c, 'system.control.custom_thing', false);
     const ex = c.executor;
     ex.setApprovalHandler({
@@ -147,7 +152,7 @@ describe('governanceState — the approval gate is per-module conditional', () =
   });
 
   it('strict policy does not gate an unannotated module either', () => {
-    const c = client(SYS_ON);
+    const c = client(HOST_CONTROL);
     registerControlModule(c, 'system.control.custom_thing', false);
     const ex = c.executor;
     ex.setPolicy(new ExecutionPolicy([], { strict: true }));
@@ -159,7 +164,7 @@ describe('governanceState — the approval gate is per-module conditional', () =
   });
 
   it('all annotated with a handler attached is gated', () => {
-    const c = client(SYS_ON);
+    const c = client(HOST_CONTROL);
     registerControlModule(c, 'system.control.custom_thing', true);
     const ex = c.executor;
     ex.setApprovalHandler({
@@ -179,12 +184,12 @@ describe('governanceState — the approval gate is per-module conditional', () =
 
 describe('governanceState — accessor contract', () => {
   it('is a pure read', () => {
-    const ex = client(SYS_ON).executor;
+    const ex = client(HOST_CONTROL).executor;
     expect(ex.governanceState()).toEqual(ex.governanceState());
   });
 
   it('is live, not cached', () => {
-    const ex = client(SYS_ON).executor;
+    const ex = client(HOST_CONTROL).executor;
     const before = ex.governanceState();
     ex.setAcl(denyAll());
     const after = ex.governanceState();
@@ -193,7 +198,7 @@ describe('governanceState — accessor contract', () => {
   });
 
   it('returns booleans only — no ACL, handler or policy leaks out', () => {
-    const state = client(SYS_ON).executor.governanceState();
+    const state = client(HOST_CONTROL).executor.governanceState();
     for (const [field, value] of Object.entries(state)) {
       expect(typeof value, `${field}`).toBe('boolean');
     }

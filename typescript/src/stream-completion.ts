@@ -77,11 +77,26 @@ export class StreamCompletionTracker {
   auditMetadata: StreamAuditMetadata | null = null;
   armDeadline?: (deadline: number | null) => void;
   watchPostCancellation?: (token: CancelToken | null) => void;
+  private governedOutputValidation: StreamStepOutcome | undefined;
+  private governedMiddlewareAfter: StreamStepOutcome | undefined;
 
   constructor(private readonly configuredSteps: readonly string[]) {}
 
   recordAuditMetadata(meta: StreamAuditMetadata): void {
     this.auditMetadata = { ...meta };
+  }
+
+  recordGovernedOutput(output: Chunk, valid: boolean | null): void {
+    this.output = output;
+    this.governedOutputValidation = valid === null
+      ? { status: 'skipped', reason: 'not_configured' }
+      : valid ? { status: 'passed' } : { status: 'failed', disposition: 'unhandled' };
+  }
+
+  recordGovernedObservers(failed: boolean): void {
+    this.governedMiddlewareAfter = failed
+      ? { status: 'failed', disposition: 'ignored' }
+      : { status: 'passed' };
   }
 
   result(reason: StreamCompletionReason, errorCode: string | null): StreamCompletion {
@@ -95,7 +110,8 @@ export class StreamCompletionTracker {
     );
     return {
       reason, errorCode, output: this.output,
-      outputValidation: step('output_validation'), middlewareAfter: step('middleware_after'),
+      outputValidation: this.governedOutputValidation ?? step('output_validation'),
+      middlewareAfter: this.governedMiddlewareAfter ?? step('middleware_after'),
       ...(this.auditMetadata ?? {}),
     };
   }
@@ -148,7 +164,9 @@ export function createStreamExecution(
   }
 
   function onCancelled(): void {
-    if (settled) return;
+    // A governed outcome already recorded by the producer is authoritative.
+    // Cancellation at this point can cut short observers only.
+    if (settled || (awaitCleanupOnClose && tracker.auditMetadata !== null)) return;
     interruption = new ExecutionCancelledError();
     if (awaitCleanupOnClose) {
       token.signal.removeEventListener('abort', onCancelled);
@@ -249,7 +267,18 @@ export function createStreamExecution(
           }
           if (interruption) throw interruption;
         }
-        const result = await awaitExecution(source.next(), token, moduleId, 0, false);
+        const pull = source.next();
+        let result: IteratorResult<Chunk>;
+        try {
+          result = await awaitExecution(pull, token, moduleId, 0, false);
+        } catch (error) {
+          if (!(awaitCleanupOnClose && tracker.auditMetadata !== null && error instanceof ExecutionCancelledError)) {
+            throw error;
+          }
+          // After audit, the producer applies cancellation to observer work.
+          // It still returns the settled business outcome.
+          result = await pull;
+        }
         if (closed) return end;
         if (!awaitCleanupOnClose && !settled && deadlineMs !== undefined && Date.now() >= deadlineMs) expireDeadline();
         if (interruption) throw interruption;

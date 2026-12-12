@@ -13,9 +13,9 @@ import {
   FileSubscriber,
   StdoutSubscriber,
   FilterSubscriber,
-} from '../src/events/subscribers.js';
-import { EventEmitter, createEvent } from '../src/events/emitter.js';
-import type { ApCoreEvent, EventSubscriber } from '../src/events/emitter.js';
+} from './legacy-events/subscribers.js';
+import { EventEmitter, createEvent } from './legacy-events/emitter.js';
+import type { ApCoreEvent, EventSubscriber } from './legacy-events/emitter.js';
 
 function makeEvent(overrides: Partial<ApCoreEvent> = {}): ApCoreEvent {
   return {

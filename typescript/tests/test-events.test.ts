@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { EventEmitter, createEvent } from '../src/events/index.js';
-import type { ApCoreEvent, EventSubscriber } from '../src/events/index.js';
+import { EventEmitter, createEvent } from './legacy-events/index.js';
+import type { ApCoreEvent, EventSubscriber } from './legacy-events/index.js';
 
 describe('createEvent', () => {
   it('creates an event with timestamp', () => {

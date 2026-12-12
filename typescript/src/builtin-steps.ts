@@ -8,19 +8,19 @@
 
 import type { TSchema } from '@sinclair/typebox';
 import { Kind } from '@sinclair/typebox';
-import type { AccessDecision, AclProvider } from './acl.js';
-import { buildGovernanceProjection } from './acl-handlers.js';
+import type { AccessDecision, AclProvider } from './acl-provider.js';
+import { buildGovernanceProjection } from './acl-provider.js';
 import { governanceUnion } from './schema/annotations.js';
-import { RedactionConfig, type ConfigLookup } from './observability/context-logger.js';
+import { RedactionConfig, type RedactionRules } from './utils/redaction-rules.js';
 import type { ApprovalHandler, ApprovalRequest, ApprovalResult } from './approval.js';
 import { createApprovalRequest, createApprovalResult, takeApprovalToken } from './approval.js';
-import { getDefault } from './config-defaults.js';
+import { ExecutorSettings, DEFAULT_GLOBAL_TIMEOUT_MS, DEFAULT_TIMEOUT_MS } from './executor-settings.js';
 import { CancelToken, awaitExecution } from './cancel.js';
 import { bindBudgetContext, commitBudgetCall, recordBudgetProducer, reserveBudgetCall } from './call-budget.js';
 import { Context } from './context.js';
 import { assertDeclarationInvocation, recordDeclarationDispatch } from './declaration-invocation.js';
-import { authorityKeyOf, delegationDepthOf, hasScopeCeiling, isTrustedIdentity, rootSubjectOf } from './identity.js';
-import { assertScopedInvocation, isStockScopeAcl, recordScopedGrant, recordScopedLookup } from './scoped-invocation.js';
+import { authorityKeyOf, delegationDepthOf, isTrustedIdentity, rootSubjectOf } from './identity.js';
+import { rejectLegacyScopedIdentity } from './scoped-invocation.js';
 import {
   ACLDeniedError,
   ApprovalDeniedError,
@@ -35,10 +35,8 @@ import {
   PolicyEvaluationError,
   SchemaValidationError,
 } from './errors.js';
-import { DEFAULT_TOGGLE_STATE, type ToggleState } from './sys-modules/toggle.js';
 import { redactSensitive, sensitivePolicyFields } from './executor.js';
-import { auditSpan } from './execution-lifetime.js';
-import { type EventEmitter, createEvent } from './events/emitter.js';
+import { type Observer, createObservationEvent } from './observer.js';
 import { applyDecisionToAnnotations, DEFAULT_EXECUTION_POLICY } from './policy.js';
 import type { ExecutionPolicy, PolicyDecision } from './policy.js';
 import {
@@ -55,7 +53,7 @@ import type { Registry } from './registry/registry.js';
 import { jsonSchemaToTypeBox } from './schema/loader-pure.js';
 import { declarationJsonObject, declarationOf, takeDeclarationInputs, validateDeclarationInputs } from './schema/standard.js';
 import { SchemaValidator } from './schema/validator.js';
-import { guardCallChain } from './utils/call-chain.js';
+import { DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_MODULE_REPEAT, guardCallChain } from './utils/call-chain.js';
 import { normalizeModuleObject } from './utils/module-output.js';
 
 // ---------------------------------------------------------------------------
@@ -99,16 +97,10 @@ export class BuiltinContextCreation implements Step {
   readonly pure = true;
   readonly provides = ['context'] as const;
 
-  private _globalTimeout: number;
+  private readonly _globalTimeout: number;
 
-  constructor(config: ConfigLookup | null) {
-    if (config !== null) {
-      this._globalTimeout =
-        (config.get('executor.global_timeout') as number) ??
-        (getDefault('executor.global_timeout') as number);
-    } else {
-      this._globalTimeout = getDefault('executor.global_timeout') as number;
-    }
+  constructor(settings: Pick<ExecutorSettings, 'globalTimeoutMs'> | null = null) {
+    this._globalTimeout = settings?.globalTimeoutMs ?? DEFAULT_GLOBAL_TIMEOUT_MS;
   }
 
   async execute(ctx: PipelineContext): Promise<StepResult> {
@@ -182,21 +174,12 @@ export class BuiltinCallChainGuard implements Step {
   readonly pure = true;
   readonly requires = ['context'] as const;
 
-  private _maxCallDepth: number;
-  private _maxModuleRepeat: number;
+  private readonly _maxCallDepth: number;
+  private readonly _maxModuleRepeat: number;
 
-  constructor(config: ConfigLookup | null) {
-    if (config !== null) {
-      this._maxCallDepth =
-        (config.get('executor.max_call_depth') as number) ??
-        (getDefault('executor.max_call_depth') as number);
-      this._maxModuleRepeat =
-        (config.get('executor.max_module_repeat') as number) ??
-        (getDefault('executor.max_module_repeat') as number);
-    } else {
-      this._maxCallDepth = getDefault('executor.max_call_depth') as number;
-      this._maxModuleRepeat = getDefault('executor.max_module_repeat') as number;
-    }
+  constructor(settings: Pick<ExecutorSettings, 'maxCallDepth' | 'maxModuleRepeat'> | null = null) {
+    this._maxCallDepth = settings?.maxCallDepth ?? DEFAULT_MAX_CALL_DEPTH;
+    this._maxModuleRepeat = settings?.maxModuleRepeat ?? DEFAULT_MAX_MODULE_REPEAT;
   }
 
   async execute(ctx: PipelineContext): Promise<StepResult> {
@@ -227,27 +210,19 @@ const moduleExecutionLeases = new WeakMap<PipelineContext, () => () => void>();
 
 export class BuiltinModuleLookup implements Step {
   readonly name = 'module_lookup';
-  readonly description = 'Resolve module from registry, enforce toggle state';
+  readonly description = 'Resolve an enabled module from the Registry';
   readonly removable = false;
   readonly replaceable = false;
   readonly pure = true;
   readonly provides = ['module', 'governanceProjection'] as const;
 
   private _registry: Registry;
-  private readonly _toggleState: ToggleState;
 
   constructor(
     registry: Registry,
-    toggleState?: ToggleState,
-    private readonly _redaction: RedactionConfig | null = null,
+    private readonly _redaction: RedactionRules | null = null,
   ) {
     this._registry = registry;
-    this._toggleState = toggleState ?? DEFAULT_TOGGLE_STATE;
-  }
-
-  /** @internal Shared by module lookup and the system toggle module. */
-  get toggleState(): ToggleState {
-    return this._toggleState;
   }
 
   /** @internal Discovery must use the same registry as module lookup. */
@@ -265,15 +240,12 @@ export class BuiltinModuleLookup implements Step {
     }
     assertDeclarationInvocation(ctx, mod);
 
-    // Inline toggle check — matches apcore-python builtin_steps.py:231 and
-    // apcore-rust builtin_steps.rs:219 (sync finding A-D-011).
-    if (this._toggleState.isDisabled(ctx.moduleId)) {
+    if (!this._registry.isEnabled(ctx.moduleId)) {
       throw new ModuleDisabledError(ctx.moduleId);
     }
 
     ctx.module = mod;
-    recordScopedLookup(ctx);
-    const moduleId = ctx.moduleId;
+      const moduleId = ctx.moduleId;
     moduleExecutionLeases.set(ctx, this._registry.bindExecution(moduleId, mod, ctx.context.cancelToken));
     // PROTOCOL_SPEC §7.4 (D-96): resolve the registry's DECLARED annotations
     // here and hand them to the gate, which has no registry of its own — the
@@ -340,11 +312,10 @@ export class BuiltinACLCheck implements Step {
   readonly [GOVERNANCE_GATE]: GovernanceGateMarker = { pureIsDefault: true };
 
   private _aclProvider: AclProvider | null;
-  private _eventEmitter: EventEmitter | null;
+  private _observer: Observer | null = null;
 
-  constructor(acl: AclProvider | null, eventEmitter: EventEmitter | null = null) {
+  constructor(acl: AclProvider | null) {
     this._aclProvider = acl;
-    this._eventEmitter = eventEmitter;
   }
 
   /** @internal Copy the gate, including any declared step configuration. */
@@ -357,9 +328,9 @@ export class BuiltinACLCheck implements Step {
     this._aclProvider = acl;
   }
 
-  /** Set the event emitter for ACL denials. */
-  setEventEmitter(emitter: EventEmitter | null): void {
-    this._eventEmitter = emitter;
+  /** @internal Bind this gate to the executor's Core observers. */
+  setObserver(observer: Observer): void {
+    this._observer = observer;
   }
 
   /**
@@ -375,17 +346,13 @@ export class BuiltinACLCheck implements Step {
   async execute(ctx: PipelineContext): Promise<StepResult> {
     const invocation = policyInvocationOf(ctx);
     if (invocation) assertPolicyBinding(ctx, invocation);
-    assertScopedInvocation(ctx, false);
-    if (hasScopeCeiling(ctx.context.identity) && !isStockScopeAcl(this._aclProvider)) {
-      throw new ACLDeniedError(ctx.context.callerId, ctx.moduleId);
-    }
+    rejectLegacyScopedIdentity(ctx.context, ctx.moduleId);
     if (this._aclProvider === null) {
       if (invocation) invocation.aclApprovalRequired = false;
       return { action: 'continue' };
     }
     const callerId = ctx.context.callerId;
     const decision = await this._decide(ctx, callerId);
-    recordScopedGrant(ctx, decision);
     // §6.9 rows 3–4 / §7.4: the ACL's approval requirement is carried to the
     // approval gate at Step 5, which fires on the union of it, the module's
     // annotation and `gateDestructive`. An implementation that reads only the
@@ -459,14 +426,14 @@ export class BuiltinACLCheck implements Step {
     ctx: Context,
     dryRun: boolean,
   ): void {
-    if (this._eventEmitter === null || dryRun) return;
-    this._eventEmitter.emit(
-      createEvent('apcore.acl.denied', moduleId, 'warn', {
+    if (this._observer === null || dryRun) return;
+    this._observer(
+      createObservationEvent('acl.denied', moduleId, {
         module_id: moduleId,
         caller_id: callerId,
         reason: 'ACL denied',
         trace_id: ctx.traceId,
-      }),
+      }, undefined, 'warn'),
     );
   }
 }
@@ -498,17 +465,15 @@ export class BuiltinApprovalGate implements Step {
 
   private _handler: ApprovalHandler | null;
   private _policy: ExecutionPolicy;
-  private _eventEmitter: EventEmitter | null;
+  private _observer: Observer | null = null;
   private readonly _warned = new Set<string>();
 
   constructor(
     handler: ApprovalHandler | null,
     policy: ExecutionPolicy | null = null,
-    eventEmitter: EventEmitter | null = null,
   ) {
     this._handler = handler;
     this._policy = policy ?? DEFAULT_EXECUTION_POLICY;
-    this._eventEmitter = eventEmitter;
   }
 
   /** @internal Keep step configuration and give the runtime its own warning state. */
@@ -530,9 +495,9 @@ export class BuiltinApprovalGate implements Step {
     this._policy = policy ?? DEFAULT_EXECUTION_POLICY;
   }
 
-  /** Set the event emitter for approval decisions and policy overrides. */
-  setEventEmitter(emitter: EventEmitter | null): void {
-    this._eventEmitter = emitter;
+  /** @internal Bind this gate to the executor's Core observers. */
+  setObserver(observer: Observer): void {
+    this._observer = observer;
   }
 
   /** The approval handler this gate consults (PROTOCOL_SPEC 6.6.5.5, D-129). */
@@ -743,26 +708,14 @@ export class BuiltinApprovalGate implements Step {
     console.warn(message);
   }
 
-  /** Audit a policy-driven override: span event + optional bus event (apcore#77). */
+  /** Audit a policy-driven override: optional bus event (apcore#77). */
   private _emitPolicyAudit(decision: PolicyDecision, ctx: Context): void {
     const rule = decision.rule;
     const pattern = rule ? rule.pattern : '';
     const reason = (rule ? rule.reason : null) ?? '';
-    const span = auditSpan(ctx);
-    if (span) {
-      span.events.push({
-        name: 'policy_override',
-        module_id: decision.moduleId,
-        pattern,
-        requires_approval: decision.requiresApproval,
-        destructive: decision.destructive,
-        needs_approval: decision.needsApproval,
-        reason,
-      });
-    }
-    if (this._eventEmitter !== null) {
-      this._eventEmitter.emit(
-        createEvent('apcore.policy.override', decision.moduleId, 'info', {
+    if (this._observer !== null) {
+      this._observer(
+        createObservationEvent('policy.override', decision.moduleId, {
           module_id: decision.moduleId,
           pattern,
           requires_approval: decision.requiresApproval,
@@ -770,12 +723,12 @@ export class BuiltinApprovalGate implements Step {
           needs_approval: decision.needsApproval,
           reason,
           trace_id: ctx.traceId,
-        }),
+        }, undefined, 'info'),
       );
     }
   }
 
-  /** Audit an approval decision: span event + optional bus event (apcore#77).
+  /** Audit an approval decision: optional bus event (apcore#77).
    *
    * Severity mirrors the outcome: approved/pending are `info`; rejected/timeout
    * (governance interventions) are `warn`.
@@ -789,29 +742,18 @@ export class BuiltinApprovalGate implements Step {
     const auditId = result.auditId !== result.approvalId && result.auditId !== resumeCredential
       ? result.auditId ?? null
       : null;
-    const span = auditSpan(ctx);
-    if (span) {
-      span.events.push({
-        name: 'approval_decision',
-        module_id: moduleId,
-        status: result.status,
-        approved_by: result.approvedBy ?? '',
-        reason: result.reason ?? '',
-        approval_id: auditId ?? '',
-      });
-    }
-    if (this._eventEmitter !== null) {
+    if (this._observer !== null) {
       const severity =
         result.status === 'approved' || result.status === 'pending' ? 'info' : 'warn';
-      this._eventEmitter.emit(
-        createEvent('apcore.approval.decision', moduleId, severity, {
+      this._observer(
+        createObservationEvent('approval.decision', moduleId, {
           module_id: moduleId,
           status: result.status,
           approved_by: result.approvedBy,
           reason: result.reason,
           approval_id: auditId,
           trace_id: ctx.traceId,
-        }),
+        }, undefined, severity),
       );
     }
   }
@@ -824,7 +766,7 @@ export class BuiltinApprovalGate implements Step {
 /** Validates inputs against module schema and redacts sensitive fields. */
 export class BuiltinInputValidation implements Step {
   /** The resolved `obs.redaction.*` rules (§10.6.1 "Where the rules apply"). */
-  constructor(private readonly _redaction: RedactionConfig | null = null) {}
+  constructor(private readonly _redaction: RedactionRules | null = null) {}
 
   readonly name = 'input_validation';
   readonly description = 'Schema validation and redaction for inputs';
@@ -880,7 +822,7 @@ class BuiltinPostValidationPolicy implements Step {
   constructor(
     private readonly evaluator: PolicyEvaluator,
     private readonly approvalGate: BuiltinApprovalGate,
-    private readonly emitter: EventEmitter | null,
+    private readonly observer: Observer,
   ) {}
 
   async execute(ctx: PipelineContext): Promise<StepResult> {
@@ -904,9 +846,7 @@ class BuiltinPostValidationPolicy implements Step {
           delegation_depth: delegationDepthOf(identity),
         } : {}),
       };
-      const eventType = 'apcore.policy.decision';
-      auditSpan(ctx.context)?.events.push({ name: eventType, ...data });
-      this.emitter?.emit(createEvent(eventType, ctx.moduleId, verdict.decision === 'deny' ? 'warn' : 'info', data));
+      this.observer(createObservationEvent('policy.decision', ctx.moduleId, data, undefined, verdict.decision === 'deny' ? 'warn' : 'info'));
     }
     if (verdict.decision === 'deny') throw new PolicyDeniedError(ctx.moduleId);
 
@@ -979,10 +919,10 @@ export class BuiltinExecute implements Step {
   readonly provides = ['output'] as const;
   readonly pure = false;
 
-  constructor(private readonly _config: ConfigLookup | null) {}
+  constructor(private readonly _settings: Pick<ExecutorSettings, 'defaultTimeoutMs'> | null = null) {}
 
   async execute(ctx: PipelineContext): Promise<StepResult> {
-    assertScopedInvocation(ctx, true);
+    rejectLegacyScopedIdentity(ctx.context, ctx.moduleId);
     assertDeclarationInvocation(ctx);
     const invocation = policyInvocationOf(ctx);
     const declaration = declarationOf(ctx.module);
@@ -1007,7 +947,7 @@ export class BuiltinExecute implements Step {
       const candidate = ctx.module as Module;
       if (isStreamingModule(candidate)) {
         const producer = this._streamWithLease(ctx, () => {
-          assertScopedInvocation(ctx, true);
+          rejectLegacyScopedIdentity(ctx.context, ctx.moduleId);
           if (invocation) assertPolicyBinding(ctx, invocation);
         }, () => {
           if (!invocation) return candidate.stream(ctx.inputs, ctx.context);
@@ -1030,9 +970,8 @@ export class BuiltinExecute implements Step {
     // module value when present; otherwise the executor default. The global
     // deadline (if any) further clamps the effective timeout so the call
     // cannot outrun an outer budget.
-    let timeoutMs = this._readModuleTimeoutMs(mod) ??
-      (this._config?.get('executor.default_timeout') as number | undefined) ??
-      (getDefault('executor.default_timeout') as number);
+    let timeoutMs = readModuleTimeoutMs(mod) ??
+      this._settings?.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
     // D-100: read the first-class field, not a private `data` key. D-99: the
     // field is epoch SECONDS, so scale it before differencing against
     // `Date.now()` milliseconds.
@@ -1117,36 +1056,38 @@ export class BuiltinExecute implements Step {
     }
   }
 
-  /**
-   * Read the module's declared `resources.timeout` (D-11) in milliseconds.
-   * Returns `null` when not declared. Supports two equivalent locations
-   * (module-level `resources` or `annotations.resources`) for parity with
-   * the other SDKs.
-   */
-  private _readModuleTimeoutMs(mod: Record<string, unknown>): number | null {
-    // A declared numeric timeout is honoured; a declared NEGATIVE timeout is an
-    // invalid input and MUST raise GENERAL_INVALID_INPUT (spec Edge Cases;
-    // parity with apcore-python builtin_steps.py:620). A non-numeric / absent
-    // value is treated as "not declared" → null (caller falls back to default).
-    const readNumber = (val: unknown): number | null => {
-      if (typeof val !== 'number' || !Number.isFinite(val)) return null;
-      if (val < 0) {
-        throw new InvalidInputError(`Negative timeout: ${val}`);
-      }
-      return val;
-    };
 
-    const readResources = (value: unknown) =>
-      value !== null && typeof value === 'object'
-        ? readNumber((value as Record<string, unknown>)['timeout'])
-        : null;
-    const annotations = mod['annotations'] as Record<string, unknown> | null | undefined;
-    const extra = annotations?.['extra'] as Record<string, unknown> | null | undefined;
-    return readResources(mod['resources']) ??
-      readResources(annotations?.['resources']) ??
-      readResources(extra?.['resources']);
-  }
 
+}
+
+/**
+ * Read the module's declared `resources.timeout` (D-11) in milliseconds.
+ * Returns `null` when not declared. Supports two equivalent locations
+ * (module-level `resources` or `annotations.resources`) for parity with
+ * the other SDKs.
+ */
+export function readModuleTimeoutMs(mod: Record<string, unknown>): number | null {
+  // A declared numeric timeout is honoured; a declared NEGATIVE timeout is an
+  // invalid input and MUST raise GENERAL_INVALID_INPUT (spec Edge Cases;
+  // parity with apcore-python builtin_steps.py:620). A non-numeric / absent
+  // value is treated as "not declared" → null (caller falls back to default).
+  const readNumber = (val: unknown): number | null => {
+    if (typeof val !== 'number' || !Number.isFinite(val)) return null;
+    if (val < 0) {
+      throw new InvalidInputError(`Negative timeout: ${val}`);
+    }
+    return val;
+  };
+
+  const readResources = (value: unknown) =>
+    value !== null && typeof value === 'object'
+      ? readNumber((value as Record<string, unknown>)['timeout'])
+      : null;
+  const annotations = mod['annotations'] as Record<string, unknown> | null | undefined;
+  const extra = annotations?.['extra'] as Record<string, unknown> | null | undefined;
+  return readResources(mod['resources']) ??
+    readResources(annotations?.['resources']) ??
+    readResources(extra?.['resources']);
 }
 
 // ---------------------------------------------------------------------------
@@ -1156,7 +1097,7 @@ export class BuiltinExecute implements Step {
 /** Validates output against module schema and redacts sensitive fields. */
 export class BuiltinOutputValidation implements Step {
   /** The resolved `obs.redaction.*` rules (§10.6.1 "Where the rules apply"). */
-  constructor(private readonly _redaction: RedactionConfig | null = null) {}
+  constructor(private readonly _redaction: RedactionRules | null = null) {}
 
   readonly name = 'output_validation';
   readonly description = 'Schema validation and redaction for output';
@@ -1265,20 +1206,13 @@ export class BuiltinReturnResult implements Step {
 // ---------------------------------------------------------------------------
 
 export interface StandardStrategyDeps {
-  config: ConfigLookup | null;
+  settings?: ExecutorSettings | null;
   registry: Registry;
   acl: AclProvider | null;
   approvalHandler: ApprovalHandler | null;
   middlewareManager: MiddlewareManager;
-  toggleState?: ToggleState | null;
   /** Optional ExecutionPolicy with governance overrides for the Step 5 gate (apcore#76). */
   policy?: ExecutionPolicy | null;
-  /**
-   * Optional EventEmitter. When provided, the ACL step publishes
-   * apcore.acl.denied and the approval gate publishes apcore.approval.decision
-   * / apcore.policy.override governance events (apcore#77).
-   */
-  eventEmitter?: EventEmitter | null;
 }
 
 /** Build the standard 11-step execution strategy matching PROTOCOL_SPEC §5 pipeline.
@@ -1286,35 +1220,17 @@ export interface StandardStrategyDeps {
  * Toggle-state check is inlined inside BuiltinModuleLookup (step 3), matching
  * apcore-python and apcore-rust 11-step implementations (sync finding A-D-011).
  */
-/**
- * The `obs.redaction.*` rules the capture point applies.
- *
- * PROTOCOL_SPEC §10.6.1 "Where the rules apply" — the union of `x-sensitive`,
- * `sensitive_keys` and `regex_patterns` MUST hold at log emission AND at the
- * executor's input/output capture point, with the same rules at each. Resolved
- * ONCE per strategy, not per execution: requirement 5 puts compilation at the
- * configuration read, and `RedactionConfig` compiles `regex_patterns` in its
- * constructor. Resolving here also means the two `redactedInputs` writers and
- * the `redactedOutput` writer share one object and cannot drift apart.
- *
- * With no config the DEFAULTS apply (requirement 3), which is what the capture
- * point already did — so an unconfigured caller sees no change.
- */
-function resolveRedaction(config: ConfigLookup | null): RedactionConfig {
-  return config === null ? RedactionConfig.default() : RedactionConfig.fromConfig(config);
-}
-
 export function buildStandardStrategy(deps: StandardStrategyDeps): ExecutionStrategy {
-  const redaction = resolveRedaction(deps.config);
+  const redaction = deps.settings?.auditRedaction ?? RedactionConfig.default();
   return new ExecutionStrategy('standard', [
-    new BuiltinContextCreation(deps.config),
-    new BuiltinCallChainGuard(deps.config),
-    new BuiltinModuleLookup(deps.registry, deps.toggleState ?? undefined, redaction),
-    new BuiltinACLCheck(deps.acl, deps.eventEmitter ?? null),
-    new BuiltinApprovalGate(deps.approvalHandler, deps.policy ?? null, deps.eventEmitter ?? null),
+    new BuiltinContextCreation(deps.settings),
+    new BuiltinCallChainGuard(deps.settings),
+    new BuiltinModuleLookup(deps.registry, redaction),
+    new BuiltinACLCheck(deps.acl),
+    new BuiltinApprovalGate(deps.approvalHandler, deps.policy ?? null),
     new BuiltinMiddlewareBefore(deps.middlewareManager),
     new BuiltinInputValidation(redaction),
-    new BuiltinExecute(deps.config),
+    new BuiltinExecute(deps.settings),
     new BuiltinOutputValidation(redaction),
     new BuiltinMiddlewareAfter(deps.middlewareManager),
     new BuiltinReturnResult(),
@@ -1326,14 +1242,14 @@ export function buildStandardStrategy(deps: StandardStrategyDeps): ExecutionStra
  * Suitable for trusted internal service-to-service calls.
  */
 export function buildInternalStrategy(deps: StandardStrategyDeps): ExecutionStrategy {
-  const redaction = resolveRedaction(deps.config);
+  const redaction = deps.settings?.auditRedaction ?? RedactionConfig.default();
   return new ExecutionStrategy('internal', [
-    new BuiltinContextCreation(deps.config),
-    new BuiltinCallChainGuard(deps.config),
-    new BuiltinModuleLookup(deps.registry, deps.toggleState ?? undefined, redaction),
+    new BuiltinContextCreation(deps.settings),
+    new BuiltinCallChainGuard(deps.settings),
+    new BuiltinModuleLookup(deps.registry, redaction),
     new BuiltinMiddlewareBefore(deps.middlewareManager),
     new BuiltinInputValidation(redaction),
-    new BuiltinExecute(deps.config),
+    new BuiltinExecute(deps.settings),
     new BuiltinOutputValidation(redaction),
     new BuiltinMiddlewareAfter(deps.middlewareManager),
     new BuiltinReturnResult(),
@@ -1345,13 +1261,13 @@ export function buildInternalStrategy(deps: StandardStrategyDeps): ExecutionStra
  * Retains middleware and validation for correctness. Fast and predictable for tests.
  */
 export function buildTestingStrategy(deps: StandardStrategyDeps): ExecutionStrategy {
-  const redaction = resolveRedaction(deps.config);
+  const redaction = deps.settings?.auditRedaction ?? RedactionConfig.default();
   return new ExecutionStrategy('testing', [
-    new BuiltinContextCreation(deps.config),
-    new BuiltinModuleLookup(deps.registry, deps.toggleState ?? undefined, redaction),
+    new BuiltinContextCreation(deps.settings),
+    new BuiltinModuleLookup(deps.registry, redaction),
     new BuiltinMiddlewareBefore(deps.middlewareManager),
     new BuiltinInputValidation(redaction),
-    new BuiltinExecute(deps.config),
+    new BuiltinExecute(deps.settings),
     new BuiltinOutputValidation(redaction),
     new BuiltinMiddlewareAfter(deps.middlewareManager),
     new BuiltinReturnResult(),
@@ -1364,15 +1280,15 @@ export function buildTestingStrategy(deps: StandardStrategyDeps): ExecutionStrat
  * Toggle-state check is inlined in BuiltinModuleLookup (sync finding A-D-011).
  */
 export function buildPerformanceStrategy(deps: StandardStrategyDeps): ExecutionStrategy {
-  const redaction = resolveRedaction(deps.config);
+  const redaction = deps.settings?.auditRedaction ?? RedactionConfig.default();
   return new ExecutionStrategy('performance', [
-    new BuiltinContextCreation(deps.config),
-    new BuiltinCallChainGuard(deps.config),
-    new BuiltinModuleLookup(deps.registry, deps.toggleState ?? undefined, redaction),
-    new BuiltinACLCheck(deps.acl, deps.eventEmitter ?? null),
-    new BuiltinApprovalGate(deps.approvalHandler, deps.policy ?? null, deps.eventEmitter ?? null),
+    new BuiltinContextCreation(deps.settings),
+    new BuiltinCallChainGuard(deps.settings),
+    new BuiltinModuleLookup(deps.registry, redaction),
+    new BuiltinACLCheck(deps.acl),
+    new BuiltinApprovalGate(deps.approvalHandler, deps.policy ?? null),
     new BuiltinInputValidation(redaction),
-    new BuiltinExecute(deps.config),
+    new BuiltinExecute(deps.settings),
     new BuiltinOutputValidation(redaction),
     new BuiltinReturnResult(),
   ]);
@@ -1382,7 +1298,7 @@ export function buildPerformanceStrategy(deps: StandardStrategyDeps): ExecutionS
 export function withPostValidationPolicy(
   strategy: ExecutionStrategy,
   evaluator: PolicyEvaluator,
-  emitter: EventEmitter | null,
+  observer: Observer,
 ): ExecutionStrategy {
   const withMiddleware = strategy.steps.length === 11;
   const expected = [
@@ -1403,7 +1319,7 @@ export function withPostValidationPolicy(
   }
   const approvedStrategy = strategy.mapSteps(step => step);
   const approvalGate = approvedStrategy.steps[4] as BuiltinApprovalGate;
-  approvedStrategy.insertAfter('input_validation', new BuiltinPostValidationPolicy(evaluator, approvalGate, emitter));
+  approvedStrategy.insertAfter('input_validation', new BuiltinPostValidationPolicy(evaluator, approvalGate, observer));
   return approvedStrategy;
 }
 
@@ -1413,15 +1329,11 @@ export function withPostValidationPolicy(
  * Suitable for pre-validated internal hot paths. Use with caution.
  */
 export function buildMinimalStrategy(deps: StandardStrategyDeps): ExecutionStrategy {
-  const redaction = resolveRedaction(deps.config);
+  const redaction = deps.settings?.auditRedaction ?? RedactionConfig.default();
   return new ExecutionStrategy('minimal', [
-    new BuiltinContextCreation(deps.config),
-    // The per-instance ToggleState must be threaded through here too — the
-    // other four preset builders pass it, and omitting it silently falls back
-    // to DEFAULT_TOGGLE_STATE, so `apcore.disable(module)` on one instance
-    // leaks into every other instance using the `minimal` preset (issue #71).
-    new BuiltinModuleLookup(deps.registry, deps.toggleState ?? undefined, redaction),
-    new BuiltinExecute(deps.config),
+    new BuiltinContextCreation(deps.settings),
+    new BuiltinModuleLookup(deps.registry, redaction),
+    new BuiltinExecute(deps.settings),
     new BuiltinReturnResult(),
   ]);
 }

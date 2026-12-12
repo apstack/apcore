@@ -30,11 +30,9 @@ from typing import Any
 import pytest
 
 from apcore.approval import ApprovalHandler, ApprovalResult
-from apcore.config import Config
-from apcore.executor import Executor
+from apcore.executor import Executor, ExecutorSettings
 from apcore.module import ModuleAnnotations
 from apcore.registry import Registry
-from apcore.sys_modules.manifest import ManifestModule
 
 MODULE_ID = "executor.probe.governance"
 
@@ -77,7 +75,7 @@ class CountingHandler(ApprovalHandler):
 
 
 def _executor(registry: Registry, handler: ApprovalHandler | None = None) -> Executor:
-    ex = Executor(registry=registry, config=Config({}))
+    ex = Executor(registry=registry, settings=ExecutorSettings())
     if handler is not None:
         ex.set_approval_handler(handler)
     return ex
@@ -140,33 +138,6 @@ class TestMetadataDeclaredGovernanceIsEnforced:
         registry._module_meta["system.control.probe"]["annotations"] = ModuleAnnotations(requires_approval=True)
 
         assert _executor(registry).governance_state().all_control_modules_require_approval is True
-
-    def test_the_manifest_advertises_what_the_gate_enforces(self) -> None:
-        """The manifest is what an agent reads to decide whether to call.
-
-        The discriminating case for this SDK is a metadata ``false`` over a code
-        ``true``: ``merge_annotations`` gives the descriptor ``false`` by
-        YAML > code precedence, while the gate — reading the union — fires. A
-        manifest projected off the descriptor alone therefore advertised
-        ``requires_approval: false`` for a call that will be stopped.
-        """
-        registry = Registry()
-        registry.register(
-            MODULE_ID,
-            DeclaringModule(),
-            metadata={"annotations": {"requires_approval": False}},
-        )
-        assert (
-            registry.get_definition(MODULE_ID).annotations.requires_approval is False
-        ), "precondition: the descriptor really does carry the lowered value"
-
-        entry = ManifestModule(registry).execute({"module_id": MODULE_ID}, None)
-
-        assert entry["annotations"]["requires_approval"] is True, (
-            "the gate fires on this module; a manifest that advertises "
-            "requires_approval=False for it is worse than one that says nothing"
-        )
-
 
 class TestTheUnionIsAUnion:
     """Both directions, so the fix cannot be read as 'the descriptor wins'."""

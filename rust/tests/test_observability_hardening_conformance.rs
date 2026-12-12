@@ -1,38 +1,16 @@
-//! Cross-language conformance tests for Observability Hardening (Issue #43).
-//!
-//! Fixture source: apcore/conformance/fixtures/observability_hardening.json
-//! Spec reference: apcore/docs/features/observability.md (## Observability Hardening)
-//!
-//! Each fixture case verifies one normative rule of the cross-language
-//! pluggable storage, BatchSpanProcessor, min-heap ErrorHistory eviction,
-//! SHA-256 error fingerprinting, RedactionConfig, and Prometheus integration.
+//! Pure-memory ErrorHistory and pattern redaction cases.
 
-#![allow(clippy::missing_panics_doc)]
-// Fixture inputs are small u64 counts; casting to usize for indexing is intentional.
-#![allow(clippy::cast_possible_truncation)]
-
-use std::sync::Arc;
-use std::time::Duration;
-
-use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use apcore::errors::{ErrorCode, ModuleError};
-use apcore::observability::{
-    compute_fingerprint, normalize_message, render_prometheus_metrics, BatchSpanProcessor,
-    ErrorHistory, InMemoryExporter, MetricsCollector, RedactionConfig, Span, SpanExporter,
-    SpanProcessor,
+use apcore::perception::error_history::{
+    compute_error_fingerprint as compute_fingerprint, normalize_message, ErrorHistory,
 };
-
-// ---------------------------------------------------------------------------
-// Fixture loading (mirrors other conformance tests)
-// ---------------------------------------------------------------------------
+use apcore::utils::redaction::RedactionConfig;
 
 use crate::conformance_env::find_fixtures_root;
 
-fn load_fixture() -> Value {
-    let path = find_fixtures_root().join("observability_hardening.json");
+fn load_fixture(name: &str) -> Value {
+    let path = find_fixtures_root().join(name);
     let content = std::fs::read_to_string(&path)
         .unwrap_or_else(|_| panic!("Failed to read fixture: {}", path.display()));
     serde_json::from_str(&content).unwrap_or_else(|e| panic!("Invalid JSON: {e}"))
@@ -51,165 +29,26 @@ fn fixture_case<'a>(fixture: &'a Value, id: &str) -> &'a Value {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn parse_iso(ts: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(ts)
-        .unwrap_or_else(|e| panic!("invalid ISO timestamp '{ts}': {e}"))
-        .with_timezone(&Utc)
-}
-
-/// Test span exporter that simply discards spans.
-#[derive(Debug, Default)]
-struct DiscardExporter;
-
-#[async_trait]
-impl SpanExporter for DiscardExporter {
-    async fn export(&self, _span: &Span) -> Result<(), ModuleError> {
-        Ok(())
-    }
-    async fn shutdown(&self) -> Result<(), ModuleError> {
-        Ok(())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// §1.1 — Pluggable Observability Storage
-// ---------------------------------------------------------------------------
-
-#[test]
-fn case_pluggable_store_default_inmemory() {
-    let fixture = load_fixture();
-    let case = fixture_case(&fixture, "pluggable_store_default_inmemory");
-
-    let history = ErrorHistory::new(50);
-    let store = history.store();
-
-    let expected = case["expected"]["store_type"].as_str().unwrap();
-    assert_eq!(
-        store.type_name(),
-        expected,
-        "default store should be InMemoryObservabilityStore"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// §1.2 — BatchSpanProcessor
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn case_batch_processor_buffers_spans() {
-    let fixture = load_fixture();
-    let case = fixture_case(&fixture, "batch_processor_buffers_spans");
-
-    let schedule_delay_ms = case["input"]["schedule_delay_ms"].as_u64().unwrap();
-    let spans_submitted = case["input"]["spans_submitted"].as_u64().unwrap() as usize;
-
-    // A counting exporter, not a discarding one: `spans_exported_immediately`
-    // is a statement about what reached the EXPORTER, and a DiscardExporter
-    // cannot answer it.
-    let exporter = Arc::new(InMemoryExporter::new());
-    let processor = BatchSpanProcessor::builder(exporter.clone())
-        .schedule_delay_ms(schedule_delay_ms)
-        .build();
-
-    for i in 0..spans_submitted {
-        let span = Span::new(format!("span-{i}"), "trace-buffer");
-        processor.on_span_end(span).await;
-    }
-
-    let expected_queue = case["expected"]["queue_size"].as_u64().unwrap() as usize;
-    let expected_dropped = case["expected"]["spans_dropped"].as_u64().unwrap();
-
-    // `spans_exported_immediately` — read at `elapsed_ms_after_submit`, i.e.
-    // before the schedule delay could have fired. Buffering is the whole point
-    // of the batch processor; a SimpleSpanProcessor here would export 3.
-    assert_eq!(
-        case["input"]["elapsed_ms_after_submit"].as_u64().unwrap(),
-        0,
-        "this driver reads the exporter immediately after submit"
-    );
-    assert_eq!(
-        exporter.get_spans().len() as u64,
-        case["expected"]["spans_exported_immediately"]
-            .as_u64()
-            .unwrap(),
-        "spans_exported_immediately mismatch — spans reached the exporter before \
-         the {schedule_delay_ms}ms schedule delay elapsed"
-    );
-
-    assert_eq!(processor.queue_size(), expected_queue);
-    assert_eq!(processor.spans_dropped(), expected_dropped);
-}
-
-#[tokio::test]
-async fn case_batch_processor_drops_on_full_queue() {
-    let fixture = load_fixture();
-    let case = fixture_case(&fixture, "batch_processor_drops_on_full_queue");
-
-    let max_queue_size = case["input"]["max_queue_size"].as_u64().unwrap() as usize;
-    let queue_size_before = case["input"]["queue_size_before"].as_u64().unwrap() as usize;
-    let new_spans_submitted = case["input"]["new_spans_submitted"].as_u64().unwrap() as usize;
-
-    // schedule_delay long enough that the background task does not flush during the test.
-    let processor = BatchSpanProcessor::builder(Arc::new(DiscardExporter))
-        .max_queue_size(max_queue_size)
-        .schedule_delay_ms(60_000)
-        .build();
-
-    // Fill the queue to capacity.
-    for i in 0..queue_size_before {
-        processor
-            .on_span_end(Span::new(format!("seed-{i}"), "trace-fill"))
-            .await;
-    }
-    assert_eq!(processor.queue_size(), max_queue_size);
-
-    // Attempt to submit more — these MUST be dropped.
-    for i in 0..new_spans_submitted {
-        processor
-            .on_span_end(Span::new(format!("overflow-{i}"), "trace-fill"))
-            .await;
-    }
-
-    let expected_after = case["expected"]["queue_size_after"].as_u64().unwrap() as usize;
-    let expected_dropped = case["expected"]["spans_dropped"].as_u64().unwrap();
-    assert_eq!(processor.queue_size(), expected_after);
-    assert_eq!(processor.spans_dropped(), expected_dropped);
-}
-
-// ---------------------------------------------------------------------------
-// §1.3 — Min-heap ErrorHistory eviction
-// ---------------------------------------------------------------------------
-
 #[test]
 fn case_error_history_evicts_oldest_first() {
-    let fixture = load_fixture();
+    let fixture = load_fixture("perception_pure_memory.json");
     let case = fixture_case(&fixture, "error_history_evicts_oldest_first");
 
     let max_total = case["input"]["max_total_entries"].as_u64().unwrap() as usize;
-    let history = ErrorHistory::with_limits(max_total, max_total);
+    let history = ErrorHistory::new(max_total, None);
 
-    // Seed three entries with explicit timestamps. The fixture's "code" is used
-    // here as the entry's message, since ErrorCode is a closed enum and the
-    // observable behavior under test is "evict the entry with the oldest
-    // last_seen_at" — independent of the specific error code.
-    for entry in case["input"]["existing_entries"].as_array().unwrap() {
-        let module_id = entry["module_id"].as_str().unwrap();
-        let code_label = entry["code"].as_str().unwrap();
-        let when = parse_iso(entry["last_seen_at"].as_str().unwrap());
-        let err = ModuleError::new(ErrorCode::ModuleExecuteError, code_label);
-        history.record_at(module_id, &err, when);
+    let params = &case["input"];
+    let mut records: Vec<_> = params["existing_entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .collect();
+    records.push(&params["new_entry"]);
+    records.sort_by_key(|entry| entry["last_seen_at"].as_str().unwrap());
+    for entry in records {
+        let code = entry["code"].as_str().unwrap();
+        history.record(code, entry["module_id"].as_str().unwrap(), code, None);
     }
-
-    // Add the new entry that triggers eviction.
-    let new_entry = &case["input"]["new_entry"];
-    let new_module = new_entry["module_id"].as_str().unwrap();
-    let new_code = new_entry["code"].as_str().unwrap();
-    let new_when = parse_iso(new_entry["last_seen_at"].as_str().unwrap());
-    history.record_at(
-        new_module,
-        &ModuleError::new(ErrorCode::ModuleExecuteError, new_code),
-        new_when,
-    );
 
     let expected_total = case["expected"]["total_entries"].as_u64().unwrap() as usize;
     let expected_evicted = case["expected"]["evicted_entry_code"].as_str().unwrap();
@@ -220,10 +59,10 @@ fn case_error_history_evicts_oldest_first() {
         .map(|v| v.as_str().unwrap())
         .collect();
 
-    let all = history.get_all(None);
+    let all = history.list_entries(None);
     assert_eq!(all.len(), expected_total, "total entries after eviction");
 
-    let remaining_codes: Vec<&str> = all.iter().map(|e| e.message.as_str()).collect();
+    let remaining_codes: Vec<&str> = all.iter().map(|e| e.error_code.as_str()).collect();
     for code in &expected_remaining {
         assert!(
             remaining_codes.contains(code),
@@ -242,19 +81,18 @@ fn case_error_history_evicts_oldest_first() {
 
 #[test]
 fn case_error_fingerprint_dedup_same_error() {
-    let fixture = load_fixture();
+    let fixture = load_fixture("perception_pure_memory.json");
     let case = fixture_case(&fixture, "error_fingerprint_dedup_same_error");
 
-    let history = ErrorHistory::new(50);
+    let history = ErrorHistory::new(50, None);
     for record in case["input"]["records"].as_array().unwrap() {
         let module_id = record["module_id"].as_str().unwrap();
         let message = record["message"].as_str().unwrap();
-        let err = ModuleError::new(ErrorCode::ModuleExecuteError, message);
-        history.record(module_id, &err);
+        history.record(record["code"].as_str().unwrap(), module_id, message, None);
     }
 
     let module_id = case["input"]["records"][0]["module_id"].as_str().unwrap();
-    let entries = history.get(module_id, None);
+    let entries = history.list_entries(Some(module_id));
 
     let expected_total = case["expected"]["total_entries"].as_u64().unwrap() as usize;
     let expected_count = case["expected"]["entry_count"].as_u64().unwrap();
@@ -264,7 +102,7 @@ fn case_error_fingerprint_dedup_same_error() {
 
 #[test]
 fn case_error_fingerprint_normalization() {
-    let fixture = load_fixture();
+    let fixture = load_fixture("perception_pure_memory.json");
     let case = fixture_case(&fixture, "error_fingerprint_normalization");
 
     let module_id = case["input"]["module_id"].as_str().unwrap();
@@ -304,7 +142,7 @@ fn case_error_fingerprint_normalization() {
 
 #[test]
 fn case_fingerprint_different_errors_no_collision() {
-    let fixture = load_fixture();
+    let fixture = load_fixture("perception_pure_memory.json");
     let case = fixture_case(&fixture, "fingerprint_different_errors_no_collision");
 
     let entries = case["input"]["entries"].as_array().unwrap();
@@ -330,7 +168,7 @@ fn case_fingerprint_different_errors_no_collision() {
 
 #[test]
 fn case_redaction_field_pattern_match() {
-    let fixture = load_fixture();
+    let fixture = load_fixture("schema_redaction.json");
     let case = fixture_case(&fixture, "redaction_field_pattern_match");
 
     let cfg = build_redaction(&case["input"]["redaction_config"]);
@@ -354,7 +192,7 @@ fn case_redaction_field_pattern_match() {
 
 #[test]
 fn case_redaction_value_pattern_match() {
-    let fixture = load_fixture();
+    let fixture = load_fixture("schema_redaction.json");
     let case = fixture_case(&fixture, "redaction_value_pattern_match");
 
     let cfg = build_redaction(&case["input"]["redaction_config"]);
@@ -401,181 +239,27 @@ fn build_redaction(cfg: &Value) -> RedactionConfig {
 
 // ---------------------------------------------------------------------------
 // §1.6 — Prometheus integration hooks
-// ---------------------------------------------------------------------------
 
 #[test]
-fn case_prometheus_format_includes_required_metrics() {
-    let fixture = load_fixture();
-    let case = fixture_case(&fixture, "prometheus_format_includes_required_metrics");
+fn error_history_caps_each_module_and_evicts_least_recent_errors() {
+    let history = ErrorHistory::with_limits(3, 2, None);
+    history.record("A", "demo.one", "first", None);
+    history.record("B", "demo.one", "second", None);
+    history.record("A", "demo.one", "first", None);
+    history.record("C", "demo.one", "third", None);
+    history.record("D", "demo.two", "fourth", None);
 
-    let collector = MetricsCollector::new();
+    let entries = history.list_entries(Some("demo.one"));
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].error_code, "A");
+    assert_eq!(entries[0].count, 2);
+    assert_eq!(entries[1].error_code, "C");
 
-    // Seed the collector to mirror the fixture's collector_state.
-    let calls_total = case["input"]["collector_state"]["apcore_module_calls_total"]
-        .as_u64()
-        .unwrap();
-    for _ in 0..calls_total {
-        collector.increment_calls("mod.demo", "success");
-    }
-    let errors_total = case["input"]["collector_state"]["apcore_module_errors_total"]
-        .as_u64()
-        .unwrap();
-    for _ in 0..errors_total {
-        collector.increment_errors("mod.demo", "ERR");
-    }
-    if let Some(observations) =
-        case["input"]["collector_state"]["apcore_module_duration_seconds_observations"].as_array()
-    {
-        for v in observations {
-            collector.observe_duration("mod.demo", v.as_f64().unwrap());
-        }
-    }
-
-    let body = render_prometheus_metrics(&collector, None);
-
-    for required in case["expected"]["output_contains"].as_array().unwrap() {
-        let name = required.as_str().unwrap();
-        assert!(
-            body.contains(name),
-            "Prometheus output missing required metric '{name}':\n{body}"
-        );
-    }
-    assert_eq!(
-        case["expected"]["format"].as_str().unwrap(),
-        "prometheus_text"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Smoke test: BatchSpanProcessor shutdown drains within timeout
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn batch_processor_shutdown_drains_remaining_spans() {
-    let exporter = InMemoryExporter::new();
-    let processor = BatchSpanProcessor::builder(Arc::new(exporter.clone()))
-        .schedule_delay_ms(60_000)
-        .max_export_batch_size(2)
-        .export_timeout_ms(2_000)
-        .build();
-
-    for i in 0..10 {
-        processor
-            .on_span_end(Span::new(format!("s-{i}"), "trace-shutdown"))
-            .await;
-    }
-    assert_eq!(processor.queue_size(), 10);
-    assert!(
-        exporter.get_spans().is_empty(),
-        "no spans should have been exported before shutdown"
-    );
-
-    tokio::time::timeout(
-        Duration::from_secs(3),
-        <BatchSpanProcessor as SpanProcessor>::shutdown(&processor),
-    )
-    .await
-    .expect("shutdown should complete within timeout")
-    .expect("shutdown returned ok");
-
-    assert_eq!(
-        exporter.get_spans().len(),
-        10,
-        "all 10 buffered spans must be exported during shutdown drain"
-    );
-}
-
-#[tokio::test]
-async fn batch_processor_force_flush_preserves_pending_span_after_timeout() {
-    #[derive(Debug, Default)]
-    struct BlockingExporter {
-        released: tokio::sync::Notify,
-        exported: std::sync::atomic::AtomicBool,
-    }
-
-    #[async_trait::async_trait]
-    impl apcore::observability::span::SpanExporter for BlockingExporter {
-        async fn export(&self, _span: &Span) -> Result<(), apcore::ModuleError> {
-            self.released.notified().await;
-            self.exported
-                .store(true, std::sync::atomic::Ordering::Release);
-            Ok(())
-        }
-
-        async fn shutdown(&self) -> Result<(), apcore::ModuleError> {
-            Ok(())
-        }
-    }
-
-    let exporter = Arc::new(BlockingExporter::default());
-    let processor = BatchSpanProcessor::builder(exporter.clone())
-        .schedule_delay_ms(60_000)
-        .build();
-    processor.on_span_end(Span::new("pending", "trace")).await;
-    assert!(!processor.force_flush(5).await);
-    exporter.released.notify_one();
-    assert!(processor.force_flush(100).await);
-    assert!(exporter.exported.load(std::sync::atomic::Ordering::Acquire));
-}
-
-// ---------------------------------------------------------------------------
-// force_flush: drains the queue synchronously without shutting down (A-C-002)
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn batch_processor_force_flush_drains_queue_synchronously() {
-    let exporter = InMemoryExporter::new();
-    let processor = BatchSpanProcessor::builder(Arc::new(exporter.clone()))
-        .schedule_delay_ms(60_000)
-        .build();
-
-    for i in 0..3 {
-        processor
-            .on_span_end(Span::new(format!("s-{i}"), "trace-force-flush"))
-            .await;
-    }
-    assert_eq!(processor.queue_size(), 3);
-
-    let drained = processor.force_flush(2_000).await;
-    assert!(drained, "force_flush should report the queue as drained");
-    assert_eq!(processor.queue_size(), 0);
-    assert_eq!(exporter.get_spans().len(), 3);
-
-    // The processor stays alive after force_flush — new spans can still be enqueued.
-    processor
-        .on_span_end(Span::new("s-after", "trace-force-flush"))
-        .await;
-    assert_eq!(processor.queue_size(), 1);
-}
-
-#[tokio::test]
-async fn batch_processor_force_flush_safe_after_shutdown() {
-    let exporter = InMemoryExporter::new();
-    let processor = BatchSpanProcessor::builder(Arc::new(exporter.clone()))
-        .schedule_delay_ms(60_000)
-        .build();
-
-    <BatchSpanProcessor as SpanProcessor>::shutdown(&processor)
-        .await
-        .expect("shutdown returned ok");
-
-    let drained = processor.force_flush(1_000).await;
-    assert!(
-        drained,
-        "force_flush on an empty, shut-down queue is a no-op success"
-    );
-}
-
-/// `TracingMiddleware` accepts a `BatchSpanProcessor` directly via the
-/// `SpanExporter` adapter — verifies the spec's Rust example compiles and
-/// routes spans through the non-blocking processor (observability.md §1.2).
-#[tokio::test]
-async fn tracing_middleware_accepts_batch_span_processor() {
-    use apcore::observability::{SamplingStrategy, TracingMiddleware};
-    let exporter = InMemoryExporter::new();
-    let processor = BatchSpanProcessor::builder(Arc::new(exporter.clone()))
-        .schedule_delay_ms(60_000)
-        .build();
-    // Compile-time check: spec example pattern.
-    let _mw = TracingMiddleware::with_sampling(Box::new(processor), SamplingStrategy::Always, 1.0);
+    history.record("E", "demo.two", "fifth", None);
+    let codes: Vec<_> = history
+        .list_entries(None)
+        .into_iter()
+        .map(|entry| entry.error_code)
+        .collect();
+    assert_eq!(codes, ["C", "D", "E"]);
 }

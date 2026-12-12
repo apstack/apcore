@@ -16,10 +16,13 @@
 //! `serde_json::Value` object — `None`/empty fields are omitted. The clause
 //! intents are mirrored by asserting the equivalent Rust behavior.
 
+#[path = "governed_client.rs"]
+mod governed_client;
+
 use std::collections::HashMap;
 
-use apcore::errors::{ErrorCode, ModuleError};
-use apcore::{APCore, ChunkStream, Context, ErrorFormatterRegistry, Module, StreamEndReason};
+use apcore::errors::{ErrorCode, ErrorCodeRegistry, ModuleError};
+use apcore::{ChunkStream, Context, ErrorFormatterRegistry, Module, StreamEndReason, StreamingModule};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 
@@ -90,6 +93,7 @@ fn custom_error_constructor_rejects_reserved_codes() {
         "MODULE_TIMEOUT",
         "MODULE_RESERVED_CUSTOM",
         "CIRCUIT_BREAKER_OPEN",
+        "SYS_MODULE_REGISTRATION_FAILED",
     ] {
         let error = ModuleError::new_custom(code, "Invalid business error code").unwrap_err();
         assert_eq!(error.code, ErrorCode::ErrorCodeCollision);
@@ -100,6 +104,39 @@ fn custom_error_constructor_rejects_reserved_codes() {
             .code,
         ErrorCode::GeneralInvalidInput
     );
+}
+
+#[test]
+fn official_errors_preserve_the_wire_code_and_require_the_matching_layer() {
+    let (_, authority) = ErrorCodeRegistry::with_authority();
+    let ops = authority.issue("ops").unwrap();
+    let code = "SYS_MODULE_REGISTRATION_FAILED";
+    let error = ModuleError::new_official(&ops, code, "Registration failed").unwrap();
+    let wire = error.to_dict();
+    assert_eq!(error.wire_code(), code);
+    assert_eq!(wire["code"], code);
+    let round_trip: ModuleError = serde_json::from_value(wire).unwrap();
+    assert_eq!(round_trip.wire_code(), code);
+
+    let packs = authority.issue("packs").unwrap();
+    let code_without_variant = "PACK_SIGNATURE_INVALID";
+    let error = ModuleError::new_official(&packs, code_without_variant, "Bad signature").unwrap();
+    assert_eq!(error.code, ErrorCode::ModuleExecuteError);
+    assert_eq!(
+        error.with_details(HashMap::new()).to_dict()["code"],
+        code_without_variant
+    );
+
+    let config = authority.issue("config").unwrap();
+    for (token, rejected) in [
+        (&config, code),
+        (&ops, "MODULE_TIMEOUT"),
+        (&ops, "CUSTOM_ERROR"),
+    ] {
+        let error =
+            ModuleError::new_official(token, rejected, "Outside the token's layer").unwrap_err();
+        assert_eq!(error.code, ErrorCode::ErrorCodeCollision);
+    }
 }
 
 #[test]
@@ -156,34 +193,43 @@ impl Module for OutOfStock {
         Err(ModuleError::new_custom(BUSINESS_CODE, "Out of stock")?)
     }
 
-    fn stream(&self, _: Value, _: &Context<Value>) -> Option<ChunkStream> {
-        Some(Box::pin(futures_util::stream::iter([
+    fn as_streaming(&self) -> Option<&dyn StreamingModule> {
+        Some(self)
+    }
+}
+
+impl StreamingModule for OutOfStock {
+    fn stream_typed(&self, _: Value, _: &Context<Value>) -> ChunkStream {
+        Box::pin(futures_util::stream::iter([
             Ok(json!({"available": 0})),
             Err(ModuleError::new_custom(BUSINESS_CODE, "Out of stock").unwrap()),
-        ])))
+        ]))
     }
 }
 
 #[tokio::test]
 async fn custom_error_code_is_preserved_by_public_execution_and_stream_completion() {
-    let client = APCore::new();
+    let client = governed_client::governed_client();
     let module_id = "shop.orders";
     client.register(module_id, Box::new(OutOfStock)).unwrap();
+    let context = Context::<Value>::anonymous();
 
-    let failure = client.call(module_id, None, None, None).await.unwrap_err();
+    let failure = client.call(module_id, None, Some(&context), None).await.unwrap_err();
     assert_eq!(failure.wire_code(), BUSINESS_CODE);
     assert_eq!(failure.to_dict()["code"], BUSINESS_CODE);
     assert_eq!(failure.to_dict()["details"]["module_id"], module_id);
+    assert_eq!(failure.details["call_chain"], json!([module_id]));
+    assert_eq!(failure.trace_id.as_deref(), Some(context.trace_id.as_str()));
 
-    let (mut chunks, completion) = client.stream_with_completion(module_id, None, None, None);
+    let (mut chunks, completion) = client.stream_with_completion(module_id, None, Some(&context), None);
     assert_eq!(
         chunks.next().await.unwrap().unwrap(),
         json!({"available": 0})
     );
-    assert_eq!(
-        chunks.next().await.unwrap().unwrap_err().wire_code(),
-        BUSINESS_CODE
-    );
+    let failure = chunks.next().await.unwrap().unwrap_err();
+    assert_eq!(failure.wire_code(), BUSINESS_CODE);
+    assert_eq!(failure.details["module_id"], module_id);
+    assert_eq!(failure.trace_id.as_deref(), Some(context.trace_id.as_str()));
     assert!(chunks.next().await.is_none());
     let result = completion.await;
     assert_eq!(result.reason, StreamEndReason::Failed);

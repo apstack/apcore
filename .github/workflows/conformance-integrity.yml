@@ -42,6 +42,14 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
+      - name: Check out Kit for host schema and fixture checks
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: apstack/apcore-kit
+          ref: ${{ vars.APCORE_KIT_CONFORMANCE_REF || 'main' }}
+          path: apcore-kit-source
+          persist-credentials: false
+
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
@@ -84,7 +92,8 @@ jobs:
                       yield from undescribed_properties(value)
 
           bad = 0
-          for path in sorted(glob.glob("schemas/*.schema.json")):
+          paths = glob.glob("schemas/*.schema.json") + glob.glob("apcore-kit-source/schemas/*.schema.json")
+          for path in sorted(paths):
               doc = json.load(open(path))
               if doc.get("$schema") != "https://json-schema.org/draft/2020-12/schema":
                   print(f"{path}: $schema is not Draft 2020-12", file=sys.stderr); bad += 1
@@ -98,7 +107,7 @@ jobs:
           sys.exit(1 if bad else 0)
           PY
 
-      - name: The spec's own canonical config validates against its own schema
+      - name: The canonical host config validates against Kit's schema
         run: |
           python3 - <<'PY'
           import glob, json, os, sys
@@ -126,7 +135,7 @@ jobs:
               "sys_modules": {"enabled": False},
               "stream": {"max_merge_depth": 32},
           }
-          schema = json.load(open("schemas/apcore-config.schema.json"))
+          schema = json.load(open("apcore-kit-source/schemas/apcore-config.schema.json"))
           # Resolve sibling schemas from disk. `$id` is a canonical identifier,
           # not a fetch instruction — without a local registry the validator tries
           # to reach apcore.dev over the network and CI fails on a defect that
@@ -135,7 +144,7 @@ jobs:
           # Registered under both basename and $id: the relative $ref resolves
           # against apcore-config's own $id, the basename covers a bare lookup.
           resources = []
-          for path in glob.glob("schemas/*.schema.json"):
+          for path in glob.glob("apcore-kit-source/schemas/*.schema.json"):
               doc = json.load(open(path))
               res = Resource.from_contents(doc, default_specification=DRAFT202012)
               resources.append((os.path.basename(path), res))
@@ -222,13 +231,13 @@ jobs:
           sys.exit(1 if bad else 0)
           PY
 
-      - name: The repo's own examples validate against the repo's own schemas
+      - name: Module and ACL examples validate against their owning schemas
         # schemas/ is canonical, but nothing checked that the files this
         # repository ships satisfy it. examples/acl/agent-tool-governance.yaml
         # failed acl-config.schema.json in three ways at once — a schema nobody
         # validates against drifts, and it drifts in the direction that makes
         # any tooling generated from it wrong.
-        run: python3 conformance/check_examples_against_schemas.py
+        run: python3 conformance/check_examples_against_schemas.py --kit-root apcore-kit-source
 
       - name: Documented config `version:` is a format version, not an SDK release
         # §9.6 carried 0.14.0 across seven blocks, config-bus.md 0.15.0, and
@@ -236,10 +245,10 @@ jobs:
         # of them a configuration version, each stale the moment the next
         # release shipped. A reader copies the number and takes it for
         # something they must keep in step with their dependency.
-        run: python3 conformance/check_config_version_examples.py --sdk-root .
+        run: python3 conformance/check_config_version_examples.py --sdk-root . --kit-root apcore-kit-source
 
-      - name: config_key_governance.json is in sync with schemas/
-        run: python3 conformance/generate_config_key_governance.py
+      - name: Kit's config key fixture is in sync with Kit's schemas
+        run: python3 conformance/generate_config_key_governance.py --kit-root apcore-kit-source
 
       - name: No `sys.` module-ID namespace
         # The control plane is `system.*`; `sys` is not reserved. In prose that
@@ -259,6 +268,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
@@ -266,6 +278,22 @@ jobs:
 
       - name: Every symbol the docs import resolves against the SDK
         run: python3 conformance/check_doc_examples.py --sdk-root .
+
+      # The probes below EXECUTE apcore-python. Without its runtime
+      # dependencies every probe raises ImportError, and this job's whole point
+      # — "the key reaches a consumer" is proven behaviourally, not by grep —
+      # collapses into a checker that cannot run. Pinned to apcore-python's own
+      # `dependencies` list, which is where they are declared.
+      - name: Install the SDK runtime dependencies the probes need
+        run: pip install --quiet "pydantic>=2.7,<3" "pyyaml>=6.0,<7" "jsonschema>=4.21,<5"
+
+      - name: Check out Kit for migrated host probes
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: apstack/apcore-kit
+          ref: ${{ vars.APCORE_KIT_CONFORMANCE_REF || 'main' }}
+          path: apcore-kit-source
+          persist-credentials: false
 
       - name: Every `expected` key is asserted by a driver
         # --strict, because the backlog is closed: every top-level `expected`
@@ -281,15 +309,12 @@ jobs:
         # This is the guard that would have caught `wrapped_in`, declared by the
         # fixture and read by nobody, which let the MiddlewareChainError
         # wrapping be removed from two SDKs with every test still green.
-        run: python3 conformance/check_expected_keys_read.py --strict --sdk-root .
-
-      # The probes below EXECUTE apcore-python. Without its runtime
-      # dependencies every probe raises ImportError, and this job's whole point
-      # — "the key reaches a consumer" is proven behaviourally, not by grep —
-      # collapses into a checker that cannot run. Pinned to apcore-python's own
-      # `dependencies` list, which is where they are declared.
-      - name: Install the SDK runtime dependencies the probes need
-        run: pip install --quiet "pydantic>=2.7,<3" "pyyaml>=6.0,<7" "jsonschema>=4.21,<5"
+        run: |
+          archive="$RUNNER_TEMP/apcore-fixture-baseline"
+          mkdir -p "$archive"
+          git archive v0.34.1 conformance/fixtures | tar -xf - -C "$archive"
+          python3 conformance/check_expected_keys_read.py --strict --sdk-root . --kit-root apcore-kit-source \
+            --archive-root "$archive/conformance/fixtures"
 
       - name: Every declared config key reaches a consumer
         # config_key_governance.json pins that every declared key is ACCEPTED. It
@@ -299,12 +324,12 @@ jobs:
         # and 29 of 61 were not (#118): registered in three key surfaces,
         # schema-declared, env-overridable, documented with a default, inert.
         #
-        # Runs in THIS job, not the integrity job, because its probes execute
-        # against the apcore-python checkout this job already has. Probes must
+        # The probes execute against apcore-python and the Kit host checkout.
+        # Probes must
         # observe an effect OUTSIDE Config: four observability.* keys round-trip
         # through Config perfectly and are consumed by nothing, so a set-then-get
         # check — the one anybody would write — passes on all four.
-        run: python3 conformance/check_config_key_consumers.py --sdk-root .
+        run: python3 conformance/check_config_key_consumers.py --sdk-root . --kit-root apcore-kit-source
 
       - name: The ratchet ledger rejects every way around it
         # The ratchet's "may fall, may not rise" lived in a code comment, and the
@@ -315,13 +340,17 @@ jobs:
         # FOR ITS OWN REASON, and that tightening a ceiling stays a one-line change.
         run: python3 conformance/check_config_key_consumers.py --self-test
 
-      - name: Every fixture is driven by all three SDKs
+      - name: Run fixture ownership checker regressions
+        run: python3 -m unittest conformance.test_check_driver_coverage conformance.test_check_decision_coverage
+
+      - name: Every fixture has its required SDK drivers
         # --strict, because the backlog is closed: all 60 fixtures are driven by
         # apcore-python, apcore-typescript AND apcore-rust. A fixture only two
         # SDKs load proves two implementations agree, not three — and it reads
         # as covered in every inventory. Strict keeps a new fixture from landing
         # undriven, which is how the backlog accumulated in the first place.
-        run: python3 conformance/check_driver_coverage.py --strict --sdk-root .
+        run: python3 conformance/check_driver_coverage.py --strict --sdk-root . --kit-root apcore-kit-source
+          --archive-root "$RUNNER_TEMP/apcore-fixture-baseline/conformance/fixtures"
 
 
       - name: Every behavioural decision names an executed case
@@ -337,7 +366,7 @@ jobs:
         # all failures. Those were never backlog — they are the map claiming
         # coverage it does not have, the exact failure this audit spent three
         # corrections on (D-125, D-126, and D-106's authority attribution).
-        run: python3 conformance/check_decision_coverage.py --strict --sdk-root .
+        run: python3 conformance/check_decision_coverage.py --strict --sdk-root . --kit-root apcore-kit-source
 
       - name: A clause one SDK disabled is a claim about that SDK
         # NOT --strict: 24 clauses are disabled in one SDK and live in another,

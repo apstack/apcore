@@ -11,7 +11,7 @@ from apcore.errors import SchemaValidationError
 from apcore.schema.validator import SchemaValidator
 
 if TYPE_CHECKING:
-    from apcore.schema.loader import SchemaLoader
+    from apcore.schema.model import SchemaModelCompiler
 
 
 # --- Inline test models ---
@@ -168,7 +168,7 @@ class TestUnionValidation:
     jsonschema-backed exhaustive check in hardening.validate_schema_dict.
     """
 
-    def test_oneof_ambiguous(self, validator: SchemaValidator, schema_loader: "SchemaLoader") -> None:
+    def test_oneof_ambiguous(self, validator: SchemaValidator, schema_model_compiler: "SchemaModelCompiler") -> None:
         # Two branches both match an integer -> ambiguous.
         schema = {
             "oneOf": [
@@ -176,43 +176,43 @@ class TestUnionValidation:
                 {"type": "integer", "maximum": 100},
             ]
         }
-        model = schema_loader.generate_model(schema, "AmbiguousUnion")
+        model = schema_model_compiler.generate_model(schema, "AmbiguousUnion")
         result = validator.validate(5, model)
         assert result.valid is False
         assert result.error_code == "SCHEMA_UNION_AMBIGUOUS"
 
-    def test_oneof_no_match(self, validator: SchemaValidator, schema_loader: "SchemaLoader") -> None:
+    def test_oneof_no_match(self, validator: SchemaValidator, schema_model_compiler: "SchemaModelCompiler") -> None:
         schema = {
             "oneOf": [
                 {"type": "integer"},
                 {"type": "boolean"},
             ]
         }
-        model = schema_loader.generate_model(schema, "NoMatchUnion")
+        model = schema_model_compiler.generate_model(schema, "NoMatchUnion")
         result = validator.validate("a string", model)
         assert result.valid is False
         assert result.error_code == "SCHEMA_UNION_NO_MATCH"
 
-    def test_oneof_single_match_valid(self, validator: SchemaValidator, schema_loader: "SchemaLoader") -> None:
+    def test_oneof_single_match_valid(self, validator: SchemaValidator, schema_model_compiler: "SchemaModelCompiler") -> None:
         schema = {
             "oneOf": [
                 {"type": "integer"},
                 {"type": "string"},
             ]
         }
-        model = schema_loader.generate_model(schema, "SingleMatchUnion")
+        model = schema_model_compiler.generate_model(schema, "SingleMatchUnion")
         result = validator.validate(42, model)
         assert result.valid is True
         assert result.error_code is None
 
-    def test_anyof_no_match(self, validator: SchemaValidator, schema_loader: "SchemaLoader") -> None:
+    def test_anyof_no_match(self, validator: SchemaValidator, schema_model_compiler: "SchemaModelCompiler") -> None:
         schema = {
             "anyOf": [
                 {"type": "integer"},
                 {"type": "boolean"},
             ]
         }
-        model = schema_loader.generate_model(schema, "AnyOfNoMatch")
+        model = schema_model_compiler.generate_model(schema, "AnyOfNoMatch")
         result = validator.validate("nope", model)
         assert result.valid is False
         assert result.error_code == "SCHEMA_UNION_NO_MATCH"
@@ -346,7 +346,7 @@ class TestCoercionKnobTable:
     )
     def test_accepted_set_coerces_to_the_pinned_value(
         self,
-        schema_loader: "SchemaLoader",
+        schema_model_compiler: "SchemaModelCompiler",
         schema_name: str,
         data: dict,
         coerced: dict,
@@ -357,7 +357,7 @@ class TestCoercionKnobTable:
         and an implementation coercing every non-empty string to True passes a
         validity-only check on both boolean rows.
         """
-        model = schema_loader.generate_model(getattr(self, schema_name), f"Accept_{schema_name}_{data}")
+        model = schema_model_compiler.generate_model(getattr(self, schema_name), f"Accept_{schema_name}_{data}")
         assert SchemaValidator(coerce_types=True).validate(data, model).valid is True
         produced = SchemaValidator(coerce_types=True).validate_input(data, model)
         for key, expected in coerced.items():
@@ -392,7 +392,7 @@ class TestCoercionKnobTable:
     )
     def test_everything_else_is_rejected_in_both_modes(
         self,
-        schema_loader: "SchemaLoader",
+        schema_model_compiler: "SchemaModelCompiler",
         schema_name: str,
         data: dict,
     ) -> None:
@@ -404,13 +404,13 @@ class TestCoercionKnobTable:
         ``0`` a MUST-reject for boolean, so accepting the string put two paths of
         one SDK on opposite sides of a single value.
         """
-        model = schema_loader.generate_model(getattr(self, schema_name), f"Reject_{schema_name}_{data}")
+        model = schema_model_compiler.generate_model(getattr(self, schema_name), f"Reject_{schema_name}_{data}")
         assert SchemaValidator(coerce_types=True).validate(data, model).valid is False
         assert SchemaValidator(coerce_types=False).validate(data, model).valid is False
 
     @pytest.mark.parametrize("spelling", ["true", "false"])
     def test_strict_path_still_rejects_json_boolean_spellings(
-        self, schema_loader: "SchemaLoader", spelling: str
+        self, schema_model_compiler: "SchemaModelCompiler", spelling: str
     ) -> None:
         """`_require_bool` keeps its job: R5 makes this a MUST at the boundary.
 
@@ -418,10 +418,10 @@ class TestCoercionKnobTable:
         answering differently for one schema and input is the failure TYPE_MAPPING
         §11 exists to prevent.
         """
-        model = schema_loader.generate_model(self.BOOL_SCHEMA, f"Strict_{spelling}")
+        model = schema_model_compiler.generate_model(self.BOOL_SCHEMA, f"Strict_{spelling}")
         assert SchemaValidator(coerce_types=False).validate({"flag": spelling}, model).valid is False
 
-    def test_coercion_reaches_nested_objects_and_arrays(self, schema_loader: "SchemaLoader") -> None:
+    def test_coercion_reaches_nested_objects_and_arrays(self, schema_model_compiler: "SchemaModelCompiler") -> None:
         """The pre-pass walks `properties` and `items`, matching TS/Rust `coerceValue`."""
         schema = {
             "type": "object",
@@ -430,29 +430,29 @@ class TestCoercionKnobTable:
                 "flags": {"type": "array", "items": {"type": "boolean"}},
             },
         }
-        model = schema_loader.generate_model(schema, "NestedCoerce")
+        model = schema_model_compiler.generate_model(schema, "NestedCoerce")
         data = {"inner": {"flag": "true"}, "flags": ["true", "false"]}
         assert SchemaValidator(coerce_types=True).validate(data, model).valid is True
         produced = SchemaValidator(coerce_types=True).validate_input(data, model)
         assert produced["inner"]["flag"] is True
         assert produced["flags"] == [True, False]
 
-    def test_pre_pass_does_not_mutate_caller_input(self, schema_loader: "SchemaLoader") -> None:
+    def test_pre_pass_does_not_mutate_caller_input(self, schema_model_compiler: "SchemaModelCompiler") -> None:
         """A validator that rewrites the dict it was handed is a surprise the
         caller never opted into; only the copy passed to Pydantic is coerced."""
-        model = schema_loader.generate_model(self.BOOL_SCHEMA, "NoMutate")
+        model = schema_model_compiler.generate_model(self.BOOL_SCHEMA, "NoMutate")
         data = {"flag": "true"}
         SchemaValidator(coerce_types=True).validate(data, model)
         assert data == {"flag": "true"}
 
-    def test_default_is_no_coercion(self, schema_loader: "SchemaLoader") -> None:
+    def test_default_is_no_coercion(self, schema_model_compiler: "SchemaModelCompiler") -> None:
         """`coerce_types` defaults to False — the boundary's behaviour, and the
         other two SDKs' default (TYPE_MAPPING §11).
 
         Asserted on behaviour rather than on the private flag: a default that is
         `False` and read by nothing would satisfy the flag check.
         """
-        model = schema_loader.generate_model(self.BOOL_SCHEMA, "DefaultKnob")
+        model = schema_model_compiler.generate_model(self.BOOL_SCHEMA, "DefaultKnob")
         assert SchemaValidator().validate({"flag": "true"}, model).valid is False
-        int_model = schema_loader.generate_model(self.INT_SCHEMA, "DefaultKnobInt")
+        int_model = schema_model_compiler.generate_model(self.INT_SCHEMA, "DefaultKnobInt")
         assert SchemaValidator().validate({"count": "42"}, int_model).valid is False

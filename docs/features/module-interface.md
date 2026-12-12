@@ -110,7 +110,7 @@ Publish the replacement
 
 `on_suspend()` return values MUST be JSON-serializable. `on_resume()` MUST tolerate missing or extra keys (versions may differ). Publication of the replacement requires a successful `on_load()`.
 
-The Python and Rust watchers run the state handoff when they replace a module. In Rust the discoverer or its factory supplies the replacement instance. TypeScript emits a notification so the application can arrange its own replacement. An explicit `system.control.reload_module` also supports state handoff in every SDK. See [Registry hot reload](./registry-system.md#hot-reload-development-mode).
+In 0.35, Kit's `ManagedReloader` runs the state handoff around a Registry replacement. The host supplies the candidate loader and decides when to request a reload. See [Explicit module replacement](./registry-system.md#explicit-module-replacement).
 
 #### Drain and recovery hooks
 
@@ -556,7 +556,7 @@ native diagnostics with the SDK-specific APIs below.
 
     <!-- executable-example: typed-module -->
     ```python
-    from apcore import APCore
+    from apcore import APCore, APCoreOptions, AllowAllAuthorizer, NoopAuditSink
     from pydantic import BaseModel
 
 
@@ -564,7 +564,7 @@ native diagnostics with the SDK-specific APIs below.
         note_id: str
 
 
-    client = APCore()
+    client = APCore(options=APCoreOptions(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()))
 
 
     @client.module("notes.lookup", description="Look up a note")
@@ -598,10 +598,10 @@ native diagnostics with the SDK-specific APIs below.
     <!-- executable-example: typed-module -->
     ```typescript
     import assert from 'node:assert/strict';
-    import { APCore } from 'apcore-js';
+    import { APCore, AllowAllAuthorizer, NoopAuditSink } from 'apcore-js';
     import { z } from 'zod/v4';
 
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
     const lookup = await client.define({
       id: 'notes.lookup',
       description: 'Look up a note',
@@ -630,9 +630,12 @@ native diagnostics with the SDK-specific APIs below.
 
     <!-- executable-example: typed-module -->
     ```rust
-    use apcore::{APCore, ModuleError, ModulePack};
+    use apcore::{
+        APCore, AllowAllAuthorizer, GovernedClientOptions, GovernedConfig, ModuleError, ModulePack, NoopAuditSink,
+    };
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
+    use std::sync::Arc;
 
     #[derive(Deserialize, JsonSchema, Serialize)]
     struct Note {
@@ -649,7 +652,13 @@ native diagnostics with the SDK-specific APIs below.
 
     #[tokio::main]
     async fn main() -> Result<(), ModuleError> {
-        let client = APCore::new();
+        let mut governed_config = GovernedConfig::default();
+        governed_config.authorizer = Some(Arc::new(AllowAllAuthorizer));
+        governed_config.audit_sink = Some(Arc::new(NoopAuditSink));
+        let client = APCore::in_memory_governed(GovernedClientOptions {
+            governed_config,
+            ..Default::default()
+        });
         NOTES.register(&client)?;
         let note = lookup::HANDLE
             .invoke(&client, Note { note_id: "note-1".into() }, None)

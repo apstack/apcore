@@ -14,13 +14,14 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, Mapping, Protocol, Type
 
 from apcore.call_budget import CallBudget, _CallReservation
 from apcore.cancel import CancelToken, _AwaitDeadlineExpired, _await_with_cancellation
-from apcore.context_keys import TRACING_SAMPLED, _current_trace_span, _middleware_data
+from apcore.context_keys import TRACING_SAMPLED, _current_trace_span, invocation_middleware_data
 from apcore.errors import InvalidInputError, ModuleTimeoutError
 from apcore.trace_context import _valid_inbound_parent_id
 
 if TYPE_CHECKING:
     from contextlib import AsyncExitStack
 
+    from apcore.audit import AuditRecoveryPayload, ExecutionState
     from apcore.clock import Clock
     from apcore.trace_context import TraceParent
 
@@ -364,6 +365,13 @@ ElicitationHandler = Callable[[str, dict[str, Any] | None], Awaitable[Elicitatio
 
 
 @dataclass
+class _AuditDiagnosticCapture:
+    claimed: bool = False
+    payload: AuditRecoveryPayload | None = None
+    settled_execution_state: ExecutionState | None = None
+
+
+@dataclass
 class Context(Generic[T]):
     """Module execution context."""
 
@@ -387,6 +395,7 @@ class Context(Generic[T]):
     governance_projection: GovernanceProjection | None = field(default=None, repr=False)
     _execution_scope: AsyncExitStack | None = field(default=None, init=False, repr=False, compare=False)
     _invocation_data: dict[str, Any] | None = field(default=None, init=False, repr=False, compare=False)
+    _governed_duration_ms: int | None = field(default=None, init=False, repr=False, compare=False)
     _local_parent_span: Any = field(default=None, init=False, repr=False, compare=False)
     _parent_sampled: bool | None = field(default=None, init=False, repr=False, compare=False)
     _inbound_trace_parent: TraceParent | None = field(default=None, init=False, repr=False, compare=False)
@@ -394,6 +403,14 @@ class Context(Generic[T]):
     _elicitation_handler: ElicitationHandler | None = field(default=None, init=False, repr=False, compare=False)
     _call_budget: CallBudget | None = field(default=None, init=False, repr=False, compare=False)
     _budget_reservation: _CallReservation | None = field(default=None, init=False, repr=False, compare=False)
+    _pending_audit_capture: _AuditDiagnosticCapture | None = field(default=None, init=False, repr=False, compare=False)
+    _active_audit_capture: _AuditDiagnosticCapture | None = field(default=None, init=False, repr=False, compare=False)
+    _audit_diagnostic: AuditRecoveryPayload | None = field(default=None, init=False, repr=False, compare=False)
+
+    @property
+    def execution_duration_ms(self) -> int | None:
+        """Elapsed business execution time, available to governed outcome observers."""
+        return self._governed_duration_ms
 
     @classmethod
     def create(
@@ -500,6 +517,36 @@ class Context(Generic[T]):
         context._call_budget = budget
         context._budget_reservation = None
         return context
+
+    def on_execution_exit(self, callback: Callable[[], None]) -> None:
+        """Run a cleanup callback when the active execution scope exits."""
+        if self._execution_scope is not None:
+            self._execution_scope.callback(callback)
+
+    def with_audit_diagnostic_capture(self) -> Context[T]:
+        """Return a context that captures the next governed invocation's audit diagnostic."""
+        context = self._with_local_binding()
+        context._pending_audit_capture = _AuditDiagnosticCapture()
+        context._active_audit_capture = None
+        context._audit_diagnostic = None
+        return context
+
+    @property
+    def audit_diagnostic(self) -> AuditRecoveryPayload | None:
+        """Return the diagnostic recorded for this capture, if any."""
+        return self._pending_audit_capture.payload if self._pending_audit_capture is not None else None
+
+    @property
+    def settled_execution_state(self) -> ExecutionState | None:
+        """Return the captured execution state after outcome audit handling."""
+        capture = self._pending_audit_capture
+        return capture.settled_execution_state if capture is not None else None
+
+    def _claim_audit_capture(self, invocation: Context[T]) -> None:
+        capture = self._pending_audit_capture
+        if capture is not None and not capture.claimed:
+            capture.claimed = True
+            invocation._active_audit_capture = capture
 
     def record_cost(self, actual: int) -> None:
         """Replace this attempt's estimated cost with its one actual cost report."""
@@ -641,7 +688,7 @@ class Context(Generic[T]):
         )
         child._invocation_data = {}
         child._local_parent_span = _current_trace_span(self, include_parent=True)
-        child._parent_sampled = _middleware_data(self).get(TRACING_SAMPLED.name, self._parent_sampled)
+        child._parent_sampled = invocation_middleware_data(self).get(TRACING_SAMPLED.name, self._parent_sampled)
         child._inbound_trace_parent = self._inbound_trace_parent
         child._progress_reporter = self._progress_reporter
         child._elicitation_handler = self._elicitation_handler

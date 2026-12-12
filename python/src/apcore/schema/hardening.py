@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from referencing._core import Resolver
     from referencing.jsonschema import Schema
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft7Validator, Draft202012Validator
 from jsonschema.exceptions import ValidationError as JsonschemaError
 from jsonschema.validators import extend
 from pydantic import BaseModel
@@ -35,6 +35,12 @@ from referencing.jsonschema import DRAFT202012
 
 from apcore.errors import SchemaParseError
 from apcore.schema._artifact_assertions import lower_artifact_assertions
+from apcore.schema._ecmascript import (
+    validate_additional_properties,
+    validate_pattern,
+    validate_pattern_properties,
+    validate_unevaluated_properties,
+)
 from apcore.schema.types import SchemaValidationErrorDetail, SchemaValidationResult, _validation_failure_message
 
 __all__ = ["content_hash", "validate_schema_dict", "warn_format_violations"]
@@ -69,11 +75,21 @@ def _validate_multiple_of(validator: Any, divisor: Any, instance: Any, schema: A
         yield from Draft202012Validator.VALIDATORS["multipleOf"](validator, divisor, instance, schema)
 
 
-_Draft202012DecimalValidator = extend(Draft202012Validator, validators={"multipleOf": _validate_multiple_of})
+_Draft202012CoreValidator = extend(
+    Draft202012Validator,
+    validators={
+        "multipleOf": _validate_multiple_of,
+        "pattern": validate_pattern,
+        "patternProperties": validate_pattern_properties,
+        "additionalProperties": validate_additional_properties,
+        "unevaluatedProperties": validate_unevaluated_properties,
+        "dependencies": Draft7Validator.VALIDATORS["dependencies"],
+    },
+)
 _DRAFT202012_URI = Draft202012Validator.META_SCHEMA["$id"]
 
 
-def _inherit_decimal_dialect(schema: dict[str, Any]) -> dict[str, Any]:
+def _inherit_core_dialect(schema: dict[str, Any]) -> dict[str, Any]:
     """Let explicit Draft 2020-12 subschemas inherit the extended validator."""
     pending: list[Schema] = [schema]
     seen: set[int] = set()
@@ -194,8 +210,8 @@ def validate_schema_dict(data: Any, schema: dict[str, Any]) -> SchemaValidationR
 def _validate_schema(
     data: Any, schema: dict[str, Any], *, artifact: bool = False, warn_formats: bool = True
 ) -> SchemaValidationResult:
-    validation_schema = _inherit_decimal_dialect(schema)
-    validator = _Draft202012DecimalValidator(validation_schema, registry=Registry())
+    validation_schema = _inherit_core_dialect(schema)
+    validator = _Draft202012CoreValidator(validation_schema, registry=Registry())
     try:
         raw_errors = list(validator.iter_errors(data))
     except Unresolvable:
@@ -245,7 +261,7 @@ def warn_format_violations(data: Any, model: Any) -> None:
         data = data.model_dump(mode="json")
     lowered = getattr(model, "__apcore_artifact_validation_schema__", None)
     validation_schema = lowered if isinstance(lowered, dict) else source_schema
-    _check_formats_and_warn(data, _inherit_decimal_dialect(validation_schema))
+    _check_formats_and_warn(data, _inherit_core_dialect(validation_schema))
 
 
 # Sub-schema keywords whose value is itself a schema (or a collection of them).
@@ -387,7 +403,7 @@ def _check_formats_and_warn(
                     branch_scope = resolver.in_subresource(DRAFT202012.create_resource(branch))
                     # jsonschema accepts the active resolver, but its typing
                     # omits the keyword. Keep the branch's document scope.
-                    predicate = _Draft202012DecimalValidator(branch, _resolver=branch_scope)
+                    predicate = _Draft202012CoreValidator(branch, _resolver=branch_scope)
                     try:
                         valid = predicate.is_valid(data)
                     except Unresolvable:

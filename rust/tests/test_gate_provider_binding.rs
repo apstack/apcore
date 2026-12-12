@@ -8,13 +8,13 @@
 //! executor's, injected per call — and these tests pin that for each of the
 //! three providers, on the exact shape of the original repro.
 
+use crate::access_provider::TestAccessProvider;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use apcore::acl::ACL;
 use apcore::approval::AlwaysDenyHandler;
 use apcore::builtin_steps::build_standard_strategy;
-use apcore::config::Config;
+use apcore::executor::ExecutorSettings;
 use apcore::context::Context;
 use apcore::errors::{ErrorCode, ModuleError};
 use apcore::module::{Module, ModuleAnnotations};
@@ -81,13 +81,13 @@ fn executor_on_instance(requires_approval: bool) -> Executor {
         descriptor,
     )
     .expect("register");
-    Executor::with_strategy(reg, Arc::new(Config::default()), build_standard_strategy())
+    Executor::with_settings_and_strategy(reg, ExecutorSettings::default(), build_standard_strategy())
 }
 
 #[tokio::test]
 async fn instance_strategy_enforces_executor_acl() {
     let mut executor = executor_on_instance(false);
-    executor.set_acl(ACL::new(vec![], "deny", None));
+    executor.set_acl(TestAccessProvider::new("deny", false));
 
     let err = executor
         .call(MODULE_ID, json!({}), None, None)

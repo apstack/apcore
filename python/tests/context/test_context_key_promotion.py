@@ -9,10 +9,8 @@ import pytest
 from apcore import ContextKey
 from apcore.context import Context
 from apcore.context_keys import (
-    LOGGING_START,
     METRICS_STARTS,
     REDACTED_OUTPUT,
-    RETRY_COUNT_BASE,
     TRACING_SAMPLED,
     TRACING_SPANS,
 )
@@ -22,9 +20,7 @@ def test_builtin_identifiers() -> None:
     assert TRACING_SPANS.name == "_apcore.mw.tracing.spans"
     assert TRACING_SAMPLED.name == "_apcore.mw.tracing.sampled"
     assert METRICS_STARTS.name == "_apcore.mw.metrics.starts"
-    assert LOGGING_START.name == "_apcore.mw.logging.start_time"
     assert REDACTED_OUTPUT.name == "_apcore.executor.redacted_output"
-    assert RETRY_COUNT_BASE.name == "_apcore.mw.retry.count"
 
 
 def test_key_anchored_api_roundtrip(make_context: Callable[[], Context]) -> None:
@@ -65,12 +61,10 @@ def test_context_key_exported_from_top_level() -> None:
 
 
 def test_builtin_constants_exported_from_top_level() -> None:
-    """All 6 built-in constants must be importable from the apcore package."""
+    """The built-in constants must be importable from the apcore package."""
     from apcore import (  # noqa: F401
-        LOGGING_START as LS,
         METRICS_STARTS as MS,
         REDACTED_OUTPUT as RO,
-        RETRY_COUNT_BASE as RC,
         TRACING_SAMPLED as TS,
         TRACING_SPANS as TSpans,
     )
@@ -78,9 +72,7 @@ def test_builtin_constants_exported_from_top_level() -> None:
     assert TSpans is TRACING_SPANS
     assert TS is TRACING_SAMPLED
     assert MS is METRICS_STARTS
-    assert LS is LOGGING_START
     assert RO is REDACTED_OUTPUT
-    assert RC is RETRY_COUNT_BASE
 
 
 def test_context_key_frozen() -> None:

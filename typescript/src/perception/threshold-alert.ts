@@ -159,7 +159,7 @@ export class ThresholdAlertMiddleware extends Middleware {
   }
 
   private _popDuration(context: Context): number {
-    const govDur = context.data['_apcore.governed.duration_ms'];
+    const govDur = context.executionDurationMs;
     if (typeof govDur === 'number' && Number.isFinite(govDur)) {
       return Math.max(0, govDur);
     }

@@ -9,6 +9,11 @@
 //! - A-D-EXEC-004 (D-19): `call_with_trace` runs `on_error` recovery and
 //!   returns `(recovered_value, trace)` on successful recovery.
 
+#[path = "legacy_client.rs"]
+mod legacy_client;
+#[path = "legacy_retry/mod.rs"]
+mod legacy_retry;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -18,10 +23,8 @@ use apcore::cancel::CancelToken;
 use apcore::context::{Context, Identity};
 use apcore::errors::{ErrorCode, ModuleError};
 use apcore::middleware::base::Middleware;
-use apcore::middleware::{RetryConfig, RetryMiddleware};
 use apcore::module::{Module, ModuleAnnotations};
 use apcore::registry::{ModuleDescriptor, Registry};
-use apcore::APCore;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
@@ -258,8 +261,8 @@ async fn per_module_timeout_overrides_default() {
     // The module sleeps for 200 ms; per-module timeout pinned to 50 ms via
     // annotations.extra["resources"]["timeout"]. The call MUST time out
     // before the module returns, regardless of the executor default
-    // timeout (which is 30 000 ms in Config::default()).
-    let client = APCore::new();
+    // timeout (which is 30 000 ms in ExecutorSettings::default()).
+    let client = legacy_client::legacy_client();
     register_with_timeout(
         client.registry(),
         "slow.module",
@@ -315,7 +318,7 @@ impl Module for IdempotentSleepModule {
 
 #[tokio::test]
 async fn per_module_timeout_is_retryable_when_idempotent() {
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     register_with_timeout(
         client.registry(),
         "slow.idempotent",
@@ -371,7 +374,7 @@ fn register_with_raw_timeout(
 
 #[tokio::test]
 async fn before_middleware_error_invokes_recovery_on_error() {
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     client
         .register("ok.module", Box::new(SleepModule { delay_ms: 1 }))
         .unwrap();
@@ -400,7 +403,7 @@ async fn before_middleware_error_invokes_recovery_on_error() {
 
 #[tokio::test]
 async fn negative_declared_timeout_is_rejected() {
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     register_with_raw_timeout(
         client.registry(),
         "neg.timeout.module",
@@ -425,7 +428,7 @@ async fn negative_declared_timeout_is_rejected() {
 
 #[tokio::test]
 async fn cancel_observed_at_call_chain_guard_short_circuits_pipeline() {
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     client
         .register("slow.module", Box::new(SleepModule { delay_ms: 500 }))
         .unwrap();
@@ -460,7 +463,7 @@ async fn cancel_observed_at_call_chain_guard_short_circuits_pipeline() {
 
 #[tokio::test]
 async fn cancellation_does_not_invoke_on_error_middleware() {
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     let swallowing = SwallowingMiddleware {
         on_error_calls: Arc::new(AtomicUsize::new(0)),
     };
@@ -500,7 +503,7 @@ async fn cancellation_does_not_invoke_on_error_middleware() {
 
 #[tokio::test]
 async fn call_with_trace_runs_on_error_recovery() {
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     client
         .use_middleware(Box::new(RecoveringMiddleware))
         .expect("middleware registration");
@@ -559,12 +562,9 @@ impl Module for TransientModule {
 #[tokio::test]
 async fn test_executor_retry_preserves_call_identity_and_trace() {
     for traced in [false, true] {
-        let client = APCore::new();
-        let mut retry = RetryConfig::default();
-        retry.base_delay_ms = 0;
-        retry.jitter = false;
+        let client = legacy_client::legacy_client();
         client
-            .use_middleware(Box::new(RetryMiddleware::new(retry)))
+            .use_middleware(Box::new(legacy_retry::LegacyRetry::new(3)))
             .unwrap();
         client
             .register(
@@ -603,7 +603,7 @@ async fn test_executor_retry_preserves_call_identity_and_trace() {
 
 #[tokio::test]
 async fn test_call_with_trace_rejects_invalid_module_id() {
-    let client = APCore::new();
+    let client = legacy_client::legacy_client();
     let result = client
         .executor()
         .call_with_trace("INVALID", json!({}), None, None, None)
@@ -662,7 +662,7 @@ async fn execution_closes_the_middleware_chain_that_entered() {
         let hooks = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let mut client = APCore::new();
+        let mut client = legacy_client::legacy_client();
         let entered = client
             .use_middleware_handle(Box::new(Hooks("entered", hooks.clone())))
             .unwrap();
@@ -730,8 +730,10 @@ async fn stream_fallback_honours_per_module_timeout() {
         Box::new(SleepModule { delay_ms: 5_000 }),
         50,
     );
-    let executor =
-        apcore::executor::Executor::new(registry, Arc::new(apcore::config::Config::default()));
+    let executor = apcore::executor::Executor::with_settings(
+        registry,
+        apcore::executor::ExecutorSettings::default(),
+    );
 
     let started = std::time::Instant::now();
     let mut stream = executor.stream("slow.module", json!({}), None, None);
@@ -804,9 +806,9 @@ async fn call_with_trace_surfaces_a_pipeline_abort_like_call_does() {
         .replace("acl_check", Box::new(AbortingStep))
         .expect("acl_check is replaceable");
 
-    let executor = apcore::executor::Executor::with_strategy(
+    let executor = apcore::executor::Executor::with_settings_and_strategy(
         registry,
-        Arc::new(apcore::config::Config::default()),
+        apcore::executor::ExecutorSettings::default(),
         strategy,
     );
 
@@ -884,14 +886,8 @@ async fn validate_does_not_introspect_a_disabled_module() {
         1_000,
     );
 
-    let toggle_state = Arc::new(apcore::sys_modules::ToggleState::new());
-    toggle_state.disable("executor.fs.delete_file");
-
-    let mut executor = apcore::executor::Executor::new(
-        Arc::clone(&registry),
-        Arc::new(apcore::config::Config::default()),
-    );
-    executor.set_toggle_state(toggle_state);
+    registry.disable("executor.fs.delete_file").unwrap();
+    let executor = apcore::executor::Executor::new_default(registry);
 
     let result = executor
         .validate("executor.fs.delete_file", &json!({}), None)
@@ -924,8 +920,10 @@ async fn validate_still_introspects_an_enabled_module() {
         }),
         1_000,
     );
-    let executor =
-        apcore::executor::Executor::new(registry, Arc::new(apcore::config::Config::default()));
+    let executor = apcore::executor::Executor::with_settings(
+        registry,
+        apcore::executor::ExecutorSettings::default(),
+    );
 
     let result = executor
         .validate("executor.fs.read_file", &json!({}), None)

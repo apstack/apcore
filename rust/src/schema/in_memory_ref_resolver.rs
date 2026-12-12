@@ -19,6 +19,12 @@ pub struct InMemoryRefResolver {
     max_depth: usize,
 }
 
+#[derive(Clone, Copy)]
+struct DocumentBase<'a> {
+    document: &'a Value,
+    fallback: Option<&'a Value>,
+}
+
 impl Default for InMemoryRefResolver {
     fn default() -> Self {
         Self::new(HashMap::new(), 32)
@@ -39,13 +45,45 @@ impl InMemoryRefResolver {
         self.documents.insert(doc_id.into(), document);
     }
 
+    #[must_use]
+    pub fn max_depth(&self) -> usize {
+        self.max_depth
+    }
+
     /// Resolve all `$ref` nodes in `schema` purely in memory.
     ///
     /// # Errors
     /// Returns [`ErrorCode::SchemaCircularRef`], [`ErrorCode::SchemaMaxDepthExceeded`],
     /// or [`ErrorCode::SchemaNotFound`] on invalid/cyclic/deep/missing references.
     pub fn resolve(&self, schema: &Value) -> Result<Value, ModuleError> {
-        let root_doc_id = schema
+        self.resolve_with_base(
+            schema,
+            DocumentBase {
+                document: schema,
+                fallback: None,
+            },
+        )
+    }
+
+    /// Resolve a node relative to its containing document. Local pointers may
+    /// fall back to the node's own definitions when the document has no target.
+    /// References into another document use that document's definitions alone.
+    pub fn resolve_in_document(
+        &self,
+        node: &Value,
+        document: &Value,
+        fallback: Option<&Value>,
+    ) -> Result<Value, ModuleError> {
+        self.resolve_with_base(node, DocumentBase { document, fallback })
+    }
+
+    fn resolve_with_base(
+        &self,
+        node: &Value,
+        base: DocumentBase<'_>,
+    ) -> Result<Value, ModuleError> {
+        let root_doc_id = base
+            .document
             .get("$id")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
@@ -55,13 +93,13 @@ impl InMemoryRefResolver {
         if !root_doc_id.is_empty() {
             visited.insert((String::new(), String::new()));
         }
-        self.resolve_node(schema, schema, root_doc_id, root_doc_id, &visited, 0)
+        self.resolve_node(node, base, root_doc_id, root_doc_id, &visited, 0)
     }
 
     fn resolve_node(
         &self,
         node: &Value,
-        root_doc: &Value,
+        base: DocumentBase<'_>,
         current_doc_id: &str,
         entry_root_doc_id: &str,
         visited: &HashSet<(String, String)>,
@@ -77,7 +115,7 @@ impl InMemoryRefResolver {
                         .collect();
                     return self.resolve_ref(
                         ref_str,
-                        root_doc,
+                        base,
                         current_doc_id,
                         entry_root_doc_id,
                         visited,
@@ -92,7 +130,7 @@ impl InMemoryRefResolver {
                         k.clone(),
                         self.resolve_node(
                             v,
-                            root_doc,
+                            base,
                             current_doc_id,
                             entry_root_doc_id,
                             visited,
@@ -107,7 +145,7 @@ impl InMemoryRefResolver {
                 for item in items {
                     out.push(self.resolve_node(
                         item,
-                        root_doc,
+                        base,
                         current_doc_id,
                         entry_root_doc_id,
                         visited,
@@ -124,7 +162,7 @@ impl InMemoryRefResolver {
     fn resolve_ref(
         &self,
         ref_string: &str,
-        root_doc: &Value,
+        base: DocumentBase<'_>,
         current_doc_id: &str,
         entry_root_doc_id: &str,
         visited: &HashSet<(String, String)>,
@@ -148,11 +186,11 @@ impl InMemoryRefResolver {
         };
 
         let (target_root, target_doc_id) = if doc_part.is_empty() {
-            (root_doc, current_doc_id)
+            (base.document, current_doc_id)
         } else if let Some(doc) = self.documents.get(doc_part) {
             (doc, doc_part)
-        } else if root_doc.get("$id").and_then(Value::as_str) == Some(doc_part) {
-            (root_doc, doc_part)
+        } else if base.document.get("$id").and_then(Value::as_str) == Some(doc_part) {
+            (base.document, doc_part)
         } else {
             return Err(ModuleError::new(
                 ErrorCode::SchemaNotFound,
@@ -165,7 +203,7 @@ impl InMemoryRefResolver {
         } else {
             match self.resolve_node(
                 &Value::Object(siblings.clone()),
-                root_doc,
+                base,
                 current_doc_id,
                 entry_root_doc_id,
                 visited,
@@ -199,7 +237,18 @@ impl InMemoryRefResolver {
             return Ok(Value::Object(preserved));
         }
 
-        let target = Self::navigate_pointer(target_root, pointer, ref_string)?;
+        let target_base = DocumentBase {
+            document: target_root,
+            fallback: base
+                .fallback
+                .filter(|_| std::ptr::eq(target_root, base.document)),
+        };
+        let target = Self::navigate_pointer(target_root, pointer, ref_string).or_else(|error| {
+            target_base
+                .fallback
+                .and_then(|node| node.pointer(pointer))
+                .ok_or(error)
+        })?;
         let mut next_visited = visited.clone();
         next_visited.insert(visit_key);
 
@@ -219,7 +268,7 @@ impl InMemoryRefResolver {
                 .unwrap_or_default();
             self.resolve_ref(
                 nested_ref,
-                target_root,
+                target_base,
                 target_doc_id,
                 entry_root_doc_id,
                 &next_visited,
@@ -230,7 +279,7 @@ impl InMemoryRefResolver {
         } else {
             self.resolve_node(
                 target,
-                target_root,
+                target_base,
                 target_doc_id,
                 entry_root_doc_id,
                 &next_visited,

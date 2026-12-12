@@ -5,7 +5,11 @@ Verifies that all expected names are importable from the top-level
 """
 
 import builtins
+import importlib.util
 import re
+import subprocess
+import sys
+from pathlib import Path
 
 import apcore
 
@@ -74,12 +78,51 @@ class TestPublicAPIImports:
 
         assert ModuleDescriptor is not None
 
-    # -- Config --
+    def test_host_extensions_are_absent_from_the_core_root(self):
+        for name in (
+            "AsyncTaskManager",
+            "BindingLoader",
+            "CircuitBreakerMiddleware",
+            "Config",
+            "ConfigError",
+            "ConfigNotFoundError",
+            "ConfigKeyRestrictedError",
+            "EventEmitter",
+            "ExtensionManager",
+            "MetricsCollector",
+            "SchemaLoader",
+            "TaskStoreError",
+            "TracingMiddleware",
+            "build_strategy_from_config",
+            "discover_multi_class",
+        ):
+            assert not hasattr(apcore, name)
 
-    def test_config_importable(self):
-        from apcore import Config
+    def test_migrated_runtime_modules_are_absent(self):
+        assert importlib.util.find_spec("apcore.async_task") is None
+        assert importlib.util.find_spec("apcore.middleware.retry") is None
+        assert importlib.util.find_spec("apcore.middleware.circuit_breaker") is None
+        assert not hasattr(apcore, "CircuitBreakerOpenError")
 
-        assert Config is not None
+    def test_in_memory_client_does_not_import_host_assembly(self):
+        source = Path(apcore.__file__).resolve().parents[1]
+        subprocess.run(
+            [sys.executable, "-c", """
+import sys
+import asyncio
+sys.path.insert(0, sys.argv[1])
+from apcore import APCore
+client = APCore()
+assert client.executor.is_governed
+asyncio.run(client.shutdown())
+assert not set(sys.modules).intersection({
+    'apcore.config', 'apcore.pipeline_config', 'apcore.events', 'apcore.observability',
+    'apcore.schema.loader', 'apcore.registry.filesystem_discovery', 'apcore.registry.watcher', 'apcore.registry.managed_removal',
+    'apcore.async_task',
+})
+""", str(source)],
+            check=True,
+        )
 
     # -- Errors --
 
@@ -102,11 +145,6 @@ class TestPublicAPIImports:
         from apcore import ModuleNotFoundError
 
         assert ModuleNotFoundError is not None
-
-    def test_config_error_importable(self):
-        from apcore import ConfigError
-
-        assert ConfigError is not None
 
     def test_circular_dependency_error_importable(self):
         from apcore import CircularDependencyError
@@ -151,25 +189,11 @@ class TestPublicAPIImports:
 
     # -- ACL --
 
-    def test_acl_importable(self):
-        from apcore import ACL
-
-        assert ACL is not None
-
-    def test_acl_rule_importable(self):
-        from apcore import ACLRule
-
-        assert ACLRule is not None
-
-    def test_condition_outcome_importable(self):
-        from apcore import ConditionOutcome
-
-        assert {o.name for o in ConditionOutcome} == {"SATISFIED", "UNSATISFIED", "UNEVALUABLE"}
-
-    def test_rule_validation_finding_importable(self):
-        from apcore import RuleValidationFinding
-
-        assert RuleValidationFinding is not None
+    def test_rule_engine_is_owned_by_kit(self):
+        assert importlib.util.find_spec("apcore.acl") is None
+        assert importlib.util.find_spec("apcore.acl_handlers") is None
+        assert importlib.util.find_spec("apcore.acl_loader") is None
+        assert all(not hasattr(apcore, name) for name in ("ACL", "ACLRule", "AuditEntry", "ConditionOutcome"))
 
     # -- Middleware --
 
@@ -193,11 +217,6 @@ class TestPublicAPIImports:
 
         assert AfterMiddleware is not None
 
-    def test_logging_middleware_importable(self):
-        from apcore import LoggingMiddleware
-
-        assert LoggingMiddleware is not None
-
     # -- Decorators --
 
     def test_module_decorator_importable(self):
@@ -209,35 +228,6 @@ class TestPublicAPIImports:
         from apcore import FunctionModule
 
         assert FunctionModule is not None
-
-    # -- Extensions --
-
-    def test_extension_manager_importable(self):
-        from apcore import ExtensionManager
-
-        assert ExtensionManager is not None
-
-    def test_extension_point_importable(self):
-        from apcore import ExtensionPoint
-
-        assert ExtensionPoint is not None
-
-    # -- Async tasks --
-
-    def test_async_task_manager_importable(self):
-        from apcore import AsyncTaskManager
-
-        assert AsyncTaskManager is not None
-
-    def test_task_status_importable(self):
-        from apcore import TaskStatus
-
-        assert TaskStatus is not None
-
-    def test_task_info_importable(self):
-        from apcore import TaskInfo
-
-        assert TaskInfo is not None
 
     # -- Trace Context --
 
@@ -251,13 +241,6 @@ class TestPublicAPIImports:
 
         assert TraceParent is not None
 
-    # -- Bindings --
-
-    def test_binding_loader_importable(self):
-        from apcore import BindingLoader
-
-        assert BindingLoader is not None
-
     # -- Utilities --
 
     def test_redact_sensitive_importable(self):
@@ -270,67 +253,12 @@ class TestPublicAPIImports:
 
         assert REDACTED_VALUE == "***REDACTED***"
 
-    # -- Observability --
-
-    def test_tracing_middleware_importable(self):
-        from apcore import TracingMiddleware
-
-        assert TracingMiddleware is not None
-
-    def test_context_logger_importable(self):
-        from apcore import ContextLogger
-
-        assert ContextLogger is not None
-
-    def test_obs_logging_middleware_importable(self):
-        from apcore import ObsLoggingMiddleware
-
-        assert ObsLoggingMiddleware is not None
-
-    def test_metrics_middleware_importable(self):
-        from apcore import MetricsMiddleware
-
-        assert MetricsMiddleware is not None
-
-    def test_metrics_collector_importable(self):
-        from apcore import MetricsCollector
-
-        assert MetricsCollector is not None
-
-    def test_span_importable(self):
-        from apcore import Span
-
-        assert Span is not None
-
-    def test_stdout_exporter_importable(self):
-        from apcore import StdoutExporter
-
-        assert StdoutExporter is not None
-
-    def test_in_memory_exporter_importable(self):
-        from apcore import InMemoryExporter
-
-        assert InMemoryExporter is not None
-
     # -- Registry protocols --
-
-    def test_discoverer_importable(self):
-        from apcore import Discoverer
-
-        assert Discoverer is not None
 
     def test_module_validator_importable(self):
         from apcore import ModuleValidator
 
         assert ModuleValidator is not None
-
-    # -- Multi-class discovery (cross-language root parity: TS/Rust export at root) --
-
-    def test_multi_class_discovery_importable_from_root(self):
-        from apcore import class_name_to_segment, discover_multi_class
-
-        assert class_name_to_segment is not None
-        assert discover_multi_class is not None
 
     # NOTE (audit D1-003): the events-layer CircuitBreakerWrapper / CircuitState
     # are intentionally NOT exposed at the apcore top level (see
@@ -343,14 +271,6 @@ class TestPublicAPIImports:
     def test_module_not_found_error_is_not_builtin(self):
         assert apcore.ModuleNotFoundError is not builtins.ModuleNotFoundError
         assert issubclass(apcore.ModuleNotFoundError, apcore.ModuleError)
-
-    # -- SpanExporter is now exported --
-
-    def test_span_exporter_is_available_from_observability(self):
-        from apcore.observability import SpanExporter
-
-        assert "SpanExporter" not in apcore.__all__
-        assert apcore.SpanExporter is SpanExporter
 
     # -- Version --
 
@@ -432,21 +352,13 @@ class TestPublicAPIImports:
             assert getattr(apcore_mod, name) is getattr(deep, name)
             assert getattr(reg, name) is getattr(deep, name)
 
-    def test_canonical_length_name_matches_multi_class_alias(self):
-        """Tier 2: MAX_MODULE_ID_LEN is a back-compat alias; the canonical
-        cross-SDK name MAX_MODULE_ID_LENGTH must now be public and equal."""
-        import apcore as apcore_mod
-        from apcore.registry import MAX_MODULE_ID_LEN
+    def test_canonical_module_id_length_name_is_exported(self):
+        import apcore
+        from apcore.registry.validation import MAX_MODULE_ID_LENGTH
 
-        assert apcore_mod.MAX_MODULE_ID_LENGTH == MAX_MODULE_ID_LEN
-
-
-class TestPublicAPIAll:
-    """Verify __all__ is comprehensive and matches actual exports."""
+        assert apcore.MAX_MODULE_ID_LENGTH == MAX_MODULE_ID_LENGTH
 
     EXPECTED_NAMES = {
-        "ACL",
-        "ACLRule",
         "APCore",
         "AsyncBoundModule",
         "ApprovalDeniedError",
@@ -468,7 +380,6 @@ class TestPublicAPIAll:
         "CapabilityPage",
         "CapabilitySearchProvider",
         "ModuleSummary",
-        "VisibilityDecision",
         "Context",
         "ElicitationHandler",
         "ElicitationResult",
@@ -481,6 +392,7 @@ class TestPublicAPIAll:
         "PolicyVerdict",
         "ExecutionStrategy",
         "Executor",
+        "ExecutorSettings",
         "Identity",
         "InputRequiredError",
         "InputResume",
@@ -493,7 +405,6 @@ class TestPublicAPIAll:
         "PreviewResult",
         "ProgressReporter",
         "Registry",
-        "ReloadOptions",
         "SchemaExporter",
         "SchemaValidator",
         "ScopedApprovalHandler",
@@ -545,7 +456,6 @@ class TestPublicAPIAll:
         "deadline_race_error_code",
         "safe_check_visibility",
         "APCoreOptions",
-        "ConfigKeyRestrictedError",
         "InMemoryRefResolver",
         "OFFICIAL_LAYER_IDS",
         "OFFICIAL_LAYER_RESERVED_CODES",

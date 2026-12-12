@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from apcore.errors import InvalidInputError
-from apcore.events.emitter import ApCoreEvent, EventEmitter
+from apcore.observer import ObservationEvent
 from apcore.registry import Registry
 from apcore.registry.registry import ErrorCodes
 
@@ -94,33 +94,22 @@ def test_callback_failure_blocks_visibility() -> None:
 
 def test_callback_failure_emits_module_load_failed_event() -> None:
     """on_load failure must emit apcore.registry.module_load_failed via EventEmitter."""
-    emitter = EventEmitter()
     reg = Registry()
-    reg.set_event_emitter(emitter)
-
-    received: list[ApCoreEvent] = []
-
-    class _Recorder:
-        async def on_event(self, event: ApCoreEvent) -> None:
-            if event.event_type == "apcore.registry.module_load_failed":
-                received.append(event)
-
-    emitter.subscribe(_Recorder())
+    received: list[ObservationEvent] = []
+    reg.add_observer(lambda event: received.append(event) if event.event_type == "registry.module_load_failed" else None)
 
     with pytest.raises(ConnectionError):
         reg.register("executor.test.failing2", _FailingModule())
 
-    emitter.flush(timeout=5.0)
-    emitter.shutdown()
 
     assert len(received) == 1
     evt = received[0]
-    assert evt.data["module_id"] == "executor.test.failing2"
-    assert evt.data["error_type"] == "ConnectionError"
-    assert "Failed to reach upstream" in evt.data["error_message"]
-    assert evt.data["callback_name"] == "on_load"
+    assert evt.payload["module_id"] == "executor.test.failing2"
+    assert evt.payload["error_type"] == "ConnectionError"
+    assert "Failed to reach upstream" in evt.payload["error_message"]
+    assert evt.payload["callback_name"] == "on_load"
     for key in ("module_id", "callback_name", "error_type", "error_message", "timestamp"):
-        assert key in evt.data
+        assert key in evt.payload
 
 
 def test_concurrent_same_id_rejects_duplicate() -> None:

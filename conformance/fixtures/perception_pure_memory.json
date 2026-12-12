@@ -71,6 +71,110 @@
       "expected": {
         "alerts_fired": 2
       }
+    },
+    {
+      "id": "error_history_evicts_oldest_first",
+      "description": "When ErrorHistory is at max_total_entries capacity, recording a new error evicts the entry with the oldest last_seen_at timestamp.",
+      "input": {
+        "max_total_entries": 3,
+        "existing_entries": [
+          {
+            "module_id": "executor.a",
+            "code": "ERR_A",
+            "last_seen_at": "2026-01-01T10:00:00Z"
+          },
+          {
+            "module_id": "executor.b",
+            "code": "ERR_B",
+            "last_seen_at": "2026-01-01T11:00:00Z"
+          },
+          {
+            "module_id": "executor.c",
+            "code": "ERR_C",
+            "last_seen_at": "2026-01-01T12:00:00Z"
+          }
+        ],
+        "new_entry": {
+          "module_id": "executor.d",
+          "code": "ERR_D",
+          "last_seen_at": "2026-01-01T13:00:00Z"
+        }
+      },
+      "expected": {
+        "evicted_entry_code": "ERR_A",
+        "remaining_entry_codes": [
+          "ERR_B",
+          "ERR_C",
+          "ERR_D"
+        ],
+        "total_entries": 3
+      },
+      "action": "error_history_replay"
+    },
+    {
+      "id": "error_fingerprint_dedup_same_error",
+      "description": "Recording the same error (same code, module_id, and message) twice results in count=2, not two separate entries.",
+      "input": {
+        "records": [
+          {
+            "module_id": "executor.db.query",
+            "code": "DB_TIMEOUT",
+            "message": "connection timed out"
+          },
+          {
+            "module_id": "executor.db.query",
+            "code": "DB_TIMEOUT",
+            "message": "connection timed out"
+          }
+        ]
+      },
+      "expected": {
+        "total_entries": 1,
+        "entry_count": 2
+      },
+      "action": "error_history_replay"
+    },
+    {
+      "id": "error_fingerprint_normalization",
+      "description": "A message containing a UUID is normalized to <UUID> before fingerprint hashing, so two messages differing only by UUID produce the same fingerprint.",
+      "input": {
+        "module_id": "executor.auth",
+        "code": "TOKEN_INVALID",
+        "messages": [
+          "token a1b2c3d4-e5f6-7890-abcd-ef1234567890 is invalid",
+          "token 00000000-0000-0000-0000-000000000001 is invalid"
+        ]
+      },
+      "expected": {
+        "normalized_messages": [
+          "token <uuid> is invalid",
+          "token <uuid> is invalid"
+        ],
+        "fingerprints_equal": true
+      },
+      "action": "error_history_replay"
+    },
+    {
+      "id": "fingerprint_different_errors_no_collision",
+      "description": "Two errors with different error codes produce different fingerprints (no hash collision).",
+      "input": {
+        "entries": [
+          {
+            "module_id": "executor.db.query",
+            "code": "DB_TIMEOUT",
+            "message": "connection timed out"
+          },
+          {
+            "module_id": "executor.db.query",
+            "code": "DB_CONN_REFUSED",
+            "message": "connection timed out"
+          }
+        ]
+      },
+      "expected": {
+        "fingerprints_equal": false
+      },
+      "action": "error_history_replay"
     }
   ]
 }

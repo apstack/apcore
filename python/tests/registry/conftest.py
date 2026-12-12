@@ -121,7 +121,7 @@ def tmp_extensions_dir(tmp_path: Path) -> Path:
 @pytest.fixture
 def registry(tmp_extensions_dir: Path) -> Registry:
     """Create a Registry pointed at tmp_extensions_dir (discover NOT called)."""
-    return Registry(extensions_dir=str(tmp_extensions_dir))
+    return Registry()
 
 
 @pytest.fixture

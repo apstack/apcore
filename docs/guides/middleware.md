@@ -1024,7 +1024,7 @@ A step declares whether it is **pure**. `validate()` runs only pure steps, so an
             Box::new(CallBudgetStep { max_calls: 1000, counts: Mutex::new(HashMap::new()) }),
         )?;
         let executor = Executor::with_strategy(Registry::new(), Config::default(), strategy);
-        Ok(APCore::with_options(None, Some(executor), None, None))
+        Ok(APCore::with_executor(executor))
     }
     ```
 
@@ -1049,7 +1049,8 @@ Adding retry and a circuit breaker:
 === "Python"
 
     ```python
-    from apcore import APCore, CircuitBreakerMiddleware, RetryConfig, RetryMiddleware
+    from apcore import APCore
+    from apcore_kit.runtime import CircuitBreakerMiddleware, RetryConfig, RetryMiddleware
 
     client = APCore()
     client.use(RetryMiddleware(RetryConfig(max_retries=3, base_delay_ms=200)))

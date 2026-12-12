@@ -25,7 +25,7 @@ description: "APCore facade over Registry, Executor, Config: zero- or full-confi
     **Unified Facade**
 
     - Provide a single `APCore` class that wraps a Registry and an Executor, and optionally a Config and a MetricsCollector.
-    - Accept configuration as a `Config` object (`Config.load(path)` loads one from a file). Rust additionally offers `APCore::from_path(path)`.
+    - Accept configuration as a `Config` object (`Config.load(path)` loads one from a file). Rust hosts load file configuration through Kit’s `Config` and `AppBuilder`.
     - If no Registry or Executor is supplied, the client **MUST** create them. When an Executor is supplied, its Registry is used and a separately supplied `registry` is ignored.
     - If a Config with `sys_modules.enabled: true` is supplied, the client **MUST** register the system modules and their middleware (see [Construction with a Config](#construction-with-a-config)).
 
@@ -55,8 +55,8 @@ description: "APCore facade over Registry, Executor, Config: zero- or full-confi
 | Mode | How | System modules |
 |------|-----|----------------|
 | Zero-config | `APCore()` / `new APCore()` / `APCore::new()` | No |
-| With a Config | `APCore(config=Config.load(...))` / `new APCore({ config })` / `APCore::with_config(config)` or `APCore::from_path(path)` | If `sys_modules.enabled` |
-| Pre-built components | Pass `registry` and/or `executor` (Rust: `with_components`, `with_options`) | If the Config enables them |
+| With a Config | `APCore(config=Config.load(...))` / `new APCore({ config })` / Kit Rust `AppBuilder::new().with_config(config).build()` | If `sys_modules.enabled` |
+| Pre-built components | Pass `registry` and/or `executor` (Rust: `APCore::with_executor` or Kit `AppBuilder`) | If the Config enables them |
 
 ### Construction with a Config
 
@@ -83,10 +83,11 @@ A supplied Registry or Executor can retain modules and middleware installed befo
 
 === "Python"
     ```python
-    from apcore import APCore, Config
+    from apcore_kit.app import create_app
+    from apcore_kit.config import Config
 
-    config = Config({"sys_modules": {"enabled": True}})
-    client = APCore(config=config, fail_on_error=True)
+    config = Config({"sys_modules": {"enabled": True, "fail_on_error": True}})
+    client = create_app(config=config)
     ```
 
 === "TypeScript"
@@ -435,21 +436,16 @@ Assumes an `apcore.yaml` with `sys_modules.enabled: true` and `sys_modules.event
     ```
 === "Rust"
     ```rust
-    use apcore::errors::ModuleError;
-    use apcore::APCore;
+    use std::{path::Path, sync::Arc};
+    use apcore::ModuleError;
+    use apcore_kit::{app::AppBuilder, config::Config};
 
-    #[tokio::main]
-    async fn main() -> Result<(), ModuleError> {
-        let mut client = APCore::from_path("apcore.yaml")?;
-
-        // System modules, the event bus and configured tracing are wired at construction.
-        let sub = client.on("apcore.health.error_threshold_exceeded", |event| {
-            println!("alert: {:?} {}", event.module_id, event.data);
-        })?;
-
-        // Runtime control
-        client.disable("risky.module", Some("Investigating issue")).await?;
-        client.off(&sub)?;
+    fn main() -> Result<(), ModuleError> {
+        let config = Config::load_from_path(Some(Path::new("apcore.yaml")), None)?;
+        let app = AppBuilder::new().with_config(Arc::new(config)).build()?;
+        for module_id in app.registry.module_ids() {
+            println!("{module_id}");
+        }
         Ok(())
     }
     ```

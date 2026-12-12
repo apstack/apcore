@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from apcore.errors import ErrorCodes, InvalidInputError, ModuleError
 from apcore.cancel import CancelToken
+from apcore.clock import Clock
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +36,6 @@ _Outcome = Literal[
 ]
 _StopReason = Literal["operation_deadline"]
 _HostDrainAction = Literal["continue_waiting", "cancel_then_force"]
-_ReloadDrainAction = Literal["continue_waiting", "abort_reload"]
 _AbortReason = Literal["drain_timeout", "drain_error"]
 _SELF_WAIT = "A lifecycle callback cannot wait for its own operation"
 
@@ -58,14 +58,6 @@ class UnregisterOptions:
     on_drain_timeout: _HostDrainAction | None = None
     operation_timeout_ms: int | None = None
     cancel_grace_ms: int | None = None
-
-
-@dataclass(frozen=True)
-class ReloadOptions:
-    """Managed reload policy for filesystem watchers."""
-
-    drain_timeout_ms: int = 5000
-    on_drain_timeout: _ReloadDrainAction = "abort_reload"
 
 
 @dataclass(frozen=True)
@@ -130,9 +122,26 @@ class DrainContext:
     reason_kind: Literal["unregister", "reload", "shutdown"]
     cancel_token: CancelToken
     _deadline: float
+    _clock: Clock | None = None
+
+    @classmethod
+    def for_reload(
+        cls,
+        operation_id: str,
+        module_id: str,
+        cancel_token: CancelToken,
+        timeout_ms: int,
+        *,
+        clock: Clock | None = None,
+    ) -> DrainContext:
+        """Build the cooperative drain context for a host-managed reload."""
+        now = clock.monotonic_ms() / 1000 if clock is not None else monotonic()
+        return cls(operation_id, module_id, "reload", cancel_token, now + timeout_ms / 1000, clock)
 
     def remaining_ms(self) -> int:
         """Return remaining whole milliseconds on the monotonic drain clock."""
+        if self._clock is not None:
+            return max(0, round(self._deadline * 1000) - self._clock.monotonic_ms())
         return max(0, int((self._deadline - monotonic()) * 1000))
 
 

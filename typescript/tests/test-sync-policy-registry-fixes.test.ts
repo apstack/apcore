@@ -20,7 +20,6 @@ import {
   ModuleDisabledError,
   StreamingInterfaceError,
 } from '../src/errors.js';
-import { ToggleState } from '../src/sys-modules/toggle.js';
 import { MiddlewareManager } from '../src/middleware/manager.js';
 import { Executor } from '../src/executor.js';
 import { buildMinimalStrategy } from '../src/builtin-steps.js';
@@ -104,7 +103,7 @@ describe('W4: register() validates module structure before duplicate detection',
 // W5 — in-flight reservation on the discovery register pass
 // ---------------------------------------------------------------------------
 
-describe('W5: the discovery register pass reserves the ID while onLoad runs', () => {
+describe('W5: registration reserves the ID while onLoad runs', () => {
   it('rejects a concurrent register() of the same ID during an async onLoad', async () => {
     const registry = new Registry();
 
@@ -121,20 +120,7 @@ describe('W5: the discovery register pass reserves the ID while onLoad runs', ()
       },
     };
 
-    // White-box: `_registerInOrder` is the discovery-side register pass
-    // (`discover()` stage 8). It is private, but it is the exact path the
-    // registration-ordering invariant applies to
-    // ("SDKs MUST NOT create per-path exceptions").
-    const pass = (
-      registry as unknown as {
-        _registerInOrder(
-          loadOrder: string[],
-          validModules: Map<string, { module: unknown; metadata: object; sourceFile: string }>,
-        ): Promise<number>;
-      }
-    )._registerInOrder(['svc.raced'], new Map([
-      ['svc.raced', { module: discovered, metadata: {}, sourceFile: 'raced.js' }],
-    ]));
+    const pass = registry.register('svc.raced', discovered);
 
     // Let the onLoad start and suspend.
     await Promise.resolve();
@@ -164,16 +150,7 @@ describe('W5: the discovery register pass reserves the ID while onLoad runs', ()
         throw new Error('boom');
       },
     };
-    await (
-      registry as unknown as {
-        _registerInOrder(
-          loadOrder: string[],
-          validModules: Map<string, { module: unknown; metadata: object; sourceFile: string }>,
-        ): Promise<number>;
-      }
-    )._registerInOrder(['svc.failed'], new Map([
-      ['svc.failed', { module: failing, metadata: {}, sourceFile: 'failed.js' }],
-    ]));
+    await expect(registry.register('svc.failed', failing)).rejects.toThrow('boom');
 
     expect(registry.has('svc.failed')).toBe(false);
     // The slot must be free again for a later registration.
@@ -183,44 +160,43 @@ describe('W5: the discovery register pass reserves the ID while onLoad runs', ()
 });
 
 // ---------------------------------------------------------------------------
-// W9 — minimal preset toggle-state wiring
+// W9 — Registry state in the minimal preset
 // ---------------------------------------------------------------------------
 
-describe('W9: buildMinimalStrategy honours the per-instance ToggleState', () => {
-  it('blocks a module disabled on the instance ToggleState', async () => {
+describe('W9: buildMinimalStrategy honors Registry state', () => {
+  it('blocks a module disabled in the Registry', async () => {
     const registry = new Registry();
     await registry.register('svc.toggled', { ...validModuleMetadata, execute: async () => ({ ok: true }) });
 
-    const toggleState = new ToggleState();
-    toggleState.disable('svc.toggled');
+    registry.disable('svc.toggled');
 
-    const executor = new Executor({ registry, strategy: 'minimal', toggleState });
+    const executor = new Executor({ registry, strategy: 'minimal' });
     await expect(executor.call('svc.toggled', {})).rejects.toThrow(ModuleDisabledError);
   });
 
-  it('does not leak a disable across instances (module-global fallback)', async () => {
-    const registry = new Registry();
-    await registry.register('svc.isolated', { ...validModuleMetadata, execute: async () => ({ ok: true }) });
+  it('isolates the enabled state of independent Registries', async () => {
+    const first = new Registry();
+    const second = new Registry();
+    const module = { ...validModuleMetadata, execute: async () => ({ ok: true }) };
+    await first.register('svc.isolated', module);
+    await second.register('svc.isolated', module);
+    first.disable('svc.isolated');
 
-    const disabled = new ToggleState();
-    disabled.disable('svc.isolated');
-
-    const a = new Executor({ registry, strategy: 'minimal', toggleState: disabled });
-    const b = new Executor({ registry, strategy: 'minimal', toggleState: new ToggleState() });
+    const a = new Executor({ registry: first, strategy: 'minimal' });
+    const b = new Executor({ registry: second, strategy: 'minimal' });
 
     await expect(a.call('svc.isolated', {})).rejects.toThrow(ModuleDisabledError);
     await expect(b.call('svc.isolated', {})).resolves.toEqual({ ok: true });
   });
 
-  it('wires toggleState into the minimal preset factory', () => {
+  it('includes the Registry lookup in the minimal preset factory', () => {
     const registry = new Registry();
     const strategy = buildMinimalStrategy({
       registry,
-      config: null,
+      settings: null,
       middlewareManager: new MiddlewareManager(),
       acl: null,
       approvalHandler: null,
-      toggleState: new ToggleState(),
     });
     expect(strategy.stepNames()).toContain('module_lookup');
   });

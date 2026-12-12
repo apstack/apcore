@@ -13,7 +13,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-import { scanExtensions } from '../src/registry/scanner.js';
+import { scanExtensions } from './fixtures/legacy-scanner.js';
 
 const SUBDIRS = ['keep', 'fixtures', 'vendor'] as const;
 const ALL = ['executor.fixtures.mod', 'executor.keep.mod', 'executor.vendor.mod'];

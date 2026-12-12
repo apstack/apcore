@@ -1,2 +1,2 @@
-/** Portable default runtime. Node capability assembly is available from apcore-js/full. */
+/** Portable in-memory runtime. */
 export * from './core.js';

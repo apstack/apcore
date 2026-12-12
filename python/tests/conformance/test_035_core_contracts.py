@@ -21,6 +21,7 @@ from apcore import (
     Context,
     ExecutionPolicy,
     Executor,
+    ExecutorSettings,
     FakeClock,
     InMemoryAuditSink,
     InMemoryGovernedApprovalHandler,
@@ -351,10 +352,15 @@ async def test_audit_side_effect_semantics(case: dict[str, Any]) -> None:
             return AuditAck(acknowledged=bool(case.get("intent_ack", True)), record_id=entry.audit_id)
 
     class ObserverMw(Middleware):
+        def after(self, mid: str, inputs: dict[str, Any], output: dict[str, Any], context: Any) -> Any:
+            del mid, inputs, output, context
+            order_log.append("after")
+            return case.get("after_replacement")
+
         def on_error(self, mid: str, inputs: dict[str, Any], error: Exception, context: Any) -> Any:
             del mid, inputs, error, context
             order_log.append("on_error")
-            return None
+            return case.get("on_error_recovery")
 
     reg = Registry()
     reg.register(module_id, Mod(), metadata={"version": contract["module_version"]})
@@ -387,9 +393,10 @@ async def test_audit_side_effect_semantics(case: dict[str, Any]) -> None:
         governed_approval_handler=handler,
     )
 
+    result: dict[str, Any] | None = None
     caught: ModuleError | None = None
     try:
-        await exe.call_async(module_id, call_inputs, Context.create(idempotency_key="idem-1"))
+        result = await exe.call_async(module_id, call_inputs, Context.create(idempotency_key="idem-1"))
     except ModuleError as exc:
         caught = exc
 
@@ -416,6 +423,11 @@ async def test_audit_side_effect_semantics(case: dict[str, Any]) -> None:
     if "audit_settled_before_on_error" in expected:
         assert order_log.index("audit_outcome") < order_log.index("on_error")
         assert expected["audit_settled_before_on_error"] is True
+    if "observer_order" in expected:
+        assert order_log == expected["observer_order"]
+    if "result" in expected:
+        assert caught is None
+        assert result == expected["result"]
     if "secret_in_audit" in expected:
         serialized = str(recorded)
         assert ("secret-resume-cred" in serialized) is expected["secret_in_audit"]
@@ -597,7 +609,11 @@ async def test_cancel_reason_and_clock(case: dict[str, Any]) -> None:
         assert clk.wall_utc_ms() == expected["wall_utc_ms"]
 
 
-@pytest.mark.parametrize("case", load_fixture(PERCEPTION_FIXTURE)["test_cases"], ids=case_ids(PERCEPTION_FIXTURE))
+@pytest.mark.parametrize(
+    "case",
+    [case for case in load_fixture(PERCEPTION_FIXTURE)["test_cases"] if case["action"] != "error_history_replay"],
+    ids=lambda case: case["id"],
+)
 def test_perception_pure_memory(case: dict[str, Any]) -> None:
     expected = case["expected"]
     action = case["action"]
@@ -795,6 +811,27 @@ async def test_governed_public_paths_preflight_discovery_stream_and_hardening() 
     assert comp.attempt_id is not None
     assert any(r.phase == "outcome" and r.outcome == "ok" for r in stream_sink.records)
 
+    # Diagnostic captures on the same trace and shared data belong to separate invocations.
+    base_context = Context.create(idempotency_key="shared")
+    failed_call = base_context.with_audit_diagnostic_capture()
+    successful_call = base_context.with_audit_diagnostic_capture()
+    results = await asyncio.gather(
+        exe_fo.call_async("demo.public", {"n": -1}, failed_call),
+        exe_fo.call_async("demo.public", {"n": 1}, successful_call),
+        return_exceptions=True,
+    )
+    assert isinstance(results[0], ModuleError)
+    assert results[1] == {"ok": True}
+    failed_diagnostic, successful_diagnostic = failed_call.audit_diagnostic, successful_call.audit_diagnostic
+    assert failed_diagnostic is not None and successful_diagnostic is not None
+    assert failed_diagnostic.attempt_id != successful_diagnostic.attempt_id
+    assert failed_diagnostic.trace_id == successful_diagnostic.trace_id == base_context.trace_id
+    assert failed_diagnostic.module_outcome == "error"
+    assert successful_diagnostic.module_outcome == "ok"
+    assert await exe_fo.call_async("demo.public", {"n": 1}, failed_call) == {"ok": True}
+    assert failed_call.audit_diagnostic == failed_diagnostic
+    assert base_context.audit_diagnostic is None
+
     # 7. Public list_callable(), governance_state().assembly_mode, CallBudget, and expired deadline
     page = exe_stream.list_callable(Context.create())
     assert [item.module_id for item in page.items] == ["demo.public"]
@@ -836,3 +873,42 @@ async def test_governed_public_paths_preflight_discovery_stream_and_hardening() 
         clk.advance(50)
         assert await drain_task is False
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings", "chain", "code"),
+    [
+        (ExecutorSettings(max_call_depth=1), ["probe.parent"], "CALL_DEPTH_EXCEEDED"),
+        (ExecutorSettings(max_module_repeat=1), ["probe.target"], "CALL_FREQUENCY_EXCEEDED"),
+    ],
+)
+async def test_governed_call_chain_limits_apply_to_call_stream_and_preflight(
+    settings: ExecutorSettings, chain: list[str], code: str,
+) -> None:
+    registry = Registry()
+
+    class Probe:
+        description = "A call-chain rejection must never dispatch this module"
+        input_schema = output_schema = {"type": "object"}
+
+        def execute(self, inputs, context):
+            pytest.fail("rejected call dispatched the module")
+
+    registry.register("probe.target", Probe())
+    with Executor(
+        registry, governed=True, settings=settings,
+        authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(),
+    ) as executor:
+        context = Context.create()
+        context.call_chain = chain
+        result = await executor.validate_async("probe.target", {}, context)
+        assert not result.valid
+        assert any(error["code"] == code for error in result.errors)
+        with pytest.raises(ModuleError) as call_error:
+            await executor.call_async("probe.target", {}, context)
+        assert call_error.value.code == code
+        with pytest.raises(ModuleError) as stream_error:
+            async for _ in executor.stream("probe.target", {}, context):
+                pytest.fail("rejected call emitted a chunk")
+        assert stream_error.value.code == code

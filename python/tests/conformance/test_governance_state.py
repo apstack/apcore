@@ -13,7 +13,8 @@ from typing import Any
 
 import pytest
 
-from apcore import ACL, Config, Executor, ExecutionPolicy, ModuleAnnotations, Registry
+from apcore import Executor, ExecutionPolicy, ModuleAnnotations, Registry
+from acl_provider_fixture import MemoryAclProvider
 from apcore.pipeline import ExecutionStrategy
 from conformance.canonical_fixtures import case_ids, load_fixture
 
@@ -60,21 +61,19 @@ def _build(setup: dict[str, Any]) -> Executor:
     if setup["read_modules"]:
         _register(registry, "system.health.summary", requires_approval=False)
 
-    config = Config({})
     strategy = setup["strategy"]
     if strategy == "lookalike_acl_check":
         executor = Executor(
             registry,
-            config=config,
             strategy=ExecutionStrategy("lookalike_acl_check", [_LookalikeACLCheck()], validate_dependencies=False),
         )
     elif strategy == "standard":
-        executor = Executor(registry, config=config)
+        executor = Executor(registry)
     else:
-        executor = Executor(registry, config=config, strategy=strategy)
+        executor = Executor(registry, strategy=strategy)
 
     if setup["acl_attached"]:
-        executor.set_acl(ACL(default_effect="deny"))
+        executor.set_acl(MemoryAclProvider(default_effect="deny"))
     if setup["approval_handler_attached"]:
         executor.set_approval_handler(_NeverCalledHandler())
     executor.set_policy(ExecutionPolicy(strict=setup["policy_strict"]))
@@ -155,7 +154,7 @@ def test_accessor_is_live_not_cached() -> None:
         }
     )
     before = executor.governance_state()
-    executor.set_acl(ACL(default_effect="deny"))
+    executor.set_acl(MemoryAclProvider(default_effect="deny"))
     after = executor.governance_state()
 
     assert before.acl_configured is False

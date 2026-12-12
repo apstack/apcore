@@ -32,7 +32,7 @@ New to apcore? Follow the **[5-Minute Getting Started Guide](https://apcore.apst
 - **Enforced contracts** — `Module` trait, `#[module]` macro, `schemars`-derived or explicit JSON Schema Draft 2020-12 validation, and declarative YAML bindings.
 - **Runtime governance** — Behavioral annotations (`readonly`, `destructive`, `requires_approval`, `idempotent`, `open_world`), default-deny pattern ACLs, fail-closed async approval gates with Phase B resume, and call-depth / circular-call guards.
 - **Middleware & observability** — Onion-model middleware, W3C Trace Context spans, metrics, structured logging, `x-sensitive` redaction, and structured `ModuleError` recovery metadata (`retryable`, `user_fixable`, `ai_guidance`).
-- **Async-native & modular** — Built on `tokio` with default lightweight in-memory profile and opt-in Cargo features (`config`, `discovery`, `observability`, `events`, `sys-modules`, `macros`, `full`).
+- **Async-native & modular** — Built on `tokio` with a default in-memory profile and optional typed module macros.
 
 ## Cross-Language Feature Parity
 
@@ -47,15 +47,12 @@ The Python, TypeScript, and Rust SDKs share these protocol contracts. See the [R
 | Middleware duplicate-name detection (#64) | Yes | Yes | Yes |
 | Registry load-ordering guarantees (#65) | Yes | Yes | Yes |
 | `AsyncTaskManager` (background task execution) | Yes | Yes | Yes |
-| `ExtensionManager` / `ExtensionPoint` (plugin registry) | Yes | Yes | Yes |
 | `validate()` withholds introspection from a denied caller (apcore#96) | Yes | Yes | Yes |
 | `get_definition().dependencies` is a parsed field (apcore#90) | Yes | Yes | Yes |
 
 All three SDKs withhold module-level preflight and preview when the ACL denies access. Validation still reports the failed ACL check. A permitted call can receive the module's preflight or preview even if schema validation fails.
 
-See the [`AsyncTaskManager`](./src/async_task.rs) and
-[`ExtensionManager`](./src/extensions.rs) source, plus the corresponding
-tests at `tests/test_async_task.rs` and `tests/test_extensions.rs`.
+See the [`AsyncTaskManager`](./src/async_task.rs) source and tests in `tests/test_async_task.rs`.
 
 ## API Overview
 
@@ -64,10 +61,10 @@ tests at `tests/test_async_task.rs` and `tests/test_extensions.rs`.
 | Type | Description |
 |------|-------------|
 | `APCore` | High-level client — register modules, call, stream, validate |
-| `Registry` | Module storage — discover, register, get, list, plus `watch()` for filesystem hot-reload (parity with apcore-python `Registry.watch`) and `reload()` for explicit re-discovery |
-| `Executor` | Execution engine — call with middleware pipeline, ACL, approval |
+| `Registry` | Module storage — register, get, and list. Use `apcore-kit/toolkit` for filesystem discovery. |
+| `Executor` | Execution engine — call with middleware, authorization, and approval |
 | `Context` | Request context — trace ID, identity, call chain, cancel token |
-| `Config` | Configuration — from_defaults with env overrides, load YAML/JSON, get/set dot-path, validate, reload |
+| `Config` | Optional `config` feature for host configuration, YAML loading, environment overrides, and validation |
 | `Identity` | Caller identity — id, type, roles, attributes |
 | `Module` | Core trait for implementing schema-aware modules |
 
@@ -75,7 +72,7 @@ tests at `tests/test_async_task.rs` and `tests/test_extensions.rs`.
 
 | Type | Description |
 |------|-------------|
-| `ACL` | Access control — rule-based caller/target authorization |
+| `Authorizer` | Core interface for caller/target authorization. Kit provides the ACL rule engine. |
 | `ApprovalHandler` | Pluggable approval gate trait |
 | `AlwaysDenyHandler` / `AutoApproveHandler` | Built-in approval handlers |
 
@@ -85,7 +82,7 @@ tests at `tests/test_async_task.rs` and `tests/test_extensions.rs`.
 |------|-------------|
 | `Middleware` | Pipeline hooks — before/after/on_error interception |
 | `BeforeMiddleware` / `AfterMiddleware` | Single-phase middleware adapters |
-| `ObsLoggingMiddleware` | Structured logging middleware |
+| `apcore_kit::ops::ObsLoggingMiddleware` | Structured logging middleware |
 | `RetryMiddleware` | Automatic retry with backoff |
 | `ErrorHistoryMiddleware` | Records errors into `ErrorHistory` |
 | `PlatformNotifyMiddleware` | Emits events on error rate/latency spikes |
@@ -94,10 +91,9 @@ tests at `tests/test_async_task.rs` and `tests/test_extensions.rs`.
 
 | Type | Description |
 |------|-------------|
-| `SchemaLoader` | Load schemas from YAML or native types |
 | `SchemaValidator` | Validate data against schemas |
 | `export_generic` / `to_strict_schema` | Preserve the full JSON Schema or apply the A23 transform |
-| `RefResolver` | Resolve `$ref` references in JSON Schema |
+| `InMemoryRefResolver` | Resolve `$ref` references from supplied JSON documents. Kit toolkit loads schema files. |
 
 **Observability**
 
@@ -105,7 +101,7 @@ tests at `tests/test_async_task.rs` and `tests/test_extensions.rs`.
 |------|-------------|
 | `TracingMiddleware` | Distributed tracing with span export |
 | `MetricsMiddleware` / `MetricsCollector` | Call count, latency, error rate metrics |
-| `ContextLogger` | Context-aware structured logging |
+| `apcore_kit::ops::ContextLogger` | Context-aware structured logging |
 | `ErrorHistory` | Ring buffer of recent errors with deduplication |
 | `UsageCollector` | Per-module usage statistics and trends |
 
@@ -116,7 +112,7 @@ tests at `tests/test_async_task.rs` and `tests/test_extensions.rs`.
 | `EventEmitter` | Event system — subscribe, unsubscribe, emit, emit_filtered, flush |
 | `WebhookSubscriber` | Built-in event subscriber |
 | `CancelToken` | Cooperative cancellation token |
-| `BindingLoader` | Load modules from YAML binding files |
+| Kit `BindingLoader` | Load modules from YAML binding files |
 
 > See [Cross-Language Feature Parity](#cross-language-feature-parity) for the
 > full parity matrix across Python, TypeScript, and Rust.
@@ -133,26 +129,21 @@ For full documentation, including Quick Start guides for Python and Rust, visit:
 
 ## Installation and feature profiles
 
-[APCore::new](./src/client.rs) assembles the in-memory registry and executor.
-The default profile keeps Tokio runtime, macros, synchronization, and timers
-for streaming, cancellation, and managed lifecycle. Discovery, filesystem
-watching, YAML loading, and network delivery are opt-in.
+[APCore::new](./src/client.rs) assembles an empty governed client in memory.
+Supply an authorizer and audit sink to `APCore::in_memory_governed` to invoke modules.
+Use `APCore::with_executor` to inject a prebuilt executor. The default
+profile includes Tokio runtime, synchronization, and timers. Legacy
+configuration types and constructors require the `config` feature.
 
 | Cargo feature | Capability |
 |---------------|------------|
-| `config` | YAML configuration, file-backed ACLs, and bindings |
-| `discovery` | Filesystem module discovery and watching |
-| `sys-modules` | Configured system modules and event setup |
-| `events` | HTTP webhook delivery and OTLP transport |
-| `events-file` | JSONL event subscribers |
-| `full` | All runtime integrations above |
+| `config` | YAML configuration and bindings |
 | `macros` | Typed module declarations and governed handles |
 
-Use `APCore::with_config` or `APCore::try_start` with the required features for
-configured startup. Calls requiring approval are denied when a handler is
-missing. Destructive modules require approval by default. Configure an
-`ApprovalHandler` to resolve those calls or set the relevant
-`ExecutionPolicy` switch explicitly.
+Use APCore Kit to assemble hosts with filesystem discovery, file-backed ACLs,
+and system modules.
+Governed calls requiring approval are denied when a `GovernedApprovalHandler`
+is missing. Destructive modules require approval by default.
 
 Add the crate to your project:
 
@@ -162,20 +153,12 @@ cargo add tokio --features macros,rt-multi-thread
 cargo add serde_json async-trait
 ```
 
-Enable `full` on the `apcore` dependency when the application uses all of the
-optional integrations.
-
 Enable `macros` when declaring modules with `#[apcore::module]`. Use
 `schemars` 0.8 to derive schemas for the input and output types and Serde to
 serialize both types. The input type's serialized representation must include
 the values the handler relies on. The registered module uses the normal
 executor, including ACL and approval. See the
 [typed module declarations](https://apcore.apstack.org/features/module-interface/#typed-module-declarations).
-
-Configured health summaries expose `project.version` when supplied. Explicit
-`sys_modules.usage.retention_hours` sets the cutoff for hourly usage buckets
-at collector startup. Without that setting, the collector keeps up to 168
-occupied buckets per module.
 
 ## Bare-name canonicalization
 
@@ -218,9 +201,11 @@ checked when registering or scanning modules.
 ### Simple client
 
 ```rust
-use apcore::APCore;
-use apcore::module::Module;
-use apcore::context::Context;
+use apcore::{
+    AllowAllAuthorizer, APCore, Context, GovernedClientOptions, GovernedConfig,
+    InMemoryAuditSink, Module,
+};
+use std::sync::Arc;
 use serde_json::{json, Value};
 
 struct AddModule;
@@ -249,7 +234,13 @@ impl Module for AddModule {
 
 #[tokio::main]
 async fn main() {
-    let mut client = APCore::new();
+    let mut governed_config = GovernedConfig::default();
+    governed_config.authorizer = Some(Arc::new(AllowAllAuthorizer));
+    governed_config.audit_sink = Some(Arc::new(InMemoryAuditSink::new(true, None)));
+    let client = APCore::in_memory_governed(GovernedClientOptions {
+        governed_config,
+        ..GovernedClientOptions::default()
+    });
     client.register("math.add", Box::new(AddModule)).unwrap();
 
     let result = client
@@ -260,19 +251,17 @@ async fn main() {
 }
 ```
 
-### With configuration
+### With host configuration
 
 ```rust
-use apcore::APCore;
+use std::{path::Path, sync::Arc};
 
-#[tokio::main]
-async fn main() {
-    // Load directly from file path
-    let client = APCore::from_path("apcore.yaml").unwrap();
+use apcore::ModuleError;
+use apcore_kit::{app::{AppBuilder, APCoreApp}, config::Config};
 
-    // Or load and modify config before constructing
-    // let config = Config::from_yaml_file(Path::new("apcore.yaml")).unwrap();
-    // let client = APCore::with_config(config);
+fn create_host() -> Result<APCoreApp, ModuleError> {
+    let config = Config::load_from_path(Some(Path::new("apcore.yaml")), None)?;
+    AppBuilder::new().with_config(Arc::new(config)).build()
 }
 ```
 
@@ -349,9 +338,9 @@ impl Module for GetUserModule {
 > apcore-typescript. Functionally equivalent.
 
 ```rust
-use apcore::observability::{ContextLogger, ObsLoggingMiddleware};
+use apcore_kit::ops::{ContextLogger, ObsLoggingMiddleware};
 
-client.use_middleware(Box::new(ObsLoggingMiddleware::new(ContextLogger::new("app"))));
+client.use_middleware(Box::new(ObsLoggingMiddleware::new(ContextLogger::named("app"))));
 // TracingMiddleware requires a SpanExporter — see observability docs
 ```
 
@@ -360,7 +349,7 @@ client.use_middleware(Box::new(ObsLoggingMiddleware::new(ContextLogger::new("app
 > `apcore.module.execute` span the protocol specifies, keeps a span stack so
 > nested module-to-module calls get real `parent_span_id` links, and exports
 > through a pluggable `SpanExporter` with sampling controls and zero external
-> dependencies. Point it at an OpenTelemetry collector with `OTLPExporter`.
+> dependencies. Use a host OpenTelemetry integration for external span delivery.
 
 ### Access control
 
@@ -369,7 +358,7 @@ its optional fields assigned afterwards — the form that compiles from outside
 the crate, and the one that stays source-compatible when the spec adds a field.
 
 ```rust
-use apcore::acl::{ACL, ACLRule};
+use apcore_kit::config::{ACLAuthorizer, ACLRule, ACL};
 
 let mut admins = ACLRule::new(vec!["admin.*".into()], vec!["*".into()], "allow");
 admins.description = Some("Admins can call anything".into());
@@ -377,7 +366,7 @@ admins.description = Some("Admins can call anything".into());
 let mut others = ACLRule::new(vec!["*".into()], vec!["admin.*".into()], "deny");
 others.description = Some("Others cannot call admin modules".into());
 
-let acl = ACL::new(vec![admins, others], "deny", None);
+let authorizer = ACLAuthorizer::new(ACL::new(vec![admins, others], "deny", None));
 ```
 
 A call that arrives with no `caller_id` is matched as `apcore::EXTERNAL_CALLER`
@@ -397,13 +386,12 @@ specificity tie the more restrictive rule wins.
 use std::sync::Arc;
 
 use apcore::approval::AutoApproveHandler;
-use apcore::config::Config;
 use apcore::executor::Executor;
 use apcore::registry::registry::Registry;
 use apcore::{ExecutionPolicy, PolicyRule};
 
 fn configure(registry: Arc<Registry>) -> Result<Executor, apcore::errors::ModuleError> {
-    let mut executor = Executor::new(registry, Config::from_defaults());
+    let mut executor = Executor::new_default(registry);
 
     let policy = ExecutionPolicy::new(vec![
         // Force approval for every module under `executor.payments.*`,
@@ -462,7 +450,7 @@ Register modules without touching Rust source — define a `binding.yaml`:
 ```yaml
 bindings:
   - module_id: "utils.format_date"
-    target: "format_date::format_date_string"
+    target: "format_date:format_date_string"
     description: "Format a date string into a specified format"
     tags: ["utility", "date"]
     version: "1.0.0"
@@ -479,13 +467,19 @@ bindings:
       required: [formatted]
 ```
 
-Load it at runtime:
+Register it with Kit's `toolkit` feature and a host-supplied handler map.
 
 ```rust
-use apcore::bindings::BindingLoader;
+use apcore::{ModuleError, Registry};
+use apcore_kit::toolkit::{BindingLoader, TypedBindingHandler};
+use std::{collections::HashMap, path::Path};
 
-let mut loader = BindingLoader::new();
-loader.load_from_yaml(std::path::Path::new("binding.yaml")).unwrap();
+fn register_bindings(
+    registry: &Registry,
+    handlers: &HashMap<String, TypedBindingHandler>,
+) -> Result<Vec<String>, ModuleError> {
+    BindingLoader::new().register_into(Path::new("binding.yaml"), registry, handlers, false, None)
+}
 ```
 
 ### Discovery metadata and programmatic registration
@@ -510,7 +504,6 @@ cargo run --example get_user
 cargo run --example send_email
 cargo run --example cancel_token
 cargo run --example execution_policy   # external governance overrides (#76)
-cargo run --example format_date        # YAML binding loader
 ```
 
 ---

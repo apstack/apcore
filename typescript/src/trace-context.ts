@@ -5,7 +5,6 @@
 
 import type { Context } from './context.js';
 import { InvalidParentIdError } from './errors.js';
-import { currentSpan, legacySpan } from './execution-lifetime.js';
 import { randomHex } from './utils/index.js';
 
 const TRACEPARENT_RE = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
@@ -50,8 +49,7 @@ export class TraceContext {
    * Behavior:
    * - Uses `context.traceId` (already 32-hex) as the traceparent trace_id.
    * - When `parentId` is supplied it is used verbatim and MUST match `^[0-9a-f]{16}$`;
-   *   otherwise the current invocation's span provides the id, falling back
-   *   to a fresh random 16-hex value.
+   *   otherwise a fresh random 16-hex value is used.
    * - When the Context carries an inbound TraceParent under
    *   `data['_apcore.trace.inbound']`, its `traceFlags` and `tracestate` are
    *   propagated; otherwise traceFlags defaults to `"01"` (sampled) for new roots.
@@ -70,7 +68,7 @@ export class TraceContext {
       }
       chosenParent = parentId;
     } else {
-      chosenParent = (currentSpan(context) ?? legacySpan(context))?.spanId ?? randomHex(8);
+      chosenParent = randomHex(8);
     }
 
     // Read the parsed inbound trace state from the two scalar keys, falling

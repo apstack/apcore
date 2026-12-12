@@ -17,7 +17,7 @@
 //! `{"a":1}`, and for `true` they render `True`, `true` and `true`. A matching
 //! rule defined over a per-language rendering is three rules.
 
-use apcore::observability::redaction::RedactionConfig;
+use apcore::utils::redaction::RedactionConfig;
 use serde_json::{json, Value};
 
 /// Patterns chosen to match the RENDERING of each non-string value in at least

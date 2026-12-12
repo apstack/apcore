@@ -31,10 +31,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use apcore::acl::{ACLRule, ACL};
+use apcore::AclProvider;
+use crate::access_provider::TestAccessProvider;
 use apcore::approval::AlwaysDenyHandler;
 use apcore::builtin_steps::{build_standard_strategy, BuiltinACLCheck, BuiltinApprovalGate};
-use apcore::config::Config;
+use apcore::executor::ExecutorSettings;
 use apcore::context::Context;
 use apcore::errors::ModuleError;
 use apcore::module::{Module, ModuleAnnotations};
@@ -116,19 +117,11 @@ fn registry(requires_approval: bool) -> Arc<Registry> {
     reg
 }
 
-fn acl(name: &Value) -> Option<ACL> {
+fn acl(name: &Value) -> Option<Arc<dyn AclProvider>> {
     match name.as_str() {
         None => None,
-        Some("deny_all") => Some(ACL::new(vec![], "deny", None)),
-        Some("allow_all") => Some(ACL::new(
-            vec![ACLRule::new(
-                vec!["*".to_string()],
-                vec!["*".to_string()],
-                "allow",
-            )],
-            "deny",
-            None,
-        )),
+        Some("deny_all") => Some(Arc::new(TestAccessProvider::new("deny", false))),
+        Some("allow_all") => Some(Arc::new(TestAccessProvider::new("allow", false))),
         Some(other) => panic!("fixture names ACL `{other}` this driver does not build"),
     }
 }
@@ -139,7 +132,7 @@ fn build(setup: &Value) -> Executor {
             .as_bool()
             .expect("requires_approval"),
     );
-    let config = Arc::new(Config::default());
+    let config = ExecutorSettings::default();
     let executor_acl = acl(&setup["executor_acl"]);
     let handler: Option<Box<dyn apcore::approval::ApprovalHandler>> =
         match setup["approval_handler"].as_str() {
@@ -157,12 +150,12 @@ fn build(setup: &Value) -> Executor {
                 .expect("standard preset exists"),
             "preset:internal" => Executor::with_strategy_name(reg, config, "internal")
                 .expect("internal preset exists"),
-            "instance:bare" => Executor::with_strategy(reg, config, build_standard_strategy()),
+            "instance:bare" => Executor::with_settings_and_strategy(reg, config, build_standard_strategy()),
             other => panic!("fixture names strategy_form `{other}` this driver does not build"),
         };
     if form != "default" {
         if let Some(a) = executor_acl {
-            executor.set_acl(a);
+            executor.set_acl_shared(a);
         }
     }
     if let Some(h) = handler {

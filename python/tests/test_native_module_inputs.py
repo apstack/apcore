@@ -9,7 +9,12 @@ from typing import Annotated, Any
 import pytest
 from pydantic import BaseModel, ConfigDict, Field
 
-from apcore import APCore, Context, ModuleAnnotations, SchemaValidationError
+from apcore import APCore, APCoreOptions, AllowAllAuthorizer, Context, InMemoryAuditSink, ModuleAnnotations, SchemaValidationError
+from apcore.authorizer import AccessDecision, CallbackAuthorizer
+
+
+def _client() -> APCore:
+    return APCore(options=APCoreOptions(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink()))
 
 
 class Node(BaseModel):
@@ -67,7 +72,7 @@ def _probe_inputs(count: float | int = 4.0) -> dict[str, Any]:
 
 
 def test_class_module_preserves_wire_values_after_integral_float_validation() -> None:
-    client = APCore()
+    client = _client()
     module = ProbeModule()
     client.register("probe.wire_values", module)
     inputs = _probe_inputs()
@@ -83,7 +88,7 @@ def test_class_module_preserves_wire_values_after_integral_float_validation() ->
 
 @pytest.mark.asyncio
 async def test_class_module_can_opt_into_native_values_for_calls_and_streams() -> None:
-    client = APCore()
+    client = _client()
     module = NativeProbeModule()
     client.register("probe.native_values", module)
     inputs = _probe_inputs()
@@ -107,7 +112,7 @@ async def test_class_module_can_opt_into_native_values_for_calls_and_streams() -
 
 @pytest.mark.parametrize("count", ["4", True, 4.5])
 def test_native_integer_rejects_other_json_types(count: Any) -> None:
-    client = APCore()
+    client = _client()
     module = ProbeModule()
     client.register("probe.strict_integer", module)
     inputs = _probe_inputs(count)
@@ -120,7 +125,7 @@ def test_native_integer_rejects_other_json_types(count: Any) -> None:
 
 
 def test_native_integer_applies_bounds_after_normalization() -> None:
-    client = APCore()
+    client = _client()
     client.register("probe.integer_bounds", ProbeModule())
     inputs = _probe_inputs()
     inputs["tree"]["count"] = -4.0
@@ -134,7 +139,7 @@ def test_native_integer_applies_bounds_after_normalization() -> None:
 
 
 def test_function_module_keeps_existing_smart_union_numeric_choice() -> None:
-    client = APCore()
+    client = _client()
 
     @client.module(id="probe.numeric_union")
     def report_type(count: int | float) -> str:
@@ -155,10 +160,20 @@ def test_class_module_honors_an_overridden_validation_entry_point() -> None:
     class CustomInputModule(NativeProbeModule):
         input_schema = CustomInput
 
-    client = APCore()
+    post_validation = []
+
+    def authorize(request):
+        if request.phase == "post_validation":
+            post_validation.append(request.inputs)
+        return AccessDecision(verdict="allow")
+
+    client = APCore(
+        options=APCoreOptions(authorizer=CallbackAuthorizer(authorize), audit_sink=InMemoryAuditSink())
+    )
     module = CustomInputModule()
     client.register("probe.custom_input", module)
 
     client.call("probe.custom_input", {"count": 4})
 
     assert module.received == {"count": 7}
+    assert post_validation == [module.received]

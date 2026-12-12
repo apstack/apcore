@@ -25,7 +25,7 @@ import { Executor } from '../src/executor.js';
 import { Middleware } from '../src/middleware/base.js';
 import { ExecutionCancelledError } from '../src/cancel.js';
 import { SchemaValidationError, ConfigNotFoundError } from '../src/errors.js';
-import { scanExtensions } from '../src/registry/scanner.js';
+import { scanExtensions } from './fixtures/legacy-scanner.js';
 
 const STREAMER = {
   inputSchema: Type.Object({}),

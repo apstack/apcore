@@ -173,7 +173,7 @@ fn build_executor(on_error_invoked: Arc<AtomicBool>) -> Executor {
             cancelling_descriptor(),
         )
         .unwrap();
-    let executor = Executor::new(registry, Arc::new(apcore::Config::from_defaults()));
+    let executor = Executor::with_settings(registry, apcore::executor::ExecutorSettings::default());
     executor
         .use_middleware(Box::new(RecordingRecoveryMiddleware { on_error_invoked }))
         .unwrap();

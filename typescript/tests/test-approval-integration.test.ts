@@ -5,15 +5,15 @@ import { ExecutionPolicy } from '../src/policy.js';
 
 import { describe, expect, it, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
-import { ACL } from '../src/acl.js';
-import type { ACLRule } from '../src/acl.js';
 import {
-  AlwaysDenyHandler,
   AutoApproveHandler,
   CallbackApprovalHandler,
   createApprovalResult,
+  InMemoryGovernedApprovalHandler,
 } from '../src/approval.js';
 import type { ApprovalHandler, ApprovalRequest, ApprovalResult } from '../src/approval.js';
+import { InMemoryAuditSink } from '../src/audit.js';
+import { AllowAllAuthorizer, DenyAllAuthorizer } from '../src/authorizer.js';
 import { Context, createIdentity } from '../src/context.js';
 import { FunctionModule } from '../src/decorator.js';
 import {
@@ -22,7 +22,7 @@ import {
   ApprovalPendingError,
 } from '../src/errors.js';
 import { Executor } from '../src/executor.js';
-import { ExtensionManager } from '../src/extensions.js';
+import { canonicalArgsDigest } from '../src/governed.js';
 import { Middleware } from '../src/middleware/index.js';
 import { Registry } from '../src/registry/registry.js';
 import { STREAMING_MARKER } from '../src/streaming.js';
@@ -102,46 +102,52 @@ class RecordingMiddleware extends Middleware {
   }
 }
 
-function createTestRegistry(): Registry {
+async function createTestRegistry(): Promise<Registry> {
   const reg = new Registry();
-  reg.register('admin.delete_user', createDestructiveModule());
-  reg.register('data.read', createSafeModule());
+  await reg.register('admin.delete_user', createDestructiveModule());
+  await reg.register('data.read', createSafeModule());
   return reg;
+}
+
+function governedExecutor(
+  registry: Registry,
+  governedApprovalHandler: InMemoryGovernedApprovalHandler,
+  options: Pick<NonNullable<ConstructorParameters<typeof Executor>[0]>, 'authorizer' | 'middlewares'> = {},
+): Executor {
+  return new Executor({
+    registry,
+    governed: true,
+    authorizer: new AllowAllAuthorizer(),
+    auditSink: new InMemoryAuditSink(),
+    governedApprovalHandler,
+    ...options,
+  });
 }
 
 // ---------------------------------------------------------------------------
 // ACL + Approval interaction
 // ---------------------------------------------------------------------------
 
-describe('ApprovalWithACL', () => {
-  it('ACL deny fires before approval gate', async () => {
-    const registry = createTestRegistry();
-    const acl = new ACL([{ callers: ['*'], targets: ['admin.*'], effect: 'deny', description: '', conditions: null } as ACLRule]);
-
-    let approvalCalled = false;
-    const handler = new CallbackApprovalHandler(async () => {
-      approvalCalled = true;
-      return createApprovalResult({ status: 'approved' });
-    });
-    const executor = new Executor({ registry, acl, approvalHandler: handler });
+describe('Governed authorization and approval', () => {
+  it('authorization denies before requesting approval', async () => {
+    const registry = await createTestRegistry();
+    const handler = new InMemoryGovernedApprovalHandler('approved');
+    const requestApproval = vi.spyOn(handler, 'requestApproval');
+    const executor = governedExecutor(registry, handler, { authorizer: new DenyAllAuthorizer() });
 
     await expect(executor.call('admin.delete_user', { user_id: '123' })).rejects.toThrow(ACLDeniedError);
-    expect(approvalCalled).toBe(false);
+    expect(requestApproval).not.toHaveBeenCalled();
   });
 
-  it('ACL allows but approval denies', async () => {
-    const registry = createTestRegistry();
-    const acl = new ACL([{ callers: ['*'], targets: ['admin.*'], effect: 'allow', description: '', conditions: null } as ACLRule]);
-
-    const executor = new Executor({ registry, acl, approvalHandler: new AlwaysDenyHandler() });
+  it('permits authorized calls only when approval is granted', async () => {
+    const registry = await createTestRegistry();
+    const executor = governedExecutor(registry, new InMemoryGovernedApprovalHandler('rejected'));
     await expect(executor.call('admin.delete_user', { user_id: '123' })).rejects.toThrow(ApprovalDeniedError);
   });
 
-  it('ACL allows and approval approves', async () => {
-    const registry = createTestRegistry();
-    const acl = new ACL([{ callers: ['*'], targets: ['*'], effect: 'allow', description: '', conditions: null } as ACLRule]);
-
-    const executor = new Executor({ registry, acl, approvalHandler: new AutoApproveHandler() });
+  it('dispatches after authorization and approval succeed', async () => {
+    const registry = await createTestRegistry();
+    const executor = governedExecutor(registry, new InMemoryGovernedApprovalHandler('approved'));
     const result = await executor.call('admin.delete_user', { user_id: '123' });
     expect(result['deleted']).toBe(true);
   });
@@ -152,45 +158,41 @@ describe('ApprovalWithACL', () => {
 // ---------------------------------------------------------------------------
 
 describe('ApprovalWithMiddleware', () => {
-  it('middleware runs after approval passes', async () => {
-    const registry = createTestRegistry();
+  it('runs the outcome observer after approval without invoking before middleware', async () => {
+    const registry = await createTestRegistry();
     const mw = new RecordingMiddleware();
-    const executor = new Executor({
-      registry,
-      middlewares: [mw],
-      approvalHandler: new AutoApproveHandler(),
-    });
+    const handler = new InMemoryGovernedApprovalHandler('approved');
+    const requestApproval = vi.spyOn(handler, 'requestApproval');
+    const after = vi.spyOn(mw, 'after');
+    const executor = governedExecutor(registry, handler, { middlewares: [mw] });
     const result = await executor.call('admin.delete_user', { user_id: '123' });
     expect(result['deleted']).toBe(true);
-    expect(mw.beforeCalls).toContain('admin.delete_user');
+    expect(mw.beforeCalls).toHaveLength(0);
     expect(mw.afterCalls).toContain('admin.delete_user');
+    expect(requestApproval).toHaveBeenCalledBefore(after);
   });
 
   it('middleware not reached when approval denied', async () => {
-    const registry = createTestRegistry();
+    const registry = await createTestRegistry();
     const mw = new RecordingMiddleware();
-    const executor = new Executor({
-      registry,
-      middlewares: [mw],
-      approvalHandler: new AlwaysDenyHandler(),
-    });
+    const executor = governedExecutor(registry, new InMemoryGovernedApprovalHandler('rejected'), { middlewares: [mw] });
     await expect(executor.call('admin.delete_user', { user_id: '123' })).rejects.toThrow(ApprovalDeniedError);
     expect(mw.beforeCalls).toHaveLength(0);
     expect(mw.afterCalls).toHaveLength(0);
+    expect(mw.errorCalls).toHaveLength(0);
   });
 
   it('safe module with middleware and handler still works normally', async () => {
-    const registry = createTestRegistry();
+    const registry = await createTestRegistry();
     const mw = new RecordingMiddleware();
-    const executor = new Executor({
-      registry,
-      middlewares: [mw],
-      approvalHandler: new AlwaysDenyHandler(),
-    });
+    const handler = new InMemoryGovernedApprovalHandler('rejected');
+    const requestApproval = vi.spyOn(handler, 'requestApproval');
+    const executor = governedExecutor(registry, handler, { middlewares: [mw] });
     const result = await executor.call('data.read');
     expect(result['data']).toBe('safe');
-    expect(mw.beforeCalls).toContain('data.read');
+    expect(mw.beforeCalls).toHaveLength(0);
     expect(mw.afterCalls).toContain('data.read');
+    expect(requestApproval).not.toHaveBeenCalled();
   });
 });
 
@@ -200,33 +202,33 @@ describe('ApprovalWithMiddleware', () => {
 
 describe('ApprovalCallback', () => {
   it('callback receives identity from context', async () => {
-    const registry = createTestRegistry();
-    const captured: ApprovalRequest[] = [];
-    const handler = new CallbackApprovalHandler(async (request: ApprovalRequest) => {
-      captured.push(request);
-      return createApprovalResult({ status: 'approved', approvedBy: 'callback' });
-    });
-    const executor = new Executor({ registry, approvalHandler: handler });
+    const registry = await createTestRegistry();
+    const handler = new InMemoryGovernedApprovalHandler('approved');
+    const requestApproval = vi.spyOn(handler, 'requestApproval');
+    const executor = governedExecutor(registry, handler);
     const identity = createIdentity('user-42', 'user', ['admin']);
     const ctx = Context.create(identity);
 
     await executor.call('admin.delete_user', { user_id: '123' }, ctx);
 
-    expect(captured).toHaveLength(1);
-    expect(captured[0].context.identity).not.toBeNull();
-    expect(captured[0].context.identity!.id).toBe('user-42');
-    expect(captured[0].context.identity!.roles).toContain('admin');
+    expect(requestApproval).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      context: expect.objectContaining({
+        identity: expect.objectContaining({ id: 'user-42', roles: ['admin'] }),
+      }),
+      binding: expect.objectContaining({ resolvedModuleId: 'admin.delete_user' }),
+    }));
   });
 
   it('callback can make conditional decisions', async () => {
-    const registry = createTestRegistry();
-    const handler = new CallbackApprovalHandler(async (request: ApprovalRequest) => {
+    const registry = await createTestRegistry();
+    const handler = new InMemoryGovernedApprovalHandler();
+    vi.spyOn(handler, 'requestApproval').mockImplementation(async (request: ApprovalRequest) => {
       if (request.context.identity && request.context.identity.roles.includes('admin')) {
         return createApprovalResult({ status: 'approved', approvedBy: 'policy' });
       }
       return createApprovalResult({ status: 'rejected', reason: 'Admin role required' });
     });
-    const executor = new Executor({ registry, approvalHandler: handler });
+    const executor = governedExecutor(registry, handler);
 
     // Admin user → approved
     const adminCtx = Context.create(createIdentity('admin-1', 'user', ['admin']));
@@ -251,7 +253,7 @@ describe('ApprovalCallback', () => {
 
 describe('ApprovalPhaseB', () => {
   it('validates the resume request through the scoped handler', async () => {
-    const registry = createTestRegistry();
+    const registry = await createTestRegistry();
     let pendingArgs: Record<string, unknown> | null = null;
     const handler: ApprovalHandler = {
       async requestApproval(request: ApprovalRequest) {
@@ -285,40 +287,11 @@ describe('ApprovalPhaseB', () => {
   });
 
   it('keeps synchronous approval working for a status-only handler', async () => {
-    const executor = new Executor({ registry: createTestRegistry(), approvalHandler: new AutoApproveHandler() });
+    const executor = new Executor({ registry: await createTestRegistry(), approvalHandler: new AutoApproveHandler() });
     await expect(executor.call('admin.delete_user', { user_id: '123' })).resolves.toMatchObject({ deleted: true });
     await expect(executor.call('admin.delete_user', {
       user_id: '123', _approval_token: 'test-resume-credential',
     })).rejects.toThrow(ApprovalDeniedError);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// ExtensionManager wiring
-// ---------------------------------------------------------------------------
-
-describe('ApprovalExtensionManager', () => {
-  it('wires approval handler via ExtensionManager', async () => {
-    const registry = createTestRegistry();
-    const em = new ExtensionManager();
-    em.register('approval_handler', new AutoApproveHandler());
-
-    const executor = new Executor({ registry });
-    em.apply(registry, executor);
-
-    const result = await executor.call('admin.delete_user', { user_id: '123' });
-    expect(result['deleted']).toBe(true);
-  });
-
-  it('ExtensionManager with deny handler blocks execution', async () => {
-    const registry = createTestRegistry();
-    const em = new ExtensionManager();
-    em.register('approval_handler', new AlwaysDenyHandler());
-
-    const executor = new Executor({ registry });
-    em.apply(registry, executor);
-
-    await expect(executor.call('admin.delete_user', { user_id: '123' })).rejects.toThrow(ApprovalDeniedError);
   });
 });
 
@@ -328,7 +301,7 @@ describe('ApprovalExtensionManager', () => {
 
 describe('ApprovalImports', () => {
   it('all types importable from apcore package', async () => {
-    const apcore = await import('../src/full.js');
+    const apcore = await import('./fixtures/node-host.js');
     expect(apcore.AlwaysDenyHandler).toBeDefined();
     expect(apcore.AutoApproveHandler).toBeDefined();
     expect(apcore.CallbackApprovalHandler).toBeDefined();
@@ -384,15 +357,34 @@ describe('_approval_token versus additionalProperties: false', () => {
     return registry;
   }
 
-  it('is stripped when the module needs no approval', async () => {
-    const seen: Record<string, unknown>[] = [];
-    const executor = new Executor({
-      registry: await buildRegistry(false, seen),
-      approvalHandler: new AutoApproveHandler(),
+  async function issueStrictGrant(registry: Registry): Promise<InMemoryGovernedApprovalHandler> {
+    const handler = new InMemoryGovernedApprovalHandler('rejected');
+    const handle = registry.currentGenerationHandle('probe.strict');
+    handler.issueGrant('tok', {
+      registryNamespace: registry.registryNamespace,
+      resolvedModuleId: 'probe.strict',
+      moduleVersion: '1.0.0',
+      versionSlot: handle.versionSlot,
+      registrationGeneration: handle.generation,
+      callerId: null,
+      identityProjection: null,
+      canonicalArgsDigest: await canonicalArgsDigest({ a: 'x' }),
     });
+    return handler;
+  }
+
+  it.each([false, true])('strips a bound credential before dispatch (requires approval: %s)', async (required) => {
+    const seen: Record<string, unknown>[] = [];
+    const registry = await buildRegistry(required, seen);
+    const handler = await issueStrictGrant(registry);
+    const requestApproval = vi.spyOn(handler, 'requestApproval');
+    const executor = governedExecutor(registry, handler);
     const result = await executor.call('probe.strict', { a: 'x', _approval_token: 'tok' });
     expect(result['ok']).toBe('x');
-    expect(seen[0]).not.toHaveProperty('_approval_token');
+    expect(seen).toEqual([{ a: 'x' }]);
+    expect(requestApproval).not.toHaveBeenCalled();
+    await expect(executor.call('probe.strict', { a: 'x', _approval_token: 'tok' })).rejects.toThrow(ApprovalDeniedError);
+    expect(seen).toEqual([{ a: 'x' }]);
   });
 
   it('is stripped when approval is required but no handler is configured', async () => {
@@ -405,30 +397,9 @@ describe('_approval_token versus additionalProperties: false', () => {
     expect(seen[0]).not.toHaveProperty('_approval_token');
   });
 
-  it('is stripped on the approved path', async () => {
-    const seen: Record<string, unknown>[] = [];
-    class ProbeHandler extends AutoApproveHandler {
-      async checkApprovalForCall(credential: string, request: ApprovalRequest) {
-        expect(credential).toBe('tok');
-        expect(request.arguments).toEqual({ a: 'x' });
-        return createApprovalResult({ status: 'approved' });
-      }
-    }
-    const executor = new Executor({
-      registry: await buildRegistry(true, seen),
-      approvalHandler: new ProbeHandler(),
-    });
-    const result = await executor.call('probe.strict', { a: 'x', _approval_token: 'tok' });
-    expect(result['ok']).toBe('x');
-    expect(seen[0]).not.toHaveProperty('_approval_token');
-  });
-
   it('leaves the caller-supplied inputs object untouched', async () => {
-    const seen: Record<string, unknown>[] = [];
-    const executor = new Executor({
-      registry: await buildRegistry(false, seen),
-      approvalHandler: new AutoApproveHandler(),
-    });
+    const registry = await buildRegistry(false, []);
+    const executor = governedExecutor(registry, await issueStrictGrant(registry));
     const inputs: Record<string, unknown> = { a: 'x', _approval_token: 'tok' };
     await executor.call('probe.strict', inputs);
     expect(inputs['_approval_token']).toBe('tok');
@@ -472,12 +443,13 @@ describe('_approval_token versus additionalProperties: false', () => {
     });
   });
 
-  it('ignores credentials in preflight and keeps them out of module hooks', async () => {
+  it('keeps resume credentials out of preflight hooks and skips approval', async () => {
     const preflight = vi.fn(() => []);
     const preview = vi.fn(() => null);
-    const handler = new CallbackApprovalHandler(async () => {
-      throw new Error('Preflight must never request approval');
-    });
+    const handler = new InMemoryGovernedApprovalHandler();
+    const requestApproval = vi.spyOn(handler, 'requestApproval');
+    const verifyApproval = vi.spyOn(handler, 'verifyApproval');
+    const consumeApproval = vi.spyOn(handler, 'consumeApproval');
     const registry = new Registry();
     await registry.register('probe.preflight', {
       description: 'Report application inputs',
@@ -488,11 +460,14 @@ describe('_approval_token versus additionalProperties: false', () => {
       preflight,
       preview,
     });
-    const executor = new Executor({ registry, approvalHandler: handler });
-    const result = await executor.validate('probe.preflight', { a: 'x', _approval_token: 42 });
+    const executor = governedExecutor(registry, handler);
+    const result = await executor.validate('probe.preflight', { a: 'x', _approval_token: 'tok' });
     expect(result).toMatchObject({ valid: true, requiresApproval: true });
     expect(preflight).toHaveBeenCalledWith({ a: 'x' }, expect.any(Context));
     expect(preview).toHaveBeenCalledWith({ a: 'x' }, expect.any(Context));
+    expect(requestApproval).not.toHaveBeenCalled();
+    expect(verifyApproval).not.toHaveBeenCalled();
+    expect(consumeApproval).not.toHaveBeenCalled();
   });
 
   it('gives approval a detached snapshot before trusted middleware rewrites nested inputs', async () => {

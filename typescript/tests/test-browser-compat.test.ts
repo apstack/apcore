@@ -18,29 +18,23 @@ import { describe, it, expect } from 'vitest';
 // Ensures every source module loads cleanly under Node.
 
 describe('module imports', () => {
-  it('src/acl.ts can be imported', async () => {
-    const mod = await import('../src/acl.js');
-    expect(mod.ACL).toBeDefined();
+  it('the neutral provider entry can be imported', async () => {
+    const mod = await import('../src/acl-provider.js');
+    expect(mod).not.toHaveProperty('ACL');
   });
 
-  it('src/bindings.ts can be imported', async () => {
-    const mod = await import('../src/bindings.js');
-    expect(mod.BindingLoader).toBeDefined();
-  });
-
-  it('src/schema/loader.ts can be imported', async () => {
-    const mod = await import('../src/schema/loader.js');
-    expect(mod.SchemaLoader).toBeDefined();
+  it('src/schema/loader-pure.ts can be imported', async () => {
+    const mod = await import('../src/schema/loader-pure.js');
     expect(mod.jsonSchemaToTypeBox).toBeDefined();
   });
 
-  it('src/schema/ref-resolver.ts can be imported', async () => {
-    const mod = await import('../src/schema/ref-resolver.js');
-    expect(mod.RefResolver).toBeDefined();
+  it('src/schema/in-memory-ref-resolver.ts can be imported', async () => {
+    const mod = await import('../src/schema/in-memory-ref-resolver.js');
+    expect(mod.InMemoryRefResolver).toBeDefined();
   });
 
   it('src/registry/metadata.ts can be imported', async () => {
-    const mod = await import('../src/registry/metadata.js');
+    const mod = await import('./fixtures/legacy-metadata.js');
     expect(mod.loadMetadata).toBeDefined();
     expect(mod.parseDependencies).toBeDefined();
     expect(mod.mergeModuleMetadata).toBeDefined();
@@ -48,7 +42,7 @@ describe('module imports', () => {
   });
 
   it('src/registry/scanner.ts can be imported', async () => {
-    const mod = await import('../src/registry/scanner.js');
+    const mod = await import('./fixtures/legacy-scanner.js');
     expect(mod.scanExtensions).toBeDefined();
     expect(mod.scanMultiRoot).toBeDefined();
   });
@@ -59,11 +53,9 @@ describe('module imports', () => {
   });
 
   it('barrel index re-exports all lazy-loaded modules', async () => {
-    const mod = await import('../src/full.js');
-    expect(mod.ACL).toBeDefined();
-    expect(mod.BindingLoader).toBeDefined();
-    expect(mod.SchemaLoader).toBeDefined();
-    expect(mod.RefResolver).toBeDefined();
+    const mod = await import('./fixtures/node-host.js');
+    expect(mod).not.toHaveProperty('ACL');
+    expect(mod.InMemoryRefResolver).toBeDefined();
     expect(mod.Registry).toBeDefined();
   });
 });
@@ -72,33 +64,9 @@ describe('module imports', () => {
 // These functions/methods never call node:fs or node:path and should
 // be fully usable in a browser environment.
 
-describe('ACL pure-logic (no filesystem)', () => {
-  it('constructor and check() work without filesystem', async () => {
-    const { ACL } = await import('../src/full.js');
-    const acl = new ACL([
-      { callers: ['mod.a'], targets: ['mod.b'], effect: 'allow', description: 'test' },
-      { callers: ['*'], targets: ['*'], effect: 'deny', description: 'default' },
-    ]);
-    expect(acl.check('mod.a', 'mod.b')).toBe(true);
-    expect(acl.check('mod.x', 'mod.y')).toBe(false);
-  });
-
-  it('addRule() / removeRule() work without filesystem', async () => {
-    const { ACL } = await import('../src/full.js');
-    const acl = new ACL([], 'deny');
-    expect(acl.check('a', 'b')).toBe(false);
-
-    acl.addRule({ callers: ['a'], targets: ['b'], effect: 'allow', description: '' });
-    expect(acl.check('a', 'b')).toBe(true);
-
-    acl.removeRule(['a'], ['b']);
-    expect(acl.check('a', 'b')).toBe(false);
-  });
-});
-
 describe('metadata pure-logic (no filesystem)', () => {
   it('parseDependencies() works without filesystem', async () => {
-    const { parseDependencies } = await import('../src/registry/metadata.js');
+    const { parseDependencies } = await import('./fixtures/legacy-metadata.js');
     const deps = parseDependencies([
       { module_id: 'core.auth', version: '1.0.0', optional: false },
       { module_id: 'core.logger', optional: true },
@@ -109,12 +77,12 @@ describe('metadata pure-logic (no filesystem)', () => {
   });
 
   it('parseDependencies() returns empty for empty input', async () => {
-    const { parseDependencies } = await import('../src/registry/metadata.js');
+    const { parseDependencies } = await import('./fixtures/legacy-metadata.js');
     expect(parseDependencies([])).toEqual([]);
   });
 
   it('mergeModuleMetadata() works without filesystem', async () => {
-    const { mergeModuleMetadata } = await import('../src/registry/metadata.js');
+    const { mergeModuleMetadata } = await import('./fixtures/legacy-metadata.js');
     const result = mergeModuleMetadata(
       { description: 'code', name: 'modA', tags: ['a'], version: '1.0.0' },
       { description: 'yaml', tags: ['b', 'c'] },
@@ -127,7 +95,7 @@ describe('metadata pure-logic (no filesystem)', () => {
 
 describe('jsonSchemaToTypeBox pure-logic (no filesystem)', () => {
   it('converts object schema', async () => {
-    const { jsonSchemaToTypeBox } = await import('../src/schema/loader.js');
+    const { jsonSchemaToTypeBox } = await import('../src/schema/loader-pure.js');
     const schema = jsonSchemaToTypeBox({
       type: 'object',
       properties: {
@@ -141,7 +109,7 @@ describe('jsonSchemaToTypeBox pure-logic (no filesystem)', () => {
   });
 
   it('converts array schema', async () => {
-    const { jsonSchemaToTypeBox } = await import('../src/schema/loader.js');
+    const { jsonSchemaToTypeBox } = await import('../src/schema/loader-pure.js');
     const schema = jsonSchemaToTypeBox({
       type: 'array',
       items: { type: 'string' },
@@ -151,17 +119,17 @@ describe('jsonSchemaToTypeBox pure-logic (no filesystem)', () => {
   });
 
   it('converts enum schema', async () => {
-    const { jsonSchemaToTypeBox } = await import('../src/schema/loader.js');
+    const { jsonSchemaToTypeBox } = await import('../src/schema/loader-pure.js');
     const schema = jsonSchemaToTypeBox({ enum: ['a', 'b', 'c'] });
     expect(schema).toBeDefined();
     expect(schema.anyOf).toBeDefined();
   });
 });
 
-describe('RefResolver inline-only (no filesystem)', () => {
+describe('InMemoryRefResolver inline-only (no filesystem)', () => {
   it('resolve() handles inline $ref without filesystem', async () => {
-    const { RefResolver } = await import('../src/schema/ref-resolver.js');
-    const resolver = new RefResolver('/nonexistent');
+    const { InMemoryRefResolver } = await import('../src/schema/in-memory-ref-resolver.js');
+    const resolver = new InMemoryRefResolver();
     const schema = {
       type: 'object',
       properties: {
@@ -172,15 +140,15 @@ describe('RefResolver inline-only (no filesystem)', () => {
       },
     };
     const resolved = resolver.resolve(schema);
-    expect((resolved['properties'] as Record<string, unknown>)['name']).toEqual({
+    expect(((resolved as Record<string, unknown>)['properties'] as Record<string, unknown>)['name']).toEqual({
       type: 'string',
       minLength: 1,
     });
   });
 
-  it('resolveRef() handles inline $ref without filesystem', async () => {
-    const { RefResolver } = await import('../src/schema/ref-resolver.js');
-    const resolver = new RefResolver('/nonexistent');
+  it('keeps inline definitions when resolving a schema', async () => {
+    const { InMemoryRefResolver } = await import('../src/schema/in-memory-ref-resolver.js');
+    const resolver = new InMemoryRefResolver();
     // Set up inline doc via resolve()
     const schema = {
       definitions: {
@@ -188,7 +156,7 @@ describe('RefResolver inline-only (no filesystem)', () => {
       },
     };
     const resolved = resolver.resolve(schema);
-    expect(resolved['definitions']).toBeDefined();
+    expect((resolved as Record<string, unknown>)['definitions']).toBeDefined();
   });
 });
 
@@ -231,34 +199,12 @@ describe('Registry pure-logic (no filesystem)', () => {
 // Verifies the Node-side build wires up node:fs / node:path correctly.
 
 describe('node: modules wired up in Node.js', () => {
-  it('the full Node ACL loads from disk', async () => {
-    const { writeFileSync, mkdtempSync, rmSync } = await import('node:fs');
-    const { join } = await import('node:path');
-    const { tmpdir } = await import('node:os');
-    const { ACL } = await import('../src/full.js');
-
-    const tmp = mkdtempSync(join(tmpdir(), 'acl-lazy-'));
-    const yamlPath = join(tmp, 'acl.yaml');
-    writeFileSync(yamlPath, `
-rules:
-  - callers: ["*"]
-    targets: ["*"]
-    effect: allow
-    description: allow all
-`);
-    try {
-      const acl = ACL.load(yamlPath);
-      expect(acl.check('x', 'y')).toBe(true);
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
 
   it('loadMetadata() uses lazy-loaded fs successfully', async () => {
     const { writeFileSync, mkdtempSync, rmSync } = await import('node:fs');
     const { join } = await import('node:path');
     const { tmpdir } = await import('node:os');
-    const { loadMetadata } = await import('../src/registry/metadata.js');
+    const { loadMetadata } = await import('./fixtures/legacy-metadata.js');
 
     const tmp = mkdtempSync(join(tmpdir(), 'meta-lazy-'));
     const metaPath = join(tmp, '_meta.yaml');
@@ -276,7 +222,7 @@ rules:
     const { writeFileSync, mkdtempSync, mkdirSync, rmSync } = await import('node:fs');
     const { join } = await import('node:path');
     const { tmpdir } = await import('node:os');
-    const { scanExtensions } = await import('../src/registry/scanner.js');
+    const { scanExtensions } = await import('./fixtures/legacy-scanner.js');
 
     const tmp = mkdtempSync(join(tmpdir(), 'scan-lazy-'));
     writeFileSync(join(tmp, 'hello.ts'), 'export default class {}');
@@ -289,28 +235,6 @@ rules:
     }
   });
 
-  it('SchemaLoader constructor uses lazy-loaded path successfully', async () => {
-    const { mkdtempSync, rmSync } = await import('node:fs');
-    const { join } = await import('node:path');
-    const { tmpdir } = await import('node:os');
-    const { Config } = await import('../src/config.js');
-    const { SchemaLoader } = await import('../src/schema/loader.js');
-
-    const tmp = mkdtempSync(join(tmpdir(), 'schema-lazy-'));
-    try {
-      const config = new Config({});
-      const loader = new SchemaLoader(config, tmp);
-      expect(loader).toBeInstanceOf(SchemaLoader);
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it('RefResolver constructor uses lazy-loaded path successfully', async () => {
-    const { RefResolver } = await import('../src/schema/ref-resolver.js');
-    const resolver = new RefResolver('/tmp/test-schemas', 16);
-    expect(resolver).toBeInstanceOf(RefResolver);
-  });
 });
 
 // ─── 4. No top-level `await import('node:*')` chains ──────────────

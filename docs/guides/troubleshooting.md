@@ -126,11 +126,13 @@ Enumerate registered modules:
 === "Python"
 
     ```python
-    from apcore import APCore, Config
+    from apcore_kit.config import Config
+    from apcore_kit.toolkit import create_discovery_registry
 
-    client = APCore(config=Config.load("apcore.yaml"))
-    print(client.discover(), "modules discovered")
-    for module_id in client.list_modules():
+    registry = create_discovery_registry(config=Config.load("apcore.yaml"))
+    module_ids = registry.list()
+    print(len(module_ids), "modules discovered")
+    for module_id in module_ids:
         print(module_id)
     ```
 
@@ -147,15 +149,15 @@ Enumerate registered modules:
 === "Rust"
 
     ```rust
-    use apcore::{APCore, ModuleError};
+    use std::{path::Path, sync::Arc};
+    use apcore::ModuleError;
+    use apcore_kit::{app::AppBuilder, config::Config};
 
-    #[tokio::main]
-    async fn main() -> Result<(), ModuleError> {
-        let client = APCore::from_path("apcore.yaml")?;
-        // Returns 0 unless a discoverer is attached (see §1.1).
-        println!("{} modules discovered", client.discover().await?);
-        // list_modules takes an optional tag filter and prefix filter; None means "all".
-        for module_id in client.list_modules(None, None) {
+    fn main() -> Result<(), ModuleError> {
+        let config = Config::load_from_path(Some(Path::new("apcore.yaml")), None)?;
+        let app = AppBuilder::new().with_config(Arc::new(config)).build()?;
+        println!("Configured roots: {:?}", app.registry.extension_roots());
+        for module_id in app.registry.module_ids() {
             println!("{module_id}");
         }
         Ok(())
@@ -167,7 +169,7 @@ Load `apcore.yaml` and print the effective configuration (loading validates it a
 === "Python"
 
     ```python
-    from apcore import Config
+    from apcore_kit.config import Config
 
     config = Config.load("apcore.yaml")
     print(config.data)
@@ -176,10 +178,10 @@ Load `apcore.yaml` and print the effective configuration (loading validates it a
 === "TypeScript"
 
     ```typescript
-    import { Config } from 'apcore-js/config';
+    import { Config } from 'apcore-kit/config';
 
     const config = Config.load('apcore.yaml');
-    console.log(config.data);
+    console.log(config.toJSON());
     ```
 
 === "Rust"

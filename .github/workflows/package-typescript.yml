@@ -41,6 +41,12 @@ jobs:
         with:
           ref: ${{ inputs.release_commit }}
           persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: apstack/apcore-kit
+          ref: ${{ vars.APCORE_KIT_CONFORMANCE_REF || 'main' }}
+          path: apcore-kit-source
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
@@ -49,6 +55,7 @@ jobs:
           version: '10.30.1'
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
+      - run: pnpm run typecheck:examples
       - if: inputs.release_commit != ''
         run: pnpm test
       - name: Pack the distribution
@@ -64,6 +71,19 @@ jobs:
           artifact=core-npm-distribution
           if [[ -n "$RELEASE_COMMIT" ]]; then artifact="$artifact-$GITHUB_RUN_ATTEMPT"; fi
           printf 'artifact=%s\nintegrity=sha512-%s\n' "$artifact" "$integrity" >> "$GITHUB_OUTPUT"
+      - name: Build Kit against the candidate Core tarball
+        shell: bash
+        run: |
+          archive=( "$GITHUB_WORKSPACE"/dist-archives/*.tgz )
+          cd "$GITHUB_WORKSPACE/apcore-kit-source/typescript"
+          CORE_TARBALL="${archive[0]}" node --input-type=module <<'EOF'
+          import { appendFileSync } from 'node:fs';
+          appendFileSync('pnpm-workspace.yaml', '\noverrides:\n  apcore-js: ' + JSON.stringify('file:' + process.env.CORE_TARBALL) + '\n');
+          EOF
+          pnpm install --no-frozen-lockfile
+          pnpm build
+          mkdir -p "$RUNNER_TEMP/kit-npm"
+          pnpm pack --pack-destination "$RUNNER_TEMP/kit-npm"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '20.0.0'
@@ -72,11 +92,49 @@ jobs:
         run: |
           temporary=$(mktemp -d)
           archive=( "$GITHUB_WORKSPACE"/dist-archives/*.tgz )
+          kit=( "$RUNNER_TEMP"/kit-npm/*.tgz )
           cd "$temporary"
           npm init -y
           npm pkg set type=module
           npm install --ignore-scripts "${archive[0]}" typescript@5.5.4 @types/node@20 zod@4
+          cat > verify-no-yaml.mjs <<'EOF'
+          import { readFileSync } from 'node:fs';
+          const installed = Object.keys(JSON.parse(readFileSync('package-lock.json', 'utf8')).packages);
+          if (installed.some(path => path.endsWith('/js-yaml'))) {
+            throw new Error('The base installation includes js-yaml');
+          }
+          EOF
+          node verify-no-yaml.mjs
           node --input-type=module -e 'import {APCore} from "apcore-js"; import "apcore-js/context-keys"; if (!APCore) throw new Error("APCore is missing");'
+          node --input-type=module <<'EOF'
+          import assert from 'node:assert/strict';
+          import { existsSync, readFileSync } from 'node:fs';
+          import * as core from 'apcore-js';
+          const root = 'node_modules/apcore-js';
+          const manifest = JSON.parse(readFileSync(`${root}/package.json`, 'utf8'));
+          assert.deepEqual(Object.keys(manifest.exports).sort(), ['.', './context-keys', './core', './perception']);
+          assert.equal(manifest.peerDependencies, undefined);
+          for (const file of ['full.js', 'node-api.js', 'config.js', 'bindings.js', 'acl.js', 'acl.d.ts', 'sys-modules', 'registry/node-filesystem.js', 'schema/loader.js', 'schema/openai-strict.js']) {
+            assert.ok(!existsSync(`${root}/dist/${file}`), `Unexpected host file: ${file}`);
+          }
+          for (const name of ['compiler', 'discovery']) {
+            await assert.rejects(import(`apcore-js/${name}`), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
+            assert.ok(!existsSync(`${root}/dist/${name}.js`), `Unexpected Core file: ${name}.js`);
+          }
+          for (const name of ['ACL', 'ACLRule', 'loadAcl', 'registerSysModules']) {
+            assert.ok(!(name in core), `Unexpected host export: ${name}`);
+          }
+          for (const name of ['enable', 'disable', 'events', 'sysModulesErrors']) {
+            assert.ok(!(name in core.APCore.prototype), `Unexpected Core API: APCore.${name}`);
+          }
+          await assert.rejects(import('apcore-js/observability'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
+          assert.ok(!existsSync(`${root}/dist/observability/portable.js`));
+          assert.ok(!existsSync(`${root}/dist/observability/prometheus.js`));
+          await assert.rejects(import('apcore-js/events'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
+          assert.ok(!existsSync(`${root}/dist/events`));
+          await assert.rejects(import('apcore-js/config'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
+          assert.ok(!existsSync(`${root}/dist/config-entry.js`));
+          EOF
           cat > verify-browser.mjs <<'EOF'
           const url = await import.meta.resolve("apcore-js");
           if (!url.endsWith("/dist/index.js")) throw new Error("browser entry did not resolve to the portable root");
@@ -84,8 +142,22 @@ jobs:
           if (!core.APCore || "Config" in core) throw new Error("invalid Core Profile exports");
           EOF
           node --conditions=browser --experimental-import-meta-resolve verify-browser.mjs
-          node --input-type=module -e 'import {accessSync} from "node:fs"; for (const entry of ["index", "core", "full", "config-entry", "discovery", "events/entry", "context-keys"]) accessSync(`node_modules/apcore-js/dist/${entry}.d.ts`);'
-          node --input-type=module -e 'import {APCore} from "apcore-js/full"; import {Config} from "apcore-js/config"; import {createFilesystemDiscoveryPlugin} from "apcore-js/discovery"; if (!new APCore({config: new Config(), plugins: [createFilesystemDiscoveryPlugin()]}).registry) throw new Error("invalid full assembly");'
+          node --input-type=module -e 'import {accessSync} from "node:fs"; for (const entry of ["index", "core", "context-keys"]) accessSync(`node_modules/apcore-js/dist/${entry}.d.ts`);'
+          npm install --ignore-scripts "${kit[0]}"
+          node verify-no-yaml.mjs
+          node --input-type=module -e 'import assert from "node:assert/strict"; import { createDiscoveryRegistry, inferModuleSchemas } from "apcore-kit/toolkit"; assert.equal(typeof createDiscoveryRegistry, "function"); assert.equal(typeof inferModuleSchemas, "function");'
+          node --input-type=module -e 'import assert from "node:assert/strict"; import { MetricsCollector, renderPrometheusMetrics } from "apcore-kit/ops"; const metrics = new MetricsCollector(); metrics.recordCall("demo.run"); assert.match(renderPrometheusMetrics(metrics), /apcore_module_calls_total\{module_id="demo.run",status="success"\} 1/);'
+          node --input-type=module -e 'import assert from "node:assert/strict"; import { EventEmitter } from "apcore-kit/runtime"; const emitter = new EventEmitter(); const received = []; emitter.subscribe({ onEvent: event => { received.push(event.eventType); } }); emitter.emit({ eventType: "test.ready", moduleId: null, timestamp: new Date().toISOString(), severity: "info", data: {} }); await emitter.shutdown(); assert.deepEqual(received, ["test.ready"]);'
+          node --input-type=module -e 'import assert from "node:assert/strict"; import { Registry } from "apcore-js"; import { Registry as KitRegistry } from "apcore-kit/core"; assert.equal(KitRegistry, Registry);'
+          npm install --ignore-scripts js-yaml@^4.3.2
+          node --input-type=module <<'EOF'
+          import assert from 'node:assert/strict';
+          import { writeFileSync } from 'node:fs';
+          import { Config } from 'apcore-kit/config';
+          writeFileSync('apcore.yaml', 'apcore:\n  project: { name: package-check }\n');
+          const config = Config.load({ filePath: 'apcore.yaml', env: { APCORE_PROJECT_NAME: 'override' } });
+          assert.equal(config.get('apcore.project.name'), 'override');
+          EOF
           python3 "$GITHUB_WORKSPACE/conformance/extract_doc_examples.py" typescript "$temporary"
           ./node_modules/.bin/tsc --strict --module NodeNext --target ES2022 --rootDir . --outDir compiled \
             quick-start/example.ts governed-stream/example.ts typed-module/example.ts invocation-budget/example.ts

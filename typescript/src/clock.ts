@@ -8,8 +8,8 @@ export interface Clock {
   monotonicMs(): number;
   /** Optional wall-clock UTC timestamp in integer milliseconds (audit metadata only). */
   wallUtcMs(): number | null;
-  /** Suspend until monotonicMs() >= deadlineMs. */
-  sleepUntilMs(deadlineMs: number): Promise<void>;
+  /** Suspend until monotonicMs() >= deadlineMs, or reject with an abort signal's reason. */
+  sleepUntilMs(deadlineMs: number, signal?: AbortSignal): Promise<void>;
 }
 
 export class SystemClock implements Clock {
@@ -24,10 +24,21 @@ export class SystemClock implements Clock {
     return Date.now();
   }
 
-  async sleepUntilMs(deadlineMs: number): Promise<void> {
+  async sleepUntilMs(deadlineMs: number, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     const remaining = deadlineMs - this.monotonicMs();
     if (remaining <= 0) return;
-    await new Promise<void>((resolve) => setTimeout(resolve, remaining));
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, remaining);
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(signal?.reason);
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
   }
 }
 
@@ -66,12 +77,26 @@ export class FakeClock implements Clock {
     this._wallUtcMs = value === null ? null : Math.trunc(value);
   }
 
-  sleepUntilMs(deadlineMs: number): Promise<void> {
+  sleepUntilMs(deadlineMs: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     if (this._monotonicMs >= deadlineMs) {
       return Promise.resolve();
     }
-    return new Promise<void>((resolve) => {
-      this._waiters.push({ deadlineMs, resolve });
+    return new Promise<void>((resolve, reject) => {
+      const waiter = {
+        deadlineMs,
+        resolve: () => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        },
+      };
+      const onAbort = () => {
+        const index = this._waiters.indexOf(waiter);
+        if (index >= 0) this._waiters.splice(index, 1);
+        reject(signal?.reason);
+      };
+      this._waiters.push(waiter);
+      signal?.addEventListener('abort', onAbort, { once: true });
     });
   }
 

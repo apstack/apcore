@@ -1,17 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   ACLDeniedError,
-  ACLRuleError,
   ApprovalDeniedError,
   ApprovalError,
   ApprovalPendingError,
   ApprovalTimeoutError,
-  BindingCallableNotFoundError,
-  BindingFileInvalidError,
-  BindingInvalidTargetError,
-  BindingModuleNotFoundError,
-  BindingNotCallableError,
-  BindingSchemaMissingError,
   CallDepthExceededError,
   CallFrequencyExceededError,
   CircularCallError,
@@ -138,45 +131,7 @@ describe('Error subclasses', () => {
     const err = new InvalidInputError('bad input');
     expect(err.name).toBe('InvalidInputError');
     expect(err.code).toBe('GENERAL_INVALID_INPUT');
-  });
-
-  it('BindingInvalidTargetError', () => {
-    const err = new BindingInvalidTargetError('bad:target:format');
-    expect(err.name).toBe('BindingInvalidTargetError');
-    expect(err.code).toBe('BINDING_INVALID_TARGET');
-  });
-
-  it('BindingModuleNotFoundError', () => {
-    const err = new BindingModuleNotFoundError('some.module');
-    expect(err.name).toBe('BindingModuleNotFoundError');
-    expect(err.code).toBe('BINDING_MODULE_NOT_FOUND');
-  });
-
-  it('BindingCallableNotFoundError', () => {
-    const err = new BindingCallableNotFoundError('fn', 'some.module');
-    expect(err.name).toBe('BindingCallableNotFoundError');
-    expect(err.code).toBe('BINDING_CALLABLE_NOT_FOUND');
-  });
-
-  it('BindingNotCallableError', () => {
-    const err = new BindingNotCallableError('some:target');
-    expect(err.name).toBe('BindingNotCallableError');
-    expect(err.code).toBe('BINDING_NOT_CALLABLE');
-  });
-
-  it('BindingSchemaInferenceFailedError (canonical name in spec 1.0)', () => {
-    const err = new BindingSchemaMissingError('some:target');
-    expect(err.name).toBe('BindingSchemaInferenceFailedError');
-    expect(err.code).toBe('BINDING_SCHEMA_INFERENCE_FAILED');
-    expect(err.message).toContain('some:target');
-    expect(err.message).toContain('See protocol-spec §5.12.5');
-  });
-
-  it('BindingFileInvalidError', () => {
-    const err = new BindingFileInvalidError('/path/file.yaml', 'parse error');
-    expect(err.name).toBe('BindingFileInvalidError');
-    expect(err.code).toBe('BINDING_FILE_INVALID');
-  });
+  });;;;;;;
 
   it('CircularDependencyError', () => {
     const err = new CircularDependencyError(['a', 'b', 'a']);
@@ -213,13 +168,7 @@ describe('Error subclasses', () => {
     const err = new SchemaMaxDepthExceededError('#/definitions/A');
     expect(err.name).toBe('SchemaMaxDepthExceededError');
     expect(err.code).toBe('SCHEMA_MAX_DEPTH_EXCEEDED');
-  });
-
-  it('ACLRuleError', () => {
-    const err = new ACLRuleError('bad rule');
-    expect(err.name).toBe('ACLRuleError');
-    expect(err.code).toBe('ACL_RULE_ERROR');
-  });
+  });;
 });
 
 describe('ModuleError optional parameters', () => {
@@ -279,19 +228,7 @@ describe('Error subclasses with options (cause and traceId branches)', () => {
     const err = new ConfigError('bad config');
     expect(err.cause).toBeUndefined();
     expect(err.traceId).toBeUndefined();
-  });
-
-  it('ACLRuleError with cause and traceId', () => {
-    const err = new ACLRuleError('bad rule', { cause, traceId });
-    expect(err.cause).toBe(cause);
-    expect(err.traceId).toBe(traceId);
-  });
-
-  it('ACLRuleError without options', () => {
-    const err = new ACLRuleError('bad rule');
-    expect(err.cause).toBeUndefined();
-    expect(err.traceId).toBeUndefined();
-  });
+  });;;
 
   it('ACLDeniedError with cause and traceId', () => {
     const err = new ACLDeniedError('caller.a', 'target.b', { cause, traceId });
@@ -456,82 +393,7 @@ describe('Error subclasses with options (cause and traceId branches)', () => {
   it('InvalidInputError uses default message when no arguments provided', () => {
     const err = new InvalidInputError();
     expect(err.message).toBe('Invalid input');
-  });
-
-  it('BindingInvalidTargetError with cause and traceId', () => {
-    const err = new BindingInvalidTargetError('bad:target', { cause, traceId });
-    expect(err.cause).toBe(cause);
-    expect(err.traceId).toBe(traceId);
-  });
-
-  it('BindingInvalidTargetError without options', () => {
-    const err = new BindingInvalidTargetError('bad:target');
-    expect(err.cause).toBeUndefined();
-    expect(err.traceId).toBeUndefined();
-  });
-
-  it('BindingModuleNotFoundError with cause and traceId', () => {
-    const err = new BindingModuleNotFoundError('some.module', { cause, traceId });
-    expect(err.cause).toBe(cause);
-    expect(err.traceId).toBe(traceId);
-  });
-
-  it('BindingModuleNotFoundError without options', () => {
-    const err = new BindingModuleNotFoundError('some.module');
-    expect(err.cause).toBeUndefined();
-    expect(err.traceId).toBeUndefined();
-  });
-
-  it('BindingCallableNotFoundError with cause and traceId', () => {
-    const err = new BindingCallableNotFoundError('fn', 'some.module', { cause, traceId });
-    expect(err.cause).toBe(cause);
-    expect(err.traceId).toBe(traceId);
-  });
-
-  it('BindingCallableNotFoundError without options', () => {
-    const err = new BindingCallableNotFoundError('fn', 'some.module');
-    expect(err.cause).toBeUndefined();
-    expect(err.traceId).toBeUndefined();
-  });
-
-  it('BindingNotCallableError with cause and traceId', () => {
-    const err = new BindingNotCallableError('some:target', { cause, traceId });
-    expect(err.cause).toBe(cause);
-    expect(err.traceId).toBe(traceId);
-  });
-
-  it('BindingNotCallableError without options', () => {
-    const err = new BindingNotCallableError('some:target');
-    expect(err.cause).toBeUndefined();
-    expect(err.traceId).toBeUndefined();
-  });
-
-  it('BindingSchemaInferenceFailedError with options', () => {
-    const err = new BindingSchemaMissingError('some:target', 'mod.id', 'b.yaml', undefined, {
-      cause,
-      traceId,
-    });
-    expect(err.cause).toBe(cause);
-    expect(err.traceId).toBe(traceId);
-  });
-
-  it('BindingSchemaInferenceFailedError without options', () => {
-    const err = new BindingSchemaMissingError('some:target');
-    expect(err.cause).toBeUndefined();
-    expect(err.traceId).toBeUndefined();
-  });
-
-  it('BindingFileInvalidError with cause and traceId', () => {
-    const err = new BindingFileInvalidError('/file.yaml', 'parse error', { cause, traceId });
-    expect(err.cause).toBe(cause);
-    expect(err.traceId).toBe(traceId);
-  });
-
-  it('BindingFileInvalidError without options', () => {
-    const err = new BindingFileInvalidError('/file.yaml', 'parse error');
-    expect(err.cause).toBeUndefined();
-    expect(err.traceId).toBeUndefined();
-  });
+  });;;;;;;;;;;;;
 
   it('CircularDependencyError with cause and traceId', () => {
     const err = new CircularDependencyError(['a', 'b', 'a'], { cause, traceId });
@@ -601,7 +463,6 @@ describe('ErrorCodes', () => {
   it('contains all expected error codes', () => {
     expect(ErrorCodes.CONFIG_NOT_FOUND).toBe('CONFIG_NOT_FOUND');
     expect(ErrorCodes.CONFIG_INVALID).toBe('CONFIG_INVALID');
-    expect(ErrorCodes.ACL_RULE_ERROR).toBe('ACL_RULE_ERROR');
     expect(ErrorCodes.ACL_DENIED).toBe('ACL_DENIED');
     expect(ErrorCodes.MODULE_NOT_FOUND).toBe('MODULE_NOT_FOUND');
     expect(ErrorCodes.MODULE_TIMEOUT).toBe('MODULE_TIMEOUT');
@@ -619,12 +480,6 @@ describe('ErrorCodes', () => {
     expect(ErrorCodes.GENERAL_INTERNAL_ERROR).toBe('GENERAL_INTERNAL_ERROR');
     expect(ErrorCodes.FUNC_MISSING_TYPE_HINT).toBe('FUNC_MISSING_TYPE_HINT');
     expect(ErrorCodes.FUNC_MISSING_RETURN_TYPE).toBe('FUNC_MISSING_RETURN_TYPE');
-    expect(ErrorCodes.BINDING_INVALID_TARGET).toBe('BINDING_INVALID_TARGET');
-    expect(ErrorCodes.BINDING_MODULE_NOT_FOUND).toBe('BINDING_MODULE_NOT_FOUND');
-    expect(ErrorCodes.BINDING_CALLABLE_NOT_FOUND).toBe('BINDING_CALLABLE_NOT_FOUND');
-    expect(ErrorCodes.BINDING_NOT_CALLABLE).toBe('BINDING_NOT_CALLABLE');
-    expect(ErrorCodes.BINDING_SCHEMA_MISSING).toBe('BINDING_SCHEMA_MISSING');
-    expect(ErrorCodes.BINDING_FILE_INVALID).toBe('BINDING_FILE_INVALID');
     expect(ErrorCodes.CIRCULAR_DEPENDENCY).toBe('CIRCULAR_DEPENDENCY');
   });
 
@@ -767,7 +622,6 @@ describe('AI Error Guidance Fields', () => {
     it.each([
       ['ConfigNotFoundError', () => new ConfigNotFoundError('/cfg')],
       ['ConfigError', () => new ConfigError('bad')],
-      ['ACLRuleError', () => new ACLRuleError('bad')],
       ['ACLDeniedError', () => new ACLDeniedError('a', 'b')],
       ['ApprovalDeniedError', () => new ApprovalDeniedError({}, 'm')],
       ['ApprovalPendingError', () => new ApprovalPendingError({}, 'm')],
@@ -781,12 +635,6 @@ describe('AI Error Guidance Fields', () => {
       ['CircularCallError', () => new CircularCallError('m', ['m'])],
       ['CallFrequencyExceededError', () => new CallFrequencyExceededError('m', 4, 3, ['m'])],
       ['InvalidInputError', () => new InvalidInputError()],
-      ['BindingInvalidTargetError', () => new BindingInvalidTargetError('t')],
-      ['BindingModuleNotFoundError', () => new BindingModuleNotFoundError('m')],
-      ['BindingCallableNotFoundError', () => new BindingCallableNotFoundError('c', 'm')],
-      ['BindingNotCallableError', () => new BindingNotCallableError('t')],
-      ['BindingSchemaInferenceFailedError', () => new BindingSchemaMissingError('t')],
-      ['BindingFileInvalidError', () => new BindingFileInvalidError('/f', 'bad')],
       ['CircularDependencyError', () => new CircularDependencyError(['a', 'b'])],
       ['ModuleLoadError', () => new ModuleLoadError('m', 'fail')],
     ] as const)('%s defaults to false', (_name, factory) => {

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use apcore::executor::validate_against_schema;
 use apcore::{
-    read_artifact, ArtifactContent, ArtifactRef, ArtifactStore, Config, Context, ErrorCode,
+    read_artifact, ArtifactContent, ArtifactRef, ArtifactStore, ExecutorSettings, Context, ErrorCode,
     Executor, Identity, Module, ModuleError, Registry, SchemaValidator,
     DEFAULT_ARTIFACT_READ_LIMIT, MAX_ARTIFACT_BYTES,
 };
@@ -134,7 +134,7 @@ async fn pipeline_validates_input_and_output_and_exports_original_declarations()
         registry.export_schema("test.artifact", false).unwrap()["output_schema"],
         artifact_schema()
     );
-    let executor = Executor::new(registry, Config::default());
+    let executor = Executor::with_settings(registry, ExecutorSettings::default());
 
     let bad_input =
         json!({"payload": {"id":"input-secret", "media_type":"text/plain", "size_bytes":5}});

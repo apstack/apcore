@@ -25,10 +25,11 @@
  *     returned instance, not on the passed-in one.
  */
 
+import { legacyExecutorSettings } from './fixtures/node-host.js';
 import { describe, it, expect } from 'vitest';
 import { Executor } from '../src/executor.js';
 import { Context, Identity } from '../src/context.js';
-import { Config } from '../src/config.js';
+import { TestConfig as Config } from './fixtures/settings-input.js';
 import { CancelToken } from '../src/cancel.js';
 import {
   CallDepthExceededError,
@@ -68,7 +69,7 @@ async function makeRegistry(moduleId = 'test.echo'): Promise<Registry> {
 }
 
 async function makeExecutor(moduleId = 'test.echo', config: Config | null = null): Promise<Executor> {
-  return new Executor({ registry: await makeRegistry(moduleId), config });
+  return new Executor({ registry: await makeRegistry(moduleId), settings: legacyExecutorSettings(config) });
 }
 
 // ---------------------------------------------------------------------------

@@ -169,13 +169,11 @@ describe('exportSchema', () => {
     expect(parsed['version']).toBeUndefined();
   });
 
-  it('returns YAML string when format is yaml', () => {
+  it('rejects non-JSON formats', () => {
     const mod = createModule('test.yaml');
     const registry = makeRegistry(['test.yaml', mod]);
 
-    const result = exportSchema(registry, 'test.yaml', 'yaml');
-    expect(result).toContain('module_id:');
-    expect(result).toContain('test.yaml');
+    expect(() => exportSchema(registry, 'test.yaml', 'yaml')).toThrow(InvalidInputError);
   });
 
   it('throws ModuleNotFoundError for unregistered module', () => {
@@ -252,12 +250,11 @@ describe('exportAllSchemas', () => {
     expect(Object.keys(parsed).sort()).toEqual(['a.mod', 'b.mod']);
   });
 
-  it('supports YAML format', () => {
+  it('rejects non-JSON formats', () => {
     const mod = createModule('yaml.mod');
     const registry = makeRegistry(['yaml.mod', mod]);
 
-    const result = exportAllSchemas(registry, 'yaml');
-    expect(result).toContain('yaml.mod');
+    expect(() => exportAllSchemas(registry, 'yaml')).toThrow(InvalidInputError);
   });
 
   it('applies strict mode to all schemas', () => {

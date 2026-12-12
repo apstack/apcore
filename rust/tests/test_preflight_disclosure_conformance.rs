@@ -27,7 +27,7 @@ use apcore::executor::Executor;
 use apcore::module::{Change, Module, PreviewResult};
 use apcore::pipeline::{PipelineState, StepMiddleware};
 use apcore::registry::{ModuleDescriptor, Registry};
-use apcore::{ACLRule, ACL};
+use crate::access_provider::TestAccessProvider;
 
 use crate::conformance_env::find_fixtures_root;
 
@@ -160,31 +160,16 @@ async fn conformance_preflight_disclosure() {
             )
             .expect("register the conformance module");
 
-        let rules: Vec<ACLRule> = spec["acl_rules"]
-            .as_array()
-            .expect("acl_rules")
-            .iter()
-            .map(|r| {
-                let mut rule = ACLRule::new(
-                    string_list(&r["callers"]),
-                    string_list(&r["targets"]),
-                    r["effect"].as_str().expect("effect").to_string(),
-                );
-                rule.description = Some("conformance rule".to_string());
-                rule
-            })
-            .collect();
-        let acl = ACL::new(
-            rules,
-            spec["default_effect"].as_str().expect("default_effect"),
-            None,
-        );
+        let effect = spec["acl_rules"][0]["effect"]
+            .as_str()
+            .or_else(|| spec["default_effect"].as_str());
+        let acl = TestAccessProvider::new(if effect == Some("allow") { "allow" } else { "deny" }, false);
 
         let middleware = Arc::new(StepRecorder::default());
         let mut strategy = apcore::builtin_steps::build_standard_strategy();
         strategy.add_step_middleware(middleware.clone());
         let mut executor =
-            Executor::with_strategy(registry, apcore::config::Config::default(), strategy);
+            Executor::with_settings_and_strategy(registry, apcore::executor::ExecutorSettings::default(), strategy);
         executor.set_acl(acl);
 
         let ctx = Context::<Value>::new(Identity::new(

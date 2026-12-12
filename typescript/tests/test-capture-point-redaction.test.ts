@@ -20,8 +20,8 @@
 import { Type } from '@sinclair/typebox';
 import { describe, it, expect } from 'vitest';
 
-import { APCore } from '../src/full.js';
-import { Config } from '../src/config.js';
+import { APCore } from './fixtures/node-host.js';
+import { TestConfig as Config } from './fixtures/settings-input.js';
 import { Middleware } from '../src/middleware/base.js';
 
 const SECRET = 'sk-abcdef123456';

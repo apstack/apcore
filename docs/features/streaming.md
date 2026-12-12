@@ -301,7 +301,7 @@ Completion carries execution data for the trusted caller. Apply the surface's ou
 
 ### Run a governed stream from configuration
 
-Use the SDK setup from [Getting Started](../getting-started.md#1-installation). In Rust, also run `cargo add futures-util`. Save the two files below in the directory from which you run the program. The SDK loads the ACL from `acl.root`. The rule allows an external caller to invoke `api.echo` and requires approval. The local example handler approves the expected input. The program checks that the ACL denies another registered module and that the stream's completion contains the merged output.
+Use the SDK setup from [Getting Started](../getting-started.md#1-installation). Add `apcore-kit[config]` in Python, `apcore-kit` and `js-yaml` in TypeScript, or the `config` feature of `apcore-kit` and `futures-util` in Rust. Save the two files below in the directory from which you run the program. Kit discovers the ACL from `acl.root` and supplies its authorizer to Core. The rule allows an external caller to invoke `api.echo` and requires approval. The example approves the expected input, verifies that the ACL denies a different registered module before requesting approval, and checks the merged stream result.
 
 <!-- executable-example: stream-config -->
 
@@ -339,8 +339,9 @@ rules:
     import asyncio
     from collections.abc import AsyncIterator
 
-    from apcore import APCore, Config, Context, ModuleAnnotations, ModuleError
-    from apcore.approval import ApprovalRequest, ApprovalResult, CallbackApprovalHandler
+    from apcore import APCore, APCoreOptions, Context, ModuleAnnotations, ModuleError, NoopAuditSink
+    from apcore.approval import ApprovalRequest, ApprovalResult, InMemoryGovernedApprovalHandler
+    from apcore_kit.config import ACL, ACLAuthorizer, Config
     from pydantic import BaseModel
 
 
@@ -370,24 +371,29 @@ rules:
     async def main() -> None:
         config = Config.load("apcore.yaml")
         assert config.get("project.name") == "stream-demo"
-        client = APCore(config=config)
-        client.register("api.echo", Echo())
-        client.register("api.denied", Echo())
+        acl = ACL.discover(config)
+        assert acl is not None
         approved = []
 
-        async def approve(request: ApprovalRequest) -> ApprovalResult:
-            if request.module_id == "api.echo" and request.arguments == {"text": "hello"}:
-                approved.append(request.module_id)
-                return ApprovalResult(status="approved", approved_by="demo-policy")
-            return ApprovalResult(status="rejected", reason="Unexpected invocation")
+        class DemoApproval(InMemoryGovernedApprovalHandler):
+            async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
+                if request.module_id == "api.echo" and request.arguments == {"text": "hello"}:
+                    approved.append(request.module_id)
+                    return ApprovalResult(status="approved", approved_by="demo-policy")
+                return ApprovalResult(status="rejected", reason="Unexpected invocation")
 
-        client.executor.set_approval_handler(CallbackApprovalHandler(approve))
+        client = APCore.in_memory(APCoreOptions(
+            authorizer=ACLAuthorizer(acl), approval_handler=DemoApproval(), audit_sink=NoopAuditSink(),
+        ))
+        client.register("api.echo", Echo())
+        client.register("api.denied", Echo())
         try:
             await client.call_async("api.denied", {"text": "hello"})
         except ModuleError as error:
             assert error.code == "ACL_DENIED", error
         else:
             raise AssertionError("Expected the ACL to deny api.denied")
+        assert approved == []
 
         execution = client.stream_with_completion("api.echo", {"text": "hello"})
         chunks = [chunk async for chunk in execution.chunks]
@@ -397,6 +403,7 @@ rules:
         assert result.reason == "completed"
         assert result.output_validation.status == "passed"
         assert result.output == {"text": "hello", "done": True}
+        client.close()
 
 
     asyncio.run(main())
@@ -407,17 +414,18 @@ rules:
     <!-- executable-example: governed-stream -->
 
     ```typescript
-    import { deepStrictEqual, equal, rejects } from "node:assert/strict";
+    import { deepStrictEqual, equal, ok, rejects } from "node:assert/strict";
     import { Type } from "@sinclair/typebox";
     import {
       ACLDeniedError,
       APCore,
-      CallbackApprovalHandler,
-      Config,
+      InMemoryGovernedApprovalHandler,
+      NoopAuditSink,
       STREAMING_MARKER,
       createApprovalResult,
-    } from "apcore-js/full";
-    import type { StreamingModule } from "apcore-js";
+    } from "apcore-js";
+    import type { ApprovalRequest, ApprovalResult, StreamingModule } from "apcore-js";
+    import { ACL, ACLAuthorizer, Config } from "apcore-kit/config";
 
     class EchoModule implements StreamingModule {
       readonly [STREAMING_MARKER] = true as const;
@@ -438,19 +446,26 @@ rules:
 
     const config = Config.load("apcore.yaml");
     equal(config.get("project.name"), "stream-demo");
-    const client = new APCore({ config });
+    const acl = ACL.discover(config);
+    ok(acl);
 
     let approvalCalls = 0;
-    client.executor.setApprovalHandler(new CallbackApprovalHandler(async (request) => {
-      approvalCalls += 1;
-      equal(request.moduleId, "api.echo");
-      deepStrictEqual(request.arguments, { text: "hello" });
-      return createApprovalResult({ status: "approved", approvedBy: "demo-reviewer" });
-    }));
+    class DemoApproval extends InMemoryGovernedApprovalHandler {
+      override async requestApproval(request: ApprovalRequest): Promise<ApprovalResult> {
+        approvalCalls += 1;
+        equal(request.moduleId, "api.echo");
+        deepStrictEqual(request.arguments, { text: "hello" });
+        return createApprovalResult({ status: "approved", approvedBy: "demo-reviewer" });
+      }
+    }
+    const client = APCore.inMemory({
+      authorizer: new ACLAuthorizer(acl), approvalHandler: new DemoApproval(), auditSink: new NoopAuditSink(),
+    });
 
     await client.register("api.echo", new EchoModule());
     await client.register("api.denied", new EchoModule());
     await rejects(() => client.call("api.denied", { text: "hello" }), ACLDeniedError);
+    equal(approvalCalls, 0);
 
     const execution = client.streamWithCompletion("api.echo", { text: "hello" });
     const chunks: Record<string, unknown>[] = [];
@@ -482,10 +497,12 @@ rules:
     };
 
     use apcore::{
-        APCore, APCoreOptions, ApprovalResult, CallbackApprovalHandler, ChunkStream, Config, Context,
-        ErrorCode, Module, ModuleAnnotations, ModuleError, StreamEndReason, StreamStepOutcome,
-        StreamingModule,
+        APCore, ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult,
+        ApprovalVerification, ChunkStream, Context, ErrorCode, GovernedApprovalHandler,
+        GovernedClientOptions, GovernedConfig, InMemoryGovernedApprovalHandler, Module,
+        ModuleAnnotations, ModuleError, NoopAuditSink, StreamEndReason, StreamStepOutcome, StreamingModule,
     };
+    use apcore_kit::config::{ACLAuthorizer, Config, ACL};
     use async_trait::async_trait;
     use futures_util::{stream, StreamExt};
     use serde_json::{json, Value};
@@ -543,29 +560,50 @@ rules:
         }
     }
 
+    #[derive(Debug, Default)]
+    struct DemoApproval {
+        requests: AtomicUsize,
+        grants: InMemoryGovernedApprovalHandler,
+    }
+
+    #[async_trait]
+    impl GovernedApprovalHandler for DemoApproval {
+        async fn request_approval(&self, request: &ApprovalRequest) -> Result<ApprovalResult, ModuleError> {
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            if request.module_id == "api.echo" && request.arguments == json!({"text": "hello"}) {
+                Ok(ApprovalResult::approved("local-policy"))
+            } else {
+                Ok(ApprovalResult::rejected("Unexpected invocation"))
+            }
+        }
+
+        async fn verify_approval(
+            &self, credential: &str, binding: &ApprovalBinding, now_ms: i64,
+        ) -> Result<ApprovalVerification, ModuleError> {
+            self.grants.verify_approval(credential, binding, now_ms).await
+        }
+
+        async fn consume_approval(
+            &self, credential: &str, binding: &ApprovalBinding, now_ms: i64,
+        ) -> Result<ApprovalConsumeResult, ModuleError> {
+            self.grants.consume_approval(credential, binding, now_ms).await
+        }
+    }
+
     #[tokio::main]
     async fn main() -> Result<(), Box<dyn std::error::Error>> {
-        let config = Config::load(Path::new("apcore.yaml"))?;
-        assert_eq!(config.get("project.name"), Some(json!("stream-demo")));
-
-        let approvals = Arc::new(AtomicUsize::new(0));
-        let decisions = Arc::clone(&approvals);
-        let handler = CallbackApprovalHandler::new(move |request| {
-            decisions.fetch_add(1, Ordering::Relaxed);
-            async move {
-                if request.module_id == "api.echo" && request.arguments["text"] == "hello" {
-                    Ok(ApprovalResult::approved("local-policy"))
-                } else {
-                    Ok(ApprovalResult::rejected("Only hello is allowed"))
-                }
-            }
+        let config = Config::load_from_path(Some(Path::new("apcore.yaml")), None)?;
+        assert_eq!(config.get("project.name"), Some(&json!("stream-demo")));
+        let acl = ACL::discover(&config)?.expect("Expected the fixture ACL file to exist");
+        let approvals = Arc::new(DemoApproval::default());
+        let mut governed_config = GovernedConfig::default();
+        governed_config.authorizer = Some(Arc::new(ACLAuthorizer::new(acl)));
+        governed_config.approval_handler = Some(approvals.clone());
+        governed_config.audit_sink = Some(Arc::new(NoopAuditSink));
+        let client = APCore::in_memory_governed(GovernedClientOptions {
+            governed_config,
+            ..GovernedClientOptions::default()
         });
-
-        let client = APCore::try_start(APCoreOptions {
-            config: Some(config),
-            approval_handler: Some(Box::new(handler)),
-            ..APCoreOptions::default()
-        })?;
         client.register("api.echo", Box::new(Echo))?;
         client.register("api.denied", Box::new(Echo))?;
 
@@ -574,7 +612,7 @@ rules:
             .await
             .expect_err("An unlisted module is denied by the ACL");
         assert_eq!(denied.code, ErrorCode::ACLDenied);
-        assert_eq!(approvals.load(Ordering::Relaxed), 0);
+        assert_eq!(approvals.requests.load(Ordering::Relaxed), 0);
 
         let (mut chunks, completion) =
             client.stream_with_completion("api.echo", json!({"text": "hello"}), None, None);
@@ -592,7 +630,7 @@ rules:
         assert_eq!(result.reason, StreamEndReason::Completed);
         assert_eq!(result.output_validation, StreamStepOutcome::Passed);
         assert_eq!(result.output, Some(json!({"text": "hello", "done": true})));
-        assert_eq!(approvals.load(Ordering::Relaxed), 1);
+        assert_eq!(approvals.requests.load(Ordering::Relaxed), 1);
         Ok(())
     }
     ```

@@ -34,7 +34,7 @@
 use apcore::approval::{ApprovalRequest, ApprovalResult, CallbackApprovalHandler};
 use apcore::errors::{ErrorCode, ModuleError};
 use apcore::module::ModuleAnnotations;
-use apcore::{Config, Context, Executor, Identity, Module, Registry};
+use apcore::{Context, Executor, Identity, Module, Registry};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -193,7 +193,7 @@ async fn run_scenarios(executor: &Executor, scenarios: &[Scenario]) -> u32 {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let mut executor = Executor::new(build_registry(), Config::default());
+    let mut executor = Executor::new_default(build_registry());
     // apcore#104: `CallbackApprovalHandler::new` is async and fallible (parity
     // with apcore-python and apcore-typescript); `new_sync` is the in-process,
     // no-I/O form. Both return a `Result`, so a handler that could not reach

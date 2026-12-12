@@ -5,14 +5,20 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Any
+from datetime import datetime, timezone
+from functools import partial
+from typing import Annotated, Any, get_args, get_origin
 
-from apcore._post_validation_policy import _argument_digest
+from pydantic import AliasPath, BaseModel
+from pydantic_core import PydanticUndefined, TzInfo
+
+from apcore._post_validation_policy import _argument_digest, _project_function_arguments
 from apcore.approval import (
     ApprovalBinding,
     ApprovalRequest,
@@ -35,9 +41,11 @@ from apcore.authorizer import (
     AuthorizationRequest,
     Authorizer,
 )
-from apcore.cancel import ExecutionCancelledError, deadline_race_error_code
+from apcore.builtin_steps import _read_module_timeout_ms, _validate_module_payload
+from apcore.cancel import ExecutionCancelledError, _consume_task_result, deadline_race_error_code
 from apcore.clock import Clock, SystemClock
 from apcore.context import Context, _APPROVAL_TOKEN_KEY
+from apcore.decorator import FunctionModule
 from apcore.errors import (
     ACLDeniedError,
     ApprovalDeniedError,
@@ -59,8 +67,11 @@ from apcore.module import ModuleAnnotations, PreflightCheckResult, PreflightResu
 from apcore.policy import ExecutionPolicy, strip_approval_token
 from apcore.registry.registry import GenerationHandle, Registry
 from apcore.schema.annotations import governance_union
-from apcore.schema.hardening import validate_schema_dict
-from apcore.utils.call_chain import guard_call_chain
+from apcore.schema.hardening import validate_schema_dict, warn_format_violations
+from apcore.streaming import _StreamObservation
+from apcore.utils.call_chain import DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_MODULE_REPEAT, guard_call_chain
+from apcore.utils.error_propagation import propagate_error
+from apcore.utils.module_output import _validation_property_name
 from apcore.utils.redaction import redact_sensitive
 
 __all__ = [
@@ -75,6 +86,7 @@ _DIGEST_ENCODING_VERSION = "apcore-canon-v1"
 _VALID_PHASE1_VERDICTS = frozenset({"allow", "allow_conditional", "deny", "require_approval"})
 _VALID_PHASE2_VERDICTS = frozenset({"allow", "deny", "require_approval"})
 _MAX_DIAGNOSTICS = 1024
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -92,6 +104,10 @@ class InvocationSnapshot:
     canonical_args_digest: str
     redacted_inputs: dict[str, Any]
     digest_encoding_version: str = _DIGEST_ENCODING_VERSION
+    _native_inputs: dict[str, Any] | None = field(default=None, repr=False, compare=False)
+
+    def _inputs_for_dispatch(self) -> dict[str, Any]:
+        return deepcopy(self.inputs if self._native_inputs is None else self._native_inputs)
 
 
 @dataclass
@@ -108,9 +124,13 @@ class GovernedConfig:
     last_diagnostic: AuditRecoveryPayload | None = None
     diagnostics: OrderedDict[str, AuditRecoveryPayload] = field(default_factory=OrderedDict)
     _slot_locks: dict[tuple[str, str], asyncio.Lock] = field(default_factory=dict, repr=False)
+    _stream_cleanup_tasks: set[asyncio.Task[None]] = field(default_factory=set, init=False, repr=False)
 
     def record_diagnostic(self, context: Context[Any], payload: AuditRecoveryPayload) -> None:
         self.last_diagnostic = payload
+        context._audit_diagnostic = payload
+        if context._active_audit_capture is not None:
+            context._active_audit_capture.payload = payload
         diags = context.data.setdefault("_apcore.audit_diagnostics", {})
         if isinstance(diags, dict):
             diags[payload.attempt_id] = payload.to_dict()
@@ -145,6 +165,25 @@ def _monotonic_deadline_ms(deadline_epoch_s: float, clock: Clock) -> int:
     if wall is not None:
         return clock.monotonic_ms() + (target_ms - wall)
     return target_ms
+
+
+def _set_global_timeout(context: Context[Any], clock: Clock, timeout_ms: int) -> None:
+    if context.global_deadline is None and timeout_ms > 0:
+        wall = clock.wall_utc_ms()
+        now = clock.monotonic_ms() if wall is None else wall
+        context.global_deadline = (now + timeout_ms) / 1000
+
+
+def _execution_deadline(context: Context[Any], clock: Clock, timeout_ms: int) -> tuple[int | None, int]:
+    global_deadline = (
+        _monotonic_deadline_ms(context.global_deadline, clock) if context.global_deadline is not None else None
+    )
+    execution_start = clock.monotonic_ms()
+    deadline = global_deadline
+    if timeout_ms > 0:
+        module_deadline = execution_start + timeout_ms
+        deadline = module_deadline if global_deadline is None else min(module_deadline, global_deadline)
+    return deadline, max(0, deadline - execution_start) if deadline is not None else 0
 
 
 def _deep_merge_chunk(target: dict[str, Any], chunk: dict[str, Any], depth: int = 0, max_depth: int = 32) -> None:
@@ -182,7 +221,7 @@ def _extract_credential(raw_inputs: dict[str, Any] | None) -> tuple[dict[str, An
     return deepcopy(raw_inputs), None
 
 
-def _validate_against_schema(schema: Any, data: dict[str, Any], *, label: str) -> dict[str, Any]:
+def _validate_against_schema(schema: Any, data: dict[str, Any], *, label: str, module_id: str) -> dict[str, Any]:
     if schema is None:
         return deepcopy(data)
     if isinstance(schema, dict):
@@ -198,17 +237,88 @@ def _validate_against_schema(schema: Any, data: dict[str, Any], *, label: str) -
             )
         return deepcopy(data)
     if hasattr(schema, "model_validate"):
-        try:
-            validated = schema.model_validate(data)
-            if isinstance(validated, dict):
-                return deepcopy(validated)
-            if hasattr(validated, "model_dump"):
-                dumped = validated.model_dump()
-                return deepcopy(dumped) if isinstance(dumped, dict) else deepcopy(data)
-            return deepcopy(data)
-        except Exception as exc:
-            raise SchemaValidationError(message=str(exc)) from exc
+        _validate_module_payload(schema, data, label, module_id=module_id)
+        warn_format_violations(data, schema)
     return deepcopy(data)
+
+
+def _project_class_native_value(value: Any, annotation: Any = Any) -> Any:
+    """Project known Python types without invoking module serializers."""
+    if get_origin(annotation) is Annotated:
+        annotation = get_args(annotation)[0]
+    if type(value) is datetime:
+        if annotation is not datetime or value.fold or (
+            value.tzinfo is not None and type(value.tzinfo) not in (timezone, TzInfo)
+        ):
+            raise PolicyEvaluationError()
+        return value.isoformat()
+    if type(value) is uuid.UUID:
+        if annotation is not uuid.UUID or value.is_safe is not uuid.SafeUUID.unknown:
+            raise PolicyEvaluationError()
+        return str(value)
+    if isinstance(value, BaseModel):
+        fields = type(value).model_fields
+        stored = vars(value)
+        if type(value) is not annotation or value.__pydantic_private__ or stored.keys() != fields.keys():
+            raise PolicyEvaluationError()
+        projected = {key: _project_class_native_value(item) for key, item in (value.model_extra or {}).items()}
+        for name, definition in fields.items():
+            if name not in value.model_fields_set:
+                default = definition.default
+                factory = definition.default_factory
+                if factory in (list, dict):
+                    default = factory()
+                if default is PydanticUndefined or type(stored[name]) is not type(default) or stored[name] != default:
+                    raise PolicyEvaluationError()
+                continue
+            if isinstance(definition.validation_alias, AliasPath):
+                raise PolicyEvaluationError()
+            key = _validation_property_name(name, definition.validation_alias, name)
+            if key in projected:
+                raise PolicyEvaluationError()
+            projected[key] = _project_class_native_value(stored[name], definition.annotation)
+        return projected
+    parameters = get_args(annotation)
+    if type(value) is dict:
+        item_type = parameters[1] if get_origin(annotation) is dict and parameters else Any
+        return {key: _project_class_native_value(item, item_type) for key, item in value.items()}
+    if type(value) is list:
+        item_type = parameters[0] if get_origin(annotation) is list and parameters else Any
+        return [_project_class_native_value(item, item_type) for item in value]
+    return value
+
+
+def _prepare_inputs(
+    module: Any, schema: Any, data: dict[str, Any], module_id: str
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    function_module = isinstance(module, FunctionModule)
+    if not (function_module or getattr(module, "native_inputs", False) is True) or not (
+        isinstance(schema, type) and issubclass(schema, BaseModel)
+    ) or isinstance(getattr(schema, "__apcore_source_schema__", None), dict):
+        return _validate_against_schema(schema, data, label="Input", module_id=module_id), None
+
+    validated = _validate_module_payload(schema, data, "Input", module_id=module_id)
+    warn_format_violations(data, schema)
+    if function_module:
+        native = deepcopy(module._validated_call_inputs(data, validated))
+        return _project_function_arguments(native, type(validated).model_fields), native
+
+    fields = type(validated).model_fields
+    native = deepcopy({
+        **(validated.model_extra or {}),
+        **{key: vars(validated)[key] for key in fields.keys() & validated.model_fields_set},
+    })
+    # Match aliases in the input schema while hashing the actual validated values.
+    projected = {key: _project_class_native_value(value) for key, value in (validated.model_extra or {}).items()}
+    for name in fields.keys() & validated.model_fields_set:
+        definition = fields[name]
+        if isinstance(definition.validation_alias, AliasPath):
+            raise PolicyEvaluationError()
+        key = _validation_property_name(name, definition.validation_alias, name)
+        if key in projected:
+            raise PolicyEvaluationError()
+        projected[key] = _project_class_native_value(native[name], definition.annotation)
+    return projected, native
 
 
 def _redact(
@@ -313,7 +423,11 @@ async def _emit_audit(
                 unsub_cancel()
     except BaseException:
         return False
-    return isinstance(ack, AuditAck) and ack.acknowledged is True
+    acknowledged = isinstance(ack, AuditAck) and ack.acknowledged is True
+    if acknowledged and record.phase == "outcome" and context is not None:
+        if context._active_audit_capture is not None:
+            context._active_audit_capture.settled_execution_state = record.execution_state
+    return acknowledged
 
 
 def _make_audit_record(
@@ -406,10 +520,14 @@ async def _admit_steps_1_to_6(
     start_ms: int,
     clock: Clock,
     redaction_config: Any = None,
+    max_call_depth: int = DEFAULT_MAX_CALL_DEPTH,
+    max_module_repeat: int = DEFAULT_MAX_MODULE_REPEAT,
 ) -> tuple[Any, ModuleAnnotations, GenerationHandle, InvocationSnapshot, AccessDecision, AccessDecision, str | None]:
     # Invocation guard: call-chain depth / cycle check when called nested.
     if context.call_chain:
-        guard_call_chain(module_id, list(context.call_chain))
+        guard_call_chain(
+            module_id, context.call_chain, max_call_depth=max_call_depth, max_module_repeat=max_module_repeat,
+        )
 
     # Step 1: Strip and validate credential format before any downstream step.
     business_inputs, credential = _extract_credential(inputs)
@@ -445,7 +563,7 @@ async def _admit_steps_1_to_6(
 
     # Step 2: Atomic coherent (module, descriptor, handle) resolution.
     try:
-        module, definition, handle = registry.resolve_slot_snapshot(module_id, version_slot=version_hint)
+        module, definition, handle = registry.resolve_slot_snapshot(module_id, version_hint=version_hint)
     except ModuleError as exc:
         await _emit_audit(
             config.audit_sink,
@@ -600,9 +718,12 @@ async def _admit_steps_1_to_6(
         raise PolicyEvaluationError("Admission principal mutated during input normalization")
 
     # Step 5: Input schema validation & detached immutable InvocationSnapshot.
-    validated = _validate_against_schema(getattr(module, "input_schema", None), normalized, label="Input")
-    digest = _argument_digest(validated)
     input_schema = getattr(module, "input_schema", None)
+    try:
+        validated, native = _prepare_inputs(module, input_schema, normalized, module_id)
+        digest = _argument_digest(validated)
+    except RecursionError:
+        raise PolicyEvaluationError() from None
     redacted_in = _redact(validated, input_schema, redaction_config) or {}
     snapshot = InvocationSnapshot(
         registry_namespace=registry.registry_namespace,
@@ -615,6 +736,7 @@ async def _admit_steps_1_to_6(
         inputs=deepcopy(validated),
         canonical_args_digest=digest,
         redacted_inputs=redacted_in,
+        _native_inputs=native,
     )
 
     # Step 6: Post-Validation Authorization (rejects allow_conditional with PolicyEvaluationError).
@@ -702,6 +824,7 @@ class _EnteredLease:
     def __init__(self, cm: Any) -> None:
         self._cm = cm
         self._released = False
+        self._deferred = False
         self.handle = cm.__enter__()
 
     def release(self) -> None:
@@ -712,8 +835,22 @@ class _EnteredLease:
     def __enter__(self) -> Any:
         return self.handle
 
+    def release_after(self, cleanup: Callable[[], Awaitable[None]]) -> asyncio.Task[None]:
+        async def finish() -> None:
+            try:
+                await cleanup()
+            except Exception as exc:
+                _logger.warning("Detached stream producer cleanup failed (%s)", type(exc).__name__)
+            finally:
+                self.release()
+
+        task = asyncio.create_task(finish())
+        self._deferred = True
+        return task
+
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self.release()
+        if not self._deferred:
+            self.release()
 
 
 async def _admit_steps_7_and_8(
@@ -862,15 +999,8 @@ async def _admit_steps_7_and_8(
                 clock=clock,
                 strict_deadline=False,
             )
-            # Sanitize wire error: never serialize a redeemable bearer credential in approval_id.
-            safe_res = ApprovalResult(
-                status="pending",
-                approved_by=res.approved_by,
-                reason=res.reason,
-                approval_id=None,
-                audit_id=approval_correlation_id,
-                metadata=res.metadata,
-            )
+            # Only the public audit identifier crosses the pending error boundary.
+            safe_res = ApprovalResult(status="pending", audit_id=approval_correlation_id)
             raise ApprovalPendingError(safe_res, module_id=module_id)
         elif res.status == "timeout":
             await _emit_audit(
@@ -1021,18 +1151,20 @@ async def _admit_steps_7_and_8(
                 clock=clock,
                 strict_deadline=True,
             )
-            raise AuditReservationError(
-                details={
-                    "audit_id": intent_record.audit_id,
-                    "attempt_id": attempt_id,
-                    "trace_id": context.trace_id,
-                    "idempotency_key": context.idempotency_key,
-                    "execution_state": "not_executed",
-                    "executed": False,
-                    "audit_status": "reservation_failed",
-                }
+            recovery = AuditRecoveryPayload(
+                audit_id=intent_record.audit_id,
+                attempt_id=attempt_id,
+                trace_id=context.trace_id,
+                idempotency_key=context.idempotency_key,
+                execution_state="not_executed",
+                executed=False,
+                audit_status="reservation_failed",
+                module_outcome="unknown",
+                retryable=False,
             )
-    elif config.audit_sink is not None:
+            config.record_diagnostic(context, recovery)
+            raise AuditReservationError(details=recovery.to_dict())
+    else:
         acked = await _emit_audit(config.audit_sink, intent_record, context=context, clock=clock, strict_deadline=True)
         if not acked:
             config.record_diagnostic(
@@ -1379,9 +1511,11 @@ async def _settle_outcome(
     start_ms: int,
     clock: Clock,
     audit_observer: Callable[[dict[str, Any]], None] | None = None,
+    stream_observation: _StreamObservation | None = None,
     redaction_config: Any = None,
 ) -> tuple[dict[str, Any] | None, Exception | None]:
     # Step 10: Output schema validation (preserving execution_state="executed" on failure) + redaction.
+    reached_validation = module_error is None
     validated_output = module_output
     if module_error is None and output_schema is not None:
         if not isinstance(module_output, dict):
@@ -1392,11 +1526,13 @@ async def _settle_outcome(
             validated_output = None
         else:
             try:
-                validated_output = _validate_against_schema(output_schema, module_output, label="Output")
-            except SchemaValidationError as exc:
+                validated_output = _validate_against_schema(output_schema, module_output, label="Output", module_id=module_id)
+            except ModuleError as exc:
                 module_error = exc
                 module_outcome = "error"
                 validated_output = None
+    if stream_observation is not None and reached_validation and isinstance(module_output, dict):
+        stream_observation.record_governed_output(module_output, valid=module_error is None)
 
     redacted_out = (
         _redact(validated_output, output_schema, redaction_config) if isinstance(validated_output, dict) else None
@@ -1445,58 +1581,80 @@ async def _settle_outcome(
 
     final_error: Exception | None = module_error
     audit_status_str = "recorded"
-    if not outcome_acked:
-        if config.audit_failure_policy == "fail_closed":
-            audit_status_str = "post_commit_failed"
-            recovery = AuditRecoveryPayload(
-                audit_id=outcome_record.audit_id,
-                attempt_id=attempt_id,
-                trace_id=context.trace_id,
-                idempotency_key=context.idempotency_key,
-                execution_state=execution_state,
-                executed=executed_bool,
-                audit_status="post_commit_failed",
-                module_outcome=module_outcome,
-                module_error_code=err_code,
-                retryable=False,
-            )
-            config.record_diagnostic(context, recovery)
-            final_error = AuditPostCommitError(details=recovery.to_dict())
-        else:
-            audit_status_str = "dropped_fail_open"
-            recovery = AuditRecoveryPayload(
-                audit_id=outcome_record.audit_id,
-                attempt_id=attempt_id,
-                trace_id=context.trace_id,
-                idempotency_key=context.idempotency_key,
-                execution_state=execution_state,
-                executed=executed_bool,
-                audit_status="dropped_fail_open",
-                module_outcome=module_outcome,
-                module_error_code=err_code,
-                retryable=False,
-            )
-            config.record_diagnostic(context, recovery)
-            if final_error is not None:
-                if isinstance(final_error, ModuleError):
-                    if execution_state != "not_executed":
-                        final_error.retryable = False
-                    final_error.details.update(recovery.to_dict())
-                else:
-                    wrapped = ModuleExecuteError(
-                        module_id=module_id,
-                        message=str(final_error),
-                        retryable=False,
-                    )
-                    wrapped.details.update(recovery.to_dict())
-                    final_error = wrapped
+    intent_diagnostic = context._audit_diagnostic
+    if not outcome_acked and config.audit_failure_policy == "fail_closed":
+        audit_status_str = "post_commit_failed"
+        recovery = AuditRecoveryPayload(
+            audit_id=outcome_record.audit_id,
+            attempt_id=attempt_id,
+            trace_id=context.trace_id,
+            idempotency_key=context.idempotency_key,
+            execution_state=execution_state,
+            executed=executed_bool,
+            audit_status="post_commit_failed",
+            module_outcome=module_outcome,
+            module_error_code=err_code,
+            retryable=False,
+        )
+        config.record_diagnostic(context, recovery)
+        final_error = AuditPostCommitError(details=recovery.to_dict())
+    elif not outcome_acked or (
+        intent_diagnostic is not None and intent_diagnostic.audit_status == "dropped_fail_open"
+    ):
+        audit_status_str = "dropped_fail_open"
+        recovery = AuditRecoveryPayload(
+            audit_id=intent_diagnostic.audit_id if outcome_acked and intent_diagnostic else outcome_record.audit_id,
+            attempt_id=attempt_id,
+            trace_id=context.trace_id,
+            idempotency_key=context.idempotency_key,
+            execution_state=execution_state,
+            executed=executed_bool,
+            audit_status="dropped_fail_open",
+            module_outcome=module_outcome,
+            module_error_code=err_code,
+            retryable=False,
+        )
+        config.record_diagnostic(context, recovery)
+        if final_error is not None:
+            if isinstance(final_error, ModuleError):
+                if execution_state != "not_executed":
+                    final_error.retryable = False
+                final_error.details.update(recovery.to_dict())
+            else:
+                wrapped = ModuleExecuteError(
+                    module_id=module_id,
+                    message=str(final_error),
+                    cause=final_error,
+                    retryable=False,
+                )
+                wrapped.details.update(recovery.to_dict())
+                final_error = wrapped
     elif final_error is not None and not isinstance(final_error, ModuleError):
-        final_error = ModuleExecuteError(module_id=module_id, message=str(final_error))
+        final_error = ModuleExecuteError(module_id=module_id, message=str(final_error), cause=final_error)
 
+    if context._active_audit_capture is not None:
+        context._active_audit_capture.settled_execution_state = execution_state
+
+    if audit_status_str == "recorded" and module_outcome == "cancelled" and context._active_audit_capture is not None:
+        context._active_audit_capture.payload = AuditRecoveryPayload(
+            audit_id=outcome_record.audit_id,
+            attempt_id=attempt_id,
+            trace_id=context.trace_id,
+            idempotency_key=context.idempotency_key,
+            execution_state=execution_state,
+            executed=executed_bool,
+            audit_status="recorded",
+            module_outcome=module_outcome,
+            module_error_code=err_code,
+            retryable=False,
+        )
+
+    if stream_observation is not None:
+        audit_observer = stream_observation.record_audit_metadata
     if audit_observer is not None:
         eff_retryable: bool | None = (
             False
-            if (not outcome_acked and execution_state != "not_executed")
+            if (audit_status_str != "recorded" and execution_state != "not_executed")
             else (getattr(final_error, "retryable", None) if isinstance(final_error, ModuleError) else None)
         )
         audit_observer(
@@ -1504,7 +1662,7 @@ async def _settle_outcome(
                 "execution_state": execution_state,
                 "executed": executed_bool,
                 "audit_status": audit_status_str,
-                "audit_id": outcome_record.audit_id,
+                "audit_id": context._audit_diagnostic.audit_id if context._audit_diagnostic else outcome_record.audit_id,
                 "attempt_id": attempt_id,
                 "trace_id": context.trace_id,
                 "idempotency_key": context.idempotency_key,
@@ -1515,17 +1673,43 @@ async def _settle_outcome(
         )
 
     # Step 11.2: Observer-only middleware after / on_error (strictly AFTER audit settles, redacted inputs/output only).
+    context.redacted_inputs = deepcopy(snapshot.redacted_inputs)
+    context.redacted_output = deepcopy(redacted_out)
     active_mws = middleware_manager.snapshot()
+    observer_deadline = (
+        _monotonic_deadline_ms(context.global_deadline, clock) if context.global_deadline is not None else None
+    )
+
+    async def settle_observer(result: Any) -> bool:
+        if not inspect.isawaitable(result):
+            return True
+        try:
+            if stream_observation is None:
+                await result
+            else:
+                remaining = max(0, observer_deadline - clock.monotonic_ms()) if observer_deadline is not None else 0
+                await _await_stream_step(
+                    result, module_id=module_id, context=context, clock=clock,
+                    deadline_ms=observer_deadline, timeout_ms=remaining,
+                )
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise
+            return False
+        return True
+
     if final_error is not None:
+        final_error = propagate_error(final_error, module_id, context)
         for mw in reversed(active_mws):
             try:
                 hook_res: Any = mw.on_error(module_id, deepcopy(snapshot.redacted_inputs), final_error, context)
-                if inspect.isawaitable(hook_res):
-                    await hook_res
+                await settle_observer(hook_res)
             except Exception:
                 pass
         return None, final_error
 
+    observer_failed = False
     for mw in reversed(active_mws):
         try:
             hook_res = mw.after(
@@ -1534,10 +1718,11 @@ async def _settle_outcome(
                 deepcopy(redacted_out) if redacted_out is not None else {},
                 context,
             )
-            if inspect.isawaitable(hook_res):
-                await hook_res
+            observer_failed = not await settle_observer(hook_res) or observer_failed
         except Exception:
-            pass
+            observer_failed = True
+    if stream_observation is not None:
+        stream_observation.record_governed_observers(failed=observer_failed)
     return validated_output, None
 
 
@@ -1551,6 +1736,10 @@ async def run_governed_call(
     context: Context[Any],
     version_hint: str | None = None,
     redaction_config: Any = None,
+    max_call_depth: int = DEFAULT_MAX_CALL_DEPTH,
+    max_module_repeat: int = DEFAULT_MAX_MODULE_REPEAT,
+    default_timeout_ms: int = 0,
+    global_timeout_ms: int = 0,
 ) -> dict[str, Any]:
     """Execute a governed unary module call following the 11-step 0.35 Core Contracts PEP."""
     from apcore.cancel import CancelToken
@@ -1558,11 +1747,13 @@ async def run_governed_call(
     clock: Clock = context.clock or config.clock or SystemClock()
     start_ms = clock.monotonic_ms()
     attempt_id = f"att-{uuid.uuid4().hex[:16]}"
-    derived_token = context.cancel_token.derive() if context.cancel_token is not None else CancelToken()
+    derived_token = context.cancel_token.child() if context.cancel_token is not None else CancelToken()
     exec_ctx = context.child(module_id, idempotency_key=context.idempotency_key)
+    context._claim_audit_capture(exec_ctx)
     if exec_ctx.caller_id is None and context.caller_id is not None:
         exec_ctx.caller_id = context.caller_id
     exec_ctx.cancel_token = derived_token
+    _set_global_timeout(exec_ctx, clock, global_timeout_ms)
 
     budget_res = None
     if exec_ctx._call_budget is not None:
@@ -1609,7 +1800,11 @@ async def run_governed_call(
             start_ms=start_ms,
             clock=clock,
             redaction_config=redaction_config,
+            max_call_depth=max_call_depth,
+            max_module_repeat=max_module_repeat,
         )
+        declared_timeout = _read_module_timeout_ms(module, module_id)
+        timeout_ms = default_timeout_ms if declared_timeout is None else declared_timeout
         approval_status, approval_correlation_id, lease = await _admit_steps_7_and_8(
             registry=registry,
             config=config,
@@ -1637,16 +1832,15 @@ async def run_governed_call(
 
     with lease:
         # Check already-expired deadline BEFORE dispatch so expired calls never execute.
-        deadline_ms: int | None = None
-        if exec_ctx.global_deadline is not None:
-            deadline_ms = _monotonic_deadline_ms(exec_ctx.global_deadline, clock)
+        deadline_ms, effective_timeout_ms = _execution_deadline(exec_ctx, clock, timeout_ms)
+        if deadline_ms is not None:
             if clock.monotonic_ms() >= deadline_ms:
                 if budget_res is not None:
                     budget_res.release()
                 if exec_ctx.cancel_token is not None:
                     exec_ctx.cancel_token.cancel("timeout")
                 try:
-                    _raise_for_deadline_race(module_id, exec_ctx, max(0, deadline_ms - start_ms))
+                    _raise_for_deadline_race(module_id, exec_ctx, effective_timeout_ms)
                 except Exception as dl_exc:
                     _, final_err = await _settle_outcome(
                         config=config,
@@ -1682,24 +1876,28 @@ async def run_governed_call(
         exec_start_ms = clock.monotonic_ms()
         execution_state = "unknown"
         try:
-            dispatch_inputs = deepcopy(snapshot.inputs)
+            dispatch_inputs = snapshot._inputs_for_dispatch()
             res_or_coro = module.execute(dispatch_inputs, exec_ctx)
             if inspect.isawaitable(res_or_coro):
                 if deadline_ms is not None:
                     exec_task: asyncio.Task[Any] = asyncio.ensure_future(res_or_coro)
                     timer_task: asyncio.Task[None] = asyncio.create_task(clock.sleep_until_ms(deadline_ms))
-                    done, pending = await asyncio.wait(
-                        {exec_task, timer_task},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for p in pending:
-                        p.cancel()
-                    if exec_task in done:
-                        module_output = exec_task.result()
-                    else:
-                        if exec_ctx.cancel_token is not None:
-                            exec_ctx.cancel_token.cancel("timeout")
-                        _raise_for_deadline_race(module_id, exec_ctx, max(0, deadline_ms - start_ms))
+                    try:
+                        done, _ = await asyncio.wait(
+                            {exec_task, timer_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if exec_task in done:
+                            module_output = exec_task.result()
+                        else:
+                            if exec_ctx.cancel_token is not None:
+                                exec_ctx.cancel_token.cancel("timeout")
+                            _raise_for_deadline_race(module_id, exec_ctx, effective_timeout_ms)
+                    finally:
+                        for task in (exec_task, timer_task):
+                            if not task.done():
+                                task.cancel()
+                            task.add_done_callback(_consume_task_result)
                 else:
                     module_output = await res_or_coro
             else:
@@ -1728,7 +1926,7 @@ async def run_governed_call(
             if budget_res is not None:
                 budget_res.finish()
                 exec_ctx._budget_reservation = None
-            exec_ctx.data["_apcore.governed.duration_ms"] = max(0, clock.monotonic_ms() - exec_start_ms)
+            exec_ctx._governed_duration_ms = max(0, clock.monotonic_ms() - exec_start_ms)
 
         validated_out, final_err = await _settle_outcome(
             config=config,
@@ -1752,6 +1950,8 @@ async def run_governed_call(
             redaction_config=redaction_config,
         )
         if final_err is not None:
+            if isinstance(final_err, ModuleExecuteError) and final_err.cause is not None:
+                raise final_err from final_err.cause
             raise final_err
         assert validated_out is not None
         return validated_out
@@ -1766,6 +1966,9 @@ async def run_governed_preflight(
     context: Context[Any],
     version_hint: str | None = None,
     redaction_config: Any = None,
+    max_call_depth: int = DEFAULT_MAX_CALL_DEPTH,
+    max_module_repeat: int = DEFAULT_MAX_MODULE_REPEAT,
+    global_timeout_ms: int = 0,
 ) -> PreflightResult:
     """Execute governed Steps 1–6 before invoking module.preview() (never bypasses Authorizer)."""
     from apcore.cancel import CancelToken
@@ -1773,11 +1976,12 @@ async def run_governed_preflight(
     clock: Clock = context.clock or config.clock or SystemClock()
     start_ms = clock.monotonic_ms()
     attempt_id = f"att-{uuid.uuid4().hex[:16]}"
-    derived_token = context.cancel_token.derive() if context.cancel_token is not None else CancelToken()
+    derived_token = context.cancel_token.child() if context.cancel_token is not None else CancelToken()
     exec_ctx = context.child(module_id, idempotency_key=context.idempotency_key)
     if exec_ctx.caller_id is None and context.caller_id is not None:
         exec_ctx.caller_id = context.caller_id
     exec_ctx.cancel_token = derived_token
+    _set_global_timeout(exec_ctx, clock, global_timeout_ms)
     checks: list[PreflightCheckResult] = [PreflightCheckResult(check="module_id", passed=True)]
     try:
         module, merged_ann, _handle, snapshot, p1_dec, p2_dec, _cred = await _admit_steps_1_to_6(
@@ -1791,13 +1995,17 @@ async def run_governed_preflight(
             start_ms=start_ms,
             clock=clock,
             redaction_config=redaction_config,
+            max_call_depth=max_call_depth,
+            max_module_repeat=max_module_repeat,
         )
-        checks.append(PreflightCheckResult(check="acl", passed=True))
-        checks.append(PreflightCheckResult(check="schema", passed=True))
+        checks.extend(
+            PreflightCheckResult(check=name, passed=True)
+            for name in ("context", "call_chain", "module_lookup", "acl", "schema")
+        )
         preview_out: PreviewResult | None = None
         preview_fn = getattr(module, "preview", None)
         if callable(preview_fn):
-            res = preview_fn(deepcopy(snapshot.inputs), exec_ctx)
+            res = preview_fn(snapshot._inputs_for_dispatch(), exec_ctx)
             raw_preview = await res if inspect.isawaitable(res) else res
             if isinstance(raw_preview, PreviewResult):
                 preview_out = raw_preview
@@ -1822,9 +2030,69 @@ async def run_governed_preflight(
             predicted_changes=list(preview_out.changes) if preview_out is not None else [],
         )
     except ModuleError as exc:
-        check_name = "acl" if exc.code in ("ACL_DENIED", "POLICY_EVALUATION_ERROR") else "schema"
+        if exc.code in ("ACL_DENIED", "POLICY_EVALUATION_ERROR"):
+            check_name = "acl"
+        elif exc.code in ("MODULE_NOT_FOUND", "MODULE_DISABLED"):
+            check_name = "module_lookup"
+        else:
+            check_name = "schema"
         checks.append(PreflightCheckResult(check=check_name, passed=False, error=exc.to_dict()))
         return PreflightResult(valid=False, checks=checks)
+
+
+async def _await_stream_step(
+    awaitable: Awaitable[Any],
+    *,
+    module_id: str,
+    context: Context[Any],
+    clock: Clock,
+    deadline_ms: int | None,
+    timeout_ms: int,
+    deferred_cleanup: list[asyncio.Future[Any]] | None = None,
+) -> Any:
+    """Wait for one streaming operation and keep cleanup within its invocation."""
+    task = asyncio.ensure_future(awaitable)
+    waiting: set[asyncio.Future[Any]] = {task}
+    timer = asyncio.create_task(clock.sleep_until_ms(deadline_ms)) if deadline_ms is not None else None
+    if timer is not None:
+        waiting.add(timer)
+    token = context.cancel_token
+    unsubscribe = None
+    if token is not None:
+        loop = asyncio.get_running_loop()
+        cancelled = loop.create_future()
+
+        def signal_cancelled() -> None:
+            def wake() -> None:
+                if not cancelled.done():
+                    cancelled.set_result(None)
+
+            loop.call_soon_threadsafe(wake)
+
+        unsubscribe = token._listen(signal_cancelled)
+        if token.is_cancelled:
+            signal_cancelled()
+        waiting.add(cancelled)
+    try:
+        done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+        if timer in done and token is not None and not token.is_cancelled and task not in done:
+            token.cancel("timeout")
+        if task not in done or (token is not None and token.is_cancelled):
+            if task.done() and not task.cancelled():
+                task.exception()
+            _raise_for_deadline_race(module_id, context, timeout_ms)
+        return task.result()
+    finally:
+        if unsubscribe is not None:
+            unsubscribe()
+        pending = [item for item in waiting if not item.done()]
+        for item in pending:
+            item.cancel()
+        if deferred_cleanup is not None and task in pending:
+            deferred_cleanup.append(task)
+            pending.remove(task)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def run_governed_stream(
@@ -1837,7 +2105,13 @@ async def run_governed_stream(
     context: Context[Any],
     version_hint: str | None = None,
     audit_observer: Callable[[dict[str, Any]], None] | None = None,
+    stream_observation: _StreamObservation | None = None,
     redaction_config: Any = None,
+    max_call_depth: int = DEFAULT_MAX_CALL_DEPTH,
+    max_module_repeat: int = DEFAULT_MAX_MODULE_REPEAT,
+    default_timeout_ms: int = 0,
+    global_timeout_ms: int = 0,
+    max_merge_depth: int = 32,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Execute governed Steps 1–8 admission, hold slot lease across streaming, and settle outcome audit."""
     from apcore.cancel import CancelToken
@@ -1845,11 +2119,15 @@ async def run_governed_stream(
     clock: Clock = context.clock or config.clock or SystemClock()
     start_ms = clock.monotonic_ms()
     attempt_id = f"att-{uuid.uuid4().hex[:16]}"
-    derived_token = context.cancel_token.derive() if context.cancel_token is not None else CancelToken()
+    derived_token = context.cancel_token.child() if context.cancel_token is not None else CancelToken()
     exec_ctx = context.child(module_id, idempotency_key=context.idempotency_key)
+    context._claim_audit_capture(exec_ctx)
     if exec_ctx.caller_id is None and context.caller_id is not None:
         exec_ctx.caller_id = context.caller_id
     exec_ctx.cancel_token = derived_token
+    if stream_observation is not None:
+        stream_observation.cancel_token = derived_token
+    _set_global_timeout(exec_ctx, clock, global_timeout_ms)
 
     budget_res = None
     if exec_ctx._call_budget is not None:
@@ -1896,7 +2174,11 @@ async def run_governed_stream(
             start_ms=start_ms,
             clock=clock,
             redaction_config=redaction_config,
+            max_call_depth=max_call_depth,
+            max_module_repeat=max_module_repeat,
         )
+        declared_timeout = _read_module_timeout_ms(module, module_id)
+        timeout_ms = default_timeout_ms if declared_timeout is None else declared_timeout
         approval_status, approval_correlation_id, lease = await _admit_steps_7_and_8(
             registry=registry,
             config=config,
@@ -1915,6 +2197,8 @@ async def run_governed_stream(
     except BaseException:
         if budget_res is not None:
             budget_res.release()
+        if stream_observation is not None and exec_ctx._audit_diagnostic is not None:
+            stream_observation.record_audit_metadata(exec_ctx._audit_diagnostic.to_dict())
         raise
 
     stream_fn = getattr(module, "stream", None)
@@ -1922,22 +2206,17 @@ async def run_governed_stream(
     module_outcome: ModuleOutcome = "unknown"
     module_error: Exception | None = None
     accumulated: dict[str, Any] = {}
-    has_output = False
     final_err: Exception | None = None
 
     with lease:
-        deadline_ms: int | None = (
-            _monotonic_deadline_ms(exec_ctx.global_deadline, clock)
-            if exec_ctx.global_deadline is not None
-            else None
-        )
+        deadline_ms, effective_timeout_ms = _execution_deadline(exec_ctx, clock, timeout_ms)
         if deadline_ms is not None and clock.monotonic_ms() >= deadline_ms:
             if budget_res is not None:
                 budget_res.release()
             if exec_ctx.cancel_token is not None:
                 exec_ctx.cancel_token.cancel("timeout")
             try:
-                _raise_for_deadline_race(module_id, exec_ctx, max(0, deadline_ms - start_ms))
+                _raise_for_deadline_race(module_id, exec_ctx, effective_timeout_ms)
             except Exception as dl_exc:
                 _, final_err = await _settle_outcome(
                     config=config,
@@ -1959,6 +2238,7 @@ async def run_governed_stream(
                     start_ms=start_ms,
                     clock=clock,
                     audit_observer=audit_observer,
+                    stream_observation=stream_observation,
                 )
                 assert final_err is not None
                 raise final_err from dl_exc
@@ -1973,138 +2253,63 @@ async def run_governed_stream(
 
         exec_start_ms = clock.monotonic_ms()
         agen: Any = None
+        pending_producer_steps: list[asyncio.Future[Any]] = []
+
+        async def close_producer() -> None:
+            producer = agen
+            if pending_producer_steps:
+                results = await asyncio.gather(*pending_producer_steps, return_exceptions=True)
+                if producer is None and callable(stream_fn):
+                    producer = results[0]
+            if producer is not None and hasattr(producer, "aclose"):
+                await producer.aclose()
+
+        def finish_budget() -> None:
+            if budget_res is not None:
+                budget_res.finish()
+                exec_ctx._budget_reservation = None
+
+        async def deferred_producer_cleanup() -> None:
+            try:
+                await close_producer()
+            finally:
+                finish_budget()
+
         try:
+            wait_for_step = partial(
+                _await_stream_step, module_id=module_id, context=exec_ctx, clock=clock,
+                deadline_ms=deadline_ms, timeout_ms=effective_timeout_ms,
+                deferred_cleanup=pending_producer_steps,
+            )
             if callable(stream_fn):
-                agen = stream_fn(deepcopy(snapshot.inputs), exec_ctx)
+                source = stream_fn(snapshot._inputs_for_dispatch(), exec_ctx)
+                agen = await wait_for_step(source) if inspect.isawaitable(source) else source
                 aiter = agen.__aiter__()
                 chunk_idx = 0
                 while True:
-                    next_coro = aiter.__anext__()
                     try:
-                        if deadline_ms is not None or exec_ctx.cancel_token is not None:
-                            n_task: asyncio.Task[Any] = asyncio.ensure_future(next_coro)
-                            wait_tasks: set[asyncio.Future[Any]] = {n_task}
-                            t_task: asyncio.Task[None] | None = None
-                            cancel_fut: asyncio.Future[None] | None = None
-                            unsub_cancel: Callable[[], None] | None = None
-                            if deadline_ms is not None:
-                                t_task = asyncio.create_task(clock.sleep_until_ms(deadline_ms))
-                                wait_tasks.add(t_task)
-                            if exec_ctx.cancel_token is not None:
-                                loop = asyncio.get_running_loop()
-                                cancel_fut = loop.create_future()
-
-                                def _on_stream_cancel() -> None:
-                                    if cancel_fut is not None and not cancel_fut.done():
-                                        loop.call_soon_threadsafe(cancel_fut.set_result, None)
-
-                                unsub_cancel = exec_ctx.cancel_token._listen(_on_stream_cancel)
-                                if exec_ctx.cancel_token.is_cancelled and not cancel_fut.done():
-                                    cancel_fut.set_result(None)
-                                wait_tasks.add(cancel_fut)
-                            try:
-                                done, pending = await asyncio.wait(wait_tasks, return_when=asyncio.FIRST_COMPLETED)
-                                if n_task not in done:
-                                    if (
-                                        t_task is not None
-                                        and t_task in done
-                                        and exec_ctx.cancel_token is not None
-                                        and not exec_ctx.cancel_token.is_cancelled
-                                    ):
-                                        exec_ctx.cancel_token.cancel("timeout")
-                                    _raise_for_deadline_race(
-                                        module_id,
-                                        exec_ctx,
-                                        max(0, (deadline_ms - start_ms) if deadline_ms is not None else 0),
-                                    )
-                                chunk = n_task.result()
-                            finally:
-                                if unsub_cancel is not None:
-                                    unsub_cancel()
-                                tasks_to_join: list[asyncio.Future[Any]] = []
-                                for pending_t in wait_tasks:
-                                    if not pending_t.done():
-                                        pending_t.cancel()
-                                        tasks_to_join.append(pending_t)
-                                if tasks_to_join:
-                                    await asyncio.gather(*tasks_to_join, return_exceptions=True)
-                        else:
-                            chunk = await next_coro
+                        chunk = await wait_for_step(aiter.__anext__())
                     except StopAsyncIteration:
                         break
-                    if exec_ctx.cancel_token is not None:
-                        exec_ctx.cancel_token.check()
                     if not isinstance(chunk, dict):
                         raise InvalidInputError(
                             message=f"Streaming chunk at index {chunk_idx} is not a JSON object",
                             details={"code": "STREAM_CHUNK_NOT_OBJECT", "chunk_index": chunk_idx},
                         )
-                    _deep_merge_chunk(accumulated, chunk)
-                    has_output = True
+                    _deep_merge_chunk(accumulated, chunk, max_depth=max_merge_depth)
                     chunk_idx += 1
-                    yield chunk
+                    yield deepcopy(chunk)
             else:
-                res_or_coro = module.execute(deepcopy(snapshot.inputs), exec_ctx)
-                if inspect.isawaitable(res_or_coro):
-                    if deadline_ms is not None or exec_ctx.cancel_token is not None:
-                        fb_task: asyncio.Task[Any] = asyncio.ensure_future(res_or_coro)
-                        fb_wait: set[asyncio.Future[Any]] = {fb_task}
-                        fb_timer: asyncio.Task[None] | None = None
-                        fb_cancel_fut: asyncio.Future[None] | None = None
-                        fb_unsub: Callable[[], None] | None = None
-                        if deadline_ms is not None:
-                            fb_timer = asyncio.create_task(clock.sleep_until_ms(deadline_ms))
-                            fb_wait.add(fb_timer)
-                        if exec_ctx.cancel_token is not None:
-                            loop = asyncio.get_running_loop()
-                            fb_cancel_fut = loop.create_future()
-
-                            def _on_fb_cancel() -> None:
-                                if fb_cancel_fut is not None and not fb_cancel_fut.done():
-                                    loop.call_soon_threadsafe(fb_cancel_fut.set_result, None)
-
-                            fb_unsub = exec_ctx.cancel_token._listen(_on_fb_cancel)
-                            if exec_ctx.cancel_token.is_cancelled and not fb_cancel_fut.done():
-                                fb_cancel_fut.set_result(None)
-                            fb_wait.add(fb_cancel_fut)
-                        try:
-                            done, _pending = await asyncio.wait(fb_wait, return_when=asyncio.FIRST_COMPLETED)
-                            if fb_task not in done:
-                                if (
-                                    fb_timer is not None
-                                    and fb_timer in done
-                                    and exec_ctx.cancel_token is not None
-                                    and not exec_ctx.cancel_token.is_cancelled
-                                ):
-                                    exec_ctx.cancel_token.cancel("timeout")
-                                _raise_for_deadline_race(
-                                    module_id,
-                                    exec_ctx,
-                                    max(0, (deadline_ms - start_ms) if deadline_ms is not None else 0),
-                                )
-                            out = fb_task.result()
-                        finally:
-                            if fb_unsub is not None:
-                                fb_unsub()
-                            fb_to_join: list[asyncio.Future[Any]] = []
-                            for pending_t in fb_wait:
-                                if not pending_t.done():
-                                    pending_t.cancel()
-                                    fb_to_join.append(pending_t)
-                            if fb_to_join:
-                                await asyncio.gather(*fb_to_join, return_exceptions=True)
-                    else:
-                        out = await res_or_coro
-                else:
-                    out = res_or_coro
+                res_or_coro = module.execute(snapshot._inputs_for_dispatch(), exec_ctx)
+                out = await wait_for_step(res_or_coro) if inspect.isawaitable(res_or_coro) else res_or_coro
+                if out is None:
+                    raise ModuleExecuteError(module_id, "Module did not return an output object")
                 if not isinstance(out, dict):
                     raise InvalidInputError(
                         message="Streaming fallback output is not a JSON object",
                         details={"code": "STREAM_CHUNK_NOT_OBJECT", "chunk_index": 0},
                     )
-                _deep_merge_chunk(accumulated, out)
-                has_output = True
-                yield out
+                _deep_merge_chunk(accumulated, out, max_depth=max_merge_depth)
             execution_state = "executed"
             module_outcome = "ok"
         except ExecutionCancelledError as exc:
@@ -2131,9 +2336,12 @@ async def run_governed_stream(
             execution_state = "executed"
             module_outcome = "error"
         finally:
-            if agen is not None and hasattr(agen, "aclose"):
+            deferred = bool(pending_producer_steps) or (
+                agen is not None and isinstance(module_error, (ExecutionCancelledError, ModuleTimeoutError))
+            )
+            if not deferred:
                 try:
-                    await agen.aclose()
+                    await close_producer()
                 except asyncio.CancelledError:
                     if module_error is None:
                         module_error = ExecutionCancelledError(
@@ -2146,31 +2354,43 @@ async def run_governed_stream(
                         module_error = close_exc
                         execution_state = "executed"
                         module_outcome = "error"
-            if budget_res is not None:
-                budget_res.finish()
-                exec_ctx._budget_reservation = None
-            exec_ctx.data["_apcore.governed.duration_ms"] = max(0, clock.monotonic_ms() - exec_start_ms)
-            _, final_err = await _settle_outcome(
-                config=config,
-                middleware_manager=middleware_manager,
-                module_id=module_id,
-                handle=handle,
-                snapshot=snapshot,
-                p1_decision=p1_decision,
-                p2_decision=p2_decision,
-                approval_status=approval_status,
-                approval_correlation_id=approval_correlation_id,
-                execution_state=execution_state,
-                module_outcome=module_outcome,
-                module_output=accumulated if (has_output and module_error is None) else None,
-                module_error=module_error,
-                output_schema=getattr(module, "output_schema", None),
-                context=exec_ctx,
-                attempt_id=attempt_id,
-                start_ms=start_ms,
-                clock=clock,
-                audit_observer=audit_observer,
-                redaction_config=redaction_config,
-            )
+                finally:
+                    finish_budget()
+            exec_ctx._governed_duration_ms = max(0, clock.monotonic_ms() - exec_start_ms)
+            try:
+                validated_output, final_err = await _settle_outcome(
+                    config=config,
+                    middleware_manager=middleware_manager,
+                    module_id=module_id,
+                    handle=handle,
+                    snapshot=snapshot,
+                    p1_decision=p1_decision,
+                    p2_decision=p2_decision,
+                    approval_status=approval_status,
+                    approval_correlation_id=approval_correlation_id,
+                    execution_state=execution_state,
+                    module_outcome=module_outcome,
+                    module_output=accumulated if module_error is None else None,
+                    module_error=module_error,
+                    output_schema=getattr(module, "output_schema", None),
+                    context=exec_ctx,
+                    attempt_id=attempt_id,
+                    start_ms=start_ms,
+                    clock=clock,
+                    audit_observer=audit_observer,
+                    stream_observation=stream_observation,
+                    redaction_config=redaction_config,
+                )
+            finally:
+                if deferred:
+                    cleanup = lease.release_after(deferred_producer_cleanup)
+                    config._stream_cleanup_tasks.add(cleanup)
+                    cleanup.add_done_callback(config._stream_cleanup_tasks.discard)
+                    if stream_observation is not None:
+                        stream_observation.deferred_cleanup = cleanup
         if final_err is not None:
+            if stream_observation is not None and not callable(stream_fn):
+                stream_observation.output = None
             raise final_err
+        if not callable(stream_fn) and validated_output is not None:
+            yield deepcopy(validated_output)

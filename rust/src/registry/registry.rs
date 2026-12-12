@@ -1,7 +1,6 @@
 // APCore Protocol — Registry, Discoverer, ModuleValidator
 // Spec reference: Module registration, discovery, validation, and descriptors
 
-use async_trait::async_trait;
 use parking_lot::{Mutex as ParkingLotMutex, RwLock};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -12,25 +11,28 @@ use std::sync::{
 };
 
 use crate::cancel::CancelToken;
-use crate::errors::ModuleError;
-use crate::events::emitter::{ApCoreEvent, EventEmitter};
-use crate::lifecycle::{lifecycle_worker, REGISTRY_CALLBACK};
+use crate::errors::{ErrorCode, ModuleError};
+use crate::observer::{ObservationEvent, ObserverRegistry};
+use crate::lifecycle::{
+    invalid_lifecycle_input, lifecycle_runtime, lifecycle_worker, DrainContext, DrainReasonKind,
+    DrainTimeoutPolicy, LifecycleFailure, LifecycleHook, LifecycleKind, LifecycleOperation,
+    LifecycleOutcome, LifecyclePhase, LifecycleStopReason, ShutdownOptions, UnregisterOptions,
+    DEFAULT_CANCEL_GRACE_MS, DEFAULT_DRAIN_TIMEOUT_MS, LIFECYCLE_CALLBACK, REGISTRY_CALLBACK,
+};
 use crate::module::{
     Module, ModuleAnnotations, ModuleExample, ValidationErrorDetail, ValidationResult,
 };
-use crate::registry::conflicts::{detect_id_conflicts, ConflictSeverity, ConflictType};
+use crate::registry::validation::{detect_id_conflicts, ConflictSeverity, ConflictType};
 use crate::registry::metadata::parse_dependencies;
 use crate::registry::types::DepInfo;
+use self::async_lifecycle::HookScope;
+use futures_util::FutureExt;
+use serde_json::{json, Value};
+use std::time::Duration;
+use tokio::time::Instant;
 
 #[path = "async_lifecycle.rs"]
 mod async_lifecycle;
-#[cfg(feature = "discovery")]
-#[path = "filesystem_watch.rs"]
-mod filesystem_watch;
-#[path = "managed_lifecycle.rs"]
-mod managed_lifecycle;
-#[path = "registry_discovery.rs"]
-mod registry_discovery;
 
 /// Join the `message` field of each validation error detail into a single
 /// comma-separated string for human-readable error reporting.
@@ -164,60 +166,6 @@ pub(crate) fn dependencies_from_metadata(
                 .collect()
         })
         .unwrap_or_default()
-}
-
-/// A module found via discovery.
-///
-/// Every entry carries a live module instance. Discoverers for out-of-process
-/// modules (subprocesses, RPC endpoints, network-hosted modules) wrap the
-/// external resource in a [`Module`] impl — e.g., a
-/// `SubprocessModule { executable: PathBuf, descriptor }` whose `execute`
-/// spawns the process — so the registry can treat all modules uniformly.
-///
-/// Aligned with `apcore-python.Discoverer` (returns `{module_id, module}`)
-/// and `apcore-typescript.Discoverer` (returns `{moduleId, module}`).
-///
-/// Not serializable: the `module` field is `Arc<dyn Module>` (a trait object)
-/// and has no meaningful serde representation. This is an intentional exception
-/// to the project-wide "all public data types implement Serialize/Deserialize"
-/// convention in `CLAUDE.md` — do not add the derives back without also solving
-/// how to round-trip a live module instance.
-#[derive(Clone)]
-pub struct DiscoveredModule {
-    pub name: String,
-    pub source: String,
-    pub descriptor: ModuleDescriptor,
-    pub module: Arc<dyn Module>,
-}
-
-impl std::fmt::Debug for DiscoveredModule {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DiscoveredModule")
-            .field("name", &self.name)
-            .field("source", &self.source)
-            .field("descriptor", &self.descriptor)
-            .field("module", &"<Module>")
-            .finish()
-    }
-}
-
-/// Trait for discovering modules from external sources.
-#[async_trait]
-pub trait Discoverer: Send + Sync {
-    /// Discover available modules.
-    ///
-    /// `roots` is a list of filesystem paths (or logical namespaces) to search.
-    /// Implementations that perform filesystem discovery SHOULD restrict their
-    /// search to the provided roots. Passing an empty slice means "use the
-    /// implementation's default search paths."
-    ///
-    /// Each returned [`DiscoveredModule`] carries a live `module` instance —
-    /// discoverers for out-of-process modules wrap the external resource in a
-    /// `Module` impl so the registry can treat every module uniformly.
-    ///
-    /// Aligned with `apcore-python.Discoverer.discover(roots)` and
-    /// `apcore-typescript.Discoverer.discover(roots)`.
-    async fn discover(&self, roots: &[String]) -> Result<Vec<DiscoveredModule>, ModuleError>;
 }
 
 /// Trait for validating module implementations.
@@ -474,7 +422,6 @@ struct RegistryCore {
     closed: bool,
     /// Modules marked for unload (draining active requests before removal).
     draining: HashSet<String>,
-    unavailable: HashSet<String>,
     reload_owners: HashMap<String, String>,
     /// Case-insensitive lookup: lowercase name -> canonical name.
     lowercase_map: HashMap<String, String>,
@@ -512,7 +459,8 @@ struct PendingRemoval {
     name: String,
     registration: RemovedRegistration,
     callbacks: Vec<Arc<ModuleCallbackFn>>,
-    event: Option<(Arc<EventEmitter>, ApCoreEvent)>,
+    observers: ObserverRegistry,
+    event: ObservationEvent,
 }
 
 impl ModuleReferences {
@@ -639,9 +587,7 @@ impl PendingRemoval {
                 self.registration.primary.as_ref(),
                 self.callbacks,
             );
-            if let Some((emitter, event)) = self.event {
-                emitter.emit_delivery_semantics(event);
-            }
+            self.observers.notify(&self.event);
         });
         if let Some(core) = self.core.upgrade() {
             references.complete_removal(&core, &self.name);
@@ -759,19 +705,6 @@ impl DrainGuard<'_> {
         modules
     }
 
-    #[cfg(any(feature = "discovery", feature = "sys-modules"))]
-    fn apply_recovery(&self, recovered: bool) -> bool {
-        let mut core = self.core.write();
-        if core.closed || !self.refers_to_current_registration(&core) {
-            return false;
-        }
-        if recovered {
-            core.unavailable.remove(self.name);
-        } else {
-            core.unavailable.insert(self.name.to_owned());
-        }
-        recovered
-    }
 }
 
 impl Drop for DrainGuard<'_> {
@@ -807,11 +740,7 @@ struct RegistrationOptions<'a> {
 
 pub(crate) struct RemovedRegistration {
     pub(crate) primary: Arc<dyn Module>,
-    #[cfg(any(feature = "discovery", feature = "sys-modules"))]
-    pub(crate) descriptor: ModuleDescriptor,
     older_versions: Vec<VersionEntry>,
-    #[cfg(any(feature = "discovery", feature = "sys-modules"))]
-    source: Option<String>,
 }
 
 impl RemovedRegistration {
@@ -835,12 +764,6 @@ fn resume_reloaded_module(name: &str, module: &dyn Module, state: serde_json::Va
     }
 }
 
-#[cfg(any(feature = "discovery", feature = "sys-modules"))]
-pub(crate) struct ReloadRegistration {
-    pub(crate) removed: RemovedRegistration,
-    pub(crate) state: Option<serde_json::Value>,
-}
-
 /// One registered version of a multi-version module.
 struct VersionEntry {
     version: String,
@@ -859,7 +782,6 @@ impl RegistryCore {
             pending_removals: HashMap::new(),
             closed: false,
             draining: HashSet::new(),
-            unavailable: HashSet::new(),
             reload_owners: HashMap::new(),
             lowercase_map: HashMap::new(),
             schema_cache: HashMap::new(),
@@ -900,29 +822,19 @@ impl RegistryCore {
         let primary = self.modules.remove(name)?;
         self.output_generations.remove(name);
         // INVARIANT: publication installs the module and its descriptor under the same lock.
-        let descriptor = self
-            .descriptors
-            .remove(name)
-            .expect("registered module has descriptor");
+        self.descriptors.remove(name).expect("registered module has descriptor");
         self.lowercase_map.remove(&name.to_lowercase());
         self.schema_cache.remove(name);
         let mut older_versions = self.versions.remove(name).unwrap_or_default();
         older_versions.retain(|entry| !Arc::ptr_eq(&entry.module, &primary));
-        let source = self.sources.remove(name);
+        self.sources.remove(name);
         self.draining.remove(name);
-        self.unavailable.remove(name);
         if let Some(references) = self.ref_counts.remove(name) {
             references.drained.notify_waiters();
         }
-        #[cfg(not(any(feature = "discovery", feature = "sys-modules")))]
-        let _ = (descriptor, source);
         Some(RemovedRegistration {
             primary,
-            #[cfg(any(feature = "discovery", feature = "sys-modules"))]
-            descriptor,
             older_versions,
-            #[cfg(any(feature = "discovery", feature = "sys-modules"))]
-            source,
         })
     }
 }
@@ -982,7 +894,6 @@ impl OutputDeclaration {
     fn matches(&self, core: &RegistryCore) -> bool {
         !core.closed
             && !core.draining.contains(&self.name)
-            && !core.unavailable.contains(&self.name)
             && core
                 .descriptors
                 .get(&self.name)
@@ -1007,7 +918,7 @@ impl OutputDeclaration {
 /// the core lock before awaiting.
 pub struct Registry {
     core: Arc<RwLock<RegistryCore>>,
-    shutdown_operation: ParkingLotMutex<Option<managed_lifecycle::RegistryShutdown>>,
+    shutdown_operation: ParkingLotMutex<Option<RegistryShutdown>>,
     /// Event callbacks keyed by event name (e.g. "register", "unregister").
     ///
     /// Callbacks are stored as `(id, Arc)` so they can be cloned out of the lock
@@ -1020,8 +931,6 @@ pub struct Registry {
     /// been emitted by THIS registry instance.
     deprecation_warned: ParkingLotMutex<HashSet<(String, String, String)>>,
     version_hint_warned: ParkingLotMutex<HashSet<String>>,
-    /// Optional discoverer for module discovery.
-    discoverer: RwLock<Option<Arc<dyn Discoverer>>>,
     /// Optional validator for module validation.
     ///
     /// Stored as `Arc` (not `Box`) so the validator can be cloned out of the
@@ -1030,30 +939,17 @@ pub struct Registry {
     /// validator re-entered `set_validator` (parking_lot's guards are not
     /// reentrant).
     validator: RwLock<Option<Arc<dyn ModuleValidator>>>,
-    /// Extension roots passed to custom Discoverers.
-    ///
-    /// Aligned with `apcore-python.Registry._extension_roots` and
-    /// `apcore-typescript.Registry._extensionRoots`. Set via
-    /// [`set_extension_roots`](Self::set_extension_roots); passed verbatim to
-    /// `Discoverer::discover(roots)` in `discover_internal()`.
-    extension_roots: RwLock<Vec<String>>,
-    #[cfg(feature = "discovery")]
-    filesystem_watch: filesystem_watch::FilesystemWatch,
     /// Tracks unpublished registrations and excludes concurrent registrations
     /// of the same ID, including while rejected loads are being cleaned up.
     in_flight: LoadingRegistrations,
     /// Issue #65: callbacks invoked when any module's on_load fails.
     load_failed_callbacks: RwLock<Vec<Arc<LoadFailedCallbackFn>>>,
-    /// Optional event emitter wired by the host (A-D-002). When set, the
-    /// registry emits `apcore.registry.module_load_failed` on `on_load`
-    /// failure, mirroring apcore-python `_event_emitter` /
-    /// apcore-typescript `_eventEmitter`.
-    event_emitter: Arc<RwLock<Option<Arc<EventEmitter>>>>,
     /// Namespace identifier used for 9-field approval bindings.
     #[allow(clippy::struct_field_names)]
     registry_namespace: String,
     /// 0.35 slot-qualified generation / reload / enable-disable state.
     slot_state: Arc<ParkingLotMutex<SlotReloadState>>,
+    owned_reloads_drained: tokio::sync::Notify,
     /// Dependency-free Core observation callbacks (0.35 Core Decoupling).
     core_observers: crate::observer::ObserverRegistry,
 }
@@ -1073,11 +969,49 @@ pub struct SlotReloadReservation {
     pub reservation_id: String,
 }
 
+/// Keeps Registry shutdown pending until the reload owner and its cleanup tasks finish.
+#[derive(Clone)]
+#[must_use = "keep the owned reload alive through cleanup and retirement"]
+pub struct OwnedReload(Arc<OwnedReloadInner>);
+
+struct OwnedReloadInner {
+    registry: Arc<Registry>,
+    reservation: SlotReloadReservation,
+}
+
+impl OwnedReload {
+    #[must_use]
+    pub fn reservation(&self) -> &SlotReloadReservation {
+        &self.0.reservation
+    }
+
+    /// Run callbacks within this Registry's lifecycle scope so they cannot wait
+    /// on a shutdown that depends on their completion.
+    pub async fn scope<F: std::future::Future>(&self, work: F) -> F::Output {
+        REGISTRY_CALLBACK
+            .scope(Arc::as_ptr(&self.0.registry.core) as usize, work)
+            .await
+    }
+}
+
+impl Drop for OwnedReloadInner {
+    fn drop(&mut self) {
+        self.registry
+            .release_reload_reservation(&self.reservation, false);
+        let mut slots = self.registry.slot_state.lock();
+        slots.owned_reloads -= 1;
+        if slots.owned_reloads == 0 {
+            self.registry.owned_reloads_drained.notify_waiters();
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct SlotReloadState {
     generations: HashMap<(String, String), u64>,
     disabled: HashSet<(String, String)>,
     reservations: HashMap<(String, String), SlotReloadReservation>,
+    owned_reloads: usize,
     closed_admissions: HashSet<(String, String)>,
     leases: HashMap<GenerationHandle, usize>,
     next_lease_id: u64,
@@ -1195,10 +1129,6 @@ impl std::fmt::Debug for Registry {
                 &core.schema_cache.keys().collect::<Vec<_>>(),
             )
             .field(
-                "discoverer",
-                &self.discoverer.read().as_ref().map(|_| "<Discoverer>"),
-            )
-            .field(
                 "validator",
                 &self.validator.read().as_ref().map(|_| "<Validator>"),
             )
@@ -1217,16 +1147,12 @@ impl Registry {
             callback_counter: AtomicU64::new(1),
             deprecation_warned: ParkingLotMutex::new(HashSet::new()),
             version_hint_warned: ParkingLotMutex::new(HashSet::new()),
-            discoverer: RwLock::new(None),
             validator: RwLock::new(None),
-            extension_roots: RwLock::new(Vec::new()),
-            #[cfg(feature = "discovery")]
-            filesystem_watch: filesystem_watch::FilesystemWatch::default(),
             in_flight: LoadingRegistrations::default(),
             load_failed_callbacks: RwLock::new(Vec::new()),
-            event_emitter: Arc::new(RwLock::new(None)),
             registry_namespace: format!("reg-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
             slot_state: Arc::new(ParkingLotMutex::new(SlotReloadState::default())),
+            owned_reloads_drained: tokio::sync::Notify::new(),
             core_observers: crate::observer::ObserverRegistry::new(),
         }
     }
@@ -1258,54 +1184,30 @@ impl Registry {
         self.load_failed_callbacks.write().push(callback);
     }
 
-    /// Wire an event emitter so the registry can emit normative registry
-    /// events such as `apcore.registry.module_load_failed` (A-D-002).
-    ///
-    /// Mirrors apcore-python `Registry.set_event_emitter` and
-    /// apcore-typescript `Registry.setEventEmitter`.
-    pub fn set_event_emitter(&self, emitter: Arc<EventEmitter>) {
-        *self.event_emitter.write() = Some(emitter);
-    }
-
-    /// Emit `apcore.registry.module_load_failed` when a module's `on_load`
-    /// raises (A-D-002). Payload mirrors Python/TS:
-    /// `{module_id, callback_name, error_type, error_message, timestamp}`.
-    ///
-    /// When no emitter is wired the failure is logged at `error` level so the
-    /// signal is never silently lost (matching the Python fallback).
+    /// Report an on-load failure, also logging it when there are no observers.
     fn emit_module_load_failed(&self, module_id: &str, error: &ModuleError) {
-        let emitter = self.event_emitter.read().clone();
         let error_type = format!("{:?}", error.code);
-        let error_message = error.message.clone();
-        let timestamp = chrono::Utc::now().to_rfc3339();
-        let Some(emitter) = emitter else {
+        if self.core_observers.count() == 0 {
             tracing::error!(
-                module_id = %module_id,
-                error_type = %error_type,
-                error_message = %error_message,
-                "apcore.registry.module_load_failed (no EventEmitter wired)"
+                %module_id,
+                %error_type,
+                error_message = %error.message,
+                "apcore.registry.module_load_failed"
             );
-            return;
-        };
-        let event = ApCoreEvent::with_module(
-            "apcore.registry.module_load_failed",
-            serde_json::json!({
-                "module_id": module_id,
-                "callback_name": "on_load",
-                "error_type": error_type,
-                "error_message": error_message,
-                "timestamp": timestamp,
-            }),
-            module_id,
-            "error",
+        }
+        self.core_observers.notify(
+            &ObservationEvent::new(
+                "registry.module_load_failed",
+                Some(module_id.to_string()),
+                serde_json::json!({
+                    "module_id": module_id,
+                    "callback_name": "on_load",
+                    "error_type": error_type,
+                    "error_message": error.message,
+                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                }),
+            ).with_severity("error"),
         );
-        // A-D-013: dispatch via the DLQ-bearing path (retry + dead-letter)
-        // rather than `emit_spawn` (single attempt, silent drop on failure).
-        // Spec: events MUST deliver-or-dead-letter and MUST NOT silently drop.
-        // Mirrors apcore-python (`emitter.emit(...)`) and apcore-typescript
-        // (`emitter.emit(event)`), both of which route through the sole emit
-        // that always retries and emits `apcore.event.delivery_failed`.
-        emitter.emit_delivery_semantics(event);
     }
 
     /// Snapshot the callbacks for a given event name so they can be invoked
@@ -1325,14 +1227,14 @@ impl Registry {
             .unwrap_or_default()
     }
 
-    fn notify_callbacks(&self, event: &str, name: &str, module: &dyn Module) {
-        self.core_observers
-            .notify(&crate::observer::ObservationEvent::new(
-                format!("registry.{event}"),
-                Some(name.to_string()),
-                serde_json::json!({}),
-            ));
-        run_module_callbacks(event, name, module, self.snapshot_callbacks(event));
+    fn notify_registration(
+        &self,
+        name: &str,
+        module: &dyn Module,
+        context: Option<&crate::Context<serde_json::Value>>,
+    ) {
+        self.core_observers.notify(&Self::registration_observation("register", name, context));
+        run_module_callbacks("register", name, module, self.snapshot_callbacks("register"));
     }
 
     /// Register a module with an explicit `ModuleDescriptor`.
@@ -1664,7 +1566,7 @@ impl Registry {
         }
 
         drop(reservation);
-        self.notify_callbacks("register", name, module.as_ref());
+        self.notify_registration(name, module.as_ref(), None);
         Ok(())
     }
 
@@ -1687,7 +1589,7 @@ impl Registry {
         context: Option<&crate::Context<serde_json::Value>>,
     ) -> Result<bool, ModuleError> {
         let callbacks = self.snapshot_callbacks("unregister");
-        let event = self.ephemeral_event("apcore.registry.module_unregistered", name, context);
+        let event = Self::registration_observation("unregister", name, context);
         let references = {
             let mut core = self.core.write();
             // A coordinated drain owns the registration until its cleanup
@@ -1714,6 +1616,7 @@ impl Registry {
                 name: name.to_string(),
                 registration,
                 callbacks,
+                observers: self.core_observers.clone(),
                 event,
             });
             core.pending_removals
@@ -1723,18 +1626,12 @@ impl Registry {
             references
         };
         references.finish_removal(false);
-        self.core_observers
-            .notify(&crate::observer::ObservationEvent::new(
-                "registry.unregister",
-                Some(name.to_string()),
-                serde_json::json!({}),
-            ));
         Ok(true)
     }
 
     fn notify_removal_callbacks(
         callbacks: &RwLock<CallbackMap>,
-        emitter: &RwLock<Option<Arc<EventEmitter>>>,
+        observers: &ObserverRegistry,
         name: &str,
         module: &dyn Module,
     ) {
@@ -1744,11 +1641,7 @@ impl Registry {
             module,
             Self::snapshot_callbacks_from(callbacks, "unregister"),
         );
-        if let Some((emitter, event)) =
-            Self::ephemeral_event_from(emitter, "apcore.registry.module_unregistered", name, None)
-        {
-            emitter.emit_delivery_semantics(event);
-        }
+        observers.notify(&Self::registration_observation("unregister", name, None));
     }
 
     fn with_callback_scope<T>(&self, callback: impl FnOnce() -> T) -> T {
@@ -1822,7 +1715,7 @@ impl Registry {
         read: impl FnOnce(&ModuleDescriptor, &Arc<dyn Module>) -> T,
     ) -> Option<T> {
         let core = self.core.read();
-        if core.closed || core.draining.contains(name) || core.unavailable.contains(name) {
+        if core.closed || core.draining.contains(name) {
             return None;
         }
         let descriptor = core.descriptors.get(name)?;
@@ -1963,8 +1856,8 @@ impl Registry {
     /// pattern, length, duplicate) still apply.
     ///
     /// The intended use case is registering modules under reserved prefixes
-    /// like `system.health` or `system.control.toggle_feature` from
-    /// `apcore::sys_modules`. Aligned with apcore-typescript
+    /// like `system.health` or `system.control.toggle_feature` supplied by Kit.
+    /// Aligned with apcore-typescript
     /// `Registry.registerInternal`.
     ///
     /// Per protocol-spec §2.5.1, IDs in the
@@ -2138,9 +2031,7 @@ impl Registry {
     /// Every other registration entry point takes `Box<dyn Module>`, and
     /// `Registry::get` hands back an `Arc` — which cannot be turned back into a
     /// `Box`, because the Arc may be shared. Without this, restoring the
-    /// PREVIOUS instance after a failed reload is not expressible here at all:
-    /// the same "provided but uncallable" shape D-91 settled for
-    /// `ExtensionManager::unregister`, reached from the other side.
+    /// previous instance after a failed reload requires a shared handle.
     ///
     /// Runs the full registration path, so the restored module's `on_load`
     /// re-runs — which D-112 rule 2 requires, since its `on_unload` already ran
@@ -2317,8 +2208,7 @@ impl Registry {
                 }
 
                 drop(reservation);
-                self.notify_callbacks("register", name, module_clone.as_ref());
-                self.emit_ephemeral_event("apcore.registry.module_registered", name, context);
+                self.notify_registration(name, module_clone.as_ref(), context);
                 Ok(())
             }
             Err(e) => {
@@ -2384,49 +2274,32 @@ impl Registry {
             .ok_or_else(|| ModuleError::duplicate_module_id(name))
     }
 
-    fn emit_ephemeral_event(
-        &self,
+    fn registration_observation(
         event_type: &str,
         name: &str,
         context: Option<&crate::Context<serde_json::Value>>,
-    ) {
-        if let Some((emitter, event)) = self.ephemeral_event(event_type, name, context) {
-            emitter.emit_delivery_semantics(event);
-        }
-    }
-
-    fn ephemeral_event(
-        &self,
-        event_type: &str,
-        name: &str,
-        context: Option<&crate::Context<serde_json::Value>>,
-    ) -> Option<(Arc<EventEmitter>, ApCoreEvent)> {
-        Self::ephemeral_event_from(&self.event_emitter, event_type, name, context)
-    }
-
-    fn ephemeral_event_from(
-        emitter: &RwLock<Option<Arc<EventEmitter>>>,
-        event_type: &str,
-        name: &str,
-        context: Option<&crate::Context<serde_json::Value>>,
-    ) -> Option<(Arc<EventEmitter>, ApCoreEvent)> {
-        if !is_ephemeral_module_id(name) {
-            return None;
-        }
-        let emitter = emitter.read().clone()?;
-        // Attribute bags may contain arbitrary credentials; omit them from the snapshot.
-        let identity = context
-            .and_then(|context| context.identity.as_ref())
-            .map_or(serde_json::Value::Null, |identity| {
-                serde_json::json!({
-                    "id":identity.id(), "type":identity.identity_type(), "roles":identity.roles(),
-                })
-            });
-        let payload = serde_json::json!({"namespace_class":"ephemeral", "identity":identity,
-            "caller_id":context.and_then(|context| context.caller_id.as_deref())
-                .unwrap_or(crate::acl::EXTERNAL_CALLER)});
-        let event = ApCoreEvent::with_module(event_type, payload, name, "info");
-        Some((emitter, event))
+    ) -> ObservationEvent {
+        let payload = if is_ephemeral_module_id(name) {
+            // Attribute bags may contain credentials and are excluded from the snapshot.
+            let identity = context
+                .and_then(|context| context.identity.as_ref())
+                .map_or(serde_json::Value::Null, |identity| {
+                    serde_json::json!({
+                        "id": identity.id(),
+                        "type": identity.identity_type(),
+                        "roles": identity.roles(),
+                    })
+                });
+            serde_json::json!({
+                "namespace_class": "ephemeral",
+                "identity": identity,
+                "caller_id": context.and_then(|context| context.caller_id.as_deref())
+                    .unwrap_or(crate::acl_provider::EXTERNAL_CALLER),
+            })
+        } else {
+            serde_json::json!({})
+        };
+        ObservationEvent::new(format!("registry.{event_type}"), Some(name.to_owned()), payload)
     }
 
     /// Apply a closure to every registered module.
@@ -2565,13 +2438,14 @@ impl Registry {
             // Live governed generation leases are still executing; defer on_unload
             // until the last GenerationLease drops instead of force-unloading mid-call.
             let callbacks = self.snapshot_callbacks("unregister");
-            let event = self.ephemeral_event("apcore.registry.module_unregistered", name, None);
+            let event = Self::registration_observation("unregister", name, None);
             let references = Arc::clone(&completion.references);
             references.state.lock().removal = Some(PendingRemoval {
                 core: Arc::downgrade(&self.core),
                 name: name.to_string(),
                 registration: removed,
                 callbacks,
+                observers: self.core_observers.clone(),
                 event,
             });
             // Keep pending_removals tracking active until PendingRemoval finishes on last lease drop.
@@ -2608,60 +2482,6 @@ impl Registry {
             removed.push(self.safe_unregister(name.as_ref(), 5000).await?);
         }
         Ok(removed)
-    }
-
-    #[cfg(any(feature = "discovery", feature = "sys-modules"))]
-    pub(crate) async fn unload_for_reload(
-        &self,
-        name: &str,
-    ) -> Result<Option<ReloadRegistration>, ModuleError> {
-        let clock = lifecycle_worker()?;
-        let Some((removed, clean, completion)) = self.detach_after_drain(name, 5000, &clock).await
-        else {
-            return Ok(None);
-        };
-        let (removed, state) = self
-            .finish_detached_removal(removed, completion, clean, &clock)
-            .await?;
-        Ok(Some(ReloadRegistration { removed, state }))
-    }
-
-    /// Restore all versions and the source association after failed replacement.
-    #[cfg(any(feature = "discovery", feature = "sys-modules"))]
-    pub(crate) async fn restore_reload(
-        &self,
-        name: &str,
-        previous: ReloadRegistration,
-    ) -> Result<(), ModuleError> {
-        let ReloadRegistration { removed, state } = previous;
-        let primary = Arc::clone(&removed.primary);
-        let options = RegistrationOptions {
-            allow_reserved: true,
-            run_validator: false,
-            context: None,
-            resume: state,
-        };
-        if primary.as_async_lifecycle().is_some() {
-            self.load_with_hooks(removed.primary, removed.descriptor, None, options, None)
-                .await?;
-        } else {
-            self.register_core_with_context(name, removed.primary, removed.descriptor, options)?;
-        }
-
-        for version in removed.older_versions {
-            self.add_version(name, &version.module, version.descriptor, None)?;
-        }
-        if let Some(source) = removed.source {
-            let mut core = self.core.write();
-            if core
-                .modules
-                .get(name)
-                .is_some_and(|module| Arc::ptr_eq(module, &primary))
-            {
-                core.sources.insert(name.to_string(), source);
-            }
-        }
-        Ok(())
     }
 
     async fn detach_after_drain(
@@ -2788,7 +2608,7 @@ impl Registry {
         core: &mut RegistryCore,
         name: &str,
     ) -> Result<(Arc<dyn Module>, Arc<ModuleReferences>), ModuleError> {
-        if core.closed || core.draining.contains(name) || core.unavailable.contains(name) {
+        if core.closed || core.draining.contains(name) {
             return Err(ModuleError::new(
                 crate::errors::ErrorCode::ModuleNotFound,
                 format!("Module '{name}' is draining"),
@@ -3224,15 +3044,63 @@ impl Registry {
         }
     }
 
+    fn reload_closed_error() -> ModuleError {
+        ModuleError::new(
+            crate::errors::ErrorCode::ModuleReloadConflict,
+            "The module registry is shut down",
+        )
+    }
+
     /// Acquire exclusive reload ownership for `(module_id, version_slot)`.
     pub fn begin_reload(
         &self,
         module_id: &str,
         version_slot: Option<&str>,
     ) -> Result<SlotReloadReservation, ModuleError> {
+        self.begin_slot_reload(module_id, version_slot, false)
+    }
+
+    /// Reserve a slot and keep shutdown pending through its cleanup.
+    ///
+    /// Clone the owner into detached cleanup tasks. The last drop releases
+    /// an outstanding reservation without reopening admissions.
+    pub fn own_reload(
+        self: &Arc<Self>,
+        module_id: &str,
+        version_slot: Option<&str>,
+    ) -> Result<OwnedReload, ModuleError> {
+        let reservation = self.begin_slot_reload(module_id, version_slot, true)?;
+        Ok(OwnedReload(Arc::new(OwnedReloadInner {
+            registry: Arc::clone(self),
+            reservation,
+        })))
+    }
+
+    async fn wait_for_owned_reloads(&self) {
+        loop {
+            let drained = self.owned_reloads_drained.notified();
+            tokio::pin!(drained);
+            drained.as_mut().enable();
+            if self.slot_state.lock().owned_reloads == 0 {
+                return;
+            }
+            drained.await;
+        }
+    }
+
+    fn begin_slot_reload(
+        &self,
+        module_id: &str,
+        version_slot: Option<&str>,
+        owned: bool,
+    ) -> Result<SlotReloadReservation, ModuleError> {
+        // Keep shutdown from closing the registry between the check and
+        // reservation insertion. Take Core before slot state, as in commit_replace.
         let core = self.core.read();
+        if core.closed {
+            return Err(Self::reload_closed_error());
+        }
         let key = Self::resolve_slot_locked(&core, module_id, version_slot)?;
-        drop(core);
         let mut st = self.slot_state.lock();
         if st.reservations.contains_key(&key) {
             return Err(ModuleError::new(
@@ -3254,11 +3122,18 @@ impl Registry {
             reservation_id: format!("rld-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
         };
         st.reservations.insert(key, reservation.clone());
+        if owned {
+            st.owned_reloads += 1;
+        }
         Ok(reservation)
     }
 
     /// Stop new admissions to `handle`'s slot while keeping active leases intact.
     pub fn close_admissions(&self, handle: &GenerationHandle) -> Result<(), ModuleError> {
+        let core = self.core.read();
+        if core.closed {
+            return Err(Self::reload_closed_error());
+        }
         let key = (handle.module_id.clone(), handle.version_slot.clone());
         let mut st = self.slot_state.lock();
         let cur = *st.generations.get(&key).unwrap_or(&1);
@@ -3275,6 +3150,14 @@ impl Registry {
     /// Return whether new admissions are open for `handle`.
     #[must_use]
     pub fn admissions_open(&self, handle: &GenerationHandle) -> bool {
+        let core = self.core.read();
+        if core.closed
+            || core.draining.contains(&handle.module_id)
+            || Self::resolve_slot_locked(&core, &handle.module_id, Some(&handle.version_slot))
+                .is_err()
+        {
+            return false;
+        }
         let key = (handle.module_id.clone(), handle.version_slot.clone());
         let st = self.slot_state.lock();
         !st.closed_admissions.contains(&key)
@@ -3370,7 +3253,6 @@ impl Registry {
         let core = self.core.read();
         if core.closed
             || core.draining.contains(&handle.module_id)
-            || core.unavailable.contains(&handle.module_id)
             || !core.modules.contains_key(&handle.module_id)
         {
             return Err(ModuleError::new(
@@ -3423,7 +3305,6 @@ impl Registry {
         let mut core = self.core.write();
         if core.closed
             || core.draining.contains(&handle.module_id)
-            || core.unavailable.contains(&handle.module_id)
             || !core.modules.contains_key(&handle.module_id)
         {
             return Err(ModuleError::new(
@@ -3583,6 +3464,9 @@ impl Registry {
             reservation.handle.version_slot.clone(),
         );
         let mut core = self.core.write();
+        if core.closed {
+            return Err(Self::reload_closed_error());
+        }
         let mut st = self.slot_state.lock();
         let active = st.reservations.get(&key);
         if active.is_none_or(|r| r.reservation_id != reservation.reservation_id) {
@@ -3668,6 +3552,20 @@ impl Registry {
     /// Abort reload, release reservation, and re-open admissions on the original generation.
     #[allow(clippy::needless_pass_by_value)]
     pub fn abort_reload(&self, reservation: SlotReloadReservation) {
+        self.release_reload_reservation(&reservation, true);
+    }
+
+    /// Release reload ownership while retaining closed admissions after failed readiness recovery.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn abort_reload_retaining_closed(&self, reservation: SlotReloadReservation) {
+        self.release_reload_reservation(&reservation, false);
+    }
+
+    fn release_reload_reservation(
+        &self,
+        reservation: &SlotReloadReservation,
+        reopen_admissions: bool,
+    ) {
         let key = (
             reservation.handle.module_id.clone(),
             reservation.handle.version_slot.clone(),
@@ -3679,7 +3577,13 @@ impl Registry {
             .is_some_and(|r| r.reservation_id == reservation.reservation_id)
         {
             st.reservations.remove(&key);
-            st.closed_admissions.remove(&key);
+            if reopen_admissions {
+                st.closed_admissions.remove(&key);
+            } else if st.generations.get(&key).copied().unwrap_or(1)
+                == reservation.handle.generation
+            {
+                st.closed_admissions.insert(key);
+            }
         }
     }
 }
@@ -3693,3 +3597,657 @@ impl Default for Registry {
 #[cfg(test)]
 #[path = "registry_tests.rs"]
 mod tests;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DrainAction {
+    ContinueWaiting,
+    CancelThenForce(u32),
+    LegacyForce,
+}
+
+impl DrainAction {
+    pub(super) fn from_options(policy: Option<DrainTimeoutPolicy>, grace: Option<u32>) -> Self {
+        match policy.unwrap_or_default() {
+            DrainTimeoutPolicy::ContinueWaiting => Self::ContinueWaiting,
+            DrainTimeoutPolicy::CancelThenForce => {
+                Self::CancelThenForce(grace.unwrap_or(DEFAULT_CANCEL_GRACE_MS))
+            }
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::ContinueWaiting => "continue_waiting",
+            Self::CancelThenForce(_) => "cancel_then_force",
+            Self::LegacyForce => "legacy_force",
+        }
+    }
+
+    pub(super) fn conflicts_with(self, options: ShutdownOptions) -> bool {
+        match options.on_drain_timeout {
+            None => false,
+            Some(DrainTimeoutPolicy::ContinueWaiting) => self != Self::ContinueWaiting,
+            Some(DrainTimeoutPolicy::CancelThenForce) => match self {
+                Self::CancelThenForce(grace) => {
+                    options.cancel_grace_ms.is_some_and(|ms| ms != grace)
+                }
+                _ => true,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DrainPlan {
+    pub(super) timeout_ms: u32,
+    pub(super) deadline: Instant,
+    pub(super) reason: DrainReasonKind,
+    pub(super) action: DrainAction,
+}
+
+pub(super) struct DrainResult {
+    pub(super) hook_error: Option<ModuleError>,
+    pub(super) force: bool,
+}
+
+impl RemovalResources {
+    pub(super) async fn drain(
+        &self,
+        operation: &LifecycleOperation,
+        index: usize,
+        guard: &DrainGuard<'_>,
+        plan: DrainPlan,
+    ) -> DrainResult {
+        operation.update(|report| report.modules[index].phase = LifecyclePhase::Draining);
+        self.emit_module_event(
+            operation,
+            guard.name,
+            "module_drain_started",
+            "info",
+            json!({
+                "reason_kind": plan.reason, "drain_timeout_ms": plan.timeout_ms
+            }),
+        );
+        let context = DrainContext {
+            operation_id: operation.operation_id(),
+            module_id: guard.name.to_owned(),
+            reason_kind: plan.reason,
+            cancel_token: CancelToken::new(),
+            deadline: plan.deadline,
+        };
+        let modules = guard.modules();
+        let hooks = self.run_drain_hooks(operation, index, &modules, &context);
+        tokio::pin!(hooks);
+        let (hook_error, grace_deadline) = tokio::select! {
+            biased;
+            result = &mut hooks => {
+                let error = result.err();
+                if guard.references.wait_for_drain(Some(plan.deadline)).await {
+                    return DrainResult {
+                        hook_error: error,
+                        force: false,
+                    };
+                }
+                (error, self.drain_timeout(operation, index, guard, plan))
+            },
+            () = async {
+                if Instant::now() < plan.deadline {
+                    tokio::time::sleep_until(plan.deadline).await;
+                }
+            } => {
+                let grace = self.drain_timeout(operation, index, guard, plan);
+                context.cancel_token.cancel();
+                (hooks.await.err(), grace)
+            }
+        };
+        let force = match plan.action {
+            DrainAction::ContinueWaiting => {
+                guard.references.wait_for_drain(None).await;
+                false
+            }
+            DrainAction::LegacyForce => true,
+            DrainAction::CancelThenForce(_) => {
+                !guard.references.wait_for_drain(grace_deadline).await
+            }
+        };
+        DrainResult {
+            hook_error,
+            force,
+        }
+    }
+
+    fn drain_timeout(
+        &self,
+        operation: &LifecycleOperation,
+        index: usize,
+        guard: &DrainGuard<'_>,
+        plan: DrainPlan,
+    ) -> Option<Instant> {
+        operation.update(|report| report.modules[index].drain_timed_out = true);
+        let active = guard.references.state.lock().count;
+        self.emit_module_event(
+            operation,
+            guard.name,
+            "module_drain_timed_out",
+            "warn",
+            json!({
+                "reason_kind": plan.reason, "action": plan.action.name(), "active_count": active,
+            }),
+        );
+        if let DrainAction::CancelThenForce(grace) = plan.action {
+            guard.references.cancel_executions();
+            Some(deadline_after(grace))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn emit_module_event(
+        &self,
+        operation: &LifecycleOperation,
+        name: &str,
+        event: &str,
+        severity: &str,
+        mut data: Value,
+    ) {
+        data["operation_id"] = json!(operation.operation_id());
+        self.observers.notify(
+            &ObservationEvent::new(format!("registry.{event}"), Some(name.to_owned()), data)
+                .with_severity(severity),
+        );
+    }
+
+    async fn run_drain_hooks(
+        &self,
+        operation: &LifecycleOperation,
+        index: usize,
+        modules: &[Arc<dyn Module>],
+        context: &DrainContext,
+    ) -> Result<(), ModuleError> {
+        let mut first = Ok(());
+        for module in modules {
+            let Some(drainable) = module.as_drainable() else {
+                continue;
+            };
+            operation.update(|report| report.modules[index].active_hook = Some(LifecycleHook::OnDrain));
+            let future = drainable.on_drain(context);
+            let result = LIFECYCLE_CALLBACK
+                .scope(
+                    operation.operation_id(),
+                    REGISTRY_CALLBACK.scope(
+                        Arc::as_ptr(&self.core) as usize,
+                        std::panic::AssertUnwindSafe(future).catch_unwind(),
+                    ),
+                )
+                .await
+                .unwrap_or_else(|_| Err(hook_panicked()));
+            operation.update(|report| report.modules[index].active_hook = None);
+            first = first.and(result);
+        }
+        first
+    }
+}
+
+pub(super) fn hook_panicked() -> ModuleError {
+    ModuleError::new(ErrorCode::GeneralInternalError, "Lifecycle hook panicked")
+}
+
+pub(super) struct RegistryShutdown {
+    operation: LifecycleOperation,
+    drain_timeout_ms: u32,
+    action: DrainAction,
+}
+
+#[derive(Clone)]
+struct RemovalResources {
+    core: Arc<RwLock<RegistryCore>>,
+    callbacks: Arc<RwLock<CallbackMap>>,
+    observers: ObserverRegistry,
+}
+
+struct BatchTarget {
+    name: String,
+    generation: Option<Arc<ModuleReferences>>,
+}
+
+enum ShutdownTarget {
+    Registered(String, Arc<ModuleReferences>),
+    Detached(String, Arc<ModuleReferences>),
+}
+
+impl ShutdownTarget {
+    fn name(&self) -> &str {
+        match self {
+            Self::Registered(name, _) | Self::Detached(name, _) => name,
+        }
+    }
+}
+
+enum RemovalClaim<'a> {
+    Deadline,
+    Absent,
+    Draining,
+    Detached,
+    Owned(DrainGuard<'a>),
+}
+
+impl Registry {
+    fn removal_resources(&self) -> RemovalResources {
+        RemovalResources {
+            core: Arc::clone(&self.core),
+            callbacks: Arc::clone(&self.callbacks),
+            observers: self.core_observers.clone(),
+        }
+    }
+
+    /// Start an ordered batch using the generation registered at each input position.
+    /// The returned operation owns cleanup even when the caller leaves its wait.
+    pub fn start_unregister_many<I, S>(
+        &self,
+        module_ids: I,
+        options: Option<UnregisterOptions>,
+    ) -> Result<LifecycleOperation, ModuleError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let options = options.unwrap_or_default();
+        options.validate()?;
+        let ids = module_ids
+            .into_iter()
+            .map(|value| {
+                let name = value.as_ref();
+                validate_module_id(name, true)
+                    .map_err(|error| invalid_lifecycle_input(error.message))?;
+                Ok(name.to_owned())
+            })
+            .collect::<Result<Vec<_>, ModuleError>>()?;
+        let runtime = (!ids.is_empty()).then(lifecycle_runtime).transpose()?;
+        let resources = self.removal_resources();
+        let deadline = options.operation_timeout_ms.map(deadline_after);
+        let targets = resources.snapshot_batch(&ids)?;
+        let operation = LifecycleOperation::new(LifecycleKind::UnregisterMany, ids, None);
+        if let Some(runtime) = runtime {
+            let owned = operation.clone();
+            runtime.spawn(async move {
+                resources
+                    .run_batch(&owned, targets, options, deadline)
+                    .await;
+                owned.finish();
+            });
+        } else {
+            operation.finish();
+        }
+        Ok(operation)
+    }
+
+    pub(crate) fn start_owned_shutdown(
+        self: &Arc<Self>,
+        options: ShutdownOptions,
+        legacy_force: bool,
+    ) -> Result<LifecycleOperation, ModuleError> {
+        let mut shutdown = self.shutdown_operation.lock();
+        if let Some(owner) = shutdown.as_ref() {
+            if options
+                .drain_timeout_ms
+                .is_some_and(|ms| ms != owner.drain_timeout_ms)
+                || owner.action.conflicts_with(options)
+            {
+                return Err(invalid_lifecycle_input(
+                    "Conflicting Registry shutdown drain policy",
+                ));
+            }
+            return Ok(owner.operation.clone());
+        }
+
+        let runtime = lifecycle_runtime()?;
+        let resources = self.removal_resources();
+        let targets = resources.close_and_snapshot();
+        let operation = LifecycleOperation::new(
+            LifecycleKind::Shutdown,
+            targets.iter().map(|target| target.name().to_owned()),
+            Some(Arc::as_ptr(&self.core) as usize),
+        );
+        let drain_timeout_ms = options.drain_timeout_ms.unwrap_or(DEFAULT_DRAIN_TIMEOUT_MS);
+        let action = if legacy_force {
+            DrainAction::LegacyForce
+        } else {
+            DrainAction::from_options(options.on_drain_timeout, options.cancel_grace_ms)
+        };
+        *shutdown = Some(RegistryShutdown {
+            operation: operation.clone(),
+            drain_timeout_ms,
+            action,
+        });
+        let registry = Arc::clone(self);
+        let owned = operation.clone();
+        runtime.spawn(async move {
+            registry.in_flight.wait_until_empty().await;
+            registry.wait_for_owned_reloads().await;
+            resources
+                .run_shutdown(&owned, targets, drain_timeout_ms, action)
+                .await;
+            owned.finish();
+        });
+        Ok(operation)
+    }
+}
+
+impl RemovalResources {
+    fn snapshot_batch(&self, ids: &[String]) -> Result<Vec<BatchTarget>, ModuleError> {
+        let mut core = self.core.write();
+        if core.closed {
+            return Err(Registry::closed_error());
+        }
+        Ok(ids
+            .iter()
+            .map(|name| BatchTarget {
+                name: name.clone(),
+                generation: if core.modules.contains_key(name) {
+                    Some(Arc::clone(core.ref_counts.entry(name.clone()).or_default()))
+                } else {
+                    core.pending_removals
+                        .get(name)
+                        .and_then(|items| items.last())
+                        .cloned()
+                },
+            })
+            .collect())
+    }
+
+    fn close_and_snapshot(&self) -> Vec<ShutdownTarget> {
+        let mut core = self.core.write();
+        core.closed = true;
+        let mut ids: Vec<_> = core.modules.keys().cloned().collect();
+        ids.sort_unstable();
+        let mut targets: Vec<_> = ids
+            .into_iter()
+            .map(|name| {
+                let references = Arc::clone(core.ref_counts.entry(name.clone()).or_default());
+                ShutdownTarget::Registered(name, references)
+            })
+            .collect();
+        let mut detached: Vec<_> = core.pending_removals.iter().collect();
+        detached.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        targets.extend(detached.into_iter().flat_map(|(name, references)| {
+            references
+                .iter()
+                .map(|generation| ShutdownTarget::Detached(name.clone(), Arc::clone(generation)))
+        }));
+        targets
+    }
+
+    fn claim<'a>(
+        &'a self,
+        name: &'a str,
+        generation: Option<&Arc<ModuleReferences>>,
+        closing: bool,
+        operation_deadline: Option<Instant>,
+    ) -> RemovalClaim<'a> {
+        let mut core = self.core.write();
+        if operation_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return RemovalClaim::Deadline;
+        }
+        let Some(generation) = generation else {
+            return RemovalClaim::Absent;
+        };
+        if core
+            .ref_counts
+            .get(name)
+            .is_some_and(|current| Arc::ptr_eq(current, generation))
+        {
+            if (!closing && core.closed)
+                || core.reload_owners.contains_key(name)
+                || !core.draining.insert(name.to_owned())
+            {
+                return RemovalClaim::Draining;
+            }
+            return RemovalClaim::Owned(DrainGuard {
+                core: &self.core,
+                name,
+                references: Arc::clone(generation),
+            });
+        }
+        if core.pending_removals.get(name).is_some_and(|pending| {
+            pending
+                .iter()
+                .any(|current| Arc::ptr_eq(current, generation))
+        }) {
+            RemovalClaim::Detached
+        } else {
+            RemovalClaim::Absent
+        }
+    }
+
+    async fn run_batch(
+        &self,
+        operation: &LifecycleOperation,
+        targets: Vec<BatchTarget>,
+        options: UnregisterOptions,
+        deadline: Option<Instant>,
+    ) {
+        let drain_timeout_ms = options.drain_timeout_ms.unwrap_or(DEFAULT_DRAIN_TIMEOUT_MS);
+        let action = DrainAction::from_options(options.on_drain_timeout, options.cancel_grace_ms);
+        for (index, target) in targets.into_iter().enumerate() {
+            match self.claim(&target.name, target.generation.as_ref(), false, deadline) {
+                RemovalClaim::Deadline => {
+                    operation.update(|report| {
+                        report.stop_reason = Some(LifecycleStopReason::OperationDeadline);
+                        for row in &mut report.modules[index..] {
+                            row.finish(LifecycleOutcome::NotStarted);
+                        }
+                    });
+                    break;
+                }
+                RemovalClaim::Absent => {
+                    finish_module(operation, index, LifecycleOutcome::Absent);
+                }
+                RemovalClaim::Draining | RemovalClaim::Detached => {
+                    finish_module(operation, index, LifecycleOutcome::AlreadyRemoving);
+                }
+                RemovalClaim::Owned(guard) => {
+                    let drain_deadline = deadline.map_or_else(
+                        || deadline_after(drain_timeout_ms),
+                        |deadline| deadline.min(deadline_after(drain_timeout_ms)),
+                    );
+                    self.remove_owned(
+                        operation,
+                        index,
+                        guard,
+                        DrainPlan {
+                            timeout_ms: drain_timeout_ms,
+                            deadline: drain_deadline,
+                            reason: DrainReasonKind::Unregister,
+                            action,
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    async fn run_shutdown(
+        &self,
+        operation: &LifecycleOperation,
+        targets: Vec<ShutdownTarget>,
+        drain_timeout_ms: u32,
+        action: DrainAction,
+    ) {
+        let mut detached_deadline = None;
+        for (index, target) in targets.into_iter().enumerate() {
+            match target {
+                ShutdownTarget::Registered(name, references) => {
+                    self.join_or_remove(
+                        operation,
+                        index,
+                        &name,
+                        &references,
+                        drain_timeout_ms,
+                        action,
+                    )
+                    .await;
+                }
+                ShutdownTarget::Detached(_, references) => {
+                    let deadline = (action == DrainAction::LegacyForce).then(|| {
+                        *detached_deadline.get_or_insert_with(|| deadline_after(drain_timeout_ms))
+                    });
+                    join_detached(operation, index, &references, deadline).await;
+                }
+            }
+        }
+    }
+
+    async fn join_or_remove(
+        &self,
+        operation: &LifecycleOperation,
+        index: usize,
+        name: &str,
+        references: &Arc<ModuleReferences>,
+        drain_timeout_ms: u32,
+        action: DrainAction,
+    ) {
+        loop {
+            let changed = references.drained.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            match self.claim(name, Some(references), true, None) {
+                RemovalClaim::Draining => {
+                    operation
+                        .update(|report| report.modules[index].phase = LifecyclePhase::Draining);
+                    changed.await;
+                }
+                RemovalClaim::Detached => {
+                    join_detached(operation, index, references, None).await;
+                    return;
+                }
+                RemovalClaim::Owned(guard) => {
+                    self.remove_owned(
+                        operation,
+                        index,
+                        guard,
+                        DrainPlan {
+                            timeout_ms: drain_timeout_ms,
+                            deadline: deadline_after(drain_timeout_ms),
+                            reason: DrainReasonKind::Shutdown,
+                            action,
+                        },
+                    )
+                    .await;
+                    return;
+                }
+                RemovalClaim::Absent | RemovalClaim::Deadline => {
+                    let outcome = if references.state.lock().completed {
+                        LifecycleOutcome::AlreadyRemoving
+                    } else {
+                        LifecycleOutcome::Absent
+                    };
+                    finish_module(operation, index, outcome);
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn remove_owned(
+        &self,
+        operation: &LifecycleOperation,
+        index: usize,
+        guard: DrainGuard<'_>,
+        plan: DrainPlan,
+    ) {
+        let drained = self.drain(operation, index, &guard, plan).await;
+        let Some((removed, _completion)) = guard.detach() else {
+            finish_module(operation, index, LifecycleOutcome::Absent);
+            return;
+        };
+        let active_at_unload = guard.references.state.lock().count;
+        let forced = drained.force && active_at_unload > 0;
+        operation.update(|report| {
+            let row = &mut report.modules[index];
+            row.phase = LifecyclePhase::Unloading;
+            row.active_hook = Some(LifecycleHook::OnUnload);
+            if forced {
+                row.active_at_unload = Some(active_at_unload);
+                row.cleanup_pending = Some(true);
+            }
+        });
+        let (_, removal) = self
+            .unload_for_operation(operation, index, guard.name, removed)
+            .await;
+        operation.update(|report| {
+            let row = &mut report.modules[index];
+            if let Some(error) = &drained.hook_error {
+                row.error = Some(LifecycleFailure {
+                    code: error.wire_code().into_owned(),
+                    phase: LifecyclePhase::Draining,
+                });
+            } else if let Err(error) = &removal {
+                row.error = Some(LifecycleFailure {
+                    code: error.wire_code().into_owned(),
+                    phase: LifecyclePhase::Unloading,
+                });
+            }
+            row.active_hook = None;
+            row.finish(if row.error.is_some() {
+                LifecycleOutcome::Failed
+            } else if forced {
+                LifecycleOutcome::ForcedRemoved
+            } else {
+                LifecycleOutcome::Removed
+            });
+        });
+        if forced && plan.action != DrainAction::LegacyForce {
+            guard.references.wait_for_drain(None).await;
+            operation.update(|report| report.modules[index].cleanup_pending = Some(false));
+        }
+    }
+
+    async fn unload_for_operation(
+        &self,
+        operation: &LifecycleOperation,
+        index: usize,
+        name: &str,
+        removed: RemovedRegistration,
+    ) -> (RemovedRegistration, Result<(), ModuleError>) {
+        let scope = HookScope {
+            registry: Arc::as_ptr(&self.core) as usize,
+            operation: Some(operation.operation_id()),
+        };
+        let result = scope.unload_registration(&removed).await;
+        operation.update(|report| report.modules[index].active_hook = None);
+        let resources = self.clone();
+        let name = name.to_owned();
+        let primary = Arc::clone(&removed.primary);
+        scope
+            .run_callbacks(move || {
+                Registry::notify_removal_callbacks(
+                    &resources.callbacks,
+                    &resources.observers,
+                    &name,
+                    primary.as_ref(),
+                );
+            })
+            .await;
+        (removed, result)
+    }
+}
+
+fn deadline_after(ms: u32) -> Instant {
+    Instant::now() + Duration::from_millis(u64::from(ms))
+}
+
+fn finish_module(operation: &LifecycleOperation, index: usize, outcome: LifecycleOutcome) {
+    operation.update(|report| report.modules[index].finish(outcome));
+}
+
+async fn join_detached(
+    operation: &LifecycleOperation,
+    index: usize,
+    references: &Arc<ModuleReferences>,
+    deadline: Option<Instant>,
+) {
+    operation.update(|report| report.modules[index].phase = LifecyclePhase::Draining);
+    references.wait_for_removal(deadline).await;
+    finish_module(operation, index, LifecycleOutcome::AlreadyRemoving);
+}

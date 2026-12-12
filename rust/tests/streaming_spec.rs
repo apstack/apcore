@@ -29,7 +29,7 @@ use apcore::errors::{ErrorCode, ModuleError};
 use apcore::executor::Executor;
 use apcore::module::{ChunkStream, Module};
 use apcore::registry::registry::Registry;
-use apcore::{Config, Middleware};
+use apcore::{ExecutorSettings, Middleware};
 use async_stream::stream;
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -325,7 +325,7 @@ fn make_executor(module_id: &str, module: Box<dyn Module>) -> Executor {
     let reg = Registry::new();
     reg.register_module(module_id, module)
         .expect("register module");
-    Executor::new(reg, Config::default())
+    Executor::with_settings(reg, ExecutorSettings::default())
 }
 
 /// A context whose `caller_id` is set so `BuiltinContextCreation` does not

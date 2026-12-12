@@ -1,11 +1,10 @@
 // Issue #63 — ContextKey<T> export verification
-// Verifies that ContextKey and the 6 built-in constants are part of the public
+// Verifies that ContextKey and the built-in constants are part of the public
 // API and that their names match the spec identifiers.
 
 use apcore::context::Context;
 use apcore::context_keys::{
-    LOGGING_START, METRICS_STARTS, REDACTED_OUTPUT, RETRY_COUNT_BASE, TRACING_SAMPLED,
-    TRACING_SPANS,
+    LOGGING_START, METRICS_STARTS, REDACTED_OUTPUT, TRACING_SAMPLED, TRACING_SPANS,
 };
 use apcore::ContextKey;
 use serde_json::Value;
@@ -24,7 +23,6 @@ fn builtin_identifiers_match_spec() {
         REDACTED_OUTPUT.name.as_ref(),
         "_apcore.executor.redacted_output"
     );
-    assert_eq!(RETRY_COUNT_BASE.name.as_ref(), "_apcore.mw.retry.count");
 }
 
 #[test]
@@ -67,14 +65,4 @@ fn builtin_key_roundtrip_tracing_sampled() {
     let ctx = make_test_context();
     TRACING_SAMPLED.set(&ctx, true);
     assert_eq!(TRACING_SAMPLED.get(&ctx), Some(true));
-}
-
-#[test]
-fn builtin_key_roundtrip_retry_count_scoped() {
-    let ctx = make_test_context();
-    let scoped = RETRY_COUNT_BASE.scoped("math.add");
-    scoped.set(&ctx, 2i64);
-    assert_eq!(scoped.get(&ctx), Some(2i64));
-    // Base key is unaffected by writing to the scoped key.
-    assert_eq!(RETRY_COUNT_BASE.get(&ctx), None);
 }

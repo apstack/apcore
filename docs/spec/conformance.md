@@ -37,7 +37,7 @@ Pipeline steps are referred to by name and number from the standard execution st
     The Level 0 / Level 1 / Level 2 tables and the 104-fixture inventory in §8.1 below describe the active **`0.34.1` baseline**. Under the `0.35.0` architectural refocus ([0.35 Core Contracts](./0.35-core-contracts.md), [0.35 Migration Ledger](./0.35-migration-ledger.md)):
 
     - **New Core P0 Conformance Fixtures (Required for `0.35.0`)**: Six cross-SDK fixtures (`two_phase_authorization`, `final_snapshot_approval_binding`, `audit_side_effect_semantics`, `registry_generation_replace`, `cancel_reason_and_clock`, `perception_pure_memory`) will verify two-phase authorization, single-use final-snapshot approval binding, pre-/post-dispatch audit side-effect safety, generation-scoped leases and conditional `commit_replace()`, `CancelReason`/`Clock`, and pure-memory `perception/`.
-    - **Fixture Partitioning**: Of the 104 baseline JSON fixtures plus 1 YAML binding document (`binding_yaml_canonical.yaml`), **56** remain in `apcore`, **39** (plus `binding_yaml_canonical.yaml`) migrate to `apcore-kit` (`config`, `runtime`, `ops`, `toolkit`), and **9** retire alongside removed legacy subsystems — with case-level splits preserving retained `ErrorHistory`, Prometheus, redaction, and lifecycle coverage (see [0.35 Migration Ledger §7](./0.35-migration-ledger.md#7-conformance-fixture-disposition-all-104-json-fixtures-plus-1-yaml-binding-document)).
+    - **Fixture Partitioning**: Of the 104 baseline JSON fixtures plus 1 YAML binding document (`binding_yaml_canonical.yaml`), **56** remain in `apcore`, **39** (plus `binding_yaml_canonical.yaml`) migrate to `apcore-kit` (`config`, `runtime`, `ops`, `toolkit`), and **9** retire alongside removed legacy subsystems. Core also ships the new `0.35` fixtures, for **63 JSON fixtures** in total — with case-level splits preserving retained `ErrorHistory`, Prometheus, redaction, and lifecycle coverage (see [0.35 Migration Ledger §7](./0.35-migration-ledger.md#7-conformance-fixture-disposition-all-104-json-fixtures-plus-1-yaml-binding-document)).
     - **Experimental (Non-Normative in `0.35`)**: Profile L0 (Edge/Sensor), Core Wire Envelope / `KernelCapabilities` / cross-SDK resume tokens, `ResourceRequirements` / `SandboxEnforcer` / `concurrency: exclusive` / `stream_backpressure`, and `AuditSigner` are explicitly **non-normative** in `0.35.x` and are **NOT** required for `1.0.0` Core conformance.
     - **`1.0.0` Freeze Gates**: Core `1.0.0` conformance requires passing all named cross-SDK behavioral, clean-artifact, and host-archetype end-to-end gates in [0.35 Migration Ledger §9](./0.35-migration-ledger.md#9-100-freeze-acceptance-gates).
 
@@ -66,7 +66,6 @@ corresponding extension profile is selected.
 | **ID conflict detection** | `detect_id_conflicts()` algorithm, detects duplicate IDs and reserved-word conflicts on the first segment | protocol-spec §2.6 |
 | **Basic error handling** | Unified error format (`code`, `message`), framework error codes (MODULE_*, SCHEMA_*, GENERAL_*) | protocol-spec §8.1, §8.2 |
 | **Error propagation** | `propagate_error()` algorithm, module errors wrapped as ModuleError | protocol-spec §8.3 |
-| **Configuration loading** | `apcore.yaml` loading and validation; every declared key reaches its mechanism | protocol-spec §9.1, §9.1.3 |
 | **Schema loading** | YAML Schema file loading and parsing | protocol-spec §4.9 |
 | **Scanning algorithm** | `scan_extensions()` directory scanning, including symlink containment on the canonical real path | protocol-spec §3.4, §3.6 |
 | **Hidden file filtering** | Ignore hidden files and special directories when scanning | protocol-spec §3.5 |
@@ -227,7 +226,7 @@ The conformance suite is the fixture set in `conformance/fixtures/`, inventoried
 
 ### 5.1 Fixture format
 
-Each fixture is a JSON document `{ "description": "...", "test_cases": [...] }`. Every case carries a stable `id`, its input fields, and the expected outcome — `expected`, or `expected_error` naming a wire error code. Some fixtures use extended patterns (`expected_valid`, `expected_features`, `sub_cases`, a shared root-level `schema`), and many carry a root-level `driver_contract` stating which SDK entry point the driver must call and how to compare results. These are listed in [`conformance/README.md` § Non-Standard Test Patterns](https://github.com/apstack/apcore/blob/main/conformance/README.md#non-standard-test-patterns). `binding_yaml_canonical.yaml` is a binding document read by binding-loader tests, not a case container.
+Each fixture is a JSON document `{ "description": "...", "test_cases": [...] }`. Every case carries a stable `id`, its input fields, and the expected outcome — `expected`, or `expected_error` naming a wire error code. Some fixtures use extended patterns (`expected_valid`, `expected_features`, `sub_cases`, a shared root-level `schema`), and many carry a root-level `driver_contract` stating which SDK entry point the driver must call and how to compare results. These are listed in [`conformance/README.md` § Non-Standard Test Patterns](https://github.com/apstack/apcore/blob/main/conformance/README.md#non-standard-test-patterns). The `binding_yaml_canonical.yaml` binding document moved to `apcore-kit`; it is not a case container.
 
 ### 5.2 How SDKs run the suite
 
@@ -336,59 +335,31 @@ The following requirements are not met by the SDK implementations in this reposi
 
 ## 8. Conformance Test Fixtures
 
-The repository ships **110 cross-language fixture files** under `conformance/fixtures/` covering **1378 test cases**. `conformance-integrity` checks these two numbers, §8.1's per-fixture counts and its Total row against the fixtures themselves. Each fixture is consumed by all three SDK test runners (§5.2). An SDK declaring a conformance level **MUST** pass every fixture whose tested feature is required at that level (§5.3).
+The repository ships **63 cross-language fixture files** under `conformance/fixtures/` covering **824 test cases**. `conformance-integrity` checks these two numbers, §8.1's per-fixture counts and its Total row against the fixtures themselves. Each fixture is consumed by all three SDK test runners (§5.2). An SDK declaring a conformance level **MUST** pass every fixture whose tested feature is required at that level (§5.3).
 
 ### 8.1 Fixture Inventory
 
 | Fixture | Cases | Tested feature |
 |---------|------:|----------------|
 | [`canonicalize_name`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/canonicalize_name.json) | 32 | Public bare-name normalization: ASCII punctuation repair, underscore preservation, non-throwing diagnostics and length limits (§2.2.1) |
-| [`acl_agent_scoping`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/acl_agent_scoping.json) | 19 | Agent-scoped ACL governance: per-agent caller patterns and scoping rules (spec §6) |
-| [`allow_unknown_namespaces`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/allow_unknown_namespaces.json) | 8 | `_config.allow_unknown`: drop or store an unregistered namespace (§9.6.3, D-69) |
-| [`acl_audit_delivery`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/acl_audit_delivery.json) | 17 | ACL audit delivery: one effective sink, containment, the wire record (§6.3.2, D-66) |
-| [`acl_evaluation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/acl_evaluation.json) | 19 | ACL rule evaluation, first-match-wins (spec §6) |
-| [`acl_handler_error`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/acl_handler_error.json) | 15 | An unevaluable ACL condition resolves toward refusing access; `handler_error` names the condition path (spec §6.1.1 / §6.1.4 / §6.1.4.1) |
-| [`acl_argument_scoped_approval`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/acl_argument_scoped_approval.json) | 25 | Authorization and approval requirement are two orthogonal results; the built-in `arguments` condition scopes a rule to this call; an unevaluable rule's requirement is pending, not discarded (spec §6.1.1/§6.1.6/§6.1.7/§6.1.8/§6.9) |
-| [`acl_rule_key_closure`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/acl_rule_key_closure.json) | 10 | ACL rule keys are a closed set; an unknown or reserved key fails the load (spec §6.1) |
-| [`acl_effect_value_closure`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/acl_effect_value_closure.json) | 10 | A rule's `effect` value is a closed set at every entry point — file loading, direct construction and runtime insertion; `default_effect` on the same terms (spec §6.1.5) |
-| [`acl_pattern_arity`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/acl_pattern_arity.json) | 51 | A `callers` / `targets` pattern array's shape is a closed set at every entry point, plus a validator-only tier for well-formed arrays that match nothing (spec §6.2.1) |
-| [`acl_root_discovery`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/acl_root_discovery.json) | 10 | `ACL.discover()` config-driven `acl.root` resolution; missing path MUST attach nothing (spec §6.6.3.1, D-64) |
 | [`annotations_extra_round_trip`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/annotations_extra_round_trip.json) | 12 | `ModuleAnnotations.extra` wire-format round-trip (spec §4.4.1) |
 | [`approval_gate`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/approval_gate.json) | 11 | Approval gate enforcement at Executor Step 5 (spec §7.4) |
 | [`approval_request_fields`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/approval_request_fields.json) | 2 | `ApprovalRequest` carries `caller_id` (read straight off `Context.caller_id` — null on a top-level call, never the `@external` ACL sentinel) and `action` (= `module_id`), populated by the approval gate at Executor Step 5 (spec §7.3.1, D-03) |
 | [`approval_startup_report`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/approval_startup_report.json) | 6 | Startup reporting for modules that declare approval requirements |
-| [`async_task_cancellation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/async_task_cancellation.json) | 2 | `AsyncTaskManager.cancel()` real abort via CancelToken (D-18) |
-| [`async_task_evolution`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/async_task_evolution.json) | 10 | Pluggable `TaskStore`, retry with backoff |
-| [`bindings_dir_resolution`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/bindings_dir_resolution.json) | 13 | Binding-directory resolution: a loader invoked without an explicit directory resolves `bindings.dir` / `bindings.pattern` under §9.2 precedence, an explicit argument wins, and no scan happens at client initialisation (spec §5.12.6) |
-| [`binding_errors`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/binding_errors.json) | 6 | Binding error message conformance (protocol-spec §5.12.8) |
-| [`binding_file_validation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/binding_file_validation.json) | 9 | Binding files fail loudly: unknown keys, a one-sided schema pair and an invalid `auto_schema` are `BINDING_FILE_INVALID`; an uninferable schema is `BINDING_SCHEMA_INFERENCE_FAILED` in every mode (spec §5.12.2, §5.12.5, D-139) |
-| [`binding_schema_ref_scope`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/binding_schema_ref_scope.json) | 6 | Binding-relative Schema references and typed failures for invalid references and documents (spec §5.12.4) |
 | [`call_budget`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/call_budget.json) | 3 | Call-tree reservations, actual-cost settlement, and count and cost exhaustion |
 | [`call_chain`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/call_chain.json) | 11 | Call-chain safety guard (Algorithm A20) |
-| [`config_defaults`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/config_defaults.json) | 18 | Config default values cross-SDK identity (spec §9.1.1) |
-| [`config_env`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/config_env.json) | 13 | Env-var → Config path mapping (Algorithm A12-NS, spec §9.8) |
-| [`env_prefix_dispatch`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/env_prefix_dispatch.json) | 4 | Namespace-mode env dispatch: `APCORE` reserved for `apcore`, one namespace per variable by longest prefix, unmatched `APCORE_` variables belong to `apcore` (spec §9.8.2, D-146) |
-| [`config_key_governance`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/config_key_governance.json) | 8 | Configuration key surface governance (§9.1 / §9.3 / §9.15.3) |
-| [`config_path_typed_keys`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/config_path_typed_keys.json) | 8 | Closed set of path-typed configuration keys (§9.2.1) |
-| [`config_project_root`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/config_project_root.json) | 15 | Project-root path resolution across discovery tiers and explicit loads, including symlinked entries, working-directory changes, numeric environment paths, and directory qualifiers (§9.2.2) |
 | [`context_create`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/context_create.json) | 15 | `Context.create()` canonical 6-parameter factory and executor binding |
 | [`context_serialization`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/context_serialization.json) | 8 | Context JSON round-trip (spec §5.7) |
 | [`context_trace_parent`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/context_trace_parent.json) | 10 | `Context.create` trace_parent input handling (spec §10.5) |
-| [`contextual_audit`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/contextual_audit.json) | 10 | Contextual audit trail for control-plane modules (D-35) |
-| [`dependency_version_constraints`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/dependency_version_constraints.json) | 18 | Dependency version constraint enforcement (spec §5.3, §5.15.2) |
-| [`document_version_negotiation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/document_version_negotiation.json) | 9 | Configuration and module-schema file compatibility (A14, spec §13.3) |
 | [`error_codes`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/error_codes.json) | 19 | Error code collision detection (Algorithm A17, spec §8.4) |
 | [`error_details_shape`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/error_details_shape.json) | 5 | `SCHEMA_VALIDATION_ERROR` details items are `{path, keyword, message}` with a JSON Pointer path; `details` keys are snake_case (spec §8.1, D-149) |
 | [`core_profile_governance`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/core_profile_governance.json) | 8 | Core Profile governance defaults and explicit overrides through public preflight and execution, including an injected Executor (spec §7.4 and §7.9) |
 | [`post_validation_policy`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/post_validation_policy.json) | 9 | Final argument policy, combined approval requirements, scoped resumption and stream producer gating (spec §7.4.1) |
 | [`capability_discovery`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/capability_discovery.json) | 14 | Caller-scoped visibility, conditional approval hints and schema lookup (spec §6.10) |
 | [`ephemeral_modules`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/ephemeral_modules.json) | 7 | `ephemeral.*`: one audit event per register / unregister under the standard bootstrap, the bare ID `ephemeral`, `INVALID_MODULE_ID` rejections (spec §2.5.1, D-148) |
-| [`error_fingerprinting`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/error_fingerprinting.json) | 6 | Error fingerprint = SHA-256 of `code:module_id:normalized_message` for ErrorHistory dedup |
+| [`error_fingerprinting`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/error_fingerprinting.json) | 5 | Error fingerprint = SHA-256 of `code:module_id:normalized_message` for ErrorHistory dedup |
 | [`error_recovery_metadata`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/error_recovery_metadata.json) | 22 | `retryable` / `ai_guidance` / `user_fixable` / `suggestion` recovery metadata (spec §8) |
 | [`error_serialization`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/error_serialization.json) | 2 | `ModuleError.to_dict()` snake_case wire form (spec §8) |
-| [`event_delivery_semantics`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/event_delivery_semantics.json) | 6 | Event retry, DLQ and `apcore.event.delivery_failed` (spec §9.16) |
-| [`event_management_hardening`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/event_management_hardening.json) | 17 | SubscriberFactory parity, built-in subscribers |
-| [`event_naming`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/event_naming.json) | 7 | Event-name canonicalization (spec §9.16, D-34) |
 | [`executor_trace_cancellation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/executor_trace_cancellation.json) | 1 | `call_with_trace()` cancellation short-circuit (D-19 / D-20) |
 | [`gate_provider_binding`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/gate_provider_binding.json) | 9 | Governance providers reach the gate they configure: an ACL, handler or policy given to the executor is enforced by the running built-in gate however the strategy was supplied, and `governance_state()` reports what the gate holds (spec §6.6.5.5, D-129) |
 | [`json_input_native_types`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/json_input_native_types.json) | 4 | A natively typed contract accepts the JSON strings its schema accepts — date-time, UUID, enum — and still rejects what the schema rejects (type-mapping §17.3, D-136) |
@@ -396,29 +367,16 @@ The repository ships **110 cross-language fixture files** under `conformance/fix
 | [`governance_state`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/governance_state.json) | 13 | `Executor.governance_state()` — configured vs. actually wired (spec §6.6.5) |
 | [`identity_delegation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/identity_delegation.json) | 17 | Trusted scope attenuation and delegated ACL authorization (spec §6.11) |
 | [`identity_system`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/identity_system.json) | 8 | Identity construction and propagation (spec §5.7) |
-| [`multi_root_discovery`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/multi_root_discovery.json) | 6 | `extensions.roots` multi-root discovery with namespace isolation (§9.1.1, D-70) |
-| [`middleware_hardening`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/middleware_hardening.json) | 11 | Context namespacing, CircuitBreaker |
-| [`middleware_on_error_recovery`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/middleware_on_error_recovery.json) | 4 | Middleware after-chain error recovery |
+| [`middleware_lifecycle`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/middleware_lifecycle.json) | 3 | Async handler detection and duplicate registration warnings before and after middleware removal |
 | [`module_output_normalization`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/module_output_normalization.json) | 1 | Typed module results through calls, streaming fallback, and native streaming |
-| [`multi_module_discovery`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/multi_module_discovery.json) | 10 | Multi-class discovery, snake_case conversion, conflict detection; only marked classes receive IDs (spec §2.1.1, D-147) |
 | [`normalize_id`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/normalize_id.json) | 23 | ID normalization (Algorithm A02): ASCII case conversion preserves existing underscores and rejects invalid source identifiers without repair (#122) |
-| [`id_map_from_config`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/id_map_from_config.json) | 7 | `id_map.overrides` reaches the ID-map mechanism (§9.1.1, D-71); `file` is relative to the extension root, an empty env value falls through (§2.2, D-138) |
 | [`id_conflict_reserved_words`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/id_conflict_reserved_words.json) | 9 | Reserved-word ID conflicts on the first segment only; later segments unrestricted (spec §2.6 step 2) |
-| [`observability_hardening`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/observability_hardening.json) | 10 | Pluggable storage, BatchSpan, OTel parity |
-| [`openai_strict_compat`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/openai_strict_compat.json) | 30 | OpenAI structured-outputs strict-mode incompatibility detection (protocol-spec §5.12.5) |
-| [`overrides_store`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/overrides_store.json) | 5 | OverridesStore pluggable persistence |
 | [`pattern_matching`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/pattern_matching.json) | 12 | ACL / `match_modules` module-ID pattern matching (Algorithm A08) |
-| [`extension_point_lookup`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/extension_point_lookup.json) | 12 | An unknown extension point is an error, an empty one is not (D-108) |
 | [`glob_matching`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/glob_matching.json) | 32 | Portable glob matching for pattern-valued values (Algorithm A25, §9.2.3) |
-| [`pipeline_failfast_config`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/pipeline_failfast_config.json) | 7 | Pipeline configuration fail-fast (spec §5.16) |
 | [`pipeline_hardening`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/pipeline_hardening.json) | 7 | Pipeline execution hardening: fail-fast, replace-step, run_until, a step timeout raises `MODULE_TIMEOUT` (spec §5.16, D-142) |
-| [`pipeline_section_wiring`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/pipeline_section_wiring.json) | 6 | A configured `pipeline:` section reaches the running strategy (§5.16 requirements 6 and 7, D-72) |
 | [`pipeline_step_middleware`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/pipeline_step_middleware.json) | 9 | Pipeline StepMiddleware lifecycle (spec §5.16 requirement 5) |
 | [`preflight_disclosure`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/preflight_disclosure.json) | 4 | `validate()` withholds `preflight()` / `preview()` from an ACL-denied caller (spec §12.8.5.1) |
 | [`preflight_check_reporting`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/preflight_check_reporting.json) | 7 | `validate()` reports every check, passed and failed; preview() returning null adds no check; `predicted_changes` is always present (spec §12.8, D-134, D-141) |
-| [`redaction_config`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/redaction_config.json) | 19 | Redaction config via `obs.redaction.regex_patterns` / `sensitive_keys` (spec §10.6.1); `x-sensitive` inside `anyOf` / `oneOf` / `allOf` (spec §10.6, D-152) |
-| [`registry_load_ordering`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/registry_load_ordering.json) | 5 | Discovery load order and dependency topological sort (Algorithm A07) |
-| [`reload_path_filter`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/reload_path_filter.json) | 10 | Granular reload via `path_filter` glob (`system.control.reload_module`) |
 | [`module_lifecycle`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/module_lifecycle.json) | 23 | Generation-scoped shutdown and removal, isolated wait budgets, stream drain and reload state transfer, approval denial, readiness recovery, compensation, invocation-scoped cancellation, and shutdown events |
 | [`schema_content_hash`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_content_hash.json) | 5 | Schema content-hash cache key — key-order invariant (spec §4) |
 | [`schema_export_envelope`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_export_envelope.json) | 5 | `Registry.export_schema` envelope parity (§4.16) |
@@ -427,32 +385,26 @@ The repository ships **110 cross-language fixture files** under `conformance/fix
 | [`schema_hardening_formats`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_hardening_formats.json) | 9 | `format` values (date-time, date, email, uri, uuid, ipv4, ipv6) are annotations and never fail validation ([type-mapping §11](./type-mapping.md#11-format-constraint-mappings)) |
 | [`schema_hardening_recursive`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_hardening_recursive.json) | 6 | Recursive schema support (`$ref` self-reference, depth 1–5) |
 | [`schema_hardening_union`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_hardening_union.json) | 8 | Union type evaluation (anyOf / oneOf / allOf) |
-| [`schema_keyword_parity`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_keyword_parity.json) | 142 | JSON Schema 2020-12 keyword conformance at the validation boundary ([type-mapping §17](./type-mapping.md#17-validation-keyword-conformance)) |
+| [`schema_keyword_parity`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_keyword_parity.json) | 148 | JSON Schema 2020-12 keyword conformance at the validation boundary, including dynamic references, cross-resource rebinding, and evaluation annotations ([type-mapping §17](./type-mapping.md#17-validation-keyword-conformance)) |
 | [`schema_strict_conversion`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_strict_conversion.json) | 30 | `to_strict_schema()` output parity (Algorithm A23 / spec §4.16) |
 | [`schema_validation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_validation.json) | 22 | Schema validation edge cases (spec §4.15) |
 | [`sensitive_keys_default`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/sensitive_keys_default.json) | 4 | Canonical default `obs.redaction.sensitive_keys` list (D-54) |
-| [`specificity`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/specificity.json) | 10 | ACL pattern specificity scoring (Algorithm A10) |
-| [`storage_backend`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/storage_backend.json) | 7 | StorageBackend pluggable persistence (shared by ErrorHistory) |
 | [`stream_aggregation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/stream_aggregation.json) | 10 | Stream chunk aggregation (recursive deep merge, Algorithm A24) |
 | [`stream_completion`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/stream_completion.json) | 22 | Stream completion snapshots, step outcomes, and terminal reasons |
 | [`stream_post_processing`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/stream_post_processing.json) | 2 | Cancellation propagation and diagnostics during stream post-processing |
-| [`system_modules_hardening`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/system_modules_hardening.json) | 22 | System modules hardening: runtime configuration, persistence, audit, and Prometheus (spec §6.7) |
-| [`toggle_state_isolation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/toggle_state_isolation.json) | 4 | Per-instance `ToggleState` isolation |
 | [`timeout_cancellation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/timeout_cancellation.json) | 6 | A timeout cancels the timed-out call's own token and returns at once; every call gets a child token of its caller's (spec §12.7.5, A22, D-133) |
-| [`tracing_from_config`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/tracing_from_config.json) | 12 | `observability.tracing.*` reaches the running middleware (§10.1.1, D-68) |
-| [`trace_context`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/trace_context.json) | 9 | W3C header propagation and exported remote-parent linkage (spec §10.1, §10.5) |
-| [`usage_contract`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/usage_contract.json) | 11 | `system.usage.*` value semantics no schema can assert (spec §6.7.1) |
-| [`usage_exporter`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/usage_exporter.json) | 3 | `UsageExporter` push interface (D-55) |
+| [`trace_context`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/trace_context.json) | 8 | W3C header propagation and child-call trace IDs (spec §10.5) |
 | [`version_negotiation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/version_negotiation.json) | 12 | Version negotiation (Algorithm A14) |
 | [`artifact_reference`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/artifact_reference.json) | 34 | Opt-in artifact reference wire shape, media and byte assertions, and schema validation |
 | [`durable_input`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/durable_input.json) | 28 | Durable input request shape and resume binding to identity, caller, deadline, and answer |
 | [`two_phase_authorization`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/two_phase_authorization.json) | 8 | Two-phase `Authorizer` pre-admission, `allow_conditional`, `MODULE_DISABLED` masking, and `check_visibility()` hints (0.35 P0-1) |
 | [`final_snapshot_approval_binding`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/final_snapshot_approval_binding.json) | 9 | Live-OR-registry merge, Step 7 read-only verify vs Step 8 atomic single-use consume, concurrent resume, and governed missing-handler enforcement (0.35 P0-1) |
-| [`audit_side_effect_semantics`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/audit_side_effect_semantics.json) | 8 | Pre-dispatch `intent` reservation, post-dispatch `AUDIT_POST_COMMIT_FAILED` and `fail_open` retry clamping, settlement before `on_error`, and credential redaction (0.35 P0-2) |
+| [`audit_side_effect_semantics`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/audit_side_effect_semantics.json) | 9 | Pre-dispatch `intent` reservation, post-dispatch `AUDIT_POST_COMMIT_FAILED` and `fail_open` retry clamping, settlement before `on_error` and `after`, preservation of the module result, and credential redaction (0.35 P0-2) |
 | [`registry_generation_replace`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/registry_generation_replace.json) | 7 | Slot-qualified `GenerationHandle`, conditional `commit_replace`, `MODULE_RELOAD_CONFLICT`, `disable`/`enable` generation increments, and lease pinning (0.35 §4) |
 | [`cancel_reason_and_clock`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/cancel_reason_and_clock.json) | 6 | `CancelReason` escalation precedence, parent-child transitions, deadline race error codes, and injectable `Clock` (0.35 §5) |
-| [`perception_pure_memory`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/perception_pure_memory.json) | 6 | Pure-memory `perception/` trio: `ErrorHistory`, `UsageCollector`, and `ThresholdAlertMiddleware` hysteresis callback (0.35 §6) |
-| **Total** | **1378** | **110 fixtures** |
+| [`perception_pure_memory`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/perception_pure_memory.json) | 10 | `ErrorHistory` eviction and fingerprint normalization/deduplication, `UsageCollector`, and `ThresholdAlertMiddleware` hysteresis (0.35 §6) |
+| [`schema_redaction`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_redaction.json) | 8 | Schema-directed combinator redaction and in-memory field and value pattern matching with correlation fields preserved (D-152 and 0.35 migration ledger §7.4) |
+| **Total** | **824** | **63 fixtures** |
 
 ### 8.2 Loading Fixtures from a Test Runner
 
@@ -469,10 +421,10 @@ The repository ships **110 cross-language fixture files** under `conformance/fix
         return json.loads((FIXTURES / f"{name}.json").read_text())
 
 
-    def test_acl_evaluation():
-        fixture = load_fixture("acl_evaluation")
+    def test_schema_validation():
+        fixture = load_fixture("schema_validation")
         for case in fixture["test_cases"]:
-            # ... evaluate `case` against your ACL implementation,
+            # ... evaluate `case` against your schema validator,
             # asserting the case's `expected` outcome
             ...
     ```
@@ -497,10 +449,10 @@ The repository ships **110 cross-language fixture files** under `conformance/fix
       );
     }
 
-    test('acl_evaluation', () => {
-      const fixture = loadFixture('acl_evaluation');
+    test('schema_validation', () => {
+      const fixture = loadFixture('schema_validation');
       for (const c of fixture.test_cases) {
-        // ... evaluate `c` against your ACL implementation,
+        // ... evaluate `c` against your schema validator,
         // asserting the case's `expected` outcome
       }
     });
@@ -522,10 +474,10 @@ The repository ships **110 cross-language fixture files** under `conformance/fix
     }
 
     #[test]
-    fn acl_evaluation() {
-        let fixture = load_fixture("acl_evaluation");
+    fn schema_validation() {
+        let fixture = load_fixture("schema_validation");
         for case in fixture["test_cases"].as_array().unwrap() {
-            // ... evaluate `case` against your ACL implementation,
+            // ... evaluate `case` against your schema validator,
             // asserting the case's `expected` outcome
             let _ = case;
         }
@@ -555,7 +507,7 @@ An SDK's conformance runner **MUST** resolve `conformance/fixtures/` in this ord
 
     This cannot be verified from a working tree, which already holds the newer fixture — it is exactly what `CONFORMANCE_FIXTURES` is for. Point it at a copy with the new keys removed and the suite **MUST** still pass.
 
-    A fixture that pins a **shared constant** rather than new behaviour inverts the order: it **MUST** land *before* the SDKs. `acl_rule_key_closure.json` carries the closed ACL rule-key set, so an SDK that adds a key before the fixture lists it goes red against the set it is meant to agree with.
+    A fixture that pins a **shared constant** rather than new behaviour inverts the order: it **MUST** land *before* the SDKs. The closed ACL rule-key set now lives in [APCore Kit](https://github.com/apstack/apcore-kit/blob/main/conformance/config/acl_rule_key_closure.json), so an SDK that adds a key before the fixture lists it goes red against the set it is meant to agree with.
 
 ### 8.3 Adding a New Fixture
 

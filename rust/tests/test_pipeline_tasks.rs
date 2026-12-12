@@ -1,7 +1,7 @@
 // Integration tests for pipeline tasks:
 // executor-refactor, preset-strategies, call-with-trace, introspection
 
-use apcore::config::Config;
+use apcore::executor::ExecutorSettings;
 use apcore::errors::ModuleError;
 use apcore::pipeline::{ExecutionStrategy, PipelineContext, Step, StepResult};
 use apcore::registry::registry::Registry;
@@ -53,10 +53,10 @@ impl Step for OutputStep {
 #[test]
 fn test_executor_with_strategy_stores_strategy() {
     let registry = Registry::new();
-    let config = Config::default();
+    let config = ExecutorSettings::default();
     let strategy = build_testing_strategy();
 
-    let executor = Executor::with_strategy(registry, config, strategy);
+    let executor = Executor::with_settings_and_strategy(registry, config, strategy);
 
     let stored = executor.strategy();
     assert_eq!(stored.name(), "testing");
@@ -65,8 +65,8 @@ fn test_executor_with_strategy_stores_strategy() {
 #[test]
 fn test_executor_new_has_standard_strategy() {
     let registry = Registry::new();
-    let config = Config::default();
-    let executor = Executor::new(registry, config);
+    let config = ExecutorSettings::default();
+    let executor = Executor::with_settings(registry, config);
     assert_eq!(executor.strategy().name(), "standard");
 }
 
@@ -119,7 +119,7 @@ fn test_preset_performance_strategy() {
 #[tokio::test]
 async fn test_call_with_trace_returns_output_and_trace() {
     let registry = Registry::new();
-    let config = Config::default();
+    let config = ExecutorSettings::default();
 
     let strategy = ExecutionStrategy::new(
         "simple",
@@ -127,7 +127,7 @@ async fn test_call_with_trace_returns_output_and_trace() {
     )
     .unwrap();
 
-    let executor = Executor::with_strategy(registry, config, strategy);
+    let executor = Executor::with_settings_and_strategy(registry, config, strategy);
     let (output, trace) = executor
         .call_with_trace("test_mod", serde_json::json!({}), None, None, None)
         .await
@@ -146,7 +146,7 @@ async fn test_call_with_trace_returns_output_and_trace() {
 #[tokio::test]
 async fn test_call_with_trace_accepts_version_hint() {
     let registry = Registry::new();
-    let config = Config::default();
+    let config = ExecutorSettings::default();
 
     let strategy = ExecutionStrategy::new(
         "simple",
@@ -154,7 +154,7 @@ async fn test_call_with_trace_accepts_version_hint() {
     )
     .unwrap();
 
-    let executor = Executor::with_strategy(registry, config, strategy);
+    let executor = Executor::with_settings_and_strategy(registry, config, strategy);
     let (output, trace) = executor
         .call_with_trace("test_mod", serde_json::json!({}), None, Some("1.0.0"), None)
         .await
@@ -167,7 +167,7 @@ async fn test_call_with_trace_accepts_version_hint() {
 #[tokio::test]
 async fn test_call_with_trace_strategy_override() {
     let registry = Registry::new();
-    let config = Config::default();
+    let config = ExecutorSettings::default();
 
     let default_strategy = ExecutionStrategy::new(
         "default",
@@ -185,7 +185,7 @@ async fn test_call_with_trace_strategy_override() {
     )
     .unwrap();
 
-    let executor = Executor::with_strategy(registry, config, default_strategy);
+    let executor = Executor::with_settings_and_strategy(registry, config, default_strategy);
 
     // Override should take precedence
     let (output, trace) = executor
@@ -206,8 +206,8 @@ async fn test_call_with_trace_strategy_override() {
 #[tokio::test]
 async fn test_call_with_trace_no_override_uses_default_strategy() {
     let registry = Registry::new();
-    let config = Config::default();
-    let executor = Executor::new(registry, config);
+    let config = ExecutorSettings::default();
+    let executor = Executor::with_settings(registry, config);
 
     // Passing None for strategy uses the executor's default strategy.
     // Module lookup will fail since the registry is empty, but the
@@ -249,8 +249,8 @@ fn test_executor_list_strategies_includes_the_current_strategy() {
     // `core-executor.md` requires "the executor's current strategy plus one
     // for every strategy registered".
     let registry = Registry::new();
-    let config = Config::default();
-    let executor = Executor::new(registry, config);
+    let config = ExecutorSettings::default();
+    let executor = Executor::with_settings(registry, config);
 
     let all = executor.list_strategies();
     assert!(

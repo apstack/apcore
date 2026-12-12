@@ -66,8 +66,8 @@ def coerce_value(value: Any, schema: Any) -> Any:
     ``SchemaValidator`` in its path at all (TYPE_MAPPING §17.3).
 
     Why here and not in the generated model. The `boolean` guard that rejects
-    `"true"` is `loader._ONLY_BOOL`, a `BeforeValidator` baked into the Pydantic
-    model by `SchemaLoader.generate_model()` — which is built without knowing the
+    `"true"` is `model._ONLY_BOOL`, a `BeforeValidator` baked into the Pydantic
+    model by `SchemaModelCompiler.generate_model()` — which is built without knowing the
     knob's value, so the guard cannot consult it. Threading a `coerce` flag
     through `generate_model` would have worked, at the cost of a second cache key
     and a second compiled model per schema. Doing it as a validator pre-pass
@@ -260,9 +260,19 @@ def _artifact_payload(data: Any, instance: Any) -> Any:
     return data
 
 
+def _to_jsonable(value: Any, *, by_alias: bool = False) -> Any:
+    """Convert a validated Pydantic value back to plain JSON data for a jsonschema check."""
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json", by_alias=True) if by_alias else value.model_dump(mode="json")
+    if isinstance(value, dict):
+        return {k: _to_jsonable(v, by_alias=by_alias) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_jsonable(v, by_alias=by_alias) for v in value]
+    return value
+
+
 def _check_native_artifacts(lowered: dict[str, Any], data: Any, instance: BaseModel) -> SchemaValidationResult:
     from apcore.schema.hardening import _validate_schema
-    from apcore.schema.loader import _to_jsonable
 
     return _validate_schema(_to_jsonable(_artifact_payload(data, instance)), lowered, artifact=True, warn_formats=False)
 

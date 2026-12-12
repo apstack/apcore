@@ -11,9 +11,9 @@ conformance:
   date: "2026-10-08"
   assessment_scope: issue-123-regressions-and-canonical-name
   fixture_results:
-    fixtures: 8
-    cases: 74
-    passed: 74
+    fixtures: 6
+    cases: 61
+    passed: 61
     failed: 0
     skipped: 0
     report: tests/conformance/test_issue123_contracts.py
@@ -22,8 +22,6 @@ conformance:
       - tests/conformance/test_canonicalize_name.py
     command: uv run pytest tests/conformance/test_issue123_contracts.py tests/conformance/test_canonicalize_name.py -q
     fixture_names:
-      - binding_file_validation
-      - env_prefix_dispatch
       - ephemeral_modules
       - error_details_shape
       - json_input_native_types
@@ -33,7 +31,7 @@ conformance:
   known_deviations:
     - feature: full-fixture-verification
       spec: conformance §6.2
-      reason: Only eight fixtures (42 issue-123 cases and 32 canonical-name cases) have individually verified case counts in this assessment. No claim is made that all 1107 canonical cases pass; Level 1 or 2 certification requires a complete case-level report.
+      reason: Only six fixtures (29 issue-123 cases and 32 canonical-name cases) have individually verified case counts in this assessment. No claim is made that all 1107 canonical cases pass; Level 1 or 2 certification requires a complete case-level report.
       severity: major
     - feature: storage-backend-scalar-values
       spec: StorageBackend.save

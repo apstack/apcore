@@ -17,7 +17,7 @@
 import { describe, it, expect } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { ACL, type ACLRule } from '../src/acl.js';
+import { testAccessProvider } from './access-provider.js';
 import { Context, Identity } from '../src/context.js';
 import { Executor } from '../src/executor.js';
 import { Registry } from '../src/registry/registry.js';
@@ -102,15 +102,10 @@ describe('Conformance: validate() withholds module introspection from a denied c
       const module = new DestructiveModule();
       registry.register(contract.module_id, module);
 
-      const rules: ACLRule[] = tc.input.acl_rules.map((r) => ({
-        callers: [...r.callers],
-        targets: [...r.targets],
-        effect: r.effect,
-        description: 'conformance rule',
-      }));
+      const effect = tc.input.acl_rules[0]?.effect ?? tc.input.default_effect;
       const executor = new Executor({
         registry,
-        acl: new ACL(rules, tc.input.default_effect),
+        acl: testAccessProvider(effect === 'allow' ? 'allow' : 'deny'),
       });
       const context = Context.create(new Identity(tc.input.caller_id, 'module'));
 

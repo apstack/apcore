@@ -12,10 +12,9 @@ from typing import Any
 
 import pytest
 
-from apcore.config import Config
 from apcore.context import Context
 from apcore.errors import ModuleTimeoutError
-from apcore.executor import Executor
+from apcore.executor import Executor, ExecutorSettings
 from apcore.registry import Registry
 
 
@@ -77,8 +76,8 @@ def _make_executor(
     reg = Registry()
     for module_id, module in modules.items():
         reg.register(module_id, module)
-    config = Config(data={"executor": {"default_timeout": default_timeout, "global_timeout": global_timeout}})
-    return Executor(registry=reg, config=config)
+    config = ExecutorSettings(default_timeout_ms=default_timeout, global_timeout_ms=global_timeout)
+    return Executor(registry=reg, settings=config)
 
 
 class TestGlobalDeadlineSetOnRootCall:

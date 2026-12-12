@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib.util
 import pathlib
 
-import yaml
 from pydantic import BaseModel
 
 from apcore.context import Context
@@ -150,28 +149,6 @@ class TestDecoratedAdd:
         ctx = Context.create()
         result = fm.execute({"a": 2, "b": 3}, ctx)
         assert result == {"result": 5}
-
-
-# --- Format Date Binding Tests ---
-
-
-class TestFormatDateBinding:
-    """Test: binding.yaml is valid YAML with required fields."""
-
-    def test_binding_yaml_is_valid(self):
-        binding_path = PROJECT_ROOT / "examples" / "bindings" / "format_date" / "format_date.binding.yaml"
-        data = yaml.safe_load(binding_path.read_text())
-        assert "bindings" in data
-        assert isinstance(data["bindings"], list)
-        assert len(data["bindings"]) >= 1
-        entry = data["bindings"][0]
-        assert "module_id" in entry
-        assert "target" in entry
-
-    def test_format_date_function_formats_dates(self):
-        mod = _load_example_module("examples/bindings/format_date/format_date.py")
-        result = mod.format_date_string("2024-01-15", "%B %d, %Y")
-        assert result == {"formatted": "January 15, 2024"}
 
 
 class TestExamplesReadmeAccuracy:

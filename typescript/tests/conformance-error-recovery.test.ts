@@ -24,12 +24,8 @@ import {
   ACLDeniedError,
   ApprovalDeniedError,
   ApprovalTimeoutError,
-  BindingSchemaInferenceFailedError,
-  BindingSchemaModeConflictError,
-  BindingStrictSchemaIncompatibleError,
   CallDepthExceededError,
   CallFrequencyExceededError,
-  CircuitBreakerOpenError,
   CircularCallError,
   DependencyNotFoundError,
   DependencyVersionMismatchError,
@@ -59,9 +55,6 @@ const CONSTRUCT: Record<string, () => ModuleError> = {
   GENERAL_INVALID_INPUT: () => new InvalidInputError(),
   MODULE_NOT_FOUND: () => new ModuleNotFoundError('m.x'),
   VERSION_CONSTRAINT_INVALID: () => new VersionConstraintError('>>1', 'bad'),
-  BINDING_SCHEMA_INFERENCE_FAILED: () => new BindingSchemaInferenceFailedError('t:f'),
-  BINDING_SCHEMA_MODE_CONFLICT: () => new BindingSchemaModeConflictError('m.x', ['a', 'b']),
-  BINDING_STRICT_SCHEMA_INCOMPATIBLE: () => new BindingStrictSchemaIncompatibleError('m.x', ['oneOf']),
   DEPENDENCY_NOT_FOUND: () => new DependencyNotFoundError('m.x', 'm.y'),
   DEPENDENCY_VERSION_MISMATCH: () => new DependencyVersionMismatchError('m.x', 'm.y', '>=2', '1.0.0'),
   ACL_DENIED: () => new ACLDeniedError('a.b', 'c.d'),
@@ -75,14 +68,15 @@ const CONSTRUCT: Record<string, () => ModuleError> = {
   GENERAL_INTERNAL_ERROR: () => new InternalError(),
   MODULE_EXECUTE_ERROR: () => new ModuleExecuteError('m.x', 'boom'),
   EXECUTION_CANCELLED: () => new ExecutionCancelledError(),
-  CIRCUIT_BREAKER_OPEN: () => new CircuitBreakerOpenError('m.x'),
   PIPELINE_CONFIGURATION_ERROR: () => new ConfigurationError('bad pipeline'),
 };
 
 describe('Conformance: error recovery metadata (retryable + user_fixable)', () => {
   const fixture = loadFixture('error_recovery_metadata');
 
-  fixture.test_cases.forEach((tc: any) => {
+  const coreCases = (fixture.test_cases as any[]).filter((tc) => CONSTRUCT[tc.code] !== undefined);
+
+  coreCases.forEach((tc: any) => {
     it(tc.id, () => {
       const make = CONSTRUCT[tc.code];
       expect(make, `no construction for ${tc.code}`).toBeDefined();
@@ -104,7 +98,7 @@ describe('Conformance: error recovery metadata (retryable + user_fixable)', () =
     // The fixture's code->user_fixable map (excluding the intentionally-unset
     // null entries) must equal the single source of truth in errors.ts.
     const fixtureMap: Record<string, boolean> = {};
-    for (const tc of fixture.test_cases as any[]) {
+    for (const tc of coreCases) {
       if (tc.expected.user_fixable !== null) {
         fixtureMap[tc.code] = tc.expected.user_fixable;
       }

@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -227,8 +227,67 @@ impl AuditRecoveryPayload {
     }
 }
 
+/// Read-only handle for an audit diagnostic from one governed invocation.
+#[derive(Clone, Debug, Default)]
+pub struct AuditDiagnosticCapture(Arc<Mutex<CaptureState>>);
+
+#[derive(Debug, Default)]
+struct CaptureState {
+    claimed: bool,
+    diagnostic: Option<AuditRecoveryPayload>,
+    settled_execution_state: Option<ExecutionState>,
+}
+
+impl AuditDiagnosticCapture {
+    /// Return Core's execution state after outcome audit handling completes.
+    #[must_use]
+    pub fn settled_execution_state(&self) -> Option<ExecutionState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .settled_execution_state
+    }
+
+    pub(crate) fn settle_execution_state(&self, state: ExecutionState) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .settled_execution_state = Some(state);
+    }
+
+    /// Return the latest diagnostic for the captured invocation.
+    #[must_use]
+    pub fn diagnostic(&self) -> Option<AuditRecoveryPayload> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .diagnostic
+            .clone()
+    }
+
+    pub(crate) fn claim(&self) -> bool {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !std::mem::replace(&mut state.claimed, true)
+    }
+
+    pub(crate) fn record(&self, diagnostic: &AuditRecoveryPayload) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .diagnostic = Some(diagnostic.clone());
+    }
+}
+
 #[async_trait]
 pub trait AuditSink: Send + Sync + std::fmt::Debug {
+    /// Whether this sink acknowledges without retaining audit records.
+    fn discards_records(&self) -> bool {
+        false
+    }
+
     async fn record(&self, entry: AuditRecord) -> Result<AuditAck, ModuleError>;
 }
 
@@ -311,6 +370,10 @@ pub struct NoopAuditSink;
 
 #[async_trait]
 impl AuditSink for NoopAuditSink {
+    fn discards_records(&self) -> bool {
+        true
+    }
+
     async fn record(&self, entry: AuditRecord) -> Result<AuditAck, ModuleError> {
         Ok(AuditAck::ok(entry.audit_id))
     }

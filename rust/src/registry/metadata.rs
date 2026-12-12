@@ -1,57 +1,9 @@
-// APCore Protocol — Metadata and ID map loading for the registry system
-// Spec reference: §4.13 metadata merge, companion YAML loading
+// APCore Protocol — In-memory metadata merge for the registry system
+// Spec reference: §4.13 metadata merge
 
 use std::collections::HashMap;
-#[cfg(feature = "discovery")]
-use std::path::Path;
 
-#[cfg(feature = "discovery")]
-use crate::errors::{ErrorCode, ModuleError};
 use crate::registry::types::DepInfo;
-
-/// Load a `*_meta.yaml` companion metadata file.
-///
-/// Returns an empty map if the file does not exist (metadata is optional).
-///
-/// Aligned with `apcore-python.load_metadata` and
-/// `apcore-typescript.loadMetadata`.
-#[cfg(feature = "discovery")]
-pub fn load_metadata(meta_path: &Path) -> Result<HashMap<String, serde_json::Value>, ModuleError> {
-    match meta_path.symlink_metadata() {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
-        _ => {}
-    }
-
-    let content = std::fs::read_to_string(meta_path).map_err(|e| {
-        ModuleError::new(
-            ErrorCode::ConfigInvalid,
-            format!("Cannot read metadata file {}: {}", meta_path.display(), e),
-        )
-    })?;
-
-    let parsed: serde_json::Value = serde_yaml_ng::from_str(&content).map_err(|e| {
-        ModuleError::new(
-            ErrorCode::ConfigInvalid,
-            format!(
-                "Invalid YAML in metadata file {}: {}",
-                meta_path.display(),
-                e
-            ),
-        )
-    })?;
-
-    match parsed {
-        serde_json::Value::Null => Ok(HashMap::new()),
-        serde_json::Value::Object(map) => Ok(map.into_iter().collect()),
-        _ => Err(ModuleError::new(
-            ErrorCode::ConfigInvalid,
-            format!(
-                "Metadata file must be a YAML mapping: {}",
-                meta_path.display()
-            ),
-        )),
-    }
-}
 
 /// Convert raw dependency dicts from YAML to typed `DepInfo` objects.
 ///
@@ -223,81 +175,7 @@ pub(crate) fn merge_annotation_fields(
     }
 }
 
-/// Load an ID Map YAML file for canonical ID overrides.
-///
-/// The file must contain a top-level `mappings` list. Each entry has `file`
-/// (the module file's path relative to the extension root) and `id`
-/// (PROTOCOL_SPEC §2.2, D-138).
-///
-/// Aligned with `apcore-python.load_id_map` and
-/// `apcore-typescript.loadIdMap`.
-#[cfg(feature = "discovery")]
-pub fn load_id_map(
-    id_map_path: &Path,
-) -> Result<HashMap<String, HashMap<String, serde_json::Value>>, ModuleError> {
-    if !id_map_path.exists() {
-        return Err(ModuleError::new(
-            ErrorCode::ConfigNotFound,
-            format!("ID map file not found: {}", id_map_path.display()),
-        ));
-    }
-
-    let content = std::fs::read_to_string(id_map_path).map_err(|e| {
-        ModuleError::new(
-            ErrorCode::ConfigInvalid,
-            format!("Cannot read ID map file {}: {}", id_map_path.display(), e),
-        )
-    })?;
-
-    let parsed: serde_json::Value = serde_yaml_ng::from_str(&content).map_err(|e| {
-        ModuleError::new(
-            ErrorCode::ConfigInvalid,
-            format!(
-                "Invalid YAML in ID map file {}: {}",
-                id_map_path.display(),
-                e
-            ),
-        )
-    })?;
-
-    let mappings = parsed
-        .get("mappings")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| {
-            ModuleError::new(
-                ErrorCode::ConfigInvalid,
-                "ID map must contain a 'mappings' list",
-            )
-        })?;
-
-    let mut result: HashMap<String, HashMap<String, serde_json::Value>> = HashMap::new();
-    for entry in mappings {
-        let file_path = match entry.get("file").and_then(|v| v.as_str()) {
-            Some(f) if !f.is_empty() => f.to_string(),
-            _ => {
-                tracing::warn!("ID map entry missing 'file' field, skipping");
-                continue;
-            }
-        };
-
-        let mut info = HashMap::new();
-        info.insert(
-            "id".to_string(),
-            entry
-                .get("id")
-                .cloned()
-                .unwrap_or_else(|| serde_json::Value::String(file_path.clone())),
-        );
-        // Keyed by the path relative to the extension root, spelled with `/`
-        // and without a leading `./`, the form the discoverer matches against.
-        let key = file_path.trim_start_matches("./").replace('\\', "/");
-        result.insert(key, info);
-    }
-
-    Ok(result)
-}
-
-#[cfg(all(test, feature = "discovery"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

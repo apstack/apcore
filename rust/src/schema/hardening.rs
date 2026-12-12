@@ -167,7 +167,7 @@ impl WalkCache {
 /// Known limitations, all deliberate:
 /// - `$ref` is **not** dereferenced. Doing so needs the full document plus
 ///   cycle detection (a recursive schema such as a tree node would otherwise
-///   loop forever); resolve the schema with [`crate::schema::RefResolver`]
+///   loop forever); resolve the schema with [`crate::schema::InMemoryRefResolver`]
 ///   first if annotations behind a `$ref` matter. Missing a warning is
 ///   harmless — format enforcement is SHOULD-level.
 /// - Tuple-form `items` (`"items": [ … ]`, draft-07 and earlier) is not walked;

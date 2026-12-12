@@ -6,23 +6,14 @@ import pytest
 
 from apcore.errors import (
     ACLDeniedError,
-    ACLRuleError,
     ApprovalDeniedError,
     ApprovalError,
     ApprovalPendingError,
     ApprovalTimeoutError,
-    BindingCallableNotFoundError,
-    BindingFileInvalidError,
-    BindingInvalidTargetError,
-    BindingModuleNotFoundError,
-    BindingNotCallableError,
-    BindingSchemaMissingError,
     CallDepthExceededError,
     CallFrequencyExceededError,
     CircularCallError,
     CircularDependencyError,
-    ConfigError,
-    ConfigNotFoundError,
     FuncMissingReturnTypeError,
     FuncMissingTypeHintError,
     InternalError,
@@ -149,9 +140,6 @@ class TestDefaultRetryable:
     @pytest.mark.parametrize(
         ("cls", "kwargs"),
         [
-            (ConfigNotFoundError, {"config_path": "/etc/app.yaml"}),
-            (ConfigError, {"message": "bad"}),
-            (ACLRuleError, {"message": "bad rule"}),
             (ACLDeniedError, {"caller_id": "a", "target_id": "b"}),
             (ApprovalDeniedError, {"result": None, "module_id": "m"}),
             (ApprovalPendingError, {"result": None, "module_id": "m"}),
@@ -167,12 +155,6 @@ class TestDefaultRetryable:
             (InvalidInputError, {}),
             (FuncMissingTypeHintError, {"function_name": "f", "parameter_name": "p"}),
             (FuncMissingReturnTypeError, {"function_name": "f"}),
-            (BindingInvalidTargetError, {"target": "t"}),
-            (BindingModuleNotFoundError, {"module_path": "m"}),
-            (BindingCallableNotFoundError, {"callable_name": "c", "module_path": "m"}),
-            (BindingNotCallableError, {"target": "t"}),
-            (BindingSchemaMissingError, {"target": "t"}),
-            (BindingFileInvalidError, {"file_path": "/f", "reason": "bad"}),
             (CircularDependencyError, {"cycle_path": ["a", "b", "a"]}),
             (ModuleLoadError, {"module_id": "m", "reason": "fail"}),
         ],
@@ -186,7 +168,7 @@ class TestSubclassKwargsOverride:
     """Tests that subclasses can override AI fields via kwargs."""
 
     def test_override_retryable_on_non_retryable_subclass(self) -> None:
-        err = ConfigNotFoundError(config_path="/app.yaml", retryable=True)
+        err = ModuleNotFoundError(module_id="missing", retryable=True)
         assert err.retryable is True
 
     def test_override_retryable_to_false_on_retryable_subclass(self) -> None:
@@ -229,11 +211,6 @@ class TestBackwardCompatibility:
         assert err.details == {"k": "v"}
         assert err.trace_id == "trace-1"
         assert err.retryable is None
-
-    def test_config_not_found_error(self) -> None:
-        err = ConfigNotFoundError("/path")
-        assert err.code == "CONFIG_NOT_FOUND"
-        assert err.retryable is False
 
     def test_module_timeout_with_cause(self) -> None:
         cause = RuntimeError("network")
@@ -323,67 +300,3 @@ class TestAiGuidanceDefaults:
         custom_guidance = "custom AI guidance message"
         err = cls(**kwargs, ai_guidance=custom_guidance)
         assert err.ai_guidance == custom_guidance
-
-
-class TestCircuitBreakerOpenError:
-    """Cross-language alignment (sync A-001): canonical name CircuitBreakerOpenError, code CIRCUIT_BREAKER_OPEN."""
-
-    def test_circuit_breaker_open_error_canonical_name_and_code(self) -> None:
-        from apcore.errors import CircuitBreakerOpenError, CircuitOpenError, ErrorCodes
-
-        # Canonical class exists and exposes the new code constant
-        assert hasattr(ErrorCodes, "CIRCUIT_BREAKER_OPEN")
-        assert ErrorCodes.CIRCUIT_BREAKER_OPEN == "CIRCUIT_BREAKER_OPEN"
-
-        err = CircuitBreakerOpenError(module_id="my.module")
-        assert err.code == "CIRCUIT_BREAKER_OPEN"
-        assert err.retryable is True
-        assert err.module_id == "my.module"
-
-        # Backwards-compatible alias: existing user code that catches
-        # CircuitOpenError must still work — it is a subclass of the new
-        # canonical class so isinstance checks pass both ways.
-        legacy = CircuitOpenError(module_id="legacy.module")
-        assert isinstance(legacy, CircuitBreakerOpenError)
-        assert isinstance(CircuitBreakerOpenError(module_id="x"), CircuitBreakerOpenError)
-
-    def test_circuit_breaker_open_error_exported_from_apcore(self) -> None:
-        import apcore
-
-        assert hasattr(apcore, "CircuitBreakerOpenError")
-        assert apcore.CircuitBreakerOpenError is not None
-        # Legacy alias still exported
-        assert hasattr(apcore, "CircuitOpenError")
-        assert issubclass(apcore.CircuitOpenError, apcore.CircuitBreakerOpenError)
-
-
-class TestBindingSchemaErrorCodesRegistered:
-    """The binding auto-schema error codes must be ErrorCodes constants and
-    therefore present in the framework-codes collision set (TS/Rust parity)."""
-
-    def test_codes_exist_and_match_subclass_emitted_codes(self) -> None:
-        from apcore.errors import (
-            BindingSchemaInferenceFailedError,
-            BindingSchemaModeConflictError,
-            BindingStrictSchemaIncompatibleError,
-            ErrorCodes,
-        )
-
-        inference = BindingSchemaInferenceFailedError(target="mod.fn")
-        assert ErrorCodes.BINDING_SCHEMA_INFERENCE_FAILED == "BINDING_SCHEMA_INFERENCE_FAILED"
-        assert ErrorCodes.BINDING_SCHEMA_INFERENCE_FAILED == inference.code
-
-        mode_conflict = BindingSchemaModeConflictError(module_id="m", modes_listed=["a", "b"])
-        assert ErrorCodes.BINDING_SCHEMA_MODE_CONFLICT == "BINDING_SCHEMA_MODE_CONFLICT"
-        assert ErrorCodes.BINDING_SCHEMA_MODE_CONFLICT == mode_conflict.code
-
-        strict = BindingStrictSchemaIncompatibleError(module_id="m", features_listed=["x"])
-        assert ErrorCodes.BINDING_STRICT_SCHEMA_INCOMPATIBLE == "BINDING_STRICT_SCHEMA_INCOMPATIBLE"
-        assert ErrorCodes.BINDING_STRICT_SCHEMA_INCOMPATIBLE == strict.code
-
-    def test_codes_in_framework_collision_set(self) -> None:
-        from apcore.errors import _FRAMEWORK_CODES
-
-        assert "BINDING_SCHEMA_INFERENCE_FAILED" in _FRAMEWORK_CODES
-        assert "BINDING_SCHEMA_MODE_CONFLICT" in _FRAMEWORK_CODES
-        assert "BINDING_STRICT_SCHEMA_INCOMPATIBLE" in _FRAMEWORK_CODES

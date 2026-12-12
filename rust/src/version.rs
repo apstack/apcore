@@ -5,10 +5,6 @@ use std::cmp::Ordering;
 
 use crate::errors::{ErrorCode, ModuleError, VersionIncompatibleError};
 
-#[cfg(feature = "config")]
-const CURRENT_DOCUMENT_VERSION: &str = "2.1.0";
-#[cfg(feature = "config")]
-const LEGACY_DOCUMENT_VERSION: &str = "1.66.0";
 const DEPRECATION_THRESHOLD: u64 = 2;
 
 /// A parsed semver version with optional prerelease suffix.
@@ -175,30 +171,6 @@ pub fn negotiate_version(declared_version: &str, sdk_version: &str) -> Result<St
     // Same minor -> return max(declared, sdk)
     let effective = std::cmp::max(&declared, &sdk);
     Ok(effective.to_string_repr())
-}
-
-/// Check file compatibility while preserving the declared version on the document.
-#[cfg(feature = "config")]
-pub(crate) fn negotiate_document_version(declared: &str) -> Result<(), ModuleError> {
-    let declared = declared.trim();
-    // Early configuration examples used a short major.minor version.
-    let mut components = declared.split('.');
-    let short = components.next().and_then(parse_component).is_some()
-        && components.next().and_then(parse_component).is_some()
-        && components.next().is_none();
-    let normalized;
-    let declared = if short {
-        normalized = format!("{declared}.0");
-        normalized.as_str()
-    } else {
-        declared
-    };
-    let supported = if declared.starts_with("1.") {
-        LEGACY_DOCUMENT_VERSION
-    } else {
-        CURRENT_DOCUMENT_VERSION
-    };
-    negotiate_version(declared, supported).map(|_| ())
 }
 
 #[cfg(test)]

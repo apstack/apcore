@@ -6,7 +6,7 @@
   ``"ephemeral"``, leaving a one-character carveout that contradicted
   the canonical classifier.)
 
-- A-D-REG-003 / Issue #65 — Discover-path registration uses the same
+- A-D-REG-003 / Issue #65 — Public registration uses the same
   deferred-publish protocol as ``register()``: modules MUST NOT appear
   in the visible store until ``on_load`` completes successfully.
 
@@ -15,7 +15,7 @@
   emit ``apcore.registry.module_load_failed`` and leave the registry
   exactly as before the registration attempt.
 
-- A-D-REG-005 — Discover-path ``on_load`` failures emit
+- A-D-REG-005 — Public ``on_load`` failures emit
   ``apcore.registry.module_load_failed``, matching the public path so
   subscribers have a single hook for partial-init detection.
 """
@@ -77,31 +77,15 @@ class TestRegisterInternalRejectsBareEphemeralId:
 
 
 # ---------------------------------------------------------------------------
-# A-D-REG-003 — Discover-path uses deferred-publish (no early visibility)
+# A-D-REG-003 — Public uses deferred-publish (no early visibility)
 # ---------------------------------------------------------------------------
 
 
-class TestDiscoverPathDeferredPublish:
+class TestRegisterDeferredPublish:
     def test_module_invisible_during_on_load(self) -> None:
         reg = Registry()
-        module = _ProbeOnLoadModule(reg, "system.probe")
-        # Drive _register_in_order directly via the same plumbing discover()
-        # would use — the only thing being tested here is the deferred-publish
-        # ordering, not the upstream stages of the 8-step pipeline.
-        reg._register_in_order(
-            load_order=["system.probe"],
-            valid_classes={
-                "system.probe": type(
-                    "_ProbeFactory",
-                    (),
-                    {
-                        "__init__": lambda self_, m=module: setattr(self_, "_proxy", m) or None,
-                        "__getattr__": lambda self_, n: getattr(self_._proxy, n),
-                    },
-                )
-            },
-            raw_metadata={},
-        )
+        module = _ProbeOnLoadModule(reg, "probe.visibility")
+        reg.register("probe.visibility", module)
         # Probe-style assertion: the on_load callback's snapshot of
         # ``registry.get(...)`` must have been ``None`` — i.e. the
         # module was NOT yet published when the callback ran.
@@ -111,18 +95,13 @@ class TestDiscoverPathDeferredPublish:
 
     def test_on_load_failure_does_not_publish(self) -> None:
         reg = Registry()
-        cls = type("_FailingFactory", (_FailingOnLoadModule,), {})
-        count = reg._register_in_order(
-            load_order=["system.fail"],
-            valid_classes={"system.fail": cls},
-            raw_metadata={},
-        )
-        assert count == 0
+        with pytest.raises(RuntimeError, match="intentional on_load failure"):
+            reg.register("probe.fail", _FailingOnLoadModule())
         # Module must NOT be visible after on_load failure.
-        assert reg.get("system.fail") is None
-        assert "system.fail" not in reg.list()
+        assert reg.get("probe.fail") is None
+        assert "probe.fail" not in reg.list()
         # And the in-flight slot must be released.
-        assert "system.fail" not in reg._in_flight
+        assert "probe.fail" not in reg._in_flight
 
 
 # ---------------------------------------------------------------------------
@@ -143,38 +122,34 @@ class TestRegisterInternalDeferredPublish:
         reg = Registry()
         before_ids = set(reg.list())
         with pytest.raises(RuntimeError, match="intentional on_load failure"):
-            reg.register_internal("system.fail", _FailingOnLoadModule())
+            reg.register_internal("probe.fail", _FailingOnLoadModule())
         # Registry must be exactly as before — no partial state leak.
-        assert reg.get("system.fail") is None
+        assert reg.get("probe.fail") is None
         assert set(reg.list()) == before_ids
-        assert "system.fail" not in reg._in_flight
+        assert "probe.fail" not in reg._in_flight
 
 
 # ---------------------------------------------------------------------------
-# A-D-REG-005 — Discover-path emits module_load_failed on on_load failure
+# A-D-REG-005 — Public emits module_load_failed on on_load failure
 # ---------------------------------------------------------------------------
 
 
-class TestDiscoverPathEmitsModuleLoadFailed:
-    def test_discover_path_emits_module_load_failed(self) -> None:
+class TestRegisterEmitsModuleLoadFailed:
+    def test_register_emits_module_load_failed(self) -> None:
         reg = Registry()
         emitter = MagicMock()
-        reg.set_event_emitter(emitter)
+        reg.add_observer(emitter)
 
-        cls = type("_FailingFactory", (_FailingOnLoadModule,), {})
-        reg._register_in_order(
-            load_order=["system.fail"],
-            valid_classes={"system.fail": cls},
-            raw_metadata={},
-        )
+        with pytest.raises(RuntimeError, match="intentional on_load failure"):
+            reg.register("probe.fail", _FailingOnLoadModule())
 
         # The emitter MUST have received an apcore.registry.module_load_failed
-        # event for the failing module — the discover path is no longer
+        # event for the failing module — the registration is no longer
         # silent about on_load failures.
-        emitted_types = [call.args[0].event_type for call in emitter.emit.call_args_list]
+        emitted_types = [call.args[0].event_type for call in emitter.call_args_list]
         assert (
-            "apcore.registry.module_load_failed" in emitted_types
-        ), f"Expected module_load_failed event from discover path, got: {emitted_types}"
+            "registry.module_load_failed" in emitted_types
+        ), f"Expected module_load_failed event from registration, got: {emitted_types}"
 
     def test_register_internal_emits_module_load_failed(self) -> None:
         # Sanity: register_internal's load-failed event was already covered
@@ -182,10 +157,10 @@ class TestDiscoverPathEmitsModuleLoadFailed:
         # holds for register_internal too after A-D-REG-004.
         reg = Registry()
         emitter = MagicMock()
-        reg.set_event_emitter(emitter)
+        reg.add_observer(emitter)
 
         with pytest.raises(RuntimeError):
-            reg.register_internal("system.fail", _FailingOnLoadModule())
+            reg.register_internal("probe.fail", _FailingOnLoadModule())
 
-        emitted_types = [call.args[0].event_type for call in emitter.emit.call_args_list]
-        assert "apcore.registry.module_load_failed" in emitted_types
+        emitted_types = [call.args[0].event_type for call in emitter.call_args_list]
+        assert "registry.module_load_failed" in emitted_types

@@ -521,7 +521,7 @@ concurrent mutation.
 
 When the loaded configuration carries a `pipeline:` section and no explicit strategy was given,
 the executor builds its strategy from it (§5.16 requirement 6). The section is
-`schemas/apcore-config.schema.json` `$defs/PipelineConfig`, with three keys, applied in this
+`https://github.com/apstack/apcore-kit/blob/main/schemas/apcore-config.schema.json` `$defs/PipelineConfig`, with three keys, applied in this
 order:
 
 ```yaml
@@ -563,7 +563,8 @@ A `type` names a factory registered in code before the executor is built. `handl
 
 === "Python"
     ```python
-    from apcore import APCore, BaseStep, Config, PipelineContext, StepResult, register_step_type
+    from apcore import BaseStep, PipelineContext, StepResult
+    from apcore_kit.config import Config, PipelineCompileOptions, compile_pipeline_config, register_step_type
 
 
     class RateLimitStep(BaseStep):
@@ -575,12 +576,14 @@ A `type` names a factory registered in code before the executor is built. `handl
             return StepResult(action="continue")
 
 
-    # Register before the Executor is built: the pipeline section is applied then.
-    register_step_type("rate_limit", RateLimitStep)  # a BaseStep class, or a callable(config) -> step
+    register_step_type("rate_limit", lambda settings: RateLimitStep(**settings))
 
-    client = APCore(config=Config.load("apcore.yaml"))
-    print(client.executor.describe_pipeline())
-    # 11-step pipeline: context_creation → call_chain_guard → module_lookup → acl_check → rate_limit → ...
+    config = Config.load("apcore.yaml")
+    # Inspect a compatibility strategy. Governed App startup protects the fixed pipeline.
+    compiled = compile_pipeline_config(
+        config.get("pipeline"), PipelineCompileOptions(governed=False), project_config=config,
+    )
+    print([step.name for step in compiled.strategy.steps])
     ```
 
 === "TypeScript"
@@ -655,7 +658,8 @@ A `type` names a factory registered in code before the executor is built. `handl
             }),
         )?;
 
-        let client = APCore::with_config(Config::load(Path::new("apcore.yaml"))?);
+        let config = Config::load(Path::new("apcore.yaml"))?;
+        let client = APCore::with_executor(apcore::Executor::new(apcore::Registry::new(), config));
         println!("{}", client.executor().describe_pipeline());
         // 11-step pipeline: context_creation → call_chain_guard → module_lookup → acl_check → rate_limit → ...
         Ok(())

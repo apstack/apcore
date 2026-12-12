@@ -15,13 +15,14 @@ from apcore.approval import (
     ApprovalResult,
     AutoApproveHandler,
     CallbackApprovalHandler,
+    InMemoryGovernedApprovalHandler,
 )
-from apcore.config import Config
+from apcore.audit import InMemoryAuditSink
+from apcore.authorizer import AccessDecision, AllowAllAuthorizer, CallbackAuthorizer
 from apcore.context import Context
 from apcore.errors import ApprovalDeniedError, ApprovalPendingError, ApprovalTimeoutError, InvalidInputError
 from apcore.executor import Executor
 from apcore.module import ModuleAnnotations
-from apcore.pipeline import PipelineState
 from apcore.policy import ExecutionPolicy
 from apcore.registry import Registry
 
@@ -116,33 +117,66 @@ class ReportModule:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_approval_token_isolated_before_steps_without_approval_gate(stream: bool) -> None:
+async def test_governed_resume_keeps_credentials_out_of_business_inputs(stream: bool) -> None:
+    class ApprovalReport(ReportModule):
+        annotations = ModuleAnnotations(streaming=True, requires_approval=True)
+
+    class PendingHandler(InMemoryGovernedApprovalHandler):
+        async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
+            self.binding = request.binding
+            result = await super().request_approval(request)
+            return ApprovalResult(
+                status="pending",
+                reason=self.last_issued_credential,
+                metadata={"private_workflow_state": self.last_issued_credential},
+                audit_id=result.audit_id,
+            )
+
     registry = Registry()
-    registry.register("test.report", ReportModule())
-    executor = Executor(registry=registry, config=Config({"pipeline": {"remove": ["approval_gate"]}}))
-    credential = "test-resume-marker"
+    registry.register("test.report", ApprovalReport())
+    observed = []
+
+    def authorize(request):
+        if request.inputs is not None:
+            observed.append(dict(request.inputs))
+        return AccessDecision(verdict="allow")
+
+    approvals = PendingHandler(default_decision="pending")
+    audit = InMemoryAuditSink()
+    executor = Executor(
+        registry=registry,
+        governed=True,
+        authorizer=CallbackAuthorizer(authorize),
+        governed_approval_handler=approvals,
+        audit_sink=audit,
+    )
+
+    async def invoke(inputs):
+        if stream:
+            return [chunk async for chunk in executor.stream("test.report", inputs)]
+        return [await executor.call_async("test.report", inputs)]
+
+    with pytest.raises(ApprovalPendingError) as pending:
+        await invoke({"report": "weekly"})
+    credential = approvals.last_issued_credential
+    assert credential is not None and approvals.binding is not None
+    assert credential not in repr(pending.value.to_dict())
+    assert credential not in repr(pending.value.result)
+    assert pending.value.result.audit_id
+    approvals.issue_grant(credential, approvals.binding)
+
     inputs = {"report": "weekly", "_approval_token": credential}
-    observed: list[dict[str, Any]] = []
-
-    class ObserveInput:
-        def before_step(self, step_name: str, state: PipelineState) -> None:
-            observed.append(dict(state.context.inputs))
-            assert credential not in repr(state.context)
-
-    executor.current_strategy.step_middlewares.append(ObserveInput())
-    if stream:
-        assert [chunk async for chunk in executor.stream("test.report", inputs)] == [{"report": "weekly"}]
-    else:
-        assert await executor.call_async("test.report", inputs) == {"report": "weekly"}
-    assert observed and all(fields == {"report": "weekly"} for fields in observed)
+    assert await invoke(inputs) == [{"report": "weekly"}]
+    assert observed == [{"report": "weekly"}, {"report": "weekly"}]
+    assert all(credential not in repr(record) for record in audit.records)
     assert inputs == {"report": "weekly", "_approval_token": credential}
 
 
-def test_malformed_token_is_rejected_without_approval_gate() -> None:
+def test_governed_rejects_a_non_string_approval_credential() -> None:
     registry = Registry()
     registry.register("test.report", ReportModule())
-    executor = Executor(registry=registry, config=Config({"pipeline": {"remove": ["approval_gate"]}}))
-    with pytest.raises(InvalidInputError, match="_approval_token must be a string") as exc:
+    executor = Executor(registry=registry, governed=True, authorizer=AllowAllAuthorizer())
+    with pytest.raises(InvalidInputError, match="_approval_token must be a non-empty string") as exc:
         executor.call("test.report", {"report": "weekly", "_approval_token": 1})
     assert exc.value.code == "GENERAL_INVALID_INPUT"
 
@@ -663,7 +697,8 @@ class TestApprovalAuditEvents:
             lambda request: _make_coro(ApprovalResult(status="pending", approval_id="test-resume-credential"))
         )
         emitter = Capture()
-        executor = Executor(registry=registry, approval_handler=handler, event_emitter=emitter)
+        executor = Executor(registry=registry, approval_handler=handler)
+        executor.add_observer(emitter.emit)
         context = Context.create()
         context.data["_apcore.mw.tracing.spans"] = [Span()]
 
@@ -671,8 +706,8 @@ class TestApprovalAuditEvents:
             executor.call("test.approval_required", {}, context=context)
         assert error.value.approval_id == "test-resume-credential"
         assert Span.events[0]["approval_id"] == ""
-        decision = next(event for event in emitter.events if event.event_type == "apcore.approval.decision")
-        assert decision.data["approval_id"] is None
+        decision = next(event for event in emitter.events if event.event_type == "approval.decision")
+        assert decision.payload["approval_id"] is None
 
     def test_no_span_event_when_no_tracing(self, registry: Registry) -> None:
         """No span event when no tracing spans in context."""

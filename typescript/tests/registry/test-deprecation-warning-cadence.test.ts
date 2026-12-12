@@ -170,7 +170,7 @@ describe('D-89: the deprecation warning fires once per (moduleId, version)', () 
   });
 
   it('a re-registration carrying the SAME notice stays silent', async () => {
-    // D-89 / spec v1.59.0. `watch()` re-runs discovery as an unregister +
+    // D-89 / spec v1.59.0. A host can reload a module with an explicit unregister +
     // re-register, so clearing the dedupe on unregister re-warns for every
     // deprecated module on every hot reload — the traffic-proportional spam
     // D-89 exists to prevent, through the door its wording did not close.

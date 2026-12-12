@@ -4,26 +4,25 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from apcore import (
-    ACL,
-    ACLRule,
     ApprovalPendingError,
-    ApprovalRequest,
-    ApprovalResult,
     Context,
     Executor,
     Identity,
+    InMemoryAuditSink,
+    InMemoryGovernedApprovalHandler,
     InputRequiredError,
     InputResume,
     ModuleError,
     PolicyEvaluationRequest,
-    PolicyVerdict,
     Registry,
     prepare_input_resume,
 )
+from apcore.authorizer import AccessDecision, AuthorizationRequest, CallbackAuthorizer
 
 _REQUEST_ID = "a" * 32
 _MODULE = "delivery.confirm"
@@ -149,73 +148,79 @@ class _Work:
         return {"route": inputs["answer"]}
 
 
-class _Review:
-    supports_final_scope = True
-
-    def __init__(self) -> None:
-        self.pending: tuple[str | None, str | None] | None = None
-
-    async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
-        self.pending = request.module_version, request.canonical_args_digest
-        return ApprovalResult("pending", approval_id="private-test-token")
-
-    async def check_approval(self, approval_id: str) -> ApprovalResult:
-        pytest.fail("Checking status must not authorize the effect")
-
-    async def check_approval_for_call(self, approval_id: str, request: ApprovalRequest) -> ApprovalResult:
-        if approval_id != "private-test-token" or self.pending != (
-            request.module_version,
-            request.canonical_args_digest,
-        ):
-            return ApprovalResult("rejected")
-        self.pending = None
-        return ApprovalResult("approved")
-
-
-async def test_resume_uses_current_pipeline_validation_acl_policy_and_scoped_approval() -> None:
+async def test_governed_resume_rechecks_current_authority_and_approval(monkeypatch: pytest.MonkeyPatch) -> None:
     now = 100
     prepared = prepare_input_resume(_record(), "north", _OWNER, None, now)
 
-    class Guard:
-        async def evaluate(self, request: PolicyEvaluationRequest) -> PolicyVerdict:
-            return PolicyVerdict("require_approval" if prepared.matches(request, now) else "deny")
+    def authorize(request: AuthorizationRequest) -> AccessDecision:
+        actor = request.context.identity
+        if request.phase == "pre_execute":
+            has_access = request.caller_id is None and actor is not None and "dispatcher" in actor.roles
+            return AccessDecision("allow_conditional" if has_access else "deny")
+
+        assert request.inputs is not None
+        guarded_call = PolicyEvaluationRequest(
+            request.module_id, request.module_version, request.caller_id, actor, request.inputs, ()
+        )
+        return AccessDecision("require_approval" if prepared.matches(guarded_call, now) else "deny")
 
     registry = Registry()
     original, latest = _Work(), _Work()
     await registry.register_async(_MODULE, original, version="1.0.0")
     await registry.register_async(_MODULE, latest, version="2.0.0")
-    acl = ACL([ACLRule(["@external"], [_MODULE], "allow", conditions={"roles": ["dispatcher"]})], default_effect="deny")
-    with Executor(registry, acl=acl, policy_evaluator=Guard(), approval_handler=_Review()) as executor:
+    handler = InMemoryGovernedApprovalHandler(default_decision="pending")
+    request_approval = AsyncMock(wraps=handler.request_approval)
+    monkeypatch.setattr(handler, "request_approval", request_approval)
+    with Executor(
+        registry,
+        governed=True,
+        authorizer=CallbackAuthorizer(authorize),
+        audit_sink=InMemoryAuditSink(),
+        governed_approval_handler=handler,
+    ) as executor:
         revoked = replace(_OWNER, roles=())
         for arguments, actor, version, error in (
             (prepared.arguments, revoked, "1.0.0", "ACL_DENIED"),
             (dict(prepared.arguments, answer=True), _OWNER, "1.0.0", "SCHEMA_VALIDATION_ERROR"),
-            (dict(prepared.arguments, answer="south"), _OWNER, "1.0.0", "POLICY_DENIED"),
-            (prepared.arguments, _OWNER, "2.0.0", "POLICY_DENIED"),
+            (dict(prepared.arguments, answer="south"), _OWNER, "1.0.0", "ACL_DENIED"),
+            (prepared.arguments, _OWNER, "2.0.0", "ACL_DENIED"),
         ):
             with pytest.raises(ModuleError) as denied:
                 await executor.call_async(_MODULE, arguments, Context.create(actor), version_hint=version)
             assert denied.value.code == error
+        request_approval.assert_not_called()
 
         with pytest.raises(ApprovalPendingError) as waiting:
             await executor.call_async(_MODULE, prepared.arguments, Context.create(_OWNER), version_hint="1.0.0")
+        assert waiting.value.approval_id is None
         assert original.effects == latest.effects == 0
-        with pytest.raises(ModuleError) as wrong_token:
-            await executor.call_async(
-                _MODULE,
-                dict(prepared.arguments, _approval_token="unrelated"),
-                Context.create(_OWNER),
-                version_hint="1.0.0",
-            )
-        assert wrong_token.value.code == "APPROVAL_DENIED"
-        retry = dict(prepared.arguments, _approval_token=waiting.value.approval_id)
+        credential = handler.last_issued_credential
+        request = request_approval.await_args.args[0]
+        assert credential is not None and request.binding is not None
+        handler.issue_grant(credential, request.binding, correlation_id=waiting.value.result.audit_id)
+
+        retry = dict(prepared.arguments, _approval_token=credential)
+        for inputs, actor, error in (
+            (dict(prepared.arguments, _approval_token=_REQUEST_ID), _OWNER, "APPROVAL_DENIED"),
+            (retry, revoked, "ACL_DENIED"),
+            (dict(retry, answer="south"), _OWNER, "ACL_DENIED"),
+        ):
+            with pytest.raises(ModuleError) as denied:
+                await executor.call_async(_MODULE, inputs, Context.create(actor), version_hint="1.0.0")
+            assert denied.value.code == error
+        assert original.effects == latest.effects == 0
+        assert not handler.is_consumed(credential)
         assert "_approval_token" not in prepared.arguments
         assert await executor.call_async(_MODULE, retry, Context.create(_OWNER), version_hint="1.0.0") == {
             "route": "north"
         }
 
+        with pytest.raises(ModuleError) as replayed:
+            await executor.call_async(_MODULE, retry, Context.create(_OWNER), version_hint="1.0.0")
+        assert replayed.value.code == "APPROVAL_DENIED"
         now = 200
         with pytest.raises(ModuleError) as expired:
             await executor.call_async(_MODULE, prepared.arguments, Context.create(_OWNER), version_hint="1.0.0")
-        assert expired.value.code == "POLICY_DENIED"
+        assert expired.value.code == "ACL_DENIED"
+        request_approval.assert_awaited_once()
     assert original.effects == 1 and latest.effects == 0

@@ -1,7 +1,7 @@
 import { ModuleNotFoundError } from './errors.js';
 import type { PipelineContext } from './pipeline.js';
 
-/** @internal The declaration and registration generation owned by a typed handle. */
+/** The declaration and registration generation owned by a typed handle. */
 export interface BoundDeclaration {
   readonly module: object;
   readonly isCurrent: () => boolean;

@@ -10,7 +10,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Executor } from '../src/executor.js';
 import { Registry } from '../src/registry/registry.js';
-import { Config } from '../src/config.js';
+import { TestConfig as Config } from './fixtures/settings-input.js';
 import { Context } from '../src/context.js';
 import { ModuleTimeoutError, InvalidInputError } from '../src/errors.js';
 import { DEFAULT_ANNOTATIONS } from '../src/module.js';
@@ -34,8 +34,8 @@ describe('BuiltinExecute per-module timeout (D-11)', () => {
       },
     });
 
-    const config = new Config({ executor: { default_timeout: 5000 } });
-    const exec = new Executor({ registry: reg, config });
+    const settings = { defaultTimeoutMs: 5000 };
+    const exec = new Executor({ registry: reg, settings });
     await expect(exec.call('slow.mod', {})).rejects.toBeInstanceOf(ModuleTimeoutError);
   });
 
@@ -53,8 +53,8 @@ describe('BuiltinExecute per-module timeout (D-11)', () => {
       },
     });
 
-    const config = new Config({ executor: { default_timeout: 5000 } });
-    const exec = new Executor({ registry: reg, config });
+    const settings = { defaultTimeoutMs: 5000 };
+    const exec = new Executor({ registry: reg, settings });
     await expect(exec.call('slow.ann', {})).rejects.toBeInstanceOf(ModuleTimeoutError);
   });
 
@@ -71,8 +71,8 @@ describe('BuiltinExecute per-module timeout (D-11)', () => {
       },
     });
 
-    const config = new Config({ executor: { default_timeout: 5000 } });
-    const exec = new Executor({ registry: reg, config });
+    const settings = { defaultTimeoutMs: 5000 };
+    const exec = new Executor({ registry: reg, settings });
     const result = await exec.call('fast.mod', {});
     expect(result).toEqual({ ok: true });
   });
@@ -92,10 +92,8 @@ describe('BuiltinExecute per-module timeout (D-11)', () => {
     });
 
     // global_timeout 50ms — much tighter than module timeout 10s
-    const config = new Config({
-      executor: { default_timeout: 5000, global_timeout: 50 },
-    });
-    const exec = new Executor({ registry: reg, config });
+    const settings = { defaultTimeoutMs: 5000, globalTimeoutMs: 50 };
+    const exec = new Executor({ registry: reg, settings });
     await expect(exec.call('slow.global', {})).rejects.toBeInstanceOf(ModuleTimeoutError);
   });
 
@@ -137,7 +135,7 @@ describe('BuiltinExecute per-module timeout (D-11)', () => {
     });
     const executor = new Executor({
       registry,
-      config: new Config({ executor: { default_timeout: 5 } }),
+      settings: { defaultTimeoutMs: 5 },
     });
     await expect(executor.call('slow.unlimited', {})).resolves.toEqual({});
     expect(execute).toHaveBeenCalledOnce();
@@ -154,8 +152,8 @@ describe('BuiltinExecute per-module timeout (D-11)', () => {
       execute: async () => ({ ok: true }),
     });
 
-    const config = new Config({ executor: { default_timeout: 5000 } });
-    const exec = new Executor({ registry: reg, config });
+    const settings = { defaultTimeoutMs: 5000 };
+    const exec = new Executor({ registry: reg, settings });
 
     const error = await exec.call('neg.mod', {}).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(InvalidInputError);
@@ -165,7 +163,7 @@ describe('BuiltinExecute per-module timeout (D-11)', () => {
 
 describe('module() resources budget (D-11 / high-level API)', () => {
   it('reads the budget from annotations.extra.resources', async () => {
-    const { APCore } = await import('../src/client.js');
+    const { APCore } = await import('./fixtures/node-host.js');
     const client = new APCore({ config: new Config({ executor: { default_timeout: 5000 } }) });
     client.module({
       id: 'slow.annotated',
@@ -184,7 +182,7 @@ describe('module() resources budget (D-11 / high-level API)', () => {
   });
 
   it('carries resources.timeout through the APCore.module() factory', async () => {
-    const { APCore } = await import('../src/client.js');
+    const { APCore } = await import('./fixtures/node-host.js');
     const config = new Config({ executor: { default_timeout: 5000 } });
     const client = new APCore({ config });
     client.module({
@@ -234,7 +232,7 @@ describe('MODULE_TIMEOUT retry safety', () => {
         return { ok: true };
       },
     });
-    const exec = new Executor({ registry: reg, config: new Config({ executor: { default_timeout: 5000 } }) });
+    const exec = new Executor({ registry: reg, settings: { defaultTimeoutMs: 5000 } });
     const failure: unknown = await exec.call('slow.side_effect', {}).catch((e: unknown) => e);
     expect(failure).toBeInstanceOf(ModuleTimeoutError);
     expect((failure as ModuleTimeoutError).retryable).toBe(false);
@@ -254,7 +252,7 @@ describe('MODULE_TIMEOUT retry safety', () => {
         return { ok: true };
       },
     });
-    const exec = new Executor({ registry: reg, config: new Config({ executor: { default_timeout: 5000 } }) });
+    const exec = new Executor({ registry: reg, settings: { defaultTimeoutMs: 5000 } });
     const failure: unknown = await exec.call('slow.idempotent', {}).catch((e: unknown) => e);
     expect(failure).toBeInstanceOf(ModuleTimeoutError);
     expect((failure as ModuleTimeoutError).retryable).toBe(true);

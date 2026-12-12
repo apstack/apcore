@@ -8,28 +8,66 @@
 use async_trait::async_trait;
 
 use std::collections::HashMap;
+use std::pin::Pin;
+use std::sync::Arc;
 
 use crate::context::Context;
-use crate::errors::ModuleError;
+use crate::errors::{ErrorCode, ModuleError};
 use crate::module::{Module, ModuleAnnotations, ModuleExample};
 
 #[cfg(feature = "macros")]
 type InputNormalizer = fn(&serde_json::Value) -> Result<serde_json::Value, ModuleError>;
 
-/// Boxed async handler type for `FunctionModule`.
-type HandlerFn = Box<
-    dyn for<'a> Fn(
-            serde_json::Value,
+type AsyncHandler = dyn for<'a> Fn(
+        serde_json::Value,
+        &'a Context<serde_json::Value>,
+    ) -> Pin<
+        Box<dyn std::future::Future<Output = Result<serde_json::Value, ModuleError>> + Send + 'a>,
+    > + Send
+    + Sync;
+
+type HandlerFn = Box<AsyncHandler>;
+
+pub(crate) fn typed_async_handler<I, O>(
+    f: impl for<'a> Fn(
+            I,
             &'a Context<serde_json::Value>,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = Result<serde_json::Value, ModuleError>>
-                    + Send
-                    + 'a,
-            >,
-        > + Send
-        + Sync,
->;
+        )
+            -> Pin<Box<dyn std::future::Future<Output = Result<O, ModuleError>> + Send + 'a>>
+        + Send
+        + Sync
+        + 'static,
+) -> (Arc<AsyncHandler>, serde_json::Value, serde_json::Value)
+where
+    I: schemars::JsonSchema + serde::de::DeserializeOwned + Send + 'static,
+    O: schemars::JsonSchema + serde::Serialize + Send + 'static,
+{
+    let f = Arc::new(f);
+    let handler: Arc<AsyncHandler> = Arc::new(move |input: serde_json::Value, ctx| {
+        let f = Arc::clone(&f);
+        Box::pin(async move {
+            let typed: I = serde_json::from_value(input).map_err(|e| {
+                ModuleError::new(
+                    ErrorCode::GeneralInvalidInput,
+                    format!("Failed to deserialize input: {e}"),
+                )
+            })?;
+            let result = f(typed, ctx).await?;
+            serde_json::to_value(result).map_err(|e| {
+                ModuleError::new(
+                    ErrorCode::GeneralInternalError,
+                    format!("Failed to serialize output: {e}"),
+                )
+            })
+        })
+    });
+
+    (
+        handler,
+        serde_json::to_value(schemars::schema_for!(I)).unwrap_or_default(),
+        serde_json::to_value(schemars::schema_for!(O)).unwrap_or_default(),
+    )
+}
 
 /// A module implemented as a wrapped async function.
 pub struct FunctionModule {

@@ -1,3 +1,4 @@
+import { testAccessProvider } from '../access-provider.js';
 /**
  * Comprehensive lifecycle integration tests verifying the complete execution pipeline
  * with ALL features enabled simultaneously.
@@ -9,8 +10,8 @@ import { Context, createIdentity } from '../../src/context.js';
 import { Executor } from '../../src/executor.js';
 import { FunctionModule } from '../../src/decorator.js';
 import { Registry } from '../../src/registry/registry.js';
-import { ACL } from '../../src/acl.js';
-import type { ACLRule } from '../../src/acl.js';
+
+
 import {
   CallbackApprovalHandler,
   AutoApproveHandler,
@@ -99,9 +100,7 @@ describe('Full Lifecycle Integration', () => {
       },
     }));
 
-    const acl = new ACL([
-      { callers: ['*'], targets: ['*'], effect: 'allow', description: 'Allow all' },
-    ], 'deny');
+    const acl = testAccessProvider('allow');
 
     let approvalCalled = false;
     const approvalHandler = new CallbackApprovalHandler(async (_request: ApprovalRequest) => {
@@ -160,9 +159,7 @@ describe('Full Lifecycle Integration', () => {
       },
     }));
 
-    const acl = new ACL([
-      { callers: ['*'], targets: ['admin.*'], effect: 'deny', description: 'Deny admin', conditions: null } as ACLRule,
-    ], 'deny');
+    const acl = testAccessProvider('deny');
 
     let approvalCalled = false;
     const approvalHandler = new CallbackApprovalHandler(async () => {
@@ -212,9 +209,7 @@ describe('Full Lifecycle Integration', () => {
       },
     }));
 
-    const acl = new ACL([
-      { callers: ['*'], targets: ['*'], effect: 'allow', description: 'Allow all', conditions: null } as ACLRule,
-    ], 'deny');
+    const acl = testAccessProvider('allow');
 
     const mw = new RecordingMiddleware();
 
@@ -361,9 +356,7 @@ describe('Full Lifecycle Integration', () => {
       description: 'Strict schema module',
     }));
 
-    const acl = new ACL([
-      { callers: ['*'], targets: ['*'], effect: 'allow', description: 'Allow all' },
-    ], 'deny');
+    const acl = testAccessProvider('allow');
 
     const executor = new Executor({
       registry,

@@ -5,10 +5,18 @@ description: "Built-in system.* control-plane modules for AI introspection: heal
 # System Modules
 
 !!! info "0.35 Architecture Transition"
-    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, the `system.*` control-plane modules (`health`, `manifest`, `usage`, `audit`, `identity`, in-memory `update_config`, and in-memory `Toggle`) migrate to **`apcore-kit/ops`**, while disk-writing `overrides` (`OverridesStore` / `overrides_path`) is **retired**. Core `Registry` retains minimal in-memory `enable()` / `disable()` and conditional `commit_replace()`. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+    **This page is the legacy `0.34.x` Core implementation guide.** In `apcore 0.35.0`,
+    the `system.*` control-plane modules (`health`, `manifest`, `usage`, `audit`,
+    `identity`, in-memory `update_config`, and in-memory `Toggle`) moved to
+    **`apcore-kit/ops`**; disk-writing `overrides` (`OverridesStore` /
+    `overrides_path`) is retired, and Core `Registry` keeps only in-memory
+    `enable()` / `disable()` and conditional `commit_replace()`.
+    The normative permission, catalogue, and usage contract is the
+    [Kit System Module Specification](https://apcore-kit.apstack.org/spec/system-modules/).
+    See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
 
 <!-- preamble-tier-doc -->
-> **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §6.6 System Module Permissions and §6.7 (system module output contracts).
+> **Type:** Legacy implementation guide. **Normative 0.3 spec:** [Kit System Module Specification](https://apcore-kit.apstack.org/spec/system-modules/). Core PROTOCOL_SPEC §6.6–§6.7 retains forwarding stubs.
 
 
 ## Overview
@@ -33,6 +41,13 @@ The built-in `system.*` modules let AI agents and operators query and control a 
 Every system module declares `open_world: false` explicitly — none of them reaches an external system (D-119).
 
 ## Activation
+
+!!! warning "Legacy 0.34.x activation"
+    The table below describes `0.34.x` Core configuration. In `apcore-kit 0.3`,
+    `register_sys_modules` registers all four groups by default; disable control
+    with `include_control = false` or `sys_modules.control.enabled: false`, and use the
+    per-group switches for narrower activation. See the
+    [Kit specification](https://apcore-kit.apstack.org/spec/system-modules/#663-defense-in-depth-model).
 
 | Key | Default | Gates |
 |---|---|---|
@@ -357,7 +372,7 @@ Modules sorted by `call_count` descending.
 
 **Trend values:** `stable`, `rising`, `declining`, `new`, `inactive` — decided by the normative threshold table in [PROTOCOL_SPEC §6.7.1.5](../spec/protocol-spec.md#6715-trend), comparing the requested window against the preceding window of equal length.
 
-> **`period` is a filter, not an echo.** `total_calls`, `total_errors` and every field of every `modules[]` entry MUST be computed over `[now − period, now]`. Echoing `period` back while computing over the full retained history is a conformance failure — and a silent one, because the response names the window it did not apply. See [PROTOCOL_SPEC §6.7.1.1](../spec/protocol-spec.md#6711-period-is-a-filter-not-an-echo); canonical shape in [`schemas/sys-usage-summary.schema.json`](https://github.com/apstack/apcore/blob/main/schemas/sys-usage-summary.schema.json).
+> **`period` is a filter, not an echo.** `total_calls`, `total_errors` and every field of every `modules[]` entry MUST be computed over `[now − period, now]`. Echoing `period` back while computing over the full retained history is a conformance failure — and a silent one, because the response names the window it did not apply. See [PROTOCOL_SPEC §6.7.1.1](../spec/protocol-spec.md#6711-period-is-a-filter-not-an-echo); canonical shape in [`https://github.com/apstack/apcore-kit/blob/main/schemas/sys-usage-summary.schema.json`](https://github.com/apstack/apcore-kit/blob/main/schemas/sys-usage-summary.schema.json).
 
 ## Contract: system.usage.summary
 
@@ -432,7 +447,7 @@ Detailed usage for a single module with caller breakdown.
 
 **`callers[].caller_id`** is the literal `"unknown"` for a call recorded with no caller identity — never `null`, never omitted, never `@external`.
 
-Canonical shape: [`schemas/sys-usage-module.schema.json`](https://github.com/apstack/apcore/blob/main/schemas/sys-usage-module.schema.json).
+Canonical shape: [`https://github.com/apstack/apcore-kit/blob/main/schemas/sys-usage-module.schema.json`](https://github.com/apstack/apcore-kit/blob/main/schemas/sys-usage-module.schema.json).
 
 ## Contract: system.usage.module
 
@@ -724,167 +739,90 @@ For an accepted operation, `success: false` indicates a failed reload and is del
 
 ### With `APCore`
 
-`APCore` calls `register_sys_modules` itself when constructed with a configuration that sets `sys_modules.enabled: true`, sharing its own `ToggleState`. It also installs the error-history and usage middlewares and, when events are enabled, the `EventEmitter`.
+The former `APCore.enable`, `APCore.disable`, `events`, and
+`sys_modules_errors` methods belonged to the Core 0.34 facade. Assemble an
+application with Kit and invoke registered `system.*` operations through its
+governed executor. For toggling, call `system.control.toggle_feature` and
+supply a governed approval handler. The Registry's low-level `enable` and
+`disable` methods are for trusted host code.
+
+The following local examples enable registration and permit only the
+read-only health summary.
 
 === "Python"
 
     ```python
-    from apcore import APCore, Config
+    from apcore.audit import InMemoryAuditSink
+    from apcore_kit.app import create_app
+    from apcore_kit.config import ACL, ACLRule
 
-    config = Config.load("apcore.yaml")  # sys_modules.enabled: true, events.enabled: true
-    client = APCore(config=config)
-
-    health = client.call("system.health.summary", {})
-    usage = client.call("system.usage.summary", {"period": "24h"})
-
-    # Convenience wrappers around system.control.toggle_feature:
-    client.disable("some.module", reason="maintenance")
-    client.enable("some.module", reason="done")
+    app = create_app(
+        acl=ACL([ACLRule(callers=["@external"], targets=["system.health.summary"], effect="allow")]),
+        audit_sink=InMemoryAuditSink(),
+        enable_sys_modules=True,
+    )
+    try:
+        print(app.call("system.health.summary", {}))
+    finally:
+        app.close()
     ```
 
 === "TypeScript"
 
     ```typescript
-    import { APCore, Config } from 'apcore-js/full';
+    import { InMemoryAuditSink } from "apcore-js";
+    import { createApp } from "apcore-kit/app";
 
-    const config = Config.load('apcore.yaml'); // sys_modules.enabled: true, events.enabled: true
-    const client = new APCore({ config });
-
-    const health = await client.call('system.health.summary', {});
-    const usage = await client.call('system.usage.summary', { period: '24h' });
-
-    // Convenience wrappers around system.control.toggle_feature:
-    await client.disable('some.module', 'maintenance');
-    await client.enable('some.module', 'done');
+    const app = await createApp({
+      authorizer: {
+        defaultEffect: "deny",
+        rules: [{ callers: ["@external"], targets: ["system.health.summary"], effect: "allow" }],
+      },
+      auditSink: new InMemoryAuditSink(),
+      registerSysModules: true,
+    });
+    try {
+      console.log(await app.executor.call("system.health.summary", {}));
+    } finally {
+      await app.shutdown();
+    }
     ```
 
 === "Rust"
 
     ```rust
-    use apcore::{APCore, ModuleError};
+    use std::sync::Arc;
+
+    use apcore::ModuleError;
+    use apcore::audit::InMemoryAuditSink;
+    use apcore_kit::app::AppBuilder;
+    use apcore_kit::config::{ACL, ACLRule};
     use serde_json::json;
 
     #[tokio::main]
     async fn main() -> Result<(), ModuleError> {
-        // apcore.yaml: sys_modules.enabled: true, events.enabled: true
-        let client = APCore::from_path("apcore.yaml")?;
-
-        let health = client.call("system.health.summary", json!({}), None, None).await?;
-        let usage = client.call("system.usage.summary", json!({ "period": "24h" }), None, None).await?;
-        println!("{health} {usage}");
-
-        // Convenience wrappers around system.control.toggle_feature:
-        client.disable("some.module", Some("maintenance")).await?;
-        client.enable("some.module", Some("done")).await?;
+        let rule = ACLRule::new(vec!["@external".into()], vec!["system.health.summary".into()], "allow");
+        let app = AppBuilder::new()
+            .with_acl(ACL::try_new(vec![rule], "deny", None)?)
+            .with_audit_sink(Arc::new(InMemoryAuditSink::default()))
+            .with_sys_modules(true)
+            .build()?;
+        println!("{}", app.executor.call("system.health.summary", json!({}), None, None).await?);
         Ok(())
     }
     ```
-
-`disable` / `enable` raise `SysModulesDisabledError` (`SYS_MODULES_DISABLED`) when the client registered no system modules. They call `system.control.toggle_feature` through the executor — so the approval gate applies, and the module exists only when `sys_modules.events.enabled` is `true`.
 
 ### Calling `register_sys_modules` directly
 
-`APCore` accepts no audit store or custom overrides store. To supply one, build the registry and executor yourself (with no `APCore` over the same registry — a second registration fails with `DUPLICATE_MODULE_ID` for every system module) and call `register_sys_modules`:
-
-=== "Python"
-
-    ```python
-    from apcore import Config, Executor, FileOverridesStore, Registry, register_sys_modules
-    from apcore.sys_modules.audit import InMemoryAuditStore
-
-    config = Config.load("apcore.yaml")  # sys_modules.enabled: true, events.enabled: true
-    registry = Registry(config=config)
-    executor = Executor(registry, config=config)
-    audit_store = InMemoryAuditStore()
-
-    ctx = register_sys_modules(
-        registry,
-        executor,
-        config,
-        audit_store=audit_store,
-        overrides_store=FileOverridesStore("/etc/apcore/overrides.yaml"),
-        fail_on_error=True,  # raise SysModuleRegistrationError instead of logging
-    )
-
-    executor.call("system.control.toggle_feature", {"module_id": "system.usage.summary", "enabled": False, "reason": "maintenance"})
-    for entry in audit_store.query(module_id="system.usage.summary"):
-        print(entry.action, entry.actor_id, entry.change)
-    ```
-
-=== "TypeScript"
-
-    ```typescript
-    import {
-      Config,
-      Executor,
-      FileOverridesStore,
-      InMemoryAuditStore,
-      Registry,
-      registerSysModules,
-    } from 'apcore-js/full';
-
-    const config = Config.load('apcore.yaml'); // sys_modules.enabled: true, events.enabled: true
-    const registry = new Registry({ config });
-    const executor = new Executor({ registry, config });
-    const auditStore = new InMemoryAuditStore();
-
-    // Synchronous; positional (registry, executor, config, metricsCollector, options).
-    const ctx = registerSysModules(registry, executor, config, null, {
-      auditStore,
-      overridesStore: new FileOverridesStore('/etc/apcore/overrides.yaml'),
-      failOnError: true, // throw SysModuleRegistrationError instead of logging
-    });
-
-    await executor.call('system.control.toggle_feature', {
-      module_id: 'system.usage.summary',
-      enabled: false,
-      reason: 'maintenance',
-    });
-    for (const entry of auditStore.query({ moduleId: 'system.usage.summary' })) {
-      console.log(entry.action, entry.actorId, entry.change);
-    }
-    ```
-
-=== "Rust"
-
-    ```rust
-    use std::path::Path;
-    use std::sync::Arc;
-
-    use apcore::sys_modules::{register_sys_modules_with_options, AuditStore, InMemoryAuditStore, SysModulesOptions};
-    use apcore::{Config, Executor, FileOverridesStore, Registry};
-    use serde_json::json;
-
-    #[tokio::main]
-    async fn main() -> Result<(), Box<dyn std::error::Error>> {
-        let config = Config::load(Path::new("apcore.yaml"))?; // sys_modules.enabled / events.enabled: true
-        let registry = Arc::new(Registry::new());
-        let executor = Executor::new(Arc::clone(&registry), config.clone());
-        let audit_store = Arc::new(InMemoryAuditStore::new());
-
-        let options = SysModulesOptions {
-            audit_store: Some(audit_store.clone()),
-            overrides_store: Some(Arc::new(FileOverridesStore::new("/etc/apcore/overrides.yaml"))),
-            fail_on_error: true,
-            ..SysModulesOptions::default()
-        };
-        let _ctx = register_sys_modules_with_options(Arc::clone(&registry), &executor, &config, None, options)?;
-
-        executor
-            .call(
-                "system.control.toggle_feature",
-                json!({ "module_id": "system.usage.summary", "enabled": false, "reason": "maintenance" }),
-                None,
-                None,
-            )
-            .await?;
-        let entries = audit_store.query(Some("system.usage.summary"), None, None).await?;
-        println!("{} audit entries", entries.len());
-        Ok(())
-    }
-    ```
+Core 0.34 offered direct registration with metrics, event, audit, and
+disk-backed override components. In 0.35, hosts assembling their own registry
+can use Kit's `register_ops_modules` (Python and Rust) or `registerOpsModules`
+(TypeScript) to install operations. See the
+[Kit layered architecture](https://apcore-kit.apstack.org/spec/0.3-layer-architecture/).
 
 ## Configuration
+
+Historical Core 0.34 configuration. Kit 0.3 uses explicit application and Ops options.
 
 ```yaml
 sys_modules:
@@ -910,6 +848,8 @@ sys_modules:
 `sys_modules.usage.retention_hours` sets how long the collector retains usage records. The supported `sys_modules.usage.bucketing_strategy` is `hourly`.
 
 ## Persistent overrides — pluggable `OverridesStore`
+
+This section records retired Core 0.34 behavior. Kit control operations only change in-memory state. Applications that need persistence own that storage.
 
 Changes made by `update_config` and `toggle_feature` are in memory unless an overrides store is configured. With one, every change is written to it, and at startup its contents are applied **after** the base configuration, so a runtime override survives a restart and a manual edit of the base file.
 
@@ -1040,6 +980,8 @@ See [Prometheus export](./metrics-and-usage.md#prometheus-export) for the
 three SDK calls and the Toolkit listener.
 
 ## Contract: register_sys_modules
+
+Historical Core 0.34 signature and behavior.
 
 ### Inputs
 

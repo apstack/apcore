@@ -17,11 +17,15 @@ use crate::audit::{
 use crate::authorizer::{
     AccessDecision, AuthorizationPhase, AuthorizationRequest, Authorizer, DecisionVerdict,
 };
+use crate::builtin_steps::resolve_effective_timeout_ms;
 use crate::cancel::{deadline_race_error_code, CancelReason, CancelToken};
 use crate::clock::{Clock, SystemClock};
 use crate::context::Context;
 use crate::errors::{ErrorCode, ModuleError};
-use crate::executor::{deep_merge_value, redact_sensitive_with, stream_chunk_not_object_error};
+use crate::executor::{
+    deep_merge_value, redact_sensitive_with, stream_chunk_not_object_error,
+    validate_against_schema, ExecutorSettings,
+};
 use crate::middleware::{Middleware, MiddlewareManager};
 use crate::module::{
     Module, ModuleAnnotations, PreflightCheckResult, PreflightResult, ACL_CHECK_NAME,
@@ -29,16 +33,13 @@ use crate::module::{
 };
 use crate::policy::{final_arguments_digest, ExecutionPolicy};
 use crate::registry::{GenerationHandle, GenerationLease, Registry};
-use crate::schema::SchemaValidator;
 use crate::stream_completion::{StreamAuditMetadata, StreamEndReason, StreamRecorder};
-use crate::utils::guard_call_chain;
 use crate::utils::redaction::RedactionConfig;
+use crate::utils::{guard_call_chain, propagate_module_error};
 
 pub const DIGEST_ENCODING_VERSION: &str = "apcore-canon-v1";
 const APPROVAL_TOKEN_KEY: &str = "_approval_token";
 const MAX_DIAGNOSTICS: usize = 1024;
-const DEFAULT_MAX_CALL_DEPTH: usize = 32;
-const DEFAULT_MAX_MODULE_REPEAT: usize = 3;
 
 pub type InputNormalizer = Arc<dyn Fn(&str, Value, &Context<Value>) -> Value + Send + Sync>;
 
@@ -125,6 +126,9 @@ impl GovernedConfig {
     }
 
     fn record_diagnostic(&self, context: &Context<Value>, payload: &AuditRecoveryPayload) {
+        if let Some(capture) = &context.runtime.audit_capture {
+            capture.record(payload);
+        }
         *self
             .last_diagnostic
             .lock()
@@ -210,6 +214,33 @@ fn monotonic_deadline_ms(deadline_secs: f64, clock: &dyn Clock) -> i64 {
     } else {
         raw_ms
     }
+}
+
+fn apply_global_timeout(context: &mut Context<Value>, clock: &dyn Clock, timeout_ms: u64) {
+    if context.global_deadline.is_none() && timeout_ms > 0 {
+        let now = clock.wall_utc_ms().unwrap_or_else(|| clock.monotonic_ms());
+        let deadline = now.saturating_add(i64::try_from(timeout_ms).unwrap_or(i64::MAX));
+        #[allow(clippy::cast_precision_loss)]
+        let seconds = deadline as f64 / 1000.0;
+        context.global_deadline = Some(seconds);
+    }
+}
+
+fn execution_deadline_ms(
+    context: &Context<Value>,
+    clock: &dyn Clock,
+    timeout_ms: u64,
+) -> Option<i64> {
+    let global_deadline = context
+        .global_deadline
+        .map(|secs| monotonic_deadline_ms(secs, clock));
+    if timeout_ms == 0 {
+        return global_deadline;
+    }
+    let module_deadline = clock
+        .monotonic_ms()
+        .saturating_add(i64::try_from(timeout_ms).unwrap_or(i64::MAX));
+    Some(global_deadline.map_or(module_deadline, |global| global.min(module_deadline)))
 }
 
 fn extract_credential(raw_inputs: Value) -> Result<(Value, Option<String>), ModuleError> {
@@ -386,6 +417,12 @@ fn map_to_hashmap(map: Map<String, Value>) -> HashMap<String, Value> {
 
 fn derive_invocation_context(parent: &Context<Value>, module_id: &str) -> Context<Value> {
     let mut exec_ctx = parent.child(module_id);
+    exec_ctx.runtime.audit_capture = parent
+        .runtime
+        .audit_capture
+        .as_ref()
+        .filter(|capture| capture.claim())
+        .cloned();
     if exec_ctx.caller_id.is_none() {
         exec_ctx.caller_id.clone_from(&parent.caller_id);
     }
@@ -455,7 +492,7 @@ async fn emit_safe_pre_dispatch_outcome_with_deadline(
         start_ms,
         clock,
     );
-    let _ = emit_audit(
+    let acknowledged = emit_audit(
         config.audit_sink.as_ref(),
         rec,
         context,
@@ -463,6 +500,11 @@ async fn emit_safe_pre_dispatch_outcome_with_deadline(
         strict_deadline,
     )
     .await;
+    if acknowledged {
+        if let Some(capture) = &context.runtime.audit_capture {
+            capture.settle_execution_state(ExecutionState::NotExecuted);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -521,7 +563,7 @@ struct Steps1To6 {
 async fn admit_steps_1_to_6(
     registry: &Registry,
     config: &GovernedConfig,
-    redaction: &RedactionConfig,
+    settings: &ExecutorSettings,
     module_id: &str,
     inputs: Value,
     context: &Context<Value>,
@@ -530,13 +572,14 @@ async fn admit_steps_1_to_6(
     start_ms: i64,
     clock: &dyn Clock,
 ) -> Result<Steps1To6, ModuleError> {
+    let redaction = settings.redaction.as_ref();
     // Invocation guard: call-chain depth / cycle / frequency check before authorization.
     if !context.call_chain.is_empty() {
         if let Err(err) = guard_call_chain(
             module_id,
             &context.call_chain,
-            DEFAULT_MAX_CALL_DEPTH,
-            DEFAULT_MAX_MODULE_REPEAT,
+            settings.max_call_depth as usize,
+            settings.max_module_repeat as usize,
         ) {
             emit_safe_pre_dispatch_outcome(
                 config,
@@ -774,18 +817,26 @@ async fn admit_steps_1_to_6(
 
     // Step 5: Input schema validation & detached immutable InvocationSnapshot.
     let input_schema = module.input_schema();
-    if input_schema.is_object() {
-        let validation = SchemaValidator::new().validate(&normalized, &input_schema);
-        if !validation.valid {
-            let err = ModuleError::new(
-                ErrorCode::SchemaValidationError,
-                validation
-                    .errors
-                    .iter()
-                    .map(|e| e.message.as_str())
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            );
+    let validate_inputs = |inputs: &Value| {
+        if !input_schema.is_object() {
+            return Ok(());
+        }
+        validate_against_schema(inputs, &input_schema, "Input")
+    };
+    let validated = (|| {
+        validate_inputs(&normalized)?;
+        #[cfg(feature = "macros")]
+        if let Some(declared) = module.normalize_declared_inputs(&normalized)? {
+            if declared != normalized {
+                validate_inputs(&declared)?;
+            }
+            return Ok(declared);
+        }
+        Ok::<_, ModuleError>(normalized)
+    })();
+    let normalized = match validated {
+        Ok(inputs) => inputs,
+        Err(err) => {
             emit_safe_pre_dispatch_outcome(
                 config,
                 attempt_id,
@@ -800,14 +851,14 @@ async fn admit_steps_1_to_6(
                 AuditApprovalStatus::NotRequired,
                 None,
                 AuditOutcome::Error,
-                "SCHEMA_VALIDATION_ERROR",
+                &err.wire_code(),
                 start_ms,
                 clock,
             )
             .await;
             return Err(err);
         }
-    }
+    };
     let digest = match canonical_args_digest(&normalized) {
         Ok(d) => d,
         Err(err) => {
@@ -1038,10 +1089,11 @@ async fn admit_steps_7_and_8(
     config: &GovernedConfig,
     module_id: &str,
     s16: &Steps1To6,
-    context: &Context<Value>,
+    context: &mut Context<Value>,
     attempt_id: &str,
     start_ms: i64,
     clock: &dyn Clock,
+    recorder: Option<&StreamRecorder>,
 ) -> Result<Steps7And8, ModuleError> {
     let handle = &s16.handle;
     let snapshot = &s16.snapshot;
@@ -1186,13 +1238,18 @@ async fn admit_steps_7_and_8(
                 "Approval required in Governed Assembly Mode but no ApprovalHandler is configured",
             ));
         };
+        // §7.4 rule 3: whatever source raised the requirement — annotation,
+        // policy or an ACL decision — the handler must observe the EFFECTIVE
+        // value, not the module's raw annotation.
+        let mut effective_ann = merged_ann.clone();
+        effective_ann.requires_approval = true;
         let req = ApprovalRequest {
             module_id: module_id.to_string(),
             arguments: snapshot.redacted_inputs.clone(),
             module_version: Some(snapshot.module_version.clone()),
             canonical_args_digest: Some(snapshot.canonical_args_digest.clone()),
             context: Some(context.clone()),
-            annotations: merged_ann.clone(),
+            annotations: effective_ann,
             caller_id: context.caller_id.clone(),
             action: module_id.to_string(),
             binding: Some(binding.clone()),
@@ -1247,10 +1304,8 @@ async fn admit_steps_7_and_8(
                     false,
                 )
                 .await;
-                let mut err = ModuleError::new(
-                    ErrorCode::ApprovalPending,
-                    res.reason.unwrap_or_else(|| "Approval pending".to_string()),
-                );
+                // Only the public audit identifier crosses the pending error boundary.
+                let mut err = ModuleError::new(ErrorCode::ApprovalPending, "Approval pending");
                 if let Some(cid) = approval_correlation_id {
                     err.details
                         .insert("audit_id".to_string(), Value::String(cid));
@@ -1404,28 +1459,36 @@ async fn admit_steps_7_and_8(
                     clock,
                 )
                 .await;
-                let mut details = HashMap::new();
-                details.insert("audit_id".into(), Value::String(intent_audit_id));
-                details.insert("attempt_id".into(), Value::String(attempt_id.to_string()));
-                details.insert("trace_id".into(), Value::String(context.trace_id.clone()));
-                details.insert(
-                    "idempotency_key".into(),
-                    context
-                        .idempotency_key()
-                        .map_or(Value::Null, |s| Value::String(s.to_string())),
-                );
-                details.insert(
-                    "execution_state".into(),
-                    Value::String("not_executed".into()),
-                );
-                details.insert("executed".into(), Value::Bool(false));
-                details.insert(
-                    "audit_status".into(),
-                    Value::String("reservation_failed".into()),
-                );
+                let recovery = AuditRecoveryPayload {
+                    audit_id: intent_audit_id,
+                    attempt_id: attempt_id.to_string(),
+                    trace_id: context.trace_id.clone(),
+                    idempotency_key: context.idempotency_key().map(str::to_owned),
+                    execution_state: ExecutionState::NotExecuted,
+                    executed: Some(false),
+                    audit_status: AuditStatus::ReservationFailed,
+                    module_outcome: ModuleOutcome::Unknown,
+                    module_error_code: None,
+                    retryable: false,
+                };
+                config.record_diagnostic(context, &recovery);
+                if let Some(recorder) = recorder {
+                    recorder.record_audit_metadata(StreamAuditMetadata {
+                        audit_id: recovery.audit_id.clone(),
+                        attempt_id: recovery.attempt_id.clone(),
+                        trace_id: recovery.trace_id.clone(),
+                        idempotency_key: recovery.idempotency_key.clone(),
+                        execution_state: recovery.execution_state,
+                        executed: recovery.executed,
+                        audit_status: recovery.audit_status,
+                        module_outcome: recovery.module_outcome,
+                        module_error_code: None,
+                        retryable: Some(recovery.retryable),
+                    });
+                }
                 return Err(ModuleError::audit_reservation_failed(
                     "Pre-dispatch audit reservation failed",
-                    details,
+                    map_to_hashmap(recovery.to_details()),
                 ));
             }
         }
@@ -1440,6 +1503,7 @@ async fn admit_steps_7_and_8(
                 )
                 .await
             {
+                context.runtime.audit_intent_failure = Some(intent_audit_id.clone());
                 config.record_diagnostic(
                     context,
                     &AuditRecoveryPayload {
@@ -1725,12 +1789,39 @@ async fn admit_steps_7_and_8(
     })
 }
 
+async fn settle_stream_observer<T>(
+    result: impl std::future::Future<Output = Result<T, ModuleError>>,
+    context: &Context<Value>,
+    clock: &dyn Clock,
+) -> bool {
+    let deadline = context
+        .global_deadline
+        .map(|secs| monotonic_deadline_ms(secs, clock));
+    tokio::select! {
+        biased;
+        result = result => result.is_ok(),
+        () = async {
+            match &context.cancel_token {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending().await,
+            }
+        } => false,
+        () = async {
+            match deadline {
+                Some(deadline) => clock.sleep_until_ms(deadline).await,
+                None => std::future::pending().await,
+            }
+        } => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn settle_outcome(
     config: &GovernedConfig,
     active_mws: &[Arc<dyn Middleware>],
     redaction: &RedactionConfig,
     recorder: Option<&StreamRecorder>,
+    stream: bool,
     module_id: &str,
     s16: &Steps1To6,
     approval_status: AuditApprovalStatus,
@@ -1755,22 +1846,17 @@ async fn settle_outcome(
 
     // Step 10: Output schema validation (preserving ExecutionState::Executed on failure) + redaction.
     if module_error.is_none() {
-        if let (Some(out), Some(schema)) = (module_output.as_ref(), output_schema) {
-            if schema.is_object() {
-                let validation = SchemaValidator::new().validate(out, schema);
-                if !validation.valid {
-                    module_error = Some(ModuleError::new(
-                        ErrorCode::SchemaValidationError,
-                        validation
-                            .errors
-                            .iter()
-                            .map(|e| e.message.as_str())
-                            .collect::<Vec<_>>()
-                            .join("; "),
-                    ));
-                    module_outcome = ModuleOutcome::Error;
-                    module_output = None;
-                }
+        if let Some(out) = module_output.as_ref() {
+            let validation = output_schema
+                .filter(|schema| schema.is_object())
+                .map(|schema| validate_against_schema(out, schema, "Output"));
+            if let Some(rec) = recorder {
+                rec.record_governed_output(out, validation.as_ref().map(Result::is_ok));
+            }
+            if let Some(Err(error)) = validation {
+                module_error = Some(error);
+                module_outcome = ModuleOutcome::Error;
+                module_output = None;
             }
         }
     }
@@ -1824,8 +1910,17 @@ async fn settle_outcome(
         ExecutionState::Unknown => None,
     };
 
+    let audit_id = if outcome_acked {
+        context
+            .runtime
+            .audit_intent_failure
+            .as_ref()
+            .unwrap_or(&outcome_audit_id)
+    } else {
+        &outcome_audit_id
+    };
     let mut final_error = module_error;
-    let audit_status = if outcome_acked {
+    let audit_status = if outcome_acked && context.runtime.audit_intent_failure.is_none() {
         AuditStatus::Recorded
     } else {
         match config.audit_failure_policy {
@@ -1852,7 +1947,7 @@ async fn settle_outcome(
             }
             AuditFailurePolicy::FailOpen => {
                 let recovery = AuditRecoveryPayload {
-                    audit_id: outcome_audit_id.clone(),
+                    audit_id: audit_id.clone(),
                     attempt_id: attempt_id.to_string(),
                     trace_id: context.trace_id.clone(),
                     idempotency_key: context.idempotency_key().map(str::to_owned),
@@ -1878,18 +1973,40 @@ async fn settle_outcome(
         }
     };
 
+    if let Some(capture) = &context.runtime.audit_capture {
+        capture.settle_execution_state(execution_state);
+    }
+
+    if audit_status == AuditStatus::Recorded && module_outcome == ModuleOutcome::Cancelled {
+        if let Some(capture) = &context.runtime.audit_capture {
+            capture.record(&AuditRecoveryPayload {
+                audit_id: outcome_audit_id.clone(),
+                attempt_id: attempt_id.to_string(),
+                trace_id: context.trace_id.clone(),
+                idempotency_key: context.idempotency_key().map(str::to_owned),
+                execution_state,
+                executed: executed_bool,
+                audit_status,
+                module_outcome,
+                module_error_code: err_code.clone(),
+                retryable: false,
+            });
+        }
+    }
+
     if let Some(rec) = recorder {
-        let effective_retryable =
-            if !outcome_acked && execution_state != ExecutionState::NotExecuted {
-                Some(false)
-            } else {
-                final_error.as_ref().and_then(|e| e.retryable)
-            };
+        let effective_retryable = if audit_status != AuditStatus::Recorded
+            && execution_state != ExecutionState::NotExecuted
+        {
+            Some(false)
+        } else {
+            final_error.as_ref().and_then(|e| e.retryable)
+        };
         rec.record_audit_metadata(StreamAuditMetadata {
             execution_state,
             executed: executed_bool,
             audit_status,
-            audit_id: outcome_audit_id,
+            audit_id: audit_id.clone(),
             attempt_id: attempt_id.to_string(),
             trace_id: context.trace_id.clone(),
             idempotency_key: context.idempotency_key().map(str::to_owned),
@@ -1901,26 +2018,51 @@ async fn settle_outcome(
 
     // Step 11.2: Observer-only middleware after / on_error (strictly AFTER audit settles,
     // receiving redacted inputs & output so raw secrets never cross governance boundaries).
+    let mut observer_context = context.clone();
+    observer_context.redacted_inputs = snapshot
+        .redacted_inputs
+        .as_object()
+        .map(|values| values.clone().into_iter().collect());
+    observer_context.redacted_output = redacted_out
+        .as_ref()
+        .and_then(Value::as_object)
+        .map(|values| values.clone().into_iter().collect());
     if let Some(err) = final_error {
+        let err = propagate_module_error(err, module_id, context);
         for mw in active_mws.iter().rev() {
-            let _ = mw
-                .on_error(module_id, snapshot.redacted_inputs.clone(), &err, context)
-                .await;
+            let result = mw.on_error(
+                module_id,
+                snapshot.redacted_inputs.clone(),
+                &err,
+                &observer_context,
+            );
+            if stream {
+                let _ = settle_stream_observer(result, &observer_context, clock).await;
+            } else {
+                let _ = result.await;
+            }
         }
         return Err(err);
     }
 
     let out = module_output.unwrap_or(Value::Null);
     let observer_out = redacted_out.unwrap_or(Value::Null);
+    let mut observer_failed = false;
     for mw in active_mws.iter().rev() {
-        let _ = mw
-            .after(
-                module_id,
-                snapshot.redacted_inputs.clone(),
-                observer_out.clone(),
-                context,
-            )
-            .await;
+        let result = mw.after(
+            module_id,
+            snapshot.redacted_inputs.clone(),
+            observer_out.clone(),
+            &observer_context,
+        );
+        observer_failed |= if stream {
+            !settle_stream_observer(result, &observer_context, clock).await
+        } else {
+            result.await.is_err()
+        };
+    }
+    if let Some(rec) = recorder {
+        rec.record_governed_observers(observer_failed, &out);
     }
     Ok(out)
 }
@@ -1931,12 +2073,13 @@ pub async fn run_governed_call(
     registry: &Registry,
     config: &GovernedConfig,
     middleware_manager: &MiddlewareManager,
-    redaction: &RedactionConfig,
+    settings: &ExecutorSettings,
     module_id: &str,
     inputs: Value,
     context: &Context<Value>,
     version_hint: Option<&str>,
 ) -> Result<Value, ModuleError> {
+    let redaction = settings.redaction.as_ref();
     let clock: Arc<dyn Clock> = context
         .clock()
         .or_else(|| config.clock.clone())
@@ -1944,6 +2087,7 @@ pub async fn run_governed_call(
     let start_ms = clock.monotonic_ms();
     let attempt_id = format!("att-{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
     let mut exec_ctx = derive_invocation_context(context, module_id);
+    apply_global_timeout(&mut exec_ctx, clock.as_ref(), settings.global_timeout);
 
     // Reserve CallBudget slot before admission (auto-released on drop if not started).
     let budget_reservation = if let Some(budget) = exec_ctx.runtime.budget.as_ref() {
@@ -1979,7 +2123,7 @@ pub async fn run_governed_call(
     let s16 = admit_steps_1_to_6(
         registry,
         config,
-        redaction,
+        settings,
         module_id,
         inputs,
         &exec_ctx,
@@ -1989,15 +2133,22 @@ pub async fn run_governed_call(
         clock.as_ref(),
     )
     .await?;
+    let timeout_ms = resolve_effective_timeout_ms(
+        Some(&s16.module.annotations()),
+        module_id,
+        None,
+        settings.default_timeout,
+    )?;
     let s78 = admit_steps_7_and_8(
         registry,
         config,
         module_id,
         &s16,
-        &exec_ctx,
+        &mut exec_ctx,
         &attempt_id,
         start_ms,
         clock.as_ref(),
+        None,
     )
     .await?;
 
@@ -2019,6 +2170,7 @@ pub async fn run_governed_call(
                         &active_mws,
                         redaction,
                         None,
+                        false,
                         module_id,
                         &s16,
                         s78.approval_status,
@@ -2044,9 +2196,7 @@ pub async fn run_governed_call(
     };
 
     // Pre-dispatch deadline check before entering Step 9 (never dispatches an expired call).
-    let deadline_ms = exec_ctx
-        .global_deadline
-        .map(|secs| monotonic_deadline_ms(secs, clock.as_ref()));
+    let deadline_ms = execution_deadline_ms(&exec_ctx, clock.as_ref(), timeout_ms);
     if let Some(dl) = deadline_ms {
         if clock.monotonic_ms() >= dl {
             if let Some(tok) = &exec_ctx.cancel_token {
@@ -2063,6 +2213,7 @@ pub async fn run_governed_call(
                 &active_mws,
                 redaction,
                 None,
+                false,
                 module_id,
                 &s16,
                 s78.approval_status,
@@ -2119,10 +2270,7 @@ pub async fn run_governed_call(
     };
     #[allow(clippy::cast_precision_loss)]
     let exec_duration_ms = (clock.monotonic_ms() - exec_start_ms).max(0) as f64;
-    exec_ctx.data.write().insert(
-        "_apcore.governed.duration_ms".to_string(),
-        serde_json::json!(exec_duration_ms),
-    );
+    exec_ctx.runtime.governed_duration_ms = Some(exec_duration_ms);
 
     let (execution_state, module_outcome, module_output, module_error) = match exec_result {
         Ok(out) => (ExecutionState::Executed, ModuleOutcome::Ok, Some(out), None),
@@ -2151,6 +2299,7 @@ pub async fn run_governed_call(
         &active_mws,
         redaction,
         None,
+        false,
         module_id,
         &s16,
         s78.approval_status,
@@ -2172,7 +2321,7 @@ pub async fn run_governed_call(
 pub async fn run_governed_preflight(
     registry: &Registry,
     config: &GovernedConfig,
-    redaction: &RedactionConfig,
+    settings: &ExecutorSettings,
     module_id: &str,
     inputs: Value,
     context: &Context<Value>,
@@ -2184,7 +2333,8 @@ pub async fn run_governed_preflight(
         .unwrap_or_else(|| Arc::new(SystemClock::new()));
     let start_ms = clock.monotonic_ms();
     let attempt_id = format!("att-{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
-    let exec_ctx = derive_invocation_context(context, module_id);
+    let mut exec_ctx = derive_invocation_context(context, module_id);
+    apply_global_timeout(&mut exec_ctx, clock.as_ref(), settings.global_timeout);
     let mut checks = vec![PreflightCheckResult {
         check: "module_id".to_string(),
         passed: true,
@@ -2195,7 +2345,7 @@ pub async fn run_governed_preflight(
     match admit_steps_1_to_6(
         registry,
         config,
-        redaction,
+        settings,
         module_id,
         inputs,
         &exec_ctx,
@@ -2269,10 +2419,24 @@ pub async fn run_governed_preflight(
                 })),
                 warnings: vec![],
             });
+            // `requires_approval` is a module property, not an outcome of the
+            // denial: a caller must still learn that the module is gated even
+            // though this admission was refused. Preflight therefore projects
+            // the descriptor annotation (plus any policy requirement) without
+            // running the module, exactly as the accepted path does.
+            let module_requires_approval = registry
+                .get_definition(module_id)
+                .ok()
+                .flatten()
+                .and_then(|descriptor| descriptor.annotations)
+                .is_some_and(|annotations| annotations.requires_approval);
+            let policy_requires_approval = ExecutionPolicy::effective(config.policy.as_deref())
+                .resolve(module_id, None)
+                .needs_approval;
             PreflightResult {
                 valid: false,
                 checks,
-                requires_approval: false,
+                requires_approval: module_requires_approval || policy_requires_approval,
                 predicted_changes: vec![],
             }
         }
@@ -2310,7 +2474,7 @@ pub(crate) fn new_stream_close_slot() -> GovernedStreamCloseSlot {
     Arc::new(Mutex::new(None))
 }
 
-fn spawn_close_settlement(state: GovernedStreamCloseState, recorder: Option<StreamRecorder>) {
+fn spawn_close_settlement(mut state: GovernedStreamCloseState, recorder: Option<StreamRecorder>) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         if let Some(rec) = recorder {
             rec.finish_with(StreamEndReason::ConsumerClosed, None);
@@ -2323,10 +2487,7 @@ fn spawn_close_settlement(state: GovernedStreamCloseState, recorder: Option<Stre
         let _lease = state.lease;
         #[allow(clippy::cast_precision_loss)]
         let exec_duration_ms = (state.clock.monotonic_ms() - state.exec_start_ms).max(0) as f64;
-        state.exec_ctx.data.write().insert(
-            "_apcore.governed.duration_ms".to_string(),
-            serde_json::json!(exec_duration_ms),
-        );
+        state.exec_ctx.runtime.governed_duration_ms = Some(exec_duration_ms);
         let cancel_err = ModuleError::new(
             ErrorCode::ExecutionCancelled,
             format!("Stream '{}' closed by consumer", state.module_id),
@@ -2336,6 +2497,7 @@ fn spawn_close_settlement(state: GovernedStreamCloseState, recorder: Option<Stre
             &state.active_mws,
             state.redaction.as_ref(),
             recorder.as_ref(),
+            true,
             &state.module_id,
             &state.s16,
             state.approval_status,
@@ -2431,8 +2593,7 @@ pub(crate) fn run_governed_stream<'a>(
     registry: &'a Registry,
     config: &'a GovernedConfig,
     middleware_manager: &'a MiddlewareManager,
-    redaction: Arc<RedactionConfig>,
-    merge_depth: usize,
+    settings: Arc<ExecutorSettings>,
     module_id: String,
     inputs: Value,
     context: Context<Value>,
@@ -2441,6 +2602,8 @@ pub(crate) fn run_governed_stream<'a>(
     close_slot: Option<GovernedStreamCloseSlot>,
 ) -> Pin<Box<dyn Stream<Item = Result<Value, ModuleError>> + Send + 'a>> {
     Box::pin(async_stream::try_stream! {
+        let redaction = Arc::clone(&settings.redaction);
+        let merge_depth = settings.max_merge_depth;
         let clock: Arc<dyn Clock> = context
             .clock()
             .or_else(|| config.clock.clone())
@@ -2448,6 +2611,7 @@ pub(crate) fn run_governed_stream<'a>(
         let start_ms = clock.monotonic_ms();
         let attempt_id = format!("att-{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
         let mut exec_ctx = derive_invocation_context(&context, &module_id);
+        apply_global_timeout(&mut exec_ctx, clock.as_ref(), settings.global_timeout);
 
         // Reserve CallBudget slot before admission.
         let budget_reservation = if let Some(budget) = exec_ctx.runtime.budget.as_ref() {
@@ -2484,7 +2648,7 @@ pub(crate) fn run_governed_stream<'a>(
         let s16 = admit_steps_1_to_6(
             registry,
             config,
-            redaction.as_ref(),
+            settings.as_ref(),
             &module_id,
             inputs,
             &exec_ctx,
@@ -2494,15 +2658,22 @@ pub(crate) fn run_governed_stream<'a>(
             clock.as_ref(),
         )
         .await?;
+        let timeout_ms = resolve_effective_timeout_ms(
+            Some(&s16.module.annotations()),
+            &module_id,
+            None,
+            settings.default_timeout,
+        )?;
         let s78 = admit_steps_7_and_8(
             registry,
             config,
             &module_id,
             &s16,
-            &exec_ctx,
+            &mut exec_ctx,
             &attempt_id,
             start_ms,
             clock.as_ref(),
+            recorder.as_ref(),
         )
         .await?;
 
@@ -2524,6 +2695,7 @@ pub(crate) fn run_governed_stream<'a>(
                             &active_mws,
                             redaction.as_ref(),
                             recorder.as_ref(),
+                            true,
                             &module_id,
                             &s16,
                             s78.approval_status,
@@ -2553,9 +2725,7 @@ pub(crate) fn run_governed_stream<'a>(
         };
 
         // Pre-dispatch deadline check before entering Step 9.
-        let deadline_ms = exec_ctx
-            .global_deadline
-            .map(|secs| monotonic_deadline_ms(secs, clock.as_ref()));
+        let deadline_ms = execution_deadline_ms(&exec_ctx, clock.as_ref(), timeout_ms);
         if let Some(dl) = deadline_ms {
             if clock.monotonic_ms() >= dl {
                 if let Some(tok) = &exec_ctx.cancel_token {
@@ -2572,6 +2742,7 @@ pub(crate) fn run_governed_stream<'a>(
                     &active_mws,
                     redaction.as_ref(),
                     recorder.as_ref(),
+                    true,
                     &module_id,
                     &s16,
                     s78.approval_status,
@@ -2599,7 +2770,6 @@ pub(crate) fn run_governed_stream<'a>(
         let mut module_outcome = ModuleOutcome::Unknown;
         let mut module_error: Option<ModuleError> = None;
         let mut accumulated = Value::Object(Map::new());
-        let mut has_chunks = false;
 
         if let Some(slot) = &close_slot {
             *slot
@@ -2623,7 +2793,8 @@ pub(crate) fn run_governed_stream<'a>(
                 })));
         }
 
-        if let Some(streaming) = s16.module.as_streaming() {
+        let streaming = s16.module.as_streaming();
+        if let Some(streaming) = streaming {
             let mut inner = streaming.stream_typed(s16.snapshot.inputs.clone(), &exec_ctx);
             let mut chunk_index: usize = 0;
             loop {
@@ -2703,7 +2874,6 @@ pub(crate) fn run_governed_stream<'a>(
                             break;
                         }
                         deep_merge_value(&mut accumulated, &chunk, 0, merge_depth);
-                        has_chunks = true;
                         chunk_index += 1;
                         yield chunk;
                     }
@@ -2728,6 +2898,9 @@ pub(crate) fn run_governed_stream<'a>(
                 module_outcome = ModuleOutcome::Ok;
             }
         } else {
+            if let Some(rec) = recorder.as_ref() {
+                rec.mark_governed_fallback();
+            }
             let exec_res = match (deadline_ms, exec_ctx.cancel_token.clone()) {
                 (Some(dl), Some(tok)) => {
                     let timeout_ms = u64::try_from((dl - exec_start_ms).max(0)).unwrap_or(0);
@@ -2766,10 +2939,8 @@ pub(crate) fn run_governed_stream<'a>(
                 Ok(out) => {
                     if out.is_object() {
                         deep_merge_value(&mut accumulated, &out, 0, merge_depth);
-                        has_chunks = true;
                         execution_state = ExecutionState::Executed;
                         module_outcome = ModuleOutcome::Ok;
-                        yield out;
                     } else {
                         module_error = Some(stream_chunk_not_object_error(0, &out));
                         execution_state = ExecutionState::Executed;
@@ -2814,16 +2985,9 @@ pub(crate) fn run_governed_stream<'a>(
 
         #[allow(clippy::cast_precision_loss)]
         let exec_duration_ms = (clock.monotonic_ms() - exec_start_ms).max(0) as f64;
-        exec_ctx.data.write().insert(
-            "_apcore.governed.duration_ms".to_string(),
-            serde_json::json!(exec_duration_ms),
-        );
+        exec_ctx.runtime.governed_duration_ms = Some(exec_duration_ms);
 
-        let final_output = if module_error.is_none() && has_chunks {
-            Some(accumulated)
-        } else {
-            None
-        };
+        let final_output = module_error.is_none().then_some(accumulated);
 
         let settled = if let Some(rt) = has_rt {
             let cfg_owned = config.clone();
@@ -2846,6 +3010,7 @@ pub(crate) fn run_governed_stream<'a>(
                     &mws_owned,
                     redaction_owned.as_ref(),
                     recorder_owned.as_ref(),
+                    true,
                     &module_id_owned,
                     &s16_owned,
                     approval_status_owned,
@@ -2884,6 +3049,7 @@ pub(crate) fn run_governed_stream<'a>(
                 &active_mws,
                 redaction.as_ref(),
                 recorder.as_ref(),
+                true,
                 &module_id,
                 &s16,
                 s78.approval_status,
@@ -2900,8 +3066,9 @@ pub(crate) fn run_governed_stream<'a>(
             )
             .await
         };
-        if let Err(err) = settled {
-            Err(err)?;
+        let output = settled?;
+        if streaming.is_none() {
+            yield output;
         }
     })
 }

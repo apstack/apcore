@@ -44,9 +44,9 @@ jobs:
         python -m pip install --upgrade pip
         # If a constraints.txt file is present, use it to pin critical dependency versions.
         if [ -f constraints.txt ]; then
-          pip install -e ".[all,dev]" -c constraints.txt
+          pip install --group dev -e . -c constraints.txt
         else
-          pip install -e ".[all,dev]"
+          pip install --group dev -e .
         fi
 
     - name: Verify canonical conformance fixture checkout

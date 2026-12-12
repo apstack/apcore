@@ -33,14 +33,8 @@ pub const FRAMEWORK_ERROR_CODE_PREFIXES: &[&str] = &[
 ];
 
 /// All error codes defined by the `APCore` protocol.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorCode {
-    ConfigNotFound,
-    ConfigInvalid,
-    #[serde(rename = "ACL_RULE_ERROR")]
-    ACLRuleError,
-    #[serde(rename = "ACL_DENIED")]
     ACLDenied,
     ModuleNotFound,
     ModuleDisabled,
@@ -53,46 +47,19 @@ pub enum ErrorCode {
     SchemaNotFound,
     SchemaParseError,
     SchemaCircularRef,
-    /// Issue #44 (PROTOCOL_SPEC §4.15): a `oneOf` or `anyOf` schema rejected the
-    /// input because no branch matched. Cross-language: Python/TS `SCHEMA_UNION_NO_MATCH`.
     SchemaUnionNoMatch,
-    /// Issue #44 (PROTOCOL_SPEC §4.15): a `oneOf` schema rejected the input because
-    /// more than one branch matched. Cross-language: Python/TS `SCHEMA_UNION_AMBIGUOUS`.
     SchemaUnionAmbiguous,
-    /// Issue #44 (PROTOCOL_SPEC §4.15): recursive `$ref` resolution exceeded `max_depth`.
-    /// Cross-language: Python/TS `SCHEMA_MAX_DEPTH_EXCEEDED`.
     SchemaMaxDepthExceeded,
     CallDepthExceeded,
     CircularCall,
     CallFrequencyExceeded,
     CallBudgetExceeded,
     GeneralInvalidInput,
-    /// Raised when a `module_id` is empty or fails the canonical ID grammar
-    /// (empty / pattern / length / reserved-word checks in
-    /// `validate_module_id`). Distinct from [`Self::GeneralInvalidInput`] so
-    /// consumers can match module-id format failures separately from generic
-    /// input errors. Normative MUST per error-system.md §560 (core-executor.md
-    /// §261/267, registry-system.md §136, async-tasks.md §259). Cross-language:
-    /// Python/TS `INVALID_MODULE_ID`.
     InvalidModuleId,
     GeneralInternalError,
     GeneralNotImplemented,
     FuncMissingTypeHint,
     FuncMissingReturnType,
-    BindingInvalidTarget,
-    BindingModuleNotFound,
-    BindingCallableNotFound,
-    BindingNotCallable,
-    /// Deprecated since 0.19.0; superseded by `BindingSchemaInferenceFailed`.
-    /// Kept for backward-compatibility deserialization. See protocol-spec §5.12.8.
-    /// The alias below makes the backward-compat contract explicit even if the variant is ever
-    /// renamed: old serialized payloads containing `"BINDING_SCHEMA_MISSING"` remain decodable.
-    #[serde(alias = "BINDING_SCHEMA_MISSING")]
-    BindingSchemaMissing,
-    BindingSchemaInferenceFailed,
-    BindingSchemaModeConflict,
-    BindingStrictSchemaIncompatible,
-    BindingFileInvalid,
     CircularDependency,
     MiddlewareChainError,
     ApprovalDenied,
@@ -104,49 +71,14 @@ pub enum ErrorCode {
     ErrorCodeCollision,
     DependencyNotFound,
     DependencyVersionMismatch,
-    ConfigNamespaceDuplicate,
-    ConfigNamespaceReserved,
-    ConfigEnvPrefixConflict,
-    ConfigMountError,
-    ConfigBindError,
-    ConfigEnvMapConflict,
     ErrorFormatterDuplicate,
     PipelineAbort,
     PipelineConfigInvalid,
-    /// Sync alignment (W-7): pipeline-configuration errors that are NOT
-    /// dependency-graph violations (`requires`/`provides`) — for example
-    /// removing a non-existent step, configuring a non-existent step, or
-    /// declaring a custom step without a valid `after`/`before` anchor.
-    /// Distinct from [`Self::PipelineDependencyError`] so callers can match
-    /// the structural-config case independently of dependency-graph failures.
-    ///
-    /// Serializes to `PIPELINE_CONFIGURATION_ERROR`, the code registered in
-    /// `features/error-system.md` §"Pipeline & Step Configuration Errors" and
-    /// mandated for Rust by decision D-52. It was previously spelled
-    /// `ConfigurationError`, which serialized to `CONFIGURATION_ERROR` — a
-    /// wire string that appears in no canonical registry and in no other SDK.
-    /// Cross-language: the wire code `PIPELINE_CONFIGURATION_ERROR` in all
-    /// three SDKs. The CLASS names differ — Python `ConfigurationError`
-    /// (pipeline.py), TypeScript `ConfigurationError` (pipeline-config.ts) —
-    /// and that is exactly why the conformance fixture asserts the code and
-    /// not the name.
     PipelineConfigurationError,
     PipelineHandlerNotSupported,
     PipelineStepInsertionAmbiguous,
-    /// `execution-pipeline.md` §The engine loop: a pipeline step's
-    /// handler raised an error and `ignore_errors` is `false`. The step name and
-    /// the original error are stored in `details["step_name"]` / `details["cause"]`.
-    /// Cross-language: Python/TS `PIPELINE_STEP_ERROR`.
     PipelineStepError,
-    /// `execution-pipeline.md` §Modifying a strategy: `configure_step`
-    /// targeted a step name that does not exist in the strategy.
-    /// Cross-language: Python/TS `PIPELINE_STEP_NOT_FOUND`.
     PipelineStepNotFound,
-    /// Issue #33 §2.1: a strategy was constructed in which a step's
-    /// `requires` list referenced a field not produced by any preceding
-    /// step's `provides`. Strategies MUST fail fast at construction rather
-    /// than warn at runtime. Details carry `step_name` and `requires`.
-    /// Cross-language: Python/TS `PIPELINE_DEPENDENCY_ERROR`.
     PipelineDependencyError,
     StepNotFound,
     StepNotRemovable,
@@ -155,121 +87,17 @@ pub enum ErrorCode {
     StrategyNotFound,
     EntryPointNotFound,
     EntryPointAmbiguous,
-    /// Reserved for future opt-in runtime entry-point loading APIs (e.g.,
-    /// `libloading`-based plugin discovery). No current API path raises this
-    /// error. See protocol-spec §5.2.
     EntryPointRuntimeUnsupported,
-    /// `Registry::discover_internal()` was called but no custom discoverer
-    /// has been configured via `Registry::set_discoverer()`. Rust-specific:
-    /// `apcore-python` has a default filesystem discoverer so this state is
-    /// unreachable there.
-    NoDiscovererConfigured,
-    /// Raised when `AsyncTaskManager::submit` is called at the task-slot limit.
-    /// Cross-language: Python `TASK_LIMIT_EXCEEDED`, TypeScript `TASK_LIMIT_EXCEEDED`.
-    TaskLimitExceeded,
-    /// Raised when a `TaskStore` backend is unreachable or refuses an operation
-    /// (spec v1.50.0, D-92).
-    ///
-    /// `async-tasks.md` declares `TaskStoreError(code=TASK_STORE_UNAVAILABLE)`
-    /// on eight surfaces — every `TaskStore` method and every
-    /// `AsyncTaskManager` method that touches the store — and no SDK defined
-    /// it, so no caller could ever catch it. A declared error type no
-    /// implementation can raise is the "declared surface reaches no mechanism"
-    /// shape PROTOCOL_SPEC §9.1.3 forbids for configuration keys, applied to an
-    /// error contract.
-    ///
-    /// The bundled `InMemoryTaskStore` cannot fail and never raises it; that is
-    /// exactly why the code is **public** rather than raised internally. The
-    /// hosts who need it write the network-backed stores the contract was
-    /// written for, and `AsyncTaskManager` propagates it (D-81) rather than
-    /// mapping a store outage onto "task not found".
-    ///
-    /// Landed late: D-92 was implemented in apcore-python in the v1.50.0 wave
-    /// and missed here and in apcore-typescript. Nothing noticed until
-    /// `error_codes.json` gained a case asserting the code is
-    /// framework-reserved — an SDK that never defined it does not collide, so
-    /// the case is red for exactly the state the decision corrects.
-    TaskStoreUnavailable,
-    /// Raised when `AsyncTaskManager::start_reaper` is called while another
-    /// reaper is already running (async-tasks.md "Contract:
-    /// AsyncTaskManager.start_reaper", A-C-004/A-C-005). This doc comment
-    /// previously cited a decision "A-D-019" claiming the divergence from
-    /// apcore-python's `RuntimeError` and apcore-typescript's plain `Error`
-    /// was intentional and Rust-specific; no such decision exists in
-    /// `docs/spec/*.md` in the apcore repo, and both peers now raise
-    /// `ModuleError` with this same code.
-    ReaperAlreadyRunning,
-    /// Raised when a version constraint string is malformed (e.g., `">="`
-    /// without a digit operand, `"v1.0"` prefix, or a non-semver operand).
-    /// Cross-language: Python `VERSION_CONSTRAINT_INVALID`, TypeScript `VERSION_CONSTRAINT_INVALID`.
     VersionConstraintInvalid,
-    /// Issue #35 / decision D-51 (`features/observability.md` §"Optional
-    /// `parent_id` Override on `inject()`"): the `parent_id` passed to
-    /// `TraceContext::inject_checked` does not match `^[0-9a-f]{16}$`.
-    /// Serializes to `INVALID_PARENT_ID`, the exact code required by the
-    /// `trace_context.json` fixture. Cross-language: Python raises
-    /// `InvalidParentIdError` (a `ValueError`) and TypeScript throws
-    /// `InvalidParentIdError`, both carrying this code.
     InvalidParentId,
-    /// Issue #32 (PROTOCOL_SPEC §2.1.1, multi-module-discovery.md): two or more
-    /// classes in the same file produce the same `class_segment` after
-    /// `snake_case` conversion. The registry rejects the entire file — no
-    /// partial registration is permitted. Details carry `file_path`,
-    /// `class_names`, and `conflicting_segment`. Cross-language:
-    /// Python/TS `MODULE_ID_CONFLICT`.
     ModuleIdConflict,
-    /// Issue #32 (PROTOCOL_SPEC §2.1.1): a derived `class_segment` does not
-    /// conform to the canonical ID grammar (e.g., starts with a digit after
-    /// snake_case conversion). Details carry `file_path`, `class_name`, and
-    /// `segment`. Cross-language: Python/TS `INVALID_SEGMENT`.
     InvalidSegment,
-    /// Issue #32 (PROTOCOL_SPEC §2.1.1, §2.7): the full derived `module_id`
-    /// exceeds `MAX_MODULE_ID_LENGTH` (192 characters). Details carry
-    /// `file_path` and `module_id`. Cross-language: Python/TS `ID_TOO_LONG`.
     IdTooLong,
-    /// Issue #42 (middleware-system.md §1.2): the `CircuitBreakerMiddleware`
-    /// short-circuited a call because the circuit for the (`module_id`,
-    /// `caller_id`) pair is `OPEN`. Details carry `module_id` and `caller_id`.
-    /// Cross-language: Python/TS `CIRCUIT_BREAKER_OPEN`.
-    #[serde(rename = "CIRCUIT_BREAKER_OPEN")]
-    CircuitBreakerOpen,
-    /// Issue #45 (system-modules.md §1.4): `system.control.reload_module` was
-    /// called with both `module_id` and `path_filter` set. Cross-language:
-    /// Python/TS `MODULE_RELOAD_CONFLICT`.
     ModuleReloadConflict,
-    /// Issue #45 (system-modules.md §1.5): a system module failed to register
-    /// during `register_sys_modules` and the caller requested strict failure.
-    /// Cross-language: Python/TS `SYS_MODULE_REGISTRATION_FAILED`.
-    SysModuleRegistrationFailed,
-    /// `APCore::disable()` / `APCore::enable()` was called but `sys_modules` is
-    /// not enabled in the current config. Cross-language: Python `RuntimeError`,
-    /// TypeScript `Error` (sync finding A-007). The Rust SDK uses a typed
-    /// `ModuleError` with this code rather than panicking, matching idiomatic
-    /// Rust error handling.
-    SysModulesDisabled,
-    /// Sync finding D-25: `system.control.update_config` was called with a key
-    /// listed in `RESTRICTED_KEYS`. Cross-language: Python/TS
-    /// `CONFIG_KEY_RESTRICTED`. Distinct from `ConfigInvalid` so consumers
-    /// can match the policy-deny case separately from value-shape errors.
-    ConfigKeyRestricted,
-    /// Issue #62 (streaming.md §"Streaming Module Interface"): a module declares
-    /// `annotations.streaming = true` but does not implement `StreamingModule`
-    /// (i.e. `as_streaming()` returns `None`). The registry rejects the registration.
-    /// Cross-language: Python/TS `STREAMING_INTERFACE_MISMATCH`.
     StreamingInterfaceMismatch,
-    /// Issue #65 (registry-system.md §"Registration Ordering Invariants"): two
-    /// concurrent register() calls for the same module_id — the second is rejected
-    /// because the first is still in the in-flight loading set.
-    /// Cross-language: Python/TS `DUPLICATE_MODULE_ID`.
     DuplicateModuleId,
-    /// Issue #66 (core-executor.md §"Contract: Executor binding to Context"): a
-    /// Context whose `executor` field is already bound to a different Executor
-    /// instance was passed to `Executor::bind_executor` (or the equivalent
-    /// pipeline-entry binding). Cross-executor rebind is rejected by default;
-    /// SDKs that accept silently MUST document the deviation prominently.
-    /// Cross-language: Python/TS `CONTEXT_BINDING_ERROR`.
-    #[serde(rename = "CONTEXT_BINDING_ERROR")]
     ContextBindingError,
+    Official(&'static str),
 }
 
 /// 0.35 Core Contracts P0-2: fail-closed pre-dispatch audit reservation failed wire code.
@@ -280,6 +108,165 @@ pub const AUDIT_RESERVATION_FAILED_CODE: &str = "AUDIT_RESERVATION_FAILED";
 /// Represented via `ModuleError::audit_post_commit_failed` to keep `ErrorCode` source-compatible with 0.34.1.
 pub const AUDIT_POST_COMMIT_FAILED_CODE: &str = "AUDIT_POST_COMMIT_FAILED";
 
+
+impl ErrorCode {
+    /// Construct a reserved official-layer code that is not a Core variant.
+    #[must_use]
+    pub const fn official(code: &'static str) -> Self {
+        Self::Official(code)
+    }
+
+    /// Canonical wire string for this code.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::ACLDenied => "ACL_DENIED",
+            ErrorCode::ModuleNotFound => "MODULE_NOT_FOUND",
+            ErrorCode::ModuleDisabled => "MODULE_DISABLED",
+            ErrorCode::ModuleTimeout => "MODULE_TIMEOUT",
+            ErrorCode::ModuleLoadError => "MODULE_LOAD_ERROR",
+            ErrorCode::ModuleExecuteError => "MODULE_EXECUTE_ERROR",
+            ErrorCode::ReloadFailed => "RELOAD_FAILED",
+            ErrorCode::ExecutionCancelled => "EXECUTION_CANCELLED",
+            ErrorCode::SchemaValidationError => "SCHEMA_VALIDATION_ERROR",
+            ErrorCode::SchemaNotFound => "SCHEMA_NOT_FOUND",
+            ErrorCode::SchemaParseError => "SCHEMA_PARSE_ERROR",
+            ErrorCode::SchemaCircularRef => "SCHEMA_CIRCULAR_REF",
+            ErrorCode::SchemaUnionNoMatch => "SCHEMA_UNION_NO_MATCH",
+            ErrorCode::SchemaUnionAmbiguous => "SCHEMA_UNION_AMBIGUOUS",
+            ErrorCode::SchemaMaxDepthExceeded => "SCHEMA_MAX_DEPTH_EXCEEDED",
+            ErrorCode::CallDepthExceeded => "CALL_DEPTH_EXCEEDED",
+            ErrorCode::CircularCall => "CIRCULAR_CALL",
+            ErrorCode::CallFrequencyExceeded => "CALL_FREQUENCY_EXCEEDED",
+            ErrorCode::CallBudgetExceeded => "CALL_BUDGET_EXCEEDED",
+            ErrorCode::GeneralInvalidInput => "GENERAL_INVALID_INPUT",
+            ErrorCode::InvalidModuleId => "INVALID_MODULE_ID",
+            ErrorCode::GeneralInternalError => "GENERAL_INTERNAL_ERROR",
+            ErrorCode::GeneralNotImplemented => "GENERAL_NOT_IMPLEMENTED",
+            ErrorCode::FuncMissingTypeHint => "FUNC_MISSING_TYPE_HINT",
+            ErrorCode::FuncMissingReturnType => "FUNC_MISSING_RETURN_TYPE",
+            ErrorCode::CircularDependency => "CIRCULAR_DEPENDENCY",
+            ErrorCode::MiddlewareChainError => "MIDDLEWARE_CHAIN_ERROR",
+            ErrorCode::ApprovalDenied => "APPROVAL_DENIED",
+            ErrorCode::ApprovalTimeout => "APPROVAL_TIMEOUT",
+            ErrorCode::ApprovalPending => "APPROVAL_PENDING",
+            ErrorCode::PolicyDenied => "POLICY_DENIED",
+            ErrorCode::PolicyEvaluationError => "POLICY_EVALUATION_ERROR",
+            ErrorCode::VersionIncompatible => "VERSION_INCOMPATIBLE",
+            ErrorCode::ErrorCodeCollision => "ERROR_CODE_COLLISION",
+            ErrorCode::DependencyNotFound => "DEPENDENCY_NOT_FOUND",
+            ErrorCode::DependencyVersionMismatch => "DEPENDENCY_VERSION_MISMATCH",
+            ErrorCode::ErrorFormatterDuplicate => "ERROR_FORMATTER_DUPLICATE",
+            ErrorCode::PipelineAbort => "PIPELINE_ABORT",
+            ErrorCode::PipelineConfigInvalid => "PIPELINE_CONFIG_INVALID",
+            ErrorCode::PipelineConfigurationError => "PIPELINE_CONFIGURATION_ERROR",
+            ErrorCode::PipelineHandlerNotSupported => "PIPELINE_HANDLER_NOT_SUPPORTED",
+            ErrorCode::PipelineStepInsertionAmbiguous => "PIPELINE_STEP_INSERTION_AMBIGUOUS",
+            ErrorCode::PipelineStepError => "PIPELINE_STEP_ERROR",
+            ErrorCode::PipelineStepNotFound => "PIPELINE_STEP_NOT_FOUND",
+            ErrorCode::PipelineDependencyError => "PIPELINE_DEPENDENCY_ERROR",
+            ErrorCode::StepNotFound => "STEP_NOT_FOUND",
+            ErrorCode::StepNotRemovable => "STEP_NOT_REMOVABLE",
+            ErrorCode::StepNotReplaceable => "STEP_NOT_REPLACEABLE",
+            ErrorCode::StepNameDuplicate => "STEP_NAME_DUPLICATE",
+            ErrorCode::StrategyNotFound => "STRATEGY_NOT_FOUND",
+            ErrorCode::EntryPointNotFound => "ENTRY_POINT_NOT_FOUND",
+            ErrorCode::EntryPointAmbiguous => "ENTRY_POINT_AMBIGUOUS",
+            ErrorCode::EntryPointRuntimeUnsupported => "ENTRY_POINT_RUNTIME_UNSUPPORTED",
+            ErrorCode::VersionConstraintInvalid => "VERSION_CONSTRAINT_INVALID",
+            ErrorCode::InvalidParentId => "INVALID_PARENT_ID",
+            ErrorCode::ModuleIdConflict => "MODULE_ID_CONFLICT",
+            ErrorCode::InvalidSegment => "INVALID_SEGMENT",
+            ErrorCode::IdTooLong => "ID_TOO_LONG",
+            ErrorCode::ModuleReloadConflict => "MODULE_RELOAD_CONFLICT",
+            ErrorCode::StreamingInterfaceMismatch => "STREAMING_INTERFACE_MISMATCH",
+            ErrorCode::DuplicateModuleId => "DUPLICATE_MODULE_ID",
+            ErrorCode::ContextBindingError => "CONTEXT_BINDING_ERROR",
+            ErrorCode::Official(code) => code,
+        }
+    }
+}
+
+impl Serialize for ErrorCode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ErrorCode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            "ACL_DENIED" => ErrorCode::ACLDenied,
+            "MODULE_NOT_FOUND" => ErrorCode::ModuleNotFound,
+            "MODULE_DISABLED" => ErrorCode::ModuleDisabled,
+            "MODULE_TIMEOUT" => ErrorCode::ModuleTimeout,
+            "MODULE_LOAD_ERROR" => ErrorCode::ModuleLoadError,
+            "MODULE_EXECUTE_ERROR" => ErrorCode::ModuleExecuteError,
+            "RELOAD_FAILED" => ErrorCode::ReloadFailed,
+            "EXECUTION_CANCELLED" => ErrorCode::ExecutionCancelled,
+            "SCHEMA_VALIDATION_ERROR" => ErrorCode::SchemaValidationError,
+            "SCHEMA_NOT_FOUND" => ErrorCode::SchemaNotFound,
+            "SCHEMA_PARSE_ERROR" => ErrorCode::SchemaParseError,
+            "SCHEMA_CIRCULAR_REF" => ErrorCode::SchemaCircularRef,
+            "SCHEMA_UNION_NO_MATCH" => ErrorCode::SchemaUnionNoMatch,
+            "SCHEMA_UNION_AMBIGUOUS" => ErrorCode::SchemaUnionAmbiguous,
+            "SCHEMA_MAX_DEPTH_EXCEEDED" => ErrorCode::SchemaMaxDepthExceeded,
+            "CALL_DEPTH_EXCEEDED" => ErrorCode::CallDepthExceeded,
+            "CIRCULAR_CALL" => ErrorCode::CircularCall,
+            "CALL_FREQUENCY_EXCEEDED" => ErrorCode::CallFrequencyExceeded,
+            "CALL_BUDGET_EXCEEDED" => ErrorCode::CallBudgetExceeded,
+            "GENERAL_INVALID_INPUT" => ErrorCode::GeneralInvalidInput,
+            "INVALID_MODULE_ID" => ErrorCode::InvalidModuleId,
+            "GENERAL_INTERNAL_ERROR" => ErrorCode::GeneralInternalError,
+            "GENERAL_NOT_IMPLEMENTED" => ErrorCode::GeneralNotImplemented,
+            "FUNC_MISSING_TYPE_HINT" => ErrorCode::FuncMissingTypeHint,
+            "FUNC_MISSING_RETURN_TYPE" => ErrorCode::FuncMissingReturnType,
+            "CIRCULAR_DEPENDENCY" => ErrorCode::CircularDependency,
+            "MIDDLEWARE_CHAIN_ERROR" => ErrorCode::MiddlewareChainError,
+            "APPROVAL_DENIED" => ErrorCode::ApprovalDenied,
+            "APPROVAL_TIMEOUT" => ErrorCode::ApprovalTimeout,
+            "APPROVAL_PENDING" => ErrorCode::ApprovalPending,
+            "POLICY_DENIED" => ErrorCode::PolicyDenied,
+            "POLICY_EVALUATION_ERROR" => ErrorCode::PolicyEvaluationError,
+            "VERSION_INCOMPATIBLE" => ErrorCode::VersionIncompatible,
+            "ERROR_CODE_COLLISION" => ErrorCode::ErrorCodeCollision,
+            "DEPENDENCY_NOT_FOUND" => ErrorCode::DependencyNotFound,
+            "DEPENDENCY_VERSION_MISMATCH" => ErrorCode::DependencyVersionMismatch,
+            "ERROR_FORMATTER_DUPLICATE" => ErrorCode::ErrorFormatterDuplicate,
+            "PIPELINE_ABORT" => ErrorCode::PipelineAbort,
+            "PIPELINE_CONFIG_INVALID" => ErrorCode::PipelineConfigInvalid,
+            "PIPELINE_CONFIGURATION_ERROR" => ErrorCode::PipelineConfigurationError,
+            "PIPELINE_HANDLER_NOT_SUPPORTED" => ErrorCode::PipelineHandlerNotSupported,
+            "PIPELINE_STEP_INSERTION_AMBIGUOUS" => ErrorCode::PipelineStepInsertionAmbiguous,
+            "PIPELINE_STEP_ERROR" => ErrorCode::PipelineStepError,
+            "PIPELINE_STEP_NOT_FOUND" => ErrorCode::PipelineStepNotFound,
+            "PIPELINE_DEPENDENCY_ERROR" => ErrorCode::PipelineDependencyError,
+            "STEP_NOT_FOUND" => ErrorCode::StepNotFound,
+            "STEP_NOT_REMOVABLE" => ErrorCode::StepNotRemovable,
+            "STEP_NOT_REPLACEABLE" => ErrorCode::StepNotReplaceable,
+            "STEP_NAME_DUPLICATE" => ErrorCode::StepNameDuplicate,
+            "STRATEGY_NOT_FOUND" => ErrorCode::StrategyNotFound,
+            "ENTRY_POINT_NOT_FOUND" => ErrorCode::EntryPointNotFound,
+            "ENTRY_POINT_AMBIGUOUS" => ErrorCode::EntryPointAmbiguous,
+            "ENTRY_POINT_RUNTIME_UNSUPPORTED" => ErrorCode::EntryPointRuntimeUnsupported,
+            "VERSION_CONSTRAINT_INVALID" => ErrorCode::VersionConstraintInvalid,
+            "INVALID_PARENT_ID" => ErrorCode::InvalidParentId,
+            "MODULE_ID_CONFLICT" => ErrorCode::ModuleIdConflict,
+            "INVALID_SEGMENT" => ErrorCode::InvalidSegment,
+            "ID_TOO_LONG" => ErrorCode::IdTooLong,
+            "MODULE_RELOAD_CONFLICT" => ErrorCode::ModuleReloadConflict,
+            "STREAMING_INTERFACE_MISMATCH" => ErrorCode::StreamingInterfaceMismatch,
+            "DUPLICATE_MODULE_ID" => ErrorCode::DuplicateModuleId,
+            "CONTEXT_BINDING_ERROR" => ErrorCode::ContextBindingError,
+            other => match official_static(other) {
+                Some(code) => ErrorCode::Official(code),
+                None => return Err(serde::de::Error::custom("unknown error code")),
+            },
+        })
+    }
+}
+
 impl ErrorCode {
     /// All `ErrorCode` variants defined by the protocol.
     ///
@@ -287,9 +274,6 @@ impl ErrorCode {
     /// the framework reserved-code set is derived (mirrors Python
     /// `_collect_framework_codes` and TypeScript `collectFrameworkCodes`).
     pub const ALL: &'static [ErrorCode] = &[
-        ErrorCode::ConfigNotFound,
-        ErrorCode::ConfigInvalid,
-        ErrorCode::ACLRuleError,
         ErrorCode::ACLDenied,
         ErrorCode::ModuleNotFound,
         ErrorCode::ModuleDisabled,
@@ -315,15 +299,6 @@ impl ErrorCode {
         ErrorCode::GeneralNotImplemented,
         ErrorCode::FuncMissingTypeHint,
         ErrorCode::FuncMissingReturnType,
-        ErrorCode::BindingInvalidTarget,
-        ErrorCode::BindingModuleNotFound,
-        ErrorCode::BindingCallableNotFound,
-        ErrorCode::BindingNotCallable,
-        ErrorCode::BindingSchemaMissing,
-        ErrorCode::BindingSchemaInferenceFailed,
-        ErrorCode::BindingSchemaModeConflict,
-        ErrorCode::BindingStrictSchemaIncompatible,
-        ErrorCode::BindingFileInvalid,
         ErrorCode::CircularDependency,
         ErrorCode::MiddlewareChainError,
         ErrorCode::ApprovalDenied,
@@ -335,12 +310,6 @@ impl ErrorCode {
         ErrorCode::ErrorCodeCollision,
         ErrorCode::DependencyNotFound,
         ErrorCode::DependencyVersionMismatch,
-        ErrorCode::ConfigNamespaceDuplicate,
-        ErrorCode::ConfigNamespaceReserved,
-        ErrorCode::ConfigEnvPrefixConflict,
-        ErrorCode::ConfigMountError,
-        ErrorCode::ConfigBindError,
-        ErrorCode::ConfigEnvMapConflict,
         ErrorCode::ErrorFormatterDuplicate,
         ErrorCode::PipelineAbort,
         ErrorCode::PipelineConfigInvalid,
@@ -358,20 +327,12 @@ impl ErrorCode {
         ErrorCode::EntryPointNotFound,
         ErrorCode::EntryPointAmbiguous,
         ErrorCode::EntryPointRuntimeUnsupported,
-        ErrorCode::NoDiscovererConfigured,
-        ErrorCode::TaskLimitExceeded,
-        ErrorCode::TaskStoreUnavailable,
-        ErrorCode::ReaperAlreadyRunning,
         ErrorCode::VersionConstraintInvalid,
         ErrorCode::InvalidParentId,
         ErrorCode::ModuleIdConflict,
         ErrorCode::InvalidSegment,
         ErrorCode::IdTooLong,
-        ErrorCode::CircuitBreakerOpen,
         ErrorCode::ModuleReloadConflict,
-        ErrorCode::SysModuleRegistrationFailed,
-        ErrorCode::SysModulesDisabled,
-        ErrorCode::ConfigKeyRestricted,
         ErrorCode::StreamingInterfaceMismatch,
         ErrorCode::DuplicateModuleId,
         ErrorCode::ContextBindingError,
@@ -385,10 +346,7 @@ impl ErrorCode {
     /// if serde serialization unexpectedly fails (should never occur).
     #[must_use]
     pub fn wire_str(self) -> String {
-        match serde_json::to_value(self) {
-            Ok(serde_json::Value::String(code)) => code,
-            _ => format!("{self:?}"),
-        }
+        self.as_str().to_string()
     }
 }
 
@@ -407,6 +365,11 @@ pub static FRAMEWORK_CODES: std::sync::LazyLock<HashSet<String>> = std::sync::La
         .collect();
     codes.insert(AUDIT_RESERVATION_FAILED_CODE.to_string());
     codes.insert(AUDIT_POST_COMMIT_FAILED_CODE.to_string());
+    for layer in OFFICIAL_LAYER_IDS {
+        if let Some(reserved) = official_layer_reserved_codes(layer) {
+            codes.extend(reserved.iter().map(|code| (*code).to_string()));
+        }
+    }
     codes
 });
 
@@ -492,6 +455,10 @@ static OFFICIAL_RESERVED_ALL: std::sync::LazyLock<HashSet<&'static str>> =
         }
         all
     });
+
+fn official_static(code: &str) -> Option<&'static str> {
+    OFFICIAL_RESERVED_ALL.iter().find(|candidate| **candidate == code).copied()
+}
 
 static NEXT_AUTHORITY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -587,7 +554,7 @@ fn reserved_code_reason(code: &str) -> Option<Cow<'static, str>> {
 /// `EXECUTION_CANCELLED` is retryable (D-135) in the sense §8.6 gives it: the
 /// same call sent again WITH A FRESH `CancelToken` may succeed. A retry inside
 /// the pipeline reuses the call's own token, which stays cancelled, so
-/// [`crate::middleware::RetryMiddleware`] re-raising it cannot resurrect a call
+/// retry middleware re-raising it cannot resurrect a call
 /// the caller cancelled.
 ///
 /// `MODULE_EXECUTE_ERROR` (§8.6 "Depends" — on the module's
@@ -619,14 +586,11 @@ pub fn retryable_for_code(code: ErrorCode) -> Option<bool> {
         // way, and `RetryMiddleware` in all three gates on
         // `retryable == Some(true)` — so omitting it here meant the peers
         // auto-retried a submission this SDK surfaced to the caller (ERR-003).
-        | ErrorCode::TaskLimitExceeded
-        | ErrorCode::TaskStoreUnavailable
         | ErrorCode::ReloadFailed
         // D-135: retried with a fresh token, and the circuit closes again after
         // its recovery window — the code alone carries the default, not only
         // the middleware's builder.
-        | ErrorCode::ExecutionCancelled
-        | ErrorCode::CircuitBreakerOpen => Some(true),
+        | ErrorCode::ExecutionCancelled => Some(true),
 
         // §8.6 "No", grouped by why retrying cannot help.
         //
@@ -647,7 +611,6 @@ pub fn retryable_for_code(code: ErrorCode) -> Option<bool> {
         // autonomous caller most needs (apcore#36). `APPROVAL_PENDING` is
         // non-retryable because the caller should poll, not re-submit.
         | ErrorCode::ACLDenied
-        | ErrorCode::ACLRuleError
         | ErrorCode::ApprovalDenied
         | ErrorCode::ApprovalPending
         | ErrorCode::PolicyDenied
@@ -673,34 +636,34 @@ pub fn retryable_for_code(code: ErrorCode) -> Option<bool> {
         | ErrorCode::SchemaCircularRef
         | ErrorCode::SchemaMaxDepthExceeded
         // Binding faults: the binding declaration needs fixing.
-        | ErrorCode::BindingInvalidTarget
-        | ErrorCode::BindingModuleNotFound
-        | ErrorCode::BindingCallableNotFound
-        | ErrorCode::BindingNotCallable
-        | ErrorCode::BindingFileInvalid
-        | ErrorCode::BindingSchemaMissing
-        | ErrorCode::BindingSchemaInferenceFailed
-        | ErrorCode::BindingSchemaModeConflict
-        | ErrorCode::BindingStrictSchemaIncompatible
         // Authoring faults: the module's own signature needs a developer.
         | ErrorCode::FuncMissingTypeHint
         | ErrorCode::FuncMissingReturnType
         // §9.12.4: every config error is non-retryable. `CONFIG_KEY_RESTRICTED`
         // is not a table row but is a config error, so the categorical MUST
         // reaches it too.
-        | ErrorCode::ConfigNotFound
-        | ErrorCode::ConfigInvalid
-        | ErrorCode::ConfigNamespaceDuplicate
-        | ErrorCode::ConfigNamespaceReserved
-        | ErrorCode::ConfigEnvPrefixConflict
-        | ErrorCode::ConfigMountError
-        | ErrorCode::ConfigBindError
-        | ErrorCode::ConfigEnvMapConflict
-        | ErrorCode::ConfigKeyRestricted
         // D-135: a configuration error does not go away on retry; set
         // explicitly rather than left unset.
         | ErrorCode::PipelineConfigurationError => Some(false),
 
+        // Official-layer codes keep their declared recovery metadata. These
+        // are reserved by the static table, not Core enum variants.
+        ErrorCode::Official(code)
+            if code.starts_with("CONFIG_")
+                || code.starts_with("BINDING_")
+                || code == "ACL_RULE_ERROR"
+                || code == "REAPER_ALREADY_RUNNING" =>
+        {
+            Some(false)
+        }
+        ErrorCode::Official(code)
+            if code == "CIRCUIT_OPEN"
+                || code == "CIRCUIT_BREAKER_OPEN"
+                || code == "TASK_LIMIT_EXCEEDED"
+                || code == "TASK_STORE_UNAVAILABLE" =>
+        {
+            Some(true)
+        }
         // Unlisted codes (e.g. MODULE_EXECUTE_ERROR) stay unset — see the
         // scope note above.
         _ => None,
@@ -734,9 +697,6 @@ pub fn user_fixable_for_code(code: ErrorCode) -> Option<bool> {
         // A malformed `parent_id` override is supplied by the caller, so the
         // caller can fix it by passing a valid 16-hex span id.
         | ErrorCode::InvalidParentId
-        | ErrorCode::BindingSchemaInferenceFailed
-        | ErrorCode::BindingSchemaModeConflict
-        | ErrorCode::BindingStrictSchemaIncompatible
         | ErrorCode::DependencyNotFound
         | ErrorCode::DependencyVersionMismatch => Some(true),
         // Governance / system / structural / transient — not caller-fixable by input:
@@ -751,6 +711,9 @@ pub fn user_fixable_for_code(code: ErrorCode) -> Option<bool> {
         | ErrorCode::CallFrequencyExceeded
         | ErrorCode::CallBudgetExceeded
         | ErrorCode::GeneralInternalError => Some(false),
+        // Official-layer codes.
+        ErrorCode::Official(code) if code.starts_with("BINDING_") => Some(true),
+        ErrorCode::Official(code) if code.starts_with("CONFIG_") => Some(false),
         // Unlisted codes (e.g. MODULE_EXECUTE_ERROR) stay unset.
         _ => None,
     }
@@ -910,6 +873,37 @@ impl ModuleError {
         Ok(error)
     }
 
+    /// Construct an error for a code pre-reserved for the token's official layer.
+    ///
+    /// Use [`Self::wire_code`] to inspect the layer code after a typed bridge
+    /// variant is removed. Construction does not mutate the error-code registry.
+    ///
+    /// # Errors
+    /// Returns an error-code collision if the code is outside the token's layer.
+    pub fn new_official(
+        token: &OfficialLayerToken,
+        code: &str,
+        message: impl Into<String>,
+    ) -> Result<Self, ModuleError> {
+        let layer = token.layer_id();
+        if !official_layer_reserved_codes(layer).is_some_and(|codes| codes.contains(&code)) {
+            return Err(Self::new(
+                ErrorCode::ErrorCodeCollision,
+                format!("Error code '{code}' is not reserved for official layer '{layer}'"),
+            ));
+        }
+
+        let deserializer = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(code);
+        if let Ok(typed_code) = ErrorCode::deserialize(deserializer) {
+            if !matches!(typed_code, ErrorCode::Official(_)) {
+                return Ok(Self::new(typed_code, message));
+            }
+        }
+        let mut error = Self::new(ErrorCode::ModuleExecuteError, message);
+        error.store_wire_code(Some(code.to_owned()));
+        Ok(error)
+    }
+
     /// Return the code written to the top-level wire `code` field.
     #[must_use]
     pub fn wire_code(&self) -> Cow<'_, str> {
@@ -1053,41 +1047,6 @@ impl ModuleError {
         err.with_details(details)
     }
 
-    /// A `TaskStore` backend is unreachable or refused an operation (D-92).
-    ///
-    /// The counterpart of apcore-python's `TaskStoreError` and
-    /// apcore-typescript's `TaskStoreError`. Rust carries the type as an
-    /// `ErrorCode` variant plus this constructor rather than a per-error
-    /// struct, which is how every other error in this SDK is shaped.
-    ///
-    /// The bundled `InMemoryTaskStore` cannot fail and never calls this; it is
-    /// public because the hosts who need it are the ones writing the
-    /// network-backed stores `async-tasks.md` was written for. Details carry
-    /// `operation` and `reason` when supplied, matching both peers.
-    #[must_use]
-    pub fn task_store_unavailable(operation: &str, reason: &str) -> Self {
-        let mut detail = if operation.is_empty() {
-            "TaskStore is unavailable".to_string()
-        } else {
-            format!("TaskStore operation '{operation}' failed")
-        };
-        if !reason.is_empty() {
-            detail = format!("{detail}: {reason}");
-        }
-        let mut err = Self::new(ErrorCode::TaskStoreUnavailable, detail);
-        let mut details: HashMap<String, serde_json::Value> = HashMap::new();
-        if !operation.is_empty() {
-            details.insert("operation".to_string(), serde_json::json!(operation));
-        }
-        if !reason.is_empty() {
-            details.insert("reason".to_string(), serde_json::json!(reason));
-        }
-        if !details.is_empty() {
-            err = err.with_details(details);
-        }
-        err
-    }
-
     /// Builder for `ACL_DENIED` carrying the default AI recovery guidance and
     /// the structured caller/target detail (apcore#37).
     ///
@@ -1106,7 +1065,7 @@ impl ModuleError {
     /// unauthenticated caller, which is what both peers put there and what the
     /// cross-language contract pins. The message and guidance name the
     /// **resolved sentinel** `@external`, which is the identity the ACL itself
-    /// matched: [`ACL::check_access`](crate::acl::ACL::check_access) resolves a
+    /// matched: a host access provider resolves a
     /// `None` caller to `@external` before evaluating any rule, and the
     /// `AuditEntry` for this very denial records `@external` too.
     ///
@@ -1121,7 +1080,7 @@ impl ModuleError {
         // INVARIANT: the same sentinel `ACL::check_inner` resolves `None` to
         // before matching, and the one `build_audit_entry` records. Keep the
         // three surfaces (audit, message, guidance) naming one identity.
-        let caller = caller_id.unwrap_or(crate::acl::EXTERNAL_CALLER);
+        let caller = caller_id.unwrap_or(crate::acl_provider::EXTERNAL_CALLER);
         let mut details = HashMap::new();
         details.insert("caller_id".to_string(), serde_json::json!(caller_id));
         details.insert("target_id".to_string(), serde_json::json!(target_id));
@@ -1141,7 +1100,7 @@ impl ModuleError {
         let mut details = HashMap::new();
         details.insert("name".to_string(), serde_json::json!(name));
         Self::new(
-            ErrorCode::ConfigNamespaceDuplicate,
+            ErrorCode::official("CONFIG_NAMESPACE_DUPLICATE"),
             format!("Namespace '{name}' is already registered"),
         )
         .with_details(details)
@@ -1152,7 +1111,7 @@ impl ModuleError {
         let mut details = HashMap::new();
         details.insert("name".to_string(), serde_json::json!(name));
         Self::new(
-            ErrorCode::ConfigNamespaceReserved,
+            ErrorCode::official("CONFIG_NAMESPACE_RESERVED"),
             format!("Namespace '{name}' is reserved"),
         )
         .with_details(details)
@@ -1163,7 +1122,7 @@ impl ModuleError {
         let mut details = HashMap::new();
         details.insert("env_prefix".to_string(), serde_json::json!(prefix));
         Self::new(
-            ErrorCode::ConfigEnvPrefixConflict,
+            ErrorCode::official("CONFIG_ENV_PREFIX_CONFLICT"),
             format!("env_prefix '{prefix}' conflicts with reserved pattern"),
         )
         .with_details(details)
@@ -1175,7 +1134,7 @@ impl ModuleError {
         details.insert("env_var".to_string(), serde_json::json!(env_var));
         details.insert("owner".to_string(), serde_json::json!(owner));
         Self::new(
-            ErrorCode::ConfigEnvMapConflict,
+            ErrorCode::official("CONFIG_ENV_MAP_CONFLICT"),
             format!("Environment variable '{env_var}' is already mapped by '{owner}'"),
         )
         .with_details(details)
@@ -1186,7 +1145,7 @@ impl ModuleError {
         let mut details = HashMap::new();
         details.insert("namespace".to_string(), serde_json::json!(namespace));
         Self::new(
-            ErrorCode::ConfigMountError,
+            ErrorCode::official("CONFIG_MOUNT_ERROR"),
             format!("Mount failed for '{namespace}': {reason}"),
         )
         .with_details(details)
@@ -1197,7 +1156,7 @@ impl ModuleError {
         let mut details = HashMap::new();
         details.insert("namespace".to_string(), serde_json::json!(namespace));
         Self::new(
-            ErrorCode::ConfigBindError,
+            ErrorCode::official("CONFIG_BIND_ERROR"),
             format!("Bind failed for '{namespace}': {reason}"),
         )
         .with_details(details)
@@ -1360,28 +1319,6 @@ impl ModuleError {
         .with_details(details)
     }
 
-    /// Builder for `CIRCUIT_OPEN` (Issue #42, middleware-system.md §1.2).
-    ///
-    /// Returned by `CircuitBreakerMiddleware::before` when the circuit for the
-    /// given `(module_id, caller_id)` pair is `OPEN`. The error carries
-    /// `details["module_id"]` and `details["caller_id"]`.
-    #[must_use]
-    pub fn circuit_breaker_open(module_id: &str, caller_id: &str) -> Self {
-        let mut details = HashMap::new();
-        details.insert("module_id".to_string(), serde_json::json!(module_id));
-        details.insert("caller_id".to_string(), serde_json::json!(caller_id));
-        Self::new(
-            ErrorCode::CircuitBreakerOpen,
-            format!("Circuit open for module '{module_id}' (caller '{caller_id}') — call rejected"),
-        )
-        .with_details(details)
-        .with_retryable(true)
-        .with_ai_guidance(
-            "The downstream module is temporarily unavailable. The circuit will probe \
-             after the recovery window elapses; retry the request after a short delay.",
-        )
-    }
-
     /// Builder for `STREAMING_INTERFACE_MISMATCH` (Issue #62).
     #[must_use]
     pub fn streaming_interface_mismatch(
@@ -1541,7 +1478,7 @@ impl ModuleError {
             ErrorCode::IdTooLong,
             format!(
                 "Derived module_id '{module_id}' exceeds maximum length of {} characters",
-                crate::registry::multi_class::MAX_MODULE_ID_LEN
+                crate::registry::registry::MAX_MODULE_ID_LENGTH
             ),
         )
         .with_details(details)

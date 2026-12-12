@@ -14,6 +14,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- Move filesystem discovery, configuration parsing, ACL evaluation, and system modules to Kit. Core retains explicit in-memory registry and execution APIs.
+- Remove the `config` Cargo feature and legacy Config-taking constructors. Hosts assemble a governed Executor with typed `ExecutorSettings`.
+- Remove the Core OTLP transport, HTTP webhook and file event subscribers, and automatic filesystem watcher.
+- Remove the `events`, `events-file`, and `observability` Cargo features and their HTTP, file I/O, and watcher dependencies.
+- Remove `apcore::events` and the emitter setters on `Registry` and `Executor`. Register a Core observer or use the Kit runtime bridges to deliver events to subscribers.
+- Remove `apcore::observability` and its crate-root exports. Use `apcore::perception` for bounded in-memory collectors and `apcore_kit::ops` for host metrics and usage exports. Hosts can link their own tracing spans via `TraceContext::inbound_parent_id` and `TraceContext::inject_checked`.
+- Move the concrete retry middleware, its configuration, and `RETRY_COUNT_BASE` to `apcore_kit::runtime`.
+- Move circuit breaker middleware, its builder and state, and the open-circuit error constructor to `apcore_kit::runtime`. Core retains the circuit breaker wire error code.
+- Move background task execution, task storage, and retention cleanup to `apcore_kit::runtime`. Core retains the error codes used by task hosts.
+
 ## [0.34.1] - 2026-12-02
 
 ### Fixed
