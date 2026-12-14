@@ -4,16 +4,13 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use async_trait::async_trait;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::clock::{Clock, SystemClock};
-use crate::context::Context;
-use crate::errors::ModuleError;
-use crate::middleware::Middleware;
+use crate::resources::OutcomeObserver;
 
 static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -194,55 +191,34 @@ impl ErrorHistory {
 }
 
 #[derive(Debug)]
-pub struct ErrorHistoryPerceptionMiddleware {
+pub struct ErrorHistoryObserver {
     history: Arc<ErrorHistory>,
 }
 
-impl ErrorHistoryPerceptionMiddleware {
+impl ErrorHistoryObserver {
     #[must_use]
     pub fn new(history: Arc<ErrorHistory>) -> Self {
         Self { history }
     }
 }
 
-#[async_trait]
-impl Middleware for ErrorHistoryPerceptionMiddleware {
-    fn name(&self) -> &'static str {
-        "error_history"
-    }
-
-    async fn before(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
-    }
-
-    async fn after(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _output: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
-    }
-
-    async fn on_error(
-        &self,
-        module_id: &str,
-        _inputs: Value,
-        error: &ModuleError,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        self.history.record(
-            error.wire_code().into_owned(),
-            module_id,
-            &error.message,
-            None,
-        );
-        Ok(None)
+impl OutcomeObserver for ErrorHistoryObserver {
+    fn observe(&self, redacted_outcome: &Value) {
+        let module_outcome = redacted_outcome
+            .get("module_outcome")
+            .and_then(Value::as_str);
+        let error_code = redacted_outcome.get("error_code").and_then(Value::as_str);
+        if module_outcome != Some("error") && error_code.is_none() {
+            return;
+        }
+        let Some(module_id) = redacted_outcome.get("module_id").and_then(Value::as_str) else {
+            return;
+        };
+        let code = error_code.unwrap_or("MODULE_ERROR");
+        let message = redacted_outcome
+            .get("error_message")
+            .and_then(Value::as_str)
+            .unwrap_or(code);
+        self.history.record(code, module_id, message, None);
     }
 }

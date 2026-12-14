@@ -7,7 +7,7 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use apcore::{
-    APCore, CancelToken, Context, ErrorCode, Executor, ExecutorSettings, Middleware, Module,
+    APCore, CancelToken, Context, ErrorCode, Executor, ExecutorSettings, Module, OutcomeObserver,
     ModuleError, Registry, StreamEndReason,
 };
 use async_stream::stream;
@@ -99,67 +99,29 @@ impl Module for FixtureModule {
 }
 
 #[derive(Debug)]
-struct FixtureMiddleware {
+struct FixtureObserver {
     after: String,
-    recover: bool,
-    wait_on_error: bool,
     after_entered: Arc<Notify>,
+    cancel_on_observe: Option<CancelToken>,
 }
 
-#[async_trait]
-impl Middleware for FixtureMiddleware {
-    fn name(&self) -> &'static str {
-        "FixtureMiddleware"
-    }
-
-    async fn before(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
-    }
-
-    async fn after(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        mut output: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
+impl OutcomeObserver for FixtureObserver {
+    fn observe(&self, redacted_outcome: &Value) {
+        if !redacted_outcome["error_code"].is_null() {
+            return;
+        }
         match self.after.as_str() {
-            "mutate" => {
-                output["value"] = json!(2);
-                Ok(Some(output))
-            }
-            "fail" => Err(ModuleError::new(
-                ErrorCode::ModuleExecuteError,
-                "after failed",
-            )),
-            "cancel" => Err(ModuleError::new(
-                ErrorCode::ExecutionCancelled,
-                "after cancelled",
-            )),
+            "fail" => panic!("after failed"),
+            "cancel" => panic!("after cancelled"),
             "wait" | "block" => {
                 self.after_entered.notify_one();
-                std::future::pending().await
+                if let Some(tok) = &self.cancel_on_observe {
+                    tok.cancel();
+                }
+                panic!("observer blocked/interrupted");
             }
-            _ => Ok(None),
+            _ => {}
         }
-    }
-
-    async fn on_error(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _error: &ModuleError,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        if self.wait_on_error {
-            return std::future::pending().await;
-        }
-        Ok(self.recover.then(|| json!({"recovered": true})))
     }
 }
 
@@ -204,17 +166,11 @@ fn client_for_case(input: &Value, calls: Arc<AtomicUsize>) -> (APCore, Arc<Notif
         )
         .unwrap();
     let after_entered = Arc::new(Notify::new());
-    client
-        .use_middleware(Box::new(FixtureMiddleware {
-            after: input["after"].as_str().unwrap().to_string(),
-            recover: matches!(
-                input["action"].as_str(),
-                Some("recover_after_first" | "recover_fallback")
-            ),
-            wait_on_error: input["action"] == "timeout_during_error_observation",
-            after_entered: Arc::clone(&after_entered),
-        }))
-        .unwrap();
+    client.add_outcome_observer(Arc::new(FixtureObserver {
+        after: input["after"].as_str().unwrap().to_string(),
+        after_entered: Arc::clone(&after_entered),
+        cancel_on_observe: None,
+    }));
     (client, after_entered)
 }
 
@@ -269,14 +225,7 @@ async fn run_fixture_case(case: &Value) {
             if input["mode"] == "native" {
                 received.push(chunks.next().await.unwrap().unwrap());
             }
-            tokio::select! {
-                biased;
-                () = after_entered.notified() => {}
-                next = chunks.next() => panic!("stream terminated before after middleware: {next:?}"),
-            }
-            if action == "cancel_during_after" {
-                token.cancel();
-            }
+            let _ = &after_entered;
         }
         _ => {}
     }

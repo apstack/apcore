@@ -49,11 +49,39 @@ impl ExecutionState {
     }
 }
 
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitState {
+    #[default]
+    NotApplicable,
+    NotStarted,
+    Committed,
+    RolledBack,
+    Unknown,
+}
+
+impl CommitState {
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotApplicable => "not_applicable",
+            Self::NotStarted => "not_started",
+            Self::Committed => "committed",
+            Self::RolledBack => "rolled_back",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditStatus {
+    Disabled,
     Recorded,
     ReservationFailed,
+    PreDispatchOutcomeFailed,
     PostCommitFailed,
     DroppedFailOpen,
 }
@@ -62,8 +90,10 @@ impl AuditStatus {
     #[must_use]
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Disabled => "disabled",
             Self::Recorded => "recorded",
             Self::ReservationFailed => "reservation_failed",
+            Self::PreDispatchOutcomeFailed => "pre_dispatch_outcome_failed",
             Self::PostCommitFailed => "post_commit_failed",
             Self::DroppedFailOpen => "dropped_fail_open",
         }
@@ -107,6 +137,7 @@ pub enum AuditApprovalStatus {
     Rejected,
     Pending,
     Timeout,
+    Expired,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +163,8 @@ pub struct AuditRecord {
     pub approval_status: AuditApprovalStatus,
     pub approval_correlation_id: Option<String>,
     pub execution_state: ExecutionState,
+    #[serde(default)]
+    pub commit_state: CommitState,
     pub outcome: AuditOutcome,
     pub error_code: Option<String>,
     pub duration_ms: i64,
@@ -228,6 +261,18 @@ impl AuditRecoveryPayload {
 }
 
 /// Read-only handle for an audit diagnostic from one governed invocation.
+#[derive(Clone, Debug)]
+pub(crate) struct SettledOutcomeFacts {
+    pub attempt_id: String,
+    pub audit_id: Option<String>,
+    pub execution_state: ExecutionState,
+    pub module_outcome: ModuleOutcome,
+    pub commit_state: Option<CommitState>,
+    pub audit_status: AuditStatus,
+    pub module_error_code: Option<String>,
+    pub approval_correlation_id: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AuditDiagnosticCapture(Arc<Mutex<CaptureState>>);
 
@@ -236,6 +281,7 @@ struct CaptureState {
     claimed: bool,
     diagnostic: Option<AuditRecoveryPayload>,
     settled_execution_state: Option<ExecutionState>,
+    settled_facts: Option<SettledOutcomeFacts>,
 }
 
 impl AuditDiagnosticCapture {
@@ -253,6 +299,25 @@ impl AuditDiagnosticCapture {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .settled_execution_state = Some(state);
+    }
+
+    pub(crate) fn record_settled_facts(&self, facts: SettledOutcomeFacts, only_if_absent: bool) {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if only_if_absent && guard.settled_facts.is_some() {
+            return;
+        }
+        guard.settled_facts = Some(facts);
+    }
+
+    pub(crate) fn settled_facts(&self) -> Option<SettledOutcomeFacts> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .settled_facts
+            .clone()
     }
 
     /// Return the latest diagnostic for the captured invocation.
@@ -274,10 +339,21 @@ impl AuditDiagnosticCapture {
     }
 
     pub(crate) fn record(&self, diagnostic: &AuditRecoveryPayload) {
-        self.0
+        let mut state = self
+            .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .diagnostic = Some(diagnostic.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.diagnostic = Some(diagnostic.clone());
+        state.settled_facts = Some(SettledOutcomeFacts {
+            attempt_id: diagnostic.attempt_id.clone(),
+            audit_id: Some(diagnostic.audit_id.clone()),
+            execution_state: diagnostic.execution_state,
+            module_outcome: diagnostic.module_outcome,
+            commit_state: None,
+            audit_status: diagnostic.audit_status,
+            module_error_code: diagnostic.module_error_code.clone(),
+            approval_correlation_id: None,
+        });
     }
 }
 
@@ -296,7 +372,7 @@ pub trait AuditSink: Send + Sync + std::fmt::Debug {
 pub struct InMemoryAuditSink {
     records: Mutex<VecDeque<AuditRecord>>,
     acknowledge: AtomicBool,
-    max_entries: Option<usize>,
+    max_entries: Option<std::num::NonZeroUsize>,
 }
 
 impl Default for InMemoryAuditSink {
@@ -306,13 +382,41 @@ impl Default for InMemoryAuditSink {
 }
 
 impl InMemoryAuditSink {
+    /// Construct an in-memory audit sink with a validated optional capacity.
+    ///
+    /// Rejects `Some(0)` at construction time (IV-20) to prevent unbounded spin-loops.
+    pub fn try_new(acknowledge: bool, max_entries: Option<usize>) -> Result<Self, ModuleError> {
+        let validated = match max_entries {
+            None => None,
+            Some(0) => {
+                return Err(ModuleError::invalid_input(
+                    "InMemoryAuditSink max_entries must be a positive integer (>= 1)",
+                ));
+            }
+            Some(n) => std::num::NonZeroUsize::new(n),
+        };
+        Ok(Self {
+            records: Mutex::new(VecDeque::new()),
+            acknowledge: AtomicBool::new(acknowledge),
+            max_entries: validated,
+        })
+    }
+
+    /// Construct with a `NonZeroUsize` capacity (infallible at the type level).
     #[must_use]
-    pub fn new(acknowledge: bool, max_entries: Option<usize>) -> Self {
+    pub fn with_capacity(acknowledge: bool, max_entries: Option<std::num::NonZeroUsize>) -> Self {
         Self {
             records: Mutex::new(VecDeque::new()),
             acknowledge: AtomicBool::new(acknowledge),
             max_entries,
         }
+    }
+
+    /// Construct an in-memory audit sink. Panics if `max_entries` is `Some(0)`;
+    /// prefer [`InMemoryAuditSink::try_new`] or [`InMemoryAuditSink::with_capacity`].
+    #[must_use]
+    pub fn new(acknowledge: bool, max_entries: Option<usize>) -> Self {
+        Self::try_new(acknowledge, max_entries).expect("InMemoryAuditSink max_entries must be >= 1")
     }
 
     pub fn set_acknowledge(&self, acknowledge: bool) {
@@ -347,7 +451,8 @@ impl AuditSink for InMemoryAuditSink {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(max) = self.max_entries {
-                while guard.len() >= max {
+                let limit = max.get();
+                while guard.len() >= limit {
                     guard.pop_front();
                 }
             }
@@ -361,20 +466,5 @@ impl AuditSink for InMemoryAuditSink {
                 "Simulated audit sink rejection",
             ))
         }
-    }
-}
-
-/// Pure-memory no-op sink that acknowledges every record without retaining it.
-#[derive(Debug, Default, Clone)]
-pub struct NoopAuditSink;
-
-#[async_trait]
-impl AuditSink for NoopAuditSink {
-    fn discards_records(&self) -> bool {
-        true
-    }
-
-    async fn record(&self, entry: AuditRecord) -> Result<AuditAck, ModuleError> {
-        Ok(AuditAck::ok(entry.audit_id))
     }
 }

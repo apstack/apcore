@@ -4,14 +4,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use apcore::approval::{
-    ApprovalBinding, ApprovalConsumeResult, ApprovalVerification, GovernedApprovalHandler,
+    ApprovalBinding, ApprovalConsumeResult, ApprovalHandler, ApprovalVerification,
 };
 use apcore::context::Context;
 use apcore::module::{Module, ModuleAnnotations};
 use apcore::registry::registry::{ModuleDescriptor, Registry};
 use apcore::{
     AllowAllAuthorizer, DenyAllAuthorizer, ExecutionPolicy, Executor, GovernanceState,
-    GovernedConfig, NoopAuditSink,
+    GovernedConfig, InMemoryAuditSink,
 };
 use serde_json::{json, Value};
 
@@ -29,7 +29,7 @@ fn load_fixture(name: &str) -> Value {
 struct NeverCalledHandler;
 
 #[async_trait::async_trait]
-impl GovernedApprovalHandler for NeverCalledHandler {
+impl ApprovalHandler for NeverCalledHandler {
     async fn request_approval(
         &self,
         _request: &apcore::approval::ApprovalRequest,
@@ -240,7 +240,7 @@ async fn conformance_approval_startup_report() {
         }
         let mut config = GovernedConfig::default();
         config.authorizer = Some(Arc::new(AllowAllAuthorizer));
-        config.audit_sink = Some(Arc::new(NoopAuditSink));
+        config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
         config.policy = Some(Arc::new(
             ExecutionPolicy::from_value(case["policy"].clone()).unwrap(),
         ));

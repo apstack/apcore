@@ -16,7 +16,6 @@ struct ExecutionState {
     changed: tokio::sync::Notify,
     cancelled: tokio::sync::Notify,
     timeout_error: OnceLock<Box<ModuleError>>,
-    middleware_timings: Mutex<HashMap<usize, std::time::Instant>>,
     abort_requested: AtomicBool,
 }
 
@@ -242,22 +241,6 @@ impl CancelToken {
         InvocationScope(Arc::downgrade(&self.cancelled))
     }
 
-    pub(crate) fn start_middleware_timing(&self, middleware: usize) {
-        self.executions
-            .middleware_timings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(middleware, std::time::Instant::now());
-    }
-
-    pub(crate) fn take_middleware_timing(&self, middleware: usize) -> Option<std::time::Instant> {
-        self.executions
-            .middleware_timings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&middleware)
-    }
-
     /// Derive an independently cancellable token that observes its parent.
     #[must_use]
     pub fn child(&self) -> Self {
@@ -324,12 +307,6 @@ impl CancelToken {
 
     /// Cancel the call directly admitted to a retiring registration.
     pub(crate) fn cancel_for_retirement(&self) {
-        self.cancel();
-    }
-
-    /// Publish the call's timeout before signalling its cooperative cancellation.
-    pub(crate) fn cancel_after_timeout(&self, error: &ModuleError) {
-        let _ = self.executions.timeout_error.set(Box::new(error.clone()));
         self.cancel();
     }
 
@@ -412,25 +389,6 @@ impl CancelToken {
         let invocation = runtime.spawn(TrackedExecution {
             future: Box::pin(future),
             _registration: registration,
-        });
-        Self::store_abort_handle(id, scopes, &invocation.abort_handle());
-        invocation
-    }
-
-    pub(crate) fn spawn_blocking_tracked<F, Output>(
-        &self,
-        task: F,
-    ) -> tokio::task::JoinHandle<Output>
-    where
-        F: FnOnce() -> Output + Send + 'static,
-        Output: Send + 'static,
-    {
-        let registration = self.register_execution();
-        let id = registration.id;
-        let scopes = registration.scopes.clone();
-        let invocation = crate::runtime::spawn_blocking(move || {
-            let _registration = registration;
-            task()
         });
         Self::store_abort_handle(id, scopes, &invocation.abort_handle());
         invocation

@@ -62,7 +62,7 @@ impl SchemaValidator {
     ///
     /// Type coercion is **disabled by default** (`coerce_types = false`), so this
     /// validator agrees with the module-invocation boundary
-    /// ([`crate::executor::validate_against_schema`], which `builtin_steps.rs`
+    /// ([`crate::executor::validate_against_schema`], which `governed.rs`
     /// calls): a contract that declares `integer` receives an integer, and
     /// `"42"` is a type error. Two validation paths in one SDK disagreeing about
     /// that was the divergence this default closes (TYPE_MAPPING §17.3).

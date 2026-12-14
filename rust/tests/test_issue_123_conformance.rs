@@ -22,7 +22,7 @@ mod conformance_env;
 fn trusted_executor(registry: impl Into<Arc<Registry>>, settings: ExecutorSettings) -> Executor {
     let mut governance = apcore::GovernedConfig::default();
     governance.authorizer = Some(Arc::new(apcore::AllowAllAuthorizer));
-    governance.audit_sink = Some(Arc::new(apcore::NoopAuditSink));
+    governance.audit_sink = Some(Arc::new(apcore::InMemoryAuditSink::default()));
     Executor::in_memory_governed_with_settings(registry, governance, settings)
 }
 
@@ -286,7 +286,7 @@ async fn conformance_preflight_check_reporting() {
         } else {
             Arc::new(apcore::DenyAllAuthorizer::default())
         });
-        governance.audit_sink = Some(Arc::new(apcore::NoopAuditSink));
+        governance.audit_sink = Some(Arc::new(apcore::InMemoryAuditSink::default()));
         let executor = Executor::in_memory_governed(registry, governance);
         let context = Context::<Value>::builder()
             .caller_id(Some(input["caller_id"].as_str().unwrap().to_owned()))
@@ -691,108 +691,4 @@ async fn conformance_ephemeral_modules() {
         }
     }
     assert!(failures.is_empty(), "failed cases: {failures:?}");
-}
-
-struct CapabilityStep {
-    name: &'static str,
-    failed: bool,
-    requires: &'static [&'static str],
-    provides: &'static [&'static str],
-    calls: Arc<Mutex<Vec<String>>>,
-}
-
-#[async_trait::async_trait]
-impl apcore::pipeline::Step for CapabilityStep {
-    fn name(&self) -> &str {
-        self.name
-    }
-    fn description(&self) -> &'static str {
-        "Preflight capability dependency regression"
-    }
-    fn removable(&self) -> bool {
-        true
-    }
-    fn replaceable(&self) -> bool {
-        true
-    }
-    fn pure(&self) -> bool {
-        true
-    }
-    fn requires(&self) -> &[&str] {
-        self.requires
-    }
-    fn provides(&self) -> &[&str] {
-        self.provides
-    }
-    async fn execute(
-        &self,
-        _: &mut apcore::pipeline::PipelineContext,
-    ) -> Result<apcore::pipeline::StepResult, ModuleError> {
-        self.calls.lock().unwrap().push(self.name.to_owned());
-        if self.failed {
-            Err(ModuleError::new(
-                apcore::ErrorCode::GeneralInvalidInput,
-                "Producer failed",
-            ))
-        } else {
-            Ok(apcore::pipeline::StepResult::continue_step())
-        }
-    }
-}
-
-#[tokio::test]
-async fn test_preflight_skips_failed_capability_dependents_but_runs_independent_steps() {
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let step = |name, failed, requires, provides| {
-        Box::new(CapabilityStep {
-            name,
-            failed,
-            requires,
-            provides,
-            calls: calls.clone(),
-        }) as Box<dyn apcore::pipeline::Step>
-    };
-    let strategy = apcore::pipeline::ExecutionStrategy::new(
-        "capabilities",
-        vec![
-            step("producer", true, &[], &["probe_data"]),
-            step("consumer", false, &["probe_data"], &["derived_data"]),
-            step("transitive", false, &["derived_data"], &[]),
-            step("independent", false, &[], &[]),
-        ],
-    )
-    .unwrap();
-    let mut context = apcore::pipeline::PipelineContext::new(
-        "demo.test",
-        json!({}),
-        Context::<Value>::anonymous(),
-        "capabilities",
-    );
-    context.dry_run = true;
-    apcore::pipeline::PipelineEngine::run(&strategy, &mut context)
-        .await
-        .unwrap();
-    assert_eq!(*calls.lock().unwrap(), ["producer", "independent"]);
-    assert_eq!(context.preflight_errors.len(), 1);
-    assert_eq!(
-        context
-            .trace
-            .steps
-            .iter()
-            .filter(|step| step.skip_reason.as_deref() == Some("missing_dependency"))
-            .count(),
-        2
-    );
-    calls.lock().unwrap().clear();
-    context.dry_run = false;
-    assert!(
-        apcore::pipeline::PipelineEngine::run(&strategy, &mut context)
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        *calls.lock().unwrap(),
-        ["producer"],
-        "normal execution remains fail-fast"
-    );
 }

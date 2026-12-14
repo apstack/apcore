@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use apcore::approval::{
     ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult, ApprovalVerification,
-    GovernedApprovalHandler, InMemoryGovernedApprovalHandler,
+    ApprovalHandler, InMemoryApprovalHandler,
 };
 use apcore::context::Context;
 use apcore::errors::{ErrorCode, ModuleError};
@@ -18,7 +18,7 @@ use apcore::module::{Module, ModuleAnnotations};
 use apcore::registry::registry::{ModuleDescriptor, Registry, DEFAULT_MODULE_VERSION};
 use apcore::{
     AllowAllAuthorizer, AuditApprovalStatus, AuditOutcome, AuditPhase, AuditRecord,
-    DenyAllAuthorizer, ExecutionPolicy, GovernedConfig, InMemoryAuditSink, NoopAuditSink,
+    DenyAllAuthorizer, ExecutionPolicy, GovernedConfig, InMemoryAuditSink,
     PolicyRule,
 };
 
@@ -121,7 +121,7 @@ fn make_registry() -> Arc<Registry> {
 fn config() -> GovernedConfig {
     let mut config = GovernedConfig::default();
     config.authorizer = Some(Arc::new(AllowAllAuthorizer));
-    config.audit_sink = Some(Arc::new(NoopAuditSink));
+    config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
     config
 }
 
@@ -150,7 +150,7 @@ impl RecordingHandler {
 }
 
 #[async_trait]
-impl GovernedApprovalHandler for RecordingHandler {
+impl ApprovalHandler for RecordingHandler {
     async fn request_approval(
         &self,
         request: &ApprovalRequest,
@@ -220,7 +220,7 @@ async fn policy_forces_approval_handler_consulted() {
 #[tokio::test]
 async fn policy_forces_approval_deny_blocks() {
     let mut config = config();
-    config.approval_handler = Some(Arc::new(InMemoryGovernedApprovalHandler::new("rejected")));
+    config.approval_handler = Some(Arc::new(InMemoryApprovalHandler::new("rejected")));
     config.policy = Some(Arc::new(ExecutionPolicy::new(vec![PolicyRule::new(
         "orders.delete_*",
     )
@@ -334,7 +334,7 @@ async fn independent_assemblies_apply_their_own_policy() {
     first.policy = Some(Arc::new(
         ExecutionPolicy::default().with_gate_destructive(false),
     ));
-    first.approval_handler = Some(Arc::new(InMemoryGovernedApprovalHandler::new("rejected")));
+    first.approval_handler = Some(Arc::new(InMemoryApprovalHandler::new("rejected")));
     let registry = make_registry();
     let permissive = Executor::in_memory_governed(registry.clone(), first);
     let default = executor(registry);
@@ -431,7 +431,7 @@ async fn granted_and_rejected_approvals_emit_correlated_outcomes() {
         ("rejected", AuditApprovalStatus::Rejected),
     ] {
         let mut config = config();
-        config.approval_handler = Some(Arc::new(InMemoryGovernedApprovalHandler::new(decision)));
+        config.approval_handler = Some(Arc::new(InMemoryApprovalHandler::new(decision)));
         let (exec, sink) = audited_executor(config);
         let result = exec.call("admin.reset", json!({}), None, None).await;
         assert_eq!(result.is_ok(), decision == "approved");
@@ -464,7 +464,7 @@ async fn absent_handler_audits_rejection_under_either_policy_strictness() {
 #[tokio::test]
 async fn policy_forced_approval_audits_the_effective_decision() {
     let mut config = config();
-    config.approval_handler = Some(Arc::new(InMemoryGovernedApprovalHandler::new("approved")));
+    config.approval_handler = Some(Arc::new(InMemoryApprovalHandler::new("approved")));
     config.policy = Some(Arc::new(ExecutionPolicy::new(vec![PolicyRule::new(
         "orders.list_*",
     )

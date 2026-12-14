@@ -1,5 +1,4 @@
 use std::fmt::Write;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -7,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 use sha2::{Digest, Sha256};
 
-use crate::context::{Context, Identity};
+use crate::context::Identity;
 use crate::errors::{ErrorCode, ModuleError};
 
 /// The post-validation decision for an invocation.
@@ -62,58 +61,6 @@ impl std::fmt::Debug for dyn PolicyEvaluator {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("PolicyEvaluator(...)")
     }
-}
-
-pub(crate) fn evaluation_error() -> ModuleError {
-    ModuleError::new(
-        ErrorCode::PolicyEvaluationError,
-        "The post-validation policy evaluator did not return a decision",
-    )
-}
-
-pub(crate) async fn evaluate(
-    evaluator: &dyn PolicyEvaluator,
-    request: &PolicyEvaluationRequest,
-    context: &Context<Value>,
-) -> Result<PolicyVerdict, ModuleError> {
-    let started = tokio::time::Instant::now();
-    let timeout = context.global_deadline.map_or(1.0, |deadline| {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        (deadline - now.as_secs_f64()).clamp(0.0, 1.0)
-    });
-    if let Some(token) = &context.cancel_token {
-        token.check_for(&request.module_id)?;
-    }
-    if !timeout.is_finite() || timeout <= 0.0 {
-        return Err(evaluation_error());
-    }
-    let expiration = started + Duration::from_secs_f64(timeout);
-    let decision = tokio::time::timeout_at(expiration, evaluator.evaluate(request));
-    let result = if let Some(token) = &context.cancel_token {
-        tokio::select! {
-            biased;
-            () = token.cancelled() => {
-                token.check_for(&request.module_id)?;
-                return Err(evaluation_error());
-            }
-            result = decision => result,
-        }
-    } else {
-        decision.await
-    };
-    if let Some(token) = &context.cancel_token {
-        token.check_for(&request.module_id)?;
-    }
-    // An evaluator that never yielded may finish after the timer expired.
-    if tokio::time::Instant::now() >= expiration {
-        return Err(evaluation_error());
-    }
-    result
-        .ok()
-        .and_then(Result::ok)
-        .ok_or_else(evaluation_error)
 }
 
 pub(crate) fn final_arguments_digest(arguments: &Value) -> Result<String, ModuleError> {

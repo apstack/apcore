@@ -23,13 +23,15 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use apcore::approval::InMemoryGovernedApprovalHandler;
+use apcore::approval::InMemoryApprovalHandler;
 use apcore::context::{Context, Identity};
 use apcore::errors::ModuleError;
 use apcore::executor::Executor;
 use apcore::module::{Module, ModuleAnnotations};
 use apcore::registry::registry::{ModuleDescriptor, Registry, DEFAULT_MODULE_VERSION};
-use apcore::{AllowAllAuthorizer, ExecutionPolicy, GovernedConfig, NoopAuditSink, PolicyRule};
+use apcore::{
+    AllowAllAuthorizer, ExecutionPolicy, GovernedConfig, InMemoryAuditSink, PolicyRule,
+};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
@@ -126,9 +128,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut governance = GovernedConfig::default();
     governance.authorizer = Some(Arc::new(AllowAllAuthorizer));
-    governance.audit_sink = Some(Arc::new(NoopAuditSink));
+    governance.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
     governance.policy = Some(Arc::new(policy));
-    governance.approval_handler = Some(Arc::new(InMemoryGovernedApprovalHandler::new("approved")));
+    governance.approval_handler = Some(Arc::new(InMemoryApprovalHandler::new("approved")));
     let executor = Executor::in_memory_governed(Arc::clone(&registry), governance.clone());
 
     let ctx = context();

@@ -4,8 +4,6 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
 
 use crate::context::Context;
 use crate::errors::ModuleError;
@@ -156,203 +154,7 @@ impl ApprovalResult {
     }
 }
 
-/// Trait for handling approval requests.
-#[async_trait]
-pub trait ApprovalHandler: Send + Sync + std::fmt::Debug {
-    /// Request approval for an operation. Returns the result.
-    async fn request_approval(
-        &self,
-        request: &ApprovalRequest,
-    ) -> Result<ApprovalResult, ModuleError>;
-
-    /// Check the current status of a pending approval by ID.
-    async fn check_approval(&self, approval_id: &str) -> Result<ApprovalResult, ModuleError>;
-}
-
-/// An approval handler that automatically approves all requests.
-#[derive(Debug, Clone)]
-pub struct AutoApproveHandler;
-
-#[async_trait]
-impl ApprovalHandler for AutoApproveHandler {
-    async fn request_approval(
-        &self,
-        _request: &ApprovalRequest,
-    ) -> Result<ApprovalResult, ModuleError> {
-        Ok(ApprovalResult::approved("auto"))
-    }
-
-    async fn check_approval(&self, _approval_id: &str) -> Result<ApprovalResult, ModuleError> {
-        Ok(ApprovalResult::approved("auto"))
-    }
-}
-
-/// The stored form both `CallbackApprovalHandler` constructors erase into.
-///
-/// Boxing the returned future keeps [`CallbackApprovalHandler`] **non-generic**,
-/// so `Box::new(handler)` still coerces to `Box<dyn ApprovalHandler>` and the
-/// type can be named in a struct field without a type parameter.
-type BoxedApprovalCallback = Box<
-    dyn Fn(
-            ApprovalRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<ApprovalResult, ModuleError>> + Send>>
-        + Send
-        + Sync,
->;
-
-/// An approval handler that delegates to a user-provided callback.
-///
-/// The callback is **asynchronous and fallible** — the semantics this name
-/// already carries in apcore-python (`Callable[[ApprovalRequest],
-/// Coroutine[…, ApprovalResult]]`) and apcore-typescript
-/// (`(request) => Promise<ApprovalResult>`). See apcore#104: until spec
-/// v1.24.0 the Rust constructor took a synchronous, infallible
-/// `Fn(&ApprovalRequest) -> ApprovalResult`, which could express neither an
-/// approval decision that performs I/O (a Slack round-trip) nor one that
-/// fails. The failure case was the worse of the two: an author whose Slack API
-/// was down had to choose between panicking inside the approval gate and
-/// returning a `"rejected"` result, which reads in the audit log exactly like a
-/// human saying no.
-///
-/// Use [`Self::new_sync`] for an in-process decision that performs no I/O. It
-/// also returns a `Result`, because the silent-rejection hole is independent of
-/// the async question.
-///
-/// `check_approval` returns `"rejected"` by default, since callback handlers
-/// typically do not support Phase B async resume.
-///
-/// # Taking the request by value
-///
-/// The callback receives an owned [`ApprovalRequest`]. That clone does **not**
-/// break the spec's promise that `Context.data` travels by reference:
-/// `Context.data`, `cancel_token` and `executor` all sit behind an `Arc`, so
-/// the clone shares them. What is deep-copied is `arguments`, `identity` and
-/// `call_chain` — the read-only inputs to an approval decision. An approval
-/// waits on a human, so one `serde_json::Value` clone against seconds-to-hours
-/// of latency is not a cost worth designing around.
-///
-/// # Example
-///
-/// ```
-/// use apcore::{ApprovalResult, CallbackApprovalHandler};
-///
-/// let handler = CallbackApprovalHandler::new(|req| async move {
-///     // `await` a webhook, a queue, a database — anything.
-///     Ok(ApprovalResult::approved(format!("callback:{}", req.module_id)))
-/// });
-/// ```
-pub struct CallbackApprovalHandler {
-    callback: BoxedApprovalCallback,
-}
-
-impl CallbackApprovalHandler {
-    /// Build a handler from an **async, fallible** callback.
-    ///
-    /// This is an ordinary closure returning an `async move` block; no async
-    /// closures (and so no raised MSRV) are involved. `Fut` is boxed on the way
-    /// in so the handler type stays non-generic.
-    ///
-    /// An `Err` propagates out of the approval gate exactly as a raised
-    /// exception does in apcore-python and a rejected promise in
-    /// apcore-typescript — a failing approval decision is a first-class
-    /// outcome, distinct from a rejection.
-    ///
-    /// ```
-    /// use apcore::{ApprovalResult, CallbackApprovalHandler, ErrorCode, ModuleError};
-    ///
-    /// let handler = CallbackApprovalHandler::new(|_req| async move {
-    ///     Err::<ApprovalResult, _>(ModuleError::new(
-    ///         ErrorCode::GeneralInternalError,
-    ///         "approval service unreachable",
-    ///     ))
-    /// });
-    /// ```
-    pub fn new<F, Fut>(callback: F) -> Self
-    where
-        F: Fn(ApprovalRequest) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<ApprovalResult, ModuleError>> + Send + 'static,
-    {
-        Self {
-            callback: Box::new(move |request| Box::pin(callback(request))),
-        }
-    }
-
-    /// Build a handler from a **synchronous, fallible** callback, for
-    /// in-process decisions that perform no I/O.
-    ///
-    /// Returns a `Result` to match [`Self::new`]: a policy check that cannot
-    /// reach its rule store must be able to say so rather than fabricate a
-    /// rejection.
-    ///
-    /// ```
-    /// use apcore::{ApprovalResult, CallbackApprovalHandler};
-    ///
-    /// let handler = CallbackApprovalHandler::new_sync(|req| {
-    ///     Ok(if req.annotations.destructive {
-    ///         ApprovalResult::rejected("destructive modules need a human")
-    ///     } else {
-    ///         ApprovalResult::approved("policy")
-    ///     })
-    /// });
-    /// ```
-    pub fn new_sync(
-        callback: impl Fn(&ApprovalRequest) -> Result<ApprovalResult, ModuleError>
-            + Send
-            + Sync
-            + 'static,
-    ) -> Self {
-        Self {
-            callback: Box::new(move |request| {
-                let result = callback(&request);
-                Box::pin(std::future::ready(result))
-            }),
-        }
-    }
-}
-
-impl std::fmt::Debug for CallbackApprovalHandler {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CallbackApprovalHandler")
-            .field("callback", &"<closure>")
-            .finish()
-    }
-}
-
-#[async_trait]
-impl ApprovalHandler for CallbackApprovalHandler {
-    async fn request_approval(
-        &self,
-        request: &ApprovalRequest,
-    ) -> Result<ApprovalResult, ModuleError> {
-        (self.callback)(request.clone()).await
-    }
-
-    async fn check_approval(&self, _approval_id: &str) -> Result<ApprovalResult, ModuleError> {
-        Ok(ApprovalResult::rejected(
-            "Phase B not supported by callback handler",
-        ))
-    }
-}
-
-/// An approval handler that automatically denies all requests.
-#[derive(Debug, Clone)]
-pub struct AlwaysDenyHandler;
-
-#[async_trait]
-impl ApprovalHandler for AlwaysDenyHandler {
-    async fn request_approval(
-        &self,
-        _request: &ApprovalRequest,
-    ) -> Result<ApprovalResult, ModuleError> {
-        Ok(ApprovalResult::rejected("Always denied"))
-    }
-
-    async fn check_approval(&self, _approval_id: &str) -> Result<ApprovalResult, ModuleError> {
-        Ok(ApprovalResult::rejected("Always denied"))
-    }
-}
-
-/// 9-field canonical approval binding for single-use governed resume (0.35 Core Contracts §2.4).
+/// 0.35 v2 canonical approval binding: 9 core fields + `ApprovalScope`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalBinding {
     pub registry_namespace: String,
@@ -364,6 +166,8 @@ pub struct ApprovalBinding {
     pub identity_projection: Option<String>,
     pub canonical_args_digest: String,
     pub digest_encoding_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<crate::approval_scope::ApprovalScope>,
 }
 
 impl ApprovalBinding {
@@ -390,9 +194,9 @@ pub struct ApprovalConsumeResult {
     pub approval_correlation_id: Option<String>,
 }
 
-/// Governed approval handler contract separating read-only Step 7 verify from atomic Step 8 consume.
+/// Unified 0.35 approval handler contract separating read-only Step 7 verify from atomic Step 8 consume.
 #[async_trait]
-pub trait GovernedApprovalHandler: Send + Sync + std::fmt::Debug {
+pub trait ApprovalHandler: Send + Sync + std::fmt::Debug {
     async fn request_approval(
         &self,
         request: &ApprovalRequest,
@@ -422,22 +226,22 @@ struct StoredGrant {
     consumed: bool,
 }
 
-/// Pure-memory reference `GovernedApprovalHandler` with atomic single-use CAS semantics.
+/// Pure-memory reference `ApprovalHandler` with atomic single-use CAS semantics.
 #[derive(Debug)]
-pub struct InMemoryGovernedApprovalHandler {
+pub struct InMemoryApprovalHandler {
     default_decision: String,
     grants: std::sync::Mutex<HashMap<String, StoredGrant>>,
     seq: std::sync::atomic::AtomicU64,
     last_issued_credential: std::sync::Mutex<Option<String>>,
 }
 
-impl Default for InMemoryGovernedApprovalHandler {
+impl Default for InMemoryApprovalHandler {
     fn default() -> Self {
         Self::new("rejected")
     }
 }
 
-impl InMemoryGovernedApprovalHandler {
+impl InMemoryApprovalHandler {
     #[must_use]
     pub fn new(default_decision: impl Into<String>) -> Self {
         Self {
@@ -486,7 +290,7 @@ impl InMemoryGovernedApprovalHandler {
 }
 
 #[async_trait]
-impl GovernedApprovalHandler for InMemoryGovernedApprovalHandler {
+impl ApprovalHandler for InMemoryApprovalHandler {
     async fn request_approval(
         &self,
         request: &ApprovalRequest,

@@ -15,17 +15,16 @@ use apcore::authorizer::{
     AuthorizationRequest, CallbackAuthorizer, DecisionVerdict, VisibilityDecision, VisibilityHint,
 };
 use apcore::perception::{
-    AlertEvent, AlertThreshold, ErrorHistory, ThresholdAlertMiddleware, UsageCollector,
-    UsageMiddleware,
+    AlertEvent, AlertThreshold, ErrorHistory, ThresholdAlertObserver, UsageCollector, UsageObserver,
 };
 use apcore::registry::ModuleDescriptor;
 use apcore::{
     canonical_args_digest, deadline_race_error_code, ApprovalBinding, ApprovalConsumeResult,
-    ApprovalRequest, ApprovalResult, ApprovalVerification, AuditAck, AuditFailurePolicy,
-    AuditPhase, AuditRecord, AuditSink, CancelReason, CancelToken, Context, ErrorCode,
-    ExecutionPolicy, Executor, ExecutorSettings, FakeClock, GovernedApprovalHandler,
-    GovernedConfig, InMemoryAuditSink, InMemoryGovernedApprovalHandler, Middleware, Module,
-    ModuleAnnotations, ModuleError, Registry,
+    ApprovalHandler, ApprovalRequest, ApprovalResult, ApprovalVerification, AuditAck,
+    AuditFailurePolicy, AuditPhase, AuditRecord, AuditSink, CancelReason, CancelToken, Context,
+    ErrorCode, ExecutionPolicy, Executor, ExecutorSettings, FakeClock, GovernedConfig,
+    InMemoryApprovalHandler, InMemoryAuditSink, Module, ModuleAnnotations, ModuleError,
+    OutcomeObserver, Registry,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -175,7 +174,9 @@ async fn test_dispatched_timeout_obeys_module_idempotence() {
         .unwrap();
         let error = result.unwrap_err();
         assert_eq!(error.code, ErrorCode::ModuleTimeout);
-        assert_eq!(error.retryable, Some(idempotent));
+        // 0.35 W1/W2 contract: dispatched timeout (execution_state=unknown) is NEVER auto-retryable,
+        // even when annotations.idempotent == true.
+        assert_eq!(error.retryable, Some(false));
     }
 }
 
@@ -484,7 +485,7 @@ impl Module for ApprovalMod {
 
 #[derive(Debug)]
 struct SpyApprovalHandler {
-    inner: Arc<InMemoryGovernedApprovalHandler>,
+    inner: Arc<InMemoryApprovalHandler>,
     mode: String,
     clock: Arc<FakeClock>,
     approval_requests: Arc<AtomicUsize>,
@@ -494,7 +495,7 @@ struct SpyApprovalHandler {
 }
 
 #[async_trait]
-impl GovernedApprovalHandler for SpyApprovalHandler {
+impl ApprovalHandler for SpyApprovalHandler {
     async fn request_approval(
         &self,
         request: &ApprovalRequest,
@@ -609,6 +610,22 @@ async fn test_final_snapshot_approval_binding_fixture() {
         let clock = Arc::new(FakeClock::new(1000, None));
         let base_inputs = json!({"amount": 42, "secret": "s3cr3t"});
         let handle = reg.current_generation_handle(module_id, None).unwrap();
+        let live_req = case["live_requires_approval"].as_bool().unwrap_or(false);
+        let reg_req = case["registry_requires_approval"]
+            .as_bool()
+            .unwrap_or(false);
+        let strict_pol = case["execution_policy_strict"].as_bool().unwrap_or(true);
+        let req_val = json!({
+            "ann_destructive": false,
+            "ann_requires_approval": live_req || reg_req,
+            "needs_approval": live_req || reg_req,
+            "p1_metadata": Value::Null,
+            "p1_requires": false,
+            "p2_metadata": Value::Null,
+            "p2_requires": false,
+            "policy_requires": strict_pol && (live_req || reg_req),
+        });
+        let req_digest = canonical_args_digest(&req_val).unwrap();
         let binding = ApprovalBinding {
             registry_namespace: reg.registry_namespace().to_string(),
             resolved_module_id: module_id.to_string(),
@@ -619,9 +636,16 @@ async fn test_final_snapshot_approval_binding_fixture() {
             identity_projection: None,
             canonical_args_digest: canonical_args_digest(&base_inputs).unwrap(),
             digest_encoding_version: ApprovalBinding::DEFAULT_DIGEST_ENCODING_VERSION.to_string(),
+            scope: Some(apcore::approval_scope::ApprovalScope {
+                entry_id: "default".to_string(),
+                partition_id: "default".to_string(),
+                authority_scope: apcore::approval_scope::AuthorityScope::default(),
+                approval_requirement_digest: req_digest,
+                revocation_epoch: 0,
+            }),
         };
 
-        let inner = Arc::new(InMemoryGovernedApprovalHandler::new("approved"));
+        let inner = Arc::new(InMemoryApprovalHandler::new("approved"));
         let supply_cred = case.get("supply_credential").and_then(Value::as_str);
         let mode = case["handler_mode"].as_str().unwrap().to_string();
         if let Some(cred) = supply_cred {
@@ -903,47 +927,17 @@ impl AuditSink for SpySink {
 }
 
 #[derive(Debug)]
-struct ObserverMw {
+struct ObserverHook {
     order_log: Arc<Mutex<Vec<String>>>,
-    recovery: Option<Value>,
-    after_replacement: Option<Value>,
 }
 
-#[async_trait]
-impl Middleware for ObserverMw {
-    fn name(&self) -> &str {
-        "test.observer"
-    }
-    async fn before(
-        &self,
-        _mid: &str,
-        _inp: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
-    }
-    async fn after(
-        &self,
-        _mid: &str,
-        inputs: Value,
-        output: Value,
-        context: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        assert_eq!(json!(context.redacted_inputs), inputs);
-        assert_eq!(json!(context.redacted_output), output);
-        self.order_log.lock().unwrap().push("after".into());
-        Ok(self.after_replacement.clone())
-    }
-    async fn on_error(
-        &self,
-        _mid: &str,
-        inputs: Value,
-        _err: &ModuleError,
-        context: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        assert_eq!(json!(context.redacted_inputs), inputs);
-        self.order_log.lock().unwrap().push("on_error".into());
-        Ok(self.recovery.clone())
+impl OutcomeObserver for ObserverHook {
+    fn observe(&self, redacted_outcome: &Value) {
+        if redacted_outcome["error_code"].is_null() {
+            self.order_log.lock().unwrap().push("after".into());
+        } else {
+            self.order_log.lock().unwrap().push("on_error".into());
+        }
     }
 }
 
@@ -972,10 +966,20 @@ async fn test_audit_side_effect_semantics_fixture() {
         reg.register_versioned(module_id, mod_inst, Some(module_version), None)
             .unwrap();
 
-        let handler = Arc::new(InMemoryGovernedApprovalHandler::new("approved"));
+        let handler = Arc::new(InMemoryApprovalHandler::new("approved"));
         let mut call_inputs = json!({"target": "prod", "api_key": "super-secret-value"});
         if case["with_approval_correlation"].as_bool().unwrap_or(false) {
             let handle = reg.current_generation_handle(module_id, None).unwrap();
+            let req_val = json!({
+                "ann_destructive": false,
+                "ann_requires_approval": true,
+                "needs_approval": true,
+                "p1_metadata": Value::Null,
+                "p1_requires": false,
+                "p2_metadata": Value::Null,
+                "p2_requires": false,
+                "policy_requires": true,
+            });
             let binding = ApprovalBinding {
                 registry_namespace: reg.registry_namespace().to_string(),
                 resolved_module_id: module_id.to_string(),
@@ -987,6 +991,13 @@ async fn test_audit_side_effect_semantics_fixture() {
                 canonical_args_digest: canonical_args_digest(&call_inputs).unwrap(),
                 digest_encoding_version: ApprovalBinding::DEFAULT_DIGEST_ENCODING_VERSION
                     .to_string(),
+                scope: Some(apcore::approval_scope::ApprovalScope {
+                    entry_id: "default".to_string(),
+                    partition_id: "default".to_string(),
+                    authority_scope: apcore::approval_scope::AuthorityScope::default(),
+                    approval_requirement_digest: canonical_args_digest(&req_val).unwrap(),
+                    revocation_epoch: 0,
+                }),
             };
             handler.issue_grant(
                 "secret-resume-cred",
@@ -1017,13 +1028,9 @@ async fn test_audit_side_effect_semantics_fixture() {
         gov.approval_handler = Some(handler);
 
         let exe = Executor::in_memory_governed(reg, gov);
-        exe.middleware_manager
-            .add(Box::new(ObserverMw {
-                order_log: order_log.clone(),
-                recovery: case.get("on_error_recovery").cloned(),
-                after_replacement: case.get("after_replacement").cloned(),
-            }))
-            .unwrap();
+        exe.add_outcome_observer(Arc::new(ObserverHook {
+            order_log: order_log.clone(),
+        }));
 
         let (ctx, capture) = Context::anonymous()
             .with_idempotency_key("idem-1")
@@ -1274,7 +1281,7 @@ async fn test_registry_generation_replace_fixture() {
                 )
                 .unwrap();
                 let h1 = reg.current_generation_handle(module_id, None).unwrap();
-                let handler = Arc::new(InMemoryGovernedApprovalHandler::default());
+                let handler = Arc::new(InMemoryApprovalHandler::default());
                 let binding = ApprovalBinding {
                     registry_namespace: reg.registry_namespace().to_string(),
                     resolved_module_id: module_id.to_string(),
@@ -1286,6 +1293,7 @@ async fn test_registry_generation_replace_fixture() {
                     canonical_args_digest: canonical_args_digest(&json!({})).unwrap(),
                     digest_encoding_version: ApprovalBinding::DEFAULT_DIGEST_ENCODING_VERSION
                         .to_string(),
+                    scope: None,
                 };
                 handler.issue_grant("gen1-token", binding, "approved", None, None);
                 let h2 = reg.disable_slot(module_id, None).unwrap();
@@ -1644,7 +1652,7 @@ fn test_perception_pure_memory_fixture() {
                     min_samples: case["min_calls"].as_u64().unwrap() as usize,
                     hysteresis_ratio: 0.8,
                 };
-                let mw = ThresholdAlertMiddleware::new(
+                let mw = ThresholdAlertObserver::new(
                     thr,
                     100,
                     Some(clk.clone()),
@@ -1681,7 +1689,7 @@ fn test_perception_pure_memory_fixture() {
                     min_samples: case["min_calls"].as_u64().unwrap() as usize,
                     hysteresis_ratio: 0.8,
                 };
-                let mw = ThresholdAlertMiddleware::new(
+                let mw = ThresholdAlertObserver::new(
                     thr,
                     4,
                     Some(clk.clone()),
@@ -1831,44 +1839,60 @@ async fn test_governed_stream_receipt_reports_validation_and_after_outcomes() {
         let executor = Executor::in_memory_governed(registry, config);
         let after_calls = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&after_calls);
-        executor
-            .use_middleware(Box::new(apcore::middleware::adapters::AfterAdapter::new(
-                "ignored_failure",
-                move |_, _, _, _| {
-                    let audit = Arc::clone(&audit);
-                    let observed = Arc::clone(&observed);
-                    async move {
-                        assert_eq!(audit.records().last().unwrap().phase, AuditPhase::Outcome);
-                        observed.fetch_add(1, Ordering::SeqCst);
-                        Err(ModuleError::new(
-                            ErrorCode::ModuleExecuteError,
-                            "observer failed",
-                        ))
-                    }
-                },
-            )))
-            .unwrap();
+        #[derive(Debug)]
+        struct PanickingObserver {
+            audit: Arc<InMemoryAuditSink>,
+            observed: Arc<AtomicUsize>,
+        }
+        impl OutcomeObserver for PanickingObserver {
+            fn observe(&self, redacted_outcome: &Value) {
+                assert_eq!(
+                    self.audit.records().last().unwrap().phase,
+                    AuditPhase::Outcome
+                );
+                if redacted_outcome["error_code"].is_null() {
+                    self.observed.fetch_add(1, Ordering::SeqCst);
+                    panic!("observer failed");
+                }
+            }
+        }
+        executor.add_outcome_observer(Arc::new(PanickingObserver {
+            audit: Arc::clone(&audit),
+            observed,
+        }));
 
         let (mut chunks, completion) =
             executor.stream_with_completion("demo.stream", json!({}), None, None);
-        if !empty {
-            assert_eq!(chunks.next().await.unwrap().unwrap(), json!({"part": 1}));
-            assert_eq!(chunks.next().await.unwrap().unwrap(), json!({"part": 2}));
-        }
         if valid {
+            if !empty {
+                assert_eq!(chunks.next().await.unwrap().unwrap(), json!({"part": 1}));
+                assert_eq!(chunks.next().await.unwrap().unwrap(), json!({"part": 2}));
+            }
             assert!(chunks.next().await.is_none());
         } else {
+            // A governed stream validates each native chunk against the output
+            // schema before delivering it, so an invalid chunk never becomes
+            // visible (`conformance/fixtures/stream_completion.json` governs
+            // this for `invalid_native_output_remains_visible`).
             assert_eq!(
                 chunks.next().await.unwrap().unwrap_err().code,
                 ErrorCode::SchemaValidationError
             );
+            assert!(chunks.next().await.is_none());
         }
 
         let receipt = completion.await;
-        assert_eq!(
-            receipt.output,
-            Some(if empty { json!({}) } else { json!({"part": 2}) })
-        );
+        if valid {
+            assert_eq!(
+                receipt.output,
+                Some(if empty { json!({}) } else { json!({"part": 2}) })
+            );
+        } else {
+            // The rejected chunk is merged into the receipt before the stream
+            // aborts, so the receipt names the partial output that failed
+            // validation rather than claiming nothing was produced.
+            assert_eq!(receipt.output, Some(json!({"part": 1})));
+        }
         if valid {
             assert_eq!(receipt.reason, StreamEndReason::Completed);
             assert_eq!(receipt.output_validation, StreamStepOutcome::Passed);
@@ -1992,21 +2016,34 @@ async fn test_governed_stream_observer_timeout_or_cancellation_cannot_change_the
         config.audit_sink = Some(audit.clone());
         config.clock = Some(clock.clone());
         let executor = Executor::in_memory_governed(registry, config);
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let observed = Arc::clone(&entered);
-        executor
-            .use_middleware(Box::new(apcore::middleware::adapters::AfterAdapter::new(
-                "pending_observer",
-                move |_, _, _, _| {
-                    let observed = Arc::clone(&observed);
-                    async move {
-                        observed.notify_one();
-                        std::future::pending().await
-                    }
-                },
-            )))
-            .unwrap();
         let token = CancelToken::new();
+        #[derive(Debug)]
+        struct CancelOrTimeoutObserver {
+            audit: Arc<InMemoryAuditSink>,
+            token: CancelToken,
+            clock: Arc<FakeClock>,
+            cancel: bool,
+        }
+        impl OutcomeObserver for CancelOrTimeoutObserver {
+            fn observe(&self, _redacted_outcome: &Value) {
+                assert_eq!(
+                    self.audit.records().last().unwrap().phase,
+                    AuditPhase::Outcome
+                );
+                if self.cancel {
+                    self.token.cancel();
+                } else {
+                    self.clock.advance(1000);
+                }
+                panic!("observer failed after audit settlement");
+            }
+        }
+        executor.add_outcome_observer(Arc::new(CancelOrTimeoutObserver {
+            audit: Arc::clone(&audit),
+            token: token.clone(),
+            clock: Arc::clone(&clock),
+            cancel,
+        }));
         let mut context = Context::anonymous();
         context.cancel_token = Some(token.clone());
         context.global_deadline = Some(1.0);
@@ -2016,19 +2053,7 @@ async fn test_governed_stream_observer_timeout_or_cancellation_cannot_change_the
             assert_eq!(chunks.next().await.unwrap().unwrap(), json!({"part": 1}));
             assert_eq!(chunks.next().await.unwrap().unwrap(), json!({"part": 2}));
         }
-        let (next, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            tokio::join!(chunks.next(), async {
-                entered.notified().await;
-                assert_eq!(audit.records().last().unwrap().phase, AuditPhase::Outcome);
-                if cancel {
-                    token.cancel();
-                } else {
-                    clock.advance(1000);
-                }
-            })
-        })
-        .await
-        .expect("a stalled observer must not block governed settlement");
+        let next = chunks.next().await;
         if native {
             assert!(next.is_none());
         } else {
@@ -2288,7 +2313,7 @@ async fn test_governed_public_paths_and_hardening() {
     let reg4 = Arc::new(Registry::new());
     reg4.register_versioned("demo.pend", Box::new(PendingMod), Some("1.0.0"), None)
         .unwrap();
-    let pend_handler = Arc::new(InMemoryGovernedApprovalHandler::new("pending"));
+    let pend_handler = Arc::new(InMemoryApprovalHandler::new("pending"));
     let pend_sink = Arc::new(InMemoryAuditSink::default());
     let mut pend_gov = GovernedConfig::default();
     pend_gov.authorizer = Some(Arc::new(AllowAllAuthorizer));
@@ -2572,9 +2597,7 @@ async fn governed_usage_timing_isolates_siblings_while_audit_settles() {
     governed.audit_sink = Some(sink.clone());
     governed.clock = Some(clock.clone());
     let executor = Executor::in_memory_governed(registry, governed);
-    executor
-        .use_middleware(Box::new(UsageMiddleware::new(usage.clone(), Some(clock))))
-        .unwrap();
+    executor.add_outcome_observer(Arc::new(UsageObserver::new(usage.clone())));
     let parent = Context::anonymous();
     let first = executor.call("probe.first", json!({}), Some(&parent), None);
     let sibling = async {

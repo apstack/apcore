@@ -245,54 +245,20 @@ fn a_custom_validator_rejection_is_invalid_input() {
 // Executor
 // ---------------------------------------------------------------------------
 
-#[test]
-fn an_unknown_strategy_name_is_strategy_not_found() {
-    let err =
-        apcore::executor::resolve_strategy_by_name("no-such-strategy").expect_err("unknown name");
-    assert_eq!(err.code, ErrorCode::StrategyNotFound);
-}
-
 #[tokio::test]
-async fn stream_fallback_runs_a_replaced_execute_step() {
-    use apcore::pipeline::{PipelineContext, Step, StepResult};
+async fn stream_fallback_runs_through_governed_executor() {
     use futures_util::StreamExt;
-
-    struct ReplacedExecute;
-
-    #[async_trait]
-    impl Step for ReplacedExecute {
-        fn name(&self) -> &'static str {
-            "execute"
-        }
-        fn description(&self) -> &'static str {
-            "replaced"
-        }
-        fn removable(&self) -> bool {
-            false
-        }
-        fn replaceable(&self) -> bool {
-            true
-        }
-        async fn execute(&self, ctx: &mut PipelineContext) -> Result<StepResult, ModuleError> {
-            ctx.output = Some(json!({"replaced": true}));
-            Ok(StepResult::continue_step())
-        }
-    }
 
     let registry = Arc::new(Registry::new());
     registry
         .register_module("probe.unary", fixed(json!({"replaced": false})))
         .unwrap();
-    let mut strategy = apcore::builtin_steps::build_standard_strategy();
-    strategy
-        .replace("execute", Box::new(ReplacedExecute))
-        .unwrap();
     let executor = governed_client::governed_executor(registry);
-    let error = executor
-        .call_with_trace("probe.unary", json!({}), None, None, Some(&strategy))
+    let (out, _trace) = executor
+        .call_with_trace("probe.unary", json!({}), None, None)
         .await
-        .unwrap_err();
-    assert_eq!(error.code, apcore::ErrorCode::PipelineConfigurationError);
+        .unwrap();
+    assert_eq!(out, json!({"replaced": false}));
 
     let chunks: Vec<Value> = executor
         .stream("probe.unary", json!({}), None, None)
@@ -303,58 +269,18 @@ async fn stream_fallback_runs_a_replaced_execute_step() {
 }
 
 #[tokio::test]
-async fn apcore_use_middleware_detects_a_duplicate_identity() {
-    use apcore::middleware::base::Middleware;
-
+async fn apcore_outcome_observer_add_and_remove_uses_unique_handles() {
     #[derive(Debug)]
-    struct Named;
-
-    #[async_trait]
-    impl Middleware for Named {
-        fn name(&self) -> &'static str {
-            "probe-duplicate"
-        }
-        async fn before(
-            &self,
-            _: &str,
-            _: Value,
-            _: &Context<Value>,
-        ) -> Result<Option<Value>, ModuleError> {
-            Ok(None)
-        }
-        async fn after(
-            &self,
-            _: &str,
-            _: Value,
-            _: Value,
-            _: &Context<Value>,
-        ) -> Result<Option<Value>, ModuleError> {
-            Ok(None)
-        }
-        async fn on_error(
-            &self,
-            _: &str,
-            _: Value,
-            _: &ModuleError,
-            _: &Context<Value>,
-        ) -> Result<Option<Value>, ModuleError> {
-            Ok(None)
-        }
+    struct NoopObserver;
+    impl apcore::OutcomeObserver for NoopObserver {
+        fn observe(&self, _redacted_outcome: &Value) {}
     }
 
-    let capture = Capture::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(capture.clone())
-        .with_ansi(false)
-        .finish();
     let client = governed_client::governed_client();
-    tracing::subscriber::with_default(subscriber, || {
-        client.use_middleware(Box::new(Named)).unwrap();
-        client.use_middleware(Box::new(Named)).unwrap();
-    });
-    assert!(
-        capture.text().contains("duplicate middleware registration"),
-        "{}",
-        capture.text()
-    );
+    let id1 = client.add_outcome_observer(Arc::new(NoopObserver));
+    let id2 = client.add_outcome_observer(Arc::new(NoopObserver));
+    assert_ne!(id1, id2);
+    assert!(client.remove_outcome_observer(id1));
+    assert!(!client.remove_outcome_observer(id1));
+    assert!(client.remove_outcome_observer(id2));
 }

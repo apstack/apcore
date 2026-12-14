@@ -12,7 +12,7 @@ use tokio::time::Instant;
 
 use crate::cancel::CancelToken;
 use crate::errors::{ErrorCode, ModuleError};
-use crate::runtime::background_runtime;
+use crate::internal_runtime::background_runtime;
 
 pub(crate) const DEFAULT_DRAIN_TIMEOUT_MS: u32 = 5_000;
 pub(crate) const DEFAULT_CANCEL_GRACE_MS: u32 = 1_000;

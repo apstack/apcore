@@ -25,8 +25,8 @@ use apcore::errors::{ErrorCode, ModuleError};
 use apcore::module::{Module, ModuleAnnotations};
 use apcore::registry::registry::{ModuleDescriptor, Registry};
 use apcore::{
-    AllowAllAuthorizer, ExecutionCancelledError, Executor, GovernedConfig, Middleware,
-    NoopAuditSink, OnErrorOutcome,
+    AllowAllAuthorizer, ExecutionCancelledError, Executor, GovernedConfig, InMemoryAuditSink,
+    OutcomeObserver,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -80,61 +80,17 @@ impl Module for CancellingModule {
     }
 }
 
-/// Middleware whose `before` is a pass-through (so it is recorded in
-/// `executed_middlewares`) and whose `on_error` would recover for ANY error —
-/// while recording that it was invoked. For a cancellation it MUST NOT be
-/// invoked (D-20 short-circuit).
+/// Records whether any non-cancellation error recovery ran.
 #[derive(Debug)]
-struct RecordingRecoveryMiddleware {
+struct CancellationObserver {
     on_error_invoked: Arc<AtomicBool>,
 }
 
-#[async_trait]
-impl Middleware for RecordingRecoveryMiddleware {
-    fn name(&self) -> &'static str {
-        "RecordingRecovery"
-    }
-
-    async fn before(
-        &self,
-        _module_id: &str,
-        inputs: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        // Pass inputs through so this middleware lands in executed_middlewares.
-        Ok(Some(inputs))
-    }
-
-    async fn after(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _output: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
-    }
-
-    async fn on_error(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _error: &ModuleError,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        self.on_error_invoked.store(true, Ordering::SeqCst);
-        Ok(Some(json!({ "recovered": true })))
-    }
-
-    async fn on_error_outcome(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _error: &ModuleError,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<OnErrorOutcome>, ModuleError> {
-        self.on_error_invoked.store(true, Ordering::SeqCst);
-        Ok(Some(OnErrorOutcome::Recovery(json!({ "recovered": true }))))
+impl OutcomeObserver for CancellationObserver {
+    fn observe(&self, redacted_outcome: &Value) {
+        if redacted_outcome["error_code"].as_str() != Some("EXECUTION_CANCELLED") {
+            self.on_error_invoked.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -178,11 +134,9 @@ fn build_executor(on_error_invoked: Arc<AtomicBool>) -> Executor {
         .unwrap();
     let mut config = GovernedConfig::default();
     config.authorizer = Some(Arc::new(AllowAllAuthorizer));
-    config.audit_sink = Some(Arc::new(NoopAuditSink));
+    config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
     let executor = Executor::in_memory_governed(registry, config);
-    executor
-        .use_middleware(Box::new(RecordingRecoveryMiddleware { on_error_invoked }))
-        .unwrap();
+    executor.add_outcome_observer(Arc::new(CancellationObserver { on_error_invoked }));
     executor
 }
 
@@ -206,7 +160,7 @@ async fn trace_cancellation_propagates_bypassing_on_error() {
         let ctx = Context::<Value>::new(dummy_identity());
 
         let result = executor
-            .call_with_trace(MODULE_ID, json!({}), Some(&ctx), None, None)
+            .call_with_trace(MODULE_ID, json!({}), Some(&ctx), None)
             .await;
 
         let err = result.err().unwrap_or_else(|| {

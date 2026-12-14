@@ -5,7 +5,9 @@
 use apcore::context::Context;
 use apcore::errors::{ErrorCode, ModuleError};
 use apcore::module::Module;
-use apcore::{APCore, AllowAllAuthorizer, GovernedClientOptions, GovernedConfig, NoopAuditSink};
+use apcore::{
+    APCore, AllowAllAuthorizer, GovernedClientOptions, GovernedConfig, InMemoryAuditSink,
+};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -37,11 +39,10 @@ impl Module for Tool {
 fn build_client() -> APCore {
     let mut governed_config = GovernedConfig::default();
     governed_config.authorizer = Some(Arc::new(AllowAllAuthorizer));
-    governed_config.audit_sink = Some(Arc::new(NoopAuditSink));
+    governed_config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
     let client = APCore::in_memory_governed(GovernedClientOptions {
         registry: None,
         governed_config,
-        middlewares: Vec::new(),
     });
     client
         .register(

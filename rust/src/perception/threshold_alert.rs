@@ -1,17 +1,14 @@
-// Pure-memory ThresholdAlertMiddleware with hysteresis and callback hook (0.35 Core Contracts §2.7).
+// Pure-memory ThresholdAlertObserver with hysteresis and callback hook (0.35 Core Contracts §2.7).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::clock::{Clock, SystemClock};
-use crate::context::Context;
-use crate::errors::ModuleError;
-use crate::middleware::Middleware;
+use crate::resources::OutcomeObserver;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,7 +76,6 @@ pub struct AlertEvent {
 }
 
 const DEFAULT_MAX_MODULES: usize = 10_000;
-const MAX_INFLIGHT_STARTS: usize = 10_000;
 
 type AlertCallback = Arc<dyn Fn(AlertEvent) + Send + Sync>;
 
@@ -89,7 +85,7 @@ struct AlertSampleState {
     order: VecDeque<String>,
 }
 
-pub struct ThresholdAlertMiddleware {
+pub struct ThresholdAlertObserver {
     threshold: AlertThreshold,
     window_size: usize,
     max_modules: usize,
@@ -97,19 +93,18 @@ pub struct ThresholdAlertMiddleware {
     on_alert: Option<AlertCallback>,
     samples: Mutex<AlertSampleState>,
     firing: Mutex<HashSet<(String, &'static str)>>,
-    starts: Mutex<HashMap<String, VecDeque<i64>>>,
 }
 
-impl fmt::Debug for ThresholdAlertMiddleware {
+impl fmt::Debug for ThresholdAlertObserver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ThresholdAlertMiddleware")
+        f.debug_struct("ThresholdAlertObserver")
             .field("threshold", &self.threshold)
             .field("window_size", &self.window_size)
             .finish_non_exhaustive()
     }
 }
 
-impl ThresholdAlertMiddleware {
+impl ThresholdAlertObserver {
     #[must_use]
     pub fn new(
         threshold: AlertThreshold,
@@ -136,7 +131,6 @@ impl ThresholdAlertMiddleware {
             on_alert,
             samples: Mutex::new(AlertSampleState::default()),
             firing: Mutex::new(HashSet::new()),
-            starts: Mutex::new(HashMap::new()),
         }
     }
 
@@ -241,81 +235,25 @@ impl ThresholdAlertMiddleware {
             }
         }
     }
-
-    fn pop_duration(&self, ctx: &Context<Value>) -> f64 {
-        if let Some(duration) = ctx.execution_duration_ms() {
-            return duration;
-        }
-        let now = self.clock.monotonic_ms();
-        let mut guard = self
-            .starts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let start = if let Some(queue) = guard.get_mut(&ctx.trace_id) {
-            let val = queue.pop_front();
-            if queue.is_empty() {
-                guard.remove(&ctx.trace_id);
-            }
-            val.unwrap_or(now)
-        } else {
-            now
-        };
-        #[allow(clippy::cast_precision_loss)]
-        let dur = (now - start).max(0) as f64;
-        dur
-    }
 }
 
-#[async_trait]
-impl Middleware for ThresholdAlertMiddleware {
-    fn name(&self) -> &'static str {
-        "perception.threshold_alert"
-    }
-
-    async fn before(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        let mut guard = self
-            .starts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.len() >= MAX_INFLIGHT_STARTS && !guard.contains_key(&ctx.trace_id) {
-            if let Some(evict_key) = guard.keys().next().cloned() {
-                guard.remove(&evict_key);
-            }
-        }
-        let queue = guard.entry(ctx.trace_id.clone()).or_default();
-        if queue.len() >= 64 {
-            queue.pop_front();
-        }
-        queue.push_back(self.clock.monotonic_ms());
-        Ok(None)
-    }
-
-    async fn after(
-        &self,
-        module_id: &str,
-        _inputs: Value,
-        _output: Value,
-        ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        let dur = self.pop_duration(ctx);
-        self.record_outcome(module_id, false, dur);
-        Ok(None)
-    }
-
-    async fn on_error(
-        &self,
-        module_id: &str,
-        _inputs: Value,
-        _error: &ModuleError,
-        ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        let dur = self.pop_duration(ctx);
-        self.record_outcome(module_id, true, dur);
-        Ok(None)
+impl OutcomeObserver for ThresholdAlertObserver {
+    fn observe(&self, redacted_outcome: &Value) {
+        let Some(module_id) = redacted_outcome.get("module_id").and_then(Value::as_str) else {
+            return;
+        };
+        let module_outcome = redacted_outcome
+            .get("module_outcome")
+            .and_then(Value::as_str);
+        let is_error = module_outcome == Some("error")
+            || redacted_outcome
+                .get("error_code")
+                .and_then(Value::as_str)
+                .is_some();
+        let duration_ms = redacted_outcome
+            .get("duration_ms")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        self.record_outcome(module_id, is_error, duration_ms);
     }
 }

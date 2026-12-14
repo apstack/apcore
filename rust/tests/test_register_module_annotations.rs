@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 
-use apcore::approval::InMemoryGovernedApprovalHandler;
+use apcore::approval::InMemoryApprovalHandler;
 use apcore::authorizer::{
     AccessDecision, AuthorizationPhase, AuthorizationRequest, Authorizer, VisibilityDecision,
 };
@@ -154,7 +154,7 @@ async fn invocation_keeps_its_descriptor_while_waiting_for_acl() {
         .unwrap();
     let mut config = governed_config();
     config.authorizer = Some(condition.clone());
-    config.approval_handler = Some(Arc::new(InMemoryGovernedApprovalHandler::new("rejected")));
+    config.approval_handler = Some(Arc::new(InMemoryApprovalHandler::new("rejected")));
     let executor = Executor::in_memory_governed(registry.clone(), config);
     let execution = executor.call(id, json!({}), None, None);
     let register_replacement = async {
@@ -201,7 +201,7 @@ async fn approval_gate_fires_after_register_module() {
         .expect("register_module");
 
     let mut config = governed_config();
-    config.approval_handler = Some(Arc::new(InMemoryGovernedApprovalHandler::new("rejected")));
+    config.approval_handler = Some(Arc::new(InMemoryApprovalHandler::new("rejected")));
     let executor = Executor::in_memory_governed(registry, config);
 
     let result = executor

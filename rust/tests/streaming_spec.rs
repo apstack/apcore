@@ -31,7 +31,7 @@ use apcore::errors::{ErrorCode, ModuleError};
 use apcore::executor::Executor;
 use apcore::module::{ChunkStream, Module};
 use apcore::registry::registry::Registry;
-use apcore::{ExecutorSettings, Middleware};
+use apcore::{ExecutorSettings, OutcomeObserver};
 use async_stream::stream;
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -277,44 +277,15 @@ impl Module for DeepModule {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-struct CaptureMiddleware {
+struct CaptureObserver {
     order: Arc<Mutex<Vec<String>>>,
     captured: Arc<Mutex<Option<Value>>>,
 }
 
-#[async_trait]
-impl Middleware for CaptureMiddleware {
-    fn name(&self) -> &'static str {
-        "Capture"
-    }
-    async fn before(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        self.order.lock().unwrap().push("before".to_string());
-        Ok(None)
-    }
-    async fn after(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        output: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
+impl OutcomeObserver for CaptureObserver {
+    fn observe(&self, redacted_outcome: &Value) {
         self.order.lock().unwrap().push("after".to_string());
-        *self.captured.lock().unwrap() = Some(output);
-        Ok(None)
-    }
-    async fn on_error(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _error: &ModuleError,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
+        *self.captured.lock().unwrap() = redacted_outcome.get("redacted_output").cloned();
     }
 }
 
@@ -664,11 +635,10 @@ async fn stream_side_effect_deep_merge_accumulation() {
     let order = Arc::new(Mutex::new(Vec::<String>::new()));
     let captured = Arc::new(Mutex::new(None));
     let ex = make_executor("merge", Box::new(NestedMergeModule));
-    ex.use_middleware(Box::new(CaptureMiddleware {
+    ex.add_outcome_observer(Arc::new(CaptureObserver {
         order: Arc::clone(&order),
         captured: Arc::clone(&captured),
-    }))
-    .expect("add middleware");
+    }));
     let ctx = external_context();
     let (_chunks, err) = drain(ex.stream("merge", json!({}), Some(&ctx), None)).await;
     assert!(err.is_none());
@@ -705,11 +675,10 @@ async fn stream_side_effect_after_middleware_post_accumulation() {
     let order = Arc::new(Mutex::new(Vec::<String>::new()));
     let captured = Arc::new(Mutex::new(None));
     let ex = make_executor("merge", Box::new(NestedMergeModule));
-    ex.use_middleware(Box::new(CaptureMiddleware {
+    ex.add_outcome_observer(Arc::new(CaptureObserver {
         order: Arc::clone(&order),
         captured: Arc::clone(&captured),
-    }))
-    .expect("add middleware");
+    }));
     let ctx = external_context();
     let (chunks, err) = drain(ex.stream("merge", json!({}), Some(&ctx), None)).await;
     assert!(err.is_none());
@@ -740,11 +709,10 @@ async fn stream_side_effect_deep_merge_depth_capped() {
     let order = Arc::new(Mutex::new(Vec::<String>::new()));
     let captured = Arc::new(Mutex::new(None));
     let ex = make_executor("deep", Box::new(DeepModule));
-    ex.use_middleware(Box::new(CaptureMiddleware {
+    ex.add_outcome_observer(Arc::new(CaptureObserver {
         order: Arc::clone(&order),
         captured: Arc::clone(&captured),
-    }))
-    .expect("add middleware");
+    }));
     let ctx = external_context();
     let (chunks, err) = drain(ex.stream("deep", json!({}), Some(&ctx), None)).await;
     // Must complete without stack overflow despite 40 > 32 levels.
@@ -798,50 +766,17 @@ impl Module for ErrorMidStreamModule {
     }
 }
 
-/// Middleware whose on_error returns a recovery value.
 #[derive(Debug)]
-struct RecoveryMiddleware;
+struct ErrorObserver;
 
-#[async_trait]
-impl Middleware for RecoveryMiddleware {
-    fn name(&self) -> &'static str {
-        "Recovery"
-    }
-    async fn before(
-        &self,
-        _m: &str,
-        inputs: Value,
-        _c: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        // Must run a before() so the executor records this middleware as
-        // "executed" and runs its on_error during Phase-2 recovery.
-        Ok(Some(inputs))
-    }
-    async fn after(
-        &self,
-        _m: &str,
-        _i: Value,
-        _o: Value,
-        _c: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
-    }
-    async fn on_error(
-        &self,
-        _m: &str,
-        _i: Value,
-        _e: &ModuleError,
-        _c: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(Some(json!({ "recovered": true })))
-    }
+impl OutcomeObserver for ErrorObserver {
+    fn observe(&self, _redacted_outcome: &Value) {}
 }
 
 #[tokio::test]
 async fn stream_producer_failure_remains_terminal_after_error_observation() {
     let ex = make_executor("err.mid", Box::new(ErrorMidStreamModule));
-    ex.use_middleware(Box::new(RecoveryMiddleware))
-        .expect("add middleware");
+    ex.add_outcome_observer(Arc::new(ErrorObserver));
     let ctx = external_context();
     let (chunks, err) = drain(ex.stream("err.mid", json!({}), Some(&ctx), None)).await;
 

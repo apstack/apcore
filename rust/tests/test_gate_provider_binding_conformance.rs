@@ -10,7 +10,7 @@ use apcore::module::{Module, ModuleAnnotations};
 use apcore::registry::registry::{ModuleDescriptor, Registry, DEFAULT_MODULE_VERSION};
 use apcore::{
     AllowAllAuthorizer, DenyAllAuthorizer, Executor, GovernanceState, GovernedConfig,
-    InMemoryGovernedApprovalHandler, NoopAuditSink,
+    InMemoryApprovalHandler, InMemoryAuditSink,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -97,7 +97,7 @@ fn build(setup: &Value, dispatches: Arc<AtomicUsize>) -> Executor {
         dispatches,
     );
     let mut config = GovernedConfig::default();
-    config.audit_sink = Some(Arc::new(NoopAuditSink));
+    config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
     config.authorizer = match setup["authorizer"].as_str() {
         Some("deny_all") => Some(Arc::new(DenyAllAuthorizer::default())),
         Some("allow_all") => Some(Arc::new(AllowAllAuthorizer)),
@@ -107,7 +107,7 @@ fn build(setup: &Value, dispatches: Arc<AtomicUsize>) -> Executor {
     config.approval_handler = match setup["approval_decision"].as_str() {
         None => None,
         Some(decision @ ("approved" | "rejected")) => {
-            Some(Arc::new(InMemoryGovernedApprovalHandler::new(decision)))
+            Some(Arc::new(InMemoryApprovalHandler::new(decision)))
         }
         Some(other) => panic!("unknown handler {other}"),
     };

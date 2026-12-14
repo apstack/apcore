@@ -1262,7 +1262,7 @@ impl ModuleError {
         matches!(self.code, ErrorCode::MiddlewareChainError)
     }
 
-    /// Recover the original error wrapped by `MiddlewareManager.execute_before()`.
+    /// Recover the original error that was wrapped in a `MiddlewareChainError`.
     ///
     /// Returns `None` if this error is not a `MiddlewareChainError` or the
     /// inner error was not preserved in a structured form. Cross-language
@@ -1376,7 +1376,7 @@ impl ModuleError {
         .with_details(details)
         .with_ai_guidance(format!(
             "Module '{module_id}' does not exist in the registry. Verify the module ID \
-             spelling. Use system.manifest.full to list available modules."
+             spelling or query the host's available capability catalog."
         ))
     }
 
@@ -1392,8 +1392,8 @@ impl ModuleError {
         )
         .with_details(details)
         .with_ai_guidance(format!(
-            "Module '{module_id}' is currently disabled. Use system.control.toggle_feature \
-             to re-enable it, or find an alternative module."
+            "Module '{module_id}' is currently disabled. Select an enabled capability \
+             or request the host to re-enable it."
         ))
     }
 

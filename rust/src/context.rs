@@ -299,14 +299,6 @@ impl Identity {
         Some(Self::projection_key("owner", &principals))
     }
 
-    pub(crate) fn enrich_principal_audit(&self, event: &mut serde_json::Value) {
-        if self.scopes().is_some() {
-            event["actor_id"] = serde_json::json!(self.id());
-            event["subject_id"] = serde_json::json!(self.root_subject().id());
-            event["delegation_depth"] = serde_json::json!(self.delegation_depth());
-        }
-    }
-
     fn projection_key(domain: &str, projection: &serde_json::Value) -> String {
         let mut hash = Sha256::new();
         hash.update(domain.as_bytes());
@@ -403,6 +395,7 @@ pub struct ContextRuntime {
     pub(crate) audit_capture: Option<crate::audit::AuditDiagnosticCapture>,
     pub(crate) audit_intent_failure: Option<String>,
     pub(crate) clock: Option<Arc<dyn Clock>>,
+    pub(crate) injected_resources: Arc<HashMap<String, Arc<dyn std::any::Any + Send + Sync>>>,
 }
 
 impl ContextRuntime {
@@ -413,6 +406,7 @@ impl ContextRuntime {
             idempotency_key: None,
             audit_capture: None,
             audit_intent_failure: None,
+            injected_resources: Arc::new(HashMap::new()),
             ..self.clone()
         }
     }
@@ -524,6 +518,18 @@ impl<T: Default> Context<T> {
             executor: None,
             runtime: ContextRuntime::default(),
         }
+    }
+
+    /// Retrieve a Step 9 runtime-injected resource or scoped UnitOfWork view by typed `InjectKey`.
+    #[must_use]
+    pub fn inject<R: Send + Sync + 'static>(
+        &self,
+        key: &crate::resources::InjectKey<R>,
+    ) -> Option<Arc<R>> {
+        self.runtime
+            .injected_resources
+            .get(key.name())
+            .and_then(|v| Arc::clone(v).downcast::<R>().ok())
     }
 
     /// Create a child context for nested calls.

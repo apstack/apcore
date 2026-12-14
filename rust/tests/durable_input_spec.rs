@@ -8,9 +8,9 @@ use apcore::registry::registry::ModuleDescriptor;
 use apcore::{
     prepare_input_resume, ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult,
     ApprovalVerification, AuthorizationDecision, AuthorizationPhase, AuthorizationRequest,
-    Authorizer, Context, DecisionVerdict, ErrorCode, Executor, GovernedApprovalHandler,
-    GovernedConfig, Identity, InMemoryGovernedApprovalHandler, InputRequiredError, InputResume,
-    Module, ModuleError, NoopAuditSink, PolicyEvaluationRequest, Registry, VisibilityHint,
+    ApprovalHandler, Authorizer, Context, DecisionVerdict, ErrorCode, Executor,
+    GovernedConfig, Identity, InMemoryApprovalHandler, InMemoryAuditSink, InputRequiredError, InputResume,
+    Module, ModuleError, PolicyEvaluationRequest, Registry, VisibilityHint,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -269,13 +269,13 @@ impl Authorizer for Guard {
 
 #[derive(Debug)]
 struct Approver {
-    grants: InMemoryGovernedApprovalHandler,
+    grants: InMemoryApprovalHandler,
     requests: AtomicUsize,
     checks: AtomicUsize,
 }
 
 #[async_trait]
-impl GovernedApprovalHandler for Approver {
+impl ApprovalHandler for Approver {
     async fn request_approval(
         &self,
         request: &ApprovalRequest,
@@ -327,7 +327,7 @@ async fn governed_pipeline_rechecks_current_authority_resume_and_scoped_approval
         now: AtomicI64::new(1000),
     });
     let approver = Arc::new(Approver {
-        grants: InMemoryGovernedApprovalHandler::new("pending"),
+        grants: InMemoryApprovalHandler::new("pending"),
         requests: AtomicUsize::new(0),
         checks: AtomicUsize::new(0),
     });
@@ -337,7 +337,7 @@ async fn governed_pipeline_rechecks_current_authority_resume_and_scoped_approval
         .unwrap();
     let mut governed = GovernedConfig::default();
     governed.authorizer = Some(guard.clone());
-    governed.audit_sink = Some(Arc::new(NoopAuditSink));
+    governed.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
     governed.approval_handler = Some(approver.clone());
     let executor = Executor::in_memory_governed(registry, governed);
 

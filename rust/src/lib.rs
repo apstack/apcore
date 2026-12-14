@@ -13,10 +13,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod acl_provider;
 pub mod approval;
+pub mod approval_scope;
 pub mod artifacts;
 pub mod audit;
 pub mod authorizer;
-pub mod builtin_steps;
 mod call_budget;
 pub mod cancel;
 pub mod capability;
@@ -25,22 +25,27 @@ pub mod clock;
 pub mod context;
 pub mod context_key;
 pub mod context_keys;
+pub mod contract;
 pub mod decorator;
 pub mod durable_input;
+pub mod entry;
 pub mod error_formatter;
 pub mod errors;
 pub mod executor;
+pub mod experimental;
 pub mod governed;
 mod interaction;
+mod internal_runtime;
 pub mod lifecycle;
-pub mod middleware;
 pub mod module;
 pub mod observer;
+pub mod outcome;
 pub mod perception;
-pub mod pipeline;
+pub(crate) mod pipeline;
 pub mod policy;
 pub mod registry;
-mod runtime;
+pub mod resources;
+pub mod runtime;
 pub mod schema;
 pub mod stream_completion;
 pub mod trace_context;
@@ -54,9 +59,13 @@ pub use acl_provider::{AclProvider, EXTERNAL_CALLER};
 #[cfg(feature = "macros")]
 pub use apcore_macros::module;
 pub use approval::{
-    AlwaysDenyHandler, ApprovalBinding, ApprovalConsumeResult, ApprovalHandler, ApprovalRequest,
-    ApprovalResult, ApprovalVerification, AutoApproveHandler, CallbackApprovalHandler,
-    GovernedApprovalHandler, InMemoryGovernedApprovalHandler,
+    ApprovalBinding, ApprovalConsumeResult, ApprovalHandler, ApprovalRequest, ApprovalResult,
+    ApprovalVerification, InMemoryApprovalHandler,
+};
+pub use approval_scope::{
+    ApprovalAuditCoordinator, ApprovalAuditGateState, ApprovalConsumptionState,
+    ApprovalDecisionState, ApprovalScope, AuditGateConfirmResult, AuthorityScope,
+    ScopedApprovalBinding, ScopedApprovalStore, APPROVAL_BINDING_FORMAT_V2,
 };
 pub use artifacts::{
     read_artifact, ArtifactContent, ArtifactRef, ArtifactStore, DEFAULT_ARTIFACT_READ_LIMIT,
@@ -64,21 +73,14 @@ pub use artifacts::{
 };
 pub use audit::{
     AuditAck, AuditApprovalStatus, AuditFailurePolicy, AuditOutcome, AuditPhase, AuditRecord,
-    AuditRecoveryPayload, AuditSink, AuditStatus, ExecutionState, InMemoryAuditSink, ModuleOutcome,
-    NoopAuditSink,
+    AuditRecoveryPayload, AuditSink, AuditStatus, CommitState, ExecutionState, InMemoryAuditSink,
+    ModuleOutcome,
 };
 pub use authorizer::{
     safe_check_visibility, AccessDecision as AuthorizationDecision, AllowAllAuthorizer,
     AuthorizationPhase, AuthorizationRequest, Authorizer, CallbackAuthorizer, DecisionVerdict,
     DenyAllAuthorizer, StaticAllowlistAuthorizer,
     VisibilityDecision as AuthorizerVisibilityDecision, VisibilityHint,
-};
-pub use builtin_steps::{
-    build_internal_strategy, build_minimal_strategy, build_performance_strategy,
-    build_standard_strategy, build_testing_strategy, BuiltinACLCheck, BuiltinApprovalGate,
-    BuiltinCallChainGuard, BuiltinContextCreation, BuiltinExecute, BuiltinInputValidation,
-    BuiltinMiddlewareAfter, BuiltinMiddlewareBefore, BuiltinModuleLookup, BuiltinOutputValidation,
-    BuiltinReturnResult,
 };
 pub use call_budget::{CallBudget, CallBudgetSnapshot};
 pub use cancel::{deadline_race_error_code, CancelReason, CancelToken, ExecutionCancelledError};
@@ -97,6 +99,11 @@ pub use context_keys::{
 };
 pub use decorator::FunctionModule;
 pub use durable_input::{prepare_input_resume, InputRequiredError, InputResume};
+pub use entry::{
+    compile_entry_scope, evaluate_assembly_matrix_case, AclRootState, AuditDeclaration,
+    EffectiveAccessSource, EffectiveAuditMode, EntryAccessMode, EntryScope, EntrySpec,
+    ImplicitAclState, PublicCatalogueState,
+};
 pub use error_formatter::{ErrorFormatter, ErrorFormatterRegistry};
 pub use errors::{
     official_layer_reserved_codes, ErrorCode, ErrorCodeRegistry, ModuleError,
@@ -119,10 +126,6 @@ pub use lifecycle::{
     LifecycleStatus, LifecycleStopReason, ReloadOptions, ReloadTimeoutPolicy, ShutdownOptions,
     UnregisterOptions,
 };
-pub use middleware::{
-    AfterMiddleware, BeforeMiddleware, Middleware, MiddlewareHandle, MiddlewareManager,
-    MiddlewareRegistration, OnErrorOutcome, RetrySignal,
-};
 pub use module::{
     AsyncLifecycleModule, Change, ChunkStream, DrainableModule, Module, ModuleAnnotations,
     ModuleExample, PreflightCheckResult, PreflightResult, PreviewResult, StreamingModule,
@@ -130,10 +133,12 @@ pub use module::{
     MODULE_PREFLIGHT_CHECK_NAME, MODULE_PREVIEW_CHECK_NAME,
 };
 pub use observer::{ObservationEvent, Observer, ObserverRegistry};
-pub use pipeline::{
-    BuiltinGate, ExecutionStrategy, PipelineContext, PipelineEngine, PipelineState, PipelineTrace,
-    RunOptions, RunUntilPredicate, Step, StepMiddleware, StepResult, StepTrace, StrategyInfo,
+pub use outcome::{
+    executed_from_state, resolve_invocation_outcome, InvocationOutcome, InvocationStatus,
+    OutcomeApproval, OutcomeApprovalStatus, OutcomeError, OutcomeRecovery, RecoveryAction,
+    ResolveOutcomeInput, RETRYABLE_CANDIDATE_CODES,
 };
+pub use pipeline::{PipelineTrace, StepResult, StepTrace, StrategyInfo};
 pub use policy::{
     ExecutionPolicy, PolicyDecision, PolicyEffect, PolicyEvaluationRequest, PolicyEvaluator,
     PolicyRule, PolicyVerdict,
@@ -145,6 +150,12 @@ pub use registry::registry::{
     RESERVED_WORDS,
 };
 pub use registry::{detect_id_conflicts, ConflictResult, ConflictSeverity, ConflictType};
+pub use resources::{
+    AdmissionGuard, AdmissionPermit, AdmissionView, CloseReason, CommitResult, CommitResultState,
+    InjectKey, Normalizer, OutcomeObserver, PermitOutcomeFacts, ReadonlyResourceMap,
+    ResourceFactory, ResourceLease, ResourceScope, RollbackResult, RollbackResultState,
+    ScopedBorrowGuard, ScopedBorrowToken, ScopedViewClosedError, UnitOfWork, UnitOfWorkFactory,
+};
 pub use schema::{
     export_generic, to_strict_schema, InMemoryRefResolver, SchemaDefinition, SchemaValidator,
 };
