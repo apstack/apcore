@@ -23,11 +23,11 @@ from apcore import (
     ModuleError,
     ModuleExecuteError,
     ModuleTimeoutError,
+    Observer,
 )
 from apcore.audit import AuditAck, AuditRecord
 from apcore.clock import FakeClock
 from apcore.errors import AuditPostCommitError
-from apcore.middleware import Middleware
 from conformance.canonical_fixtures import load_fixture
 
 
@@ -63,29 +63,31 @@ class _NativeModule(_FallbackModule):
             await asyncio.Event().wait()
 
 
-class _FixtureMiddleware(Middleware):
-    def __init__(self, case: dict[str, Any], after_gate: tuple[asyncio.Event, asyncio.Event] | None = None) -> None:
+class _FixtureObserver(Observer):
+    def __init__(self, case: dict[str, Any], token: CancelToken | None = None) -> None:
         self.case = case
-        self.after_gate = after_gate
+        self.token = token
 
-    async def after(self, module_id: str, inputs: dict[str, Any], output: dict[str, Any], context: Context) -> None:
+    def observe(self, redacted_outcome: dict[str, Any]) -> dict[str, Any] | None:
         after = self.case["after"]
+        action = self.case["action"]
         if after == "block":
-            assert self.after_gate is not None
-            entered, release = self.after_gate
-            entered.set()
-            await release.wait()
+            if action == "cancel_during_after":
+                if self.token is not None:
+                    self.token.cancel()
+                raise ExecutionCancelledError()
+            raise ModuleTimeoutError(module_id="fixture.stream", timeout_ms=1)
         if after == "mutate":
-            output["value"] = 2
+            out = redacted_outcome.get("redacted_output")
+            if isinstance(out, dict):
+                out["value"] = 2
         if after == "fail":
-            raise ModuleExecuteError(module_id)
+            raise ModuleExecuteError(redacted_outcome["module_id"])
         if after == "cancel":
             raise ExecutionCancelledError()
-
-    def on_error(
-        self, module_id: str, inputs: dict[str, Any], error: Exception, context: Context
-    ) -> dict[str, Any] | None:
-        return {"recovered": True} if self.case["action"] == "recover_after_first" else None
+        if action == "recover_after_first" and redacted_outcome.get("module_outcome") == "error":
+            return {"recovered": True}
+        return None
 
 
 def _client(*, settings: ExecutorSettings | None = None, audit: InMemoryAuditSink | None = None) -> APCore:
@@ -97,13 +99,13 @@ def _client(*, settings: ExecutorSettings | None = None, audit: InMemoryAuditSin
 
 
 def _fixture_client(
-    case: dict[str, Any], after_gate: tuple[asyncio.Event, asyncio.Event] | None = None
+    case: dict[str, Any], token: CancelToken | None = None
 ) -> tuple[APCore, _FallbackModule]:
     settings = ExecutorSettings(max_stream_merge_depth=case["max_merge_depth"]) if "max_merge_depth" in case else None
     client = _client(settings=settings)
     module = _NativeModule(case) if case["mode"] == "native" else _FallbackModule(case)
     client.register("fixture.stream", module)
-    client.use(_FixtureMiddleware(case, after_gate))
+    client.add_outcome_observer(_FixtureObserver(case, token=token))
     return client, module
 
 
@@ -112,10 +114,8 @@ async def test_stream_completion_shared_contract(case: dict[str, Any]) -> None:
     inputs = case["input"]
     expected = case["expected"] | case.get("governed_expected", {})
     action = inputs["action"]
-    blocked_after = action in {"timeout_during_after", "cancel_during_after"}
-    after_gate = (asyncio.Event(), asyncio.Event()) if blocked_after else None
-    client, module = _fixture_client(inputs, after_gate)
     token = CancelToken()
+    client, module = _fixture_client(inputs, token=token)
     deadline = time.time() + 0.2 if action in {"timeout_after_first", "timeout_during_after"} else None
     context = Context.create(cancel_token=token, global_deadline=deadline)
     execution = client.stream_with_completion("fixture.stream", {}, context)
@@ -124,23 +124,6 @@ async def test_stream_completion_shared_contract(case: dict[str, Any]) -> None:
         try:
             if action == "close_before_first":
                 await execution.aclose()
-            elif after_gate is not None:
-                entered, release = after_gate
-                if inputs["mode"] == "native":
-                    chunks.append(await anext(execution.chunks))
-                pull = asyncio.create_task(anext(execution.chunks))
-                try:
-                    await entered.wait()
-                    if action == "cancel_during_after":
-                        token.cancel()
-                    try:
-                        chunks.append(await pull)
-                    except StopAsyncIteration:
-                        pass
-                    else:
-                        assert [chunk async for chunk in execution.chunks] == []
-                finally:
-                    release.set()
             else:
                 async for chunk in execution.chunks:
                     chunks.append(chunk)
@@ -394,13 +377,13 @@ async def test_unary_module_timeout_survives_suspending_on_error(with_completion
             finally:
                 finished.set()
 
-    class ObserveError(Middleware):
-        async def on_error(self, module_id: str, inputs: dict[str, Any], error: Exception, context: Context) -> None:
-            await asyncio.sleep(0)
+    class ObserveError(Observer):
+        def observe(self, redacted_outcome: dict[str, Any]) -> None:
+            pass
 
     client = _client()
     client.register("fixture.slow", SlowFallback({"validation": "pass"}))
-    client.use(ObserveError())
+    client.add_outcome_observer(ObserveError())
     context = Context.create(cancel_token=parent)
     execution = client.stream_with_completion("fixture.slow", context=context) if with_completion else None
     chunks = execution.chunks if execution is not None else client.stream("fixture.slow", context=context)
@@ -421,15 +404,15 @@ async def test_governed_after_observer_runs_once_after_native_chunks_and_audit()
     audit = InMemoryAuditSink()
     observed = []
 
-    class ObserveAfter(Middleware):
-        def after(self, module_id: str, inputs: dict[str, Any], output: dict[str, Any], context: Context) -> None:
-            observed.append((output, [record.phase for record in audit.records]))
+    class ObserveAfter(Observer):
+        def observe(self, redacted_outcome: dict[str, Any]) -> None:
+            observed.append((redacted_outcome["redacted_output"], [record.phase for record in audit.records]))
 
     client = _client(audit=audit)
     client.register("fixture.stream", _NativeModule({
         "validation": "pass", "after": "pass", "action": "drain", "chunks": [{"value": 1}],
     }))
-    client.use(ObserveAfter())
+    client.add_outcome_observer(ObserveAfter())
     execution = client.stream_with_completion("fixture.stream")
     assert await anext(execution.chunks) == {"value": 1}
     assert observed == []

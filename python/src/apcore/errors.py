@@ -330,8 +330,7 @@ class ModuleNotFoundError(ModuleError):
         kwargs.setdefault(
             "ai_guidance",
             f"Module '{module_id}' does not exist in the registry. "
-            "Verify the module ID spelling. "
-            "Use system.manifest.full to list available modules.",
+            "Verify the module ID spelling or query the host's available capability catalog.",
         )
         super().__init__(
             code="MODULE_NOT_FOUND",
@@ -350,8 +349,7 @@ class ModuleDisabledError(ModuleError):
         kwargs.setdefault(
             "ai_guidance",
             f"Module '{module_id}' is currently disabled. "
-            "Use system.control.toggle_feature to re-enable it, "
-            "or find an alternative module.",
+            "Select an enabled capability or request the host to re-enable it.",
         )
         super().__init__(
             code="MODULE_DISABLED",

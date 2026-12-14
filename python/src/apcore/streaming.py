@@ -18,9 +18,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 from apcore.cancel import CancelToken, ExecutionCancelledError
 from apcore.context import Context
-from apcore.errors import ErrorCodes, ModuleError, ModuleTimeoutError
-from apcore.middleware.manager import MiddlewareChainError
-from apcore.pipeline import PipelineContext, PipelineStepError
+from apcore.errors import ErrorCodes, ModuleError
 
 _logger = logging.getLogger(__name__)
 
@@ -46,6 +44,7 @@ class StreamCompletion:
     middleware_after: StreamStepOutcome
     error_code: str | None
     execution_state: str | None = None
+    commit_state: str | None = None
     executed: bool | None = None
     audit_status: str | None = None
     audit_id: str | None = None
@@ -58,10 +57,6 @@ class StreamCompletion:
 
 
 def _stream_error_code(error: BaseException) -> str:
-    if isinstance(error, PipelineStepError) and isinstance(error.cause, BaseException):
-        error = error.cause
-    if isinstance(error, MiddlewareChainError):
-        error = error.original
     if isinstance(error, asyncio.CancelledError):
         return ErrorCodes.EXECUTION_CANCELLED
     return error.code if isinstance(error, ModuleError) else ErrorCodes.MODULE_EXECUTE_ERROR
@@ -81,13 +76,8 @@ class _StreamObservation:
         self.monitor = monitor
         self._interrupt = interrupt
         self.captures_completion = captures_completion
-        self.context: PipelineContext | None = None
         self.cancel_token: CancelToken | None = None
         self.output: dict[str, Any] | None = None
-        self.execution_error_code: str | None = None
-        self.timeout_error: ModuleTimeoutError | None = None
-        self.post_started = False
-        self._captured = False
         self.audit_metadata: dict[str, Any] = {}
         self._governed_steps: dict[str, StreamStepOutcome] = {}
         self.deferred_cleanup: asyncio.Task[None] | None = None
@@ -107,72 +97,15 @@ class _StreamObservation:
             StreamStepOutcome("failed", disposition="ignored") if failed else StreamStepOutcome("passed")
         )
 
-    def start_post_processing(self) -> None:
-        self.post_started = True
-
-    def report_timeout(self, error: ModuleTimeoutError) -> None:
-        self.timeout_error = error
-        # Queue the typed terminal error before the same timeout cancels the
-        # token and triggers its generic cancellation listener.
-        asyncio.get_running_loop().call_soon(self._interrupt, error)
-
-    def defer_step(self, name: str, ctx: PipelineContext) -> bool:
-        return (
-            name == "return_result"
-            and self.captures_completion
-            and ctx.output_stream is not None
-            and not self.post_started
-        )
-
-    def capture_fallback_output(self, output: dict[str, Any] | None) -> None:
-        if self.captures_completion and not self._captured and self.execution_error_code is None:
-            self.output = deepcopy(output) if output is not None else {}
-
-    def before_step(self, name: str, ctx: PipelineContext) -> None:
-        if ctx.context is not None:
-            self.monitor(ctx.context)
-        if not self.captures_completion or self.execution_error_code is not None:
-            return
-        if ctx.output_stream is not None and not self.post_started:
-            return
-        if name == "output_validation" or (name in ("middleware_after", "return_result") and not self._captured):
-            self.output = deepcopy(ctx.output) if ctx.output is not None else {}
-            self._captured = True
-
     def cancel(self) -> None:
         if self.cancel_token is not None:
             self.cancel_token.cancel()
-
-    def record_execution_error(self, error: Exception) -> None:
-        self.execution_error_code = _stream_error_code(error)
-
-    def record_post_error(self, error: Exception) -> None:
-        trace = self.context.trace if self.context is not None else None
-        last = trace.steps[-1] if trace is not None and trace.steps else None
-        if last is None or last.name not in ("output_validation", "middleware_after") or last.result.action != "abort":
-            self.record_execution_error(error)
 
     def outcome(self, name: str) -> StreamStepOutcome:
         if name in self._governed_steps:
             return self._governed_steps[name]
         if name not in self.steps:
             return StreamStepOutcome("skipped", reason="not_configured")
-        ctx = self.context
-        if ctx is None or ctx.trace is None or (ctx.output_stream is not None and not self.post_started):
-            return StreamStepOutcome("skipped", reason="not_reached")
-        for trace in ctx.trace.steps:
-            if trace.name != name:
-                continue
-            if trace.skip_reason == "error_ignored":
-                return StreamStepOutcome("failed", disposition="ignored")
-            if trace.skip_reason == "error_recovered":
-                return StreamStepOutcome("failed", disposition="recovered")
-            if trace.skipped:
-                reason = "no_match" if trace.skip_reason == "no_match" else "strategy_skipped"
-                return StreamStepOutcome("skipped", reason=reason)
-            if trace.result.action == "abort":
-                return StreamStepOutcome("failed", disposition="unhandled")
-            return StreamStepOutcome("passed")
         return StreamStepOutcome("skipped", reason="not_reached")
 
 
@@ -188,7 +121,7 @@ class StreamExecution:
         source: Callable[[_StreamObservation, AsyncExitStack], AsyncGenerator[dict[str, Any], None]],
         steps: list[str],
         *,
-        timeout_error: Callable[[PipelineContext | None], ModuleError],
+        timeout_error: Callable[[], ModuleError],
         captures_completion: bool = True,
         await_cleanup_on_close: bool = False,
     ) -> None:
@@ -290,7 +223,7 @@ class StreamExecution:
 
     def _expire(self) -> None:
         if self._result is None:
-            self._interrupt(self._timeout_error(self._observation.context))
+            self._interrupt(self._timeout_error())
 
     def _interrupt(self, error: ModuleError) -> None:
         if self._finish(error=error) and self._producer is not None:
@@ -339,11 +272,7 @@ class StreamExecution:
     def _finish(self, *, error: BaseException | None = None, closed: bool = False) -> bool:
         if self._result is not None:
             return False
-        code = self._observation.execution_error_code
-        if closed:
-            code = None
-        elif error is not None:
-            code = _stream_error_code(error)
+        code = None if closed or error is None else _stream_error_code(error)
         reason: StreamCompletionReason
         if closed:
             reason = "consumer_closed"
@@ -370,7 +299,6 @@ class StreamExecution:
         self._watched_token = None
         if reason in ("consumer_closed", "cancelled", "timed_out"):
             self._observation.cancel()
-        self._observation.context = None
         self._ready.set()
         response = self._pending
         if response is not None and not response.done():

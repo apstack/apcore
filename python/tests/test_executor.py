@@ -10,7 +10,7 @@ import pytest
 from acl_provider_fixture import MemoryAclProvider, ProviderRule
 from pydantic import BaseModel, Field
 
-from apcore import AllowAllAuthorizer, NoopAuditSink
+from apcore import AllowAllAuthorizer, InMemoryAuditSink, Observer
 from apcore.context import Context
 from apcore.errors import (
     ACLDeniedError,
@@ -24,7 +24,6 @@ from apcore.errors import (
     SchemaValidationError,
 )
 from apcore.executor import Executor, ExecutorSettings
-from apcore.middleware import Middleware
 from apcore.registry import Registry
 
 # === Test Schemas ===
@@ -75,18 +74,18 @@ def _make_executor(
     module_id: str = "test.module",
     acl: MemoryAclProvider | None = None,
     settings: ExecutorSettings | None = None,
-    middlewares: list[Middleware] | None = None,
+    outcome_observers: list[Any] | None = None,
 ) -> Executor:
     """Helper to create an Executor with a registered module."""
     reg = Registry()
     if module is not None:
         reg.register(module_id, module)
     return Executor(
-        audit_sink=NoopAuditSink(),
+        audit_sink=InMemoryAuditSink(),
         registry=reg,
         authorizer=acl if acl is not None else AllowAllAuthorizer(),
         settings=settings,
-        middlewares=middlewares,
+        outcome_observers=outcome_observers,
     )
 
 
@@ -99,34 +98,46 @@ class TestExecutorInit:
     def test_init_registry_only(self) -> None:
         """Executor(registry) initializes with defaults."""
         reg = Registry()
-        ex = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg)
+        ex = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=reg)
         assert ex.registry is reg
         assert ex._settings.default_timeout_ms == 30000
         assert ex._settings.global_timeout_ms == 60000
         assert ex._settings.max_call_depth == 32
         assert ex._settings.max_module_repeat == 3
-        assert ex.middlewares == []
+        assert not hasattr(ex, "middlewares")
 
-    def test_init_with_middlewares(self) -> None:
-        """Executor with middlewares passes them to MiddlewareManager."""
-        mw1 = Middleware()
-        mw2 = Middleware()
+    def test_init_with_outcome_observers(self) -> None:
+        """Executor accepts outcome_observers and rejects retired middlewares kwarg."""
+
+        class _NoopObs(Observer):
+            def observe(self, redacted_outcome: dict[str, Any]) -> None:
+                return None
+
+        obs1, obs2 = _NoopObs(), _NoopObs()
         reg = Registry()
-        ex = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg, middlewares=[mw1, mw2])
-        assert len(ex.middlewares) == 2
+        ex = Executor(
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=InMemoryAuditSink(),
+            registry=reg,
+            outcome_observers=[obs1, obs2],
+        )
+        assert ex.remove_outcome_observer(obs1) is True
+        assert ex.remove_outcome_observer(obs2) is True
+        with pytest.raises(TypeError, match="middlewares"):
+            Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=reg, middlewares=[])  # type: ignore[call-arg]
 
     def test_init_with_authorizer(self) -> None:
         """Executor reports the authorizer wired at assembly."""
         reg = Registry()
         acl = MemoryAclProvider(rules=[], default_effect="allow")
-        ex = Executor(audit_sink=NoopAuditSink(), registry=reg, authorizer=acl)
+        ex = Executor(audit_sink=InMemoryAuditSink(), registry=reg, authorizer=acl)
         assert ex.governance_state().acl_configured
 
     def test_init_with_settings(self) -> None:
         """Executor accepts explicit settings."""
         config = ExecutorSettings(default_timeout_ms=5000, max_call_depth=10)
         reg = Registry()
-        ex = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg, settings=config)
+        ex = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=reg, settings=config)
         assert ex._settings.default_timeout_ms == 5000
         assert ex._settings.max_call_depth == 10
         assert ex._settings.global_timeout_ms == 60000  # not in config, uses default
@@ -137,7 +148,7 @@ class TestExecutorInit:
             default_timeout_ms=5000, global_timeout_ms=10000, max_call_depth=16, max_module_repeat=5
         )
         reg = Registry()
-        ex = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg, settings=config)
+        ex = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=reg, settings=config)
         assert ex._settings.default_timeout_ms == 5000
         assert ex._settings.global_timeout_ms == 10000
         assert ex._settings.max_call_depth == 16
@@ -272,19 +283,12 @@ class TestCallFlow:
         assert ctx.redacted_inputs["username"] == "alice"
         assert ctx.redacted_inputs["password"] == "***REDACTED***"
 
-    def test_legacy_before_middleware_is_not_run(self) -> None:
-        """Execution does not run the legacy transformation hook."""
-        mod = MockModule()
-        before_calls: list[str] = []
-
-        class TrackBefore(Middleware):
-            def before(self, module_id: str, inputs: dict[str, Any], context: Context) -> dict[str, Any] | None:
-                before_calls.append(module_id)
-                return None
-
-        ex = _make_executor(module=mod, middlewares=[TrackBefore()])
-        ex.call("test.module", {"name": "Alice"})
-        assert before_calls == []
+    def test_retired_middlewares_kwarg_rejected(self) -> None:
+        """Retired middlewares kwarg is rejected at assembly."""
+        reg = Registry()
+        reg.register("test.module", MockModule())
+        with pytest.raises(TypeError, match="middlewares"):
+            Executor(reg, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), middlewares=[])  # type: ignore[call-arg]
 
     def test_normalizer_modifies_inputs(self) -> None:
         mod = MockModule()
@@ -294,7 +298,7 @@ class TestCallFlow:
         def normalize(module_id: str, inputs: dict[str, Any], context: Context) -> dict[str, Any]:
             return {**inputs, "name": "Modified"}
 
-        ex = Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), normalizers=[normalize])
+        ex = Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), normalizers=[normalize])
         ex.call("test.module", {"name": "Alice"})
         assert mod.execute_calls[0][0]["name"] == "Modified"
 
@@ -333,23 +337,16 @@ class TestCallFlow:
         assert error.details["errors"][0]["keyword"] == "type"
         assert "private-canary" not in repr(error.to_dict())
 
-    def test_middleware_after_called(self) -> None:
-        """Step 9: Middleware after chain is called."""
+    def test_outcome_observer_called(self) -> None:
+        """Step 11: OutcomeObserver is called with redacted outcome."""
         mod = MockModule()
         after_calls: list[str] = []
 
-        class TrackAfter(Middleware):
-            def after(
-                self,
-                module_id: str,
-                inputs: dict[str, Any],
-                output: dict[str, Any],
-                context: Context,
-            ) -> dict[str, Any] | None:
-                after_calls.append(module_id)
-                return None
+        class TrackAfter(Observer):
+            def observe(self, redacted_outcome: dict[str, Any]) -> None:
+                after_calls.append(redacted_outcome["module_id"])
 
-        ex = _make_executor(module=mod, middlewares=[TrackAfter()])
+        ex = _make_executor(module=mod, outcome_observers=[TrackAfter()])
         ex.call("test.module", {"name": "Alice"})
         assert after_calls == ["test.module"]
 
@@ -367,85 +364,55 @@ class TestCallFlow:
 class TestCallErrorHandling:
     """Tests for error handling in call()."""
 
-    def test_exception_triggers_on_error(self) -> None:
-        """When module.execute() raises, on_error chain is called."""
+    def test_exception_triggers_outcome_observer(self) -> None:
+        """When module.execute() raises, OutcomeObserver is notified."""
         mod = MockModule(side_effect=RuntimeError("boom"))
         on_error_calls: list[str] = []
 
-        class ErrorHandler(Middleware):
-            def on_error(
-                self,
-                module_id: str,
-                inputs: dict[str, Any],
-                error: Exception,
-                context: Context,
-            ) -> dict[str, Any] | None:
-                on_error_calls.append(str(error))
-                return None
+        class ErrorObserver(Observer):
+            def observe(self, redacted_outcome: dict[str, Any]) -> None:
+                if redacted_outcome.get("module_outcome") == "error":
+                    on_error_calls.append(str(redacted_outcome.get("error_message")))
 
-        ex = _make_executor(module=mod, middlewares=[ErrorHandler()])
+        ex = _make_executor(module=mod, outcome_observers=[ErrorObserver()])
         with pytest.raises(ModuleExecuteError, match="boom"):
             ex.call("test.module", {"name": "Alice"})
         assert len(on_error_calls) == 1
 
-    def test_on_error_return_value_cannot_recover(self) -> None:
-        """An on_error observer cannot recover a failed attempt."""
+    def test_observer_return_value_cannot_recover(self) -> None:
+        """An OutcomeObserver cannot recover a failed attempt."""
         mod = MockModule(side_effect=RuntimeError("boom"))
 
-        class RecoveryHandler(Middleware):
-            def on_error(
-                self,
-                module_id: str,
-                inputs: dict[str, Any],
-                error: Exception,
-                context: Context,
-            ) -> dict[str, Any] | None:
+        class RecoveryObserver(Observer):
+            def observe(self, redacted_outcome: dict[str, Any]) -> dict[str, Any]:
                 return {"greeting": "recovered"}
 
-        ex = _make_executor(module=mod, middlewares=[RecoveryHandler()])
+        ex = _make_executor(module=mod, outcome_observers=[RecoveryObserver()])
         with pytest.raises(ModuleExecuteError, match="boom"):
             ex.call("test.module", {"name": "Alice"})
 
-    def test_on_error_no_recovery(self) -> None:
-        """on_error returns None -> original exception re-raised."""
+    def test_observer_returning_none_reraises(self) -> None:
+        """OutcomeObserver returning None -> original exception re-raised."""
         mod = MockModule(side_effect=RuntimeError("boom"))
 
-        class NoRecovery(Middleware):
-            def on_error(
-                self,
-                module_id: str,
-                inputs: dict[str, Any],
-                error: Exception,
-                context: Context,
-            ) -> dict[str, Any] | None:
+        class NoRecovery(Observer):
+            def observe(self, redacted_outcome: dict[str, Any]) -> None:
                 return None
 
-        ex = _make_executor(module=mod, middlewares=[NoRecovery()])
+        ex = _make_executor(module=mod, outcome_observers=[NoRecovery()])
         with pytest.raises(ModuleExecuteError, match="boom"):
             ex.call("test.module", {"name": "Alice"})
 
-    def test_unused_before_hook_cannot_interrupt_execution(self) -> None:
-        """A retired before hook cannot interrupt the governed pipeline."""
+    def test_failing_observer_cannot_interrupt_successful_execution(self) -> None:
+        """An exception raised inside Step 11 OutcomeObserver is isolated."""
         mod = MockModule()
-        on_error_calls: list[str] = []
 
-        class FailBefore(Middleware):
-            def before(self, module_id: str, inputs: dict[str, Any], context: Context) -> dict[str, Any] | None:
-                raise RuntimeError("before failed")
+        class FailingObserver(Observer):
+            def observe(self, redacted_outcome: dict[str, Any]) -> None:
+                raise RuntimeError("observer failed")
 
-            def on_error(
-                self,
-                module_id: str,
-                inputs: dict[str, Any],
-                error: Exception,
-                context: Context,
-            ) -> dict[str, Any] | None:
-                on_error_calls.append("handled")
-                return None
-
-        ex = _make_executor(module=mod, middlewares=[FailBefore()])
+        ex = _make_executor(module=mod, outcome_observers=[FailingObserver()])
         assert ex.call("test.module", {"name": "Alice"}) == {"greeting": "hello"}
-        assert on_error_calls == []
 
 
 # === Edge Cases Tests ===
@@ -737,41 +704,37 @@ class TestChangeExtensionKeys:
         assert "random_key" in str(exc_info.value)
 
 
-# === Middleware Management Tests ===
+# === OutcomeObserver Management Tests ===
 
 
-class TestMiddlewareManagement:
-    """Tests for use(), use_before(), use_after(), remove()."""
+class TestOutcomeObserverManagement:
+    """Tests for add_outcome_observer(), remove_outcome_observer(), and retired methods."""
 
-    def test_use_returns_self(self) -> None:
-        """use() returns self for chaining."""
+    def test_add_outcome_observer_returns_self(self) -> None:
+        """add_outcome_observer() returns self for chaining."""
+
+        class _Obs(Observer):
+            def observe(self, redacted_outcome: dict[str, Any]) -> None:
+                return None
+
         ex = _make_executor()
-        mw = Middleware()
-        result = ex.use(mw)
+        obs = _Obs()
+        result = ex.add_outcome_observer(obs)
         assert result is ex
-        assert mw in ex.middlewares
+        assert ex.remove_outcome_observer(obs) is True
 
-    def test_use_before_wraps_callback(self) -> None:
-        """use_before() creates BeforeMiddleware and adds it, returns self."""
-        ex = _make_executor()
-        result = ex.use_before(lambda mid, inp, ctx: None)
-        assert result is ex
-        assert len(ex.middlewares) == 1
+    def test_remove_outcome_observer_returns_false_when_missing(self) -> None:
+        class _Obs(Observer):
+            def observe(self, redacted_outcome: dict[str, Any]) -> None:
+                return None
 
-    def test_use_after_wraps_callback(self) -> None:
-        """use_after() creates AfterMiddleware and adds it, returns self."""
         ex = _make_executor()
-        result = ex.use_after(lambda mid, inp, out, ctx: None)
-        assert result is ex
-        assert len(ex.middlewares) == 1
+        assert ex.remove_outcome_observer(_Obs()) is False
 
-    def test_remove_delegates(self) -> None:
-        """remove() delegates to middleware manager."""
+    def test_retired_middleware_methods_are_absent(self) -> None:
         ex = _make_executor()
-        mw = Middleware()
-        ex.use(mw)
-        assert ex.remove(mw) is True
-        assert len(ex.middlewares) == 0
+        for method in ("use", "use_before", "use_after", "remove", "middlewares"):
+            assert not hasattr(ex, method)
 
 
 # === Timeout Tests ===

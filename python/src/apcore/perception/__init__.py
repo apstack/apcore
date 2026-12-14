@@ -3,22 +3,22 @@
 from apcore.perception.error_history import (
     ErrorEntry,
     ErrorHistory,
-    ErrorHistoryMiddleware,
+    ErrorHistoryObserver,
     compute_fingerprint,
     normalize_message,
 )
-from apcore.perception.threshold_alert import AlertEvent, ThresholdAlertMiddleware
-from apcore.perception.usage import UsageCollector, UsageMiddleware, UsageSummary
+from apcore.perception.threshold_alert import AlertEvent, ThresholdAlertObserver
+from apcore.perception.usage import UsageCollector, UsageObserver, UsageSummary
 
 __all__ = [
     "ErrorEntry",
     "ErrorHistory",
-    "ErrorHistoryMiddleware",
+    "ErrorHistoryObserver",
     "compute_fingerprint",
     "normalize_message",
     "UsageSummary",
     "UsageCollector",
-    "UsageMiddleware",
+    "UsageObserver",
     "AlertEvent",
-    "ThresholdAlertMiddleware",
+    "ThresholdAlertObserver",
 ]

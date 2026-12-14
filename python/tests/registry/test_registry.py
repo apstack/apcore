@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 from pydantic import BaseModel
 
-from apcore import AllowAllAuthorizer, NoopAuditSink
+from apcore import AllowAllAuthorizer, InMemoryAuditSink
 from apcore.errors import (
     ErrorCodes,
     InvalidInputError,
@@ -742,7 +742,7 @@ class TestExportSchema:
         input_schema["properties"]["value"]["type"] = "integer"
         output_schema["properties"]["value"]["type"] = "integer"
 
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=registry)
         assert executor.call("test.snapshot", {"value": "unchanged"}) == {"value": "unchanged"}
         fresh = registry.export_schema("test.snapshot")
         assert fresh is not None

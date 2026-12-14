@@ -28,9 +28,9 @@ from apcore._post_validation_policy import (
 from apcore._sync_bridge import _SyncBridge
 from apcore.approval import (
     ApprovalBinding,
+    ApprovalHandler,
     ApprovalRequest,
     ApprovalResult,
-    GovernedApprovalHandler,
 )
 from apcore.audit import (
     AuditAck,
@@ -48,7 +48,7 @@ from apcore.authorizer import (
     AuthorizationRequest,
     Authorizer,
 )
-from apcore.builtin_steps import _read_module_timeout_ms, _validate_module_payload
+from apcore._invocation_support import _read_module_timeout_ms, _validate_module_payload
 from apcore.cancel import (
     ExecutionCancelledError,
     _await_with_cancellation,
@@ -75,8 +75,6 @@ from apcore.errors import (
     PolicyEvaluationError,
     SchemaValidationError,
 )
-from apcore.middleware import Middleware
-from apcore.middleware.manager import MiddlewareManager
 from apcore.module import ModuleAnnotations, PreflightCheckResult, PreflightResult, PreviewResult
 from apcore.pipeline import PipelineTrace, StepResult, StepTrace
 from apcore.policy import ExecutionPolicy, strip_approval_token
@@ -134,10 +132,18 @@ class GovernedConfig:
     authorizer: Authorizer | None = None
     audit_sink: AuditSink | None = None
     audit_failure_policy: AuditFailurePolicy = "fail_closed"
-    approval_handler: GovernedApprovalHandler | None = None
+    approval_handler: ApprovalHandler | None = None
     policy: ExecutionPolicy | None = None
     clock: Clock | None = None
     normalizers: tuple[Callable[[str, dict[str, Any], Context[Any]], dict[str, Any]], ...] = ()
+    local_zero_config: bool = False
+    audit_disabled: bool = False
+    admission_guards: tuple[Any, ...] = ()
+    resource_factories: tuple[Any, ...] = ()
+    unit_of_work_factory: Any = None
+    outcome_observers: tuple[Any, ...] = ()
+    approval_audit_coordinator: Any = None
+    entry_scope: Any = None
     last_diagnostic: AuditRecoveryPayload | None = None
     diagnostics: OrderedDict[str, AuditRecoveryPayload] = field(default_factory=OrderedDict)
     _slot_locks: dict[tuple[str, str], asyncio.Lock] = field(default_factory=dict, repr=False)
@@ -148,6 +154,15 @@ class GovernedConfig:
         context._audit_diagnostic = payload
         if context._active_audit_capture is not None:
             context._active_audit_capture.payload = payload
+            context._active_audit_capture.settled_facts = {
+                "attempt_id": payload.attempt_id,
+                "audit_id": payload.audit_id,
+                "execution_state": payload.execution_state,
+                "module_outcome": payload.module_outcome,
+                "commit_state": payload.commit_state,
+                "audit_status": payload.audit_status,
+                "module_error_code": payload.module_error_code,
+            }
         diags = context.data.setdefault("_apcore.audit_diagnostics", {})
         if isinstance(diags, dict):
             diags[payload.attempt_id] = payload.to_dict()
@@ -279,6 +294,62 @@ def _extract_credential(raw_inputs: dict[str, Any] | None) -> tuple[dict[str, An
         cleaned = strip_approval_token(raw_inputs) or {}
         return deepcopy(cleaned), cred
     return deepcopy(raw_inputs), None
+
+
+_SAFE_ERROR_MESSAGES: dict[str, str] = {
+    "MODULE_EXECUTE_ERROR": "Module execution failed",
+    "RESOURCE_ACQUISITION_FAILED": "Resource acquisition failed",
+    "TRANSACTION_BEGIN_FAILED": "Transaction begin failed",
+    "GENERAL_INTERNAL_ERROR": "Internal execution error",
+    "POLICY_EVALUATION_ERROR": "Policy evaluation error",
+}
+
+
+def sanitize_error_message(error_code: str | None, raw_message: str | None) -> str | None:
+    """Return a safe, secret-free error summary for structured outcomes and observers (IV-18)."""
+    if raw_message is None and error_code is None:
+        return None
+    if error_code in _SAFE_ERROR_MESSAGES:
+        return _SAFE_ERROR_MESSAGES[error_code]
+    return raw_message
+
+
+def _strip_required_deep(schema: Any) -> Any:
+    if isinstance(schema, list):
+        return [_strip_required_deep(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out: dict[str, Any] = {}
+    for k, v in schema.items():
+        if k == "required":
+            continue
+        if k == "properties" and isinstance(v, dict):
+            out[k] = {pk: _strip_required_deep(pv) for pk, pv in v.items()}
+        elif k in ("allOf", "anyOf", "oneOf"):
+            out[k] = _strip_required_deep(v)
+        else:
+            out[k] = v
+    return out
+
+
+def _validate_stream_chunk_against_schema(
+    output_schema: Any, chunk: dict[str, Any], *, module_id: str
+) -> None:
+    """Validate fields present in a stream chunk before delivery (strips required recursively)."""
+    if output_schema is None:
+        return
+    schema_dict: dict[str, Any] | None = None
+    if isinstance(output_schema, dict):
+        schema_dict = output_schema
+    elif hasattr(output_schema, "model_json_schema"):
+        try:
+            schema_dict = output_schema.model_json_schema()
+        except Exception:
+            schema_dict = None
+    if not isinstance(schema_dict, dict):
+        return
+    partial = _strip_required_deep(schema_dict)
+    _validate_against_schema(partial, chunk, label="Output", module_id=module_id)
 
 
 def _validate_against_schema(schema: Any, data: dict[str, Any], *, label: str, module_id: str) -> dict[str, Any]:
@@ -413,30 +484,30 @@ def _safe_correlation_id(
     return cid
 
 
-async def _emit_audit(
+async def _emit_audit_ack(
     sink: AuditSink | None,
     record: AuditRecord,
     *,
     context: Context[Any] | None = None,
     clock: Clock | None = None,
     strict_deadline: bool = True,
-) -> bool:
+) -> tuple[bool, str | None]:
     if sink is None:
-        return False
+        return False, None
     dl_ms: int | None = None
     if context is not None and clock is not None and context._governed_deadline_ms is not None:
         raw_dl = context._governed_deadline_ms
         now = clock.monotonic_ms()
         if strict_deadline:
             if now >= raw_dl:
-                return False
+                return False, None
             dl_ms = raw_dl
         elif raw_dl > now:
             dl_ms = raw_dl
         else:
-            # Post-dispatch outcome after Step 9 timeout: allow fast sinks to commit,
-            # while still bounding stalled sinks against the injected clock.
-            dl_ms = now + 5000
+            # Post-dispatch outcome after Step 9 timeout: independent bounded cleanup budget
+            # (default 2,000 ms per invocation.md).
+            dl_ms = now + 2000
     try:
         rec_coro = sink.record(record)
         r_task: asyncio.Task[Any] = asyncio.ensure_future(rec_coro)
@@ -462,22 +533,54 @@ async def _emit_audit(
         try:
             if len(wait_tasks) > 1:
                 done, pending = await asyncio.wait(wait_tasks, return_when=asyncio.FIRST_COMPLETED)
-                for p in pending:
-                    p.cancel()
-                if r_task not in done:
-                    return False
-                ack = r_task.result()
+                # If r_task already completed in the same tick (e.g. sink acked and triggered
+                # cancel_token), preserve its verified AuditAck instead of discarding it (IV-08).
+                if r_task in done or (r_task.done() and not r_task.cancelled()):
+                    for p in pending:
+                        if p is not r_task:
+                            p.cancel()
+                    ack = r_task.result()
+                else:
+                    for p in pending:
+                        p.cancel()
+                    return False, None
             else:
                 ack = await r_task
         finally:
             if unsub_cancel is not None:
                 unsub_cancel()
     except BaseException:
-        return False
+        return False, None
     acknowledged = isinstance(ack, AuditAck) and ack.acknowledged is True
-    if acknowledged and record.phase == "outcome" and context is not None:
-        if context._active_audit_capture is not None:
+    receipt = (ack.record_id if ack.record_id is not None else record.audit_id) if acknowledged else None
+    if record.phase == "outcome" and context is not None and context._active_audit_capture is not None:
+        if acknowledged:
             context._active_audit_capture.settled_execution_state = record.execution_state
+        if context._active_audit_capture.settled_facts is None:
+            context._active_audit_capture.settled_facts = {
+                "attempt_id": record.attempt_id,
+                "audit_id": record.audit_id,
+                "execution_state": record.execution_state,
+                "module_outcome": "unknown" if record.execution_state == "not_executed" else "error",
+                "commit_state": None,
+                "audit_status": "recorded" if acknowledged else "pre_dispatch_outcome_failed",
+                "module_error_code": None,
+                "approval_correlation_id": record.approval_correlation_id,
+            }
+    return acknowledged, receipt
+
+
+async def _emit_audit(
+    sink: AuditSink | None,
+    record: AuditRecord,
+    *,
+    context: Context[Any] | None = None,
+    clock: Clock | None = None,
+    strict_deadline: bool = True,
+) -> bool:
+    acknowledged, _ = await _emit_audit_ack(
+        sink, record, context=context, clock=clock, strict_deadline=strict_deadline
+    )
     return acknowledged
 
 
@@ -502,6 +605,7 @@ def _make_audit_record(
     error_code: str | None,
     start_ms: int,
     clock: Clock,
+    commit_state: Any = "not_applicable",
 ) -> AuditRecord:
     now_ms = clock.monotonic_ms()
     return AuditRecord(
@@ -530,6 +634,7 @@ def _make_audit_record(
         duration_ms=max(0, now_ms - start_ms),
         monotonic_ms=now_ms,
         wall_utc_ms=clock.wall_utc_ms(),
+        commit_state=commit_state,
     )
 
 
@@ -690,7 +795,10 @@ async def _admit_steps_1_to_6(
         caller_id=context.caller_id,
     )
     try:
-        p1_decision = await _authorize_phase(config.authorizer, p1_req, clock)
+        if config.authorizer is None and config.local_zero_config:
+            p1_decision = AccessDecision(verdict="allow")
+        else:
+            p1_decision = await _authorize_phase(config.authorizer, p1_req, clock)
     except (PolicyEvaluationError, ExecutionCancelledError, ModuleTimeoutError, CallBudgetExceededError) as exc:
         await _emit_audit(
             config.audit_sink,
@@ -804,7 +912,68 @@ async def _admit_steps_1_to_6(
         validated, native = _prepare_inputs(module, input_schema, normalized, module_id)
         digest = _argument_digest(validated)
     except RecursionError:
-        raise PolicyEvaluationError() from None
+        err = PolicyEvaluationError()
+        if not config.audit_disabled:
+            await _emit_audit(
+                config.audit_sink,
+                _make_audit_record(
+                    attempt_id=attempt_id,
+                    phase="outcome",
+                    context=context,
+                    module_id=module_id,
+                    handle=handle,
+                    module_version=module_version,
+                    canonical_digest=None,
+                    redacted_inputs=None,
+                    redacted_output=None,
+                    auth_verdict=p1_decision.verdict,
+                    auth_rule_id=p1_decision.rule_id,
+                    auth_phase="pre_execute",
+                    approval_status="not_required",
+                    approval_correlation_id=None,
+                    execution_state="not_executed",
+                    outcome="error",
+                    error_code=err.code,
+                    start_ms=start_ms,
+                    clock=clock,
+                    commit_state="not_started" if config.unit_of_work_factory is not None else "not_applicable",
+                ),
+                context=context,
+                clock=clock,
+                strict_deadline=True,
+            )
+        raise err from None
+    except ModuleError as exc:
+        if not config.audit_disabled:
+            await _emit_audit(
+                config.audit_sink,
+                _make_audit_record(
+                    attempt_id=attempt_id,
+                    phase="outcome",
+                    context=context,
+                    module_id=module_id,
+                    handle=handle,
+                    module_version=module_version,
+                    canonical_digest=None,
+                    redacted_inputs=None,
+                    redacted_output=None,
+                    auth_verdict=p1_decision.verdict,
+                    auth_rule_id=p1_decision.rule_id,
+                    auth_phase="pre_execute",
+                    approval_status="not_required",
+                    approval_correlation_id=None,
+                    execution_state="not_executed",
+                    outcome="error",
+                    error_code=exc.code,
+                    start_ms=start_ms,
+                    clock=clock,
+                    commit_state="not_started" if config.unit_of_work_factory is not None else "not_applicable",
+                ),
+                context=context,
+                clock=clock,
+                strict_deadline=True,
+            )
+        raise
     redacted_in = _redact(validated, input_schema, redaction_config) or {}
     snapshot = InvocationSnapshot(
         registry_namespace=registry.registry_namespace,
@@ -837,7 +1006,10 @@ async def _admit_steps_1_to_6(
         caller_id=context.caller_id,
     )
     try:
-        p2_decision = await _authorize_phase(config.authorizer, p2_req, clock)
+        if config.authorizer is None and config.local_zero_config:
+            p2_decision = AccessDecision(verdict="allow")
+        else:
+            p2_decision = await _authorize_phase(config.authorizer, p2_req, clock)
     except (PolicyEvaluationError, ExecutionCancelledError, ModuleTimeoutError, CallBudgetExceededError) as exc:
         await _emit_audit(
             config.audit_sink,
@@ -971,6 +1143,62 @@ async def _admit_steps_7_and_8(
         or p2_decision.approval_required
     )
 
+    from apcore.approval_scope import ApprovalScope, canonicalize_authority_scope
+    import hashlib
+
+    entry_scope = config.entry_scope
+    entry_id = str(getattr(entry_scope, "entry_id", None) or "default")
+    revocation_epoch = int(getattr(entry_scope, "revocation_epoch", 0) or 0)
+
+    ident = context.identity
+    ident_attrs = getattr(ident, "attrs", None) or {}
+    raw_partition = ident_attrs.get("partition_id") or ident_attrs.get("tenant_id")
+    partition_id = str(raw_partition) if raw_partition not in (None, "") else "default"
+
+    raw_roles = tuple(getattr(ident, "roles", ()) or ()) if ident is not None else ()
+    raw_perms = ident_attrs.get("permissions") or ()
+    raw_scopes = ident_attrs.get("scopes") or ()
+    raw_chain = getattr(ident, "delegation_chain", ()) or ()
+    delegation_chain = tuple(
+        str(getattr(hop, "subject", hop)) for hop in raw_chain
+    ) if isinstance(raw_chain, (list, tuple)) else ()
+    auth_constraints: dict[str, Any] = {}
+    if getattr(ident, "issuer", None):
+        auth_constraints["issuer"] = str(ident.issuer)
+    if getattr(ident, "type", None):
+        auth_constraints["identity_type"] = str(ident.type)
+
+    authority_scope = canonicalize_authority_scope(
+        permissions=[str(p) for p in raw_perms] if isinstance(raw_perms, (list, tuple, set, frozenset)) else (),
+        roles=[str(r) for r in raw_roles],
+        scopes=[str(s) for s in raw_scopes] if isinstance(raw_scopes, (list, tuple, set, frozenset)) else (),
+        delegation_chain=delegation_chain,
+        constraints=auth_constraints,
+    )
+    req_payload = json.dumps(
+        {
+            "needs_approval": needs_approval,
+            "ann_requires_approval": bool(merged_ann.requires_approval),
+            "ann_destructive": bool(merged_ann.destructive),
+            "policy_requires": policy_requires,
+            "p1_requires": bool(p1_decision.verdict == "require_approval" or p1_decision.approval_required),
+            "p2_requires": bool(p2_decision.verdict == "require_approval" or p2_decision.approval_required),
+            "p1_metadata": p1_decision.approval_metadata,
+            "p2_metadata": p2_decision.approval_metadata,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    approval_requirement_digest = hashlib.sha256(req_payload.encode("utf-8")).hexdigest()
+    approval_scope = ApprovalScope(
+        entry_id=entry_id,
+        partition_id=partition_id,
+        authority_scope=authority_scope,
+        approval_requirement_digest=approval_requirement_digest,
+        revocation_epoch=revocation_epoch,
+    )
+
     binding = ApprovalBinding(
         registry_namespace=snapshot.registry_namespace,
         resolved_module_id=snapshot.resolved_module_id,
@@ -981,6 +1209,7 @@ async def _admit_steps_7_and_8(
         identity_projection=snapshot.identity_projection,
         canonical_args_digest=snapshot.canonical_args_digest,
         digest_encoding_version=snapshot.digest_encoding_version,
+        scope=approval_scope,
     )
     approval_correlation_id: str | None = None
     approval_status: str = "not_required"
@@ -1017,9 +1246,51 @@ async def _admit_steps_7_and_8(
 
     if credential is not None:
         if config.approval_handler is None:
-            await reject_approval("Resume credential supplied but no GovernedApprovalHandler is configured")
+            await reject_approval("Resume credential supplied but no ApprovalHandler is configured")
         try:
-            ver = await config.approval_handler.verify_approval(credential, binding, clock.monotonic_ms())
+            dl_ms = context._governed_deadline_ms
+            if dl_ms is not None or context.cancel_token is not None:
+                rem_ms = max(0, dl_ms - clock.monotonic_ms()) if dl_ms is not None else 0
+                ver = await _await_stream_step(
+                    config.approval_handler.verify_approval(credential, binding, clock.monotonic_ms()),
+                    module_id=module_id,
+                    context=context,
+                    clock=clock,
+                    deadline_ms=dl_ms,
+                    timeout_ms=rem_ms,
+                )
+            else:
+                ver = await config.approval_handler.verify_approval(credential, binding, clock.monotonic_ms())
+        except (ModuleTimeoutError, ExecutionCancelledError, CallBudgetExceededError) as wait_exc:
+            if not config.audit_disabled:
+                await _emit_audit(
+                    config.audit_sink,
+                    _make_audit_record(
+                        attempt_id=attempt_id,
+                        phase="outcome",
+                        context=context,
+                        module_id=module_id,
+                        handle=handle,
+                        module_version=snapshot.module_version,
+                        canonical_digest=snapshot.canonical_args_digest,
+                        redacted_inputs=snapshot.redacted_inputs,
+                        redacted_output=None,
+                        auth_verdict=p2_decision.verdict,
+                        auth_rule_id=p2_decision.rule_id or p1_decision.rule_id,
+                        auth_phase="post_validation",
+                        approval_status="timeout" if isinstance(wait_exc, ModuleTimeoutError) else "rejected",
+                        approval_correlation_id=None,
+                        execution_state="not_executed",
+                        outcome="cancelled" if isinstance(wait_exc, ExecutionCancelledError) else "error",
+                        error_code=wait_exc.code,
+                        start_ms=start_ms,
+                        clock=clock,
+                    ),
+                    context=context,
+                    clock=clock,
+                    strict_deadline=False,
+                )
+            raise
         except Exception:
             await reject_approval("Approval provider could not verify the credential")
         approval_correlation_id = _safe_correlation_id(
@@ -1078,7 +1349,49 @@ async def _admit_steps_7_and_8(
             binding=binding,
         )
         try:
-            res = await config.approval_handler.request_approval(req)
+            dl_ms = context._governed_deadline_ms
+            if dl_ms is not None or context.cancel_token is not None:
+                rem_ms = max(0, dl_ms - clock.monotonic_ms()) if dl_ms is not None else 0
+                res = await _await_stream_step(
+                    config.approval_handler.request_approval(req),
+                    module_id=module_id,
+                    context=context,
+                    clock=clock,
+                    deadline_ms=dl_ms,
+                    timeout_ms=rem_ms,
+                )
+            else:
+                res = await config.approval_handler.request_approval(req)
+        except (ModuleTimeoutError, ExecutionCancelledError, CallBudgetExceededError) as wait_exc:
+            if not config.audit_disabled:
+                await _emit_audit(
+                    config.audit_sink,
+                    _make_audit_record(
+                        attempt_id=attempt_id,
+                        phase="outcome",
+                        context=context,
+                        module_id=module_id,
+                        handle=handle,
+                        module_version=snapshot.module_version,
+                        canonical_digest=snapshot.canonical_args_digest,
+                        redacted_inputs=snapshot.redacted_inputs,
+                        redacted_output=None,
+                        auth_verdict=p2_decision.verdict,
+                        auth_rule_id=p2_decision.rule_id or p1_decision.rule_id,
+                        auth_phase="post_validation",
+                        approval_status="timeout" if isinstance(wait_exc, ModuleTimeoutError) else "rejected",
+                        approval_correlation_id=None,
+                        execution_state="not_executed",
+                        outcome="cancelled" if isinstance(wait_exc, ExecutionCancelledError) else "error",
+                        error_code=wait_exc.code,
+                        start_ms=start_ms,
+                        clock=clock,
+                    ),
+                    context=context,
+                    clock=clock,
+                    strict_deadline=False,
+                )
+            raise
         except Exception:
             await reject_approval("Approval provider could not request approval")
         approval_correlation_id = _safe_correlation_id(
@@ -1089,33 +1402,87 @@ async def _admit_steps_7_and_8(
         if res.status == "approved":
             approval_status = "approved"
         elif res.status == "pending":
-            await _emit_audit(
-                config.audit_sink,
-                _make_audit_record(
-                    attempt_id=attempt_id,
-                    phase="outcome",
-                    context=context,
-                    module_id=module_id,
-                    handle=handle,
-                    module_version=snapshot.module_version,
-                    canonical_digest=snapshot.canonical_args_digest,
-                    redacted_inputs=snapshot.redacted_inputs,
-                    redacted_output=None,
-                    auth_verdict=p2_decision.verdict,
-                    auth_rule_id=p2_decision.rule_id or p1_decision.rule_id,
-                    auth_phase="post_validation",
-                    approval_status="pending",
-                    approval_correlation_id=approval_correlation_id,
-                    execution_state="not_executed",
-                    outcome="approval_pending",
-                    error_code="APPROVAL_PENDING",
-                    start_ms=start_ms,
-                    clock=clock,
-                ),
+            pending_rec = _make_audit_record(
+                attempt_id=attempt_id,
+                phase="outcome",
                 context=context,
+                module_id=module_id,
+                handle=handle,
+                module_version=snapshot.module_version,
+                canonical_digest=snapshot.canonical_args_digest,
+                redacted_inputs=snapshot.redacted_inputs,
+                redacted_output=None,
+                auth_verdict=p2_decision.verdict,
+                auth_rule_id=p2_decision.rule_id or p1_decision.rule_id,
+                auth_phase="post_validation",
+                approval_status="pending",
+                approval_correlation_id=approval_correlation_id,
+                execution_state="not_executed",
+                outcome="approval_pending",
+                error_code="APPROVAL_PENDING",
+                start_ms=start_ms,
                 clock=clock,
-                strict_deadline=False,
             )
+            if not config.audit_disabled:
+                pending_acked, pending_receipt = await _emit_audit_ack(
+                    config.audit_sink,
+                    pending_rec,
+                    context=context,
+                    clock=clock,
+                    strict_deadline=False,
+                )
+                if config.audit_failure_policy == "fail_closed":
+                    if not pending_acked:
+                        recovery = AuditRecoveryPayload(
+                            audit_id=pending_rec.audit_id,
+                            attempt_id=attempt_id,
+                            trace_id=context.trace_id,
+                            idempotency_key=context.idempotency_key,
+                            execution_state="not_executed",
+                            executed=False,
+                            audit_status="pre_dispatch_outcome_failed",
+                            module_outcome="unknown",
+                            retryable=False,
+                        )
+                        config.record_diagnostic(context, recovery)
+                        raise ModuleError(
+                            code="AUDIT_PRE_DISPATCH_FAILED",
+                            message="Required pending approval audit write failed; reconcile approval store",
+                            details=recovery.to_dict(),
+                            retryable=False,
+                        )
+                    if config.approval_audit_coordinator is not None:
+                        try:
+                            coord_res = await config.approval_audit_coordinator.confirm_approval_audit(
+                                approval_correlation_id or "",
+                                attempt_id,
+                                pending_rec.audit_id,
+                                pending_receipt,
+                            )
+                            confirmed = bool(getattr(coord_res, "confirmed", False))
+                        except Exception:
+                            confirmed = False
+                        if not confirmed:
+                            recovery = AuditRecoveryPayload(
+                                audit_id=pending_rec.audit_id,
+                                attempt_id=attempt_id,
+                                trace_id=context.trace_id,
+                                idempotency_key=context.idempotency_key,
+                                execution_state="not_executed",
+                                executed=False,
+                                audit_status="recorded",
+                                module_outcome="unknown",
+                                retryable=False,
+                            )
+                            config.record_diagnostic(context, recovery)
+                            det = recovery.to_dict()
+                            det["activation_pending_reconcile"] = True
+                            raise ModuleError(
+                                code="AUDIT_PRE_DISPATCH_FAILED",
+                                message="Pending approval audit gate activation unconfirmed; reconcile approval store",
+                                details=det,
+                                retryable=False,
+                            )
             # Only the public audit identifier crosses the pending error boundary.
             safe_res = ApprovalResult(status="pending", audit_id=approval_correlation_id)
             raise ApprovalPendingError(safe_res, module_id=module_id)
@@ -1219,31 +1586,197 @@ async def _admit_steps_7_and_8(
     if record_step is not None:
         record_step("approval_verification")
 
+    # Step 8.0: Acquire reversible pure-memory AdmissionGuard permits (EX-01..04, EX-10).
+    context._governed_permits = []
+    if config.admission_guards:
+        from apcore.resources import AdmissionView, PermitOutcomeFacts
+
+        rem_ms = (
+            max(0, context._governed_deadline_ms - clock.monotonic_ms())
+            if context._governed_deadline_ms is not None
+            else None
+        )
+        partition_id = (
+            str(context.identity.attrs.get("partition_id", "default"))
+            if context.identity is not None and isinstance(context.identity.attrs, dict)
+            else "default"
+        )
+        adm_view = AdmissionView(
+            partition_id=partition_id,
+            module_id=module_id,
+            caller_id=context.caller_id,
+            attempt_id=attempt_id,
+            generation=handle.generation,
+            remaining_ms=rem_ms,
+        )
+        for guard in config.admission_guards:
+            try:
+                permit = guard.acquire(adm_view)
+                if permit is None or not hasattr(permit, "record_outcome") or not hasattr(permit, "release_capacity"):
+                    raise PolicyEvaluationError("AdmissionGuard returned malformed permit")
+                context._governed_permits.append(permit)
+            except Exception as guard_exc:
+                guard_err: ModuleError = (
+                    guard_exc
+                    if isinstance(guard_exc, ModuleError)
+                    else PolicyEvaluationError(f"AdmissionGuard failed: {guard_exc}")
+                )
+                if not config.audit_disabled:
+                    await _emit_audit(
+                        config.audit_sink,
+                        _make_audit_record(
+                            attempt_id=attempt_id,
+                            phase="outcome",
+                            context=context,
+                            module_id=module_id,
+                            handle=handle,
+                            module_version=snapshot.module_version,
+                            canonical_digest=snapshot.canonical_args_digest,
+                            redacted_inputs=snapshot.redacted_inputs,
+                            redacted_output=None,
+                            auth_verdict=p2_decision.verdict,
+                            auth_rule_id=p2_decision.rule_id or p1_decision.rule_id,
+                            auth_phase="post_validation",
+                            approval_status=approval_status,
+                            approval_correlation_id=approval_correlation_id,
+                            execution_state="not_executed",
+                            outcome="error",
+                            error_code=guard_err.code,
+                            start_ms=start_ms,
+                            clock=clock,
+                        ),
+                        context=context,
+                        clock=clock,
+                        strict_deadline=False,
+                    )
+                abort_facts = PermitOutcomeFacts(
+                    dispatched=False,
+                    execution_state="not_executed",
+                    module_outcome="unknown",
+                    commit_state="not_applicable",
+                    audit_status="disabled" if config.audit_disabled else "recorded",
+                    error_code=guard_err.code,
+                )
+                for p in context._governed_permits:
+                    try:
+                        p.record_outcome(abort_facts)
+                    except Exception:
+                        pass
+                for p in reversed(context._governed_permits):
+                    try:
+                        p.release_capacity()
+                    except Exception:
+                        pass
+                context._governed_permits = []
+                raise guard_err
+
     # Step 8: Pre-Dispatch Audit Reservation & Serialized Atomic Admission Commit.
-    intent_record = _make_audit_record(
-        attempt_id=attempt_id,
-        phase="intent",
-        context=context,
-        module_id=module_id,
-        handle=handle,
-        module_version=snapshot.module_version,
-        canonical_digest=snapshot.canonical_args_digest,
-        redacted_inputs=snapshot.redacted_inputs,
-        redacted_output=None,
-        auth_verdict=p2_decision.verdict,
-        auth_rule_id=p2_decision.rule_id or p1_decision.rule_id,
-        auth_phase="post_validation",
-        approval_status=approval_status,
-        approval_correlation_id=approval_correlation_id,
-        execution_state="not_executed",
-        outcome="unknown",
-        error_code=None,
-        start_ms=start_ms,
-        clock=clock,
-    )
-    if config.audit_failure_policy == "fail_closed":
-        acked = await _emit_audit(config.audit_sink, intent_record, context=context, clock=clock, strict_deadline=True)
-        if not acked:
+    if config.audit_disabled:
+        intent_record = None
+    else:
+        intent_record = _make_audit_record(
+            attempt_id=attempt_id,
+            phase="intent",
+            context=context,
+            module_id=module_id,
+            handle=handle,
+            module_version=snapshot.module_version,
+            canonical_digest=snapshot.canonical_args_digest,
+            redacted_inputs=snapshot.redacted_inputs,
+            redacted_output=None,
+            auth_verdict=p2_decision.verdict,
+            auth_rule_id=p2_decision.rule_id or p1_decision.rule_id,
+            auth_phase="post_validation",
+            approval_status=approval_status,
+            approval_correlation_id=approval_correlation_id,
+            execution_state="not_executed",
+            outcome="unknown",
+            error_code=None,
+            start_ms=start_ms,
+            clock=clock,
+        )
+        if config.audit_failure_policy == "fail_closed":
+            acked = await _emit_audit(config.audit_sink, intent_record, context=context, clock=clock, strict_deadline=True)
+            if not acked:
+                await _emit_audit(
+                    config.audit_sink,
+                    _make_audit_record(
+                        attempt_id=attempt_id,
+                        phase="outcome",
+                        context=context,
+                        module_id=module_id,
+                        handle=handle,
+                        module_version=snapshot.module_version,
+                        canonical_digest=snapshot.canonical_args_digest,
+                        redacted_inputs=snapshot.redacted_inputs,
+                        redacted_output=None,
+                        auth_verdict=p2_decision.verdict,
+                        auth_rule_id=p2_decision.rule_id or p1_decision.rule_id,
+                        auth_phase="post_validation",
+                        approval_status=approval_status,
+                        approval_correlation_id=approval_correlation_id,
+                        execution_state="not_executed",
+                        outcome="error",
+                        error_code="AUDIT_RESERVATION_FAILED",
+                        start_ms=start_ms,
+                        clock=clock,
+                    ),
+                    context=context,
+                    clock=clock,
+                    strict_deadline=True,
+                )
+                recovery = AuditRecoveryPayload(
+                    audit_id=intent_record.audit_id,
+                    attempt_id=attempt_id,
+                    trace_id=context.trace_id,
+                    idempotency_key=context.idempotency_key,
+                    execution_state="not_executed",
+                    executed=False,
+                    audit_status="reservation_failed",
+                    module_outcome="unknown",
+                    retryable=False,
+                )
+                config.record_diagnostic(context, recovery)
+                raise AuditReservationError(details=recovery.to_dict())
+        else:
+            acked = await _emit_audit(config.audit_sink, intent_record, context=context, clock=clock, strict_deadline=True)
+            if not acked:
+                config.record_diagnostic(
+                    context,
+                    AuditRecoveryPayload(
+                        audit_id=intent_record.audit_id,
+                        attempt_id=attempt_id,
+                        trace_id=context.trace_id,
+                        idempotency_key=context.idempotency_key,
+                        execution_state="not_executed",
+                        executed=False,
+                        audit_status="dropped_fail_open",
+                        module_outcome="unknown",
+                        retryable=False,
+                    ),
+                )
+
+    # Revalidate immutable snapshot frame & serialize admission commit per slot.
+    async with config.slot_lock((handle.module_id, handle.version_slot)):
+        try:
+            if context.cancel_token is not None:
+                context.cancel_token.check()
+            if (
+                context.caller_id != snapshot.caller_id
+                or _identity_projection(context) != snapshot.identity_projection
+            ):
+                raise PolicyEvaluationError("Admission context mutated before Step 8 commit")
+            if context._governed_deadline_ms is not None:
+                dl_check = context._governed_deadline_ms
+                if clock.monotonic_ms() >= dl_check:
+                    if context.cancel_token is not None:
+                        context.cancel_token.cancel("timeout")
+                    _raise_for_deadline_race(module_id, context, 0)
+        except (ExecutionCancelledError, ModuleTimeoutError, CallBudgetExceededError, PolicyEvaluationError) as pre_commit_exc:
+            pre_outcome: AuditOutcome = (
+                "cancelled" if isinstance(pre_commit_exc, ExecutionCancelledError) else "error"
+            )
+            pre_code = getattr(pre_commit_exc, "code", "EXECUTION_CANCELLED")
             await _emit_audit(
                 config.audit_sink,
                 _make_audit_record(
@@ -1262,61 +1795,16 @@ async def _admit_steps_7_and_8(
                     approval_status=approval_status,
                     approval_correlation_id=approval_correlation_id,
                     execution_state="not_executed",
-                    outcome="error",
-                    error_code="AUDIT_RESERVATION_FAILED",
+                    outcome=pre_outcome,
+                    error_code=pre_code,
                     start_ms=start_ms,
                     clock=clock,
                 ),
                 context=context,
                 clock=clock,
-                strict_deadline=True,
+                strict_deadline=False,
             )
-            recovery = AuditRecoveryPayload(
-                audit_id=intent_record.audit_id,
-                attempt_id=attempt_id,
-                trace_id=context.trace_id,
-                idempotency_key=context.idempotency_key,
-                execution_state="not_executed",
-                executed=False,
-                audit_status="reservation_failed",
-                module_outcome="unknown",
-                retryable=False,
-            )
-            config.record_diagnostic(context, recovery)
-            raise AuditReservationError(details=recovery.to_dict())
-    else:
-        acked = await _emit_audit(config.audit_sink, intent_record, context=context, clock=clock, strict_deadline=True)
-        if not acked:
-            config.record_diagnostic(
-                context,
-                AuditRecoveryPayload(
-                    audit_id=intent_record.audit_id,
-                    attempt_id=attempt_id,
-                    trace_id=context.trace_id,
-                    idempotency_key=context.idempotency_key,
-                    execution_state="not_executed",
-                    executed=False,
-                    audit_status="dropped_fail_open",
-                    module_outcome="unknown",
-                    retryable=False,
-                ),
-            )
-
-    # Revalidate immutable snapshot frame & serialize admission commit per slot.
-    async with config.slot_lock((handle.module_id, handle.version_slot)):
-        if context.cancel_token is not None:
-            context.cancel_token.check()
-        if (
-            context.caller_id != snapshot.caller_id
-            or _identity_projection(context) != snapshot.identity_projection
-        ):
-            raise PolicyEvaluationError("Admission context mutated before Step 8 commit")
-        if context._governed_deadline_ms is not None:
-            dl_check = context._governed_deadline_ms
-            if clock.monotonic_ms() >= dl_check:
-                if context.cancel_token is not None:
-                    context.cancel_token.cancel("timeout")
-                _raise_for_deadline_race(module_id, context, 0)
+            raise
 
         # Register Step 8 admission commit under Registry's atomic lock WITHOUT acquiring an
         # execution lease (active_leases stays strictly 0 until consume_approval succeeds, per §2.5.B).
@@ -1615,7 +2103,6 @@ async def _admit_steps_7_and_8(
 async def _settle_outcome(
     *,
     config: GovernedConfig,
-    middlewares: list[Middleware],
     module_id: str,
     handle: GenerationHandle,
     snapshot: InvocationSnapshot,
@@ -1636,15 +2123,19 @@ async def _settle_outcome(
     stream_observation: _StreamObservation | None = None,
     redaction_config: Any = None,
     record_step: Callable[[str], None] | None = None,
+    uow: Any = None,
+    initial_commit_state: Any = "not_applicable",
+    outcome_observers: tuple[Any, ...] | None = None,
 ) -> tuple[dict[str, Any] | None, Exception | None]:
     # Step 10: Output schema validation (preserving execution_state="executed" on failure) + redaction.
     reached_validation = module_error is None
     validated_output = module_output
+    commit_state: Any = initial_commit_state
     if module_error is None:
         try:
             normalized = _normalize_execution_output(module_id, module_output)
             validated_output = (
-                normalized if output_schema is None else
+                deepcopy(normalized) if output_schema is None else
                 _validate_against_schema(output_schema, normalized, label="Output", module_id=module_id)
             )
         except Exception as exc:
@@ -1653,6 +2144,62 @@ async def _settle_outcome(
             validated_output = None
     if stream_observation is not None and reached_validation and isinstance(module_output, dict):
         stream_observation.record_governed_output(module_output, valid=module_error is None)
+
+    # Step 10.5 (W4): Runtime-owned exclusive commit / rollback AFTER output validation.
+    if uow is not None:
+        cancelled_before_commit = bool(context.cancel_token is not None and context.cancel_token.is_cancelled)
+        if module_error is None and not cancelled_before_commit:
+            try:
+                c_res = await uow.commit()
+                c_state = getattr(c_res, "state", "unknown")
+            except Exception:
+                c_state = "unknown"
+            if c_state == "committed":
+                commit_state = "committed"
+            elif c_state == "rolled_back":
+                commit_state = "rolled_back"
+                execution_state = "executed"
+                module_outcome = "ok"
+                validated_output = None
+                module_error = ModuleError(
+                    code="TRANSACTION_COMMIT_FAILED",
+                    message="UnitOfWork commit confirmed rolled back",
+                    retryable=False,
+                )
+            else:
+                commit_state = "unknown"
+                execution_state = "unknown"
+                module_outcome = "ok"
+                validated_output = None
+                module_error = ModuleError(
+                    code="TRANSACTION_COMMIT_UNKNOWN",
+                    message="UnitOfWork commit acknowledgement lost; reconcile before retrying",
+                    retryable=False,
+                )
+        else:
+            if cancelled_before_commit and module_error is None:
+                module_error = ExecutionCancelledError(
+                    reason=context.cancel_token.reason if context.cancel_token else "caller_cancelled"
+                )
+                execution_state = "unknown"
+                module_outcome = "cancelled"
+                validated_output = None
+            try:
+                rb_res = await uow.rollback()
+                rb_state = getattr(rb_res, "state", "unknown")
+            except Exception:
+                rb_state = "unknown"
+            if rb_state == "rolled_back":
+                commit_state = "rolled_back"
+            else:
+                commit_state = "unknown"
+                execution_state = "unknown"
+                validated_output = None
+                module_error = ModuleError(
+                    code="TRANSACTION_ROLLBACK_FAILED",
+                    message="UnitOfWork rollback confirmation failed; reconcile transaction state",
+                    retryable=False,
+                )
 
     redacted_out = (
         _redact(validated_output, output_schema, redaction_config) if isinstance(validated_output, dict) else None
@@ -1690,69 +2237,115 @@ async def _settle_outcome(
         error_code=err_code,
         start_ms=start_ms,
         clock=clock,
-    )
-    outcome_acked = await _emit_audit(
-        config.audit_sink,
-        outcome_record,
-        context=context,
-        clock=clock,
-        strict_deadline=False,
+        commit_state=commit_state,
     )
     executed_bool: bool | None = (
         False if execution_state == "not_executed" else (True if execution_state == "executed" else None)
     )
 
     final_error: Exception | None = module_error
-    audit_status_str = "recorded"
-    intent_diagnostic = context._audit_diagnostic
-    if not outcome_acked and config.audit_failure_policy == "fail_closed":
-        audit_status_str = "post_commit_failed"
-        recovery = AuditRecoveryPayload(
-            audit_id=outcome_record.audit_id,
-            attempt_id=attempt_id,
-            trace_id=context.trace_id,
-            idempotency_key=context.idempotency_key,
-            execution_state=execution_state,
-            executed=executed_bool,
-            audit_status="post_commit_failed",
-            module_outcome=module_outcome,
-            module_error_code=err_code,
-            retryable=False,
+    if config.audit_disabled:
+        audit_status_str = "disabled"
+        outcome_acked = True
+        if final_error is not None and not isinstance(final_error, ModuleError):
+            final_error = propagate_error(final_error, module_id, context)
+    else:
+        outcome_acked = await _emit_audit(
+            config.audit_sink,
+            outcome_record,
+            context=context,
+            clock=clock,
+            strict_deadline=False,
         )
-        config.record_diagnostic(context, recovery)
-        final_error = AuditPostCommitError(details=recovery.to_dict())
-    elif not outcome_acked or (
-        intent_diagnostic is not None and intent_diagnostic.audit_status == "dropped_fail_open"
-    ):
-        audit_status_str = "dropped_fail_open"
-        recovery = AuditRecoveryPayload(
-            audit_id=intent_diagnostic.audit_id if outcome_acked and intent_diagnostic else outcome_record.audit_id,
-            attempt_id=attempt_id,
-            trace_id=context.trace_id,
-            idempotency_key=context.idempotency_key,
-            execution_state=execution_state,
-            executed=executed_bool,
-            audit_status="dropped_fail_open",
-            module_outcome=module_outcome,
-            module_error_code=err_code,
-            retryable=False,
-        )
-        config.record_diagnostic(context, recovery)
-        if final_error is not None:
-            if isinstance(final_error, ModuleError):
-                if execution_state != "not_executed":
-                    final_error.retryable = False
-                final_error.details.update(recovery.to_dict())
+        audit_status_str = "recorded"
+        intent_diagnostic = context._audit_diagnostic
+        if not outcome_acked and config.audit_failure_policy == "fail_closed":
+            if execution_state == "not_executed":
+                audit_status_str = "pre_dispatch_outcome_failed"
+                recovery = AuditRecoveryPayload(
+                    audit_id=outcome_record.audit_id,
+                    attempt_id=attempt_id,
+                    trace_id=context.trace_id,
+                    idempotency_key=context.idempotency_key,
+                    execution_state=execution_state,
+                    executed=executed_bool,
+                    audit_status="pre_dispatch_outcome_failed",
+                    module_outcome="unknown",
+                    commit_state=commit_state,
+                    module_error_code=None,
+                    retryable=False,
+                )
+                config.record_diagnostic(context, recovery)
+                final_error = ModuleError(
+                    code="AUDIT_PRE_DISPATCH_FAILED",
+                    message="Required pre-dispatch outcome audit write failed",
+                    details=recovery.to_dict(),
+                    retryable=False,
+                )
             else:
-                wrapped = propagate_error(final_error, module_id, context)
-                wrapped.retryable = False
-                wrapped.details.update(recovery.to_dict())
-                final_error = wrapped
-    elif final_error is not None and not isinstance(final_error, ModuleError):
-        final_error = propagate_error(final_error, module_id, context)
+                audit_status_str = "post_commit_failed"
+                recovery = AuditRecoveryPayload(
+                    audit_id=outcome_record.audit_id,
+                    attempt_id=attempt_id,
+                    trace_id=context.trace_id,
+                    idempotency_key=context.idempotency_key,
+                    execution_state=execution_state,
+                    executed=executed_bool,
+                    audit_status="post_commit_failed",
+                    module_outcome=module_outcome,
+                    commit_state=commit_state,
+                    module_error_code=err_code,
+                    retryable=False,
+                )
+                config.record_diagnostic(context, recovery)
+                det = recovery.to_dict()
+                if err_code is not None:
+                    det["underlying_error_code"] = err_code
+                final_error = AuditPostCommitError(details=det)
+        elif not outcome_acked or (
+            intent_diagnostic is not None and intent_diagnostic.audit_status == "dropped_fail_open"
+        ):
+            audit_status_str = "dropped_fail_open"
+            recovery = AuditRecoveryPayload(
+                audit_id=intent_diagnostic.audit_id if outcome_acked and intent_diagnostic else outcome_record.audit_id,
+                attempt_id=attempt_id,
+                trace_id=context.trace_id,
+                idempotency_key=context.idempotency_key,
+                execution_state=execution_state,
+                executed=executed_bool,
+                audit_status="dropped_fail_open",
+                module_outcome=module_outcome,
+                module_error_code=err_code,
+                retryable=False,
+            )
+            config.record_diagnostic(context, recovery)
+            if final_error is not None:
+                if isinstance(final_error, ModuleError):
+                    if execution_state != "not_executed":
+                        final_error.retryable = False
+                    final_error.details.update(recovery.to_dict())
+                else:
+                    wrapped = propagate_error(final_error, module_id, context)
+                    wrapped.retryable = False
+                    wrapped.details.update(recovery.to_dict())
+                    final_error = wrapped
+        elif final_error is not None and not isinstance(final_error, ModuleError):
+            final_error = propagate_error(final_error, module_id, context)
 
     if context._active_audit_capture is not None:
         context._active_audit_capture.settled_execution_state = execution_state
+        context._active_audit_capture.settled_facts = {
+            "attempt_id": attempt_id,
+            "audit_id": None
+            if audit_status_str == "disabled"
+            else (context._audit_diagnostic.audit_id if context._audit_diagnostic else outcome_record.audit_id),
+            "execution_state": execution_state,
+            "module_outcome": module_outcome,
+            "commit_state": commit_state,
+            "audit_status": audit_status_str,
+            "module_error_code": err_code if module_outcome == "error" else None,
+            "approval_correlation_id": approval_correlation_id,
+        }
 
     if audit_status_str == "recorded" and module_outcome == "cancelled" and context._active_audit_capture is not None:
         context._active_audit_capture.payload = AuditRecoveryPayload(
@@ -1781,64 +2374,71 @@ async def _settle_outcome(
                 "execution_state": execution_state,
                 "executed": executed_bool,
                 "audit_status": audit_status_str,
-                "audit_id": context._audit_diagnostic.audit_id if context._audit_diagnostic else outcome_record.audit_id,
+                "audit_id": None if audit_status_str == "disabled" else (context._audit_diagnostic.audit_id if context._audit_diagnostic else outcome_record.audit_id),
                 "attempt_id": attempt_id,
                 "trace_id": context.trace_id,
                 "idempotency_key": context.idempotency_key,
                 "module_outcome": module_outcome,
+                "commit_state": commit_state,
                 "module_error_code": err_code,
                 "retryable": eff_retryable,
             }
         )
 
-    # Step 11.2: Observer-only middleware after / on_error (strictly AFTER audit settles, redacted inputs/output only).
+    # Step 11.1b (W4): Record settled outcome facts once on Step 8 AdmissionPermits
+    # and notify read-only OutcomeObservers (isolating observer exceptions — EX-08).
+    if context._governed_permits:
+        from apcore.resources import PermitOutcomeFacts
+
+        settled_facts = PermitOutcomeFacts(
+            dispatched=execution_state != "not_executed",
+            execution_state=execution_state,
+            module_outcome=module_outcome,
+            commit_state=commit_state,
+            audit_status=audit_status_str,  # type: ignore[arg-type]
+            error_code=getattr(final_error, "code", None) if final_error is not None else None,
+            timed_out=isinstance(module_error, ModuleTimeoutError),
+            cancelled=module_outcome == "cancelled",
+        )
+        for p in context._governed_permits:
+            try:
+                p.record_outcome(settled_facts)
+            except Exception:
+                pass
+    observer_failed = False
+    active_observers = config.outcome_observers if outcome_observers is None else outcome_observers
+    if active_observers:
+        obs_err_code = getattr(final_error, "code", None) if final_error is not None else None
+        redacted_snap = {
+            "attempt_id": attempt_id,
+            "trace_id": context.trace_id,
+            "module_id": module_id,
+            "caller_id": context.caller_id,
+            "execution_state": execution_state,
+            "module_outcome": module_outcome,
+            "commit_state": commit_state,
+            "audit_status": audit_status_str,
+            "error_code": obs_err_code,
+            "error_message": sanitize_error_message(obs_err_code, str(final_error)) if final_error is not None else None,
+            "duration_ms": float(max(0, clock.monotonic_ms() - start_ms)),
+            "redacted_inputs": deepcopy(snapshot.redacted_inputs),
+            "redacted_output": deepcopy(redacted_out),
+        }
+        for obs in active_observers:
+            try:
+                obs.observe(deepcopy(redacted_snap))
+            except Exception:
+                observer_failed = True
+
     context.redacted_inputs = deepcopy(snapshot.redacted_inputs)
     context.redacted_output = deepcopy(redacted_out)
-    observer_deadline = context._governed_deadline_ms
-
-    async def settle_observer(result: Any) -> bool:
-        if not inspect.isawaitable(result):
-            return True
-        try:
-            if stream_observation is None:
-                await result
-            else:
-                remaining = max(0, observer_deadline - clock.monotonic_ms()) if observer_deadline is not None else 0
-                await _await_stream_step(
-                    result, module_id=module_id, context=context, clock=clock,
-                    deadline_ms=observer_deadline, timeout_ms=remaining,
-                )
-        except asyncio.CancelledError:
-            task = asyncio.current_task()
-            if task is not None and task.cancelling():
-                raise
-            return False
-        return True
 
     if final_error is not None:
         final_error = propagate_error(final_error, module_id, context)
-        if module_outcome == "cancelled":
-            return None, final_error
-        for mw in reversed(middlewares):
-            try:
-                hook_res: Any = mw.on_error(module_id, deepcopy(snapshot.redacted_inputs), final_error, context)
-                await settle_observer(hook_res)
-            except Exception:
-                pass
+        if record_step is not None:
+            record_step("audit_outcome")
         return None, final_error
 
-    observer_failed = False
-    for mw in reversed(middlewares):
-        try:
-            hook_res = mw.after(
-                module_id,
-                deepcopy(snapshot.redacted_inputs),
-                deepcopy(redacted_out) if redacted_out is not None else {},
-                context,
-            )
-            observer_failed = not await settle_observer(hook_res) or observer_failed
-        except Exception:
-            observer_failed = True
     if stream_observation is not None:
         stream_observation.record_governed_observers(failed=observer_failed)
     if record_step is not None:
@@ -1846,11 +2446,173 @@ async def _settle_outcome(
     return validated_output, None
 
 
+def _abort_permits_not_dispatched(context: Context[Any], config: GovernedConfig, error_code: str | None) -> None:
+    """Record non-dispatched abort and release permit capacity in reverse order (EX-03, EX-10)."""
+    permits = list(context._governed_permits)
+    context._governed_permits = []
+    if not permits:
+        return
+    from apcore.resources import PermitOutcomeFacts
+
+    facts = PermitOutcomeFacts(
+        dispatched=False,
+        execution_state="not_executed",
+        module_outcome="unknown",
+        commit_state="not_applicable",
+        audit_status="disabled" if config.audit_disabled else "recorded",
+        error_code=error_code,
+    )
+    for p in permits:
+        try:
+            p.record_outcome(facts)
+        except Exception:
+            pass
+    for p in reversed(permits):
+        try:
+            p.release_capacity()
+        except Exception:
+            pass
+
+
+def _release_permits_capacity(permits: list[Any]) -> None:
+    """Release Step 8 AdmissionPermit capacity in reverse acquisition order (EX-09, EX-10)."""
+    for p in reversed(permits):
+        try:
+            p.release_capacity()
+        except Exception:
+            pass
+
+
+async def _close_resource_leases(leases: list[Any], reason: str = "completed") -> None:
+    """Close opened Step 9 ResourceLeases in reverse order, isolating individual close errors."""
+    for lease in reversed(leases):
+        try:
+            res = lease.close(reason)
+            if inspect.isawaitable(res):
+                await res
+        except Exception:
+            pass
+
+
+async def _open_step9_resources(
+    *,
+    config: GovernedConfig,
+    context: Context[Any],
+    module_id: str,
+    attempt_id: str,
+    generation: int,
+    deadline_ms: int | None,
+    is_stream: bool,
+) -> tuple[list[Any], Any, str]:
+    """Open Step 9 ResourceFactories and optional UnitOfWorkFactory, binding scoped views to context."""
+    from types import MappingProxyType
+    from apcore.cancel import CancelToken
+    from apcore.resources import ResourceScope
+
+    if is_stream and config.unit_of_work_factory is not None:
+        raise ModuleError(
+            code="CONFIG_INVALID",
+            message="UnitOfWorkFactory is not permitted on streaming invocations",
+            retryable=False,
+        )
+
+    partition_id = (
+        str(context.identity.attrs.get("partition_id", "default"))
+        if context.identity is not None and isinstance(context.identity.attrs, dict)
+        else "default"
+    )
+    r_scope = ResourceScope(
+        partition_id=partition_id,
+        module_id=module_id,
+        caller_id=context.caller_id,
+        attempt_id=attempt_id,
+        generation=generation,
+        deadline_ms=deadline_ms,
+        cancel_token=context.cancel_token if context.cancel_token is not None else CancelToken(),
+    )
+    opened: list[Any] = []
+    injected: dict[Any, Any] = {}
+    uow: Any = None
+    has_uow = config.unit_of_work_factory is not None
+    initial_commit_state = "not_started" if has_uow else "not_applicable"
+
+    try:
+        for factory in config.resource_factories:
+            if r_scope.cancel_token.is_cancelled:
+                raise ExecutionCancelledError(reason=r_scope.cancel_token.reason)
+            key = factory.inject_key
+            if key in injected:
+                raise ValueError(f"Duplicate InjectKey registered: {key!r}")
+            for dep in getattr(factory, "depends_on", ()):
+                if dep not in injected:
+                    raise ValueError(f"Missing dependency InjectKey {dep!r} for {key!r}")
+            res = factory.open(r_scope, MappingProxyType(injected))
+            r_lease = await res if inspect.isawaitable(res) else res
+            opened.append(r_lease)
+            injected[key] = r_lease.value
+            if r_scope.cancel_token.is_cancelled:
+                raise ExecutionCancelledError(reason=r_scope.cancel_token.reason)
+    except (ExecutionCancelledError, asyncio.CancelledError) as exc:
+        await _close_resource_leases(opened, reason="cancelled")
+        context._injected_resources = {}
+        if isinstance(exc, ExecutionCancelledError):
+            raise
+        raise ExecutionCancelledError(reason=r_scope.cancel_token.reason) from exc
+    except Exception as exc:
+        await _close_resource_leases(opened, reason="acquisition_failed")
+        context._injected_resources = {}
+        raise ModuleError(
+            code="RESOURCE_ACQUISITION_FAILED",
+            message="ResourceFactory acquisition failed",
+            retryable=True,
+        ) from exc
+
+    if config.unit_of_work_factory is not None:
+        try:
+            if r_scope.cancel_token.is_cancelled:
+                raise ExecutionCancelledError(reason=r_scope.cancel_token.reason)
+            uow_factory = config.unit_of_work_factory
+            key = uow_factory.inject_key
+            if key in injected:
+                raise ValueError(f"Duplicate InjectKey for UnitOfWork: {key!r}")
+            for dep in getattr(uow_factory, "depends_on", ()):
+                if dep not in injected:
+                    raise ValueError(f"Missing dependency InjectKey {dep!r} for UnitOfWork {key!r}")
+            res = uow_factory.begin(r_scope, MappingProxyType(injected))
+            uow = await res if inspect.isawaitable(res) else res
+            # Bind ONLY the restricted business view (uow.value), never the UnitOfWork controller.
+            injected[key] = uow.value
+            if r_scope.cancel_token.is_cancelled:
+                try:
+                    rb = uow.rollback()
+                    if inspect.isawaitable(rb):
+                        await rb
+                except Exception:
+                    pass
+                raise ExecutionCancelledError(reason=r_scope.cancel_token.reason)
+        except (ExecutionCancelledError, asyncio.CancelledError) as exc:
+            await _close_resource_leases(opened, reason="cancelled")
+            context._injected_resources = {}
+            if isinstance(exc, ExecutionCancelledError):
+                raise
+            raise ExecutionCancelledError(reason=r_scope.cancel_token.reason) from exc
+        except Exception as exc:
+            await _close_resource_leases(opened, reason="acquisition_failed")
+            context._injected_resources = {}
+            raise ModuleError(
+                code="TRANSACTION_BEGIN_FAILED",
+                message="UnitOfWork begin failed",
+                retryable=True,
+            ) from exc
+
+    context._injected_resources = {k.name if hasattr(k, "name") else str(k): v for k, v in injected.items()}
+    return opened, uow, initial_commit_state
+
+
 async def run_governed_call(
     *,
     registry: Registry,
     config: GovernedConfig,
-    middleware_manager: MiddlewareManager,
     module_id: str,
     inputs: dict[str, Any] | None,
     context: Context[Any],
@@ -1867,7 +2629,6 @@ async def run_governed_call(
 
     clock: Clock = context.clock or config.clock or SystemClock()
     start_ms = clock.monotonic_ms()
-    middlewares = middleware_manager.snapshot()
     last_step_ms = start_ms
 
     def record_step(name: str) -> None:
@@ -1954,7 +2715,12 @@ async def run_governed_call(
             clock=clock,
             record_step=recorder,
         )
-    except BaseException:
+    except BaseException as admit_exc:
+        _abort_permits_not_dispatched(
+            exec_ctx,
+            config,
+            getattr(admit_exc, "code", None) if isinstance(admit_exc, ModuleError) else None,
+        )
         if budget_res is not None:
             budget_res.release()
         raise
@@ -1963,6 +2729,10 @@ async def run_governed_call(
     module_outcome: ModuleOutcome = "unknown"
     module_output: Any = None
     module_error: Exception | None = None
+    step8_permits = list(exec_ctx._governed_permits)
+    opened_resources: list[Any] = []
+    uow: Any = None
+    initial_commit_state: Any = "not_started" if config.unit_of_work_factory is not None else "not_applicable"
 
     with lease:
         # Check already-expired deadline BEFORE dispatch so expired calls never execute.
@@ -1976,94 +2746,182 @@ async def run_governed_call(
                 try:
                     _raise_for_deadline_race(module_id, exec_ctx, effective_timeout_ms)
                 except Exception as dl_exc:
-                    _, final_err = await _settle_outcome(
-                        config=config,
-                        middlewares=middlewares,
-                        module_id=module_id,
-                        handle=handle,
-                        snapshot=snapshot,
-                        p1_decision=p1_decision,
-                        p2_decision=p2_decision,
-                        approval_status=approval_status,
-                        approval_correlation_id=approval_correlation_id,
-                        execution_state="not_executed",
-                        module_outcome="cancelled" if isinstance(dl_exc, ExecutionCancelledError) else "error",
-                        module_output=None,
-                        module_error=dl_exc,
-                        output_schema=None,
-                        context=exec_ctx,
-                        attempt_id=attempt_id,
-                        start_ms=start_ms,
-                        clock=clock,
-                    )
+                    try:
+                        _, final_err = await _settle_outcome(
+                            config=config,
+                                module_id=module_id,
+                            handle=handle,
+                            snapshot=snapshot,
+                            p1_decision=p1_decision,
+                            p2_decision=p2_decision,
+                            approval_status=approval_status,
+                            approval_correlation_id=approval_correlation_id,
+                            execution_state="not_executed",
+                            module_outcome="unknown",
+                            module_output=None,
+                            module_error=dl_exc,
+                            output_schema=None,
+                            context=exec_ctx,
+                            attempt_id=attempt_id,
+                            start_ms=start_ms,
+                            clock=clock,
+                            initial_commit_state=initial_commit_state,
+                        )
+                    finally:
+                        _release_permits_capacity(step8_permits)
                     assert final_err is not None
                     raise final_err from dl_exc
+
+        # Step 9.0 (W4): Acquire ResourceFactories & optional UnitOfWorkFactory before module.execute().
+        try:
+            opened_resources, uow, initial_commit_state = await _open_step9_resources(
+                config=config,
+                context=exec_ctx,
+                module_id=module_id,
+                attempt_id=attempt_id,
+                generation=handle.generation,
+                deadline_ms=deadline_ms,
+                is_stream=False,
+            )
+        except ModuleError as res_exc:
+            if budget_res is not None:
+                budget_res.release()
+            try:
+                _, final_err = await _settle_outcome(
+                    config=config,
+                    module_id=module_id,
+                    handle=handle,
+                    snapshot=snapshot,
+                    p1_decision=p1_decision,
+                    p2_decision=p2_decision,
+                    approval_status=approval_status,
+                    approval_correlation_id=approval_correlation_id,
+                    execution_state="unknown"
+                    if getattr(res_exc, "code", None) in {"RESOURCE_ACQUISITION_FAILED", "TRANSACTION_BEGIN_FAILED"}
+                    else "not_executed",
+                    module_outcome="cancelled" if isinstance(res_exc, ExecutionCancelledError) else "unknown",
+                    module_output=None,
+                    module_error=res_exc,
+                    output_schema=None,
+                    context=exec_ctx,
+                    attempt_id=attempt_id,
+                    start_ms=start_ms,
+                    clock=clock,
+                    initial_commit_state=initial_commit_state,
+                )
+            finally:
+                _release_permits_capacity(step8_permits)
+            assert final_err is not None
+            raise final_err from res_exc
 
         if budget_res is not None:
             try:
                 budget_res.start()
                 exec_ctx._budget_reservation = budget_res
             except BaseException:
+                if uow is not None:
+                    try:
+                        rb = uow.rollback()
+                        if inspect.isawaitable(rb):
+                            await rb
+                    except Exception:
+                        pass
+                await _close_resource_leases(opened_resources)
+                exec_ctx._injected_resources = {}
+                _release_permits_capacity(step8_permits)
                 budget_res.release()
                 raise
 
         exec_start_ms = clock.monotonic_ms()
-        execution_state = "unknown"
-        work = asyncio.create_task(_execute_module(module, snapshot._inputs_for_dispatch(), exec_ctx))
-
         def finish_budget() -> None:
             if budget_res is not None:
                 budget_res.finish()
                 exec_ctx._budget_reservation = None
 
-        try:
-            module_output = await _await_stream_step(
-                asyncio.shield(work), module_id=module_id, context=exec_ctx, clock=clock,
-                deadline_ms=deadline_ms, timeout_ms=effective_timeout_ms,
-            )
-            execution_state = "executed"
-            module_outcome = "ok"
-        except ExecutionCancelledError as exc:
-            module_error = exc
-            execution_state = "unknown"
+        if exec_ctx.cancel_token is not None and exec_ctx.cancel_token.is_cancelled:
+            execution_state = "not_executed"
             module_outcome = "cancelled"
-        except asyncio.CancelledError:
-            module_error = ExecutionCancelledError(
-                reason=exec_ctx.cancel_token.reason if exec_ctx.cancel_token else None
-            )
+            module_error = ExecutionCancelledError(reason=exec_ctx.cancel_token.reason)
+            defer_cleanup = False
+            finish_budget()
+            exec_ctx._governed_duration_ms = 0
+        else:
             execution_state = "unknown"
-            module_outcome = "cancelled"
-        except ModuleTimeoutError as exc:
-            if not merged_ann.idempotent:
+            work = asyncio.create_task(_execute_module(module, snapshot._inputs_for_dispatch(), exec_ctx))
+
+            try:
+                module_output = await _await_stream_step(
+                    asyncio.shield(work), module_id=module_id, context=exec_ctx, clock=clock,
+                    deadline_ms=deadline_ms, timeout_ms=effective_timeout_ms,
+                )
+                execution_state = "executed"
+                module_outcome = "ok"
+            except ExecutionCancelledError as exc:
+                module_error = exc
+                execution_state = "unknown"
+                module_outcome = "cancelled"
+            except asyncio.CancelledError:
+                module_error = ExecutionCancelledError(
+                    reason=exec_ctx.cancel_token.reason if exec_ctx.cancel_token else None
+                )
+                execution_state = "unknown"
+                module_outcome = "cancelled"
+            except ModuleTimeoutError as exc:
+                # 0.35 W1/W2 contract: once dispatched (execution_state=unknown), top-level
+                # retryable MUST be False even when annotations.idempotent=True.
                 exc.retryable = False
-            module_error = exc
-            execution_state = "unknown"
-            module_outcome = "error"
-        except Exception as exc:
-            module_error = exc
-            execution_state = "executed"
-            module_outcome = "error"
-        finally:
-            defer_cleanup = not work.done()
-            if defer_cleanup and not isinstance(module_error, ModuleTimeoutError) and inspect.iscoroutinefunction(module.execute):
-                work.cancel()
-            if not defer_cleanup:
-                finish_budget()
-                _consume_task_result(work)
-            exec_ctx._governed_duration_ms = max(0, clock.monotonic_ms() - exec_start_ms)
+                module_error = exc
+                execution_state = "unknown"
+                module_outcome = "error"
+            except Exception as exc:
+                module_error = exc
+                execution_state = "executed"
+                module_outcome = "error"
+            finally:
+                defer_cleanup = not work.done()
+                if defer_cleanup and not isinstance(module_error, ModuleTimeoutError) and inspect.iscoroutinefunction(module.execute):
+                    work.cancel()
+                if not defer_cleanup:
+                    finish_budget()
+                    _consume_task_result(work)
+                exec_ctx._governed_duration_ms = max(0, clock.monotonic_ms() - exec_start_ms)
+
+        close_reason = (
+            "timeout"
+            if isinstance(module_error, ModuleTimeoutError)
+            else "cancelled"
+            if isinstance(module_error, ExecutionCancelledError)
+            else "error"
+            if module_error is not None
+            else "completed"
+        )
+        deferred_uow = uow if (defer_cleanup and uow is not None) else None
+        settle_uow = None if deferred_uow is not None else uow
+        settle_initial_commit_state = "unknown" if deferred_uow is not None else initial_commit_state
 
         async def finish_work() -> None:
             try:
                 await asyncio.gather(work, return_exceptions=True)
             finally:
-                finish_budget()
+                if deferred_uow is not None:
+                    try:
+                        rb = deferred_uow.rollback()
+                        if inspect.isawaitable(rb):
+                            await rb
+                    except Exception:
+                        pass
+                try:
+                    await _close_resource_leases(opened_resources, reason=close_reason)
+                finally:
+                    exec_ctx._injected_resources = {}
+                    _release_permits_capacity(step8_permits)
+                    finish_budget()
 
         if recorder is not None:
             recorder("execute")
         try:
             validated_out, final_err = await _settle_outcome(
                 config=config,
-                middlewares=middlewares,
                 module_id=module_id,
                 handle=handle,
                 snapshot=snapshot,
@@ -2082,10 +2940,18 @@ async def run_governed_call(
                 clock=clock,
                 redaction_config=redaction_config,
                 record_step=recorder,
+                uow=settle_uow,
+                initial_commit_state=settle_initial_commit_state,
             )
         finally:
             if defer_cleanup:
                 _track_execution_cleanup(config, lease.release_after(finish_work))
+            else:
+                try:
+                    await _close_resource_leases(opened_resources, reason=close_reason)
+                finally:
+                    exec_ctx._injected_resources = {}
+                    _release_permits_capacity(step8_permits)
         if final_err is not None:
             if isinstance(final_err, ModuleExecuteError) and final_err.cause is not None:
                 raise final_err from final_err.cause
@@ -2277,7 +3143,6 @@ async def run_governed_stream(
     *,
     registry: Registry,
     config: GovernedConfig,
-    middleware_manager: MiddlewareManager,
     module_id: str,
     inputs: dict[str, Any] | None,
     context: Context[Any],
@@ -2296,7 +3161,7 @@ async def run_governed_stream(
 
     clock: Clock = context.clock or config.clock or SystemClock()
     start_ms = clock.monotonic_ms()
-    middlewares = middleware_manager.snapshot()
+    stream_outcome_observers = tuple(config.outcome_observers)
     attempt_id = f"att-{uuid.uuid4().hex[:16]}"
     derived_token = context.cancel_token.child() if context.cancel_token is not None else CancelToken()
     exec_ctx = context.child(module_id, idempotency_key=context.idempotency_key)
@@ -2308,38 +3173,47 @@ async def run_governed_stream(
         stream_observation.cancel_token = derived_token
     _set_global_timeout(exec_ctx, clock, global_timeout_ms)
 
+    # WR-08: Reject UnitOfWorkFactory on streaming invocations BEFORE Step 1-8 side effects.
+    if config.unit_of_work_factory is not None:
+        raise ModuleError(
+            code="CONFIG_INVALID",
+            message="UnitOfWorkFactory is not permitted on streaming invocations",
+            retryable=False,
+        )
+
     budget_res = None
     if exec_ctx._call_budget is not None:
         try:
             budget_res = exec_ctx._call_budget._reserve(module_id)
         except ModuleError as budget_exc:
-            await _emit_audit(
-                config.audit_sink,
-                _make_audit_record(
-                    attempt_id=attempt_id,
-                    phase="outcome",
+            if not config.audit_disabled:
+                await _emit_audit(
+                    config.audit_sink,
+                    _make_audit_record(
+                        attempt_id=attempt_id,
+                        phase="outcome",
+                        context=exec_ctx,
+                        module_id=module_id,
+                        handle=None,
+                        module_version=None,
+                        canonical_digest=None,
+                        redacted_inputs=None,
+                        redacted_output=None,
+                        auth_verdict="not_evaluated",
+                        auth_rule_id=None,
+                        auth_phase=None,
+                        approval_status="not_required",
+                        approval_correlation_id=None,
+                        execution_state="not_executed",
+                        outcome="error",
+                        error_code=budget_exc.code,
+                        start_ms=start_ms,
+                        clock=clock,
+                    ),
                     context=exec_ctx,
-                    module_id=module_id,
-                    handle=None,
-                    module_version=None,
-                    canonical_digest=None,
-                    redacted_inputs=None,
-                    redacted_output=None,
-                    auth_verdict="not_evaluated",
-                    auth_rule_id=None,
-                    auth_phase=None,
-                    approval_status="not_required",
-                    approval_correlation_id=None,
-                    execution_state="not_executed",
-                    outcome="error",
-                    error_code=budget_exc.code,
-                    start_ms=start_ms,
                     clock=clock,
-                ),
-                context=exec_ctx,
-                clock=clock,
-                strict_deadline=False,
-            )
+                    strict_deadline=False,
+                )
             raise
     try:
         module, merged_ann, handle, snapshot, p1_decision, p2_decision, credential = await _admit_steps_1_to_6(
@@ -2373,7 +3247,12 @@ async def run_governed_stream(
             start_ms=start_ms,
             clock=clock,
         )
-    except BaseException:
+    except BaseException as admit_exc:
+        _abort_permits_not_dispatched(
+            exec_ctx,
+            config,
+            getattr(admit_exc, "code", None) if isinstance(admit_exc, ModuleError) else None,
+        )
         if budget_res is not None:
             budget_res.release()
         if stream_observation is not None and exec_ctx._audit_diagnostic is not None:
@@ -2386,6 +3265,8 @@ async def run_governed_stream(
     module_error: Exception | None = None
     accumulated: dict[str, Any] = {}
     final_err: Exception | None = None
+    step8_permits = list(exec_ctx._governed_permits)
+    opened_resources: list[Any] = []
 
     with lease:
         deadline_ms, effective_timeout_ms = _execution_deadline(exec_ctx, clock, timeout_ms)
@@ -2397,9 +3278,50 @@ async def run_governed_stream(
             try:
                 _raise_for_deadline_race(module_id, exec_ctx, effective_timeout_ms)
             except Exception as dl_exc:
+                try:
+                    _, final_err = await _settle_outcome(
+                        config=config,
+                        module_id=module_id,
+                        handle=handle,
+                        snapshot=snapshot,
+                        p1_decision=p1_decision,
+                        p2_decision=p2_decision,
+                        approval_status=approval_status,
+                        approval_correlation_id=approval_correlation_id,
+                        execution_state="not_executed",
+                        module_outcome="unknown",
+                        module_output=None,
+                        module_error=dl_exc,
+                        output_schema=None,
+                        context=exec_ctx,
+                        attempt_id=attempt_id,
+                        start_ms=start_ms,
+                        clock=clock,
+                        audit_observer=audit_observer,
+                        stream_observation=stream_observation,
+                    )
+                finally:
+                    _release_permits_capacity(step8_permits)
+                assert final_err is not None
+                raise final_err from dl_exc
+
+        # Step 9.0 (W4): Open ResourceFactories across stream producer lifetime.
+        try:
+            opened_resources, _, _ = await _open_step9_resources(
+                config=config,
+                context=exec_ctx,
+                module_id=module_id,
+                attempt_id=attempt_id,
+                generation=handle.generation,
+                deadline_ms=deadline_ms,
+                is_stream=True,
+            )
+        except ModuleError as res_exc:
+            if budget_res is not None:
+                budget_res.release()
+            try:
                 _, final_err = await _settle_outcome(
                     config=config,
-                    middlewares=middlewares,
                     module_id=module_id,
                     handle=handle,
                     snapshot=snapshot,
@@ -2407,10 +3329,12 @@ async def run_governed_stream(
                     p2_decision=p2_decision,
                     approval_status=approval_status,
                     approval_correlation_id=approval_correlation_id,
-                    execution_state="not_executed",
-                    module_outcome="cancelled" if isinstance(dl_exc, ExecutionCancelledError) else "error",
+                    execution_state="unknown"
+                    if getattr(res_exc, "code", None) in {"RESOURCE_ACQUISITION_FAILED", "TRANSACTION_BEGIN_FAILED"}
+                    else "not_executed",
+                    module_outcome="cancelled" if isinstance(res_exc, ExecutionCancelledError) else "unknown",
                     module_output=None,
-                    module_error=dl_exc,
+                    module_error=res_exc,
                     output_schema=None,
                     context=exec_ctx,
                     attempt_id=attempt_id,
@@ -2419,14 +3343,19 @@ async def run_governed_stream(
                     audit_observer=audit_observer,
                     stream_observation=stream_observation,
                 )
-                assert final_err is not None
-                raise final_err from dl_exc
+            finally:
+                _release_permits_capacity(step8_permits)
+            assert final_err is not None
+            raise final_err from res_exc
 
         if budget_res is not None:
             try:
                 budget_res.start()
                 exec_ctx._budget_reservation = budget_res
             except BaseException:
+                await _close_resource_leases(opened_resources)
+                exec_ctx._injected_resources = {}
+                _release_permits_capacity(step8_permits)
                 budget_res.release()
                 raise
 
@@ -2455,7 +3384,12 @@ async def run_governed_stream(
             try:
                 await close_producer()
             finally:
-                finish_budget()
+                try:
+                    await _close_resource_leases(opened_resources)
+                finally:
+                    exec_ctx._injected_resources = {}
+                    _release_permits_capacity(step8_permits)
+                    finish_budget()
 
         try:
             wait_for_step = partial(
@@ -2477,6 +3411,15 @@ async def run_governed_stream(
                     if not isinstance(normalized_chunk, dict):
                         raise _invalid_stream_chunk(chunk_idx, chunk)
                     chunk = normalized_chunk
+                    try:
+                        _validate_stream_chunk_against_schema(
+                            getattr(module, "output_schema", None), chunk, module_id=module_id
+                        )
+                    except Exception:
+                        _deep_merge_chunk(accumulated, chunk, max_depth=max_merge_depth)
+                        if stream_observation is not None:
+                            stream_observation.record_governed_output(deepcopy(accumulated), valid=False)
+                        raise
                     _deep_merge_chunk(accumulated, chunk, max_depth=max_merge_depth)
                     chunk_idx += 1
                     yield deepcopy(chunk)
@@ -2511,8 +3454,9 @@ async def run_governed_stream(
             module_outcome = "cancelled"
             raise
         except ModuleTimeoutError as exc:
-            if not merged_ann.idempotent:
-                exc.retryable = False
+            # 0.35 W1/W2 contract: once dispatched (execution_state=unknown), top-level
+            # retryable MUST be False even when annotations.idempotent=True.
+            exc.retryable = False
             module_error = exc
             execution_state = "unknown"
             module_outcome = "error"
@@ -2545,7 +3489,6 @@ async def run_governed_stream(
             try:
                 validated_output, final_err = await _settle_outcome(
                     config=config,
-                    middlewares=middlewares,
                     module_id=module_id,
                     handle=handle,
                     snapshot=snapshot,
@@ -2565,6 +3508,7 @@ async def run_governed_stream(
                     audit_observer=audit_observer,
                     stream_observation=stream_observation,
                     redaction_config=redaction_config,
+                    outcome_observers=stream_outcome_observers,
                 )
             finally:
                 if deferred:
@@ -2572,6 +3516,12 @@ async def run_governed_stream(
                     _track_execution_cleanup(config, cleanup)
                     if stream_observation is not None:
                         stream_observation.deferred_cleanup = cleanup
+                else:
+                    try:
+                        await _close_resource_leases(opened_resources)
+                    finally:
+                        exec_ctx._injected_resources = {}
+                        _release_permits_capacity(step8_permits)
         if final_err is not None:
             if stream_observation is not None and not callable(stream_fn):
                 stream_observation.output = None

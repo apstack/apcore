@@ -35,13 +35,13 @@ from apcore.errors import (
 )
 from apcore.module import Change
 from apcore.audit import InMemoryAuditSink
-from apcore.approval import InMemoryGovernedApprovalHandler
+from apcore.approval import InMemoryApprovalHandler
 from apcore.authorizer import AccessDecision, AllowAllAuthorizer, AuthorizationRequest, DenyAllAuthorizer
 
 
 def _client(
     authorizer: AllowAllAuthorizer | DenyAllAuthorizer | None = None,
-    approval_handler: InMemoryGovernedApprovalHandler | None = None,
+    approval_handler: InMemoryApprovalHandler | None = None,
 ) -> APCore:
     return APCore(options=APCoreOptions(
         authorizer=authorizer or AllowAllAuthorizer(),
@@ -287,7 +287,7 @@ def test_bound_module_routes_acl_approval_and_preview_through_executor() -> None
             identity = request.context.identity
             return AccessDecision("allow" if identity is not None and identity.type == "system" else "deny")
 
-    class SwitchableApproval(InMemoryGovernedApprovalHandler):
+    class SwitchableApproval(InMemoryApprovalHandler):
         approved = False
 
         async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
@@ -397,7 +397,7 @@ async def test_bound_module_reuses_the_final_policy_and_approval_snapshot() -> N
             decisions.append(decision)
             return AccessDecision(decision)
 
-    class Handler(InMemoryGovernedApprovalHandler):
+    class Handler(InMemoryApprovalHandler):
         async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
             assert request.arguments == expected
             assert request.binding is not None

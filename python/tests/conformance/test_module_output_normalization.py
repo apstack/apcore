@@ -7,10 +7,9 @@ from typing import Any
 import pytest
 from pydantic import AliasChoices, BaseModel, Field, field_serializer
 
-from apcore import AllowAllAuthorizer, Context, Executor, NoopAuditSink, Registry
+from apcore import AllowAllAuthorizer, Context, Executor, InMemoryAuditSink, Observer, Registry
 from apcore.decorator import FunctionModule
 from apcore.errors import ModuleExecuteError
-from apcore.middleware import Middleware
 from apcore.utils.module_output import normalize_module_output
 from conformance.canonical_fixtures import load_fixture
 
@@ -50,13 +49,13 @@ class _NativeMappingModule(_NativeModule):
         return {"item": self._output.item, "updated_at": self._output.updated_at}
 
 
-class _Recorder(Middleware):
+class _Recorder(Observer):
     def __init__(self) -> None:
-        super().__init__()
         self.outputs: list[dict[str, Any]] = []
 
-    def after(self, module_id: str, inputs: dict[str, Any], output: dict[str, Any], context: Context) -> None:
-        self.outputs.append(output)
+    def observe(self, redacted_outcome: Any) -> None:
+        if isinstance(redacted_outcome, dict) and isinstance(redacted_outcome.get("redacted_output"), dict):
+            self.outputs.append(redacted_outcome["redacted_output"])
 
 
 def assert_json_output(output: dict[str, Any], expected: dict[str, Any]) -> None:
@@ -89,7 +88,12 @@ async def test_typed_module_outputs(case: dict[str, Any], kind: str) -> None:
     }
     registry.register(module_id, variant[kind])
     recorder = _Recorder()
-    executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry, middlewares=[recorder])
+    executor = Executor(
+        authorizer=AllowAllAuthorizer(),
+        audit_sink=InMemoryAuditSink(),
+        registry=registry,
+        outcome_observers=[recorder],
+    )
 
     result = await executor.call_async(module_id, {})
     assert_json_output(result, case["expected"]["output"])
@@ -153,7 +157,7 @@ async def test_typed_outputs_use_the_published_names_with_distinct_serialization
     registry = Registry()
     registry.register("test.typed_aliases", AliasedModule())
     registry.register("test.wrapped_aliases", FunctionModule(wrapped, "test.wrapped_aliases"))
-    executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
+    executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=registry)
     for module_id in ("test.typed_aliases", "test.wrapped_aliases"):
         definition = registry.get_definition(module_id)
         assert definition is not None
@@ -174,7 +178,7 @@ async def test_execute_rejects_non_map_results_before_output_validation() -> Non
     registry = Registry()
     output = _Output(item=_Item(id="alpha"), updated_at=datetime.fromisoformat("2026-11-24T12:00:00Z"))
     registry.register(module_id, ScalarModule(output))
-    executor = Executor(registry=registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
+    executor = Executor(registry=registry, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink())
 
     with pytest.raises(ModuleExecuteError, match="Return value must be Map"):
         await executor.call_async(module_id, {})

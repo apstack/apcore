@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from acl_provider_fixture import MemoryAclProvider, ProviderRule
 
-from apcore import AllowAllAuthorizer, NoopAuditSink
+from apcore import AllowAllAuthorizer, InMemoryAuditSink, Observer
 from apcore.context import Context, Identity
 from apcore.errors import (
     ACLDeniedError,
@@ -18,7 +18,6 @@ from apcore.errors import (
     ModuleTimeoutError,
 )
 from apcore.executor import Executor, ExecutorSettings
-from apcore.middleware import Middleware
 from apcore.registry import Registry
 
 # === Full Pipeline Tests ===
@@ -32,23 +31,30 @@ class TestFullPipeline:
         result = executor.call("test.sync_module", {"name": "World"})
         assert result == {"greeting": "Hello, World!"}
 
-    def test_full_pipeline_with_middleware(self, mock_registry: Registry, sample_middleware: Any) -> None:
-        """Middleware before/after called in correct order."""
+    def test_full_pipeline_with_outcome_observer(self, mock_registry: Registry) -> None:
+        """Step 11 OutcomeObserver observes the redacted outcome after execution."""
+        observed: list[dict[str, Any]] = []
+
+        class RecordingObserver(Observer):
+            def observe(self, redacted_outcome: dict[str, Any]) -> None:
+                observed.append(redacted_outcome)
+
         ex = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=mock_registry,
-            middlewares=[sample_middleware],
+            outcome_observers=[RecordingObserver()],
         )
         result = ex.call("test.sync_module", {"name": "Alice"})
         assert result == {"greeting": "Hello, Alice!"}
-        assert sample_middleware.before_calls == []
-        assert len(sample_middleware.after_calls) == 1
+        assert len(observed) == 1
+        assert observed[0]["module_id"] == "test.sync_module"
+        assert observed[0]["module_outcome"] == "ok"
 
     def test_full_pipeline_with_acl_allow(self, mock_registry: Registry) -> None:
         """ACL allow rule permits the call."""
         acl = MemoryAclProvider(rules=[ProviderRule(callers=["*"], targets=["*"], effect="allow")])
-        ex = Executor(audit_sink=NoopAuditSink(), registry=mock_registry, authorizer=acl)
+        ex = Executor(audit_sink=InMemoryAuditSink(), registry=mock_registry, authorizer=acl)
         result = ex.call("test.sync_module", {"name": "Bob"})
         assert result == {"greeting": "Hello, Bob!"}
 
@@ -62,7 +68,7 @@ class TestCallChain:
     def test_call_chain_propagation(self, mock_registry: Registry, chain_module_factory: Any) -> None:
         """Module A calls module B via context.executor, chain propagates."""
         chain_module_factory("mod.a", calls="test.sync_module")
-        ex = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=mock_registry)
+        ex = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=mock_registry)
         result = ex.call("mod.a", {"name": "Chain"})
         assert result == {"greeting": "Hello, Chain!"}
 
@@ -70,7 +76,7 @@ class TestCallChain:
         """A->B->A raises CircularCallError."""
         chain_module_factory("mod.a", calls="mod.b")
         chain_module_factory("mod.b", calls="mod.a")
-        ex = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=mock_registry)
+        ex = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=mock_registry)
         with pytest.raises(CircularCallError) as exc_info:
             ex.call("mod.a", {"name": "test"})
         assert exc_info.value.module_id in ("mod.a", "mod.b")
@@ -80,7 +86,7 @@ class TestCallChain:
         chain_module_factory("mod.recursive", calls="mod.recursive")
         config = ExecutorSettings(max_call_depth=5, max_module_repeat=100)
         ex = Executor(
-            authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=mock_registry, settings=config
+            authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=mock_registry, settings=config
         )
         with pytest.raises(CallDepthExceededError):
             ex.call("mod.recursive", {"name": "deep"})
@@ -95,7 +101,7 @@ class TestACLIntegration:
     def test_acl_denial(self, mock_registry: Registry) -> None:
         """ACL deny-all rule raises ACLDeniedError."""
         acl = MemoryAclProvider(rules=[ProviderRule(callers=["*"], targets=["*"], effect="deny")])
-        ex = Executor(audit_sink=NoopAuditSink(), registry=mock_registry, authorizer=acl)
+        ex = Executor(audit_sink=InMemoryAuditSink(), registry=mock_registry, authorizer=acl)
         with pytest.raises(ACLDeniedError) as exc_info:
             ex.call("test.sync_module", {"name": "test"})
         assert exc_info.value.target_id == "test.sync_module"
@@ -113,7 +119,7 @@ class TestACLIntegration:
             ],
             default_effect="deny",
         )
-        ex = Executor(audit_sink=NoopAuditSink(), registry=mock_registry, authorizer=acl)
+        ex = Executor(audit_sink=InMemoryAuditSink(), registry=mock_registry, authorizer=acl)
 
         # No identity -> denied
         with pytest.raises(ACLDeniedError):
@@ -130,48 +136,36 @@ class TestACLIntegration:
 
 
 class TestErrorObservers:
-    """Tests for observer-only on_error hooks."""
+    """Tests for read-only Step 11 OutcomeObserver hooks on failure."""
 
     def test_on_error_return_value_cannot_recover(self, mock_registry: Registry) -> None:
         """An observer cannot suppress a module failure."""
 
-        class RecoveryMiddleware(Middleware):
-            def on_error(
-                self,
-                module_id: str,
-                inputs: dict[str, Any],
-                error: Exception,
-                context: Context,
-            ) -> dict[str, Any]:
+        class RecoveryObserver(Observer):
+            def observe(self, redacted_outcome: dict[str, Any]) -> dict[str, Any]:
                 return {"fallback": True, "greeting": "recovered"}
 
         ex = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=mock_registry,
-            middlewares=[RecoveryMiddleware()],
+            outcome_observers=[RecoveryObserver()],
         )
         with pytest.raises(ModuleExecuteError, match="module execution failed"):
             ex.call("test.failing_module", {})
 
     def test_on_error_no_recovery_reraises(self, mock_registry: Registry) -> None:
-        """Middleware on_error returning None re-raises original exception."""
+        """OutcomeObserver returning None re-raises original exception."""
 
-        class NoRecoveryMiddleware(Middleware):
-            def on_error(
-                self,
-                module_id: str,
-                inputs: dict[str, Any],
-                error: Exception,
-                context: Context,
-            ) -> None:
+        class NoRecoveryObserver(Observer):
+            def observe(self, redacted_outcome: dict[str, Any]) -> None:
                 return None
 
         ex = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=mock_registry,
-            middlewares=[NoRecoveryMiddleware()],
+            outcome_observers=[NoRecoveryObserver()],
         )
         with pytest.raises(ModuleExecuteError, match="module execution failed"):
             ex.call("test.failing_module", {})
@@ -211,7 +205,7 @@ class TestTimeoutIntegration:
         """Short timeout with slow module raises ModuleTimeoutError."""
         config = ExecutorSettings(default_timeout_ms=100)
         ex = Executor(
-            authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=mock_registry, settings=config
+            authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=mock_registry, settings=config
         )
         with pytest.raises(ModuleTimeoutError) as exc_info:
             ex.call("test.slow_module", {})
@@ -223,7 +217,7 @@ class TestTimeoutIntegration:
         """Async timeout with slow module raises ModuleTimeoutError."""
         config = ExecutorSettings(default_timeout_ms=100)
         ex = Executor(
-            authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=mock_registry, settings=config
+            authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=mock_registry, settings=config
         )
         with pytest.raises(ModuleTimeoutError):
             await ex.call_async("test.slow_module", {})
@@ -246,17 +240,16 @@ class TestPublicAPIExports:
         assert MemoryAclProvider is not None
         assert ProviderRule is not None
 
-    def test_middleware_importable(self) -> None:
-        from apcore import Middleware, MiddlewareManager
+    def test_retired_middleware_exports_absent_from_root(self) -> None:
+        import apcore
 
-        assert Middleware is not None
-        assert MiddlewareManager is not None
+        for name in ("Middleware", "MiddlewareManager", "BeforeMiddleware", "AfterMiddleware"):
+            assert not hasattr(apcore, name)
 
-    def test_adapters_importable(self) -> None:
-        from apcore import AfterMiddleware, BeforeMiddleware
+    def test_observer_importable(self) -> None:
+        from apcore import Observer
 
-        assert BeforeMiddleware is not None
-        assert AfterMiddleware is not None
+        assert Observer is not None
 
     def test_redact_sensitive_importable(self) -> None:
         from apcore import redact_sensitive

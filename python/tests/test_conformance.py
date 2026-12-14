@@ -27,7 +27,7 @@ from conformance.canonical_fixtures import (
     spec_repo_env,
 )
 
-from apcore import AllowAllAuthorizer, NoopAuditSink
+from apcore import AllowAllAuthorizer, InMemoryAuditSink
 from apcore.context import Context, Identity
 from apcore.errors import (
     CallDepthExceededError,
@@ -959,189 +959,6 @@ def test_annotations_extra_round_trip(case: dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 17. Approval Gate (Executor Step 5, A05)
-# ---------------------------------------------------------------------------
-
-import asyncio  # noqa: E402
-
-from apcore.approval import ApprovalResult, InMemoryGovernedApprovalHandler  # noqa: E402
-from apcore.builtin_steps import BuiltinApprovalGate  # noqa: E402
-from apcore.errors import ApprovalDeniedError, ApprovalPendingError, ApprovalTimeoutError  # noqa: E402
-from apcore.pipeline import PipelineContext  # noqa: E402
-from apcore.policy import ExecutionPolicy  # noqa: E402
-
-_approval_data = _load("approval_gate")
-
-#: Fixture WIRE CODE -> the exception class this SDK raises for it.
-#:
-#: ``expected.http_status`` is deliberately NOT asserted: apcore-python exposes
-#: no HTTP-status surface for error codes, and an assertion with nothing to
-#: observe would be decoration. Recorded in apcore#92 as a cross-SDK gap.
-_APPROVAL_GATE_ERROR_MAP: dict[str, type[Exception]] = {
-    "APPROVAL_DENIED": ApprovalDeniedError,
-    "APPROVAL_PENDING": ApprovalPendingError,
-    "APPROVAL_TIMEOUT": ApprovalTimeoutError,
-}
-
-
-class _FixtureApprovalHandler:
-    """Approval handler that returns a fixed result from the fixture."""
-
-    def __init__(self, result_data: dict[str, Any]) -> None:
-        self._result = ApprovalResult(
-            status=result_data["status"],
-            approved_by=result_data.get("approved_by"),
-            reason=result_data.get("reason"),
-            approval_id=result_data.get("approval_id"),
-            metadata=result_data.get("metadata"),
-        )
-        self.called = False
-
-    async def request_approval(self, request: Any) -> ApprovalResult:
-        self.called = True
-        return self._result
-
-    async def check_approval(self, approval_id: str) -> ApprovalResult:
-        self.called = True
-        return self._result
-
-
-class _FakeModule:
-    """Minimal module stub for approval gate tests."""
-
-    def __init__(self, requires_approval: bool) -> None:
-        from apcore.module import ModuleAnnotations
-
-        self.description = "fake"
-        self.annotations = ModuleAnnotations(requires_approval=requires_approval)
-        self.input_schema = None
-        self.output_schema = None
-
-    def execute(self, inputs: dict[str, Any], context: Any) -> dict[str, Any]:
-        return {}
-
-
-def _declared_requires_approval(case: dict[str, Any]) -> bool:
-    """Resolve the case's declared approval requirement.
-
-    Two shapes. The original cases carry a single ``module_requires_approval``
-    boolean, which each SDK was free to satisfy from whichever governance source
-    it preferred -- and that is precisely how an approval bypass survived this
-    fixture: apcore-rust decided gate firing from the registry DESCRIPTOR while
-    its test module left ``annotations()`` at the default, so all three SDKs
-    passed the same case off two different sources of truth (D-96).
-
-    The newer cases state ``governance_sources`` with the module and descriptor
-    declarations SEPARATELY. apcore-python derives the descriptor from the
-    module, so the two are not independently settable here; per D-96 the gate
-    fires on the UNION of the sources an implementation has, and the union of
-    what this SDK can express is ``module or descriptor``. That reaches the same
-    expected outcome, which is exactly why the union costs this SDK nothing.
-    """
-    sources = case.get("governance_sources")
-    if sources is None:
-        return bool(case["module_requires_approval"])
-    return bool(sources.get("module", False)) or bool(sources.get("descriptor", False))
-
-
-@pytest.mark.parametrize(
-    "case",
-    _approval_data["test_cases"],
-    ids=[c["id"] for c in _approval_data["test_cases"]],
-)
-def test_approval_gate(case: dict[str, Any]) -> None:
-    handler: _FixtureApprovalHandler | None = None
-    resume = case.get("resume", {})
-    if case["approval_handler_configured"] and case["approval_result"] is not None:
-        handler = _FixtureApprovalHandler(case["approval_result"])
-
-    policy_data = case.get("execution_policy")
-    policy = ExecutionPolicy.from_dict(policy_data) if policy_data is not None else None
-    gate = BuiltinApprovalGate(handler=handler if case["approval_handler_configured"] else None, policy=policy)
-
-    module = _FakeModule(requires_approval=_declared_requires_approval(case))
-    ctx_obj = Context.create()
-
-    pipe_ctx = PipelineContext(
-        module_id="test.module",
-        module=module,
-        inputs={**resume["arguments"], "_approval_token": resume["credential"]} if resume else {},
-        context=ctx_obj,
-    )
-
-    expected = case["expected"]
-
-    if expected.get("error_code") == "APPROVAL_PENDING" or resume.get("scoped_handler"):
-        from apcore.executor import Executor
-        from apcore.registry import Registry
-
-        class Issuer(InMemoryGovernedApprovalHandler):
-            async def request_approval(self, request):
-                assert handler is not None
-                supplied = await handler.request_approval(request)
-                if resume:
-                    assert request.arguments == expected["resume_arguments"]
-                    assert request.binding is not None
-                    correlation = self.issue_grant(resume["credential"], request.binding)
-                    return ApprovalResult("pending", audit_id=correlation)
-                return supplied
-
-        issuer = Issuer()
-        registry = Registry()
-        registry.register("test.module", module)
-        with Executor(
-            registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), governed_approval_handler=issuer
-        ) as executor:
-            with pytest.raises(ApprovalPendingError) as pending:
-                executor.call("test.module", resume.get("arguments", {}))
-            if resume:
-                assert executor.call("test.module", pipe_ctx.inputs) == {}
-                assert issuer.is_consumed(resume["credential"])
-            else:
-                assert pending.value.code == expected["error_code"]
-                assert pending.value.approval_id is None
-                assert expected["approval_id"] not in repr(pending.value.to_dict())
-                assert pending.value.result.status == expected["result"]["status"]
-                assert pending.value.result.metadata is None
-        assert handler is not None and handler.called is expected["gate_invoked"]
-        return
-
-    async def _run() -> None:
-        case_id = case["id"]
-        outcome = expected["outcome"]
-        if outcome == "proceed":
-            result = await gate.execute(pipe_ctx)
-            assert result.action == "continue", f"Expected gate to continue, got action={result.action!r}"
-        elif outcome == "error":
-            # Same audit as apcore#92: this used to dispatch on the expected
-            # error code and fall through to `raises(Exception)`, which any
-            # error at all satisfies. The code is now mapped, and an
-            # unrecognised one is a hard failure.
-            error_code = expected["error_code"]
-            exc_class = _exc_class_for("approval_gate", case_id, error_code, _APPROVAL_GATE_ERROR_MAP)
-            with pytest.raises(exc_class) as exc_info:
-                await gate.execute(pipe_ctx)
-            _assert_wire_code(exc_info.value, error_code, "approval_gate", case_id)
-            if "approval_id" in expected:
-                assert exc_info.value.approval_id == expected["approval_id"], (
-                    f"[approval_gate :: {case_id}] approval_id: "
-                    f"{exc_info.value.approval_id!r} != {expected['approval_id']!r}"
-                )
-            if "result" in expected:
-                result = exc_info.value.result
-                assert {key: getattr(result, key) for key in expected["result"]} == expected["result"]
-        else:
-            pytest.fail(f"[approval_gate :: {case_id}] unknown outcome {outcome!r}. Teach the driver, do not skip it.")
-
-        gate_invoked = handler is not None and handler.called
-        assert (
-            gate_invoked == expected["gate_invoked"]
-        ), f"gate_invoked: expected {expected['gate_invoked']}, got {gate_invoked}"
-
-    asyncio.run(_run())
-
-
-# ---------------------------------------------------------------------------
 # 22. Core Schema Structure
 # ---------------------------------------------------------------------------
 
@@ -1328,7 +1145,7 @@ class _EchoModule(_CtxCreateModule):
 def _build_executor_with_echo(module_id: str = "test.echo") -> _CtxCreateExecutor:
     reg = _CtxCreateRegistry()
     reg.register(module_id, _EchoModule())
-    return _CtxCreateExecutor(registry=reg, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
+    return _CtxCreateExecutor(registry=reg, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink())
 
 
 def _assert_trace_id(trace_id: str, pattern: str) -> None:

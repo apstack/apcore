@@ -79,6 +79,18 @@ class _SyncBridge:
                 try:
                     owner.loop.run_until_complete(task)
                 except asyncio.CancelledError:
+                    if owner.invocations:
+                        async def _settle_retained() -> list[Any]:
+                            return await asyncio.gather(*set(owner.invocations), return_exceptions=True)
+
+                        settled = owner.loop.run_until_complete(_settle_retained())
+                        for item in settled:
+                            if isinstance(item, ModuleError) and item.code in (
+                                ErrorCodes.AUDIT_POST_COMMIT_FAILED,
+                                ErrorCodes.AUDIT_RESERVATION_FAILED,
+                                "AUDIT_PRE_DISPATCH_FAILED",
+                            ):
+                                raise item from None
                     raise interrupt from None
                 raise
         finally:

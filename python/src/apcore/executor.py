@@ -7,20 +7,20 @@ Supports sync, async, and streaming execution modes.
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import logging
 import threading
 import time
 from collections.abc import AsyncGenerator, Iterable
 from contextlib import AsyncExitStack, aclosing
-from typing import Any, Callable, Literal
+from typing import Any, Callable
 
 from apcore._sync_bridge import _SyncBridge
-from apcore.approval import GovernedApprovalHandler
+from apcore.approval import ApprovalHandler
 from apcore.audit import AuditFailurePolicy, AuditSink
 from apcore.authorizer import AllowAllAuthorizer, Authorizer
-from apcore.builtin_steps import (
-    _requires_approval,
-)
+from apcore._invocation_support import _requires_approval
 from apcore.capabilities import (
     CallableDefinition,
     CapabilityPage,
@@ -28,6 +28,7 @@ from apcore.capabilities import (
     _CapabilityDiscovery,
     _Filters,
 )
+from apcore.cancel import CancelToken
 from apcore.clock import Clock
 from apcore.context import Context
 from apcore.errors import (
@@ -38,10 +39,6 @@ from apcore.errors import (
 )
 from apcore.executor_settings import _MAX_MERGE_DEPTH, ExecutorSettings
 from apcore.governed import GovernedConfig, run_governed_call, run_governed_preflight, run_governed_stream
-from apcore.middleware import AfterMiddleware, BeforeMiddleware, Middleware
-from apcore.middleware.manager import (
-    MiddlewareManager,
-)
 from apcore.module import (
     ModuleAnnotations,
     PreflightCheckResult,
@@ -122,52 +119,73 @@ class Executor:
         self,
         registry: Registry,
         *,
-        middlewares: list[Middleware] | None = None,
         policy: ExecutionPolicy | None = None,
         capability_search_provider: CapabilitySearchProvider | None = None,
         sync_bridge_timeout_ms: int | None = None,
-        governed: Literal[True] = True,
         settings: ExecutorSettings | None = None,
         settings_provider: Callable[[], ExecutorSettings] | None = None,
         authorizer: Authorizer | None = None,
         audit_sink: AuditSink | None = None,
         audit_failure_policy: AuditFailurePolicy = "fail_closed",
-        governed_approval_handler: GovernedApprovalHandler | None = None,
+        approval_handler: ApprovalHandler | None = None,
         clock: Clock | None = None,
         normalizers: list[Callable[..., dict[str, Any]]] | None = None,
+        local_zero_config: bool = False,
+        audit_disabled: bool = False,
+        admission_guards: list[Any] | None = None,
+        resource_factories: list[Any] | None = None,
+        unit_of_work_factory: Any = None,
+        outcome_observers: list[Any] | None = None,
+        approval_audit_coordinator: Any = None,
+        entry_scope: Any = None,
     ) -> None:
         """Assemble the fixed governed pipeline with explicit providers."""
-        if governed is not True:
-            raise InvalidInputError("Executor requires Governed Assembly")
         if audit_failure_policy not in ("fail_closed", "fail_open"):
             raise InvalidInputError("audit_failure_policy must be fail_closed or fail_open")
         if settings is not None and settings_provider is not None:
             raise InvalidInputError("Choose either settings or settings_provider")
-        if governed_approval_handler is not None and not isinstance(governed_approval_handler, GovernedApprovalHandler):
-            raise InvalidInputError("A GovernedApprovalHandler is required")
+        if approval_handler is not None and not isinstance(approval_handler, ApprovalHandler):
+            raise InvalidInputError("An ApprovalHandler implementing request_approval, verify_approval, and consume_approval is required")
         _validate_bridge_timeout(sync_bridge_timeout_ms)
         self._settings = settings if settings is not None else ExecutorSettings()
         self._settings_provider = settings_provider
         self._sync_bridge_timeout_ms = sync_bridge_timeout_ms
         self._registry = registry
-        self._middleware_manager = MiddlewareManager()
         self._core_observers = ObserverRegistry()
         self._capability_discovery = _CapabilityDiscovery()
         self.set_capability_search_provider(capability_search_provider)
-        for middleware in middlewares or ():
-            self._middleware_manager.add(middleware)
 
         self._sync_bridge = _SyncBridge()
         self._approval_assembly_lock = threading.Lock()
+        self._active_attempts: set[asyncio.Task[Any]] = set()
         self._governed_config = GovernedConfig(
             authorizer=authorizer,
             audit_sink=audit_sink,
             audit_failure_policy=audit_failure_policy,
-            approval_handler=governed_approval_handler,
+            approval_handler=approval_handler,
             policy=policy,
             clock=clock,
             normalizers=tuple(normalizers or ()),
+            local_zero_config=local_zero_config,
+            audit_disabled=audit_disabled,
+            admission_guards=tuple(admission_guards or ()),
+            resource_factories=tuple(resource_factories or ()),
+            unit_of_work_factory=unit_of_work_factory,
+            outcome_observers=tuple(outcome_observers or ()),
+            approval_audit_coordinator=approval_audit_coordinator,
+            entry_scope=entry_scope,
         )
+
+    @property
+    def active_attempts_count(self) -> int:
+        """Number of runtime-owned attempts currently active, settling, or draining cleanup."""
+        return len(self._active_attempts) + len(self._governed_config._execution_cleanup_tasks)
+
+    async def wait_for_active_attempts(self) -> None:
+        """Wait until all currently active runtime-owned attempts and deferred cleanups finish."""
+        while self._active_attempts or self._governed_config._execution_cleanup_tasks:
+            snapshot = list(self._active_attempts) + list(self._governed_config._execution_cleanup_tasks)
+            await asyncio.gather(*snapshot, return_exceptions=True)
 
     @property
     def is_governed(self) -> bool:
@@ -176,9 +194,36 @@ class Executor:
 
     @property
     def remote_governance_ready(self) -> bool:
-        """Whether a host has configured an authorizer for remote exposure."""
-        authorizer = self._governed_config.authorizer
-        return authorizer is not None and not isinstance(authorizer, AllowAllAuthorizer)
+        """Whether this executor satisfies 0.35 remote governance invariants.
+
+        Requires a non-permissive Authorizer, non-local-zero-config mode,
+        audit enabled with a real (non-discarding) AuditSink, fail_closed audit
+        policy (except compiled Public entries with explicit best_effort), and
+        never permits reusing a local EntryScope on a remote surface.
+        """
+        from apcore.audit import is_discarding_audit_sink
+
+        cfg = self._governed_config
+        if cfg.local_zero_config:
+            return False
+        if cfg.entry_scope is not None and not getattr(cfg.entry_scope, "remote", False):
+            return False
+        authorizer = cfg.authorizer
+        if authorizer is None or isinstance(authorizer, AllowAllAuthorizer):
+            return False
+        if cfg.audit_disabled:
+            return False
+        if cfg.audit_sink is None or is_discarding_audit_sink(cfg.audit_sink):
+            return False
+        if cfg.audit_failure_policy != "fail_closed":
+            is_public_best_effort = (
+                cfg.entry_scope is not None
+                and getattr(cfg.entry_scope, "mode", None) == "public"
+                and getattr(cfg.entry_scope, "audit_mode", None) == "best_effort"
+            )
+            if not is_public_best_effort:
+                return False
+        return True
 
     @classmethod
     def from_registry(cls, registry: Registry, **options: Any) -> Executor:
@@ -203,15 +248,10 @@ class Executor:
             ObservationEvent(event_type=event_type, module_id=module_id, payload=payload or {})
         )
 
-    @property
-    def middlewares(self) -> list[Middleware]:
-        """Return a copy of the current middleware list."""
-        return self._middleware_manager.snapshot()
-
-    def bind_governed_approval_handler(self, handler: GovernedApprovalHandler) -> None:
-        """Install a governed approval provider once during host assembly."""
-        if not isinstance(handler, GovernedApprovalHandler):
-            raise ValueError("A GovernedApprovalHandler is required")
+    def bind_approval_handler(self, handler: ApprovalHandler) -> None:
+        """Install the unified three-method ApprovalHandler once during host assembly."""
+        if not isinstance(handler, ApprovalHandler):
+            raise ValueError("An ApprovalHandler implementing request_approval, verify_approval, and consume_approval is required")
         with self._approval_assembly_lock:
             if self._governed_config.approval_handler is not None:
                 raise ValueError("The supplied Core executor already has an approval handler")
@@ -223,26 +263,22 @@ class Executor:
             raise InvalidInputError("Capability search provider must implement search()")
         self._capability_discovery.provider = provider
 
-    def use(self, middleware: Middleware) -> Executor:
-        """Add class-based middleware with duplicate detection and return self for chaining."""
-        self._middleware_manager.use(middleware)
+    def add_outcome_observer(self, observer: Any) -> Executor:
+        """Attach a read-only Step 11 OutcomeObserver (isolated; cannot mutate outputs)."""
+        if not callable(getattr(observer, "observe", None)):
+            raise InvalidInputError("OutcomeObserver must implement observe(redacted_outcome)")
+        self._governed_config.outcome_observers = (*self._governed_config.outcome_observers, observer)
         return self
 
-    def use_before(self, callback: Callable[..., Any]) -> Executor:
-        """Wrap callback in BeforeMiddleware adapter and add it."""
-        wrapped = BeforeMiddleware(callback)
-        self._middleware_manager.use(wrapped, identity_key=f"apcore.before.{id(callback)}")
-        return self
-
-    def use_after(self, callback: Callable[..., Any]) -> Executor:
-        """Wrap callback in AfterMiddleware adapter and add it."""
-        wrapped = AfterMiddleware(callback)
-        self._middleware_manager.use(wrapped, identity_key=f"apcore.after.{id(callback)}")
-        return self
-
-    def remove(self, middleware: Middleware) -> bool:
-        """Remove middleware by identity. Returns True if found and removed."""
-        return self._middleware_manager.remove(middleware)
+    def remove_outcome_observer(self, observer: Any) -> bool:
+        """Remove an OutcomeObserver by identity."""
+        current = list(self._governed_config.outcome_observers)
+        for idx, existing in enumerate(current):
+            if existing is observer:
+                del current[idx]
+                self._governed_config.outcome_observers = tuple(current)
+                return True
+        return False
 
     def close(self) -> None:
         """Release synchronous call resources.
@@ -405,7 +441,7 @@ class Executor:
 
         The length bound is checked here and not only in the registry (D-75):
         ``Contract: Executor.call`` requires empty, over-length and malformed
-        IDs alike to be rejected *before* the ``PipelineContext`` is built. A
+        IDs alike to be rejected *before* the governed pipeline begins. A
         well-formed but over-length ID otherwise reached the registry lookup
         and came back as ``MODULE_NOT_FOUND`` instead of ``INVALID_MODULE_ID``.
         """
@@ -418,6 +454,144 @@ class Executor:
             raise InvalidInputError(
                 message=f"Module ID exceeds maximum length of {MAX_MODULE_ID_LENGTH}: {len(module_id)}",
                 code=ErrorCodes.INVALID_MODULE_ID,
+            )
+
+    async def invoke(
+        self,
+        module_id: str,
+        inputs: dict[str, Any] | None = None,
+        context: Context[Any] | None = None,
+        version_hint: str | None = None,
+        *,
+        invocation_id: str | None = None,
+    ) -> Any:
+        """Structured 0.35 entry returning the five-dimension InvocationOutcome."""
+        import uuid as _uuid
+        from apcore.outcome import OutcomeApproval, resolve_invocation_outcome
+
+        inv_id = invocation_id or f"inv-{_uuid.uuid4().hex}"
+        att_id = f"att-{_uuid.uuid4().hex}"
+        base_ctx = context if context is not None else Context.create()
+        cap_ctx = base_ctx.with_audit_diagnostic_capture()
+        audit_disabled = self._governed_config.audit_disabled
+        has_uow = self._governed_config.unit_of_work_factory is not None
+        default_pre_commit: Any = "not_started" if has_uow else "not_applicable"
+        try:
+            output = await self.call_async(module_id, inputs, context=cap_ctx, version_hint=version_hint)
+            capture = cap_ctx._pending_audit_capture
+            facts = capture.settled_facts if capture is not None else None
+            diag = cap_ctx.audit_diagnostic or getattr(cap_ctx, "_audit_diagnostic", None)
+            if audit_disabled:
+                a_status: Any = "disabled"
+                a_id: str | None = None
+            elif facts is not None:
+                a_status = facts["audit_status"]
+                a_id = facts["audit_id"] or f"aud-{_uuid.uuid4().hex}"
+            elif diag is not None and diag.audit_status == "dropped_fail_open":
+                a_status = "dropped_fail_open"
+                a_id = diag.audit_id or f"aud-{_uuid.uuid4().hex}"
+            else:
+                a_status = "recorded"
+                a_id = (diag.audit_id if diag is not None else None) or f"aud-{_uuid.uuid4().hex}"
+            commit_st: Any = (
+                facts["commit_state"]
+                if (facts is not None and facts.get("commit_state") is not None)
+                else (diag.commit_state if diag is not None else "not_applicable")
+            )
+            return resolve_invocation_outcome(
+                invocation_id=inv_id,
+                attempt_id=(facts["attempt_id"] if facts is not None else (diag.attempt_id if diag is not None else att_id)),
+                trace_id=cap_ctx.trace_id,
+                idempotency_key=cap_ctx.idempotency_key,
+                audit_id=a_id,
+                execution_state="executed",
+                module_outcome="ok",
+                commit_state=commit_st,
+                audit_status=a_status,
+                output=output,
+            )
+        except BaseException as exc:
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            capture = cap_ctx._pending_audit_capture
+            facts = capture.settled_facts if capture is not None else None
+            diag = cap_ctx.audit_diagnostic or getattr(cap_ctx, "_audit_diagnostic", None)
+            err_code = getattr(exc, "code", "GENERAL_INTERNAL_ERROR")
+            err_msg = str(exc) or err_code
+            err_details = getattr(exc, "details", {}) or {}
+            if facts is not None:
+                exec_state: Any = facts["execution_state"]
+                mod_out: Any = facts["module_outcome"]
+                commit_st = facts["commit_state"] if facts.get("commit_state") is not None else default_pre_commit
+                a_status = "disabled" if audit_disabled else facts["audit_status"]
+                a_id = None if audit_disabled else (facts["audit_id"] or f"aud-{_uuid.uuid4().hex}")
+                settled_att_id = facts["attempt_id"]
+                mod_err_code = facts.get("module_error_code")
+                if not audit_disabled and a_status == "pre_dispatch_outcome_failed" and self._governed_config.audit_failure_policy == "fail_open":
+                    a_status = "dropped_fail_open"
+            else:
+                exec_state = diag.execution_state if diag is not None else (
+                    "unknown" if err_code in {"MODULE_TIMEOUT", "EXECUTION_CANCELLED"} else "not_executed"
+                )
+                mod_out = diag.module_outcome if diag is not None else (
+                    "cancelled" if err_code == "EXECUTION_CANCELLED" else "unknown"
+                )
+                commit_st = diag.commit_state if diag is not None else default_pre_commit
+                settled_att_id = diag.attempt_id if diag is not None else att_id
+                mod_err_code = diag.module_error_code if diag is not None else (
+                    err_code if mod_out == "error" else None
+                )
+                if audit_disabled:
+                    a_status = "disabled"
+                    a_id = None
+                elif diag is not None:
+                    a_status = diag.audit_status
+                    a_id = diag.audit_id or f"aud-{_uuid.uuid4().hex}"
+                elif err_code == "AUDIT_RESERVATION_FAILED":
+                    a_status = "reservation_failed"
+                    a_id = f"aud-{_uuid.uuid4().hex}"
+                elif err_code == "AUDIT_POST_COMMIT_FAILED":
+                    a_status = "post_commit_failed"
+                    a_id = f"aud-{_uuid.uuid4().hex}"
+                else:
+                    # Never fabricate 'recorded' when no audit ACK was captured.
+                    a_status = (
+                        "dropped_fail_open"
+                        if self._governed_config.audit_failure_policy == "fail_open"
+                        else "pre_dispatch_outcome_failed"
+                    )
+                    a_id = f"aud-{_uuid.uuid4().hex}"
+            diagnostics_list: list[dict[str, Any]] = []
+            if err_details.get("underlying_error_code"):
+                diagnostics_list.append({"underlying_error_code": err_details["underlying_error_code"]})
+            approval_obj = None
+            if err_code == "APPROVAL_PENDING":
+                corr = (
+                    (facts.get("approval_correlation_id") if facts is not None else None)
+                    or err_details.get("approval_correlation_id")
+                    or getattr(exc, "approval_id", None)
+                    or f"corr-{_uuid.uuid4().hex[:12]}"
+                )
+                approval_obj = OutcomeApproval(status="pending", approval_correlation_id=str(corr))
+            from apcore.governed import sanitize_error_message
+
+            return resolve_invocation_outcome(
+                invocation_id=inv_id,
+                attempt_id=settled_att_id,
+                trace_id=cap_ctx.trace_id,
+                idempotency_key=cap_ctx.idempotency_key,
+                audit_id=a_id,
+                execution_state=exec_state,
+                module_outcome=mod_out,
+                commit_state=commit_st,
+                audit_status=a_status,
+                module_error_code=mod_err_code,
+                error_code=err_code,
+                error_message=sanitize_error_message(err_code, err_msg),
+                approval=approval_obj,
+                transient_retryable=bool(getattr(exc, "retryable", False)),
+                pending_audit_activation_failed=bool(err_details.get("activation_pending_reconcile")),
+                diagnostics=diagnostics_list,
             )
 
     async def call_async(
@@ -467,35 +641,63 @@ class Executor:
             context = Context.create()
         context.bind_executor(self)
         settings = self._governed_settings()
-        try:
-            output = await run_governed_call(
-                registry=self._registry,
-                config=self._governed_config,
-                middleware_manager=self._middleware_manager,
-                module_id=module_id,
-                inputs=inputs,
-                context=context,
-                version_hint=version_hint,
-                redaction_config=settings.audit_redaction,
-                default_timeout_ms=settings.default_timeout_ms,
-                global_timeout_ms=settings.global_timeout_ms,
-                max_call_depth=settings.max_call_depth,
-                max_module_repeat=settings.max_module_repeat,
-                trace=trace,
-            )
-        except BaseException as exc:
+
+        # W2: Runtime-owned attempt task. Cancelling the waiter only signals the
+        # attempt's child CancelToken; the tracked task finishes settle_once() and
+        # release_once() even when the caller abandons waiting (IV-12).
+        parent_token = context.cancel_token
+        attempt_token = parent_token.child() if parent_token is not None else CancelToken()
+        attempt_ctx = copy.copy(context)
+        attempt_ctx.cancel_token = attempt_token
+
+        async def _owned_attempt() -> dict[str, Any]:
+            try:
+                out = await run_governed_call(
+                    registry=self._registry,
+                    config=self._governed_config,
+                    module_id=module_id,
+                    inputs=inputs,
+                    context=attempt_ctx,
+                    version_hint=version_hint,
+                    redaction_config=settings.audit_redaction,
+                    default_timeout_ms=settings.default_timeout_ms,
+                    global_timeout_ms=settings.global_timeout_ms,
+                    max_call_depth=settings.max_call_depth,
+                    max_module_repeat=settings.max_module_repeat,
+                    trace=trace,
+                )
+            except BaseException as exc:
+                self._notify_observer(
+                    "executor.call_failed",
+                    module_id=module_id,
+                    payload={"error_code": getattr(exc, "code", None), "trace_id": attempt_ctx.trace_id},
+                )
+                raise
             self._notify_observer(
-                "executor.call_failed",
+                "executor.call_completed",
                 module_id=module_id,
-                payload={"error_code": getattr(exc, "code", None), "trace_id": context.trace_id},
+                payload={"trace_id": attempt_ctx.trace_id},
             )
+            return out
+
+        attempt_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(_owned_attempt())
+        self._active_attempts.add(attempt_task)
+
+        def _retire_attempt(done_task: asyncio.Task[Any]) -> None:
+            self._active_attempts.discard(done_task)
+            if not done_task.cancelled():
+                try:
+                    done_task.exception()
+                except BaseException:
+                    pass
+
+        attempt_task.add_done_callback(_retire_attempt)
+        try:
+            return await asyncio.shield(attempt_task)
+        except asyncio.CancelledError:
+            attempt_token.cancel("caller_cancelled")
+            _SyncBridge.retain_invocation(attempt_task)
             raise
-        self._notify_observer(
-            "executor.call_completed",
-            module_id=module_id,
-            payload={"trace_id": context.trace_id},
-        )
-        return output
 
     async def stream(
         self,
@@ -557,7 +759,7 @@ class Executor:
         return StreamExecution(
             source,
             ["output_validation", "middleware_after"],
-            timeout_error=lambda _: ModuleTimeoutError(module_id, self._settings.global_timeout_ms),
+            timeout_error=lambda: ModuleTimeoutError(module_id, self._settings.global_timeout_ms),
             captures_completion=capture,
             await_cleanup_on_close=True,
         )
@@ -587,7 +789,6 @@ class Executor:
             run_governed_stream(
                 registry=self._registry,
                 config=self._governed_config,
-                middleware_manager=self._middleware_manager,
                 module_id=module_id,
                 inputs=inputs,
                 context=context,

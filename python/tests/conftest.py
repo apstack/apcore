@@ -9,9 +9,8 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from apcore.context import Context
-from apcore import AllowAllAuthorizer, NoopAuditSink
+from apcore import AllowAllAuthorizer, InMemoryAuditSink
 from apcore.executor import Executor
-from apcore.middleware import Middleware
 from apcore.registry import Registry
 
 
@@ -78,8 +77,10 @@ class SlowModuleImpl:
         return {"result": "slow"}
 
 
-class RecordingMiddleware(Middleware):
-    """Middleware that records all calls for test assertions."""
+class RecordingMiddleware:
+    """Test helper that records callback invocations."""
+
+    priority: int = 100
 
     def __init__(self) -> None:
         self.before_calls: list[tuple[str, dict[str, Any]]] = []
@@ -151,7 +152,7 @@ def mock_registry(
 @pytest.fixture
 def executor(mock_registry: Registry) -> Executor:
     """Executor with mock registry and default settings."""
-    return Executor(registry=mock_registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
+    return Executor(registry=mock_registry, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink())
 
 
 @pytest.fixture

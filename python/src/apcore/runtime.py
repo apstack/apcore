@@ -1,0 +1,82 @@
+"""APCore 0.35 Runtime Assembly Surface (`apcore.runtime`)."""
+
+from __future__ import annotations
+
+from apcore.approval import InMemoryApprovalHandler
+from apcore.approval_scope import ScopedApprovalStore
+from apcore.audit import InMemoryAuditSink
+from apcore.authorizer import (
+    AllowAllAuthorizer,
+    CallbackAuthorizer,
+    DenyAllAuthorizer,
+    StaticAllowlistAuthorizer,
+    safe_check_visibility,
+)
+from apcore.client import APCore, APCoreOptions
+from apcore.clock import FakeClock, SystemClock
+from apcore.entry import (
+    AssemblyConfigError,
+    BoundEntry,
+    EntryAccessMode,
+    EntryScope,
+    EntrySpec,
+    PublicOpenWorldGrant,
+    compile_entry_scope,
+    project_safe_outcome_for_model,
+)
+from apcore.executor import Executor, ExecutorSettings
+from apcore.governed import GovernedConfig, InvocationSnapshot
+from apcore.lifecycle import (
+    DrainAbortedContext,
+    DrainContext,
+    LifecycleError,
+    LifecycleModuleReport,
+    LifecycleOperation,
+    LifecycleReport,
+    ShutdownOptions,
+    UnregisterOptions,
+)
+from apcore.outcome import resolve_invocation_outcome
+from apcore.policy import ExecutionPolicy, PolicyRule
+from apcore.registry import GenerationHandle, Registry, ReloadReservation
+
+__all__ = [
+    "APCore",
+    "APCoreOptions",
+    "Registry",
+    "GenerationHandle",
+    "ReloadReservation",
+    "Executor",
+    "ExecutorSettings",
+    "GovernedConfig",
+    "InvocationSnapshot",
+    "ExecutionPolicy",
+    "PolicyRule",
+    "EntryAccessMode",
+    "EntryScope",
+    "EntrySpec",
+    "PublicOpenWorldGrant",
+    "AssemblyConfigError",
+    "BoundEntry",
+    "compile_entry_scope",
+    "project_safe_outcome_for_model",
+    "resolve_invocation_outcome",
+    "InMemoryApprovalHandler",
+    "ScopedApprovalStore",
+    "InMemoryAuditSink",
+    "AllowAllAuthorizer",
+    "DenyAllAuthorizer",
+    "CallbackAuthorizer",
+    "StaticAllowlistAuthorizer",
+    "safe_check_visibility",
+    "FakeClock",
+    "SystemClock",
+    "LifecycleOperation",
+    "LifecycleReport",
+    "LifecycleModuleReport",
+    "LifecycleError",
+    "ShutdownOptions",
+    "UnregisterOptions",
+    "DrainContext",
+    "DrainAbortedContext",
+]

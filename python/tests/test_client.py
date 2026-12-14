@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from pydantic import BaseModel
 
-from apcore.approval import InMemoryGovernedApprovalHandler
+from apcore.approval import InMemoryApprovalHandler
 from apcore.audit import InMemoryAuditSink
 from apcore.authorizer import AllowAllAuthorizer
 from apcore.client import APCore, APCoreOptions
@@ -20,9 +20,9 @@ from apcore.errors import (
     ModuleTimeoutError,
 )
 from apcore.executor import Executor
-from apcore.middleware import Middleware
 from apcore.module import Change, PreviewResult
 from apcore.registry import Registry
+from apcore.resources import Observer
 
 
 
@@ -31,7 +31,7 @@ def _client_for_execution(registry: Registry | None = None) -> APCore:
         registry=registry,
         authorizer=AllowAllAuthorizer(),
         audit_sink=InMemoryAuditSink(),
-        approval_handler=InMemoryGovernedApprovalHandler(),
+        approval_handler=InMemoryApprovalHandler(),
     ))
 
 
@@ -42,19 +42,11 @@ def _client_for_execution(registry: Registry | None = None) -> APCore:
 
 class TestModuleDecorator:
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("entrypoint", ["client", "global", "explicit_registry"])
-    async def test_public_decorators_apply_module_timeout(self, entrypoint, monkeypatch) -> None:
-        import apcore
-
-        client = _client_for_execution()
+    @pytest.mark.parametrize("entrypoint", ["client", "local"])
+    async def test_public_decorators_apply_module_timeout(self, entrypoint) -> None:
+        client = _client_for_execution() if entrypoint == "client" else APCore.local()
         module_id = "test.module_budget"
-        if entrypoint == "client":
-            decorator = client.module(id=module_id, resources={"timeout": 10})
-        elif entrypoint == "global":
-            monkeypatch.setattr(apcore, "_get_default_client", lambda: client)
-            decorator = apcore.module(id=module_id, resources={"timeout": 10})
-        else:
-            decorator = apcore.module(id=module_id, resources={"timeout": 10}, registry=client.registry)
+        decorator = client.module(id=module_id, resources={"timeout": 10})
 
         @decorator
         async def slow() -> dict:
@@ -154,21 +146,21 @@ class TestModuleDecorator:
         result = await greet("World")
         assert result == "Hello, World"
 
-    def test_global_module_decorator_returns_function(self) -> None:
+    def test_local_client_module_decorator_returns_function_and_global_is_retired(self) -> None:
         import apcore
 
-        module_id = "global.test.add"
+        assert not callable(getattr(apcore, "module", None))
+        client = APCore.local()
+        module_id = "local.test.add"
 
-        @apcore.module(id=module_id)
+        @client.module(id=module_id)
         def add(a: int, b: int) -> int:
             return a + b
 
-        try:
-            assert callable(add)
-            assert not isinstance(add, FunctionModule)
-            assert add(3, 4) == 7
-        finally:
-            apcore._default_client.registry.unregister(module_id)
+        assert callable(add)
+        assert not isinstance(add, FunctionModule)
+        assert add(3, 4) == 7
+        assert client.registry.has(module_id)
 
 
 # ---------------------------------------------------------------------------
@@ -191,14 +183,13 @@ class TestAPCoreConstruction:
 
     def test_custom_executor(self) -> None:
         registry = Registry()
-        executor = Executor(registry=registry, governed=True)
+        executor = Executor(registry=registry)
         client = APCore(registry=registry, executor=executor)
         assert client.executor is executor
 
     def test_registry_controls_the_lookup_on_a_prebuilt_executor(self) -> None:
         executor = Executor(
             registry=Registry(),
-            governed=True,
             authorizer=AllowAllAuthorizer(),
             audit_sink=InMemoryAuditSink(),
         )
@@ -366,32 +357,31 @@ class TestValidate:
 # ---------------------------------------------------------------------------
 
 
-class TestUse:
-    def test_use_returns_self(self) -> None:
+class TestOutcomeObservers:
+    def test_add_outcome_observer_returns_self(self) -> None:
         client = APCore()
-        mw = _TrackingMiddleware()
-        result = client.use(mw)
+        obs = _TrackingObserver()
+        result = client.add_outcome_observer(obs)
         assert result is client
 
-    def test_use_chaining(self) -> None:
+    def test_add_outcome_observer_chaining(self) -> None:
         client = APCore()
-        mw1 = _TrackingMiddleware()
-        mw2 = _TrackingMiddleware()
-        result = client.use(mw1).use(mw2)
+        obs1 = _TrackingObserver()
+        obs2 = _TrackingObserver()
+        result = client.add_outcome_observer(obs1).add_outcome_observer(obs2)
         assert result is client
 
-    def test_governed_use_invokes_after_observer(self) -> None:
+    def test_governed_observer_invoked_on_outcome(self) -> None:
         client = _client_for_execution()
-        mw = _TrackingMiddleware()
-        client.use(mw)
+        obs = _TrackingObserver()
+        client.add_outcome_observer(obs)
 
         @client.module(id="math.add")
         def add(a: int, b: int) -> int:
             return a + b
 
         client.call("math.add", {"a": 1, "b": 2})
-        assert not mw.before_called
-        assert mw.after_called
+        assert obs.observed_count == 1
 
 
 # ---------------------------------------------------------------------------
@@ -452,12 +442,12 @@ class TestListModules:
 # ---------------------------------------------------------------------------
 
 
-class TestGlobalConvenience:
-    def test_global_list_modules(self) -> None:
+class TestGlobalConvenienceRetired:
+    def test_global_wrappers_are_retired(self) -> None:
         import apcore
 
-        assert hasattr(apcore, "list_modules")
-        assert callable(apcore.list_modules)
+        for name in ("list_modules", "call", "call_async", "register", "close", "_default_client"):
+            assert not hasattr(apcore, name)
 
 
 # ---------------------------------------------------------------------------
@@ -465,21 +455,11 @@ class TestGlobalConvenience:
 # ---------------------------------------------------------------------------
 
 
-class _TrackingMiddleware(Middleware):
-    """Simple middleware that records whether before/after were called."""
+class _TrackingObserver(Observer):
+    """Simple Step 11 OutcomeObserver that counts observations."""
 
     def __init__(self) -> None:
-        self.before_called = False
-        self.after_called = False
+        self.observed_count = 0
 
-    def before(self, module_id: str, inputs: dict[str, Any], context: Context) -> None:
-        self.before_called = True
-
-    def after(
-        self,
-        module_id: str,
-        inputs: dict[str, Any],
-        output: dict[str, Any],
-        context: Context,
-    ) -> None:
-        self.after_called = True
+    def observe(self, redacted_outcome: dict[str, Any]) -> None:
+        self.observed_count += 1

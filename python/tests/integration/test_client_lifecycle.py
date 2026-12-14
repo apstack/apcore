@@ -523,11 +523,12 @@ async def test_shutdown_rejects_publication_from_an_open_reload() -> None:
     assert module.unloaded == 1
 
 
-def test_closing_the_default_client_unloads_idle_modules() -> None:
-    apcore.close()
+async def test_closing_the_default_client_unloads_idle_modules() -> None:
+    assert not hasattr(apcore, "close")
+    client = APCore.local()
     module = RecordingModule()
-    apcore.register("fixture.default", module)
-    apcore.close()
-    apcore.close()
+    client.register("fixture.default", module)
+    await client.shutdown()
+    await client.shutdown()
     assert module.unloaded == 1
-    assert "fixture.default" not in apcore.list_modules()
+    assert "fixture.default" not in client.list_modules()

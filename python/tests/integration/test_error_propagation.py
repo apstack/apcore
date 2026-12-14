@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from apcore.audit import NoopAuditSink
+from apcore.audit import InMemoryAuditSink
 from apcore.authorizer import AllowAllAuthorizer
 from apcore.context import Context
 from apcore.errors import (
@@ -13,8 +13,8 @@ from apcore.errors import (
     ModuleNotFoundError,
     SchemaValidationError,
 )
+from apcore import Observer
 from apcore.executor import Executor
-from apcore.middleware import Middleware
 
 
 class TestErrorPropagation:
@@ -32,7 +32,7 @@ class TestErrorPropagation:
         module_id = "shop.orders"
         int_registry.register(module_id, OutOfStock())
         executor = Executor(
-            registry=int_registry, governed=True, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()
+            registry=int_registry, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink()
         )
         context = Context.create()
         with pytest.raises(ModuleError) as failure:
@@ -43,7 +43,7 @@ class TestErrorPropagation:
         assert failure.value.details["call_chain"] == [module_id]
 
     def test_module_not_found_error_code(self, int_registry):
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=int_registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=int_registry)
         with pytest.raises(ModuleNotFoundError) as exc_info:
             executor.call("nonexistent.module", {})
         assert exc_info.value.code == "MODULE_NOT_FOUND"
@@ -53,29 +53,29 @@ class TestErrorPropagation:
             int_executor.call("does.not.exist", {})
         assert "does.not.exist" in str(exc_info.value)
 
-    def test_on_error_cascade_calls_middlewares_in_reverse(self, int_registry):
+    def test_on_error_cascade_calls_observers_in_order(self, int_registry):
         log = []
 
-        class TrackingMiddleware(Middleware):
+        class TrackingObserver(Observer):
             def __init__(self, name):
                 self.name = name
 
-            def on_error(self, module_id, inputs, error, context):
-                log.append(self.name)
-                return None
+            def observe(self, redacted_outcome):
+                if redacted_outcome.get("module_outcome") == "error":
+                    log.append(self.name)
 
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=int_registry,
-            middlewares=[TrackingMiddleware("A"), TrackingMiddleware("B")],
+            outcome_observers=[TrackingObserver("A"), TrackingObserver("B")],
         )
         with pytest.raises(ModuleExecuteError):
             executor.call("failing", {})
-        assert log == ["B", "A"]
+        assert log == ["A", "B"]
 
     def test_schema_validation_error_includes_field_details(self, int_registry):
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=int_registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=int_registry)
         with pytest.raises(SchemaValidationError) as exc_info:
             executor.call("greet", {"name": 12345})
         err = exc_info.value

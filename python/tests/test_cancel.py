@@ -6,11 +6,10 @@ from typing import Any
 
 import pytest
 
-from apcore import AllowAllAuthorizer, NoopAuditSink
+from apcore import AllowAllAuthorizer, InMemoryAuditSink
 from apcore.cancel import CancelToken, ExecutionCancelledError
 from apcore.context import Context
 from apcore.executor import Executor
-from apcore.middleware.base import Middleware
 from apcore.registry import Registry
 
 
@@ -93,7 +92,7 @@ class TestExecutorCancellation:
 
         registry = Registry()
         registry.register("test.module", SimpleModule())
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=registry)
 
         token = CancelToken()
         token.cancel()
@@ -103,7 +102,7 @@ class TestExecutorCancellation:
             executor.call("test.module", {}, context=ctx)
 
 
-class _RecoveringMiddleware(Middleware):
+class _RecoveringMiddleware:
     """on_error always recovers with a sentinel dict (records invocation)."""
 
     def __init__(self) -> None:
@@ -121,6 +120,17 @@ class _RecoveringMiddleware(Middleware):
         return {"recovered": True}
 
 
+class _RecoveringObserver:
+    """An OutcomeObserver whose observe() tries to recover — must NEVER suppress cancellation."""
+
+    def __init__(self) -> None:
+        self.outcomes: list[dict[str, Any]] = []
+
+    def observe(self, redacted_outcome: dict[str, Any]) -> Any:
+        self.outcomes.append(redacted_outcome)
+        return {"recovered": True}
+
+
 class _CancellingModule:
     """A module that raises ExecutionCancelledError mid-execution."""
 
@@ -133,49 +143,62 @@ class _CancellingModule:
 
 class TestCancellationShortCircuitsOnError:
     """A-D-003 / A-D-004 (D-20): step-raised ExecutionCancelledError must
-    short-circuit BEFORE the on_error middleware recovery chain."""
+    propagate directly and never be suppressed by Step 11 observers."""
 
     @pytest.mark.asyncio
     async def test_call_async_cancellation_skips_on_error(self) -> None:
         registry = Registry()
         registry.register("test.cancel", _CancellingModule())
-        mw = _RecoveringMiddleware()
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry, middlewares=[mw])
+        obs = _RecoveringObserver()
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=InMemoryAuditSink(),
+            registry=registry,
+            outcome_observers=[obs],
+        )
 
         ctx = Context.create()
         with pytest.raises(ExecutionCancelledError):
             await executor.call_async("test.cancel", {}, context=ctx)
-        assert mw.on_error_called is False
+        assert obs.outcomes and obs.outcomes[0]["module_outcome"] == "cancelled"
 
     @pytest.mark.asyncio
     async def test_stream_cancellation_skips_on_error(self) -> None:
         registry = Registry()
         registry.register("test.cancel", _CancellingModule())
-        mw = _RecoveringMiddleware()
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry, middlewares=[mw])
+        obs = _RecoveringObserver()
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=InMemoryAuditSink(),
+            registry=registry,
+            outcome_observers=[obs],
+        )
 
         ctx = Context.create()
         with pytest.raises(ExecutionCancelledError):
             async for _chunk in executor.stream("test.cancel", {}, context=ctx):
                 pass
-        assert mw.on_error_called is False
+        assert obs.outcomes and obs.outcomes[0]["module_outcome"] == "cancelled"
 
     @pytest.mark.asyncio
     async def test_call_with_trace_cancellation_skips_on_error(self) -> None:
         """A-D-001 (D-19/D-20): call_with_trace must mirror call() — a
-        step-raised ExecutionCancelledError must propagate directly and NOT be
-        observed or swallowed by on_error middleware. The pipeline wraps the
-        cancellation in a PipelineStepError, so the trace variant's
-        ``except Exception`` path must still short-circuit it."""
+        step-raised ExecutionCancelledError must propagate directly and cannot
+        be suppressed."""
         registry = Registry()
         registry.register("test.cancel", _CancellingModule())
-        mw = _RecoveringMiddleware()
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry, middlewares=[mw])
+        obs = _RecoveringObserver()
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=InMemoryAuditSink(),
+            registry=registry,
+            outcome_observers=[obs],
+        )
 
         ctx = Context.create()
         with pytest.raises(ExecutionCancelledError):
             await executor.call_async_with_trace("test.cancel", {}, context=ctx)
-        assert mw.on_error_called is False
+        assert obs.outcomes and obs.outcomes[0]["module_outcome"] == "cancelled"
 
 
 # ---------------------------------------------------------------------------

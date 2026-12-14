@@ -222,18 +222,18 @@ class TestObserverAndReplaceAndInMemoryClient:
         assert enabled.generation > disabled.generation
         assert await client.call_async("demo.echo", {"x": "ok"}) == {"y": "ok!"}
 
-        # Governed Assembly is required for both public construction routes.
-        with pytest.raises(InvalidInputError):
-            APCore.in_memory(APCoreOptions(governed=False))
-        with pytest.raises(InvalidInputError):
-            Executor(registry=Registry(), governed=False)
+        # Governed Assembly is always on; the retired `governed` kwarg is rejected.
+        with pytest.raises(TypeError):
+            APCore.in_memory(APCoreOptions(governed=False))  # type: ignore[call-arg]
+        with pytest.raises(TypeError):
+            Executor(registry=Registry(), governed=False)  # type: ignore[call-arg]
         with pytest.raises(InvalidInputError, match="audit_failure_policy"):
             Executor(registry=Registry(), audit_failure_policy="invalid")
         default_executor = Executor(registry=Registry())
         assert default_executor.is_governed
         assert not default_executor.remote_governance_ready
         assert APCore.in_memory(APCoreOptions(executor=default_executor)).executor is default_executor
-        gov_exec = Executor(registry=Registry(), governed=True, audit_failure_policy="fail_open")
+        gov_exec = Executor(registry=Registry(), audit_failure_policy="fail_open")
         with pytest.raises(InvalidInputError):
             APCore.in_memory(APCoreOptions(executor=gov_exec, audit_failure_policy="fail_closed"))
 

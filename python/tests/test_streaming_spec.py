@@ -27,7 +27,7 @@ from typing import Any, AsyncIterator
 import pytest
 from pydantic import BaseModel
 
-from apcore import REDACTED_VALUE, AllowAllAuthorizer, NoopAuditSink
+from apcore import REDACTED_VALUE, AllowAllAuthorizer, InMemoryAuditSink, Observer
 from apcore.context import Context
 from apcore.errors import (
     InvalidInputError,
@@ -35,7 +35,6 @@ from apcore.errors import (
     SchemaValidationError,
 )
 from apcore.executor import Executor
-from apcore.middleware import Middleware
 from apcore.registry import Registry
 
 # --------------------------------------------------------------------------- #
@@ -111,12 +110,17 @@ class BadChunkModule:
 def _make_executor(
     module: Any = None,
     module_id: str = "test.module",
-    middlewares: list[Middleware] | None = None,
+    outcome_observers: list[Any] | None = None,
 ) -> Executor:
     reg = Registry()
     if module is not None:
         reg.register(module_id, module)
-    return Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg, middlewares=middlewares)
+    return Executor(
+        authorizer=AllowAllAuthorizer(),
+        audit_sink=InMemoryAuditSink(),
+        registry=reg,
+        outcome_observers=outcome_observers,
+    )
 
 
 async def _collect(stream: AsyncIterator[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -395,22 +399,15 @@ class TestStreamSideEffects:
         """
         captured: dict[str, Any] = {}
 
-        class CaptureAfter(Middleware):
-            def after(
-                self,
-                module_id: str,
-                inputs: dict[str, Any],
-                output: dict[str, Any],
-                context: Context,
-            ) -> dict[str, Any] | None:
+        class CaptureAfter(Observer):
+            def observe(self, redacted_outcome: dict[str, Any]) -> None:
                 nonlocal captured
-                captured = dict(output)
-                return None
+                captured = dict(redacted_outcome["redacted_output"])
 
         ex = _make_executor(
             module=NestedMergeModule(),
             module_id="merge",
-            middlewares=[CaptureAfter()],
+            outcome_observers=[CaptureAfter()],
         )
         async with aclosing(ex.stream_with_completion("merge", {})) as execution:
             await _collect(execution.chunks)
@@ -450,27 +447,16 @@ class TestStreamSideEffects:
         order: list[str] = []
         captured: dict[str, Any] = {}
 
-        class OrderMiddleware(Middleware):
-            def before(self, module_id: str, inputs: dict[str, Any], context: Context) -> dict[str, Any] | None:
-                order.append("before")
-                return None
-
-            def after(
-                self,
-                module_id: str,
-                inputs: dict[str, Any],
-                output: dict[str, Any],
-                context: Context,
-            ) -> dict[str, Any] | None:
+        class OrderObserver(Observer):
+            def observe(self, redacted_outcome: dict[str, Any]) -> None:
                 order.append("after")
                 nonlocal captured
-                captured = dict(output)
-                return None
+                captured = dict(redacted_outcome["redacted_output"])
 
         ex = _make_executor(
             module=NestedMergeModule(),
             module_id="merge",
-            middlewares=[OrderMiddleware()],
+            outcome_observers=[OrderObserver()],
         )
         chunks = await _collect(ex.stream("merge", {}))
         assert len(chunks) == 2
@@ -514,19 +500,12 @@ class TestStreamSideEffects:
 
         captured: dict[str, Any] = {}
 
-        class CaptureAfter(Middleware):
-            def after(
-                self,
-                module_id: str,
-                inputs: dict[str, Any],
-                output: dict[str, Any],
-                context: Context,
-            ) -> dict[str, Any] | None:
+        class CaptureAfter(Observer):
+            def observe(self, redacted_outcome: dict[str, Any]) -> None:
                 nonlocal captured
-                captured = output
-                return None
+                captured = redacted_outcome["redacted_output"]
 
-        ex = _make_executor(module=DeepModule(), module_id="deep", middlewares=[CaptureAfter()])
+        ex = _make_executor(module=DeepModule(), module_id="deep", outcome_observers=[CaptureAfter()])
         # Must complete without RecursionError despite 40 > 32 levels.
         chunks = await _collect(ex.stream("deep", {}))
         assert len(chunks) == 2

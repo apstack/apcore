@@ -33,8 +33,8 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, ConfigDict
 
-from apcore.approval import ApprovalRequest, ApprovalResult, InMemoryGovernedApprovalHandler
-from apcore.audit import NoopAuditSink
+from apcore.approval import ApprovalRequest, ApprovalResult, InMemoryApprovalHandler
+from apcore.audit import InMemoryAuditSink
 from apcore.authorizer import AllowAllAuthorizer
 from apcore.context import Context
 from apcore.executor import Executor
@@ -95,7 +95,7 @@ def test_approval_request_fields(case: dict[str, Any]) -> None:
 
     captured: list[ApprovalRequest] = []
 
-    class RecordingHandler(InMemoryGovernedApprovalHandler):
+    class RecordingHandler(InMemoryApprovalHandler):
         async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
             captured.append(request)
             return await super().request_approval(request)
@@ -108,8 +108,8 @@ def test_approval_request_fields(case: dict[str, Any]) -> None:
     executor = Executor(
         registry=registry,
         authorizer=AllowAllAuthorizer(),
-        audit_sink=NoopAuditSink(),
-        governed_approval_handler=RecordingHandler(),
+        audit_sink=InMemoryAuditSink(),
+        approval_handler=RecordingHandler(),
     )
 
     if caller_id is None:

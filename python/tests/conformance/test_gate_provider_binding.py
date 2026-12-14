@@ -6,8 +6,8 @@ from typing import Any
 
 import pytest
 
-from apcore import AllowAllAuthorizer, DenyAllAuthorizer, Executor, ModuleAnnotations, NoopAuditSink, Registry
-from apcore.approval import InMemoryGovernedApprovalHandler
+from apcore import AllowAllAuthorizer, DenyAllAuthorizer, Executor, ModuleAnnotations, InMemoryAuditSink, Registry
+from apcore.approval import InMemoryApprovalHandler
 from apcore.errors import ModuleError
 from conformance.canonical_fixtures import case_ids, load_fixture
 
@@ -35,13 +35,13 @@ def test_gate_provider_binding(case: dict[str, Any]) -> None:
     authorizers = {"allow_all": AllowAllAuthorizer, "deny_all": DenyAllAuthorizer}
     authorizer = authorizers[setup["authorizer"]]() if setup["authorizer"] is not None else None
     decision = setup["approval_decision"]
-    handler = InMemoryGovernedApprovalHandler(default_decision=decision) if decision is not None else None
+    handler = InMemoryApprovalHandler(default_decision=decision) if decision is not None else None
     target = _DemoTarget(setup["requires_approval"])
     registry = Registry()
     registry.register(MODULE_ID, target)
 
     with Executor(
-        registry, authorizer=authorizer, audit_sink=NoopAuditSink(), governed_approval_handler=handler
+        registry, authorizer=authorizer, audit_sink=InMemoryAuditSink(), approval_handler=handler
     ) as executor:
         if expected["call"] == "ok":
             assert executor.call(MODULE_ID, {}) == {"ok": True}

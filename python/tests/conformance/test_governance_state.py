@@ -6,8 +6,8 @@ from typing import Any
 
 import pytest
 
-from apcore import AllowAllAuthorizer, DenyAllAuthorizer, ExecutionPolicy, Executor, ModuleAnnotations, NoopAuditSink, Registry
-from apcore.approval import InMemoryGovernedApprovalHandler
+from apcore import AllowAllAuthorizer, DenyAllAuthorizer, ExecutionPolicy, Executor, ModuleAnnotations, InMemoryAuditSink, Registry
+from apcore.approval import InMemoryApprovalHandler
 from apcore.errors import ModuleError
 from conformance.canonical_fixtures import case_ids, load_fixture
 
@@ -15,7 +15,7 @@ _STATE_CASES = load_fixture("governance_state.json")["test_cases"]
 _STARTUP_REPORT_FIXTURE = load_fixture("approval_startup_report.json")
 
 
-class _NeverCalledHandler(InMemoryGovernedApprovalHandler):
+class _NeverCalledHandler(InMemoryApprovalHandler):
     async def request_approval(self, request: Any) -> Any:
         pytest.fail("Reading governance state must not request approval")
 
@@ -43,7 +43,7 @@ def test_governance_state(case: dict[str, Any]) -> None:
     with Executor(
         registry,
         authorizer=DenyAllAuthorizer() if setup["authorizer_attached"] else None,
-        governed_approval_handler=_NeverCalledHandler() if setup["approval_handler_attached"] else None,
+        approval_handler=_NeverCalledHandler() if setup["approval_handler_attached"] else None,
     ) as executor:
         state = executor.governance_state()
         for field, value in case["expected"].items():
@@ -84,7 +84,7 @@ def test_approval_startup_report(case: dict[str, Any]) -> None:
 
     expected = case["expected"]
     with Executor(
-        registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(),
+        registry, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(),
         policy=ExecutionPolicy.from_dict(case["policy"]),
     ) as executor:
         assert executor.ungated_approval_modules() == expected["ungated_modules"]
@@ -106,7 +106,7 @@ def test_accessor_reflects_a_later_approval_binding() -> None:
     _register_control(registry, "system.control.reload_module", True)
     with Executor(registry) as executor:
         before = executor.governance_state()
-        executor.bind_governed_approval_handler(_NeverCalledHandler())
+        executor.bind_approval_handler(_NeverCalledHandler())
         after = executor.governance_state()
 
     assert before.approval_handler_configured is False

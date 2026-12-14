@@ -29,7 +29,7 @@ from typing import Any
 
 import pytest
 
-from apcore import AllowAllAuthorizer, NoopAuditSink
+from apcore import AllowAllAuthorizer, InMemoryAuditSink
 from apcore.approval import ApprovalHandler, ApprovalResult
 from approval_provider_fixture import RequestOnlyApproval
 from apcore.executor import Executor
@@ -80,8 +80,8 @@ def _executor(registry: Registry, handler: ApprovalHandler | None = None) -> Exe
     return Executor(
         registry,
         authorizer=AllowAllAuthorizer(),
-        audit_sink=NoopAuditSink(),
-        governed_approval_handler=RequestOnlyApproval(handler.request_approval) if handler is not None else None,
+        audit_sink=InMemoryAuditSink(),
+        approval_handler=RequestOnlyApproval(handler.request_approval) if handler is not None else None,
     )
 
 
