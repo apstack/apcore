@@ -1,0 +1,338 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "APCore 0.35 InvocationOutcome conformance projection",
+  "description": "Closed projection for SDK tests and trusted host consumers. Never forward an entire outcome to a model or transport. Normalized unary results and final stream aggregates only.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "invocation_id",
+    "attempt_id",
+    "trace_id",
+    "status",
+    "audit_id",
+    "audit_status",
+    "idempotency_key",
+    "execution_state",
+    "executed",
+    "module_outcome",
+    "commit_state",
+    "module_error_code",
+    "retryable"
+  ],
+  "properties": {
+    "invocation_id": {"$ref": "#/$defs/id"},
+    "attempt_id": {"$ref": "#/$defs/id"},
+    "trace_id": {"$ref": "#/$defs/id"},
+    "audit_id": {"oneOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]},
+    "idempotency_key": {"type": ["string", "null"], "minLength": 1},
+    "status": {"enum": ["succeeded", "failed", "denied", "pending_approval", "cancelled", "timed_out"]},
+    "execution_state": {"enum": ["not_executed", "executed", "unknown"]},
+    "executed": {"type": ["boolean", "null"]},
+    "module_outcome": {"enum": ["ok", "error", "cancelled", "unknown"]},
+    "module_error_code": {"type": ["string", "null"], "minLength": 1},
+    "audit_status": {
+      "enum": [
+        "disabled",
+        "recorded",
+        "reservation_failed",
+        "pre_dispatch_outcome_failed",
+        "post_commit_failed",
+        "dropped_fail_open"
+      ]
+    },
+    "retryable": {"type": "boolean"},
+    "output": {"type": "object"},
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {"code": {"$ref": "#/$defs/id"}, "message": {"type": "string", "minLength": 1}}
+    },
+    "approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "approval_correlation_id"],
+      "properties": {
+        "status": {"enum": ["not_required", "pending", "approved", "rejected", "timeout", "expired"]},
+        "approval_correlation_id": {"type": ["string", "null"], "minLength": 1}
+      }
+    },
+    "recovery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action"],
+      "properties": {
+        "action": {"enum": ["fix_input", "request_access", "await_approval", "discover_alternative", "retry", "reconcile", "stop"]}
+      }
+    },
+    "commit_state": {"enum": ["not_applicable", "not_started", "committed", "rolled_back", "unknown"]}
+  },
+  "$defs": {"id": {"type": "string", "minLength": 1}},
+  "allOf": [
+    {
+      "if": {"properties": {"audit_status": {"const": "disabled"}}},
+      "then": {"properties": {"audit_id": {"type": "null"}}},
+      "else": {"properties": {"audit_id": {"$ref": "#/$defs/id"}}}
+    },
+    {
+      "oneOf": [
+        {"properties": {"execution_state": {"const": "not_executed"}, "executed": {"const": false}}},
+        {"properties": {"execution_state": {"const": "executed"}, "executed": {"const": true}}},
+        {"properties": {"execution_state": {"const": "unknown"}, "executed": {"const": null}}}
+      ]
+    },
+    {
+      "if": {"properties": {"execution_state": {"const": "not_executed"}}},
+      "then": {
+        "properties": {
+          "commit_state": {"enum": ["not_applicable", "not_started"]},
+          "module_outcome": {"const": "unknown"},
+          "module_error_code": {"const": null}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"execution_state": {"const": "unknown"}}},
+      "then": {
+        "properties": {
+          "recovery": {"properties": {"action": {"const": "reconcile"}}},
+          "retryable": {"const": false},
+          "status": {"enum": ["failed", "timed_out", "cancelled"]}
+        },
+        "required": ["recovery"]
+      }
+    },
+    {
+      "if": {"properties": {"module_outcome": {"const": "error"}}},
+      "then": {"properties": {"module_error_code": {"$ref": "#/$defs/id"}}},
+      "else": {"properties": {"module_error_code": {"const": null}}}
+    },
+    {
+      "if": {"properties": {"commit_state": {"const": "committed"}}},
+      "then": {"properties": {"module_outcome": {"const": "ok"}, "execution_state": {"const": "executed"}}}
+    },
+    {
+      "if": {"properties": {"commit_state": {"const": "not_started"}}},
+      "then": {"properties": {"execution_state": {"enum": ["not_executed", "unknown"]}, "module_outcome": {"const": "unknown"}}}
+    },
+    {
+      "if": {"properties": {"commit_state": {"const": "rolled_back"}}},
+      "then": {
+        "properties": {"execution_state": {"enum": ["executed", "unknown"]}, "status": {"enum": ["failed", "timed_out", "cancelled"]}}
+      }
+    },
+    {
+      "if": {"properties": {"commit_state": {"const": "unknown"}}},
+      "then": {"properties": {"execution_state": {"const": "unknown"}}}
+    },
+    {
+      "if": {"properties": {"status": {"const": "succeeded"}}},
+      "then": {
+        "required": ["output"],
+        "not": {"anyOf": [{"required": ["error"]}, {"required": ["recovery"]}]},
+        "properties": {
+          "execution_state": {"const": "executed"},
+          "module_outcome": {"const": "ok"},
+          "audit_status": {"enum": ["disabled", "recorded", "dropped_fail_open"]},
+          "commit_state": {"enum": ["committed", "not_applicable"]}
+        }
+      },
+      "else": {"required": ["error"], "not": {"required": ["output"]}}
+    },
+    {
+      "if": {"properties": {"status": {"enum": ["pending_approval", "denied"]}}},
+      "then": {"properties": {"execution_state": {"const": "not_executed"}}}
+    },
+    {
+      "if": {"properties": {"status": {"const": "pending_approval"}}},
+      "then": {
+        "required": ["approval", "recovery"],
+        "properties": {
+          "approval": {"properties": {"status": {"const": "pending"}, "approval_correlation_id": {"$ref": "#/$defs/id"}}},
+          "recovery": {"properties": {"action": {"const": "await_approval"}}},
+          "audit_status": {"enum": ["disabled", "recorded", "dropped_fail_open"]},
+          "error": {"properties": {"code": {"const": "APPROVAL_PENDING"}}}
+        }
+      },
+      "else": {"not": {"required": ["approval"], "properties": {"approval": {"properties": {"status": {"const": "pending"}}}}}}
+    },
+    {
+      "if": {"properties": {"recovery": {"properties": {"action": {"const": "await_approval"}}}}, "required": ["recovery"]},
+      "then": {"properties": {"status": {"const": "pending_approval"}}}
+    },
+    {
+      "if": {"properties": {"error": {"properties": {"code": {"enum": ["APPROVAL_PENDING"]}}}}, "required": ["error"]},
+      "then": {"properties": {"status": {"const": "pending_approval"}}}
+    },
+    {
+      "if": {"properties": {"status": {"const": "pending_approval"}}},
+      "then": {"properties": {"error": {"properties": {"code": {"enum": ["APPROVAL_PENDING"]}}}}, "required": ["error"]}
+    },
+    {
+      "if": {"properties": {"error": {"properties": {"code": {"enum": ["EXECUTION_CANCELLED"]}}}}, "required": ["error"]},
+      "then": {"properties": {"status": {"const": "cancelled"}}}
+    },
+    {
+      "if": {"properties": {"status": {"const": "cancelled"}}},
+      "then": {"properties": {"error": {"properties": {"code": {"enum": ["EXECUTION_CANCELLED"]}}}}, "required": ["error"]}
+    },
+    {
+      "if": {
+        "properties": {"error": {"properties": {"code": {"enum": ["MODULE_TIMEOUT", "APPROVAL_TIMEOUT"]}}}},
+        "required": ["error"]
+      },
+      "then": {"properties": {"status": {"const": "timed_out"}}}
+    },
+    {
+      "if": {"properties": {"status": {"const": "timed_out"}}},
+      "then": {
+        "properties": {"error": {"properties": {"code": {"enum": ["MODULE_TIMEOUT", "APPROVAL_TIMEOUT"]}}}},
+        "required": ["error"]
+      }
+    },
+    {
+      "if": {
+        "properties": {"error": {"properties": {"code": {"enum": ["ACL_DENIED", "POLICY_DENIED", "APPROVAL_DENIED"]}}}},
+        "required": ["error"]
+      },
+      "then": {"properties": {"status": {"const": "denied"}}}
+    },
+    {
+      "if": {"properties": {"error": {"properties": {"code": {"const": "CALL_BUDGET_EXCEEDED"}}}}, "required": ["error"]},
+      "then": {"properties": {"status": {"const": "failed"}, "retryable": {"const": false}}}
+    },
+    {
+      "if": {"properties": {"audit_status": {"const": "reservation_failed"}}},
+      "then": {"properties": {"error": {"properties": {"code": {"const": "AUDIT_RESERVATION_FAILED"}}}}, "required": ["error"]}
+    },
+    {
+      "if": {"properties": {"error": {"properties": {"code": {"const": "AUDIT_RESERVATION_FAILED"}}}}, "required": ["error"]},
+      "then": {
+        "properties": {
+          "audit_status": {"const": "reservation_failed"},
+          "execution_state": {"enum": ["not_executed"]},
+          "status": {"const": "failed"},
+          "retryable": {"const": false}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"audit_status": {"const": "post_commit_failed"}}},
+      "then": {"properties": {"error": {"properties": {"code": {"const": "AUDIT_POST_COMMIT_FAILED"}}}}, "required": ["error"]}
+    },
+    {
+      "if": {"properties": {"error": {"properties": {"code": {"const": "AUDIT_POST_COMMIT_FAILED"}}}}, "required": ["error"]},
+      "then": {
+        "properties": {
+          "audit_status": {"const": "post_commit_failed"},
+          "execution_state": {"enum": ["unknown", "executed"]},
+          "status": {"const": "failed"},
+          "retryable": {"const": false}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"audit_status": {"const": "pre_dispatch_outcome_failed"}}},
+      "then": {
+        "properties": {
+          "execution_state": {"const": "not_executed"},
+          "status": {"enum": ["denied", "cancelled", "failed", "timed_out"]},
+          "retryable": {"const": false}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"error": {"properties": {"code": {"const": "AUDIT_PRE_DISPATCH_FAILED"}}}}, "required": ["error"]},
+      "then": {
+        "properties": {
+          "status": {"const": "failed"},
+          "audit_status": {"enum": ["recorded", "pre_dispatch_outcome_failed"]},
+          "execution_state": {"const": "not_executed"},
+          "recovery": {"properties": {"action": {"const": "reconcile"}}},
+          "retryable": {"const": false}
+        },
+        "required": ["recovery"],
+        "not": {"required": ["approval"]}
+      }
+    },
+    {
+      "if": {"properties": {"error": {"properties": {"code": {"const": "TRANSACTION_COMMIT_FAILED"}}}}, "required": ["error"]},
+      "then": {
+        "properties": {
+          "execution_state": {"const": "executed"},
+          "commit_state": {"const": "rolled_back"},
+          "module_outcome": {"const": "ok"},
+          "status": {"const": "failed"},
+          "retryable": {"const": false}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"error": {"properties": {"code": {"const": "TRANSACTION_COMMIT_UNKNOWN"}}}}, "required": ["error"]},
+      "then": {
+        "properties": {
+          "execution_state": {"const": "unknown"},
+          "commit_state": {"const": "unknown"},
+          "module_outcome": {"const": "ok"},
+          "status": {"const": "failed"},
+          "retryable": {"const": false}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"error": {"properties": {"code": {"const": "TRANSACTION_ROLLBACK_FAILED"}}}}, "required": ["error"]},
+      "then": {
+        "properties": {
+          "execution_state": {"const": "unknown"},
+          "commit_state": {"const": "unknown"},
+          "module_outcome": {"enum": ["ok", "error", "cancelled", "unknown"]},
+          "status": {"const": "failed"},
+          "retryable": {"const": false}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"error": {"properties": {"code": {"const": "TRANSACTION_BEGIN_FAILED"}}}}, "required": ["error"]},
+      "then": {
+        "properties": {
+          "execution_state": {"const": "unknown"},
+          "commit_state": {"enum": ["not_started", "unknown"]},
+          "module_outcome": {"const": "unknown"},
+          "status": {"const": "failed"},
+          "retryable": {"const": false}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"error": {"properties": {"code": {"const": "RESOURCE_ACQUISITION_FAILED"}}}}, "required": ["error"]},
+      "then": {
+        "properties": {
+          "execution_state": {"const": "unknown"},
+          "commit_state": {"enum": ["not_applicable", "not_started"]},
+          "module_outcome": {"const": "unknown"},
+          "status": {"const": "failed"},
+          "retryable": {"const": false}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"error": {"properties": {"code": {"const": "CIRCUIT_BREAKER_OPEN"}}}}, "required": ["error"]},
+      "then": {"properties": {"status": {"const": "failed"}, "execution_state": {"const": "not_executed"}}}
+    },
+    {
+      "if": {"properties": {"retryable": {"const": true}}},
+      "then": {
+        "properties": {
+          "execution_state": {"const": "not_executed"},
+          "status": {"enum": ["failed", "timed_out"]},
+          "audit_status": {"enum": ["recorded", "disabled"]},
+          "error": {"properties": {"code": {"enum": ["CIRCUIT_BREAKER_OPEN", "POLICY_EVALUATION_ERROR", "GENERAL_INTERNAL_ERROR", "APPROVAL_TIMEOUT", "MODULE_TIMEOUT"]}}}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"recovery": {"properties": {"action": {"const": "retry"}}}}, "required": ["recovery"]},
+      "then": {"properties": {"retryable": {"const": true}}}
+    }
+  ]
+}
