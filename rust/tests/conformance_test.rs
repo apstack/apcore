@@ -1449,11 +1449,11 @@ fn conformance_annotations_extra_round_trip() {
 async fn conformance_approval_gate() {
     use apcore::approval::{
         ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult,
-        ApprovalVerification, GovernedApprovalHandler,
+        ApprovalVerification, ApprovalHandler,
     };
     use apcore::module::{Module, ModuleAnnotations};
     use apcore::registry::{ModuleDescriptor, Registry};
-    use apcore::{AllowAllAuthorizer, Executor, GovernedConfig, NoopAuditSink};
+    use apcore::{AllowAllAuthorizer, Executor, GovernedConfig, InMemoryAuditSink};
     use async_trait::async_trait;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1470,7 +1470,7 @@ async fn conformance_approval_gate() {
     }
 
     #[async_trait]
-    impl GovernedApprovalHandler for ScriptedHandler {
+    impl ApprovalHandler for ScriptedHandler {
         async fn request_approval(
             &self,
             _request: &ApprovalRequest,
@@ -1625,7 +1625,7 @@ async fn conformance_approval_gate() {
         let resume = tc.get("resume");
         let mut config = GovernedConfig::default();
         config.authorizer = Some(Arc::new(AllowAllAuthorizer));
-        config.audit_sink = Some(Arc::new(NoopAuditSink));
+        config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
         if let Some(policy) = tc.get("execution_policy") {
             config.policy = Some(Arc::new(
                 apcore::ExecutionPolicy::from_value(policy.clone()).unwrap(),

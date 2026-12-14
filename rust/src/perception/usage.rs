@@ -3,14 +3,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::clock::{Clock, SystemClock};
-use crate::context::Context;
-use crate::errors::ModuleError;
-use crate::middleware::Middleware;
+use crate::resources::OutcomeObserver;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModuleUsageStats {
@@ -170,99 +167,35 @@ impl UsageCollector {
     }
 }
 
-const MAX_INFLIGHT_STARTS: usize = 10_000;
-
 #[derive(Debug)]
-pub struct UsageMiddleware {
+pub struct UsageObserver {
     collector: Arc<UsageCollector>,
-    clock: Arc<dyn Clock>,
-    starts: Mutex<HashMap<String, VecDeque<i64>>>,
 }
 
-impl UsageMiddleware {
+impl UsageObserver {
     #[must_use]
-    pub fn new(collector: Arc<UsageCollector>, clock: Option<Arc<dyn Clock>>) -> Self {
-        Self {
-            collector,
-            clock: clock.unwrap_or_else(|| Arc::new(SystemClock::new())),
-            starts: Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn pop_duration(&self, ctx: &Context<Value>) -> f64 {
-        if let Some(duration) = ctx.execution_duration_ms() {
-            return duration;
-        }
-        let now = self.clock.monotonic_ms();
-        let mut guard = self
-            .starts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let start = if let Some(queue) = guard.get_mut(&ctx.trace_id) {
-            let val = queue.pop_front();
-            if queue.is_empty() {
-                guard.remove(&ctx.trace_id);
-            }
-            val.unwrap_or(now)
-        } else {
-            now
-        };
-        #[allow(clippy::cast_precision_loss)]
-        let dur = (now - start).max(0) as f64;
-        dur
+    pub fn new(collector: Arc<UsageCollector>) -> Self {
+        Self { collector }
     }
 }
 
-#[async_trait]
-impl Middleware for UsageMiddleware {
-    fn name(&self) -> &'static str {
-        "perception.usage"
-    }
-
-    async fn before(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        let mut guard = self
-            .starts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.len() >= MAX_INFLIGHT_STARTS && !guard.contains_key(&ctx.trace_id) {
-            if let Some(evict_key) = guard.keys().next().cloned() {
-                guard.remove(&evict_key);
-            }
-        }
-        let queue = guard.entry(ctx.trace_id.clone()).or_default();
-        if queue.len() >= 64 {
-            queue.pop_front();
-        }
-        queue.push_back(self.clock.monotonic_ms());
-        Ok(None)
-    }
-
-    async fn after(
-        &self,
-        module_id: &str,
-        _inputs: Value,
-        _output: Value,
-        ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        let dur = self.pop_duration(ctx);
-        self.collector.record_call(module_id, false, dur);
-        Ok(None)
-    }
-
-    async fn on_error(
-        &self,
-        module_id: &str,
-        _inputs: Value,
-        _error: &ModuleError,
-        ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        let dur = self.pop_duration(ctx);
-        self.collector.record_call(module_id, true, dur);
-        Ok(None)
+impl OutcomeObserver for UsageObserver {
+    fn observe(&self, redacted_outcome: &Value) {
+        let Some(module_id) = redacted_outcome.get("module_id").and_then(Value::as_str) else {
+            return;
+        };
+        let module_outcome = redacted_outcome
+            .get("module_outcome")
+            .and_then(Value::as_str);
+        let is_error = module_outcome == Some("error")
+            || redacted_outcome
+                .get("error_code")
+                .and_then(Value::as_str)
+                .is_some();
+        let duration_ms = redacted_outcome
+            .get("duration_ms")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        self.collector.record_call(module_id, is_error, duration_ms);
     }
 }

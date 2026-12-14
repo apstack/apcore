@@ -13,19 +13,28 @@
 #![allow(unused_imports, dead_code)]
 
 #[test]
-fn test_middleware_manager_at_crate_root() {
-    // A-003: PROTOCOL_SPEC §12.2 — MiddlewareManager is a required core component.
-    use apcore::{Middleware, MiddlewareManager};
-    let _: fn() -> MiddlewareManager = MiddlewareManager::new;
+fn test_outcome_observer_contracts_at_crate_root() {
+    // 0.35 §3.2: typed extension contracts replace onion Middleware / MiddlewareManager.
+    use apcore::{
+        AdmissionGuard, ApprovalHandler, InMemoryApprovalHandler, Normalizer, OutcomeObserver,
+        ResourceFactory, UnitOfWorkFactory,
+    };
+    let _: Option<InMemoryApprovalHandler> = None;
+    let _: Option<std::sync::Arc<dyn OutcomeObserver>> = None;
+    let _: Option<std::sync::Arc<dyn ApprovalHandler>> = None;
+    let _: Option<std::sync::Arc<dyn AdmissionGuard>> = None;
+    let _: Option<std::sync::Arc<dyn Normalizer>> = None;
+    let _: Option<std::sync::Arc<dyn ResourceFactory>> = None;
+    let _: Option<std::sync::Arc<dyn UnitOfWorkFactory>> = None;
 }
 
 #[test]
-fn test_middleware_concrete_classes_at_crate_root() {
-    // Parity with apcore-python / apcore-typescript built-in middleware exports.
-    use apcore::perception::{ErrorHistoryPerceptionMiddleware, UsageMiddleware};
-    // Compile-time only — referencing the type ensures it resolves at the crate root.
-    let _: Option<UsageMiddleware> = None;
-    let _: Option<ErrorHistoryPerceptionMiddleware> = None;
+fn test_perception_observers_in_perception_module() {
+    // 0.35 §3.2: pure-memory perception observers replace perception middlewares.
+    use apcore::perception::{ErrorHistoryObserver, ThresholdAlertObserver, UsageObserver};
+    let _: Option<UsageObserver> = None;
+    let _: Option<ErrorHistoryObserver> = None;
+    let _: Option<ThresholdAlertObserver> = None;
 }
 
 #[test]
@@ -37,13 +46,14 @@ fn test_error_formatter_registry_at_crate_root() {
 }
 
 #[test]
-fn test_build_minimal_strategy_at_crate_root() {
-    // A-005: parity with apcore-typescript's `buildMinimalStrategy` export.
-    use apcore::{
-        build_internal_strategy, build_minimal_strategy, build_performance_strategy,
-        build_standard_strategy, build_testing_strategy,
-    };
-    let _strategy = build_minimal_strategy();
+fn test_pipeline_trace_types_at_crate_root() {
+    // 0.35 §3.2: trace/strategy-info types remain exported while ExecutionStrategy,
+    // PipelineEngine, PipelineContext, Step, build_*_strategy, and Builtin* are retired
+    // from crate root (verified by tests/ap09_retired_api.rs).
+    use apcore::{PipelineTrace, StepTrace, StrategyInfo};
+    let _: Option<PipelineTrace> = None;
+    let _: Option<StepTrace> = None;
+    let _: Option<StrategyInfo> = None;
 }
 
 #[test]
@@ -77,43 +87,6 @@ fn test_registry_events_constants_at_crate_root() {
     // and TypeScript `REGISTRY_EVENTS.REGISTER`): apcore::REGISTRY_EVENTS::REGISTER
     let _ = REGISTRY_EVENTS;
     assert_eq!(RegistryEvents::REGISTER, registry_events::REGISTER);
-}
-
-#[test]
-fn test_pipeline_engine_at_crate_root() {
-    // D1-004: parity with apcore-typescript's `PipelineEngine` export.
-    use apcore::{
-        ExecutionStrategy, PipelineContext, PipelineEngine, PipelineTrace, Step, StepResult,
-        StepTrace, StrategyInfo,
-    };
-    // Compile-time — confirms the type resolves at the crate root.
-    let _: Option<PipelineTrace> = None;
-    let _: Option<StepTrace> = None;
-    let _: Option<StrategyInfo> = None;
-}
-
-#[test]
-fn test_builtin_pipeline_steps_at_crate_root() {
-    // D1-005: parity with apcore-typescript's 11 Builtin* step exports.
-    use apcore::{
-        BuiltinACLCheck, BuiltinApprovalGate, BuiltinCallChainGuard, BuiltinContextCreation,
-        BuiltinExecute, BuiltinInputValidation, BuiltinMiddlewareAfter, BuiltinMiddlewareBefore,
-        BuiltinModuleLookup, BuiltinOutputValidation, BuiltinReturnResult,
-    };
-    // Compile-time references — if any aren't at the crate root, this test fails to compile.
-    let _ = BuiltinContextCreation;
-    let _ = BuiltinCallChainGuard;
-    // BuiltinModuleLookup carries a per-instance toggle store (issue #71), so it
-    // is constructed via Default rather than referenced as a unit value.
-    let _ = BuiltinModuleLookup::default();
-    let _ = BuiltinACLCheck;
-    let _ = BuiltinApprovalGate;
-    let _ = BuiltinInputValidation;
-    let _ = BuiltinMiddlewareBefore;
-    let _ = BuiltinExecute;
-    let _ = BuiltinOutputValidation;
-    let _ = BuiltinMiddlewareAfter;
-    let _ = BuiltinReturnResult;
 }
 
 #[test]

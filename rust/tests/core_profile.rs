@@ -6,7 +6,7 @@ use std::sync::Arc;
 use apcore::{
     APCore, AllowAllAuthorizer, AuthorizationDecision, CallbackAuthorizer, ChunkStream, Context,
     DecisionVerdict, ExecutionPolicy, Executor, GovernedClientOptions, GovernedConfig, Module,
-    ModuleAnnotations, ModuleError, NoopAuditSink, Registry, StreamEndReason, StreamingModule,
+    ModuleAnnotations, ModuleError, InMemoryAuditSink, Registry, StreamEndReason, StreamingModule,
 };
 use async_trait::async_trait;
 use futures_util::{stream, StreamExt};
@@ -153,7 +153,7 @@ fn governance_client(input: &Value) -> APCore {
     } else {
         Some(Arc::new(AllowAllAuthorizer))
     };
-    governed_config.audit_sink = Some(Arc::new(NoopAuditSink));
+    governed_config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
     governed_config.policy = policy.map(Arc::new);
     if input["client"] == "injected_executor" {
         return APCore::with_executor(Executor::in_memory_governed(

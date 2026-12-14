@@ -56,7 +56,7 @@ impl HookScope {
         hook: impl FnOnce() -> Result<T, ModuleError> + Send + 'static,
     ) -> Result<T, ModuleError> {
         let scope = self.clone();
-        crate::runtime::spawn_blocking(move || {
+        crate::internal_runtime::spawn_blocking(move || {
             let hook = || REGISTRY_CALLBACK.sync_scope(scope.registry, hook);
             match scope.operation {
                 Some(id) => LIFECYCLE_CALLBACK.sync_scope(id, hook),

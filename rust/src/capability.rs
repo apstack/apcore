@@ -424,12 +424,28 @@ impl Executor {
             Some(&live_ann),
             desc.annotations.as_ref(),
         );
-        let vis = crate::authorizer::safe_check_visibility(
-            governed.authorizer.as_deref(),
-            module_id,
-            &vis_desc,
-            &context.child(module_id),
-        );
+        let vis = if governed.authorizer.is_none() && governed.local_zero_config {
+            crate::authorizer::VisibilityDecision {
+                visible: true,
+                access_hint: if vis_desc
+                    .annotations
+                    .as_ref()
+                    .is_some_and(|a| a.requires_approval)
+                {
+                    crate::authorizer::VisibilityHint::RequiresApproval
+                } else {
+                    crate::authorizer::VisibilityHint::Allowed
+                },
+                reason: None,
+            }
+        } else {
+            crate::authorizer::safe_check_visibility(
+                governed.authorizer.as_deref(),
+                module_id,
+                &vis_desc,
+                &context.child(module_id),
+            )
+        };
         if !vis.visible || vis.access_hint == crate::authorizer::VisibilityHint::Denied {
             return None;
         }
@@ -457,12 +473,28 @@ impl Executor {
             Some(&live_ann),
             vis_desc.annotations.as_ref(),
         );
-        let vis = crate::authorizer::safe_check_visibility(
-            governed.authorizer.as_deref(),
-            module_id,
-            &vis_desc,
-            &parent.child(module_id),
-        );
+        let vis = if governed.authorizer.is_none() && governed.local_zero_config {
+            crate::authorizer::VisibilityDecision {
+                visible: true,
+                access_hint: if vis_desc
+                    .annotations
+                    .as_ref()
+                    .is_some_and(|a| a.requires_approval)
+                {
+                    crate::authorizer::VisibilityHint::RequiresApproval
+                } else {
+                    crate::authorizer::VisibilityHint::Allowed
+                },
+                reason: None,
+            }
+        } else {
+            crate::authorizer::safe_check_visibility(
+                governed.authorizer.as_deref(),
+                module_id,
+                &vis_desc,
+                &parent.child(module_id),
+            )
+        };
         if !vis.visible {
             return None;
         }
@@ -506,12 +538,28 @@ impl Executor {
         );
         let mut vis_desc = desc.clone();
         vis_desc.annotations.clone_from(&merged_ann);
-        let vis = crate::authorizer::safe_check_visibility(
-            governed.authorizer.as_deref(),
-            module_id,
-            &vis_desc,
-            &context.child(module_id),
-        );
+        let vis = if governed.authorizer.is_none() && governed.local_zero_config {
+            crate::authorizer::VisibilityDecision {
+                visible: true,
+                access_hint: if vis_desc
+                    .annotations
+                    .as_ref()
+                    .is_some_and(|a| a.requires_approval)
+                {
+                    crate::authorizer::VisibilityHint::RequiresApproval
+                } else {
+                    crate::authorizer::VisibilityHint::Allowed
+                },
+                reason: None,
+            }
+        } else {
+            crate::authorizer::safe_check_visibility(
+                governed.authorizer.as_deref(),
+                module_id,
+                &vis_desc,
+                &context.child(module_id),
+            )
+        };
         if !vis.visible {
             return None;
         }

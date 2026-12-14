@@ -547,7 +547,9 @@ impl ModuleReferences {
                 return;
             }
             let references = Arc::clone(self);
-            let _ = crate::runtime::spawn_blocking(move || references.finish_removal(true)).await;
+            let _ =
+                crate::internal_runtime::spawn_blocking(move || references.finish_removal(true))
+                    .await;
             // An already-running cleanup hook must settle under its owner.
             if self.state.lock().completed {
                 return;
@@ -592,20 +594,6 @@ impl PendingRemoval {
         if let Some(core) = self.core.upgrade() {
             references.complete_removal(&core, &self.name);
         }
-    }
-}
-
-pub(crate) struct ModuleExecutionLease {
-    references: Arc<ModuleReferences>,
-    execution: Option<u64>,
-    pub declared_annotations: Option<ModuleAnnotations>,
-    pub version: Option<String>,
-    pub enabled: bool,
-}
-
-impl Drop for ModuleExecutionLease {
-    fn drop(&mut self) {
-        self.references.release(self.execution);
     }
 }
 
@@ -931,7 +919,6 @@ pub struct Registry {
     /// D-89: `(module_id, version)` pairs whose deprecation warning has already
     /// been emitted by THIS registry instance.
     deprecation_warned: ParkingLotMutex<HashSet<(String, String, String)>>,
-    version_hint_warned: ParkingLotMutex<HashSet<String>>,
     /// Optional validator for module validation.
     ///
     /// Stored as `Arc` (not `Box`) so the validator can be cloned out of the
@@ -1147,7 +1134,6 @@ impl Registry {
             callbacks: Arc::new(RwLock::new(HashMap::new())),
             callback_counter: AtomicU64::new(1),
             deprecation_warned: ParkingLotMutex::new(HashSet::new()),
-            version_hint_warned: ParkingLotMutex::new(HashSet::new()),
             validator: RwLock::new(None),
             in_flight: LoadingRegistrations::default(),
             load_failed_callbacks: RwLock::new(Vec::new()),
@@ -2568,52 +2554,6 @@ impl Registry {
             .or_default()
             .push_back(references);
         Ok(module)
-    }
-
-    pub(crate) fn acquire_execution(
-        &self,
-        name: &str,
-        version_hint: Option<&str>,
-        cancel_token: Option<&CancelToken>,
-    ) -> Result<(Arc<dyn Module>, Arc<ModuleExecutionLease>), ModuleError> {
-        static NEXT_EXECUTION: AtomicU64 = AtomicU64::new(1);
-        let (module, lease, deprecated) = {
-            let mut core = self.core.write();
-            let (module, references) = Self::acquire_with_count(&mut core, name)?;
-            let execution = cancel_token.map(|token| {
-                let id = NEXT_EXECUTION.fetch_add(1, Ordering::Relaxed);
-                references
-                    .state
-                    .lock()
-                    .execution_tokens
-                    .insert(id, token.clone());
-                id
-            });
-            let descriptor = core.descriptors.get(name);
-            let lease = Arc::new(ModuleExecutionLease {
-                references,
-                execution,
-                declared_annotations: descriptor.and_then(|entry| entry.annotations.clone()),
-                version: descriptor.map(|entry| entry.version.clone()),
-                enabled: descriptor.is_none_or(|entry| entry.enabled),
-            });
-            let deprecated = descriptor
-                .filter(|entry| entry.metadata.contains_key(Self::DEPRECATION_METADATA_KEY))
-                .cloned();
-            (module, lease, deprecated)
-        };
-        if let Some(descriptor) = deprecated {
-            self.warn_if_deprecated(name, &descriptor);
-        }
-        let warn =
-            version_hint.is_some() && self.version_hint_warned.lock().insert(name.to_owned());
-        if warn {
-            tracing::warn!(
-                module_id = name,
-                "version_hint is deprecated in Rust and is ignored; the registry uses the current module version"
-            );
-        }
-        Ok((module, lease))
     }
 
     fn acquire_with_count(

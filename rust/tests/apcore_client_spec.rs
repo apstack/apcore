@@ -37,8 +37,6 @@ use serde_json::{json, Value};
 
 use apcore::context::Context;
 use apcore::errors::{ErrorCode, ModuleError};
-use apcore::middleware::adapters::{AfterMiddleware, BeforeMiddleware};
-use apcore::middleware::base::Middleware;
 use apcore::module::Module;
 use apcore::APCore;
 
@@ -126,49 +124,6 @@ fn client_with_module() -> APCore {
         .register("math.add", Box::new(AddModule))
         .expect("register math.add");
     client
-}
-
-/// No-op class-based middleware with a configurable priority.
-#[derive(Debug)]
-struct NoopMiddleware {
-    name: String,
-    priority: u16,
-}
-
-#[async_trait]
-impl Middleware for NoopMiddleware {
-    fn name(&self) -> &str {
-        &self.name
-    }
-    fn priority(&self) -> u16 {
-        self.priority
-    }
-    async fn before(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
-    }
-    async fn after(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _output: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
-    }
-    async fn on_error(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _error: &ModuleError,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
-    }
 }
 
 // ===========================================================================
@@ -922,105 +877,17 @@ async fn describe_property_idempotent() {
 }
 
 // ===========================================================================
-// Contract: APCore.use / APCore.use_middleware
+// Contract: APCore.add_outcome_observer / remove_outcome_observer (0.35 §3.2)
 // ===========================================================================
 
-// clause: apcore_client.use.error.priority_exceeds_1000
-#[tokio::test]
-async fn use_error_priority_exceeds_1000() {
-    // Rust use_middleware() returns Err(ModuleError) for priority > 1000
-    // (not a panic / ValueError).
-    let client = governed_client::governed_client();
-    let err = client
-        .use_middleware(Box::new(NoopMiddleware {
-            name: "too-high".to_string(),
-            priority: 1001,
-        }))
-        .expect_err("priority > 1000 must error");
-    assert_eq!(err.code, ErrorCode::GeneralInvalidInput);
-}
-
-// clause: apcore_client.use.returns.self
-#[tokio::test]
-async fn use_returns_self() {
-    // use_middleware() returns &Self so calls chain.
-    let client = governed_client::governed_client();
-    let chained = client
-        .use_middleware(Box::new(NoopMiddleware {
-            name: "a".to_string(),
-            priority: 0,
-        }))
-        .expect("add a")
-        .use_middleware(Box::new(NoopMiddleware {
-            name: "b".to_string(),
-            priority: 0,
-        }));
-    assert!(chained.is_ok(), "chained use_middleware returns Ok(&Self)");
-}
-
-// clause: apcore_client.use.property.idempotent_false
-#[tokio::test]
-async fn use_property_idempotent_false() {
-    // Adding two middlewares (Rust matches by name on removal) then removing
-    // by name strips them; a never-added name returns false.
-    let client = governed_client::governed_client();
-    client
-        .use_middleware(Box::new(NoopMiddleware {
-            name: "dup-mw".to_string(),
-            priority: 0,
-        }))
-        .expect("add dup-mw");
-    assert!(
-        client.remove("dup-mw"),
-        "first removal finds the middleware"
-    );
-}
-
-// ===========================================================================
-// Contract: APCore.use_before
-// ===========================================================================
-
-// A BeforeMiddleware that appends a marker to a shared ordered log.
 #[derive(Debug)]
-struct OrderBefore {
+struct OrderObserver {
     log: Arc<parking_lot::Mutex<Vec<String>>>,
 }
 
-#[async_trait]
-impl BeforeMiddleware for OrderBefore {
-    fn name(&self) -> &'static str {
-        "order-before"
-    }
-    async fn before(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        self.log.lock().push("before".to_string());
-        Ok(None)
-    }
-}
-
-#[derive(Debug)]
-struct OrderAfter {
-    log: Arc<parking_lot::Mutex<Vec<String>>>,
-}
-
-#[async_trait]
-impl AfterMiddleware for OrderAfter {
-    fn name(&self) -> &'static str {
-        "order-after"
-    }
-    async fn after(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _output: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
+impl apcore::OutcomeObserver for OrderObserver {
+    fn observe(&self, _redacted_outcome: &Value) {
         self.log.lock().push("after".to_string());
-        Ok(None)
     }
 }
 
@@ -1046,55 +913,8 @@ impl Module for OrderedModule {
     }
 }
 
-// clause: apcore_client.use_before.returns.self
 #[tokio::test]
-async fn use_before_returns_self() {
-    let client = governed_client::governed_client();
-    let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let ret = client.use_before(Box::new(OrderBefore { log }));
-    assert!(ret.is_ok(), "use_before returns Ok(&Self) for chaining");
-}
-
-#[tokio::test]
-async fn governed_entry_does_not_run_before_middleware() {
-    let client = governed_client::governed_client();
-    let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    client
-        .register(
-            "ord.mod",
-            Box::new(OrderedModule {
-                log: Arc::clone(&log),
-            }),
-        )
-        .expect("register ord.mod");
-    client
-        .use_before(Box::new(OrderBefore {
-            log: Arc::clone(&log),
-        }))
-        .expect("register before");
-    client
-        .call("ord.mod", json!({}), None, None)
-        .await
-        .expect("call");
-    assert_eq!(*log.lock(), ["execute"]);
-}
-
-// ===========================================================================
-// Contract: APCore.use_after
-// ===========================================================================
-
-// clause: apcore_client.use_after.returns.self
-#[tokio::test]
-async fn use_after_returns_self() {
-    let client = governed_client::governed_client();
-    let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let ret = client.use_after(Box::new(OrderAfter { log }));
-    assert!(ret.is_ok(), "use_after returns Ok(&Self) for chaining");
-}
-
-// clause: apcore_client.use_after.side_effect.1.after_execute
-#[tokio::test]
-async fn use_after_side_effect_1_after_execute() {
+async fn outcome_observer_runs_after_execute() {
     let client = governed_client::governed_client();
     let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
     client
@@ -1105,11 +925,9 @@ async fn use_after_side_effect_1_after_execute() {
             }),
         )
         .expect("register ord.after");
-    client
-        .use_after(Box::new(OrderAfter {
-            log: Arc::clone(&log),
-        }))
-        .expect("register after");
+    client.add_outcome_observer(Arc::new(OrderObserver {
+        log: Arc::clone(&log),
+    }));
     client
         .call("ord.after", json!({}), None, None)
         .await
@@ -1120,9 +938,8 @@ async fn use_after_side_effect_1_after_execute() {
     );
 }
 
-// clause: apcore_client.use_after.property.idempotent_false
 #[tokio::test]
-async fn use_after_property_idempotent_false() {
+async fn outcome_observer_multiple_registrations_each_fire() {
     let client = governed_client::governed_client();
     let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
     client
@@ -1133,76 +950,32 @@ async fn use_after_property_idempotent_false() {
             }),
         )
         .expect("register ord.afterdup");
-    client
-        .use_after(Box::new(OrderAfter {
-            log: Arc::clone(&log),
-        }))
-        .expect("register after 1");
-    client
-        .use_after(Box::new(OrderAfter {
-            log: Arc::clone(&log),
-        }))
-        .expect("register after 2");
+    client.add_outcome_observer(Arc::new(OrderObserver {
+        log: Arc::clone(&log),
+    }));
+    client.add_outcome_observer(Arc::new(OrderObserver {
+        log: Arc::clone(&log),
+    }));
     client
         .call("ord.afterdup", json!({}), None, None)
         .await
         .expect("call");
     let afters = log.lock().iter().filter(|e| *e == "after").count();
-    assert_eq!(afters, 2, "two after-middlewares fire twice");
+    assert_eq!(afters, 2, "two outcome observers fire twice");
 }
 
-// ===========================================================================
-// Contract: APCore.remove
-// ===========================================================================
-
-// clause: apcore_client.remove.returns.true_when_present
 #[tokio::test]
-async fn remove_returns_true_when_present() {
+async fn remove_outcome_observer_returns_true_when_present_and_false_when_absent() {
     let client = governed_client::governed_client();
-    let mw = NoopMiddleware {
-        name: "removable".to_string(),
-        priority: 0,
-    };
-    client
-        .use_middleware(Box::new(NoopMiddleware {
-            name: "removable".to_string(),
-            priority: 0,
-        }))
-        .expect("add removable");
-    assert!(client.remove_middleware(&mw), "remove finds it by name");
-}
-
-// clause: apcore_client.remove.returns.false_when_absent
-#[tokio::test]
-async fn remove_returns_false_when_absent() {
-    let client = governed_client::governed_client();
-    let mw = NoopMiddleware {
-        name: "never-added".to_string(),
-        priority: 0,
-    };
+    let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let id = client.add_outcome_observer(Arc::new(OrderObserver { log }));
+    assert!(client.remove_outcome_observer(id), "first removal succeeds");
     assert!(
-        !client.remove_middleware(&mw),
-        "remove of absent returns false"
-    );
-}
-
-// clause: apcore_client.remove.property.idempotent_true
-#[tokio::test]
-async fn remove_property_idempotent_true() {
-    let client = governed_client::governed_client();
-    let mw = NoopMiddleware {
-        name: "idem".to_string(),
-        priority: 0,
-    };
-    client
-        .use_middleware(Box::new(NoopMiddleware {
-            name: "idem".to_string(),
-            priority: 0,
-        }))
-        .expect("add idem");
-    assert!(client.remove_middleware(&mw), "first removal succeeds");
-    assert!(
-        !client.remove_middleware(&mw),
+        !client.remove_outcome_observer(id),
         "second removal returns false safely"
+    );
+    assert!(
+        !client.remove_outcome_observer(999_999),
+        "remove of absent id returns false"
     );
 }

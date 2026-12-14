@@ -33,12 +33,12 @@
 
 use apcore::approval::{
     ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult, ApprovalVerification,
-    GovernedApprovalHandler,
+    ApprovalHandler,
 };
 use apcore::errors::{ErrorCode, ModuleError};
 use apcore::module::ModuleAnnotations;
 use apcore::{
-    AllowAllAuthorizer, Context, Executor, GovernedConfig, Identity, Module, NoopAuditSink,
+    AllowAllAuthorizer, Context, Executor, GovernedConfig, Identity, InMemoryAuditSink, Module,
     Registry,
 };
 use async_trait::async_trait;
@@ -202,7 +202,7 @@ async fn run_scenarios(executor: &Executor, scenarios: &[Scenario]) -> u32 {
 struct DemoReviewer;
 
 #[async_trait]
-impl GovernedApprovalHandler for DemoReviewer {
+impl ApprovalHandler for DemoReviewer {
     async fn request_approval(
         &self,
         request: &ApprovalRequest,
@@ -243,7 +243,7 @@ impl GovernedApprovalHandler for DemoReviewer {
 async fn main() -> ExitCode {
     let mut governance = GovernedConfig::default();
     governance.authorizer = Some(Arc::new(AllowAllAuthorizer));
-    governance.audit_sink = Some(Arc::new(NoopAuditSink));
+    governance.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
     governance.approval_handler = Some(Arc::new(DemoReviewer));
     let executor = Executor::in_memory_governed(build_registry(), governance);
 

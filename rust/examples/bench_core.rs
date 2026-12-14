@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use apcore::approval::InMemoryGovernedApprovalHandler;
-use apcore::audit::{AuditAck, AuditRecord, AuditSink, NoopAuditSink};
+use apcore::approval::InMemoryApprovalHandler;
+use apcore::audit::{AuditAck, AuditRecord, AuditSink, InMemoryAuditSink};
 use apcore::authorizer::AllowAllAuthorizer;
 use apcore::context::Context;
 use apcore::errors::ModuleError;
@@ -352,14 +352,14 @@ async fn main() {
 
     let mut governed_config = GovernedConfig::default();
     governed_config.authorizer = Some(Arc::new(AllowAllAuthorizer));
-    governed_config.audit_sink = Some(Arc::new(NoopAuditSink));
+    governed_config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
     let governed = Executor::in_memory_governed(Arc::clone(&registry), governed_config);
 
     let mut approval_config = GovernedConfig::default();
     approval_config.authorizer = Some(Arc::new(AllowAllAuthorizer));
-    approval_config.audit_sink = Some(Arc::new(NoopAuditSink));
+    approval_config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
     approval_config.approval_handler =
-        Some(Arc::new(InMemoryGovernedApprovalHandler::new("approved")));
+        Some(Arc::new(InMemoryApprovalHandler::new("approved")));
     let approval = Executor::in_memory_governed(Arc::clone(&registry), approval_config);
 
     let mut failure_config = GovernedConfig::default();

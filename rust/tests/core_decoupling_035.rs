@@ -10,7 +10,7 @@ use apcore::registry::ModuleDescriptor;
 use apcore::{
     detect_id_conflicts, official_layer_reserved_codes, APCore, AllowAllAuthorizer, ConflictType,
     Context, ErrorCode, ErrorCodeRegistry, GovernedClientOptions, GovernedConfig,
-    InMemoryAuditSink, InMemoryGovernedApprovalHandler, InMemoryRefResolver, Module,
+    InMemoryApprovalHandler, InMemoryAuditSink, InMemoryRefResolver, Module,
     ModuleAnnotations, ModuleError, ObservationEvent, ObserverRegistry, OFFICIAL_LAYER_IDS,
 };
 use async_trait::async_trait;
@@ -18,19 +18,46 @@ use serde_json::{json, Value};
 
 #[tokio::test]
 async fn default_clients_are_governed_without_implicit_authority() {
-    let clients = [
+    // 0.35 PG-01: local single-principal clients (new / default / in_memory / local)
+    // run with local_zero_config=true and audit_disabled=true (no implicit ACL or AuditSink).
+    let local_clients = [
         APCore::new(),
         APCore::default(),
         APCore::in_memory(),
-        APCore::from_options(apcore::APCoreOptions::default()),
+        APCore::local(),
     ];
-    for client in clients {
+    for client in local_clients {
         let governance = client
             .executor()
             .governed_config()
             .expect("governed default");
         assert!(governance.authorizer.is_none());
         assert!(governance.audit_sink.is_none());
+        assert!(governance.local_zero_config);
+        assert!(governance.audit_disabled);
+        client
+            .register("demo.echo", Box::new(EchoModule::new("default")))
+            .unwrap();
+        let out = client
+            .call("demo.echo", json!({}), None, None)
+            .await
+            .expect("local zero-config client allows local calls");
+        assert_eq!(out["tag"], "default");
+    }
+
+    // Explicit governed constructors fail closed without an explicit authorizer.
+    let governed_clients = [
+        APCore::from_options(apcore::APCoreOptions::default()),
+        APCore::in_memory_governed(GovernedClientOptions::default()),
+    ];
+    for client in governed_clients {
+        let governance = client
+            .executor()
+            .governed_config()
+            .expect("governed default");
+        assert!(governance.authorizer.is_none());
+        assert!(governance.audit_sink.is_none());
+        assert!(!governance.local_zero_config);
         client
             .register("demo.echo", Box::new(EchoModule::new("default")))
             .unwrap();
@@ -385,7 +412,7 @@ fn in_memory_ref_resolver_preserves_siblings_and_rejects_external_recursion() {
 #[tokio::test]
 async fn pure_memory_governed_client_observers_and_atomic_replace() {
     let audit = Arc::new(InMemoryAuditSink::new(true, None));
-    let approval = Arc::new(InMemoryGovernedApprovalHandler::new("approved"));
+    let approval = Arc::new(InMemoryApprovalHandler::new("approved"));
     let mut governed = GovernedConfig::default();
     governed.authorizer = Some(Arc::new(AllowAllAuthorizer));
     governed.audit_sink = Some(audit.clone());
@@ -394,7 +421,6 @@ async fn pure_memory_governed_client_observers_and_atomic_replace() {
     let client = APCore::in_memory_governed(GovernedClientOptions {
         registry: None,
         governed_config: governed,
-        middlewares: vec![],
     });
 
     let reg_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));

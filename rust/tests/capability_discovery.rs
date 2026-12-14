@@ -6,7 +6,7 @@ use apcore::authorizer::{VisibilityDecision, VisibilityHint};
 use apcore::{
     AccessHint, AllowAllAuthorizer, AuthorizationDecision, AuthorizationRequest, Authorizer,
     CapabilityQuery, CapabilitySearchProvider, Context, DenyAllAuthorizer, Executor,
-    GovernedConfig, Identity, Module, ModuleAnnotations, ModuleError, NoopAuditSink, Registry,
+    GovernedConfig, Identity, InMemoryAuditSink, Module, ModuleAnnotations, ModuleError, Registry,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -125,7 +125,7 @@ fn schema() -> Value {
 fn executor_with_authorizer(authorizer: impl Authorizer + 'static) -> Executor {
     let mut governance = GovernedConfig::default();
     governance.authorizer = Some(Arc::new(authorizer));
-    governance.audit_sink = Some(Arc::new(NoopAuditSink));
+    governance.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
     Executor::in_memory_governed(Registry::new(), governance)
 }
 

@@ -31,7 +31,7 @@ use crate::utils::{calculate_specificity, match_pattern};
 
 mod evaluator;
 
-pub(crate) use evaluator::{evaluate, evaluation_error, final_arguments_digest};
+pub(crate) use evaluator::final_arguments_digest;
 pub use evaluator::{PolicyEffect, PolicyEvaluationRequest, PolicyEvaluator, PolicyVerdict};
 
 /// The framework-owned Phase B approval token key (PROTOCOL_SPEC §7.4).

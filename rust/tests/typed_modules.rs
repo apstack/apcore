@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use apcore::{
     APCore, AllowAllAuthorizer, ApprovalBinding, ApprovalConsumeResult, ApprovalRequest,
     ApprovalResult, ApprovalVerification, AuthorizationDecision, AuthorizationPhase,
-    CallbackAuthorizer, Context, ErrorCode, Executor, GovernedApprovalHandler, GovernedConfig,
-    ModuleError, ModulePack, NoopAuditSink, Registry, TypedHandle,
+    ApprovalHandler, CallbackAuthorizer, Context, ErrorCode, Executor, GovernedConfig,
+    InMemoryAuditSink, ModuleError, ModulePack, Registry, TypedHandle,
 };
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -272,7 +272,7 @@ struct Gate {
 }
 
 #[async_trait]
-impl GovernedApprovalHandler for Gate {
+impl ApprovalHandler for Gate {
     async fn request_approval(
         &self,
         request: &ApprovalRequest,
@@ -302,7 +302,7 @@ impl GovernedApprovalHandler for Gate {
 
 fn client_with_gate(gate: Arc<Gate>, hosted: bool) -> APCore {
     let mut governance = GovernedConfig::default();
-    governance.audit_sink = Some(Arc::new(NoopAuditSink));
+    governance.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
     governance.authorizer = Some(if hosted {
         let gate = gate.clone();
         Arc::new(CallbackAuthorizer::new(move |request| {

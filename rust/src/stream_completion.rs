@@ -161,7 +161,7 @@ pub(crate) struct StreamAuditMetadata {
     pub execution_state: ExecutionState,
     pub executed: Option<bool>,
     pub audit_status: AuditStatus,
-    pub audit_id: String,
+    pub audit_id: Option<String>,
     pub attempt_id: String,
     pub trace_id: String,
     pub idempotency_key: Option<String>,
@@ -362,7 +362,7 @@ impl StreamRecorder {
         state.result.execution_state = Some(meta.execution_state);
         state.result.executed = meta.executed;
         state.result.audit_status = Some(meta.audit_status);
-        state.result.audit_id = Some(meta.audit_id);
+        state.result.audit_id = meta.audit_id;
         state.result.attempt_id = Some(meta.attempt_id);
         state.result.trace_id = Some(meta.trace_id);
         state.result.idempotency_key = meta.idempotency_key;

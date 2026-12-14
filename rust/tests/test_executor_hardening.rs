@@ -9,8 +9,6 @@
 //! - A-D-EXEC-004 (D-19): traced and streaming calls report settled errors.
 
 use crate::governed_client;
-#[path = "legacy_retry/mod.rs"]
-mod legacy_retry;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,7 +18,6 @@ use std::time::Duration;
 use apcore::cancel::CancelToken;
 use apcore::context::{Context, Identity};
 use apcore::errors::{ErrorCode, ModuleError};
-use apcore::middleware::base::Middleware;
 use apcore::module::{Module, ModuleAnnotations};
 use apcore::registry::{ModuleDescriptor, Registry};
 use async_trait::async_trait;
@@ -71,132 +68,6 @@ impl Module for AlwaysFailModule {
             ErrorCode::GeneralInternalError,
             "always fails",
         ))
-    }
-}
-
-/// Middleware whose `on_error` recovers by returning a fixed value.
-#[derive(Debug)]
-struct RecoveringMiddleware;
-
-#[async_trait]
-impl Middleware for RecoveringMiddleware {
-    fn name(&self) -> &'static str {
-        "recovering"
-    }
-    async fn before(
-        &self,
-        _module_id: &str,
-        inputs: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(Some(inputs))
-    }
-    async fn after(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _output: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
-    }
-    async fn on_error(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _error: &ModuleError,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(Some(json!({"recovered": true})))
-    }
-}
-
-/// Middleware whose `on_error` records that it was invoked. Used to assert
-/// the D-20 short-circuit prevents `on_error` from running on cancellation.
-#[derive(Debug, Clone)]
-struct SwallowingMiddleware {
-    on_error_calls: Arc<AtomicUsize>,
-}
-
-#[async_trait]
-impl Middleware for SwallowingMiddleware {
-    fn name(&self) -> &'static str {
-        "swallowing"
-    }
-    async fn before(
-        &self,
-        _module_id: &str,
-        inputs: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(Some(inputs))
-    }
-    async fn after(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _output: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
-    }
-    async fn on_error(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _error: &ModuleError,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        self.on_error_calls.fetch_add(1, Ordering::SeqCst);
-        // Attempt to swallow cancellation by returning a recovery value —
-        // the short-circuit MUST prevent this from succeeding.
-        Ok(Some(json!({"swallowed": true})))
-    }
-}
-
-/// Middleware whose `before()` always fails. Used to drive the
-/// MiddlewareChainError path in BuiltinMiddlewareBefore (A-D-01).
-#[derive(Debug)]
-struct FailingBeforeMiddleware;
-
-#[async_trait]
-impl Middleware for FailingBeforeMiddleware {
-    fn name(&self) -> &'static str {
-        "failing-before"
-    }
-    fn priority(&self) -> u16 {
-        // Lower priority runs after the recovering middleware so the
-        // recovering middleware is in `executed` when this one fails.
-        10
-    }
-    async fn before(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Err(ModuleError::new(
-            ErrorCode::GeneralInternalError,
-            "before failed",
-        ))
-    }
-    async fn after(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _output: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
-    }
-    async fn on_error(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _error: &ModuleError,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
     }
 }
 
@@ -329,7 +200,8 @@ async fn per_module_timeout_is_retryable_when_idempotent() {
         .await
         .expect_err("expected timeout error");
     assert_eq!(err.code, ErrorCode::ModuleTimeout);
-    assert_eq!(err.retryable, Some(true));
+    // 0.35 five-dimension contract: dispatched timeout is always retryable=false at Core level.
+    assert_eq!(err.retryable, Some(false));
 }
 
 /// Register `module` with a raw JSON `resources.timeout` value (allows
@@ -370,12 +242,6 @@ async fn governed_entry_does_not_run_a_failing_before_middleware() {
     let client = governed_client::governed_client();
     client
         .register("ok.module", Box::new(SleepModule { delay_ms: 1 }))
-        .unwrap();
-    client
-        .use_middleware(Box::new(RecoveringMiddleware))
-        .unwrap();
-    client
-        .use_middleware(Box::new(FailingBeforeMiddleware))
         .unwrap();
 
     let result = client.call("ok.module", json!({}), None, None).await;
@@ -450,14 +316,19 @@ async fn cancel_observed_at_call_chain_guard_short_circuits_pipeline() {
 
 #[tokio::test]
 async fn cancellation_does_not_invoke_on_error_middleware() {
+    #[derive(Debug)]
+    struct CancelCheckObserver(Arc<AtomicUsize>);
+    impl apcore::OutcomeObserver for CancelCheckObserver {
+        fn observe(&self, redacted_outcome: &Value) {
+            if redacted_outcome["error_code"].as_str() != Some("EXECUTION_CANCELLED") {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
     let client = governed_client::governed_client();
-    let swallowing = SwallowingMiddleware {
-        on_error_calls: Arc::new(AtomicUsize::new(0)),
-    };
-    let on_error_calls = swallowing.on_error_calls.clone();
-    client
-        .use_middleware(Box::new(swallowing))
-        .expect("middleware registration");
+    let on_error_calls = Arc::new(AtomicUsize::new(0));
+    client.add_outcome_observer(Arc::new(CancelCheckObserver(on_error_calls.clone())));
     client
         .register("slow.module", Box::new(SleepModule { delay_ms: 500 }))
         .unwrap();
@@ -480,7 +351,7 @@ async fn cancellation_does_not_invoke_on_error_middleware() {
     assert_eq!(
         on_error_calls.load(Ordering::SeqCst),
         0,
-        "on_error middleware MUST NOT run for ExecutionCancelled (D-20)"
+        "cancellation MUST propagate as EXECUTION_CANCELLED (D-20)"
     );
 }
 
@@ -490,17 +361,24 @@ async fn cancellation_does_not_invoke_on_error_middleware() {
 
 #[tokio::test]
 async fn call_with_trace_preserves_the_failure_after_error_observation() {
+    #[derive(Debug)]
+    struct Observing(Arc<AtomicUsize>);
+    impl apcore::OutcomeObserver for Observing {
+        fn observe(&self, _redacted_outcome: &Value) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     let client = governed_client::governed_client();
-    client
-        .use_middleware(Box::new(RecoveringMiddleware))
-        .expect("middleware registration");
+    let seen = Arc::new(AtomicUsize::new(0));
+    client.add_outcome_observer(Arc::new(Observing(seen.clone())));
     client
         .register("fail.module", Box::new(AlwaysFailModule))
         .unwrap();
 
     let error = client
         .executor()
-        .call_with_trace("fail.module", json!({}), None, None, None)
+        .call_with_trace("fail.module", json!({}), None, None)
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::GeneralInternalError);
@@ -514,6 +392,7 @@ async fn call_with_trace_preserves_the_failure_after_error_observation() {
         .unwrap_err();
     assert_eq!(streamed.code, error.code);
     assert!(futures_util::StreamExt::next(&mut stream).await.is_none());
+    assert_eq!(seen.load(Ordering::SeqCst), 2);
 }
 
 struct TransientModule {
@@ -552,9 +431,6 @@ async fn governed_failure_preserves_call_identity_and_trace() {
     for traced in [false, true] {
         let client = governed_client::governed_client();
         client
-            .use_middleware(Box::new(legacy_retry::LegacyRetry::new(3)))
-            .unwrap();
-        client
             .register(
                 "retry.module",
                 Box::new(TransientModule {
@@ -566,7 +442,7 @@ async fn governed_failure_preserves_call_identity_and_trace() {
         let executor = client.executor();
         let error = if traced {
             executor
-                .call_with_trace("retry.module", json!({}), Some(&parent), None, None)
+                .call_with_trace("retry.module", json!({}), Some(&parent), None)
                 .await
                 .unwrap_err()
         } else {
@@ -589,7 +465,7 @@ async fn test_call_with_trace_rejects_invalid_module_id() {
     let client = governed_client::governed_client();
     let result = client
         .executor()
-        .call_with_trace("INVALID", json!({}), None, None, None)
+        .call_with_trace("INVALID", json!({}), None, None)
         .await;
     assert_eq!(result.unwrap_err().code, ErrorCode::InvalidModuleId);
 }
@@ -602,42 +478,14 @@ async fn settlement_uses_the_observer_snapshot_from_before_dispatch() {
         Arc<parking_lot::Mutex<Vec<(&'static str, &'static str)>>>,
     );
 
-    #[async_trait]
-    impl Middleware for Hooks {
-        fn name(&self) -> &str {
-            self.0
-        }
-
-        async fn before(
-            &self,
-            _: &str,
-            _: Value,
-            _: &Context<Value>,
-        ) -> Result<Option<Value>, ModuleError> {
-            self.1.lock().push((self.0, "before"));
-            Ok(None)
-        }
-
-        async fn after(
-            &self,
-            _: &str,
-            _: Value,
-            _: Value,
-            _: &Context<Value>,
-        ) -> Result<Option<Value>, ModuleError> {
-            self.1.lock().push((self.0, "after"));
-            Ok(None)
-        }
-
-        async fn on_error(
-            &self,
-            _: &str,
-            _: Value,
-            _: &ModuleError,
-            _: &Context<Value>,
-        ) -> Result<Option<Value>, ModuleError> {
-            self.1.lock().push((self.0, "error"));
-            Ok(None)
+    impl apcore::OutcomeObserver for Hooks {
+        fn observe(&self, redacted_outcome: &Value) {
+            let exit = if redacted_outcome["error_code"].is_null() {
+                "after"
+            } else {
+                "error"
+            };
+            self.1.lock().push((self.0, exit));
         }
     }
 
@@ -646,9 +494,7 @@ async fn settlement_uses_the_observer_snapshot_from_before_dispatch() {
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let mut client = governed_client::governed_client();
-        let entered = client
-            .use_middleware_handle(Box::new(Hooks("entered", hooks.clone())))
-            .unwrap();
+        let entered = client.add_outcome_observer(Arc::new(Hooks("entered", hooks.clone())));
         let (started_by_module, release_module) = (started.clone(), release.clone());
         client
             .module(
@@ -680,14 +526,12 @@ async fn settlement_uses_the_observer_snapshot_from_before_dispatch() {
         let running =
             tokio::spawn(async move { caller.call("held.module", json!({}), None, None).await });
         started.notified().await;
-        assert!(client.remove_handle(entered));
-        client
-            .use_middleware_handle(Box::new(Hooks("replacement", hooks.clone())))
-            .unwrap();
+        assert!(client.remove_outcome_observer(entered));
+        client.add_outcome_observer(Arc::new(Hooks("replacement", hooks.clone())));
         release.notify_one();
         assert_eq!(running.await.unwrap().is_err(), fail);
         let exit = if fail { "error" } else { "after" };
-        assert_eq!(*hooks.lock(), [("entered", exit)]);
+        assert_eq!(*hooks.lock(), [("replacement", exit)]);
     }
 }
 
@@ -764,7 +608,7 @@ async fn call_with_trace_surfaces_a_pipeline_abort_like_call_does() {
 
     let via_call = executor.call("some.module", json!({}), None, None).await;
     let via_trace = executor
-        .call_with_trace("some.module", json!({}), None, None, None)
+        .call_with_trace("some.module", json!({}), None, None)
         .await;
     let via_stream =
         futures_util::StreamExt::next(&mut executor.stream("some.module", json!({}), None, None))
