@@ -12,8 +12,8 @@
 import { describe, expect, it } from 'vitest';
 import { Type } from '@sinclair/typebox';
 
-import { InMemoryGovernedApprovalHandler } from '../src/approval.js';
-import { InMemoryAuditSink, NoopAuditSink } from '../src/audit.js';
+import { InMemoryApprovalHandler } from '../src/approval.js';
+import { InMemoryAuditSink } from '../src/audit.js';
 import { AllowAllAuthorizer, DenyAllAuthorizer } from '../src/authorizer.js';
 import type { ApprovalRequest, ApprovalResult } from '../src/approval.js';
 import { Context } from '../src/context.js';
@@ -42,7 +42,7 @@ function makeModule(annotations: ModuleAnnotations, description = 'Policy test m
 }
 
 /** Handler that records requests and returns a fixed decision. */
-class RecordingHandler extends InMemoryGovernedApprovalHandler {
+class RecordingHandler extends InMemoryApprovalHandler {
   readonly requests: ApprovalRequest[] = [];
 
   override async requestApproval(request: ApprovalRequest): Promise<ApprovalResult> {
@@ -54,7 +54,7 @@ class RecordingHandler extends InMemoryGovernedApprovalHandler {
 function makeExecutor(options: Omit<ConstructorParameters<typeof Executor>[0], 'registry'> = {}): Executor {
   return Executor.fromRegistry(makeRegistry(), {
     authorizer: new AllowAllAuthorizer(),
-    auditSink: new NoopAuditSink(),
+    auditSink: new InMemoryAuditSink(),
     ...options,
   });
 }
@@ -283,7 +283,7 @@ describe('Approval gate with policy', () => {
     const policy = new ExecutionPolicy([
       new PolicyRule('orders.delete_*', { requiresApproval: true, reason: 'sign-off' }),
     ]);
-    const executor = makeExecutor({ governedApprovalHandler: handler, policy });
+    const executor = makeExecutor({ approvalHandler: handler, policy });
     const result = await executor.call('orders.delete_order');
     expect(result['status']).toBe('executed');
     expect(handler.requests).toHaveLength(1);
@@ -295,7 +295,7 @@ describe('Approval gate with policy', () => {
       new PolicyRule('orders.delete_*', { requiresApproval: true }),
     ]);
     const executor = makeExecutor({
-      governedApprovalHandler: new RecordingHandler('rejected'),
+      approvalHandler: new RecordingHandler('rejected'),
       policy,
     });
     await expect(executor.call('orders.delete_order')).rejects.toThrow(ApprovalDeniedError);
@@ -306,7 +306,7 @@ describe('Approval gate with policy', () => {
     const policy = new ExecutionPolicy([
       new PolicyRule('admin.reset', { requiresApproval: false }),
     ]);
-    const executor = makeExecutor({ governedApprovalHandler: handler, policy });
+    const executor = makeExecutor({ approvalHandler: handler, policy });
     await expect(executor.call('admin.reset')).rejects.toThrow(ApprovalDeniedError);
     expect(handler.requests).toHaveLength(1);
   });
@@ -332,7 +332,7 @@ describe('Approval gate with policy', () => {
   it('allows a destructive module when policy disables implicit destructive gating', async () => {
     const handler = new RecordingHandler('rejected');
     const executor = makeExecutor({
-      governedApprovalHandler: handler,
+      approvalHandler: handler,
       policy: new ExecutionPolicy([], { gateDestructive: false }),
     });
     await expect(executor.call('orders.delete_order')).resolves.toEqual({ status: 'executed' });
@@ -342,7 +342,7 @@ describe('Approval gate with policy', () => {
   it('gateDestructive covers a destructive module', async () => {
     const handler = new RecordingHandler('approved');
     const policy = new ExecutionPolicy(null, { gateDestructive: true });
-    const executor = makeExecutor({ governedApprovalHandler: handler, policy });
+    const executor = makeExecutor({ approvalHandler: handler, policy });
     const result = await executor.call('orders.delete_order');
     expect(result['status']).toBe('executed');
     expect(handler.requests).toHaveLength(1);
@@ -350,7 +350,7 @@ describe('Approval gate with policy', () => {
 
   it('set policy at runtime', async () => {
     const executor = makeExecutor({
-      governedApprovalHandler: new RecordingHandler('rejected'),
+      approvalHandler: new RecordingHandler('rejected'),
       policy: new ExecutionPolicy([], { gateDestructive: false }),
     });
     expect((await executor.call('orders.delete_order'))['status']).toBe('executed');
@@ -369,7 +369,7 @@ describe('Approval gate with policy', () => {
     const policy = new ExecutionPolicy([
       new PolicyRule('orders.delete_*', { requiresApproval: true }),
     ]);
-    const executor = makeExecutor({ governedApprovalHandler: handler, policy });
+    const executor = makeExecutor({ approvalHandler: handler, policy });
     await executor.call('orders.delete_order');
     expect(handler.requests).toHaveLength(1);
     const annotations = handler.requests[0].annotations;
@@ -380,7 +380,7 @@ describe('Approval gate with policy', () => {
   it('gateDestructive request upholds the annotations contract', async () => {
     const handler = new RecordingHandler('approved');
     const executor = makeExecutor({
-      governedApprovalHandler: handler,
+      approvalHandler: handler,
       policy: new ExecutionPolicy(null, { gateDestructive: true }),
     });
     await executor.call('orders.delete_order');
@@ -392,7 +392,7 @@ describe('Approval gate with policy', () => {
   it('policy destructive override requires approval without rewriting the module annotation', async () => {
     const handler = new RecordingHandler('approved');
     const policy = new ExecutionPolicy([new PolicyRule('admin.reset', { destructive: true })]);
-    const executor = makeExecutor({ governedApprovalHandler: handler, policy });
+    const executor = makeExecutor({ approvalHandler: handler, policy });
     await executor.call('admin.reset');
     expect(handler.requests).toHaveLength(1);
     expect(handler.requests[0].annotations.requiresApproval).toBe(true);
@@ -404,8 +404,8 @@ describe('Approval gate with policy', () => {
     const handler = new RecordingHandler('rejected');
     const executor = Executor.fromRegistry(makeRegistry(), {
       authorizer: new AllowAllAuthorizer(),
-      auditSink: new NoopAuditSink(),
-      governedApprovalHandler: handler,
+      auditSink: new InMemoryAuditSink(),
+      approvalHandler: handler,
       policy,
     });
     await expect(executor.call('orders.list_orders')).rejects.toThrow(ApprovalDeniedError);
@@ -416,7 +416,7 @@ describe('Approval gate with policy', () => {
 describe('Governance audit', () => {
   it('records approval before and after dispatch', async () => {
     const auditSink = new InMemoryAuditSink();
-    const executor = makeExecutor({ auditSink, governedApprovalHandler: new RecordingHandler('approved') });
+    const executor = makeExecutor({ auditSink, approvalHandler: new RecordingHandler('approved') });
     await executor.call('admin.reset');
     expect(auditSink.records).toEqual([
       expect.objectContaining({ phase: 'intent', moduleId: 'admin.reset', approvalStatus: 'approved' }),
@@ -431,7 +431,7 @@ describe('Governance audit', () => {
     const auditSink = new InMemoryAuditSink();
     const executor = makeExecutor({
       auditSink,
-      ...(mode === 'rejected' && { governedApprovalHandler: new RecordingHandler('rejected') }),
+      ...(mode === 'rejected' && { approvalHandler: new RecordingHandler('rejected') }),
     });
     await expect(executor.call('admin.reset')).rejects.toThrow(ApprovalDeniedError);
     expect(auditSink.records).toEqual([expect.objectContaining({
@@ -443,7 +443,7 @@ describe('Governance audit', () => {
     const auditSink = new InMemoryAuditSink();
     const executor = makeExecutor({
       auditSink,
-      governedApprovalHandler: new RecordingHandler('approved'),
+      approvalHandler: new RecordingHandler('approved'),
       policy: new ExecutionPolicy([new PolicyRule('orders.delete_*', { requiresApproval: true })], { gateDestructive: false }),
     });
     await executor.call('orders.list_orders');

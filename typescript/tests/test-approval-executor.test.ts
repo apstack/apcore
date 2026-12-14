@@ -8,7 +8,7 @@ import { ExecutionPolicy } from '../src/policy.js';
 import { describe, expect, it, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import {
-  InMemoryGovernedApprovalHandler,
+  InMemoryApprovalHandler,
   createApprovalResult,
 } from '../src/approval.js';
 import type { ApprovalResult } from '../src/approval.js';
@@ -165,14 +165,14 @@ function createTestRegistry(): Registry {
 
 function governedExecutor(
   registry: Registry,
-  governedApprovalHandler?: InMemoryGovernedApprovalHandler,
+  approvalHandler?: InMemoryApprovalHandler,
   auditSink = new InMemoryAuditSink(),
 ): Executor {
   return new Executor({
     registry,
     authorizer: new LocalTestAuthorizer(),
     auditSink,
-    governedApprovalHandler,
+    approvalHandler,
     policy: new ExecutionPolicy([], { strict: false }),
   });
 }
@@ -189,28 +189,28 @@ describe('ApprovalGate call()', () => {
 
   it('skips gate when module does not require approval', async () => {
     const registry = createTestRegistry();
-    const executor = governedExecutor(registry, new InMemoryGovernedApprovalHandler('rejected'));
+    const executor = governedExecutor(registry, new InMemoryApprovalHandler('rejected'));
     const result = await executor.call('test.no_approval');
     expect(result['status']).toBe('executed');
   });
 
   it('skips gate when module has no annotations', async () => {
     const registry = createTestRegistry();
-    const executor = governedExecutor(registry, new InMemoryGovernedApprovalHandler('rejected'));
+    const executor = governedExecutor(registry, new InMemoryApprovalHandler('rejected'));
     const result = await executor.call('test.no_annotations');
     expect(result['status']).toBe('executed');
   });
 
   it('proceeds when approved', async () => {
     const registry = createTestRegistry();
-    const executor = governedExecutor(registry, new InMemoryGovernedApprovalHandler('approved'));
+    const executor = governedExecutor(registry, new InMemoryApprovalHandler('approved'));
     const result = await executor.call('test.approval_required');
     expect(result['status']).toBe('executed');
   });
 
   it('raises ApprovalDeniedError when rejected', async () => {
     const registry = createTestRegistry();
-    const executor = governedExecutor(registry, new InMemoryGovernedApprovalHandler('rejected'));
+    const executor = governedExecutor(registry, new InMemoryApprovalHandler('rejected'));
     await expect(executor.call('test.approval_required')).rejects.toThrow(ApprovalDeniedError);
     try {
       await executor.call('test.approval_required');
@@ -222,7 +222,7 @@ describe('ApprovalGate call()', () => {
 
   it('raises ApprovalTimeoutError on timeout', async () => {
     const registry = createTestRegistry();
-    const handler = new InMemoryGovernedApprovalHandler('timeout');
+    const handler = new InMemoryApprovalHandler('timeout');
     const executor = governedExecutor(registry, handler);
     await expect(executor.call('test.approval_required')).rejects.toThrow(ApprovalTimeoutError);
     try {
@@ -234,7 +234,7 @@ describe('ApprovalGate call()', () => {
 
   it('raises ApprovalPendingError with the public correlation ID', async () => {
     const registry = createTestRegistry();
-    const handler = new InMemoryGovernedApprovalHandler('pending');
+    const handler = new InMemoryApprovalHandler('pending');
     const executor = governedExecutor(registry, handler);
     try {
       await executor.call('test.approval_required');
@@ -250,26 +250,26 @@ describe('ApprovalGate call()', () => {
 
   it('triggers gate for dict-form annotations', async () => {
     const registry = createTestRegistry();
-    const executor = governedExecutor(registry, new InMemoryGovernedApprovalHandler('rejected'));
+    const executor = governedExecutor(registry, new InMemoryApprovalHandler('rejected'));
     await expect(executor.call('test.approval_dict')).rejects.toThrow(ApprovalDeniedError);
   });
 
   it('allows execution for dict-form annotations when approved', async () => {
     const registry = createTestRegistry();
-    const executor = governedExecutor(registry, new InMemoryGovernedApprovalHandler('approved'));
+    const executor = governedExecutor(registry, new InMemoryApprovalHandler('approved'));
     const result = await executor.call('test.approval_dict');
     expect(result['status']).toBe('executed');
   });
 
   it('triggers gate for snake_case requires_approval annotations', async () => {
     const registry = createTestRegistry();
-    const executor = governedExecutor(registry, new InMemoryGovernedApprovalHandler('rejected'));
+    const executor = governedExecutor(registry, new InMemoryApprovalHandler('rejected'));
     await expect(executor.call('test.snake_case_approval')).rejects.toThrow(ApprovalDeniedError);
   });
 
   it('allows execution for snake_case annotations when approved', async () => {
     const registry = createTestRegistry();
-    const executor = governedExecutor(registry, new InMemoryGovernedApprovalHandler('approved'));
+    const executor = governedExecutor(registry, new InMemoryApprovalHandler('approved'));
     const result = await executor.call('test.snake_case_approval');
     expect(result['status']).toBe('executed');
   });
@@ -279,14 +279,14 @@ describe('ApprovalGate call()', () => {
     const unconfigured = governedExecutor(registry);
     expect(unconfigured).not.toHaveProperty('setApprovalHandler');
 
-    const configured = governedExecutor(registry, new InMemoryGovernedApprovalHandler('approved'));
+    const configured = governedExecutor(registry, new InMemoryApprovalHandler('approved'));
     await expect(configured.call('test.approval_required')).resolves.toMatchObject({ status: 'executed' });
     await expect(unconfigured.call('test.approval_required')).rejects.toThrow(ApprovalDeniedError);
   });
 
   it('carries correct context in ApprovalRequest', async () => {
     const registry = createTestRegistry();
-    const handler = new InMemoryGovernedApprovalHandler('approved');
+    const handler = new InMemoryApprovalHandler('approved');
     const requestApproval = vi.spyOn(handler, 'requestApproval');
     const executor = governedExecutor(registry, handler);
     await executor.call('test.approval_required', { key: 'val' });
@@ -310,7 +310,7 @@ describe('ApprovalGate call()', () => {
 
   it('reports the effective approval requirement when it comes from authorization', async () => {
     const registry = createTestRegistry();
-    const handler = new InMemoryGovernedApprovalHandler('approved');
+    const handler = new InMemoryApprovalHandler('approved');
     const requestApproval = vi.spyOn(handler, 'requestApproval');
     const executor = new Executor({
       registry,
@@ -318,7 +318,7 @@ describe('ApprovalGate call()', () => {
         verdict: 'allow', approvalRequired: request.phase === 'post_validation',
       })),
       auditSink: new InMemoryAuditSink(),
-      governedApprovalHandler: handler,
+      approvalHandler: handler,
     });
 
     await expect(executor.call('test.no_approval')).resolves.toEqual({ status: 'executed' });
@@ -330,7 +330,7 @@ describe('ApprovalGate call()', () => {
 
   it('D-03: carries the calling module as callerId on a nested call', async () => {
     const registry = createTestRegistry();
-    const handler = new InMemoryGovernedApprovalHandler('approved');
+    const handler = new InMemoryApprovalHandler('approved');
     const requestApproval = vi.spyOn(handler, 'requestApproval');
     const executor = governedExecutor(registry, handler);
 
@@ -350,7 +350,7 @@ describe('ApprovalGate call()', () => {
   it.each(['call', 'callAsync'] as const)('%s verifies only the business arguments and leaves caller inputs intact', async (entryPoint) => {
     const registry = createTestRegistry();
     const moduleId = 'test.approval_required';
-    const handler = new InMemoryGovernedApprovalHandler('pending');
+    const handler = new InMemoryApprovalHandler('pending');
     const requestApproval = vi.spyOn(handler, 'requestApproval');
     const verifyApproval = vi.spyOn(handler, 'verifyApproval');
     const executor = governedExecutor(registry, handler);
@@ -372,7 +372,7 @@ describe('ApprovalGate call()', () => {
 
   it('treats unknown status as denied', async () => {
     const registry = createTestRegistry();
-    const handler = new InMemoryGovernedApprovalHandler('approved');
+    const handler = new InMemoryApprovalHandler('approved');
     vi.spyOn(handler, 'requestApproval').mockResolvedValue(
       createApprovalResult({ status: 'unknown_value' as 'approved' }),
     );
@@ -382,7 +382,7 @@ describe('ApprovalGate call()', () => {
 
   it('fails closed without exposing a request handler exception', async () => {
     const registry = createTestRegistry();
-    const handler = new InMemoryGovernedApprovalHandler('approved');
+    const handler = new InMemoryApprovalHandler('approved');
     vi.spyOn(handler, 'requestApproval').mockRejectedValue(new Error('handler crashed'));
     const executor = governedExecutor(registry, handler);
     const failure = await executor.call('test.approval_required').catch((error: unknown) => error);
@@ -403,33 +403,33 @@ describe('ApprovalGate callAsync()', () => {
 
   it('proceeds when approved', async () => {
     const registry = createTestRegistry();
-    const executor = governedExecutor(registry, new InMemoryGovernedApprovalHandler('approved'));
+    const executor = governedExecutor(registry, new InMemoryApprovalHandler('approved'));
     const result = await executor.callAsync('test.approval_required');
     expect(result['status']).toBe('executed');
   });
 
   it('raises ApprovalDeniedError when rejected', async () => {
     const registry = createTestRegistry();
-    const executor = governedExecutor(registry, new InMemoryGovernedApprovalHandler('rejected'));
+    const executor = governedExecutor(registry, new InMemoryApprovalHandler('rejected'));
     await expect(executor.callAsync('test.approval_required')).rejects.toThrow(ApprovalDeniedError);
   });
 
   it('works with async module when approved', async () => {
     const registry = createTestRegistry();
-    const executor = governedExecutor(registry, new InMemoryGovernedApprovalHandler('approved'));
+    const executor = governedExecutor(registry, new InMemoryApprovalHandler('approved'));
     const result = await executor.callAsync('test.async_approval');
     expect(result['status']).toBe('async_executed');
   });
 
   it('works with async module when denied', async () => {
     const registry = createTestRegistry();
-    const executor = governedExecutor(registry, new InMemoryGovernedApprovalHandler('rejected'));
+    const executor = governedExecutor(registry, new InMemoryApprovalHandler('rejected'));
     await expect(executor.callAsync('test.async_approval')).rejects.toThrow(ApprovalDeniedError);
   });
 
   it('handles dict annotations in async path', async () => {
     const registry = createTestRegistry();
-    const executor = governedExecutor(registry, new InMemoryGovernedApprovalHandler('rejected'));
+    const executor = governedExecutor(registry, new InMemoryApprovalHandler('rejected'));
     await expect(executor.callAsync('test.approval_dict')).rejects.toThrow(ApprovalDeniedError);
   });
 });
@@ -441,7 +441,7 @@ describe('ApprovalGate callAsync()', () => {
 describe('ApprovalGate stream()', () => {
   it('allows streaming when approved', async () => {
     const registry = createTestRegistry();
-    const executor = governedExecutor(registry, new InMemoryGovernedApprovalHandler('approved'));
+    const executor = governedExecutor(registry, new InMemoryApprovalHandler('approved'));
     const chunks: Record<string, unknown>[] = [];
     for await (const chunk of executor.stream('test.approval_required')) {
       chunks.push(chunk);
@@ -452,7 +452,7 @@ describe('ApprovalGate stream()', () => {
 
   it('raises ApprovalDeniedError in stream when rejected', async () => {
     const registry = createTestRegistry();
-    const executor = governedExecutor(registry, new InMemoryGovernedApprovalHandler('rejected'));
+    const executor = governedExecutor(registry, new InMemoryApprovalHandler('rejected'));
     await expect(async () => {
       for await (const _ of executor.stream('test.approval_required')) {
         // should not reach here
@@ -462,7 +462,7 @@ describe('ApprovalGate stream()', () => {
 
   it('skips gate when module does not require approval', async () => {
     const registry = createTestRegistry();
-    const executor = governedExecutor(registry, new InMemoryGovernedApprovalHandler('rejected'));
+    const executor = governedExecutor(registry, new InMemoryApprovalHandler('rejected'));
     const chunks: Record<string, unknown>[] = [];
     for await (const chunk of executor.stream('test.no_approval')) {
       chunks.push(chunk);
@@ -479,7 +479,7 @@ describe('ApprovalGate stream()', () => {
 describe('Governed approval audit', () => {
   it('reports a pending decision without disclosing the resumption credential', async () => {
     const registry = createTestRegistry();
-    const handler = new InMemoryGovernedApprovalHandler('pending');
+    const handler = new InMemoryApprovalHandler('pending');
     const audit = new InMemoryAuditSink();
     const executor = governedExecutor(registry, handler, audit);
     await expect(executor.call('test.approval_required')).rejects.toThrow(ApprovalPendingError);

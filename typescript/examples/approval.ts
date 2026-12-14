@@ -35,7 +35,7 @@ import {
   APCore,
   ApprovalDeniedError,
   AllowAllAuthorizer,
-  NoopAuditSink,
+  InMemoryAuditSink,
   Context,
   createAnnotations,
   createApprovalResult,
@@ -49,7 +49,7 @@ import type { ApprovalRequest, ApprovalResult } from 'apcore-js';
 // ---------------------------------------------------------------------------
 const client = new APCore({
   authorizer: new AllowAllAuthorizer(),
-  auditSink: new NoopAuditSink(),
+  auditSink: new InMemoryAuditSink(),
   approvalHandler: {
     requestApproval: review,
     verifyApproval: async () => ({ valid: false, status: 'rejected' }),

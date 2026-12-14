@@ -176,7 +176,7 @@ describe('0.35 Core Decoupling (TypeScript)', () => {
       expect(client.isInMemory).toBe(true);
       expect(client.executor.isGoverned).toBe(true);
       await expect(client.call('sample.echo', { x: 'demo' })).resolves.toEqual({ y: 'demo' });
-      expect(() => new APCore({ governed: false })).toThrow(InvalidInputError);
+      expect(() => new APCore({ governed: false } as unknown as Parameters<typeof APCore['inMemory']>[0])).toThrow(InvalidInputError);
       expect(new APCore({ executor: new Executor({ registry: new Registry() }) }).executor.isGoverned).toBe(true);
     });
 
@@ -265,8 +265,8 @@ describe('0.35 Core Decoupling (TypeScript)', () => {
       expect(client.isInMemory).toBe(true);
 
       // Reject incompatible settings on an already assembled executor.
-      expect(() => APCore.inMemory({ governed: false })).toThrow(InvalidInputError);
-      const govExec = new Executor({ registry: new Registry(), governed: true, auditFailurePolicy: 'fail_open' });
+      expect(() => APCore.inMemory({ governed: false } as unknown as Parameters<typeof APCore['inMemory']>[0])).toThrow(InvalidInputError);
+      const govExec = new Executor({ registry: new Registry(), auditFailurePolicy: 'fail_open' });
       expect(() => APCore.inMemory({ executor: govExec, auditFailurePolicy: 'fail_closed' })).toThrow(
         InvalidInputError,
       );

@@ -1,11 +1,11 @@
 import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
-import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, it, expect, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Executor } from '../src/executor.js';
 import { FunctionModule } from '../src/decorator.js';
 import { Registry } from '../src/registry/registry.js';
-import { Middleware } from '../src/middleware/base.js';
+import type { OutcomeObserver } from '../src/resources.js';
 import { CancelToken, ExecutionCancelledError } from '../src/cancel.js';
 import { Context } from '../src/context.js';
 import { InvalidInputError, ModuleNotFoundError, ModuleTimeoutError, SchemaValidationError } from '../src/errors.js';
@@ -197,23 +197,24 @@ describe('Executor.stream()', () => {
         return { ...inputs, name: 'Normalized' };
       }],
     });
-    const after = vi.fn(() => {
+    const observe = vi.fn(() => {
       calls.push('after');
-      return null;
     });
-    executor.useAfter(after);
+    executor.addOutcomeObserver({ observe });
 
     const chunks = await collectChunks(executor.stream('echo', { name: 'Test' }));
     expect(chunks).toEqual(mode === 'native'
       ? [{ greeting: 'Hello, ' }, { greeting: 'Normalized' }, { greeting: '!' }]
       : [{ greeting: 'Hello, Normalized!' }]);
     expect(calls).toEqual(['normalize', 'after']);
-    expect(after).toHaveBeenCalledExactlyOnceWith(
-      'echo', { name: 'Normalized' }, { greeting: mode === 'native' ? '!' : 'Hello, Normalized!' }, expect.any(Context),
-    );
+    expect(observe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      moduleId: 'echo',
+      redactedInputs: { name: 'Normalized' },
+      redactedOutput: { greeting: mode === 'native' ? '!' : 'Hello, Normalized!' },
+    }));
   });
 
-  it('preserves an execution error when an error observer returns a fallback', async () => {
+  it('preserves an execution error when an outcome observer sees the failure', async () => {
     const registry = new Registry();
     const failMod = new FunctionModule({
       execute: () => { throw new Error('stream-boom'); },
@@ -224,19 +225,18 @@ describe('Executor.stream()', () => {
     });
     await registry.register('fail', failMod);
 
-    const onError = vi.fn(() => ({ recovered: true }));
+    const observe = vi.fn();
     const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
-    class ErrorObserver extends Middleware { override onError = onError; }
-    executor.use(new ErrorObserver());
+    executor.addOutcomeObserver({ observe });
     const stream = executor.streamWithCompletion('fail');
     await expect(stream.chunks.next()).rejects.toThrow('stream-boom');
     await expect(stream.completion).resolves.toMatchObject({
       reason: 'failed', output: null, errorCode: 'MODULE_EXECUTE_ERROR',
     });
-    expect(onError).toHaveBeenCalledOnce();
+    expect(observe).toHaveBeenCalledOnce();
   });
 
-  it('accumulates chunks via shallow merge for after-middleware', async () => {
+  it('accumulates chunks via shallow merge for outcome observers', async () => {
     const registry = new Registry();
     const mod = {
       description: 'multi-key streaming module',
@@ -252,9 +252,11 @@ describe('Executor.stream()', () => {
 
     let afterOutput: Record<string, unknown> | null = null;
     const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
-    executor.useAfter((_mid, _inputs, output) => {
-      afterOutput = { ...output };
-      return null;
+    executor.addOutcomeObserver({
+      observe(redactedOutcome: unknown) {
+        const snap = redactedOutcome as { redactedOutput: Record<string, unknown> };
+        afterOutput = { ...snap.redactedOutput };
+      },
     });
 
     const chunks: Record<string, unknown>[] = [];
@@ -265,20 +267,20 @@ describe('Executor.stream()', () => {
     expect(chunks).toHaveLength(2);
     expect(chunks[0]).toEqual({ a: 'test_a' });
     expect(chunks[1]).toEqual({ b: 'test_b' });
-    // After-middleware should receive the MERGED result
+    // Outcome observer should receive the MERGED result
     expect(afterOutput).toEqual({ a: 'test_a', b: 'test_b' });
   });
 
-  it('reports an ignored after observer failure without invoking error observers', async () => {
+  it('reports an ignored observer failure while continuing to subsequent observers', async () => {
     const registry = new Registry();
     const mod = createStreamingModule('stream_after_fail');
     await registry.register('stream_after_fail', mod);
 
-    const onError = vi.fn();
+    const secondObserve = vi.fn();
     const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
-    executor.useAfter(() => { throw new Error('post-stream after boom'); });
-    class ErrorObserver extends Middleware { override onError = onError; }
-    executor.use(new ErrorObserver());
+    executor.addOutcomeObserver({ observe: () => { throw new Error('post-stream after boom'); } });
+    const obs2: OutcomeObserver = { observe: secondObserve };
+    executor.addOutcomeObserver(obs2);
 
     const stream = executor.streamWithCompletion('stream_after_fail', { name: 'Test' });
     const chunks: Record<string, unknown>[] = [];
@@ -289,7 +291,7 @@ describe('Executor.stream()', () => {
       errorCode: null,
       middlewareAfter: { status: 'failed', disposition: 'ignored' },
     });
-    expect(onError).not.toHaveBeenCalled();
+    expect(secondObserve).toHaveBeenCalledOnce();
   });
 
   it('validates output schema on accumulated streaming result', async () => {
@@ -375,7 +377,6 @@ describe('Executor.stream()', () => {
     const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     const stream = executor.stream('phase3.fail');
-    await expect(stream.next()).resolves.toEqual({ done: false, value: { count: 'not-a-number' } });
     await expect(stream.next()).rejects.toBeInstanceOf(SchemaValidationError);
   });
 
@@ -469,9 +470,11 @@ describe('Executor.stream()', () => {
     registry.register('all.object.stream', mod);
 
     const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
-    executor.useAfter((_mid, _inputs, output) => {
-      afterOutput = { ...output };
-      return null;
+    executor.addOutcomeObserver({
+      observe(redactedOutcome: unknown) {
+        const snap = redactedOutcome as { redactedOutput: Record<string, unknown> };
+        afterOutput = { ...snap.redactedOutput };
+      },
     });
 
     const chunks = await collectChunks(executor.stream('all.object.stream'));

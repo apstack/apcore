@@ -1,5 +1,5 @@
 import { AllowAllAuthorizer as LocalTestAuthorizer, DenyAllAuthorizer } from '../../src/authorizer.js';
-import { InMemoryAuditSink, NoopAuditSink as LocalTestAuditSink } from '../../src/audit.js';
+import { InMemoryAuditSink, InMemoryAuditSink as LocalTestAuditSink } from '../../src/audit.js';
 /**
  * Comprehensive lifecycle integration tests verifying the complete execution pipeline
  * with ALL features enabled simultaneously.
@@ -13,8 +13,8 @@ import { FunctionModule } from '../../src/decorator.js';
 import { Registry } from '../../src/registry/registry.js';
 
 
-import { InMemoryGovernedApprovalHandler } from '../../src/approval.js';
-import { Middleware } from '../../src/middleware/base.js';
+import { InMemoryApprovalHandler } from '../../src/approval.js';
+import type { OutcomeObserver } from '../../src/resources.js';
 import {
   ACLDeniedError,
   ApprovalDeniedError,
@@ -28,42 +28,17 @@ import {
 const PermissiveInput = Type.Object({}, { additionalProperties: true });
 const PermissiveOutput = Type.Object({}, { additionalProperties: true });
 
-class RecordingMiddleware extends Middleware {
-  beforeCalls: string[] = [];
-  afterCalls: string[] = [];
+class RecordingObserver implements OutcomeObserver {
+  okCalls: string[] = [];
   errorCalls: string[] = [];
-  order: string[] = [];
 
-  override before(
-    moduleId: string,
-    _inputs: Record<string, unknown>,
-    _context: Context,
-  ): Record<string, unknown> | null {
-    this.beforeCalls.push(moduleId);
-    this.order.push(`before:${moduleId}`);
-    return null;
-  }
-
-  override after(
-    moduleId: string,
-    _inputs: Record<string, unknown>,
-    _output: Record<string, unknown>,
-    _context: Context,
-  ): Record<string, unknown> | null {
-    this.afterCalls.push(moduleId);
-    this.order.push(`after:${moduleId}`);
-    return null;
-  }
-
-  override onError(
-    moduleId: string,
-    _inputs: Record<string, unknown>,
-    _error: Error,
-    _context: Context,
-  ): Record<string, unknown> | null {
-    this.errorCalls.push(moduleId);
-    this.order.push(`onError:${moduleId}`);
-    return null;
+  observe(redactedOutcome: unknown): void {
+    const ev = redactedOutcome as { moduleId: string; moduleOutcome: string; errorCode: string | null };
+    if (ev.errorCode !== null || ev.moduleOutcome === 'error') {
+      this.errorCalls.push(ev.moduleId);
+    } else {
+      this.okCalls.push(ev.moduleId);
+    }
   }
 }
 
@@ -95,19 +70,19 @@ describe('Full Lifecycle Integration', () => {
       },
     }));
 
-    const handler = new InMemoryGovernedApprovalHandler('approved');
+    const handler = new InMemoryApprovalHandler('approved');
     const requestApproval = vi.spyOn(handler, 'requestApproval');
     const auditSink = new InMemoryAuditSink();
     const recordAudit = vi.spyOn(auditSink, 'record');
-    const mw = new RecordingMiddleware();
-    const observe = vi.spyOn(mw, 'after');
+    const obs = new RecordingObserver();
+    const observe = vi.spyOn(obs, 'observe');
 
     const executor = new Executor({
       registry,
       authorizer: new LocalTestAuthorizer(),
-      governedApprovalHandler: handler,
+      approvalHandler: handler,
       auditSink,
-      middlewares: [mw],
+      outcomeObservers: [obs],
       normalizers: [(_moduleId, inputs) => ({ ...inputs, name: String(inputs['name']).trim() })],
     });
 
@@ -118,9 +93,8 @@ describe('Full Lifecycle Integration', () => {
     expect(auditSink.records.map(record => record.phase)).toEqual(['intent', 'outcome']);
     expect(requestApproval).toHaveBeenCalledBefore(recordAudit);
     expect(recordAudit.mock.invocationCallOrder.at(-1)).toBeLessThan(observe.mock.invocationCallOrder[0]);
-    expect(mw.beforeCalls).toHaveLength(0);
-    expect(mw.afterCalls).toContain('admin.action');
-    expect(mw.errorCalls).toHaveLength(0);
+    expect(obs.okCalls).toContain('admin.action');
+    expect(obs.errorCalls).toHaveLength(0);
     expect(result['result']).toBe('executed:test_op');
   });
 
@@ -151,22 +125,22 @@ describe('Full Lifecycle Integration', () => {
       },
     }));
 
-    const handler = new InMemoryGovernedApprovalHandler('approved');
+    const handler = new InMemoryApprovalHandler('approved');
     const requestApproval = vi.spyOn(handler, 'requestApproval');
-    const mw = new RecordingMiddleware();
+    const obs = new RecordingObserver();
 
     const executor = new Executor({
       registry,
       authorizer: new DenyAllAuthorizer(),
-      governedApprovalHandler: handler,
+      approvalHandler: handler,
       auditSink: new LocalTestAuditSink(),
-      middlewares: [mw],
+      outcomeObservers: [obs],
     });
 
     await expect(executor.call('admin.action', {})).rejects.toThrow(ACLDeniedError);
     expect(requestApproval).not.toHaveBeenCalled();
-    expect(mw.beforeCalls).toHaveLength(0);
-    expect(mw.afterCalls).toHaveLength(0);
+    expect(obs.okCalls).toHaveLength(0);
+    expect(obs.errorCalls).toHaveLength(0);
   });
 
   // ---------------------------------------------------------------------------
@@ -196,19 +170,19 @@ describe('Full Lifecycle Integration', () => {
       },
     }));
 
-    const mw = new RecordingMiddleware();
+    const obs = new RecordingObserver();
 
     const executor = new Executor({
       registry,
       authorizer: new LocalTestAuthorizer(),
-      governedApprovalHandler: new InMemoryGovernedApprovalHandler('rejected'),
+      approvalHandler: new InMemoryApprovalHandler('rejected'),
       auditSink: new LocalTestAuditSink(),
-      middlewares: [mw],
+      outcomeObservers: [obs],
     });
 
     await expect(executor.call('admin.action', {})).rejects.toThrow(ApprovalDeniedError);
-    expect(mw.beforeCalls).toHaveLength(0);
-    expect(mw.afterCalls).toHaveLength(0);
+    expect(obs.okCalls).toHaveLength(0);
+    expect(obs.errorCalls).toHaveLength(0);
   });
 
   // ---------------------------------------------------------------------------
@@ -315,14 +289,12 @@ describe('Full Lifecycle Integration', () => {
       description: 'Module A calls B',
     }));
 
-    const mw = new RecordingMiddleware();
-    const executor = new Executor({ registry, middlewares: [mw], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
+    const obs = new RecordingObserver();
+    const executor = new Executor({ registry, outcomeObservers: [obs], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     await expect(executor.call('mod.a', {})).rejects.toThrow('boom from B');
 
-    // onError should fire for mod.a since middleware was active during its execution
-    // mod.b's error propagates up through mod.a
-    expect(mw.errorCalls).toContain('mod.a');
+    expect(obs.errorCalls).toContain('mod.a');
   });
 
   // ---------------------------------------------------------------------------
@@ -346,7 +318,7 @@ describe('Full Lifecycle Integration', () => {
       registry,
       authorizer: new LocalTestAuthorizer(),
       auditSink: new LocalTestAuditSink(),
-      governedApprovalHandler: new InMemoryGovernedApprovalHandler('approved'),
+      approvalHandler: new InMemoryApprovalHandler('approved'),
     });
 
     // Missing required field 'age', wrong type for 'name'

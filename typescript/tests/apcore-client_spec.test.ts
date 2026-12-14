@@ -21,7 +21,7 @@ import { describe, it, expect } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { APCore } from './fixtures/node-host.js';
 import { APCore as GovernedAPCore } from '../src/client.js';
-import { NoopAuditSink } from '../src/audit.js';
+import { InMemoryAuditSink } from '../src/audit.js';
 import { AllowAllAuthorizer } from '../src/authorizer.js';
 import { TestConfig as Config } from './fixtures/settings-input.js';
 import { FunctionModule } from '../src/decorator.js';
@@ -32,7 +32,7 @@ import {
   DuplicateModuleIdError,
   ConfigNotFoundError,
 } from '../src/errors.js';
-import { Middleware } from '../src/middleware/index.js';
+import type { OutcomeObserver } from '../src/resources.js';
 import type { Context } from '../src/context.js';
 
 // ---------------------------------------------------------------------------
@@ -55,16 +55,12 @@ function clientWithModule(moduleId = 'math.add'): APCore {
   return client;
 }
 
-/** Minimal class-based middleware with a configurable priority. */
-class NoopMiddleware extends Middleware {
-  readonly mwName: string;
-  constructor(name = 'noop', priority = 0) {
-    super(priority);
-    this.mwName = name;
+class NoopObserver implements OutcomeObserver {
+  readonly obsName: string;
+  constructor(name = 'noop') {
+    this.obsName = name;
   }
-  override before(): null {
-    return null;
-  }
+  observe(_redactedOutcome: unknown): void {}
 }
 
 // ===========================================================================
@@ -671,36 +667,29 @@ describe('APCore.describe', () => {
 });
 
 // ===========================================================================
-// Contract: APCore.use / APCore.use_middleware
+// Contract: APCore.addOutcomeObserver / APCore.removeOutcomeObserver (0.35 §3.2)
 // ===========================================================================
 
-describe('APCore.use', () => {
-  it('apcore_client.use.error.priority_exceeds_1000: priority > 1000 rejected', () => {
-    // TS validates priority in the Middleware base constructor (RangeError),
-    // so the rejection happens at construction time — before use() is reached.
-    // Python canonical raises ValueError from use().
-    let caught: unknown;
-    try {
-      new NoopMiddleware('too-high', 1001);
-    } catch (e) {
-      caught = e;
-    }
-    expect(caught).toBeInstanceOf(RangeError);
+describe('APCore.addOutcomeObserver', () => {
+  it('apcore_client.use.error.priority_exceeds_1000: invalid observer rejected', () => {
+    const client = new APCore();
+    expect(() => client.addOutcomeObserver({} as OutcomeObserver)).toThrow(InvalidInputError);
   });
 
-  it('apcore_client.use.returns.self: use() returns the client for chaining', () => {
+  it('apcore_client.use.returns.self: addOutcomeObserver() returns the client for chaining', () => {
     const client = new APCore();
-    const returned = client.use(new NoopMiddleware('a')).use(new NoopMiddleware('b'));
+    const returned = client.addOutcomeObserver(new NoopObserver('a')).addOutcomeObserver(new NoopObserver('b'));
     expect(returned).toBe(client);
   });
 
   it('apcore_client.use.property.idempotent_false: same instance added twice removable twice', () => {
     const client = new APCore();
-    const mw = new NoopMiddleware('dup-mw');
-    client.use(mw);
-    client.use(mw);
-    expect(client.remove(mw)).toBe(true);
-    expect(client.remove(mw)).toBe(true);
+    const obs = new NoopObserver('dup-obs');
+    client.addOutcomeObserver(obs);
+    client.addOutcomeObserver(obs);
+    expect(client.removeOutcomeObserver(obs)).toBe(true);
+    expect(client.removeOutcomeObserver(obs)).toBe(true);
+    expect(client.removeOutcomeObserver(obs)).toBe(false);
   });
 });
 
@@ -717,7 +706,7 @@ describe('APCore governed input normalization', () => {
     const order: string[] = [];
     const client = GovernedAPCore.inMemory({
       authorizer: new AllowAllAuthorizer(),
-      auditSink: new NoopAuditSink(),
+      auditSink: new InMemoryAuditSink(),
       normalizers: [(_moduleId, inputs) => {
         order.push('normalize');
         return inputs;
@@ -742,7 +731,7 @@ describe('APCore governed input normalization', () => {
       ({ text: `[${inputs['text']}]` });
     const client = GovernedAPCore.inMemory({
       authorizer: new AllowAllAuthorizer(),
-      auditSink: new NoopAuditSink(),
+      auditSink: new InMemoryAuditSink(),
       normalizers: [surround, surround],
     });
     client.module({
@@ -757,17 +746,17 @@ describe('APCore governed input normalization', () => {
 });
 
 // ===========================================================================
-// Contract: APCore.use_after
+// Contract: APCore outcome observer execution
 // ===========================================================================
 
-describe('APCore.use_after', () => {
-  it('apcore_client.use_after.returns.self: useAfter() returns the client', () => {
+describe('APCore.use_after (OutcomeObserver replacement)', () => {
+  it('apcore_client.use_after.returns.self: addOutcomeObserver() returns the client', () => {
     const client = new APCore();
-    const returned = client.useAfter(() => null);
+    const returned = client.addOutcomeObserver({ observe: () => {} });
     expect(returned).toBe(client);
   });
 
-  it('apcore_client.use_after.side_effect.1.after_execute: after-callback runs after execute', async () => {
+  it('apcore_client.use_after.side_effect.1.after_execute: outcome observer runs after execute', async () => {
     const client = new APCore();
     const order: string[] = [];
     client.module({
@@ -780,15 +769,16 @@ describe('APCore.use_after', () => {
         return {};
       },
     });
-    client.useAfter(() => {
-      order.push('after');
-      return null;
+    client.addOutcomeObserver({
+      observe: () => {
+        order.push('after');
+      },
     });
     await client.call('ord.after', {});
     expect(order).toEqual(['execute', 'after']);
   });
 
-  it('apcore_client.use_after.property.idempotent_false: same callback twice fires twice', async () => {
+  it('apcore_client.use_after.property.idempotent_false: same observer twice fires twice', async () => {
     const client = new APCore();
     const fired: number[] = [];
     client.module({
@@ -798,39 +788,40 @@ describe('APCore.use_after', () => {
       description: 'ordered',
       execute: () => ({}),
     });
-    const cb = (): null => {
-      fired.push(1);
-      return null;
+    const obs: OutcomeObserver = {
+      observe: () => {
+        fired.push(1);
+      },
     };
-    client.useAfter(cb);
-    client.useAfter(cb);
+    client.addOutcomeObserver(obs);
+    client.addOutcomeObserver(obs);
     await client.call('ord.afterdup', {});
     expect(fired.length).toBe(2);
   });
 });
 
 // ===========================================================================
-// Contract: APCore.remove
+// Contract: APCore.removeOutcomeObserver
 // ===========================================================================
 
-describe('APCore.remove', () => {
+describe('APCore.remove (removeOutcomeObserver replacement)', () => {
   it('apcore_client.remove.returns.true_when_present: removes by identity', () => {
     const client = new APCore();
-    const mw = new NoopMiddleware('removable');
-    client.use(mw);
-    expect(client.remove(mw)).toBe(true);
+    const obs = new NoopObserver('removable');
+    client.addOutcomeObserver(obs);
+    expect(client.removeOutcomeObserver(obs)).toBe(true);
   });
 
-  it('apcore_client.remove.returns.false_when_absent: returns false for never-added middleware', () => {
+  it('apcore_client.remove.returns.false_when_absent: returns false for never-added observer', () => {
     const client = new APCore();
-    expect(client.remove(new NoopMiddleware('never-added'))).toBe(false);
+    expect(client.removeOutcomeObserver(new NoopObserver('never-added'))).toBe(false);
   });
 
   it('apcore_client.remove.property.idempotent_true: second remove returns false', () => {
     const client = new APCore();
-    const mw = new NoopMiddleware('idem');
-    client.use(mw);
-    expect(client.remove(mw)).toBe(true);
-    expect(client.remove(mw)).toBe(false);
+    const obs = new NoopObserver('idem');
+    client.addOutcomeObserver(obs);
+    expect(client.removeOutcomeObserver(obs)).toBe(true);
+    expect(client.removeOutcomeObserver(obs)).toBe(false);
   });
 });

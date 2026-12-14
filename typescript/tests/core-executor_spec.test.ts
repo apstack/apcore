@@ -25,29 +25,21 @@
  *     returned instance, not on the passed-in one.
  */
 
-import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { describe, expect, it } from 'vitest';
 import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
-import { legacyExecutorSettings } from './fixtures/node-host.js';
-import { describe, it, expect } from 'vitest';
-import { Executor } from '../src/executor.js';
-import { Context, Identity } from '../src/context.js';
-import { TestConfig as Config } from './fixtures/settings-input.js';
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
 import { CancelToken } from '../src/cancel.js';
+import { Context, Identity } from '../src/context.js';
 import {
   CallDepthExceededError,
   ContextBindingError,
   InvalidInputError,
   ModuleNotFoundError,
 } from '../src/errors.js';
-import {
-  ExecutionStrategy,
-  PipelineStepNotFoundError,
-  StepNotReplaceableError,
-  type PipelineContext,
-  type Step,
-  type StepResult,
-} from '../src/pipeline.js';
+import { Executor } from '../src/executor.js';
 import { Registry } from '../src/registry/registry.js';
+import { legacyExecutorSettings } from './fixtures/node-host.js';
+import { TestConfig as Config } from './fixtures/settings-input.js';
 
 // ---------------------------------------------------------------------------
 // Minimal module + registry/executor helpers
@@ -70,34 +62,16 @@ async function makeRegistry(moduleId = 'test.echo'): Promise<Registry> {
   return reg;
 }
 
-async function makeExecutor(moduleId = 'test.echo', config: Config | null = null): Promise<Executor> {
-  return new Executor({ registry: await makeRegistry(moduleId), settings: legacyExecutorSettings(config), authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
-}
-
-// ---------------------------------------------------------------------------
-// Custom pipeline step used by configure_step contract tests
-// ---------------------------------------------------------------------------
-
-class NoopStep implements Step {
-  readonly name: string;
-  readonly description: string;
-  readonly removable = true;
-  readonly replaceable: boolean;
-
-  constructor(name: string, description = '', replaceable = true) {
-    this.name = name;
-    this.description = description;
-    this.replaceable = replaceable;
-  }
-
-  async execute(_ctx: PipelineContext): Promise<StepResult> {
-    return { action: 'continue' };
-  }
-}
-
-function strategyWith(...names: string[]): ExecutionStrategy {
-  const steps = names.map((n) => new NoopStep(n, `step ${n}`));
-  return new ExecutionStrategy('custom', steps);
+async function makeExecutor(
+  moduleId = 'test.echo',
+  config: Config | null = null,
+): Promise<Executor> {
+  return new Executor({
+    registry: await makeRegistry(moduleId),
+    settings: legacyExecutorSettings(config),
+    authorizer: new LocalTestAuthorizer(),
+    auditSink: new LocalTestAuditSink(),
+  });
 }
 
 // ===========================================================================
@@ -308,7 +282,11 @@ describe('Contract: Executor binding to Context', () => {
 
   it('core_executor.binding.error.CONTEXT_BINDING_ERROR: cross-executor conflict raises ContextBindingError', async () => {
     const exA = await makeExecutor();
-    const exB = new Executor({ registry: await makeRegistry(), authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
+    const exB = new Executor({
+      registry: await makeRegistry(),
+      authorizer: new LocalTestAuthorizer(),
+      auditSink: new LocalTestAuditSink(),
+    });
     const ctx = Context.create();
     const boundA = ctx._withExecutor(exA);
     expect(boundA.executor).toBe(exA);
@@ -333,68 +311,6 @@ describe('Contract: Executor binding to Context', () => {
     expect(bound2.executor).toBe(ex);
   });
 });
-
-// ===========================================================================
-// Contract: Pipeline.configure_step
-// ===========================================================================
-
-describe('Contract: Pipeline.configure_step', () => {
-  it('core_executor.configure_step.input.step_name.not_found: missing step_name fails lookup', () => {
-    const strat = strategyWith('alpha', 'beta');
-    expect(() => strat.configureStep('does_not_exist', new NoopStep('does_not_exist', ''))).toThrow(
-      PipelineStepNotFoundError,
-    );
-  });
-
-  it('core_executor.configure_step.error.PIPELINE_STEP_NOT_FOUND: absent step_name raises PIPELINE_STEP_NOT_FOUND', () => {
-    const strat = strategyWith('alpha');
-    let caught: unknown;
-    try {
-      strat.configureStep('ghost', new NoopStep('ghost', ''));
-    } catch (e) {
-      caught = e;
-    }
-    expect(caught).toBeInstanceOf(PipelineStepNotFoundError);
-    expect((caught as PipelineStepNotFoundError).code).toBe('PIPELINE_STEP_NOT_FOUND');
-  });
-
-  it('core_executor.configure_step.error.StepNotReplaceableError: non-replaceable step raises StepNotReplaceableError', () => {
-    const fixed = new NoopStep('fixed', '', /* replaceable */ false);
-    const strat = new ExecutionStrategy('custom', [fixed]);
-    expect(() => strat.configureStep('fixed', new NoopStep('fixed', ''))).toThrow(
-      StepNotReplaceableError,
-    );
-  });
-
-  it('core_executor.configure_step.side_effect.1.replace_in_place: replacing keeps one step and preserves position', () => {
-    const strat = strategyWith('alpha', 'beta', 'gamma');
-    const replacement = new NoopStep('beta', 'replaced beta');
-    strat.configureStep('beta', replacement);
-    const names = strat.stepNames();
-    expect(names).toEqual(['alpha', 'beta', 'gamma']);
-    expect(names.filter((n) => n === 'beta')).toHaveLength(1);
-    expect(strat.steps[1]).toBe(replacement);
-  });
-
-  it('core_executor.configure_step.property.idempotent_true: replacing the same step twice leaves exactly one', () => {
-    const strat = strategyWith('alpha', 'beta');
-    strat.configureStep('beta', new NoopStep('beta', 'v'));
-    const namesAfterFirst = strat.stepNames();
-    strat.configureStep('beta', new NoopStep('beta', 'v'));
-    expect(strat.stepNames()).toEqual(namesAfterFirst);
-    expect(strat.stepNames()).toEqual(['alpha', 'beta']);
-    expect(strat.stepNames().filter((n) => n === 'beta')).toHaveLength(1);
-  });
-
-  it('core_executor.configure_step.return.none: configureStep returns void on success', () => {
-    const strat = strategyWith('alpha');
-    expect(strat.configureStep('alpha', new NoopStep('alpha', ''))).toBeUndefined();
-  });
-});
-
-// ===========================================================================
-// Contract: Distributed cancellation
-// ===========================================================================
 
 describe('Contract: Distributed cancellation', () => {
   it('core_executor.distributed_cancellation.input.cancel_token_in_process: caller token carried on Context', () => {

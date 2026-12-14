@@ -4,8 +4,7 @@
  */
 
 import { type Clock, SystemClock } from '../clock.js';
-import type { Context } from '../context.js';
-import { Middleware } from '../middleware/index.js';
+import type { OutcomeObserver } from '../resources.js';
 
 export interface AlertThreshold {
   readonly errorRateThreshold?: number | null;
@@ -24,7 +23,7 @@ export interface AlertEvent {
   readonly monotonicMs: number;
 }
 
-export class ThresholdAlertMiddleware extends Middleware {
+export class ThresholdAlertObserver implements OutcomeObserver {
   private readonly _errorRateThreshold: number | null;
   private readonly _clearThreshold: number | null;
   private readonly _latencyMsThreshold: number | null;
@@ -36,7 +35,6 @@ export class ThresholdAlertMiddleware extends Middleware {
   private readonly _onAlert: ((event: AlertEvent) => void) | null;
   private readonly _samples = new Map<string, Array<{ isError: boolean; durationMs: number }>>();
   private readonly _firing = new Set<string>();
-  private readonly _starts = new WeakMap<Context, number>();
 
   constructor(options: {
     threshold?: AlertThreshold;
@@ -45,7 +43,6 @@ export class ThresholdAlertMiddleware extends Middleware {
     maxModules?: number;
     clock?: Clock;
   } = {}) {
-    super();
     const t = options.threshold ?? {};
     this._errorRateThreshold = t.errorRateThreshold ?? null;
     this._clearThreshold = t.clearThreshold ?? null;
@@ -149,44 +146,13 @@ export class ThresholdAlertMiddleware extends Middleware {
     }
   }
 
-  override before(
-    _moduleId: string,
-    _inputs: Record<string, unknown>,
-    context: Context,
-  ): undefined {
-    this._starts.set(context, this._clock.monotonicMs());
-    return undefined;
-  }
-
-  private _popDuration(context: Context): number {
-    const govDur = context.executionDurationMs;
-    if (typeof govDur === 'number' && Number.isFinite(govDur)) {
-      return Math.max(0, govDur);
-    }
-    const start = this._starts.get(context);
-    this._starts.delete(context);
-    return start === undefined ? 0 : Math.max(0, this._clock.monotonicMs() - start);
-  }
-
-  override after(
-    moduleId: string,
-    _inputs: Record<string, unknown>,
-    _output: Record<string, unknown>,
-    context: Context,
-  ): undefined {
-    const durationMs = this._popDuration(context);
-    this.recordOutcome(moduleId, { isError: false, durationMs });
-    return undefined;
-  }
-
-  override onError(
-    moduleId: string,
-    _inputs: Record<string, unknown>,
-    _error: Error,
-    context: Context,
-  ): undefined {
-    const durationMs = this._popDuration(context);
-    this.recordOutcome(moduleId, { isError: true, durationMs });
-    return undefined;
+  observe(redactedOutcome: unknown): void {
+    if (!redactedOutcome || typeof redactedOutcome !== 'object') return;
+    const snap = redactedOutcome as Record<string, unknown>;
+    const moduleId = typeof snap['moduleId'] === 'string' ? snap['moduleId'] : '';
+    if (!moduleId) return;
+    const isError = snap['moduleOutcome'] !== 'ok' || (snap['errorCode'] !== null && snap['errorCode'] !== undefined);
+    const durationMs = typeof snap['durationMs'] === 'number' && Number.isFinite(snap['durationMs']) ? Math.max(0, snap['durationMs']) : 0;
+    this.recordOutcome(moduleId, { isError, durationMs });
   }
 }

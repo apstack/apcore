@@ -17,13 +17,13 @@
  */
 
 import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
-import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, it, expect } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Executor } from '../src/executor.js';
 import { Registry } from '../src/registry/registry.js';
 import { Context } from '../src/context.js';
-import { Middleware } from '../src/middleware/base.js';
+import type { OutcomeObserver } from '../src/resources.js';
 import { InvalidInputError, ModuleError, SchemaValidationError } from '../src/errors.js';
 
 // --------------------------------------------------------------------------- //
@@ -92,13 +92,13 @@ function makeBadChunkModule(badChunk: unknown) {
 function makeExecutor(
   module: unknown = null,
   moduleId = 'test.module',
-  middlewares: Middleware[] | null = null,
+  outcomeObservers?: OutcomeObserver[],
 ): Executor {
   const reg = new Registry();
   if (module !== null) {
     reg.register(moduleId, module as never);
   }
-  return new Executor({ registry: reg, middlewares, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
+  return new Executor({ registry: reg, outcomeObservers, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 }
 
 async function collect(
@@ -337,17 +337,13 @@ describe('streaming — side effects', () => {
 
   it('streaming.stream.side_effect.deep_merge_accumulation: nested chunks deep-merged, right wins for scalars', async () => {
     let captured: Record<string, unknown> = {};
-    class CaptureAfter extends Middleware {
-      override after(
-        _moduleId: string,
-        _inputs: Record<string, unknown>,
-        output: Record<string, unknown>,
-      ): null {
-        captured = { ...output };
-        return null;
-      }
-    }
-    const ex = makeExecutor(makeNestedMergeModule(), 'merge', [new CaptureAfter()]);
+    const captureObserver: OutcomeObserver = {
+      observe(redactedOutcome: unknown) {
+        const snap = redactedOutcome as { redactedOutput: Record<string, unknown> };
+        captured = { ...snap.redactedOutput };
+      },
+    };
+    const ex = makeExecutor(makeNestedMergeModule(), 'merge', [captureObserver]);
     const stream = ex.streamWithCompletion('merge', {});
     for await (const _chunk of stream.chunks) { /* Drain to settle the invocation. */ }
     await expect(stream.completion).resolves.toMatchObject({
@@ -368,24 +364,20 @@ describe('streaming — side effects', () => {
   it('streaming.stream.side_effect.after_middleware_post_accumulation: observes merged output after the producer', async () => {
     const order: string[] = [];
     let captured: Record<string, unknown> = {};
-    class OrderMiddleware extends Middleware {
-      override after(
-        _moduleId: string,
-        _inputs: Record<string, unknown>,
-        output: Record<string, unknown>,
-      ): null {
+    const orderObserver: OutcomeObserver = {
+      observe(redactedOutcome: unknown) {
+        const snap = redactedOutcome as { redactedOutput: Record<string, unknown> };
         order.push('after');
-        captured = { ...output };
-        return null;
-      }
-    }
+        captured = { ...snap.redactedOutput };
+      },
+    };
     const module = makeNestedMergeModule();
     const producer = module.stream;
     module.stream = async function* (...args: Parameters<typeof producer>) {
       order.push('stream');
       yield* producer(...args);
     };
-    const ex = makeExecutor(module, 'merge', [new OrderMiddleware()]);
+    const ex = makeExecutor(module, 'merge', [orderObserver]);
     const chunks = await collect(ex.stream('merge', {}));
     expect(chunks).toHaveLength(2);
     expect(order).toEqual(['stream', 'after']);

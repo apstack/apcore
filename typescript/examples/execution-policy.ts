@@ -31,7 +31,7 @@ import {
   APCore,
   ApprovalDeniedError,
   AllowAllAuthorizer,
-  NoopAuditSink,
+  InMemoryAuditSink,
   Context,
   ExecutionPolicy,
   PolicyRule,
@@ -74,7 +74,7 @@ const policy = new ExecutionPolicy(
 // 2. Register tools that are NAIVE about governance — none declares
 //    requiresApproval. The policy governs them from the outside.
 // ---------------------------------------------------------------------------
-const options = { policy, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() };
+const options = { policy, authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() };
 const client = new APCore({
   ...options,
   approvalHandler: {

@@ -8,10 +8,17 @@ import type { AuthorizationPhase, DecisionVerdict } from './authorizer.js';
 export type AuditPhase = 'intent' | 'outcome';
 export type AuditOutcome = 'ok' | 'error' | 'denied' | 'approval_pending' | 'cancelled' | 'unknown';
 export type ExecutionState = 'not_executed' | 'unknown' | 'executed';
-export type AuditStatus = 'recorded' | 'reservation_failed' | 'post_commit_failed' | 'dropped_fail_open';
+export type CommitState = 'not_applicable' | 'not_started' | 'committed' | 'rolled_back' | 'unknown';
+export type AuditStatus =
+  | 'disabled'
+  | 'recorded'
+  | 'reservation_failed'
+  | 'pre_dispatch_outcome_failed'
+  | 'post_commit_failed'
+  | 'dropped_fail_open';
 export type ModuleOutcome = 'ok' | 'error' | 'cancelled' | 'unknown';
 export type AuditFailurePolicy = 'fail_closed' | 'fail_open';
-export type AuditApprovalStatus = 'not_required' | 'approved' | 'rejected' | 'pending' | 'timeout';
+export type AuditApprovalStatus = 'not_required' | 'approved' | 'rejected' | 'pending' | 'timeout' | 'expired';
 
 export interface AuditRecord {
   readonly auditId: string;
@@ -34,6 +41,7 @@ export interface AuditRecord {
   readonly approvalStatus: AuditApprovalStatus;
   readonly approvalCorrelationId: string | null;
   readonly executionState: ExecutionState;
+  readonly commitState?: CommitState;
   readonly outcome: AuditOutcome;
   readonly errorCode: string | null;
   readonly durationMs: number;
@@ -48,7 +56,7 @@ export interface AuditAck {
 }
 
 export interface AuditRecoveryPayload {
-  readonly auditId: string;
+  readonly auditId: string | null;
   readonly attemptId: string;
   readonly traceId: string;
   readonly idempotencyKey: string | null;
@@ -56,6 +64,7 @@ export interface AuditRecoveryPayload {
   readonly executed: boolean | null;
   readonly auditStatus: AuditStatus;
   readonly moduleOutcome: ModuleOutcome;
+  readonly commitState?: CommitState;
   readonly moduleErrorCode?: string | null;
   readonly retryable: boolean;
 }
@@ -70,12 +79,14 @@ export function auditRecoveryToDetails(payload: AuditRecoveryPayload): Record<st
     executed: payload.executed,
     audit_status: payload.auditStatus,
     module_outcome: payload.moduleOutcome,
+    commit_state: payload.commitState ?? 'not_applicable',
     module_error_code: payload.moduleErrorCode ?? null,
     retryable: payload.retryable,
   };
 }
 
 export interface AuditSink {
+  readonly discardsRecords?: boolean;
   record(entry: AuditRecord): Promise<AuditAck> | AuditAck;
 }
 
@@ -85,8 +96,15 @@ export class InMemoryAuditSink implements AuditSink {
   private readonly _maxEntries: number | null;
 
   constructor(options: { acknowledge?: boolean; maxEntries?: number | null } = {}) {
+    const maxEntries = options.maxEntries ?? null;
+    if (
+      maxEntries !== null &&
+      (typeof maxEntries !== 'number' || !Number.isInteger(maxEntries) || maxEntries <= 0)
+    ) {
+      throw new RangeError(`InMemoryAuditSink maxEntries must be a positive integer, got ${String(maxEntries)}`);
+    }
     this._acknowledge = options.acknowledge ?? true;
-    this._maxEntries = options.maxEntries ?? null;
+    this._maxEntries = maxEntries;
   }
 
   get records(): readonly AuditRecord[] {
@@ -98,8 +116,10 @@ export class InMemoryAuditSink implements AuditSink {
   }
 
   async record(entry: AuditRecord): Promise<AuditAck> {
-    if (this._maxEntries !== null && this._records.length >= this._maxEntries) {
-      this._records.shift();
+    if (this._maxEntries !== null) {
+      while (this._records.length >= this._maxEntries) {
+        this._records.shift();
+      }
     }
     this._records.push(entry);
     if (!this._acknowledge) {
@@ -118,7 +138,14 @@ export class InMemoryAuditSink implements AuditSink {
 }
 
 export class NoopAuditSink implements AuditSink {
+  readonly discardsRecords = true;
+
   async record(entry: AuditRecord): Promise<AuditAck> {
     return Object.freeze({ acknowledged: true, recordId: entry.auditId });
   }
+}
+
+export function isDiscardingAuditSink(sink: AuditSink | null | undefined): boolean {
+  if (sink == null) return false;
+  return sink instanceof NoopAuditSink || sink.discardsRecords === true;
 }

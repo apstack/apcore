@@ -4,8 +4,7 @@
  */
 
 import { type Clock, SystemClock } from '../clock.js';
-import type { Context } from '../context.js';
-import { Middleware } from '../middleware/index.js';
+import type { OutcomeObserver } from '../resources.js';
 
 export interface ModuleUsageStats {
   readonly moduleId: string;
@@ -130,55 +129,20 @@ export class UsageCollector {
   }
 }
 
-export class UsageMiddleware extends Middleware {
+export class UsageObserver implements OutcomeObserver {
   private readonly _collector: UsageCollector;
-  private readonly _clock: Clock;
-  private readonly _starts = new WeakMap<Context, number>();
 
-  constructor(collector: UsageCollector, clock: Clock = new SystemClock()) {
-    super();
+  constructor(collector: UsageCollector) {
     this._collector = collector;
-    this._clock = clock;
   }
 
-  override before(
-    _moduleId: string,
-    _inputs: Record<string, unknown>,
-    context: Context,
-  ): undefined {
-    this._starts.set(context, this._clock.monotonicMs());
-    return undefined;
-  }
-
-  private _popDuration(context: Context): number {
-    const govDur = context.executionDurationMs;
-    if (typeof govDur === 'number' && Number.isFinite(govDur)) {
-      return Math.max(0, govDur);
-    }
-    const start = this._starts.get(context);
-    this._starts.delete(context);
-    return start === undefined ? 0 : Math.max(0, this._clock.monotonicMs() - start);
-  }
-
-  override after(
-    moduleId: string,
-    _inputs: Record<string, unknown>,
-    _output: Record<string, unknown>,
-    context: Context,
-  ): undefined {
-    const durationMs = this._popDuration(context);
-    this._collector.recordCall(moduleId, { isError: false, durationMs });
-    return undefined;
-  }
-
-  override onError(
-    moduleId: string,
-    _inputs: Record<string, unknown>,
-    _error: Error,
-    context: Context,
-  ): undefined {
-    const durationMs = this._popDuration(context);
-    this._collector.recordCall(moduleId, { isError: true, durationMs });
-    return undefined;
+  observe(redactedOutcome: unknown): void {
+    if (!redactedOutcome || typeof redactedOutcome !== 'object') return;
+    const snap = redactedOutcome as Record<string, unknown>;
+    const moduleId = typeof snap['moduleId'] === 'string' ? snap['moduleId'] : '';
+    if (!moduleId) return;
+    const isError = snap['moduleOutcome'] !== 'ok' || (snap['errorCode'] !== null && snap['errorCode'] !== undefined);
+    const durationMs = typeof snap['durationMs'] === 'number' && Number.isFinite(snap['durationMs']) ? Math.max(0, snap['durationMs']) : 0;
+    this._collector.recordCall(moduleId, { isError, durationMs });
   }
 }

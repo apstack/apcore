@@ -16,9 +16,9 @@
  * and intentionally not pinned.
  */
 
-import { describe, it, expect } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { describe, expect, it } from 'vitest';
 import { ExecutionCancelledError } from '../src/cancel.js';
 import {
   ACLDeniedError,
@@ -32,7 +32,7 @@ import {
   InternalError,
   InvalidInputError,
   ModuleDisabledError,
-  ModuleError,
+  type ModuleError,
   ModuleExecuteError,
   ModuleNotFoundError,
   ModuleTimeoutError,
@@ -40,7 +40,6 @@ import {
   USER_FIXABLE_BY_CODE,
   VersionConstraintError,
 } from '../src/errors.js';
-import { ConfigurationError } from '../src/pipeline.js';
 import { findFixturesRoot } from './spec-repo.js';
 
 const FIXTURES_ROOT = findFixturesRoot();
@@ -56,7 +55,8 @@ const CONSTRUCT: Record<string, () => ModuleError> = {
   MODULE_NOT_FOUND: () => new ModuleNotFoundError('m.x'),
   VERSION_CONSTRAINT_INVALID: () => new VersionConstraintError('>>1', 'bad'),
   DEPENDENCY_NOT_FOUND: () => new DependencyNotFoundError('m.x', 'm.y'),
-  DEPENDENCY_VERSION_MISMATCH: () => new DependencyVersionMismatchError('m.x', 'm.y', '>=2', '1.0.0'),
+  DEPENDENCY_VERSION_MISMATCH: () =>
+    new DependencyVersionMismatchError('m.x', 'm.y', '>=2', '1.0.0'),
   ACL_DENIED: () => new ACLDeniedError('a.b', 'c.d'),
   APPROVAL_DENIED: () => new ApprovalDeniedError(null, 'm.x'),
   APPROVAL_TIMEOUT: () => new ApprovalTimeoutError(null, 'm.x'),
@@ -68,13 +68,16 @@ const CONSTRUCT: Record<string, () => ModuleError> = {
   GENERAL_INTERNAL_ERROR: () => new InternalError(),
   MODULE_EXECUTE_ERROR: () => new ModuleExecuteError('m.x', 'boom'),
   EXECUTION_CANCELLED: () => new ExecutionCancelledError(),
-  PIPELINE_CONFIGURATION_ERROR: () => new ConfigurationError('bad pipeline'),
 };
 
 describe('Conformance: error recovery metadata (retryable + user_fixable)', () => {
   const fixture = loadFixture('error_recovery_metadata');
 
-  const coreCases = (fixture.test_cases as any[]).filter((tc) => CONSTRUCT[tc.code] !== undefined);
+  // PIPELINE_CONFIGURATION_ERROR is retired in 0.35 along with the editable pipeline,
+  // so there is no typed constructor left to exercise.
+  const coreCases = (fixture.test_cases as any[]).filter(
+    (tc) => tc.code !== 'PIPELINE_CONFIGURATION_ERROR' && CONSTRUCT[tc.code] !== undefined,
+  );
 
   coreCases.forEach((tc: any) => {
     it(tc.id, () => {

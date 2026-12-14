@@ -1,10 +1,10 @@
 import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
-import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, expect, it } from 'vitest';
 import { Executor, redactSensitive } from '../src/executor.js';
 import { Registry } from '../src/registry/registry.js';
 import { Context } from '../src/context.js';
-import { Middleware } from '../src/middleware/base.js';
+import type { OutcomeObserver } from '../src/resources.js';
 import { jsonSchemaToTypeBox } from '../src/schema/loader-pure.js';
 
 const replacement = '***REDACTED***';
@@ -44,12 +44,13 @@ describe('local JSON Schema references preserve sensitive redaction', () => {
     });
     const input = { value: 'private-value', public: 'public-value' };
     let capture: unknown;
-    const executor = new Executor({ registry, middlewares: [new class extends Middleware {
-      override after(_id: string, _inputs: Record<string, unknown>, _output: Record<string, unknown>, context: Context) {
-        capture = [context.redactedInputs, context.redactedOutput];
-        return null;
-      }
-    }], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
+    const obs: OutcomeObserver = {
+      observe(redactedOutcome: unknown) {
+        const snap = redactedOutcome as { redactedInputs: unknown; redactedOutput: unknown };
+        capture = [snap.redactedInputs, snap.redactedOutput];
+      },
+    };
+    const executor = new Executor({ registry, outcomeObservers: [obs], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await expect(executor.call('demo.echo', input)).resolves.toEqual(input);
     const redacted = { value: replacement, public: 'public-value' };
     expect(capture).toEqual([redacted, redacted]);

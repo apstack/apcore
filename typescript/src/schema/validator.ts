@@ -2,22 +2,31 @@
  * SchemaValidator — validates runtime data against TypeBox schemas.
  */
 
-import { Kind, type TSchema } from '@sinclair/typebox';
-import { Value, type ValueError } from '@sinclair/typebox/value';
+import type { TSchema } from '@sinclair/typebox';
 import { ValueErrorType } from '@sinclair/typebox/errors';
-import type { SchemaValidationErrorDetail, SchemaValidationResult } from './types.js';
-import { validationResultToError } from './types.js';
+import { Value, type ValueError } from '@sinclair/typebox/value';
 import { KEYWORD_MARKER } from './constants.js';
 import { FORMAT_VALIDATORS, withFormatsAsAnnotations } from './formats.js';
 import {
-  convertedApplicatorFailure, isArtifactValidationSchema, withArtifactReferences, withExactTypeBoxMultipleOf,
+  convertedApplicatorFailure,
+  isArtifactValidationSchema,
+  withArtifactReferences,
+  withExactTypeBoxMultipleOf,
 } from './loader-pure.js';
+import type { SchemaValidationErrorDetail, SchemaValidationResult } from './types.js';
+import { validationResultToError } from './types.js';
 
 function artifactValidationFailure(errorCode = 'SCHEMA_VALIDATION_ERROR'): SchemaValidationResult {
   return {
     valid: false,
     errorCode,
-    errors: [{ path: '', keyword: 'x-artifact-ref', message: 'Value does not satisfy the artifact-enabled schema' }],
+    errors: [
+      {
+        path: '',
+        keyword: 'x-artifact-ref',
+        message: 'Value does not satisfy the artifact-enabled schema',
+      },
+    ],
   };
 }
 
@@ -171,7 +180,7 @@ export function coerceValue(value: unknown, schema: unknown): unknown {
  *
  * `coerceTypes` is a **library-level** knob, for a caller validating its own
  * untyped input (a CLI parsing argv, a form handler). It does **not** reach the
- * module-invocation boundary: `builtin-steps.ts` holds a
+ * module-invocation boundary: `governed.ts` holds a
  * `new SchemaValidator(false)` and never coerces, under any host configuration
  * (TYPE_MAPPING §17.3). There is no `schema.validation.coerce_types` setting —
  * a module's contract has to mean the same thing regardless of who loaded it.
@@ -220,7 +229,8 @@ export class SchemaValidator {
     const declaredSchema = withArtifactReferences(schema);
     const validationSchema = withExactTypeBoxMultipleOf(declaredSchema);
     return withFormatsAsAnnotations(declaredSchema, () =>
-      this._validate(this._coerce(data, validationSchema), validationSchema));
+      this._validate(this._coerce(data, validationSchema), validationSchema),
+    );
   }
 
   /**
@@ -345,7 +355,13 @@ export class SchemaValidator {
     if (matchCount > 1) {
       return {
         valid: false,
-        errors: [{ path: '', message: `oneOf: expected exactly 1 match, got ${matchCount}`, keyword: 'oneOf' }],
+        errors: [
+          {
+            path: '',
+            message: `oneOf: expected exactly 1 match, got ${matchCount}`,
+            keyword: 'oneOf',
+          },
+        ],
         errorCode: 'SCHEMA_UNION_AMBIGUOUS',
       };
     }
@@ -390,12 +406,13 @@ export class SchemaValidator {
   /** Apply the branch semantics the marked union's originating keyword implies. */
   private _unionFailure(data: unknown, union: TSchema): SchemaValidationResult | null {
     const keyword = (union as Record<string, unknown>)[KEYWORD_MARKER];
-    return keyword === 'oneOf'
-      ? this._oneOfFailure(data, union)
-      : this._anyOfFailure(data, union);
+    return keyword === 'oneOf' ? this._oneOfFailure(data, union) : this._anyOfFailure(data, union);
   }
 
-  private _validateAndReturn(data: Record<string, unknown>, schema: TSchema): Record<string, unknown> {
+  private _validateAndReturn(
+    data: Record<string, unknown>,
+    schema: TSchema,
+  ): Record<string, unknown> {
     const declaredSchema = withArtifactReferences(schema);
     const validationSchema = withExactTypeBoxMultipleOf(declaredSchema);
     return withFormatsAsAnnotations(declaredSchema, () => {
@@ -435,7 +452,12 @@ export class SchemaValidator {
     return unique.length > 0;
   }
 
-  private _walkFormats(data: unknown, schema: Record<string, unknown>, path: string, warnings: string[]): void {
+  private _walkFormats(
+    data: unknown,
+    schema: Record<string, unknown>,
+    path: string,
+    warnings: string[],
+  ): void {
     if (typeof schema !== 'object' || schema === null) return;
 
     // Union (a `type` array, `anyOf` or `oneOf`): the format annotation lives on
@@ -463,7 +485,11 @@ export class SchemaValidator {
     }
 
     // String with format annotation
-    if (schema['type'] === 'string' && typeof schema['format'] === 'string' && typeof data === 'string') {
+    if (
+      schema['type'] === 'string' &&
+      typeof schema['format'] === 'string' &&
+      typeof data === 'string'
+    ) {
       const format = schema['format'] as string;
       const validator = FORMAT_VALIDATORS[format];
       if (validator && !validator(data)) {
@@ -473,7 +499,12 @@ export class SchemaValidator {
     }
 
     // Object: recurse into declared properties and the additionalProperties schema
-    if (schema['type'] === 'object' && typeof data === 'object' && data !== null && !Array.isArray(data)) {
+    if (
+      schema['type'] === 'object' &&
+      typeof data === 'object' &&
+      data !== null &&
+      !Array.isArray(data)
+    ) {
       this._walkObjectFormats(data as Record<string, unknown>, schema, path, warnings);
     }
 
@@ -514,46 +545,80 @@ export class SchemaValidator {
 
   private _collectErrors(schema: TSchema, data: unknown): SchemaValidationErrorDetail[] {
     const raw = [...Value.Errors(schema, data)];
-    const missing = new Set(raw.filter((error) => error.type === ValueErrorType.ObjectRequiredProperty).map((error) => error.path));
+    const missing = new Set(
+      raw
+        .filter((error) => error.type === ValueErrorType.ObjectRequiredProperty)
+        .map((error) => error.path),
+    );
     const errors: SchemaValidationErrorDetail[] = [];
     for (const error of raw) {
-      if (missing.has(error.path) && error.type !== ValueErrorType.ObjectRequiredProperty && error.value === undefined) continue;
+      if (
+        missing.has(error.path) &&
+        error.type !== ValueErrorType.ObjectRequiredProperty &&
+        error.value === undefined
+      )
+        continue;
       // TypeBox adds aggregate intersection failures beside the precise causes.
-      if (error.type === ValueErrorType.Intersect && raw.some((other) => other !== error && other.path.startsWith(error.path))) continue;
+      if (
+        error.type === ValueErrorType.Intersect &&
+        raw.some((other) => other !== error && other.path.startsWith(error.path))
+      )
+        continue;
       const detail = this._typeboxErrorToDetail(error);
-      if (!errors.some((item) => item.path === detail.path && item.keyword === detail.keyword)) errors.push(detail);
+      if (!errors.some((item) => item.path === detail.path && item.keyword === detail.keyword))
+        errors.push(detail);
     }
     return errors;
   }
 
   private _typeboxErrorToDetail(error: ValueError): SchemaValidationErrorDetail {
     const type = ValueErrorType[error.type];
-    const suffix = type.replace(/^(Array|BigInt|Date|Integer|Number|Object|String|Tuple|Uint8Array)/, '');
+    const suffix = type.replace(
+      /^(Array|BigInt|Date|Integer|Number|Object|String|Tuple|Uint8Array)/,
+      '',
+    );
     const keywords: Record<string, string> = {
-      Contains: 'contains', MaxContains: 'maxContains', MinContains: 'minContains',
-      MaxItems: 'maxItems', MinItems: 'minItems', UniqueItems: 'uniqueItems',
-      ExclusiveMaximum: 'exclusiveMaximum', ExclusiveMinimum: 'exclusiveMinimum',
-      Maximum: 'maximum', Minimum: 'minimum', MultipleOf: 'multipleOf',
-      AdditionalProperties: 'additionalProperties', MaxProperties: 'maxProperties',
-      MinProperties: 'minProperties', RequiredProperty: 'required',
-      Format: 'format', FormatUnknown: 'format', MaxLength: 'maxLength', MinLength: 'minLength', Pattern: 'pattern',
+      Contains: 'contains',
+      MaxContains: 'maxContains',
+      MinContains: 'minContains',
+      MaxItems: 'maxItems',
+      MinItems: 'minItems',
+      UniqueItems: 'uniqueItems',
+      ExclusiveMaximum: 'exclusiveMaximum',
+      ExclusiveMinimum: 'exclusiveMinimum',
+      Maximum: 'maximum',
+      Minimum: 'minimum',
+      MultipleOf: 'multipleOf',
+      AdditionalProperties: 'additionalProperties',
+      MaxProperties: 'maxProperties',
+      MinProperties: 'minProperties',
+      RequiredProperty: 'required',
+      Format: 'format',
+      FormatUnknown: 'format',
+      MaxLength: 'maxLength',
+      MinLength: 'minLength',
+      Pattern: 'pattern',
     };
     let keyword = keywords[suffix] ?? 'type';
     if (error.type === ValueErrorType.Union) keyword = 'enum' in error.schema ? 'enum' : 'anyOf';
     if (error.type === ValueErrorType.Literal) keyword = 'enum' in error.schema ? 'enum' : 'const';
     if (error.type === ValueErrorType.Intersect) keyword = 'allOf';
     if (error.type === ValueErrorType.Not) keyword = 'not';
-    const applicator = error.type === ValueErrorType.Kind
-      ? convertedApplicatorFailure(error.schema, error.value)
-      : null;
-    if (error.type === ValueErrorType.Kind) keyword = applicator ?? String(error.schema[KEYWORD_MARKER] ?? 'type');
-    const fieldPath = error.type === ValueErrorType.ObjectRequiredProperty ||
+    const applicator =
+      error.type === ValueErrorType.Kind
+        ? convertedApplicatorFailure(error.schema, error.value)
+        : null;
+    if (error.type === ValueErrorType.Kind)
+      keyword = applicator ?? String(error.schema[KEYWORD_MARKER] ?? 'type');
+    const fieldPath =
+      error.type === ValueErrorType.ObjectRequiredProperty ||
       error.type === ValueErrorType.ObjectAdditionalProperties;
     return {
       path: fieldPath ? error.path.replace(/\/[^/]*$/, '') : error.path,
-      message: applicator !== null && applicator !== 'type'
-        ? `Value does not satisfy the ${keyword} schema constraint`
-        : error.message,
+      message:
+        applicator !== null && applicator !== 'type'
+          ? `Value does not satisfy the ${keyword} schema constraint`
+          : error.message,
       keyword,
     };
   }

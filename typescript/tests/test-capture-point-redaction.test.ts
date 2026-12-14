@@ -22,7 +22,7 @@ import { describe, it, expect } from 'vitest';
 
 import { APCore } from './fixtures/node-host.js';
 import { TestConfig as Config } from './fixtures/settings-input.js';
-import { Middleware } from '../src/middleware/base.js';
+import type { OutcomeObserver } from '../src/resources.js';
 
 const SECRET = 'sk-abcdef123456';
 
@@ -33,28 +33,17 @@ const EchoIn = Type.Object({
 });
 const EchoOut = Type.Object({ echoed: Type.String(), label: Type.String() });
 
-class Capture extends Middleware {
+class Capture implements OutcomeObserver {
   inputs: Record<string, unknown> | null = null;
   output: Record<string, unknown> | null = null;
 
-  override before(_id: string, _inputs: Record<string, unknown>, context: unknown): null {
-    this.inputs = (context as { redactedInputs: Record<string, unknown> | null }).redactedInputs;
-    return null;
-  }
-
-  override after(
-    _id: string,
-    _inputs: Record<string, unknown>,
-    _output: Record<string, unknown>,
-    context: unknown,
-  ): null {
-    const c = context as {
+  observe(redactedOutcome: unknown): void {
+    const snap = redactedOutcome as {
       redactedInputs: Record<string, unknown> | null;
       redactedOutput: Record<string, unknown> | null;
     };
-    this.inputs = c.redactedInputs;
-    this.output = c.redactedOutput;
-    return null;
+    this.inputs = snap.redactedInputs;
+    this.output = snap.redactedOutput;
   }
 }
 
@@ -71,7 +60,7 @@ function harness(redaction: Record<string, unknown> | null) {
     },
   });
   const seen = new Capture();
-  client.use(seen);
+  client.addOutcomeObserver(seen);
   return { client, seen };
 }
 
@@ -145,7 +134,7 @@ describe('the defaults still apply', () => {
         },
       });
       const seen = new Capture();
-      client.use(seen);
+      client.addOutcomeObserver(seen);
       await client.call('executor.test.secret', { password: 'hunter2', keep: 'v' });
 
       expect(seen.inputs?.password).toBe('***REDACTED***');

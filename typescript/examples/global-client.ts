@@ -1,12 +1,12 @@
 /**
  * Global client example — module-level APCore instance for minimal boilerplate.
  */
-import { AllowAllAuthorizer, NoopAuditSink } from 'apcore-js';
+import { AllowAllAuthorizer, InMemoryAuditSink } from 'apcore-js';
 import { Type } from '@sinclair/typebox';
 import { APCore } from 'apcore-js';
 
 // Module-level client — no explicit initialization needed
-const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
+const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
 
 // Register a module
 client.module({

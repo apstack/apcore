@@ -12,12 +12,12 @@ import {
   Executor,
   FakeClock,
   InMemoryAuditSink,
-  InMemoryGovernedApprovalHandler,
+  InMemoryApprovalHandler,
   ModuleError,
   Registry,
-  ThresholdAlertMiddleware,
+  ThresholdAlertObserver,
   UsageCollector,
-  UsageMiddleware,
+  UsageObserver,
   canonicalArgsDigest,
   createAnnotations,
   deadlineRaceErrorCode,
@@ -35,9 +35,9 @@ import {
   type AuthorizationRequest,
   type AuthorizerVisibilityDecision,
   type CancelReason,
-  type GovernedApprovalHandler,
+  type ApprovalHandler,
 } from '../src/index.js';
-import { Middleware } from '../src/middleware/index.js';
+import type { OutcomeObserver } from '../src/resources.js';
 import type { ModuleDescriptor } from '../src/registry/types.js';
 import { findFixturesRoot } from './spec-repo.js';
 
@@ -52,7 +52,6 @@ describe('governed authorization deadline', () => {
     });
     return new Executor({
       registry,
-      governed: true,
       authorizer,
       auditSink: new InMemoryAuditSink(),
       clock,
@@ -107,7 +106,6 @@ describe('governed compiled schemas', () => {
     });
     const executor = new Executor({
       registry,
-      governed: true,
       authorizer: new AllowAllAuthorizer(),
       auditSink: new InMemoryAuditSink(),
     });
@@ -163,7 +161,7 @@ describe('two_phase_authorization.json', () => {
             };
           },
         );
-        const exe = new Executor({ registry: reg, governed: true, authorizer: auth });
+        const exe = new Executor({ registry: reg, authorizer: auth });
         const page = exe.listCallable(ctx);
         const desc = exe.getCallableDescriptor(moduleId, ctx);
         const visible = page.items.some((i) => i.moduleId === moduleId);
@@ -217,7 +215,6 @@ describe('two_phase_authorization.json', () => {
 
       const exe = new Executor({
         registry: reg,
-        governed: true,
         authorizer: auth,
         auditSink: new InMemoryAuditSink(),
         normalizers: [
@@ -303,6 +300,23 @@ describe('final_snapshot_approval_binding.json', () => {
       const clock = new FakeClock(1000);
       const baseInputs: Record<string, unknown> = { amount: 42, secret: 's3cr3t' };
       const handle = reg.currentGenerationHandle(moduleId);
+      const { canonicalizeAuthorityScope, createApprovalScope } = await import('../src/approval-scope.js');
+      const { sha256Hex } = await import('../src/utils/sha256.js');
+      const liveReq = Boolean(tc['live_requires_approval']);
+      const regReq = Boolean(tc['registry_requires_approval']);
+      const strictPol = tc['execution_policy_strict'] !== false;
+      const reqDigest = await sha256Hex(
+        JSON.stringify({
+          ann_destructive: false,
+          ann_requires_approval: liveReq || regReq,
+          needs_approval: liveReq || regReq,
+          p1_metadata: null,
+          p1_requires: false,
+          p2_metadata: null,
+          p2_requires: false,
+          policy_requires: Boolean(strictPol && (liveReq || regReq)),
+        }),
+      );
       const binding: ApprovalBinding = {
         registryNamespace: reg.registryNamespace,
         resolvedModuleId: moduleId,
@@ -312,9 +326,16 @@ describe('final_snapshot_approval_binding.json', () => {
         callerId: null,
         identityProjection: null,
         canonicalArgsDigest: await canonicalArgsDigest(baseInputs),
+        scope: createApprovalScope({
+          entryId: 'default',
+          partitionId: 'default',
+          authorityScope: canonicalizeAuthorityScope({}),
+          approvalRequirementDigest: reqDigest,
+          revocationEpoch: 0,
+        }),
       };
 
-      const innerHandler = new InMemoryGovernedApprovalHandler('approved');
+      const innerHandler = new InMemoryApprovalHandler('approved');
       const supplyCred = tc['supply_credential'] as string | undefined;
       const mode = String(tc['handler_mode']);
 
@@ -330,7 +351,7 @@ describe('final_snapshot_approval_binding.json', () => {
         releaseBarrier = resolve;
       });
 
-      const spyHandler: GovernedApprovalHandler = {
+      const spyHandler: ApprovalHandler = {
         async requestApproval(request: ApprovalRequest): Promise<ApprovalResult> {
           approvalRequests += 1;
           return await innerHandler.requestApproval(request);
@@ -374,11 +395,10 @@ describe('final_snapshot_approval_binding.json', () => {
       });
       const exe = new Executor({
         registry: reg,
-        governed: true,
         authorizer: new AllowAllAuthorizer(),
         auditSink: sink,
         auditFailurePolicy: 'fail_closed',
-        governedApprovalHandler: mode === 'none' ? null : spyHandler,
+        approvalHandler: mode === 'none' ? null : spyHandler,
         policy,
         clock,
       });
@@ -452,7 +472,7 @@ describe('audit_side_effect_semantics.json', () => {
       execute: () => ({ ok: true }),
     });
     const executor = new Executor({
-      registry, governed: true, authorizer: new AllowAllAuthorizer(), auditFailurePolicy: 'fail_open',
+      registry, authorizer: new AllowAllAuthorizer(), auditFailurePolicy: 'fail_open',
       auditSink: { record: (record) => ({ acknowledged: record.phase === 'outcome', recordId: record.auditId }) },
     });
     const parent = Context.create();
@@ -479,7 +499,7 @@ describe('audit_side_effect_semantics.json', () => {
       execute: () => { throw new Error('execution must not start'); },
     });
     const executor = new Executor({
-      registry, governed: true, authorizer: new AllowAllAuthorizer(),
+      registry, authorizer: new AllowAllAuthorizer(),
       auditSink: { record: (record) => ({ acknowledged: record.phase !== 'intent', recordId: record.auditId }) },
     });
     const stream = executor.streamWithCompletion('audit.capture', {});
@@ -509,7 +529,7 @@ describe('audit_side_effect_semantics.json', () => {
     });
     const handle = registry.currentGenerationHandle(moduleId);
     const sink = new InMemoryAuditSink();
-    const executor = new Executor({ registry, governed: true, authorizer: new AllowAllAuthorizer(), auditSink: sink });
+    const executor = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink: sink });
     const token = new CancelToken();
     const capture = Context.create(null, null, token).withAuditDiagnosticCapture();
     const result = executor.call(moduleId, {}, capture.context);
@@ -567,22 +587,21 @@ describe('audit_side_effect_semantics.json', () => {
         },
       };
 
-      class ObserverMw extends Middleware {
-        override after(): Record<string, unknown> | undefined {
-          orderLog.push('after');
-          return tc['after_replacement'] as Record<string, unknown> | undefined;
-        }
-
-        override onError(): Record<string, unknown> | undefined {
-          orderLog.push('on_error');
-          return tc['on_error_recovery'] as Record<string, unknown> | undefined;
-        }
-      }
+      const observer: OutcomeObserver = {
+        observe(redactedOutcome: unknown): void {
+          const snap = redactedOutcome as { moduleOutcome: string; errorCode: string | null };
+          if (snap.errorCode !== null || snap.moduleOutcome === 'error') {
+            orderLog.push('on_error');
+          } else {
+            orderLog.push('after');
+          }
+        },
+      };
 
       const reg = new Registry();
       await reg.register(moduleId, mod, moduleVersion);
 
-      const handler = new InMemoryGovernedApprovalHandler('approved');
+      const handler = new InMemoryApprovalHandler('approved');
       const callInputs: Record<string, unknown> = { target: 'prod', api_key: 'super-secret-value' };
       if (tc['with_approval_correlation']) {
         const handle = reg.currentGenerationHandle(moduleId);
@@ -606,12 +625,11 @@ describe('audit_side_effect_semantics.json', () => {
       const sinkPresent = tc['sink_present'] === undefined ? true : Boolean(tc['sink_present']);
       const exe = new Executor({
         registry: reg,
-        middlewares: [new ObserverMw()],
-        governed: true,
+        outcomeObservers: [observer],
         authorizer: new AllowAllAuthorizer(),
         auditSink: sinkPresent ? spySink : null,
         auditFailurePolicy: String(tc['audit_policy']) as 'fail_closed' | 'fail_open',
-        governedApprovalHandler: handler,
+        approvalHandler: handler,
       });
 
       let result: Record<string, unknown> | undefined;
@@ -804,7 +822,7 @@ describe('registry_generation_replace.json', () => {
         const version = String(tc['version']);
         await reg.register(moduleId, makeMod('a'), version);
         const h1 = reg.currentGenerationHandle(moduleId);
-        const handler = new InMemoryGovernedApprovalHandler();
+        const handler = new InMemoryApprovalHandler();
         const binding: ApprovalBinding = {
           registryNamespace: reg.registryNamespace,
           resolvedModuleId: moduleId,
@@ -822,10 +840,9 @@ describe('registry_generation_replace.json', () => {
         expect(h3.generation).toBe(expected['reenabled_generation']);
         const exe = new Executor({
           registry: reg,
-          governed: true,
           authorizer: new AllowAllAuthorizer(),
           auditSink: new InMemoryAuditSink(),
-          governedApprovalHandler: handler,
+          approvalHandler: handler,
         });
         let staleErr: string | null = null;
         try {
@@ -975,7 +992,7 @@ describe('perception_pure_memory.json', () => {
       } else if (action === 'alert_breach' || action === 'alert_hysteresis') {
         const clk = new FakeClock(0);
         const fired: AlertEvent[] = [];
-        const mw = new ThresholdAlertMiddleware({
+        const mw = new ThresholdAlertObserver({
           threshold: {
             errorRateThreshold: Number(tc['error_rate_threshold']),
             clearThreshold: tc['clear_threshold'] !== undefined ? Number(tc['clear_threshold']) : null,
@@ -996,7 +1013,7 @@ describe('perception_pure_memory.json', () => {
       } else if (action === 'alert_recover_and_refire') {
         const clk = new FakeClock(0);
         const fired: AlertEvent[] = [];
-        const mw = new ThresholdAlertMiddleware({
+        const mw = new ThresholdAlertObserver({
           threshold: {
             errorRateThreshold: Number(tc['error_rate_threshold']),
             clearThreshold: Number(tc['clear_threshold']),
@@ -1046,7 +1063,6 @@ describe('governed public paths and hardening', () => {
     const sinkDeny = new InMemoryAuditSink();
     const denyExe = new Executor({
       registry: reg,
-      governed: true,
       authorizer: new CallbackAuthorizer(() => ({ verdict: 'deny' })),
       auditSink: sinkDeny,
     });
@@ -1062,7 +1078,6 @@ describe('governed public paths and hardening', () => {
     const sinkAllow = new InMemoryAuditSink();
     const allowExe = new Executor({
       registry: reg,
-      governed: true,
       authorizer: new AllowAllAuthorizer(),
       auditSink: sinkAllow,
     });
@@ -1088,7 +1103,6 @@ describe('governed public paths and hardening', () => {
     reg.disable('demo.cond');
     const exe = new Executor({
       registry: reg,
-      governed: true,
       authorizer: new CallbackAuthorizer(() => ({ verdict: 'allow_conditional' })),
       auditSink: new InMemoryAuditSink(),
     });
@@ -1116,7 +1130,6 @@ describe('governed public paths and hardening', () => {
     const sink = new InMemoryAuditSink();
     const exe = new Executor({
       registry: reg,
-      governed: true,
       authorizer: new AllowAllAuthorizer(),
       auditSink: sink,
     });
@@ -1145,7 +1158,7 @@ describe('governed public paths and hardening', () => {
       },
       '1.0.0',
     );
-    class PrivateApprovalHandler extends InMemoryGovernedApprovalHandler {
+    class PrivateApprovalHandler extends InMemoryApprovalHandler {
       override async requestApproval(request: ApprovalRequest): Promise<ApprovalResult> {
         const result = await super.requestApproval(request);
         const credential = this.lastIssuedCredential ?? '';
@@ -1156,10 +1169,9 @@ describe('governed public paths and hardening', () => {
     const sink = new InMemoryAuditSink();
     const exe = new Executor({
       registry: reg,
-      governed: true,
       authorizer: new AllowAllAuthorizer(),
       auditSink: sink,
-      governedApprovalHandler: handler,
+      approvalHandler: handler,
     });
     let caught: ModuleError | null = null;
     try {
@@ -1186,7 +1198,6 @@ describe('governed public paths and hardening', () => {
     );
     const exe = new Executor({
       registry: reg,
-      governed: true,
       authorizer: new AllowAllAuthorizer(),
       auditSink: new InMemoryAuditSink(),
     });
@@ -1228,7 +1239,7 @@ describe('governed public paths and hardening', () => {
         ...(mode === 'stream' ? { async *stream() { yield { ok: true }; } } : {}),
       });
       const auditSink = new InMemoryAuditSink();
-      const executor = new Executor({ registry, governed: true, authorizer: new AllowAllAuthorizer(), auditSink });
+      const executor = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink });
       if (mode === 'call') {
         await expect(executor.call('demo.timer', {})).resolves.toEqual({ ok: true });
       } else {
@@ -1261,10 +1272,9 @@ describe('governed public paths and hardening', () => {
     );
     const exe = new Executor({
       registry: reg,
-      governed: true,
       authorizer: new AllowAllAuthorizer(),
       auditSink: new InMemoryAuditSink(),
-      governedApprovalHandler: new InMemoryGovernedApprovalHandler('approved'),
+      approvalHandler: new InMemoryApprovalHandler('approved'),
       clock: clk,
     });
     const gs = exe.governanceState();
@@ -1313,15 +1323,16 @@ describe('governed public paths and hardening', () => {
     const streamSink = new InMemoryAuditSink();
     const streamExe = new Executor({
       registry: reg,
-      governed: true,
       authorizer: new AllowAllAuthorizer(),
       auditSink: streamSink,
     });
     const observedOutputs: Array<Record<string, unknown> | null> = [];
-    streamExe.useAfter((_moduleId, _inputs, _output, context) => {
-      expect(streamSink.records.some((record) => record.phase === 'outcome')).toBe(true);
-      observedOutputs.push(context.redactedOutput);
-      return null;
+    streamExe.addOutcomeObserver({
+      observe(redactedOutcome: unknown) {
+        const snap = redactedOutcome as { redactedOutput: Record<string, unknown> | null };
+        expect(streamSink.records.some((record) => record.phase === 'outcome')).toBe(true);
+        observedOutputs.push(snap.redactedOutput);
+      },
     });
     const tracked = streamExe.streamWithCompletion('demo.never', {}, Context.create());
     const outChunks: Record<string, unknown>[] = [];
@@ -1363,7 +1374,6 @@ it('isolates usage timing between sibling invocations while audit settles', asyn
     registry,
     clock,
     authorizer: new AllowAllAuthorizer(),
-    governed: true,
     auditSink: {
       async record(entry) {
         if (entry.phase === 'outcome' && entry.moduleId === 'probe.first') {
@@ -1375,7 +1385,7 @@ it('isolates usage timing between sibling invocations while audit settles', asyn
     },
   });
   const usage = new UsageCollector({ clock });
-  executor.use(new UsageMiddleware(usage, clock));
+  executor.addOutcomeObserver(new UsageObserver(usage));
   const parent = Context.create();
   const first = executor.call('probe.first', {}, parent);
   try {
@@ -1408,7 +1418,6 @@ it.each([
     ...limits,
     authorizer: new AllowAllAuthorizer(),
     auditSink: new InMemoryAuditSink(),
-    governed: true,
   });
   const context = chain.reduce((parent, caller) => parent.child(caller), Context.create());
   const validation = await executor.validate('probe.target', {}, context);

@@ -236,7 +236,7 @@ describe('global_deadline is enforced between stream chunks on the same clock', 
     expect(await chunks.next()).toMatchObject({ value: { n: 1 }, done: false });
     clock.advance(30_000);
     await expect(chunks.next()).rejects.toMatchObject({
-      code: 'MODULE_TIMEOUT', retryable: idempotent, details: { timeoutMs: 30_000 },
+      code: 'MODULE_TIMEOUT', retryable: false, details: { timeoutMs: 30_000 },
     });
   });
 

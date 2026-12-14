@@ -13,13 +13,11 @@
 
 import { describe, expect, it } from 'vitest';
 import {
-  AlwaysDenyHandler,
-  AutoApproveHandler,
-  CallbackApprovalHandler,
+  InMemoryApprovalHandler,
   createApprovalRequest,
   createApprovalResult,
 } from '../src/approval.js';
-import type { ApprovalHandler, ApprovalRequest, ApprovalResult } from '../src/approval.js';
+import type { ApprovalBinding, ApprovalConsumeResult, ApprovalHandler, ApprovalRequest, ApprovalResult, ApprovalVerification } from '../src/approval.js';
 import { Context } from '../src/context.js';
 import {
   ApprovalDeniedError,
@@ -62,8 +60,17 @@ function _makeRequest(
   });
 }
 
-function _statusHandler(status: ApprovalResult['status']): CallbackApprovalHandler {
-  return new CallbackApprovalHandler(async (_request: ApprovalRequest) =>
+class CallbackTestHandler extends InMemoryApprovalHandler {
+  constructor(private readonly _fn: (request: ApprovalRequest) => Promise<ApprovalResult>) {
+    super('rejected');
+  }
+  override async requestApproval(request: ApprovalRequest): Promise<ApprovalResult> {
+    return this._fn(request);
+  }
+}
+
+function _statusHandler(status: ApprovalResult['status']): ApprovalHandler {
+  return new CallbackTestHandler(async (_request: ApprovalRequest) =>
     createApprovalResult({
       status,
       approvalId: status === 'pending' ? 'tok-1' : null,
@@ -116,7 +123,7 @@ describe('TestInputs', () => {
 
 describe('TestErrors', () => {
   it('approval_system.request_approval.error.APPROVAL_DENIED: rejected maps to ApprovalDeniedError', async () => {
-    const handler = new AlwaysDenyHandler();
+    const handler = new InMemoryApprovalHandler('rejected');
     const result = await handler.requestApproval(_makeRequest());
     expect(result.status).toBe('rejected');
 
@@ -153,7 +160,7 @@ describe('TestErrors', () => {
 
 describe('TestProperties', () => {
   it('approval_system.request_approval.property.async: returns a Promise resolving to ApprovalResult', async () => {
-    const handler = new AutoApproveHandler();
+    const handler = new InMemoryApprovalHandler('approved');
     const promise = handler.requestApproval(_makeRequest());
     expect(promise).toBeInstanceOf(Promise);
     const result = await promise;
@@ -162,7 +169,7 @@ describe('TestProperties', () => {
 
   it('approval_system.request_approval.property.thread_safe: N concurrent calls each return own input', async () => {
     const n = 12;
-    const handler = new CallbackApprovalHandler(async (request: ApprovalRequest) => {
+    const handler = new CallbackTestHandler(async (request: ApprovalRequest) => {
       // Yield to interleave concurrent calls.
       await Promise.resolve();
       return createApprovalResult({ status: 'approved', metadata: { mod: request.moduleId } });
@@ -180,7 +187,7 @@ describe('TestProperties', () => {
   it('approval_system.request_approval.property.idempotent: false — same input may yield different outcomes', async () => {
     const states: ApprovalResult['status'][] = ['approved', 'rejected'];
     let callIndex = 0;
-    const handler = new CallbackApprovalHandler(async (_request: ApprovalRequest) =>
+    const handler = new CallbackTestHandler(async (_request: ApprovalRequest) =>
       createApprovalResult({ status: states[callIndex++] }),
     );
 
@@ -201,8 +208,20 @@ describe('TestProperties', () => {
         return createApprovalResult({ status: 'approved' });
       }
 
-      async checkApproval(_approvalId: string): Promise<ApprovalResult> {
-        return createApprovalResult({ status: 'rejected' });
+      async verifyApproval(
+        _credential: string,
+        _binding: ApprovalBinding,
+        _nowMs: number,
+      ): Promise<ApprovalVerification> {
+        return { valid: false, status: 'rejected', reason: 'not supported' };
+      }
+
+      async consumeApproval(
+        _credential: string,
+        _binding: ApprovalBinding,
+        _nowMs: number,
+      ): Promise<ApprovalConsumeResult> {
+        return { consumed: false, status: 'rejected', reason: 'not supported' };
       }
     }
 
@@ -221,13 +240,14 @@ describe('TestProperties', () => {
 describe('TestProtocolConformance', () => {
   it('approval_system.request_approval.property.protocol_conformance: built-in handlers satisfy ApprovalHandler', () => {
     const handlers: ApprovalHandler[] = [
-      new AlwaysDenyHandler(),
-      new AutoApproveHandler(),
-      new CallbackApprovalHandler(async () => createApprovalResult({ status: 'approved' })),
+      new InMemoryApprovalHandler('rejected'),
+      new InMemoryApprovalHandler('approved'),
+      new CallbackTestHandler(async () => createApprovalResult({ status: 'approved' })),
     ];
     for (const handler of handlers) {
       expect(typeof handler.requestApproval).toBe('function');
-      expect(typeof handler.checkApproval).toBe('function');
+      expect(typeof handler.verifyApproval).toBe('function');
+      expect(typeof handler.consumeApproval).toBe('function');
     }
   });
 });

@@ -242,7 +242,7 @@ export class ModuleNotFoundError extends ModuleError {
       options?.traceId,
       options?.retryable,
       options?.aiGuidance ??
-        `Module '${moduleId}' does not exist in the registry. Verify the module ID spelling. Use system.manifest.full to list available modules.`,
+        `Module '${moduleId}' does not exist in the registry. Verify the module ID spelling or query the host's available capability catalog.`,
       options?.userFixable,
       options?.suggestion,
     );
@@ -262,7 +262,7 @@ export class ModuleDisabledError extends ModuleError {
       options?.traceId,
       options?.retryable,
       options?.aiGuidance ??
-        `Module '${moduleId}' is currently disabled. Use system.control.toggle_feature to re-enable it, or find an alternative module.`,
+        `Module '${moduleId}' is currently disabled. Select an enabled capability or request the host to re-enable it.`,
       options?.userFixable,
       options?.suggestion,
     );

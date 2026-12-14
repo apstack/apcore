@@ -5,7 +5,7 @@
  * is exercised by other tests; this file exercises the *truthy* branch so
  * branch coverage covers both sides for every subclass.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
   ACLDeniedError,
   ApprovalDeniedError,
@@ -47,18 +47,6 @@ import {
   SchemaValidationError,
   VersionConstraintError,
 } from '../src/errors.js';
-import { ConfigurationError } from '../src/pipeline.js';
-import {
-  PipelineAbortError,
-  PipelineDependencyError,
-  PipelineStepError,
-  PipelineStepNotFoundError,
-  StepNameDuplicateError,
-  StepNotFoundError,
-  StepNotRemovableError,
-  StepNotReplaceableError,
-  StrategyNotFoundError,
-} from '../src/pipeline.js';
 
 const fullOpts = {
   cause: new Error('underlying'),
@@ -84,7 +72,7 @@ describe('ErrorOptions forwarding — exercises the truthy branch on every subcl
   });
   it('ConfigError forwards options', () => {
     expectAllFieldsForwarded(new ConfigError('m', fullOpts));
-  });;
+  });
   it('ACLDeniedError forwards options', () => {
     expectAllFieldsForwarded(new ACLDeniedError('caller', 'target', fullOpts));
   });
@@ -116,19 +104,17 @@ describe('ErrorOptions forwarding — exercises the truthy branch on every subcl
     expectAllFieldsForwarded(new CircularCallError('m', ['a', 'b', 'a'], fullOpts));
   });
   it('CallFrequencyExceededError forwards options', () => {
-    expectAllFieldsForwarded(
-      new CallFrequencyExceededError('m', 10, 5, ['a'], fullOpts),
-    );
+    expectAllFieldsForwarded(new CallFrequencyExceededError('m', 10, 5, ['a'], fullOpts));
   });
   it('InvalidInputError forwards options', () => {
     expectAllFieldsForwarded(new InvalidInputError('m', fullOpts));
-  });;;;;;;;
+  });
   it('FuncMissingTypeHintError forwards options', () => {
     expectAllFieldsForwarded(new FuncMissingTypeHintError('fn', 'p', fullOpts));
   });
   it('FuncMissingReturnTypeError forwards options', () => {
     expectAllFieldsForwarded(new FuncMissingReturnTypeError('fn', fullOpts));
-  });;
+  });
   it('CircularDependencyError forwards options', () => {
     expectAllFieldsForwarded(new CircularDependencyError(['a', 'b'], fullOpts));
   });
@@ -139,9 +125,7 @@ describe('ErrorOptions forwarding — exercises the truthy branch on every subcl
     expectAllFieldsForwarded(new DependencyNotFoundError('m', 'd', fullOpts));
   });
   it('DependencyVersionMismatchError forwards options', () => {
-    expectAllFieldsForwarded(
-      new DependencyVersionMismatchError('m', 'd', '1.x', '2.x', fullOpts),
-    );
+    expectAllFieldsForwarded(new DependencyVersionMismatchError('m', 'd', '1.x', '2.x', fullOpts));
   });
   it('ReloadFailedError forwards options', () => {
     expectAllFieldsForwarded(new ReloadFailedError('m', 'r', fullOpts));
@@ -181,24 +165,22 @@ describe('ErrorOptions forwarding — exercises the truthy branch on every subcl
   });
   it('ErrorFormatterDuplicateError forwards options', () => {
     expectAllFieldsForwarded(new ErrorFormatterDuplicateError('a', fullOpts));
-  });;
+  });
   it('VersionConstraintError forwards options', () => {
     expectAllFieldsForwarded(new VersionConstraintError('>=', 'reason', fullOpts));
   });
   it('ModuleIdConflictError forwards options', () => {
-    expectAllFieldsForwarded(
-      new ModuleIdConflictError('p', ['a', 'b'], 'seg', fullOpts),
-    );
+    expectAllFieldsForwarded(new ModuleIdConflictError('p', ['a', 'b'], 'seg', fullOpts));
   });
   it('InvalidSegmentError forwards options', () => {
     expectAllFieldsForwarded(new InvalidSegmentError('p', 'cls', 'seg', fullOpts));
-  });;
+  });
   it('IdTooLongError forwards options', () => {
     expectAllFieldsForwarded(new IdTooLongError('p', 'm', fullOpts));
   });
   it('ModuleReloadConflictError forwards options', () => {
     expectAllFieldsForwarded(new ModuleReloadConflictError(fullOpts));
-  });;
+  });
 
   it('ModuleError.toJSON() includes every optional field when populated', () => {
     const err = new ModuleError(
@@ -249,49 +231,5 @@ describe('ErrorOptions forwarding — exercises the truthy branch on every subcl
   it('ModuleError.toString() returns "[code] message"', () => {
     const err = new ModuleError('C', 'hello');
     expect(err.toString()).toBe('[C] hello');
-  });
-
-  // -------------------------------------------------------------------------
-  // pipeline.ts error classes
-  // -------------------------------------------------------------------------
-
-  it('ConfigurationError forwards options', () => {
-    expectAllFieldsForwarded(new ConfigurationError('m', fullOpts));
-  });
-  it('PipelineAbortError forwards options', () => {
-    expectAllFieldsForwarded(
-      new PipelineAbortError('step', 'why', ['alt'], null, fullOpts),
-    );
-  });
-  it('StepNotFoundError forwards options', () => {
-    expectAllFieldsForwarded(new StepNotFoundError('m', fullOpts));
-  });
-  it('StepNotRemovableError forwards options', () => {
-    expectAllFieldsForwarded(new StepNotRemovableError('m', fullOpts));
-  });
-  it('StepNotReplaceableError forwards options', () => {
-    expectAllFieldsForwarded(new StepNotReplaceableError('m', fullOpts));
-  });
-  it('StepNameDuplicateError forwards options', () => {
-    expectAllFieldsForwarded(new StepNameDuplicateError('m', fullOpts));
-  });
-  it('PipelineStepError forwards options (cause is positional)', () => {
-    const err = new PipelineStepError('s', new Error('inner'), null, fullOpts);
-    expect(err.traceId).toBe(fullOpts.traceId);
-    expect(err.retryable).toBe(fullOpts.retryable);
-    expect(err.aiGuidance).toBe(fullOpts.aiGuidance);
-    expect(err.userFixable).toBe(fullOpts.userFixable);
-    expect(err.suggestion).toBe(fullOpts.suggestion);
-  });
-  it('PipelineDependencyError forwards options', () => {
-    expectAllFieldsForwarded(
-      new PipelineDependencyError('s', ['a'], fullOpts),
-    );
-  });
-  it('PipelineStepNotFoundError forwards options', () => {
-    expectAllFieldsForwarded(new PipelineStepNotFoundError('s', fullOpts));
-  });
-  it('StrategyNotFoundError forwards options', () => {
-    expectAllFieldsForwarded(new StrategyNotFoundError('m', fullOpts));
   });
 });
