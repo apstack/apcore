@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [0.35.0-rc.0] - 2026-12-11
+## [0.35.0] - 2026-12-11
 
 ### Added
 
@@ -24,9 +24,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Move the official ACL rule engine, YAML configuration, filesystem discovery,
-  runtime middleware, system modules, observability exporters, and surface
-  adapters to APCore Kit `0.3.0`. Core keeps only the PEP pipeline, PDP
-  interfaces, in-memory registry, schema validation, and minimal stubs.
+  system modules, observability exporters, and surface adapters to APCore Kit
+  `0.3.0`. Core keeps only the PEP pipeline, PDP interfaces, in-memory
+  registry, schema validation, and minimal stubs.
+- Retire the editable `Middleware` execution chain in the same generation.
+  It is **not** moved to Kit: `apcore::middleware`, the root re-exports
+  (`Middleware`, `MiddlewareHandle`, `MiddlewareRegistration`, the
+  `*Middleware` adapters and `TracingMiddleware`), and Kit's
+  `CircuitBreakerMiddleware` / `RetryMiddleware` / `LoggingMiddleware` are all
+  removed. Hosts express the same concerns through Step 8 `AdmissionGuard`,
+  Step 9 `ResourceFactory` / `UnitOfWorkFactory`, and Step 11
+  `OutcomeObserver`.
 - Replace the legacy `protocol-spec.md` ACL rule-engine sections with anchor-
   preserving forwarding links to the Kit ACL rule engine specification.
 - Align the feature and guide pages with the new boundary: examples for
@@ -49,6 +57,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Remove the concrete Core ACL implementation, `ACLRuleError`,
   `SysModuleRegistrationError`, `SysModulesDisabledError`, and their
   framework error-code reservations.
+- Remove the public `apcore::middleware` module and its root re-exports,
+  including `Middleware`, `MiddlewareHandle`, `MiddlewareRegistration`,
+  `BeforeMiddleware`, `AfterMiddleware`, `OnErrorOutcome`, `RetrySignal`,
+  `TracingMiddleware`, and `SamplingStrategy`. The module, its
+  `MiddlewareManager`, and the editable `ExecutionStrategy` / `PipelineEngine`
+  / `Step` engine are deleted outright in every SDK: Python
+  (`builtin_steps.py`, the `pipeline` engine, `middleware/`), TypeScript
+  (`builtin-steps.ts`, the `pipeline` engine, `middleware/`), and Rust
+  (`builtin_steps.rs`, `middleware/`, the `pipeline` engine). `pipeline` now
+  exports only the `PipelineTrace` / `StepTrace` / `StepResult` /
+  `StrategyInfo` vocabulary the fixed governed engine emits. The
+  middleware/step/pipeline conformance tests are removed with them.
 - Remove the migrated ACL and system-module conformance fixtures and retire
   the legacy middleware on-error recovery fixture from Core.
 - Move the 16 host configuration, ACL, binding, metadata, and system-module

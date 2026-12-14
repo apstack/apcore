@@ -5,7 +5,7 @@ description: "APCore facade over Registry, Executor, Config: zero- or full-confi
 # APCore Unified Client
 
 !!! info "0.35 Architecture Transition"
-    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, `APCore` slims to a pure in-memory facade configured via explicit typed options; implicit `Config`, `ACL`, `Tracing`, `Metrics`, `sys_modules`, and `EventEmitter` assembly migrates to **`apcore-kit`**. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+    Core assembles a governed in-memory client from typed options. For host configuration, discovery, tracing, event delivery, and system modules, use Kit. See the [migration ledger](../spec/0.35-migration-ledger.md).
 
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §12 SDK Implementation Guide.
@@ -13,7 +13,7 @@ description: "APCore facade over Registry, Executor, Config: zero- or full-confi
 
 ## Overview
 
-`APCore` is the recommended entry point for application code. It owns a `Registry` and an `Executor`, optionally a `Config`, and — when configuration asks for them — the system modules, the event bus, and config-driven tracing, so callers do not wire these components together by hand. It supports zero-config construction for prototypes and tests, and config-driven construction for production.
+`APCore` owns an in-memory `Registry` and a governed `Executor`. Register modules explicitly and supply a host authorizer and audit sink to enable invocation.
 
 !!! tip "New to `APCore`?"
     See [Getting Started](../getting-started.md) for a 5-minute walkthrough or [Runtime Profiles](../guides/runtime-profiles.md) to choose between the default in-memory client and the full config-driven assembly.
@@ -52,69 +52,17 @@ description: "APCore facade over Registry, Executor, Config: zero- or full-confi
 
 ### Initialization Modes
 
-| Mode | How | System modules |
-|------|-----|----------------|
-| Zero-config | `APCore()` / `new APCore()` / `APCore::new()` | No |
-| With a Config | `APCore(config=Config.load(...))` / `new APCore({ config })` / Kit Rust `AppBuilder::new().with_config(config).build()` | If `sys_modules.enabled` |
-| Pre-built components | Pass `registry` and/or `executor` (Rust: `APCore::with_executor` or Kit `AppBuilder`) | If the Config enables them |
+| Mode | Python | TypeScript | Rust |
+|------|--------|------------|------|
+| Empty in-memory client | `APCore()` | `new APCore()` | `APCore::new()` |
+| Explicit governance | `APCore.in_memory(APCoreOptions(...))` | `APCore.inMemory(options)` | `APCore::in_memory_governed(GovernedClientOptions { ... })` |
+| Prebuilt executor | `APCore(executor=executor)` | Kit host composition | `APCore::with_executor(executor)` |
+
+The empty client permits registration and inspection. Invocation fails closed until the host provides an authorizer and an audit sink.
 
 ### Construction with a Config
 
-When a Config is supplied and the client built the Executor itself:
-
-1. **ACL discovery** — the ACL file at `acl.root` is loaded and attached. A missing file attaches **no** ACL; it does not synthesize a default-deny one (D-64).
-2. **Tracing** — when `observability.tracing.enabled: true`, a `TracingMiddleware` built from `observability.tracing.*` is installed ([§10.1.1](../spec/protocol-spec.md#1011-tracing-from-configuration-observabilitytracing)).
-
-The client applies these settings and any supplied `ExecutionPolicy` only to an Executor it builds. Rust accepts the policy and an `ApprovalHandler` through `APCoreOptions`.
-
-Then, when `sys_modules.enabled: true`:
-
-1. The read-only system modules are registered: `system.health.*`, `system.manifest.*`, `system.usage.*`.
-2. `ErrorHistoryMiddleware` and `UsageMiddleware` are added. The supplied `metrics_collector` is handed to the system modules (Python creates one when none is supplied).
-3. When `sys_modules.events.enabled: true`:
-    - one `EventEmitter` serves client subscribers, the registry, system modules, and the Executor the client builds. It carries ACL denials, policy overrides, approval decisions, and post-stream validation failures. A supplied Executor uses its own configured emitter.
-    - `PlatformNotifyMiddleware` is added (threshold events from `sys_modules.events.thresholds.*`);
-    - subscribers are instantiated from `sys_modules.events.subscribers` (see [Event System](./event-system.md));
-    - the `system.control.*` modules are registered unless `sys_modules.control.enabled: false`. `disable()` / `enable()` depend on them.
-
-By default, startup logs system-module registration failures and returns the client so callers can inspect the errors through `sys_modules_errors`, `sysModulesErrors`, or `sys_modules_errors()` in Python, TypeScript, or Rust respectively. Enable `fail_on_error` (TypeScript `failOnError`) to fail construction at the first registration error. The `SYS_MODULE_REGISTRATION_FAILED` error identifies the affected module.
-
-A supplied Registry or Executor can retain modules and middleware installed before a startup failure. Use fresh components when retrying startup. Override loading and subscriber setup follow their respective recovery rules. See [System Modules](./system-modules.md).
-
-=== "Python"
-    ```python
-    from apcore_kit.app import create_app
-    from apcore_kit.config import Config
-
-    config = Config({"sys_modules": {"enabled": True, "fail_on_error": True}})
-    client = create_app(config=config)
-    ```
-
-=== "TypeScript"
-    ```typescript
-    import { createApp } from 'apcore-kit/app';
-    import { Config } from 'apcore-kit/config';
-
-    const config = new Config({ sys_modules: { enabled: true, fail_on_error: true } });
-    const client = await createApp({ config });
-    ```
-
-=== "Rust"
-    ```rust
-    use std::{path::Path, sync::Arc};
-
-    use apcore::ModuleError;
-    use apcore_kit::{app::AppBuilder, config::Config};
-
-    fn main() -> Result<(), ModuleError> {
-        let config = Config::load_from_path(Some(Path::new("apcore.yaml")), None)?;
-        let app = AppBuilder::new().with_config(Arc::new(config)).build()?;
-        for module_id in app.registry.module_ids() {
-            println!("{module_id}");
-        }
-        Ok(())
-    }
-    ```
+Kit owns file-backed host assembly, including configuration, authorization policies, managed observability, and system modules. See [Kit host assembly](https://github.com/apstack/apcore-kit/blob/main/docs/spec/0.3-layer-architecture.md#36-layer-app--host-composition) and [configuration](https://github.com/apstack/apcore-kit/blob/main/docs/spec/config.md).
 
 ### Method Summary
 
@@ -215,7 +163,7 @@ Batch unregistration closes each ID to new calls when that entry begins, waits f
 
 For modules with dependencies, pass providers before their dependents at registration and reverse that order at removal.
 
-During host exit, stop accepting external requests and shut down any background task managers owned by the host. Then await `client.shutdown()`. It closes Registry admission, stops its file watcher, drains and unloads modules including hidden registrations, and shuts down client-owned event delivery. Call it only after every user of an injected Registry is ready to release it. Create a fresh client and Registry to start again.
+During host exit, stop accepting external requests and shut down any background task managers owned by the host. Then await `client.shutdown()`. It closes Registry admission, then drains and unloads every registration. Call it only after every user of an injected Registry is ready to release it. Create a fresh client and Registry to start again.
 
 Python's instance method `client.close()` releases its synchronous call loop and event delivery resources while keeping the client, subscriptions, and registrations available for reuse. The module-level `apcore.close()` ends the default client's lifecycle and clears the singleton. Other module-level calls create a fresh client on demand. From an active asyncio loop, the module-level function defers unloading registrations with in-flight calls until those calls finish.
 
@@ -224,7 +172,7 @@ Python's instance method `client.close()` releases its synchronous call loop and
     ```python
     import asyncio
 
-    from apcore import APCore, Context
+    from apcore import APCore, APCoreOptions, AllowAllAuthorizer, Context, NoopAuditSink
     from pydantic import BaseModel
 
     class Input(BaseModel):
@@ -242,7 +190,7 @@ Python's instance method `client.close()` releases its synchronous call loop and
             return {"ok": True}
 
     async def main() -> None:
-        client = APCore()
+        client = APCore.in_memory(APCoreOptions(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()))
         try:
             client.register_many([("host.ping", Ping()), ("host.status", Ping())])
             assert await client.call_async("host.ping", {}) == {"ok": True}
@@ -257,7 +205,7 @@ Python's instance method `client.close()` releases its synchronous call loop and
 
     ```typescript
     import assert from "node:assert/strict";
-    import { APCore } from "apcore-js";
+    import { APCore, AllowAllAuthorizer, NoopAuditSink } from "apcore-js";
 
     const ping = {
       description: "Report that the module is ready",
@@ -270,7 +218,7 @@ Python's instance method `client.close()` releases its synchronous call loop and
       execute: () => ({ ok: true }),
     };
 
-    const client = new APCore();
+    const client = APCore.inMemory({ authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
     try {
       await client.registerMany([["host.ping", { ...ping }], ["host.status", { ...ping }]]);
       assert.deepEqual(await client.call("host.ping", {}), { ok: true });
@@ -284,7 +232,8 @@ Python's instance method `client.close()` releases its synchronous call loop and
 
     ```rust
     use apcore::errors::ModuleError;
-    use apcore::{APCore, Context, Module};
+    use apcore::{APCore, AllowAllAuthorizer, Context, GovernedClientOptions, GovernedConfig, Module, NoopAuditSink};
+    use std::sync::Arc;
     use async_trait::async_trait;
     use serde_json::{json, Value};
 
@@ -311,7 +260,13 @@ Python's instance method `client.close()` releases its synchronous call loop and
 
     #[tokio::main]
     async fn main() -> Result<(), ModuleError> {
-        let client = APCore::new();
+        let mut governance = GovernedConfig::default();
+        governance.authorizer = Some(Arc::new(AllowAllAuthorizer));
+        governance.audit_sink = Some(Arc::new(NoopAuditSink));
+        let client = APCore::in_memory_governed(GovernedClientOptions {
+            governed_config: governance,
+            ..Default::default()
+        });
         let result: Result<(), ModuleError> = async {
             let entries: [(&str, Box<dyn Module>); 2] =
                 [("host.ping", Box::new(Ping)), ("host.status", Box::new(Ping))];
@@ -329,11 +284,13 @@ Python's instance method `client.close()` releases its synchronous call loop and
 
 ### Quick Start
 
+These examples use explicit local-development adapters. Use your authorization policy and audit sink for hosted calls.
+
 === "Python"
     ```python
-    from apcore import APCore
+    from apcore import APCore, APCoreOptions, AllowAllAuthorizer, NoopAuditSink
 
-    client = APCore()
+    client = APCore.in_memory(APCoreOptions(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()))
 
     @client.module(id="math.add", description="Add two numbers")
     def add(a: int, b: int) -> dict:
@@ -345,9 +302,9 @@ Python's instance method `client.close()` releases its synchronous call loop and
 === "TypeScript"
     ```typescript
     import { Type } from "@sinclair/typebox";
-    import { APCore } from "apcore-js";
+    import { APCore, AllowAllAuthorizer, NoopAuditSink } from "apcore-js";
 
-    const client = new APCore();
+    const client = APCore.inMemory({ authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
 
     const addition = client.module({
         id: "math.add",
@@ -366,7 +323,8 @@ Python's instance method `client.close()` releases its synchronous call loop and
     use apcore::context::Context;
     use apcore::errors::ModuleError;
     use apcore::module::Module;
-    use apcore::APCore;
+    use apcore::{APCore, AllowAllAuthorizer, GovernedClientOptions, GovernedConfig, NoopAuditSink};
+    use std::sync::Arc;
     use async_trait::async_trait;
     use serde_json::{json, Value};
 
@@ -390,7 +348,13 @@ Python's instance method `client.close()` releases its synchronous call loop and
 
     #[tokio::main]
     async fn main() -> Result<(), ModuleError> {
-        let client = APCore::new();
+        let mut governance = GovernedConfig::default();
+        governance.authorizer = Some(Arc::new(AllowAllAuthorizer));
+        governance.audit_sink = Some(Arc::new(NoopAuditSink));
+        let client = APCore::in_memory_governed(GovernedClientOptions {
+            governed_config: governance,
+            ..Default::default()
+        });
         client.register("math.add", Box::new(AddModule))?;
         let result = client.call("math.add", json!({"a": 10, "b": 5}), None, None).await?;
         println!("{result}"); // {"sum":15}
@@ -400,41 +364,7 @@ Python's instance method `client.close()` releases its synchronous call loop and
 
 ### Production Setup
 
-Core `0.35.0` has no implicit configuration, event bus, or system-module assembly. Hosts
-compose those through **`apcore-kit`** and pass the resulting Registry and Executor to Core.
-
-=== "Python"
-    ```python
-    from apcore_kit.app import create_app
-    from apcore_kit.config import Config
-
-    app = create_app(config=Config.load("apcore.yaml"))
-    for module_id in app.registry.list():
-        print(module_id)
-    ```
-=== "TypeScript"
-    ```typescript
-    import { createApp } from "apcore-kit/app";
-    import { Config } from "apcore-kit/config";
-
-    const app = await createApp({ config: Config.load("apcore.yaml") });
-    console.log(app.registry.list());
-    ```
-=== "Rust"
-    ```rust
-    use std::{path::Path, sync::Arc};
-    use apcore::ModuleError;
-    use apcore_kit::{app::AppBuilder, config::Config};
-
-    fn main() -> Result<(), ModuleError> {
-        let config = Config::load_from_path(Some(Path::new("apcore.yaml")), None)?;
-        let app = AppBuilder::new().with_config(Arc::new(config)).build()?;
-        for module_id in app.registry.module_ids() {
-            println!("{module_id}");
-        }
-        Ok(())
-    }
-    ```
+Assemble a production host through Kit when the application needs file-backed configuration, discovery, system modules, or event delivery. See the [Kit getting-started guide](https://github.com/apstack/apcore-kit/blob/main/docs/getting-started.md) and [Kit configuration](https://github.com/apstack/apcore-kit/blob/main/docs/spec/config.md). Provide an application authorizer and a durable audit sink.
 
 ## Dependencies
 

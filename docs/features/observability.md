@@ -1,77 +1,25 @@
 ---
-description: "Observability overview: config-driven and programmatic tracing, sampling, span exporters and processors, W3C trace context propagation, and the ContextLogger."
+description: "Propagate trace context, observe settled Core outcomes, and connect host logging and telemetry."
 ---
 
 # Observability
 
 !!! info "0.35 Architecture Transition"
-    This page documents historical `0.34.x` behavior. In `apcore 0.35.0`, W3C `trace_id` propagation and `x-sensitive` redaction stay in **Core** alongside the unified `AuditSink` contract. `ContextLogger` migrates to **`apcore-kit/ops`**. Core Python and Rust no longer ship the historical OTLP exporter. Hosts can use standard OpenTelemetry SDKs or supply an `AuditSink`. See [0.35 Core Contracts §3](../spec/0.35-core-contracts.md#3-p0-2-unified-audit-contract-and-real-side-effect-failure-semantics) and the [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
-
-> **Normative spec:** [Kit Observability Specification](https://apcore-kit.apstack.org/spec/observability/) for logging, metrics, and usage export; Core [protocol-spec §10.5](../spec/protocol-spec.md#105-trace-id-format) and [§10.6](../spec/protocol-spec.md#106-sensitive-data-redaction) for trace IDs and `x-sensitive` redaction. This page describes the historical `0.34.x` implementation.
-
-apcore instruments module calls through ordinary middleware, so observability plugs into the same [middleware pipeline](./middleware-system.md) as everything else. Each concern has one page:
-
-| Concern | Main types | Page |
-|---|---|---|
-| Tracing — spans, sampling, exporters, processors, W3C propagation | `TracingMiddleware`, `BatchSpanProcessor`, `TraceContext` | this page |
-| Structured logging | `ContextLogger`, `ObsLoggingMiddleware` | this page |
-| Metrics, usage analytics, Prometheus text, storage backends | `MetricsCollector`, `UsageCollector`, Prometheus renderer, `StorageBackend` | [Metrics and Usage](./metrics-and-usage.md) |
-| Recent-error tracking and fingerprints | `ErrorHistory`, `ErrorHistoryMiddleware` | [Error History](./error-history.md) |
-| Secret redaction in logs and captured I/O | `x-sensitive`, `obs.redaction.*`, `RedactionConfig` | [Redaction](./redaction.md) |
-
-## Which config keys work
-
-Only the keys below touch observability. The authoritative per-key status is `conformance/config_key_consumers.json`; every other spelling is undeclared and is rejected under `_config.strict`.
-
-| Key | Status | Effect |
-|---|---|---|
-| `observability.tracing.enabled` | historical | `0.34.x` installed a `TracingMiddleware`; `0.35.0` hosts supply tracing |
-| `observability.tracing.strategy` | live | `full` (default) · `proportional` · `error_first` · `off` |
-| `observability.tracing.sampling_rate` | live | Probability used by `proportional` and `error_first` (default `1.0`) |
-| `observability.tracing.exporter` | live | `stdout` (default) · `otlp` · `jaeger` |
-| `observability.tracing.otlp_endpoint` | live | OTLP target; only valid with `exporter: otlp` |
-| `obs.redaction.sensitive_keys` · `regex_patterns` · `replacement` · `max_regex_scan_length` | live | See [Redaction](./redaction.md#configured-rules-obsredaction) |
-| `sys_modules.error_history.max_entries_per_module` · `max_total_entries` | live | Limits of the auto-created `ErrorHistory` ([Error History](./error-history.md#configuration)) |
-| `sys_modules.events.thresholds.error_rate` · `latency_p99_ms` | live | Alert thresholds of `PlatformNotifyMiddleware` ([Metrics and Usage](./metrics-and-usage.md#threshold-alerts)) |
-| `observability.metrics.enabled` · `observability.metrics.exporter` | **inert** | Read by nothing; deprecated ([§9.2.4](../spec/protocol-spec.md#924-deprecated-configuration-keys)). Metrics come from a `MetricsCollector` you construct. |
-| `logging.level` · `logging.format` | **inert** | Withdrawn ([§9.2.4](../spec/protocol-spec.md#924-deprecated-configuration-keys)). Pass level and format to `ContextLogger` directly. |
-| `sys_modules.usage.retention_hours` · `sys_modules.usage.bucketing_strategy` | live | Configures retention hours and hourly bucketing on the system-modules `UsageCollector` ([Metrics and Usage](./metrics-and-usage.md#usage-collector)). |
-
-Keys that do not exist and are often guessed: a top-level `tracing:` block, `observability.prometheus.*`, `observability.health.*`, `observability.redaction.*`, `obs.otel.*`.
+    Core retains trace propagation, redaction, governed audit, and opt-in in-memory perception. APCore Kit supplies host logging and metrics. The [v0.34.1 Observability page](https://github.com/apstack/apcore/blob/v0.34.1/docs/features/observability.md) documents the earlier tracing, export, and storage APIs. See the [migration ledger](../spec/0.35-migration-ledger.md).
 
 ## Quick start
 
-This legacy configuration shape applies to older SDK releases:
+Supply an audit sink when assembling the governed executor. The sink receives redacted intent and outcome records. Use `TraceContext` to correlate calls across services. Attach a Core perception observer to collect bounded in-memory error or usage data. See [audit semantics](../spec/0.35-core-contracts.md), [Error History](./error-history.md), and [Metrics and Usage](./metrics-and-usage.md).
 
-```yaml
-# apcore.yaml
-apcore:
-  version: "1.0.0"
+## Which config keys work
 
-observability:
-  tracing:
-    enabled: true
-    strategy: proportional
-    sampling_rate: 0.1
-    exporter: otlp
-    otlp_endpoint: "http://otel-collector:4318/v1/traces"
-```
-
-For Rust 0.35, supply tracing middleware or an OpenTelemetry integration through the host. The Core client assembles in memory.
-
-Core 0.35 does not assemble tracing, metrics or logging middleware itself. Attach
-host layers explicitly: use standard OpenTelemetry SDKs (or a host `AuditSink`) for
-tracing, and **`apcore-kit/ops`** for `MetricsCollector`, `MetricsMiddleware`,
-`ContextLogger` and `ObsLoggingMiddleware`. See the
-[Kit Observability Specification](https://apcore-kit.apstack.org/spec/observability/).
+Kit config and the host control observability settings. Pass audit and redaction settings to Core at assembly. Configure metrics, usage export, and structured logging through the relevant Kit components. See the [Kit Configuration Specification](https://apcore-kit.apstack.org/spec/config/) and the [Kit Observability Specification](https://apcore-kit.apstack.org/spec/observability/).
 
 ## Tracing
 
-Core `0.35.0` keeps W3C `trace_id` propagation and `x-sensitive` redaction, and
-exposes the unified `AuditSink` contract. The historical OTLP exporter,
-`TracingMiddleware`, sampling strategies and batch span processor were retired;
-hosts use a standard OpenTelemetry SDK or an `AuditSink`. See
-[0.35 Core Contracts §3](../spec/0.35-core-contracts.md#3-p0-2-unified-audit-contract-and-real-side-effect-failure-semantics).
+### Tracing from configuration
+
+Configure sampling and export in the application's telemetry SDK. A host adapter can create spans at its transport boundary, pass inbound context to Core, and inject the outgoing span ID with `TraceContext`. See [Kit tracing guidance](https://apcore-kit.apstack.org/spec/observability/#1-tracing).
 
 ### W3C trace context propagation
 
@@ -80,8 +28,8 @@ hosts use a standard OpenTelemetry SDK or an `AuditSink`. See
 - **Header names are case-insensitive** on extraction (`traceparent`, `Traceparent`, `TRACEPARENT` …); injected headers always use the lowercase names.
 - **`trace_flags` is preserved**: the flags byte extracted from an inbound `traceparent` is what `inject()` emits for that trace. A root context emits `01`.
 - **`tracestate` is kept in order**, capped at 32 entries; malformed entries are dropped without affecting their neighbours; an extract → inject round trip is lossless.
-- **`parent_id` override**: `inject()` accepts an explicit 16-lowercase-hex parent ID for callers that manage their own spans. A malformed override fails with `INVALID_PARENT_ID`. Without an override, it uses the active local span ID or generates a fresh ID when there is no active span.
-- The first local span exports the incoming parent ID when `Context.create` accepts the incoming trace. An invalid or absent trace starts a new local trace. The all-zeros trace ID is invalid in W3C Trace Context, and APCore also reserves the all-f trace ID ([§10.5](../spec/protocol-spec.md#105-trace-id-format)).
+- **Parent ID override.** Use the explicit parent ID parameter to inject a span ID from the host's tracing SDK. The checked APIs reject a malformed override with `INVALID_PARENT_ID`.
+- A context created with a valid inbound trace preserves that trace ID. An invalid or absent trace starts a new local trace. See the [trace ID format](../spec/protocol-spec.md#105-trace-id-format).
 
 === "Python"
     ```python
@@ -182,21 +130,4 @@ hosts use a standard OpenTelemetry SDK or an `AuditSink`. See
 
 ## Logging
 
-`ContextLogger` and `ObsLoggingMiddleware` moved to **`apcore-kit/ops`** in
-`0.35.0`. Core exposes observer callbacks; hosts compose the Kit logger and
-middleware when they need structured, correlation-aware logs. See the
-[Kit Observability Specification](https://apcore-kit.apstack.org/spec/observability/).
-
-## SDK notes
-
-Core no longer ships an OTLP exporter in any SDK. Hosts supply tracing through a
-standard OpenTelemetry SDK, and attach Kit `ops` middleware through the ordinary
-`use` / `use_middleware` seam.
-
-## See also
-
-- [Metrics and Usage](./metrics-and-usage.md) · [Error History](./error-history.md) · [Redaction](./redaction.md)
-- [Middleware System](./middleware-system.md) — hook semantics and priorities
-- [Context Object](./context-object.md) — `trace_id`, `call_chain`, `data`
-- [Event System](./event-system.md) — `apcore.health.*` alert events
-- [Observability cookbook](../guides/cookbook-observability.md)
+Use Kit Ops for `ContextLogger` and `ObsLoggingMiddleware`. The host chooses the logger output, and structured invocation logs can use Core's redacted context data. See [Kit structured logging](https://apcore-kit.apstack.org/spec/observability/#2-structured-logging) and [Core redaction](./redaction.md).

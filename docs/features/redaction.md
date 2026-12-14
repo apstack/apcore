@@ -42,7 +42,7 @@ Mark a field in the module's schema and its value is redacted wherever the execu
 }
 ```
 
-With these inputs, `context.redacted_inputs` holds `{"username": "alice", "password": "***REDACTED***", "card": {"number": "***REDACTED***"}}`. The module itself still receives the real values. See [Schema System](./schema-system.md) for other `x-` annotations.
+With these inputs, the captured invocation snapshot holds `{"username": "alice", "password": "***REDACTED***", "card": {"number": "***REDACTED***"}}`. The module itself still receives the real values. See [Schema System](./schema-system.md) for other `x-` annotations.
 
 ## Configured rules (`obs.redaction.*`)
 
@@ -129,91 +129,58 @@ Without them a log line cannot be correlated with its trace, which is exactly wh
 
 ## Where redaction applies
 
-The union of the three rules is applied, with the same configuration, at both surfaces ([§10.6.1](../spec/protocol-spec.md#where-the-rules-apply)):
+Core applies schema and configured redaction to the validated invocation snapshot used for approval and audit, and to the output snapshot after validation. Observer middleware receives the redacted values. The module itself receives business inputs.
 
-1. **The executor's capture point.** The executor stores redacted copies on the context for audit and for middleware: `context.redacted_inputs` is set at pipeline step 3 (`module_lookup`) and refreshed at step 7 (`input_validation`), after middleware may have changed the inputs; `context.redacted_output` is set at step 9 (`output_validation`). The rules come from the client's `obs.redaction.*` configuration. Governance events, error histories and any middleware reading `redacted_inputs` see only these copies.
-2. **Log emission.** `ContextLogger` redacts the `extra` object of every record, and `ObsLoggingMiddleware` redacts the inputs and outputs it logs, using its `RedactionConfig` ([Observability › Logging](./observability.md#logging)).
+Kit applies corresponding rules to structured logs through `ContextLogger` and `ObsLoggingMiddleware`. See the [Kit observability reference](https://github.com/apstack/apcore-kit/blob/main/docs/spec/observability.md) for log configuration. A host can compile the YAML settings above into typed Core settings and use the same rules in its log adapter.
 
-For each field the protected-field check comes first, then the name rule, then the value rule for strings; a field that is not redacted and holds an object or array is walked recursively. With no configuration anywhere, the [default list](#default-sensitive_keys) applies — "no configuration" never means "no redaction".
+For each field the protected-field check comes first, then the name rule, then the value rule for strings. The walk recurses into object and array values. The [default list](#default-sensitive_keys) applies when the host supplies no rules.
 
 ## RedactionConfig API
 
-`RedactionConfig` is the in-code form of the `obs.redaction.*` rules. Build it from a loaded `Config` so logging uses exactly the rules the executor uses.
-
-| Operation | Python | TypeScript | Rust |
-|---|---|---|---|
-| From configuration | `RedactionConfig.from_config(config)` | `RedactionConfig.fromConfig(config)` | `RedactionConfig::from_config(&config)` |
-| Default list | `RedactionConfig.default()` | `RedactionConfig.default()` | `RedactionConfig::defaults()` |
-| Programmatic | `RedactionConfig(sensitive_keys=[…], regex_patterns=[…], replacement=…)` | `new RedactionConfig({ fieldPatterns: […], valuePatterns: […], replacement })` | `RedactionConfig::builder().sensitive_keys([…]).value_patterns([…]).replacement(…).try_build()?` |
-| Attach to logging | `ObsLoggingMiddleware(redaction_config=…)`, `ContextLogger(redaction_config=…)` | `new ObsLoggingMiddleware({ redactionConfig })`, `new ContextLogger({ redaction })` | `ObsLoggingMiddleware::…with_redaction_config(…)` |
-
-Things to know:
-
-- **An empty constructor has no rules.** Python `RedactionConfig()` and Rust `RedactionConfig::new()` / `RedactionConfig::default()` (the derived `Default`) match nothing; the default list comes from `RedactionConfig.default()` / `RedactionConfig::defaults()`.
-- **TypeScript names:** `fieldPatterns` carries the `sensitive_keys` rule and `valuePatterns` the `regex_patterns` rule. String patterns are compiled case-insensitively; a `RegExp` object is used as given, flags included.
-- **Rust names:** use the builder's `sensitive_keys`. Its `field_patterns` treats every entry as a glob, and its `value_patterns` compile **case-sensitively** — only `from_config` compiles them case-insensitively. `build()` panics on an invalid pattern; `try_build()` returns `RedactionConfigError`.
-- **Python names:** use `sensitive_keys` and `regex_patterns`. The older `field_patterns` / `value_patterns` fields are matched case-sensitively and test stringified non-string values; avoid them.
+Use the in-memory redaction utility to apply custom rules to a JSON-shaped object.
 
 === "Python"
     ```python
-    from apcore_kit.app import create_app
-    from apcore_kit.config import Config
-    from apcore_kit.ops import ContextLogger, ObsLoggingMiddleware, RedactionConfig
+    from apcore.utils.redaction import redact_sensitive
 
-    config = Config.load("apcore.yaml")
-    log_rules = RedactionConfig.from_raw(
-        sensitive_keys=config.get("obs.redaction.sensitive_keys"),
-        regex_patterns=config.get("obs.redaction.regex_patterns"),
-        replacement=config.get("obs.redaction.replacement", "***REDACTED***"),
+    value = {"password": "example", "note": "Bearer example", "trace_id": "t1"}
+    redacted = redact_sensitive(
+        value,
+        {},
+        sensitive_keys=("password",),
+        regex_patterns=(r"^Bearer\s+\S+$",),
     )
-    app = create_app(
-        config=config,
-        middlewares=[ObsLoggingMiddleware(ContextLogger(redaction=log_rules))],
-    )
+    assert redacted == {"password": "***REDACTED***", "note": "***REDACTED***", "trace_id": "t1"}
     ```
 
 === "TypeScript"
     ```typescript
-    import { createApp } from "apcore-kit/app";
-    import { Config } from "apcore-kit/config";
-    import { ObsLoggingMiddleware, RedactionConfig } from "apcore-kit/ops";
+    import { createRedactionRules, redactSensitive } from "apcore-js";
 
-    const config = Config.load("apcore.yaml"); // the file shown above
-
-    // Log with exactly the same rules:
-    const app = await createApp({
-      config,
-      middlewares: [new ObsLoggingMiddleware({ redactionConfig: RedactionConfig.fromConfig(config) })],
+    const rules = createRedactionRules({
+      fieldPatterns: ["password"],
+      valuePatterns: [/^Bearer\s+\S+$/],
     });
-
-    // Built in code instead:
-    const custom = new RedactionConfig({
-      sensitiveKeys: ["password", "internal_token"],
-      regexPatterns: ["^Bearer\\s+\\S+$"],
-    });
-    const redacted = custom.redact({ password: "hunter2", note: "Bearer abc", trace_id: "t1" });
-    // { password: "***REDACTED***", note: "***REDACTED***", trace_id: "t1" }
+    const value = { password: "example", note: "Bearer example", trace_id: "t1" };
+    console.log(redactSensitive(value, {}, rules));
     ```
 
 === "Rust"
     ```rust
+    use apcore::executor::redact_sensitive_with;
     use apcore::RedactionConfig;
     use serde_json::json;
 
     fn main() -> Result<(), Box<dyn std::error::Error>> {
-        // Kit's ObsLoggingMiddleware applies the same rules through
-        // `apcore_kit::config::compile_redaction_config(&config)`.
-
-        // Built in code instead:
-        let custom = RedactionConfig::builder()
-            .sensitive_keys(["password", "internal_token"])
-            .value_patterns(["^Bearer\\s+\\S+$"])
+        let rules = RedactionConfig::builder()
+            .sensitive_keys(["password"])
+            .value_patterns([r"^Bearer\s+\S+$"])
             .try_build()?;
-        let mut value = json!({ "password": "hunter2", "note": "Bearer abc", "trace_id": "t1" });
-        custom.redact(&mut value);
-        assert_eq!(value["password"], "***REDACTED***");
-        assert_eq!(value["note"], "***REDACTED***");
-        assert_eq!(value["trace_id"], "t1");
+        let value = json!({"password": "example", "note": "Bearer example", "trace_id": "t1"});
+        let redacted = redact_sensitive_with(&value, &json!({}), Some(&rules));
+        assert_eq!(redacted["password"], "***REDACTED***");
+        assert_eq!(redacted["note"], "***REDACTED***");
+        assert_eq!(redacted["trace_id"], "t1");
         Ok(())
     }
     ```
