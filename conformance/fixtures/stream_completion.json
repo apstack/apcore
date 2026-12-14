@@ -46,7 +46,8 @@
         "middleware_after": {
           "status": "skipped",
           "reason": "not_reached"
-        }
+        },
+        "chunks": []
       }
     },
     {
@@ -63,7 +64,8 @@
         "middleware_after": {
           "status": "skipped",
           "reason": "not_reached"
-        }
+        },
+        "chunks": []
       }
     },
     {
@@ -80,7 +82,8 @@
         "middleware_after": {
           "status": "skipped",
           "reason": "not_reached"
-        }
+        },
+        "chunks": []
       }
     },
     {
@@ -97,7 +100,8 @@
         "middleware_after": {
           "status": "skipped",
           "reason": "not_reached"
-        }
+        },
+        "chunks": []
       }
     },
     {
@@ -114,7 +118,8 @@
         "middleware_after": {
           "status": "skipped",
           "reason": "not_reached"
-        }
+        },
+        "chunks": []
       }
     },
     {
