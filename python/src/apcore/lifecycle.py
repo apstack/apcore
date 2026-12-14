@@ -224,6 +224,51 @@ class LifecycleOperation:
         self._finished = threading.Event()
         self._waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = set()
 
+    @property
+    def operation_id(self) -> str:
+        """Public identifier of this lifecycle operation."""
+        with self._lock:
+            return self._id
+
+    @classmethod
+    def compose(
+        cls,
+        source: LifecycleOperation,
+        *,
+        finalize: Callable[[LifecycleReport], _EventFlush],
+        event_flush: _EventFlush = "pending",
+        registry: object | None = None,
+        is_delivery_thread: Callable[[], bool] | None = None,
+    ) -> LifecycleOperation:
+        """Publicly compose a host shutdown operation on top of Core's lifecycle operation.
+
+        Eliminates any need for host layers (e.g. Kit) to access private `_attach_source`,
+        `_start`, `_join_blocking`, `_failure`, or `_complete` internals.
+        """
+        op = cls(
+            source._kind,
+            event_flush=event_flush,
+            registry=registry if registry is not None else source._registry,
+            is_delivery_thread=is_delivery_thread,
+        )
+        op._attach_source(source)
+
+        def _run() -> None:
+            report = source._join_blocking()
+            failure = source._failure
+            error = report.error
+            flush_result: _EventFlush = "not_applicable"
+            try:
+                flush_result = finalize(report)
+            except Exception as exc:
+                flush_result = "timeout"
+                error = error or LifecycleError._from_exception(exc, "event_flush")
+                failure = failure or exc
+            op._complete(error=error, failure=failure, event_flush=flush_result)
+
+        op._start(_run, "event_flush")
+        return op
+
     def snapshot(self) -> LifecycleReport:
         """Read the latest progress without waiting."""
         with self._lock:

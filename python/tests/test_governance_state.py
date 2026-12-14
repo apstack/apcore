@@ -10,9 +10,8 @@ from apcore import (
     GovernanceState,
     ModuleAnnotations,
 )
-from apcore.approval import InMemoryGovernedApprovalHandler
+from apcore.approval import InMemoryApprovalHandler
 from apcore.authorizer import DenyAllAuthorizer
-from apcore.pipeline import ExecutionStrategy
 
 HOST_READ = ("system.manifest.fixture",)
 HOST_CONTROL = (*HOST_READ, "system.control.fixture")
@@ -33,7 +32,7 @@ def _client(
     module_ids: tuple[str, ...] = (),
     *,
     authorizer: DenyAllAuthorizer | None = None,
-    approval_handler: InMemoryGovernedApprovalHandler | None = None,
+    approval_handler: InMemoryApprovalHandler | None = None,
 ) -> APCore:
     client = APCore(options=APCoreOptions(authorizer=authorizer, approval_handler=approval_handler))
     for module_id in module_ids:
@@ -82,12 +81,9 @@ class TestFixedGovernanceWiring:
         assert state.builtin_acl_gate_wired and state.builtin_approval_gate_wired
 
     def test_custom_step_cannot_impersonate_a_governance_stage(self) -> None:
-        from apcore.builtin_steps import BuiltinACLCheck
-
         client = _client(HOST_CONTROL)
-        strategy = ExecutionStrategy("lookalike", [BuiltinACLCheck()], validate_dependencies=False)
         with pytest.raises(TypeError, match="strategy"):
-            Executor(client.registry, strategy=strategy)
+            Executor(client.registry, strategy="lookalike")
 
 
 class TestApprovalGateIsPerModuleConditional:
@@ -99,7 +95,7 @@ class TestApprovalGateIsPerModuleConditional:
     """
 
     def test_unannotated_control_module_makes_the_surface_unprotected(self) -> None:
-        client = _client(HOST_CONTROL, approval_handler=InMemoryGovernedApprovalHandler())
+        client = _client(HOST_CONTROL, approval_handler=InMemoryApprovalHandler())
         _register_fixture_module(client, "system.control.custom_thing", requires_approval=False)
 
         state = client.executor.governance_state()
@@ -120,7 +116,7 @@ class TestApprovalGateIsPerModuleConditional:
         assert state.unprotected_control_surface is True
 
     def test_all_annotated_with_handler_is_gated(self) -> None:
-        client = _client(HOST_CONTROL, approval_handler=InMemoryGovernedApprovalHandler())
+        client = _client(HOST_CONTROL, approval_handler=InMemoryApprovalHandler())
         _register_fixture_module(client, "system.control.custom_thing", requires_approval=True)
 
         state = client.executor.governance_state()

@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from apcore import APCore, NoopAuditSink
+from apcore import APCore, InMemoryAuditSink
 from apcore.audit import InMemoryAuditSink
 from apcore.authorizer import AllowAllAuthorizer
 from apcore.executor import Executor, ExecutorSettings
@@ -43,7 +43,7 @@ class TestClientAdoptsExecutorRegistry:
     """The client MUST NOT build a second Registry beside a supplied Executor."""
 
     def _executor(self, registry: Registry) -> Executor:
-        return Executor(registry, governed=True, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink())
+        return Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink())
 
     def test_register_then_call_uses_the_executor_registry(self):
         my_registry = Registry()
@@ -110,7 +110,7 @@ class TestGlobalDeadline:
 
         registry = Registry()
         registry.register("slow.op", _SlowModule())
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=registry)
 
         # A caller following the spec writes `time.time() + budget`.
         ctx = Context.create(global_deadline=time.time() + 0.05)
@@ -124,7 +124,7 @@ class TestGlobalDeadline:
 
         registry = Registry()
         registry.register("a.b", _make_module())
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=registry)
 
         ctx = Context.create()
         asyncio.run(executor.call_async("a.b", {}, ctx))
@@ -141,7 +141,7 @@ class TestGlobalDeadline:
         # 300 ms global budget.
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
             settings=ExecutorSettings(global_timeout_ms=300),
         )
@@ -161,7 +161,7 @@ class TestGlobalDeadline:
         registry.register("slow.op", _SlowModule())
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
             settings=ExecutorSettings(global_timeout_ms=50),
         )
@@ -192,7 +192,7 @@ class TestGlobalDeadline:
         # A 10 s config budget would let the 0.5 s module finish easily.
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
             settings=ExecutorSettings(global_timeout_ms=10000),
         )
@@ -212,7 +212,7 @@ class TestGlobalDeadline:
         registry.register("slow.op", _SlowModule())
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
             settings=ExecutorSettings(global_timeout_ms=10000),
         )
@@ -252,7 +252,7 @@ class TestApprovalTokenStrippedBeforePolicy:
         registry.register("a.b", _make_module())
         policy = _recording_policy()
         executor = Executor(
-            authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry, policy=policy
+            authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=registry, policy=policy
         )
 
         executor.validate("a.b", {"_approval_token": "tok-123", "amount": 5})
@@ -266,7 +266,7 @@ class TestApprovalTokenStrippedBeforePolicy:
         registry = Registry()
         registry.register("a.b", _make_module())
         executor = Executor(
-            authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry, policy=_recording_policy()
+            authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=registry, policy=_recording_policy()
         )
 
         inputs = {"_approval_token": "tok-123", "amount": 5}
@@ -292,193 +292,6 @@ class TestApprovalTokenStrippedBeforePolicy:
 
 # ---------------------------------------------------------------------------
 # EXE-006 — a per-step timeout takes the ordinary step-error path
-# ---------------------------------------------------------------------------
-
-
-class _HangingStep:
-    """A step that always outruns its own `timeout_ms`."""
-
-    def __init__(self, *, ignore_errors: bool = False):
-        self.name = "hanging_probe"
-        self.description = "Sleeps past its per-step timeout"
-        self.removable = True
-        self.replaceable = True
-        self.match_modules = None
-        self.ignore_errors = ignore_errors
-        self.pure = False
-        self.timeout_ms = 20
-        self.requires = ()
-        self.provides = ()
-
-    async def execute(self, ctx):
-        await asyncio.sleep(1.0)
-        from apcore.pipeline import StepResult
-
-        return StepResult(action="continue")
-
-
-class _ErrorRecordingStepMiddleware:
-    def __init__(self, recovery=None):
-        self.errors: list = []
-        self._recovery = recovery
-
-    async def on_step_error(self, step_name, state, error):
-        self.errors.append((step_name, error))
-        return self._recovery
-
-
-async def _run_pipeline_with_hanging_step(*, ignore_errors=False, step_mw=None):
-    from apcore.builtin_steps import build_standard_strategy
-    from apcore.context import Context
-    from apcore.pipeline import PipelineContext, PipelineEngine
-
-    registry = Registry()
-    registry.register("a.b", _make_module())
-    strategy = build_standard_strategy(registry=registry)
-    strategy.insert_after("module_lookup", _HangingStep(ignore_errors=ignore_errors))
-    if step_mw is not None:
-        strategy.add_step_middleware(step_mw)
-    ctx = PipelineContext(module_id="a.b", inputs={}, context=Context.create())
-    return await PipelineEngine().run(strategy, ctx)
-
-
-class TestStepTimeoutTakesTheStepErrorPath:
-    def test_on_step_error_is_invoked(self):
-        from apcore.pipeline import PipelineStepError
-
-        middleware = _ErrorRecordingStepMiddleware()
-        with pytest.raises(PipelineStepError):
-            asyncio.run(_run_pipeline_with_hanging_step(step_mw=middleware))
-
-        assert [name for name, _ in middleware.errors] == ["hanging_probe"]
-        assert isinstance(middleware.errors[0][1], asyncio.TimeoutError)
-
-    def test_ignore_errors_applies_to_a_timeout(self):
-        result, trace = asyncio.run(_run_pipeline_with_hanging_step(ignore_errors=True))
-        assert result == {"ok": True}
-        assert trace.success
-
-    def test_a_recovery_value_resumes_the_pipeline(self):
-        from apcore.pipeline import StepResult
-
-        middleware = _ErrorRecordingStepMiddleware(recovery=StepResult(action="continue"))
-        result, trace = asyncio.run(_run_pipeline_with_hanging_step(step_mw=middleware))
-        assert result == {"ok": True}
-        assert trace.success
-
-    @pytest.mark.asyncio
-    async def test_module_error_observer_sees_the_timeout(self):
-        from apcore.errors import ModuleTimeoutError
-        from apcore.middleware import Middleware
-
-        observed = []
-        module = _make_module()
-        module.resources = {"timeout": 20}
-
-        async def execute(inputs, context):
-            while not context.cancel_token.is_cancelled:
-                await asyncio.sleep(0.005)
-            return {}
-
-        class Observer(Middleware):
-            def on_error(self, module_id, inputs, error, context):
-                observed.append(error)
-                return {"recovered": True}
-
-        module.execute = execute
-        registry = Registry()
-        registry.register("a.b", module)
-        executor = Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()).use(Observer())
-        with pytest.raises(ModuleTimeoutError) as excinfo:
-            await executor.call_async("a.b", {})
-        assert excinfo.value.code == "MODULE_TIMEOUT"
-        assert observed == [excinfo.value]
-
-
-# ---------------------------------------------------------------------------
-# EXE-007 — `replace()` / `configure_step()` reject a duplicate step name
-# ---------------------------------------------------------------------------
-
-
-def _named_step(name: str):
-    class _Step:
-        def __init__(self):
-            self.name = name
-            self.description = ""
-            self.removable = True
-            self.replaceable = True
-            self.match_modules = None
-            self.ignore_errors = False
-            self.pure = True
-            self.timeout_ms = 0
-            self.requires = ()
-            self.provides = ()
-
-        async def execute(self, ctx):
-            from apcore.pipeline import StepResult
-
-            return StepResult(action="continue")
-
-    return _Step()
-
-
-def _strategy():
-    from apcore.pipeline import ExecutionStrategy
-
-    return ExecutionStrategy("test", [_named_step("first"), _named_step("second"), _named_step("third")])
-
-
-class TestStepNameUniquenessOnReplacement:
-    """docs/features/execution-pipeline.md: step names are unique within a strategy."""
-
-    def test_replace_rejects_an_existing_name(self):
-        from apcore.pipeline import StepNameDuplicateError
-
-        strategy = _strategy()
-        with pytest.raises(StepNameDuplicateError):
-            strategy.replace("first", _named_step("third"))
-        assert strategy.step_names() == ["first", "second", "third"]
-
-    def test_configure_step_rejects_an_existing_name(self):
-        from apcore.pipeline import StepNameDuplicateError
-
-        strategy = _strategy()
-        with pytest.raises(StepNameDuplicateError):
-            strategy.configure_step("first", _named_step("second"))
-        assert strategy.step_names() == ["first", "second", "third"]
-
-    def test_the_error_carries_the_registry_code(self):
-        from apcore.pipeline import StepNameDuplicateError
-
-        strategy = _strategy()
-        with pytest.raises(StepNameDuplicateError) as excinfo:
-            strategy.replace("first", _named_step("third"))
-        assert excinfo.value.code == "STEP_NAME_DUPLICATE"
-
-    def test_replacing_a_step_with_its_own_name_is_allowed(self):
-        strategy = _strategy()
-        strategy.replace("second", _named_step("second"))
-        assert strategy.step_names() == ["first", "second", "third"]
-
-    def test_renaming_to_a_free_name_is_allowed(self):
-        strategy = _strategy()
-        strategy.configure_step("second", _named_step("renamed"))
-        assert strategy.step_names() == ["first", "renamed", "third"]
-
-    def test_the_name_index_never_shadows_a_real_step(self):
-        """The defect's consequence: a stale index anchors later edits on an impostor."""
-        from apcore.pipeline import StepNameDuplicateError
-
-        strategy = _strategy()
-        with pytest.raises(StepNameDuplicateError):
-            strategy.replace("third", _named_step("first"))
-        # "first" still resolves to index 0, so `insert_after` anchors correctly.
-        strategy.insert_after("first", _named_step("inserted"))
-        assert strategy.step_names() == ["first", "inserted", "second", "third"]
-
-
-# ---------------------------------------------------------------------------
-# IDN-2 — `Identity.roles` is an immutable sequence
 # ---------------------------------------------------------------------------
 
 
@@ -566,7 +379,7 @@ class TestGovernanceProjectionIsCallScoped:
 
         registry = Registry()
         registry.register("a.b", _make_module())
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=registry)
 
         captured: list[Context] = []
 

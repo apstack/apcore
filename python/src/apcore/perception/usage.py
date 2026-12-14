@@ -8,12 +8,12 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
-from apcore.middleware.base import Middleware
+from apcore.resources import Observer
 
 __all__ = [
     "UsageSummary",
     "UsageCollector",
-    "UsageMiddleware",
+    "UsageObserver",
 ]
 
 
@@ -83,49 +83,21 @@ class UsageCollector:
             self._samples.popleft()
 
 
-class UsageMiddleware(Middleware):
-    """Opt-in observer middleware feeding UsageCollector without external dependencies."""
+class UsageObserver(Observer):
+    """Step 11 read-only observer feeding pure-memory UsageCollector."""
 
     def __init__(self, collector: UsageCollector) -> None:
         self._collector = collector
-        self._starts: dict[int, int] = {}
-        self._lock = threading.Lock()
 
-    def before(self, module_id: str, inputs: dict[str, Any], context: Any) -> dict[str, Any] | None:
-        del module_id, inputs
-        with self._lock:
-            self._starts[id(context)] = time.monotonic_ns() // 1_000_000
-        return None
-
-    def after(
-        self,
-        module_id: str,
-        inputs: dict[str, Any],
-        output: dict[str, Any],
-        context: Any,
-    ) -> dict[str, Any] | None:
-        del inputs, output
-        duration = self._pop_duration(context)
-        self._collector.record_call(module_id, is_error=False, duration_ms=duration)
-        return None
-
-    def on_error(
-        self,
-        module_id: str,
-        inputs: dict[str, Any],
-        error: Exception,
-        context: Any,
-    ) -> Any:
-        del inputs, error
-        duration = self._pop_duration(context)
-        self._collector.record_call(module_id, is_error=True, duration_ms=duration)
-        return None
-
-    def _pop_duration(self, context: Any) -> float:
-        duration = getattr(context, "execution_duration_ms", None)
-        if duration is not None:
-            return float(duration)
-        now_ms = time.monotonic_ns() // 1_000_000
-        with self._lock:
-            start_ms = self._starts.pop(id(context), now_ms)
-        return float(max(0, now_ms - start_ms))
+    def observe(self, redacted_outcome: Any) -> None:
+        if not isinstance(redacted_outcome, dict):
+            return
+        module_id = str(redacted_outcome.get("module_id", ""))
+        if not module_id:
+            return
+        is_error = (
+            redacted_outcome.get("module_outcome") != "ok"
+            or redacted_outcome.get("error_code") is not None
+        )
+        duration = float(redacted_outcome.get("duration_ms") or 0.0)
+        self._collector.record_call(module_id, is_error=is_error, duration_ms=duration)

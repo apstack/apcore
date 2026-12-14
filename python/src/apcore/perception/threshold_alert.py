@@ -1,4 +1,4 @@
-"""Pure-memory ThresholdAlertMiddleware with hysteresis and callback delivery."""
+"""Pure-memory ThresholdAlertObserver with hysteresis and callback delivery."""
 
 from __future__ import annotations
 
@@ -8,12 +8,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from apcore.middleware.base import Middleware
 from apcore.perception.usage import UsageCollector
+from apcore.resources import Observer
 
 __all__ = [
     "AlertEvent",
-    "ThresholdAlertMiddleware",
+    "ThresholdAlertObserver",
 ]
 
 
@@ -29,7 +29,7 @@ class AlertEvent:
     timestamp_ms: int
 
 
-class ThresholdAlertMiddleware(Middleware):
+class ThresholdAlertObserver(Observer):
     """Hysteresis threshold alert observer (zero MetricsCollector / EventEmitter deps).
 
     Reads windowed statistics from a pure-memory :class:`UsageCollector` (or an
@@ -70,7 +70,6 @@ class ThresholdAlertMiddleware(Middleware):
         self._max_modules = max(1, max_modules)
         self._lock = threading.Lock()
         self._active_alerts: dict[tuple[str, str], None] = {}
-        self._starts: dict[int, int] = {}
 
     def _mark_active(self, key: tuple[str, str]) -> None:
         while len(self._active_alerts) >= self._max_modules and key not in self._active_alerts:
@@ -128,41 +127,15 @@ class ThresholdAlertMiddleware(Middleware):
         for event in events:
             self._on_alert(event)
 
-    def before(self, module_id: str, inputs: dict[str, Any], context: Any) -> dict[str, Any] | None:
-        del module_id, inputs
-        with self._lock:
-            self._starts[id(context)] = time.monotonic_ns() // 1_000_000
-        return None
-
-    def after(
-        self,
-        module_id: str,
-        inputs: dict[str, Any],
-        output: dict[str, Any],
-        context: Any,
-    ) -> dict[str, Any] | None:
-        del inputs, output
-        duration = self._pop_duration(context)
-        self.record_outcome(module_id, is_error=False, duration_ms=duration)
-        return None
-
-    def on_error(
-        self,
-        module_id: str,
-        inputs: dict[str, Any],
-        error: Exception,
-        context: Any,
-    ) -> Any:
-        del inputs, error
-        duration = self._pop_duration(context)
-        self.record_outcome(module_id, is_error=True, duration_ms=duration)
-        return None
-
-    def _pop_duration(self, context: Any) -> float:
-        duration = getattr(context, "execution_duration_ms", None)
-        if duration is not None:
-            return float(duration)
-        now_ms = time.monotonic_ns() // 1_000_000
-        with self._lock:
-            start_ms = self._starts.pop(id(context), now_ms)
-        return float(max(0, now_ms - start_ms))
+    def observe(self, redacted_outcome: Any) -> None:
+        if not isinstance(redacted_outcome, dict):
+            return
+        module_id = str(redacted_outcome.get("module_id", ""))
+        if not module_id:
+            return
+        is_error = (
+            redacted_outcome.get("module_outcome") != "ok"
+            or redacted_outcome.get("error_code") is not None
+        )
+        duration = float(redacted_outcome.get("duration_ms") or 0.0)
+        self.record_outcome(module_id, is_error=is_error, duration_ms=duration)

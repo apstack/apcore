@@ -20,7 +20,7 @@ from collections.abc import AsyncGenerator, Awaitable, Iterable
 from contextlib import aclosing
 from typing import Any, Callable, Literal, cast
 
-from apcore.approval import GovernedApprovalHandler
+from apcore.approval import ApprovalHandler
 from apcore.audit import AuditFailurePolicy, AuditSink
 from apcore.authorizer import Authorizer
 from apcore.bound_module import _BoundModuleDecorator, _bind_module
@@ -38,7 +38,6 @@ from apcore.lifecycle import (
     _require_lifecycle_loop,
     _validate_drain_options,
 )
-from apcore.middleware import Middleware
 from apcore.module import ModuleAnnotations, ModuleExample, PreflightResult, PreviewResult
 from apcore.policy import ExecutionPolicy
 from apcore.registry import Registry
@@ -61,15 +60,18 @@ class APCoreOptions:
     registry: Registry | None = None
     executor: Executor | None = None
     authorizer: Authorizer | None = None
-    approval_handler: GovernedApprovalHandler | None = None
+    approval_handler: ApprovalHandler | None = None
     audit_sink: AuditSink | None = None
     audit_failure_policy: AuditFailurePolicy | None = None
     policy: ExecutionPolicy | None = None
     clock: Clock | None = None
-    middlewares: tuple[Middleware, ...] = ()
     normalizers: tuple[Callable[[str, dict[str, Any], Context[Any]], dict[str, Any]], ...] = ()
+    admission_guards: tuple[Any, ...] = ()
+    resource_factories: tuple[Any, ...] = ()
+    unit_of_work_factory: Any = None
+    outcome_observers: tuple[Any, ...] = ()
+    approval_audit_coordinator: Any = None
     settings: ExecutorSettings | None = None
-    governed: Literal[True] = True
     capability_search_provider: CapabilitySearchProvider | None = None
 
 
@@ -103,8 +105,6 @@ class APCore:
         self._shutdown_lock = threading.Lock()
         self._shutdown_operation: LifecycleOperation | None = None
 
-        if opts.governed is not True:
-            raise InvalidInputError(message="APCore requires governed=True")
         if opts.executor is not None:
             if not opts.executor.is_governed:
                 raise InvalidInputError(message="APCore requires a governed Executor")
@@ -118,8 +118,12 @@ class APCore:
                     ("audit_failure_policy", opts.audit_failure_policy is not None),
                     ("policy", opts.policy is not None),
                     ("clock", opts.clock is not None),
-                    ("middlewares", bool(opts.middlewares)),
                     ("normalizers", bool(opts.normalizers)),
+                    ("admission_guards", bool(opts.admission_guards)),
+                    ("resource_factories", bool(opts.resource_factories)),
+                    ("unit_of_work_factory", opts.unit_of_work_factory is not None),
+                    ("outcome_observers", bool(opts.outcome_observers)),
+                    ("approval_audit_coordinator", opts.approval_audit_coordinator is not None),
                     ("settings", opts.settings is not None),
                     ("capability_search_provider", opts.capability_search_provider is not None),
                 )
@@ -136,21 +140,58 @@ class APCore:
             self.executor = opts.executor
             self.registry = opts.executor.registry
         else:
+            if opts.audit_sink is not None and getattr(opts.audit_sink, "discards_records", False):
+                from apcore.entry import AssemblyConfigError
+
+                raise AssemblyConfigError(
+                    "Discarding audit sinks (including NoopAuditSink) are rejected",
+                    field_name="audit_sink",
+                )
             self.registry = opts.registry or Registry()
+            local_zero = opts.authorizer is None
+            audit_disabled = opts.audit_sink is None
             self.executor = Executor(
                 registry=self.registry,
-                middlewares=list(opts.middlewares) if opts.middlewares else None,
                 policy=opts.policy,
                 capability_search_provider=opts.capability_search_provider,
-                governed=True,
                 settings=opts.settings,
                 authorizer=opts.authorizer,
-                governed_approval_handler=opts.approval_handler,
+                approval_handler=opts.approval_handler,
                 audit_sink=opts.audit_sink,
                 audit_failure_policy=opts.audit_failure_policy if opts.audit_failure_policy is not None else "fail_closed",
                 clock=opts.clock,
                 normalizers=list(opts.normalizers),
+                local_zero_config=local_zero,
+                audit_disabled=audit_disabled,
+                admission_guards=list(opts.admission_guards),
+                resource_factories=list(opts.resource_factories),
+                unit_of_work_factory=opts.unit_of_work_factory,
+                outcome_observers=list(opts.outcome_observers),
+                approval_audit_coordinator=opts.approval_audit_coordinator,
             )
+
+    @classmethod
+    def local(cls, options: APCoreOptions | None = None) -> APCore:
+        """Explicit local single-principal client (equivalent to zero-arg APCore())."""
+        return cls(options=options)
+
+    async def invoke(
+        self,
+        module_id: str,
+        inputs: dict[str, Any] | None = None,
+        context: Context[Any] | None = None,
+        version_hint: str | None = None,
+        *,
+        invocation_id: str | None = None,
+    ) -> Any:
+        """Structured 0.35 invocation returning a five-dimension InvocationOutcome."""
+        return await self.executor.invoke(
+            module_id,
+            inputs,
+            context=context,
+            version_hint=version_hint,
+            invocation_id=invocation_id,
+        )
 
     @classmethod
     def in_memory(cls, options: APCoreOptions | None = None) -> APCore:
@@ -219,13 +260,13 @@ class APCore:
 
         return cast(_BoundModuleDecorator, decorator)
 
-    def register(self, module_id: str, module_obj: Any) -> None:
-        """Register a module object directly.
-
-        Args:
-            module_id: The ID to register the module under.
-            module_obj: The module instance (Class or FunctionModule).
-        """
+    def register(self, module_id: Any, module_obj: Any = None) -> None:
+        """Register a pure `@capability` declaration or a `(module_id, module_obj)` pair."""
+        if module_obj is None and hasattr(module_id, "module") and hasattr(module_id, "module_id"):
+            self.registry.register(module_id.module_id, module_id.module)
+            return
+        if module_obj is None:
+            raise TypeError("register() requires a CapabilityDeclaration or both (module_id, module_obj)")
         self.registry.register(module_id, module_obj)
 
     def register_many(self, entries: Iterable[tuple[str, Any]]) -> None:
@@ -427,24 +468,14 @@ class APCore:
         """Return a detached, authorized descriptor for trusted host projections."""
         return self.executor.get_callable_descriptor(module_id, context, version_hint=version_hint)
 
-    def use(self, middleware: Any) -> APCore:
-        """Add class-based middleware. Returns self for chaining."""
-        self.executor.use(middleware)
+    def add_outcome_observer(self, observer: Any) -> APCore:
+        """Attach a read-only Step 11 OutcomeObserver. Returns self for chaining."""
+        self.executor.add_outcome_observer(observer)
         return self
 
-    def use_before(self, callback: Callable) -> APCore:
-        """Add before function middleware. Returns self for chaining."""
-        self.executor.use_before(callback)
-        return self
-
-    def use_after(self, callback: Callable) -> APCore:
-        """Add after function middleware. Returns self for chaining."""
-        self.executor.use_after(callback)
-        return self
-
-    def remove(self, middleware: Any) -> bool:
-        """Remove middleware by identity. Returns True if found and removed."""
-        return self.executor.remove(middleware)
+    def remove_outcome_observer(self, observer: Any) -> bool:
+        """Remove a Step 11 OutcomeObserver by identity."""
+        return self.executor.remove_outcome_observer(observer)
 
     def list_modules(
         self,

@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 
 from acl_provider_fixture import MemoryAclProvider, ProviderRule
-from apcore.audit import NoopAuditSink
+from apcore.audit import InMemoryAuditSink
 from apcore.authorizer import AccessDecision, CallbackAuthorizer, DenyAllAuthorizer
 from apcore.context import Context, Identity
 from apcore.executor import Executor
@@ -87,7 +87,7 @@ def _run_case(tc: dict[str, Any]) -> tuple[Any, _DestructiveModule]:
             return AccessDecision("deny")
         return AccessDecision("allow", approval_required=decision.approval_required)
 
-    executor = Executor(registry, authorizer=CallbackAuthorizer(authorize), audit_sink=NoopAuditSink())
+    executor = Executor(registry, authorizer=CallbackAuthorizer(authorize), audit_sink=InMemoryAuditSink())
     context = Context.create(identity=Identity(id=spec["caller_id"], type="module"))
 
     result = executor.validate(_CONTRACT["module_id"], spec["inputs"], context)
@@ -173,7 +173,7 @@ def test_preflight_denial_does_not_dispatch_to_module_hooks() -> None:
     module = _DestructiveModule()
     registry = Registry()
     registry.register(_CONTRACT["module_id"], module)
-    executor = Executor(registry, authorizer=DenyAllAuthorizer(), audit_sink=NoopAuditSink())
+    executor = Executor(registry, authorizer=DenyAllAuthorizer(), audit_sink=InMemoryAuditSink())
 
     result = executor.validate(_CONTRACT["module_id"], {})
 

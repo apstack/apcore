@@ -61,7 +61,7 @@ def test_capability_discovery(case: dict[str, Any]) -> None:
         registry,
         authorizer=acl,
         audit_sink=audit,
-        governed_approval_handler=RequestOnlyApproval(request_approval),
+        approval_handler=RequestOnlyApproval(request_approval),
     ) as executor:
         context = Context.create(identity=Identity("fixture-user", roles=tuple(case_input.get("roles", []))))
         if caller_id := case_input.get("caller_id"):

@@ -6,8 +6,8 @@ from typing import Any
 
 import pytest
 
-from apcore import ApprovalRequest, ApprovalResult, Context, Executor, ModuleAnnotations, NoopAuditSink, Registry
-from apcore.approval import ApprovalBinding, ApprovalVerification, InMemoryGovernedApprovalHandler
+from apcore import ApprovalRequest, ApprovalResult, Context, Executor, ModuleAnnotations, InMemoryAuditSink, Registry
+from apcore.approval import ApprovalBinding, ApprovalVerification, InMemoryApprovalHandler
 from apcore.authorizer import AccessDecision, AuthorizationRequest, CallbackAuthorizer
 from apcore.errors import ApprovalPendingError, ModuleError
 from conformance.canonical_fixtures import case_ids, load_fixture
@@ -57,7 +57,7 @@ async def test_post_validation_policy(case: dict[str, Any]) -> None:
         request.inputs["amount"] = -1
         return AccessDecision(case["verdict"])
 
-    class Handler(InMemoryGovernedApprovalHandler):
+    class Handler(InMemoryApprovalHandler):
         async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
             assert request.module_version == version
             assert request.canonical_args_digest is not None
@@ -83,8 +83,8 @@ async def test_post_validation_policy(case: dict[str, Any]) -> None:
     executor = Executor(
         registry,
         authorizer=CallbackAuthorizer(authorize),
-        audit_sink=NoopAuditSink(),
-        governed_approval_handler=handler,
+        audit_sink=InMemoryAuditSink(),
+        approval_handler=handler,
         normalizers=[rewrite] if "rewrite_amount" in case else (),
     )
     supplied = {**contract["business_input"], **case.get("inputs", {})}

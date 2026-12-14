@@ -24,7 +24,6 @@ from apcore.errors import (
     ModuleExecuteError,
     ModuleNotFoundError,
 )
-from apcore.middleware.base import Middleware
 
 
 # ---------------------------------------------------------------------------
@@ -53,7 +52,7 @@ def _client_with_module(module_id: str = "math.add") -> APCore:
     return client
 
 
-class _NoopMiddleware(Middleware):
+class _NoopMiddleware:
     """Minimal class-based middleware with a configurable priority."""
 
     def __init__(self, name: str = "noop", priority: int = 0) -> None:
@@ -703,59 +702,45 @@ def test_describe_property_idempotent() -> None:
 
 
 # ===========================================================================
-# Contract: APCore.use / APCore.use_middleware
+# Contract: APCore.add_outcome_observer / APCore.remove_outcome_observer (§3.2)
 # ===========================================================================
 
 
-def test_use_error_priority_exceeds_max() -> None:
-    """apcore_client.use.error.priority_exceeds_1000
+class _NoopOutcomeObserver:
+    def observe(self, redacted_outcome: dict[str, Any]) -> None:
+        return None
 
-    Middleware with priority > 1000 -> ValueError.
-    """
+
+def test_retired_middleware_client_methods_are_absent() -> None:
+    """§3.2: APCore.use / use_before / use_after / remove are retired."""
     client = APCore()
-    with pytest.raises(ValueError):
-        client.use(_NoopMiddleware(name="too-high", priority=1001))
+    for method in ("use", "use_before", "use_after", "remove"):
+        assert not hasattr(client, method)
 
 
-def test_use_returns_self_for_chaining() -> None:
-    """apcore_client.use.returns.self
-
-    use() returns the client instance so calls chain.
-    """
+def test_add_outcome_observer_rejects_non_observer() -> None:
+    """Non-observer object without observe() -> InvalidInputError."""
     client = APCore()
-    returned = client.use(_NoopMiddleware(name="a")).use(_NoopMiddleware(name="b"))
+    with pytest.raises(InvalidInputError):
+        client.add_outcome_observer(object())
+
+
+def test_add_outcome_observer_returns_self_for_chaining() -> None:
+    """add_outcome_observer() returns the client instance so calls chain."""
+    client = APCore()
+    returned = client.add_outcome_observer(_NoopOutcomeObserver()).add_outcome_observer(_NoopOutcomeObserver())
     assert returned is client
 
 
-def test_use_property_idempotent_false() -> None:
-    """apcore_client.use.property.idempotent_false
-
-    Adding the same middleware instance twice inserts it twice; remove() then
-    only strips one identity occurrence, so it remains findable once more.
-    """
+def test_add_outcome_observer_property_idempotent_false() -> None:
+    """Adding the same observer instance twice inserts it twice; remove strips one occurrence each call."""
     client = APCore()
-    mw = _NoopMiddleware(name="dup-mw")
-    client.use(mw)
-    client.use(mw)
-    # First removal succeeds (one of the two insertions).
-    assert client.remove(mw) is True
-    # Second removal still finds the remaining duplicate insertion.
-    assert client.remove(mw) is True
-
-
-# ===========================================================================
-# Contract: APCore.use_before
-# ===========================================================================
-
-
-def test_use_before_returns_self() -> None:
-    """apcore_client.use_before.returns.self
-
-    use_before() returns the client for chaining.
-    """
-    client = APCore()
-    returned = client.use_before(lambda ctx: None)
-    assert returned is client
+    obs = _NoopOutcomeObserver()
+    client.add_outcome_observer(obs)
+    client.add_outcome_observer(obs)
+    assert client.remove_outcome_observer(obs) is True
+    assert client.remove_outcome_observer(obs) is True
+    assert client.remove_outcome_observer(obs) is False
 
 
 def test_governed_normalization_passes_validated_inputs_to_execute() -> None:
@@ -787,26 +772,8 @@ def test_governed_normalizers_preserve_assembly_order() -> None:
     assert client.call("ord.dup", {"value": 0}) == {"value": 2}
 
 
-# ===========================================================================
-# Contract: APCore.use_after
-# ===========================================================================
-
-
-def test_use_after_returns_self() -> None:
-    """apcore_client.use_after.returns.self
-
-    use_after() returns the client for chaining.
-    """
-    client = APCore()
-    returned = client.use_after(lambda module_id, inputs, output, context: None)
-    assert returned is client
-
-
-async def test_use_after_invoked_after_execute() -> None:
-    """apcore_client.use_after.side_effect.1.after_execute
-
-    The registered after-callback runs after module execute (ordered log).
-    """
+async def test_outcome_observer_invoked_after_execute() -> None:
+    """Registered Step 11 OutcomeObserver runs after module execute."""
     client = _governed_client()
     order: list[str] = []
 
@@ -815,19 +782,17 @@ async def test_use_after_invoked_after_execute() -> None:
         order.append("execute")
         return {}
 
-    # After-callbacks receive (module_id, inputs, output, context); returning
-    # None leaves the output unchanged.
-    client.use_after(lambda module_id, inputs, output, context: order.append("after"))
+    class _OrderObserver:
+        def observe(self, redacted_outcome: dict[str, Any]) -> None:
+            order.append("observe")
+
+    client.add_outcome_observer(_OrderObserver())
     client.call("ord.after", {})
-    assert order == ["execute", "after"]
+    assert order == ["execute", "observe"]
 
 
-def test_use_after_property_idempotent_false() -> None:
-    """apcore_client.use_after.property.idempotent_false
-
-    Registering the same callback twice inserts two wrappers; it fires twice
-    per execution.
-    """
+def test_outcome_observer_duplicate_fires_twice() -> None:
+    """Registering the same observer twice fires twice per execution."""
     client = _governed_client()
     fired: list[int] = []
 
@@ -835,45 +800,35 @@ def test_use_after_property_idempotent_false() -> None:
     def mod() -> dict:
         return {}
 
-    cb = lambda module_id, inputs, output, context: fired.append(1)  # noqa: E731
-    client.use_after(cb)
-    client.use_after(cb)
+    class _CountObserver:
+        def observe(self, redacted_outcome: dict[str, Any]) -> None:
+            fired.append(1)
+
+    obs = _CountObserver()
+    client.add_outcome_observer(obs)
+    client.add_outcome_observer(obs)
     client.call("ord.afterdup", {})
     assert len(fired) == 2
 
 
-# ===========================================================================
-# Contract: APCore.remove
-# ===========================================================================
-
-
-def test_remove_returns_true_when_present() -> None:
-    """apcore_client.remove.returns.true_when_present
-
-    remove() returns True when the middleware is found by identity and removed.
-    """
+def test_remove_outcome_observer_returns_true_when_present() -> None:
+    """remove_outcome_observer() returns True when found by identity and removed."""
     client = APCore()
-    mw = _NoopMiddleware(name="removable")
-    client.use(mw)
-    assert client.remove(mw) is True
+    obs = _NoopOutcomeObserver()
+    client.add_outcome_observer(obs)
+    assert client.remove_outcome_observer(obs) is True
 
 
-def test_remove_returns_false_when_absent() -> None:
-    """apcore_client.remove.returns.false_when_absent
-
-    remove() returns False for a middleware never added.
-    """
+def test_remove_outcome_observer_returns_false_when_absent() -> None:
+    """remove_outcome_observer() returns False for an observer never added."""
     client = APCore()
-    assert client.remove(_NoopMiddleware(name="never-added")) is False
+    assert client.remove_outcome_observer(_NoopOutcomeObserver()) is False
 
 
-def test_remove_property_idempotent_true() -> None:
-    """apcore_client.remove.property.idempotent_true
-
-    Removing again after a successful removal returns False without error.
-    """
+def test_remove_outcome_observer_property_idempotent_true() -> None:
+    """Removing again after a successful removal returns False without error."""
     client = APCore()
-    mw = _NoopMiddleware(name="idem")
-    client.use(mw)
-    assert client.remove(mw) is True
-    assert client.remove(mw) is False
+    obs = _NoopOutcomeObserver()
+    client.add_outcome_observer(obs)
+    assert client.remove_outcome_observer(obs) is True
+    assert client.remove_outcome_observer(obs) is False

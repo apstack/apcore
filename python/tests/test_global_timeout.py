@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from apcore import AllowAllAuthorizer
-from apcore.audit import NoopAuditSink
+from apcore.audit import InMemoryAuditSink
 from apcore.authorizer import AccessDecision, CallbackAuthorizer
 from apcore.clock import FakeClock
 from apcore.context import Context
@@ -83,9 +83,8 @@ async def test_governed_timeout_is_independent_of_wall_clock() -> None:
     registry.register("demo.deadline", FastModule())
     executor = Executor(
         registry,
-        governed=True,
         authorizer=CallbackAuthorizer(authorize),
-        audit_sink=NoopAuditSink(),
+        audit_sink=InMemoryAuditSink(),
         clock=clock,
         settings=ExecutorSettings(global_timeout_ms=100),
     )
@@ -106,9 +105,8 @@ async def test_governed_timeout_bounds_pending_authorization() -> None:
     registry.register("demo.deadline", FastModule())
     executor = Executor(
         registry,
-        governed=True,
         authorizer=CallbackAuthorizer(authorize),
-        audit_sink=NoopAuditSink(),
+        audit_sink=InMemoryAuditSink(),
         clock=clock,
         settings=ExecutorSettings(global_timeout_ms=100),
     )
@@ -139,7 +137,7 @@ async def test_governed_sync_module_keeps_lease_until_worker_exits() -> None:
     executor = Executor(
         registry,
         authorizer=AllowAllAuthorizer(),
-        audit_sink=NoopAuditSink(),
+        audit_sink=InMemoryAuditSink(),
         clock=clock,
         settings=ExecutorSettings(global_timeout_ms=100),
     )
@@ -165,7 +163,7 @@ def _make_executor(
     for module_id, module in modules.items():
         reg.register(module_id, module)
     config = ExecutorSettings(default_timeout_ms=default_timeout, global_timeout_ms=global_timeout)
-    return Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg, settings=config)
+    return Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=reg, settings=config)
 
 
 class TestGlobalDeadlineSetOnRootCall:
