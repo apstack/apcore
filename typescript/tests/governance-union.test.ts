@@ -23,9 +23,9 @@
  */
 
 import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
-import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, it, expect, vi } from 'vitest';
-import { InMemoryGovernedApprovalHandler } from '../src/approval.js';
+import { InMemoryApprovalHandler } from '../src/approval.js';
 import { Registry } from '../src/registry/registry.js';
 import { Executor } from '../src/executor.js';
 
@@ -47,17 +47,17 @@ const declaringModule = {
 };
 
 function countingHandler() {
-  const handler = new InMemoryGovernedApprovalHandler('approved');
+  const handler = new InMemoryApprovalHandler('approved');
   const requestApproval = vi.spyOn(handler, 'requestApproval');
   return { handler, requestApproval };
 }
 
-function executorOver(registry: Registry, handler?: InMemoryGovernedApprovalHandler): Executor {
+function executorOver(registry: Registry, handler?: InMemoryApprovalHandler): Executor {
   return new Executor({
     registry,
     authorizer: new LocalTestAuthorizer(),
     auditSink: new LocalTestAuditSink(),
-    governedApprovalHandler: handler,
+    approvalHandler: handler,
   });
 }
 

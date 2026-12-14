@@ -1,22 +1,24 @@
-/** Normalize inputs before validation and observe the audited result. */
+/** Normalize inputs before validation and observe the audited result (APCore 0.35). */
 
 import assert from 'node:assert/strict';
 import { Type } from '@sinclair/typebox';
-import { AllowAllAuthorizer, APCore, NoopAuditSink } from 'apcore-js';
+import { AllowAllAuthorizer, APCore, InMemoryAuditSink } from 'apcore-js';
 
 const trace: string[] = [];
 const client = new APCore({
   authorizer: new AllowAllAuthorizer(),
-  auditSink: new NoopAuditSink(),
+  auditSink: new InMemoryAuditSink(),
   normalizers: [(moduleId, inputs) => {
     if (moduleId !== 'executor.math.add') return inputs;
     return { b: 22, ...inputs };
   }],
 });
 
-client.useAfter((_moduleId, _inputs, output) => {
-  trace.push(`observed ${output.result}`);
-  return null;
+client.addOutcomeObserver({
+  observe(outcome) {
+    const snap = outcome as { redactedOutput?: { result?: number } | null };
+    trace.push(`observed ${snap.redactedOutput?.result}`);
+  },
 });
 
 client.module({

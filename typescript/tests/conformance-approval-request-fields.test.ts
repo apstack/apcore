@@ -29,9 +29,9 @@ import { describe, expect, it } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { Type } from '@sinclair/typebox';
-import { InMemoryGovernedApprovalHandler } from '../src/approval.js';
+import { InMemoryApprovalHandler } from '../src/approval.js';
 import type { ApprovalRequest } from '../src/approval.js';
-import { NoopAuditSink } from '../src/audit.js';
+import { InMemoryAuditSink } from '../src/audit.js';
 import { AllowAllAuthorizer } from '../src/authorizer.js';
 import { Context } from '../src/context.js';
 import { FunctionModule } from '../src/decorator.js';
@@ -97,7 +97,7 @@ describe('Conformance: ApprovalRequest.callerId / .action (D-03)', () => {
   fixture.test_cases.forEach((tc) => {
     it(tc.id, async () => {
       const captured: ApprovalRequest[] = [];
-      class RecordingApproval extends InMemoryGovernedApprovalHandler {
+      class RecordingApproval extends InMemoryApprovalHandler {
         async requestApproval(request: ApprovalRequest) {
           captured.push(request);
           return super.requestApproval(request);
@@ -110,8 +110,8 @@ describe('Conformance: ApprovalRequest.callerId / .action (D-03)', () => {
       const executor = new Executor({
         registry,
         authorizer: new AllowAllAuthorizer(),
-        auditSink: new NoopAuditSink(),
-        governedApprovalHandler: new RecordingApproval('approved'),
+        auditSink: new InMemoryAuditSink(),
+        approvalHandler: new RecordingApproval('approved'),
       });
 
       if (tc.caller_id === null) {

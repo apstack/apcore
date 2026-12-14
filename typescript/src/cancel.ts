@@ -11,9 +11,9 @@
  * whose pause points are not Web APIs.
  */
 
-import { drainExecutions, linkExecutionParent, trackExecution } from './execution-lifetime.js';
-import { ModuleError, ModuleTimeoutError } from './errors.js';
 import type { Context } from './context.js';
+import { ModuleError, ModuleTimeoutError } from './errors.js';
+import { drainExecutions, linkExecutionParent, trackExecution } from './execution-lifetime.js';
 
 export type CancelReason =
   | 'caller_cancelled'
@@ -46,9 +46,9 @@ export class ExecutionCancelledError extends ModuleError {
   static override readonly DEFAULT_RETRYABLE: boolean | null = true;
   readonly reason: CancelReason | null;
 
-  constructor(message: string = "Execution was cancelled", reason: CancelReason | null = null) {
-    super("EXECUTION_CANCELLED", message, reason ? { cancel_reason: reason } : undefined);
-    this.name = "ExecutionCancelledError";
+  constructor(message: string = 'Execution was cancelled', reason: CancelReason | null = null) {
+    super('EXECUTION_CANCELLED', message, reason ? { cancel_reason: reason } : undefined);
+    this.name = 'ExecutionCancelledError';
     this.reason = reason;
   }
 }
@@ -90,7 +90,10 @@ export class CancelToken {
     } else {
       this._signal = this._controller.signal;
       if (_parent !== null) {
-        const onAbort = () => { this._controller.abort(); this.dispose(); };
+        const onAbort = () => {
+          this._controller.abort();
+          this.dispose();
+        };
         this._disposeParentLink = () => _parent.signal.removeEventListener('abort', onAbort);
         if (_parent.signal.aborted) onAbort();
         else _parent.signal.addEventListener('abort', onAbort, { once: true });
@@ -185,7 +188,7 @@ export class CancelToken {
    * names this method (idiomatic TS casing: `raiseIfCancelled`). Identical
    * behavior to {@link check} — this is the canonical spec name, `check()` is
    * kept as-is (not deprecated) since it is already used internally
-   * (`src/builtin-steps.ts`) and may be used by external callers.
+   * (`src/governed.ts`) and may be used by external callers.
    */
   raiseIfCancelled(): void {
     this.check();
@@ -222,11 +225,11 @@ export class CancelToken {
       this._resetAfterCancelWarned = true;
       console.warn(
         '[apcore:cancel] CancelToken.reset() cleared the cancellation flag, but ' +
-        'its AbortSignal stays aborted — an AbortSignal cannot be un-aborted. ' +
-        'Cooperative checks (isCancelled / check() / raiseIfCancelled()) observe ' +
-        'the reset; anything composing `signal` does not, and will abort ' +
-        'immediately. Construct a new CancelToken instead of reusing a cancelled ' +
-        'one for signal-based work.',
+          'its AbortSignal stays aborted — an AbortSignal cannot be un-aborted. ' +
+          'Cooperative checks (isCancelled / check() / raiseIfCancelled()) observe ' +
+          'the reset; anything composing `signal` does not, and will abort ' +
+          'immediately. Construct a new CancelToken instead of reusing a cancelled ' +
+          'one for signal-based work.',
       );
     }
   }
@@ -244,19 +247,21 @@ export async function awaitExecution<T>(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
   let onAbort: (() => void) | undefined;
-  const timeoutError = (): ModuleTimeoutError => new ModuleTimeoutError(moduleId, timeoutMs, { retryable });
+  const timeoutError = (): ModuleTimeoutError =>
+    new ModuleTimeoutError(moduleId, timeoutMs, { retryable });
   const interruption = new Promise<never>((_, reject) => {
     onAbort = (): void => {
       if (!timedOut) reject(new ExecutionCancelledError());
     };
     token?.signal.addEventListener('abort', onAbort, { once: true });
     if (token?.isCancelled || token?.signal.aborted) onAbort();
-    if (timeoutMs > 0) timer = setTimeout(() => {
-      // Publish cancellation before returning the deadline's own error.
-      timedOut = true;
-      token?.cancel();
-      reject(timeoutError());
-    }, timeoutMs);
+    if (timeoutMs > 0)
+      timer = setTimeout(() => {
+        // Publish cancellation before returning the deadline's own error.
+        timedOut = true;
+        token?.cancel();
+        reject(timeoutError());
+      }, timeoutMs);
   });
   try {
     const output = await Promise.race([execution, interruption]);
@@ -284,9 +289,12 @@ export async function awaitContextOperation<T>(
   const deadline = context.globalDeadline;
   const checkInterruption = (): number => {
     if (context.signal.aborted) throw new ExecutionCancelledError();
-    const remainingMs = governedDeadline !== null && clock !== null
-      ? governedDeadline - clock.monotonicMs()
-      : deadline === null ? 0 : deadline * 1000 - Date.now();
+    const remainingMs =
+      governedDeadline !== null && clock !== null
+        ? governedDeadline - clock.monotonicMs()
+        : deadline === null
+          ? 0
+          : deadline * 1000 - Date.now();
     if (deadline !== null && remainingMs <= 0) {
       token?.cancel();
       throw new ModuleTimeoutError(moduleId, 0, { retryable });

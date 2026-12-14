@@ -1,6 +1,6 @@
 /** Node test assembly for the pre-slim source-level integration suite. */
 import { buildGovernanceProjection, type AclProvider } from '../../src/acl-provider.js';
-import type { GovernedApprovalHandler } from '../../src/approval.js';
+import type { ApprovalHandler } from '../../src/approval.js';
 import { NoopAuditSink, type AuditFailurePolicy, type AuditSink } from '../../src/audit.js';
 import { AllowAllAuthorizer, CallbackAuthorizer, type Authorizer } from '../../src/authorizer.js';
 import type { CapabilitySearchProvider } from '../../src/capability-discovery.js';
@@ -638,7 +638,7 @@ export interface LegacyAPCoreOptions {
   /** Optional 0.35 Governed Assembly Mode configuration. */
   governed?: boolean;
   authorizer?: Authorizer | null;
-  governedApprovalHandler?: GovernedApprovalHandler | null;
+  governedApprovalHandler?: ApprovalHandler | null;
   auditSink?: AuditSink | null;
   auditFailurePolicy?: AuditFailurePolicy;
   clock?: Clock | null;

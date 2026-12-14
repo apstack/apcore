@@ -1,12 +1,12 @@
 import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
-import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Type } from '@sinclair/typebox';
 import { describe, expect, it } from 'vitest';
 import { FunctionModule } from '../src/decorator.js';
 import { Executor } from '../src/executor.js';
-import { Middleware } from '../src/middleware/base.js';
+import type { OutcomeObserver } from '../src/resources.js';
 import { Registry } from '../src/registry/registry.js';
 import { findFixturesRoot } from './spec-repo.js';
 
@@ -40,12 +40,14 @@ const outputSchema = Type.Object({
 });
 const moduleId = 'test.typed_output';
 
-class Recorder extends Middleware {
+class Recorder implements OutcomeObserver {
   readonly outputs: Record<string, unknown>[] = [];
 
-  override after(_moduleId: string, _inputs: Record<string, unknown>, output: Record<string, unknown>): null {
-    this.outputs.push(output);
-    return null;
+  observe(redactedOutcome: unknown): void {
+    const snap = redactedOutcome as { redactedOutput: Record<string, unknown> | null };
+    if (snap.redactedOutput !== null) {
+      this.outputs.push(snap.redactedOutput);
+    }
   }
 }
 
@@ -68,7 +70,7 @@ describe('module output normalization', () => {
       registry.register(moduleId, variants[kind as keyof typeof variants]);
       const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
       const recorder = new Recorder();
-      executor.use(recorder);
+      executor.addOutcomeObserver(recorder);
 
       const result = await executor.call(moduleId, {});
       expect(Object.getPrototypeOf(result)).toBe(Object.prototype);

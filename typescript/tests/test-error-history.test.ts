@@ -1,7 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { Context } from '../src/context.js';
-import { ModuleError, ModuleExecuteError } from '../src/errors.js';
-import { ErrorHistory, ErrorHistoryPerceptionMiddleware } from '../src/perception/index.js';
+import { ErrorHistory, ErrorHistoryObserver } from '../src/perception/index.js';
 
 it('retains the most recently observed error when history is full', () => {
   const history = new ErrorHistory({ maxEntries: 2 });
@@ -16,27 +14,42 @@ it('retains the most recently observed error when history is full', () => {
   ]);
 });
 
-describe('ErrorHistoryMiddleware', () => {
-  it('records ModuleError on onError', () => {
+describe('ErrorHistoryObserver', () => {
+  it('records error outcomes with explicit errorCode', () => {
     const history = new ErrorHistory();
-    const mw = new ErrorHistoryPerceptionMiddleware(history);
-    const ctx = Context.create();
-    mw.onError('mod.a', {}, new ModuleExecuteError('mod.a', 'boom'), ctx);
+    const obs = new ErrorHistoryObserver(history);
+    obs.observe({
+      moduleId: 'mod.a',
+      moduleOutcome: 'error',
+      errorCode: 'MODULE_EXECUTE_ERROR',
+      errorMessage: 'boom',
+    });
     const entries = history.listEntries('mod.a');
     expect(entries).toHaveLength(1);
     expect(entries[0].errorCode).toBe('MODULE_EXECUTE_ERROR');
   });
 
-  it('records non-ModuleError exceptions by type', () => {
+  it('defaults errorCode to MODULE_EXECUTE_ERROR when moduleOutcome is error', () => {
     const history = new ErrorHistory();
-    const mw = new ErrorHistoryPerceptionMiddleware(history);
-    mw.onError('mod.a', {}, new Error('generic'), Context.create());
-    expect(history.listEntries('mod.a')[0]?.errorCode).toBe('Error');
+    const obs = new ErrorHistoryObserver(history);
+    obs.observe({
+      moduleId: 'mod.a',
+      moduleOutcome: 'error',
+      errorCode: null,
+      errorMessage: 'generic',
+    });
+    expect(history.listEntries('mod.a')[0]?.errorCode).toBe('MODULE_EXECUTE_ERROR');
   });
 
-  it('leaves the original failure in place', () => {
+  it('ignores successful outcomes without errorCode', () => {
     const history = new ErrorHistory();
-    const mw = new ErrorHistoryPerceptionMiddleware(history);
-    expect(mw.onError('mod.a', {}, new ModuleError('E', 'msg'), Context.create())).toBeUndefined();
+    const obs = new ErrorHistoryObserver(history);
+    obs.observe({
+      moduleId: 'mod.a',
+      moduleOutcome: 'ok',
+      errorCode: null,
+      errorMessage: null,
+    });
+    expect(history.listEntries('mod.a')).toHaveLength(0);
   });
 });

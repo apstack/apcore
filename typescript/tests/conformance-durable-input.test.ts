@@ -6,7 +6,7 @@ import {
   Context, createAnnotations, Executor, Identity, InputRequiredError,
   prepareInputResume, Registry, type PolicyEvaluationRequest,
 } from '../src/index.js';
-import { InMemoryGovernedApprovalHandler } from '../src/approval.js';
+import { InMemoryApprovalHandler } from '../src/approval.js';
 import { InMemoryAuditSink } from '../src/audit.js';
 import { CallbackAuthorizer } from '../src/authorizer.js';
 import { findFixturesRoot } from './spec-repo.js';
@@ -209,14 +209,14 @@ describe('durable input on the governed pipeline', () => {
     const { registry, execute } = await registered(true);
     const actor = principal();
     let resume = prepareInputResume(durableRecord(), 'north', actor, null, now);
-    const handler = new InMemoryGovernedApprovalHandler('pending');
+    const handler = new InMemoryApprovalHandler('pending');
     const requestApproval = vi.spyOn(handler, 'requestApproval');
     const verifyApproval = vi.spyOn(handler, 'verifyApproval');
     const executor = new Executor({
       registry,
       authorizer: authorizerFor((request) => resume.matches(request, now)),
       auditSink: new InMemoryAuditSink(),
-      governedApprovalHandler: handler,
+      approvalHandler: handler,
     });
     await expect(executor.call(moduleId, resume.arguments, Context.create(actor))).rejects.toMatchObject({
       code: 'APPROVAL_PENDING',

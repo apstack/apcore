@@ -1,5 +1,5 @@
 import { AllowAllAuthorizer as LocalTestAuthorizer, CallbackAuthorizer, DenyAllAuthorizer } from '../src/authorizer.js';
-import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, it, expect, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Context, createIdentity } from '../src/context.js';
@@ -7,7 +7,7 @@ import { Executor, redactSensitive, REDACTED_VALUE } from '../src/executor.js';
 import { FunctionModule } from '../src/decorator.js';
 import { MAX_MODULE_ID_LENGTH, Registry } from '../src/registry/registry.js';
 
-import { Middleware } from '../src/middleware/base.js';
+import type { OutcomeObserver } from '../src/resources.js';
 import {
   ModuleNotFoundError,
   ACLDeniedError,
@@ -259,15 +259,15 @@ describe('Executor', () => {
     registry.register('echo', createSimpleModule('echo'));
 
     const calls: string[] = [];
-    class TrackingMiddleware extends Middleware {
-      override after() { calls.push('after'); return null; }
-    }
+    const trackingObserver: OutcomeObserver = {
+      observe() { calls.push('after'); },
+    };
 
     const executor = new Executor({
       registry,
       authorizer: new LocalTestAuthorizer(),
       auditSink: new LocalTestAuditSink(),
-      middlewares: [new TrackingMiddleware()],
+      outcomeObservers: [trackingObserver],
       normalizers: [(_id, args) => {
         calls.push('normalize');
         return { ...args, name: 'normalized' };
@@ -277,7 +277,7 @@ describe('Executor', () => {
     expect(calls).toEqual(['normalize', 'after']);
   });
 
-  it('runs middleware onError on execution failure', async () => {
+  it('notifies outcome observer on execution failure', async () => {
     const registry = new Registry();
     const failMod = new FunctionModule({
       execute: () => { throw new Error('boom'); },
@@ -289,11 +289,13 @@ describe('Executor', () => {
     registry.register('fail', failMod);
 
     let errorSeen = false;
-    class ErrorTracker extends Middleware {
-      override onError() { errorSeen = true; return null; }
-    }
+    const errorTracker: OutcomeObserver = {
+      observe(ev) {
+        if ((ev as { errorCode: string | null }).errorCode !== null) errorSeen = true;
+      },
+    };
 
-    const executor = new Executor({ registry, middlewares: [new ErrorTracker()], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
+    const executor = new Executor({ registry, outcomeObservers: [errorTracker], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await expect(executor.call('fail')).rejects.toThrow('boom');
     expect(errorSeen).toBe(true);
   });
@@ -311,7 +313,7 @@ describe('Executor', () => {
     await expect(executor.call('echo', { name: 'World' })).rejects.toBe(error);
   });
 
-  it('preserves the module error when an outcome observer returns a result', async () => {
+  it('preserves the module error when an outcome observer throws or ignores it', async () => {
     const registry = new Registry();
     const failMod = new FunctionModule({
       execute: () => { throw new Error('boom'); },
@@ -322,11 +324,11 @@ describe('Executor', () => {
     });
     registry.register('fail', failMod);
 
-    class RecoveryMiddleware extends Middleware {
-      override onError() { return { recovered: true }; }
-    }
+    const observer: OutcomeObserver = {
+      observe() { throw new Error('observer failure'); },
+    };
 
-    const executor = new Executor({ registry, middlewares: [new RecoveryMiddleware()], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
+    const executor = new Executor({ registry, outcomeObservers: [observer], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await expect(executor.call('fail')).rejects.toThrow('boom');
   });
 
@@ -569,17 +571,15 @@ describe('Executor', () => {
     expect(capturedCtx!.identity?.id).toBe('user1');
   });
 
-  it('use/remove middleware chaining', () => {
+  it('addOutcomeObserver/removeOutcomeObserver chaining', () => {
     const registry = new Registry();
     const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
-    const mw = new Middleware();
+    const obs: OutcomeObserver = { observe: () => {} };
 
-    const result = executor.use(mw);
+    const result = executor.addOutcomeObserver(obs);
     expect(result).toBe(executor);
-    expect(executor.middlewares).toHaveLength(1);
-
-    executor.remove(mw);
-    expect(executor.middlewares).toHaveLength(0);
+    expect(executor.removeOutcomeObserver(obs)).toBe(true);
+    expect(executor.removeOutcomeObserver(obs)).toBe(false);
   });
 });
 
@@ -600,12 +600,18 @@ describe('Executor.fromRegistry', () => {
     expect(result).toEqual({ greeting: 'Hello, World!' });
   });
 
-  it('accepts optional middleware list', () => {
+  it('accepts optional outcomeObservers list', async () => {
     const registry = new Registry();
-    const mw = new Middleware();
-    const executor = Executor.fromRegistry(registry, { middlewares: [mw] });
-    expect(executor.middlewares).toHaveLength(1);
-    expect(executor.middlewares[0]).toBe(mw);
+    registry.register('greet', createSimpleModule('greet'));
+    const observe = vi.fn();
+    const obs: OutcomeObserver = { observe };
+    const executor = Executor.fromRegistry(registry, {
+      outcomeObservers: [obs],
+      authorizer: new LocalTestAuthorizer(),
+      auditSink: new LocalTestAuditSink(),
+    });
+    await executor.call('greet', { name: 'World' });
+    expect(observe).toHaveBeenCalledOnce();
   });
 
   it('accepts an Authorizer', async () => {
@@ -650,9 +656,7 @@ describe('Executor.callWithTrace — PipelineStepError unwrap', () => {
 });
 
 describe('Executor outcome observers', () => {
-  it.each(['call', 'callWithTrace'] as const)('%s dispatches once when an error observer returns RetrySignal', async (entry) => {
-    const { RetrySignal } = await import('../src/middleware/base.js');
-
+  it.each(['call', 'callWithTrace'] as const)('%s dispatches once and notifies outcome observer on failure', async (entry) => {
     let attempts = 0;
     const mod = new FunctionModule({
       execute: (inputs) => {
@@ -668,25 +672,15 @@ describe('Executor outcome observers', () => {
       description: 'fails once, succeeds on retry',
     });
 
-    class RetryMiddleware extends Middleware {
-      override onError(
-        _moduleId: string,
-        inputs: Record<string, unknown>,
-        _err: Error,
-        _ctx: Context,
-      ): Record<string, unknown> | InstanceType<typeof RetrySignal> | null {
-        if (inputs['retried'] === true) return null;
-        return new RetrySignal({ ...inputs, retried: true });
-      }
-    }
-
+    const observed: unknown[] = [];
     const registry = new Registry();
     registry.register('test.retry', mod);
     const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
-    executor.use(new RetryMiddleware());
+    executor.addOutcomeObserver({ observe: (ev) => { observed.push(ev); } });
 
     await expect(executor[entry]('test.retry', {})).rejects.toThrow('first attempt always fails');
     expect(attempts).toBe(1);
+    expect(observed).toHaveLength(1);
   });
 });
 

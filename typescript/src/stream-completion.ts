@@ -1,3 +1,4 @@
+import type { AuditStatus, CommitState } from './audit.js';
 import { awaitExecution, type CancelToken, ExecutionCancelledError } from './cancel.js';
 import { ModuleError } from './errors.js';
 import { trackExecution } from './execution-lifetime.js';
@@ -14,12 +15,13 @@ type Chunk = Record<string, unknown>;
 export interface StreamAuditMetadata {
   readonly executionState?: 'not_executed' | 'unknown' | 'executed';
   readonly executed?: boolean | null;
-  readonly auditStatus?: 'recorded' | 'reservation_failed' | 'post_commit_failed' | 'dropped_fail_open';
-  readonly auditId?: string;
+  readonly auditStatus?: AuditStatus;
+  readonly auditId?: string | null;
   readonly attemptId?: string;
   readonly traceId?: string;
   readonly idempotencyKey?: string | null;
   readonly moduleOutcome?: 'ok' | 'error' | 'cancelled' | 'unknown';
+  readonly commitState?: CommitState;
   readonly moduleErrorCode?: string | null;
   readonly retryable?: boolean;
 }
@@ -33,12 +35,13 @@ export interface StreamCompletion {
   readonly errorCode: string | null;
   readonly executionState?: 'not_executed' | 'unknown' | 'executed';
   readonly executed?: boolean | null;
-  readonly auditStatus?: 'recorded' | 'reservation_failed' | 'post_commit_failed' | 'dropped_fail_open';
-  readonly auditId?: string;
+  readonly auditStatus?: AuditStatus;
+  readonly auditId?: string | null;
   readonly attemptId?: string;
   readonly traceId?: string;
   readonly idempotencyKey?: string | null;
   readonly moduleOutcome?: 'ok' | 'error' | 'cancelled' | 'unknown';
+  readonly commitState?: CommitState;
   readonly moduleErrorCode?: string | null;
   readonly retryable?: boolean;
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { InMemoryGovernedApprovalHandler } from '../src/approval.js';
+import { InMemoryApprovalHandler } from '../src/approval.js';
+import { InMemoryAuditSink } from '../src/audit.js';
 import { AllowAllAuthorizer, DenyAllAuthorizer } from '../src/authorizer.js';
 import { Executor } from '../src/executor.js';
 import { ExecutionPolicy } from '../src/policy.js';
@@ -22,7 +23,7 @@ describe('governanceState', () => {
     const registry = new Registry();
     register(registry, controlModule);
     const local = new Executor({ registry, authorizer: new AllowAllAuthorizer() });
-    const protectedExecutor = new Executor({ registry, authorizer: new DenyAllAuthorizer() });
+    const protectedExecutor = new Executor({ registry, authorizer: new DenyAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     for (const executor of [local, protectedExecutor]) {
       expect(executor.governanceState()).toMatchObject({
         aclConfigured: true, builtinAclGateWired: true, unprotectedControlSurface: false,
@@ -36,9 +37,9 @@ describe('governanceState', () => {
   it('reports that an approval handler covers only control modules requiring approval', () => {
     const registry = new Registry();
     register(registry, controlModule, true);
-    const handler = new InMemoryGovernedApprovalHandler('rejected');
+    const handler = new InMemoryApprovalHandler('rejected');
     const requestApproval = vi.spyOn(handler, 'requestApproval');
-    const executor = new Executor({ registry, governedApprovalHandler: handler });
+    const executor = new Executor({ registry, approvalHandler: handler });
     expect(executor.governanceState()).toMatchObject({
       approvalHandlerConfigured: true,
       builtinApprovalGateWired: true,

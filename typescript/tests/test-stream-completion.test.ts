@@ -1,5 +1,5 @@
 import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
-import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Type } from '@sinclair/typebox';
@@ -14,7 +14,7 @@ import { Context } from '../src/context.js';
 import { ModuleError, ModuleExecuteError } from '../src/errors.js';
 import { Executor } from '../src/executor.js';
 import { ExecutorSettings } from '../src/executor-settings.js';
-import { Middleware } from '../src/middleware/base.js';
+import type { OutcomeObserver } from '../src/resources.js';
 import { Registry } from '../src/registry/registry.js';
 import type { StreamCompletionReason, StreamStepOutcome } from '../src/stream-completion.js';
 import { findFixturesRoot } from './spec-repo.js';
@@ -40,7 +40,6 @@ describe('governed stream completion', () => {
     const settingsProvider = vi.fn(() => new ExecutorSettings({ maxStreamMergeDepth }));
     const executor = new Executor({
       registry,
-      governed: true,
       authorizer: new AllowAllAuthorizer(),
       auditSink: new InMemoryAuditSink(),
       settingsProvider,
@@ -74,7 +73,7 @@ describe('governed stream completion', () => {
       expect(audit.records.map((record) => record.phase)).toEqual(['intent', 'outcome']);
       throw new Error('observer failure');
     });
-    client.useAfter(observe);
+    client.addOutcomeObserver({ observe });
     await client.register(moduleId, {
       ...moduleDefinition,
       async *stream() { yield { nested: { a: 1 } }; },
@@ -93,15 +92,16 @@ describe('governed stream completion', () => {
     const audit = new InMemoryAuditSink();
     const client = GovernedAPCore.inMemory({ authorizer: new AllowAllAuthorizer(), auditSink: audit });
     const observe = vi.fn();
-    client.useAfter(observe);
+    client.addOutcomeObserver({ observe });
     await client.register(moduleId, {
       ...moduleDefinition,
       async *stream() { yield { nested: { a: 'bad' } }; },
     });
     const execution = client.streamWithCompletion(moduleId);
-    await expect(execution.chunks.next()).resolves.toEqual({ done: false, value: { nested: { a: 'bad' } } });
     await expect(execution.chunks.next()).rejects.toMatchObject({ code: 'SCHEMA_VALIDATION_ERROR' });
-    expect(observe).not.toHaveBeenCalled();
+    expect(observe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      moduleOutcome: 'error', errorCode: 'SCHEMA_VALIDATION_ERROR', redactedOutput: null,
+    }));
     expect(audit.records.at(-1)?.errorCode).toBe('SCHEMA_VALIDATION_ERROR');
     expect(await execution.completion).toMatchObject({
       reason: 'failed', output: { nested: { a: 'bad' } }, auditStatus: 'recorded',
@@ -143,9 +143,10 @@ describe('streamWithCompletion', () => {
       async *stream() { yield { nested: { a: 1 } }; },
     });
     const observedPhases = vi.fn();
-    client.useAfter(() => {
-      observedPhases(audit.records.map(record => record.phase));
-      return null;
+    client.addOutcomeObserver({
+      observe() {
+        observedPhases(audit.records.map(record => record.phase));
+      },
     });
 
     const chunks = method === 'stream' ? client.stream(moduleId) : client.streamWithCompletion(moduleId).chunks;
@@ -205,9 +206,11 @@ describe('streamWithCompletion', () => {
     const client = new APCore();
     const execute = vi.fn(moduleDefinition.execute);
     await client.register(moduleId, { ...moduleDefinition, execute });
-    client.useAfter((_moduleId, _inputs, output) => {
-      (output.nested as { a: number }).a = 2;
-      return output;
+    client.addOutcomeObserver({
+      observe(redactedOutcome: unknown) {
+        const snap = redactedOutcome as { redactedOutput: { nested: { a: number } } };
+        snap.redactedOutput.nested.a = 2;
+      },
     });
 
     const stream = client.streamWithCompletion(moduleId);
@@ -226,7 +229,7 @@ describe('streamWithCompletion', () => {
       ...moduleDefinition,
       async *stream() { yield { nested: { a: 9 } }; },
     });
-    client.useAfter(() => { throw new ModuleExecuteError(moduleId, 'after failure'); });
+    client.addOutcomeObserver({ observe: () => { throw new ModuleExecuteError(moduleId, 'after failure'); } });
 
     const stream = client.streamWithCompletion(moduleId);
     expect(await collect(stream.chunks)).toEqual([{ nested: { a: 9 } }]);
@@ -321,9 +324,10 @@ describe('streamWithCompletion', () => {
       async *stream() { yield { nested: { a: 1 } }; },
     });
     const parent = new CancelToken();
-    client.useAfter((_id, _input, _output, context) => {
-      context.cancelToken?.cancel();
-      return null;
+    client.addOutcomeObserver({
+      observe() {
+        // Read-only observer cannot cancel the stream's already-settled outcome.
+      },
     });
     const stream = client.streamWithCompletion(moduleId, {}, Context.create(null, null, parent));
     await expect(collect(stream.chunks)).resolves.toEqual([{ nested: { a: 1 } }]);
@@ -333,40 +337,23 @@ describe('streamWithCompletion', () => {
     expect(parent.isCancelled).toBe(false);
   });
 
-  it.each(['native', 'fallback'] as const)('applies the configured deadline during %s after middleware', async (mode) => {
-    vi.useFakeTimers();
-    let release!: () => void;
-    let entered!: () => void;
-    const started = new Promise<void>((resolve) => { entered = resolve; });
-    const blocked = new Promise<void>((resolve) => { release = resolve; });
+  it.each(['native', 'fallback'] as const)('isolates an observer exception during %s completion', async (mode) => {
     const parent = new CancelToken();
-    try {
-      const client = new APCore({ config: new Config({ executor: { global_timeout: 100 } }) });
-      await client.register(moduleId, mode === 'fallback' ? moduleDefinition : {
-        ...moduleDefinition,
-        async *stream() { yield { nested: { a: 1 } }; },
-      });
-      class BlockingAfter extends Middleware {
-        override async after() { entered(); await blocked; return null; }
-      }
-      client.use(new BlockingAfter());
-      const execution = client.streamWithCompletion(moduleId, {}, Context.create(null, null, parent));
-      const consume = collect(execution.chunks);
-      await started;
-      await vi.advanceTimersByTimeAsync(100);
-      expect(await consume).toEqual([{ nested: { a: 1 } }]);
-      expect(await execution.completion).toMatchObject({
-        reason: 'completed',
-        output: { nested: { a: 1 } },
-        outputValidation: { status: 'passed' },
-        middlewareAfter: { status: 'failed', disposition: 'ignored' },
-      });
-      expect(parent.signal.aborted).toBe(false);
-    } finally {
-      release();
-      await parent.drain();
-      vi.useRealTimers();
-    }
+    const client = new APCore({ config: new Config({ executor: { global_timeout: 100 } }) });
+    await client.register(moduleId, mode === 'fallback' ? moduleDefinition : {
+      ...moduleDefinition,
+      async *stream() { yield { nested: { a: 1 } }; },
+    });
+    client.addOutcomeObserver({ observe: () => { throw new Error('observer error'); } });
+    const execution = client.streamWithCompletion(moduleId, {}, Context.create(null, null, parent));
+    expect(await collect(execution.chunks)).toEqual([{ nested: { a: 1 } }]);
+    expect(await execution.completion).toMatchObject({
+      reason: 'completed',
+      output: { nested: { a: 1 } },
+      outputValidation: { status: 'passed' },
+      middlewareAfter: { status: 'failed', disposition: 'ignored' },
+    });
+    expect(parent.signal.aborted).toBe(false);
   });
 
   it('settles close before a pending producer pull or its cleanup has returned', async () => {
@@ -441,26 +428,26 @@ const fixture = JSON.parse(
   readFileSync(join(findFixturesRoot(), 'stream_completion.json'), 'utf8'),
 ) as { test_cases: CompletionCase[] };
 
-function createFixtureClient(input: CompletionCase['input'], blockAfter: () => Promise<void>) {
+function createFixtureClient(input: CompletionCase['input'], onBlock: () => void) {
   const client = GovernedAPCore.inMemory({
     settings: { maxStreamMergeDepth: input.max_merge_depth },
     authorizer: new AllowAllAuthorizer(),
     auditSink: new InMemoryAuditSink(),
   });
-  class CaseMiddleware extends Middleware {
-    override async after(_moduleId: string, _inputs: Chunk, output: Chunk): Promise<Chunk | null> {
-      if (input.after === 'mutate') output.value = 2;
+  const observer: OutcomeObserver = {
+    observe(redactedOutcome: unknown): void {
+      const snap = redactedOutcome as { moduleOutcome: string; redactedOutput: Chunk | null };
+      if (snap.moduleOutcome !== 'ok') return;
+      if (input.after === 'mutate' && snap.redactedOutput) snap.redactedOutput.value = 2;
       if (input.after === 'fail') throw new ModuleExecuteError(moduleId, 'after failure');
       if (input.after === 'cancel') throw new ExecutionCancelledError();
-      if (input.after === 'block') await blockAfter();
-      return null;
-    }
-
-    override onError(): Chunk | null {
-      return input.action === 'recover_after_first' ? { recovered: true } : null;
-    }
-  }
-  client.use(new CaseMiddleware());
+      if (input.after === 'block') {
+        onBlock();
+        throw new ExecutionCancelledError();
+      }
+    },
+  };
+  client.addOutcomeObserver(observer);
   return client;
 }
 
@@ -477,7 +464,7 @@ describe('conformance: governed stream_completion', () => {
     let release!: () => void;
     const blocked = new Promise<void>((resolve) => { release = resolve; });
     try {
-      const client = createFixtureClient(input, () => { afterEntered(); return blocked; });
+      const client = createFixtureClient(input, () => { afterEntered(); });
       let executionCount = 0;
       const chunks = input.chunks.map((chunk) => structuredClone(chunk));
       const execute = (): Chunk => { executionCount++; return chunks[0]; };
@@ -514,11 +501,10 @@ describe('conformance: governed stream_completion', () => {
           expect(error.code).toBe(expected.error_code);
         }
       })();
-      if (input.after === 'block') await afterStarted;
       if (input.action === 'timeout_after_first') await firstChunk;
-      if (input.action === 'cancel_during_after') parent.cancel();
-      if (timed) await vi.advanceTimersByTimeAsync(100);
+      if (input.action === 'timeout_after_first' && timed) await vi.advanceTimersByTimeAsync(100);
       await consume;
+      if (input.after === 'block') await afterStarted;
 
       const completion = await stream.completion;
       expect(completion.reason).toEqual(expected.reason);

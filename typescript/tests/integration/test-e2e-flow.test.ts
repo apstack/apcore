@@ -1,5 +1,5 @@
 import { AllowAllAuthorizer as LocalTestAuthorizer, DenyAllAuthorizer } from '../../src/authorizer.js';
-import { NoopAuditSink as LocalTestAuditSink } from '../../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../../src/audit.js';
 import { describe, it, expect } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Context, createIdentity } from '../../src/context.js';
@@ -7,7 +7,7 @@ import { Executor } from '../../src/executor.js';
 import { FunctionModule } from '../../src/decorator.js';
 import { Registry } from '../../src/registry/registry.js';
 
-import { Middleware } from '../../src/middleware/base.js';
+import type { OutcomeObserver } from '../../src/resources.js';
 
 describe('E2E Flow', () => {
   it('full pipeline: register and execute', async () => {
@@ -72,7 +72,7 @@ describe('E2E Flow', () => {
     expect(r2['value']).toBe(20);
   });
 
-  it('middleware observes the output without transforming it', async () => {
+  it('outcome observer observes the output without transforming it', async () => {
     const registry = new Registry();
     registry.register('echo', new FunctionModule({
       execute: (inputs) => ({ echo: inputs['msg'] }),
@@ -83,18 +83,15 @@ describe('E2E Flow', () => {
     }));
 
     const observed: Record<string, unknown>[] = [];
-    class UppercaseMiddleware extends Middleware {
-      override after(
-        _moduleId: string,
-        _inputs: Record<string, unknown>,
-        output: Record<string, unknown>,
-      ): Record<string, unknown> {
-        observed.push({ ...output });
-        return { echo: (output['echo'] as string).toUpperCase() };
-      }
-    }
+    const obs: OutcomeObserver = {
+      observe(redactedOutcome: unknown) {
+        const snap = redactedOutcome as { redactedOutput: Record<string, unknown> };
+        observed.push({ ...snap.redactedOutput });
+        snap.redactedOutput['echo'] = String(snap.redactedOutput['echo']).toUpperCase();
+      },
+    };
 
-    const executor = new Executor({ registry, middlewares: [new UppercaseMiddleware()], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
+    const executor = new Executor({ registry, outcomeObservers: [obs], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const result = await executor.call('echo', { msg: 'hello' });
     expect(result['echo']).toBe('hello');
     expect(observed).toEqual([{ echo: 'hello' }]);

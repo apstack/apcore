@@ -1,10 +1,7 @@
 import type { TSchema } from '@sinclair/typebox';
-import { awaitExecution } from '../cancel.js';
-import type { Context } from '../context.js';
 import type { ErrorOptions } from '../errors.js';
-import { InvalidInputError, ModuleTimeoutError, SchemaValidationError } from '../errors.js';
+import { InvalidInputError, SchemaValidationError } from '../errors.js';
 import { snapshotJsonObject } from '../policy-evaluation.js';
-import type { PipelineContext } from '../pipeline.js';
 import { jsonSchemaToTypeBox, sourceSchemaFor } from './loader-pure.js';
 
 type Awaitable<T> = T | Promise<T>;
@@ -33,8 +30,12 @@ export interface StandardSchemaV1<Input = unknown, Output = Input> {
   };
 }
 
-export type StandardSchemaInput<S extends StandardSchemaV1> = NonNullable<S['~standard']['types']>['input'];
-export type StandardSchemaOutput<S extends StandardSchemaV1> = NonNullable<S['~standard']['types']>['output'];
+export type StandardSchemaInput<S extends StandardSchemaV1> = NonNullable<
+  S['~standard']['types']
+>['input'];
+export type StandardSchemaOutput<S extends StandardSchemaV1> = NonNullable<
+  S['~standard']['types']
+>['output'];
 
 interface StandardSchemaDiagnostics {
   readonly cause?: unknown;
@@ -76,7 +77,11 @@ export function prepareStandardSchema(
   explicit: Record<string, unknown> | undefined,
 ): { readonly document: Record<string, unknown>; readonly compiled: TSchema } {
   const standard = schema?.['~standard'];
-  if (standard?.version !== 1 || typeof standard.vendor !== 'string' || typeof standard.validate !== 'function') {
+  if (
+    standard?.version !== 1 ||
+    typeof standard.vendor !== 'string' ||
+    typeof standard.validate !== 'function'
+  ) {
     throw new InvalidInputError(`Typed ${direction} must implement Standard Schema v1`);
   }
 
@@ -87,7 +92,9 @@ export function prepareStandardSchema(
     // returned document. Export only JSON data, without retaining the provider.
     document = snapshotJsonObject(structuredClone(source)).arguments;
   } catch {
-    throw new InvalidInputError(`Typed ${direction} requires a Draft 2020-12 JSON Schema. Supply ${direction}Schema explicitly if conversion is unavailable.`);
+    throw new InvalidInputError(
+      `Typed ${direction} requires a Draft 2020-12 JSON Schema. Supply ${direction}Schema explicitly if conversion is unavailable.`,
+    );
   }
   const draft = document['$schema'];
   if (draft !== undefined && draft !== DRAFT_2020_12) {
@@ -96,20 +103,33 @@ export function prepareStandardSchema(
   return { document, compiled: jsonSchemaToTypeBox(document) };
 }
 
-function standardIssue(issue: StandardSchemaIssue, wireSchema: Record<string, unknown>): Record<string, unknown> {
+function standardIssue(
+  issue: StandardSchemaIssue,
+  wireSchema: Record<string, unknown>,
+): Record<string, unknown> {
   let path = '';
   let schema: Record<string, unknown> | undefined = wireSchema;
   for (const segment of issue.path ?? []) {
     const key = typeof segment === 'object' && segment !== null ? segment.key : segment;
     const properties: unknown = schema?.properties;
     // Dynamic keys and vendor prose can both contain caller data.
-    if (typeof key !== 'string' || typeof properties !== 'object' || properties === null ||
-        !Object.hasOwn(properties, key)) break;
+    if (
+      typeof key !== 'string' ||
+      typeof properties !== 'object' ||
+      properties === null ||
+      !Object.hasOwn(properties, key)
+    )
+      break;
     path += '/' + key.replaceAll('~', '~0').replaceAll('/', '~1');
     const next: unknown = (properties as Record<string, unknown>)[key];
-    schema = typeof next === 'object' && next !== null ? next as Record<string, unknown> : undefined;
+    schema =
+      typeof next === 'object' && next !== null ? (next as Record<string, unknown>) : undefined;
   }
-  return { path, message: 'Value does not satisfy the Standard Schema validator', keyword: 'standardSchema' };
+  return {
+    path,
+    message: 'Value does not satisfy the Standard Schema validator',
+    keyword: 'standardSchema',
+  };
 }
 
 function validationFailure(
@@ -129,13 +149,19 @@ function validationFailure(
 }
 
 /** @internal Validate JSON data passing between a typed module and the runtime. */
-export function declarationJsonObject(value: unknown, direction: Direction): Record<string, unknown> {
+export function declarationJsonObject(
+  value: unknown,
+  direction: Direction,
+): Record<string, unknown> {
   try {
     const record = snapshotJsonObject(value).arguments;
-    if (direction === 'input' && Object.hasOwn(record, '_approval_token')) throw new Error('Reserved property');
+    if (direction === 'input' && Object.hasOwn(record, '_approval_token'))
+      throw new Error('Reserved property');
     return record;
   } catch {
-    throw validationFailure(direction, [{ path: '', message: 'Expected a plain JSON object', keyword: 'type' }]);
+    throw validationFailure(direction, [
+      { path: '', message: 'Expected a plain JSON object', keyword: 'type' },
+    ]);
   }
 }
 
@@ -155,7 +181,12 @@ export async function validateStandard(
       parsed = result.value;
     } else {
       const document = sourceSchemaFor(wireSchema);
-      failure = validationFailure(direction, issues.map(issue => standardIssue(issue, document)), undefined, { issues });
+      failure = validationFailure(
+        direction,
+        issues.map((issue) => standardIssue(issue, document)),
+        undefined,
+        { issues },
+      );
     }
   } catch (error) {
     const label = direction === 'input' ? 'Input' : 'Output';
@@ -180,7 +211,6 @@ interface DeclarationValidation {
 }
 
 const declarations = new WeakMap<object, DeclarationValidation>();
-const validated = new WeakMap<PipelineContext, { readonly module: unknown; readonly inputs: Record<string, unknown> }>();
 
 /** @internal Bind validation to the exact registry instance. */
 export function bindDeclaration(module: object, validation: DeclarationValidation): void {
@@ -190,31 +220,4 @@ export function bindDeclaration(module: object, validation: DeclarationValidatio
 /** @internal Retrieve the internal adapter without reading user-supplied module properties. */
 export function declarationOf(module: unknown): DeclarationValidation | undefined {
   return declarations.get(module as object);
-}
-
-/** @internal Normalize the invocation's detached inputs before final policy. */
-export async function validateDeclarationInputs(
-  ctx: PipelineContext,
-  declaration: DeclarationValidation,
-  inputs: Record<string, unknown>,
-): Promise<Record<string, unknown>> {
-  const module = ctx.module;
-  const context: Context = ctx.context;
-  const timeout = context.globalDeadline === null ? 0 : Math.ceil(context.globalDeadline * 1000 - Date.now());
-  context.cancelToken?.check();
-  if (context.globalDeadline !== null && timeout <= 0) throw new ModuleTimeoutError(ctx.moduleId, 0);
-  const parsed = await awaitExecution(validateStandard(declaration.input, inputs, 'input', declaration.inputSchema),
-    context.cancelToken, ctx.moduleId, timeout, false);
-  validated.set(ctx, { module, inputs: parsed });
-  return parsed;
-}
-
-/** @internal Consume the invocation-owned inputs instead of using mutable pipeline fields. */
-export function takeDeclarationInputs(ctx: PipelineContext): Record<string, unknown> {
-  const binding = validated.get(ctx);
-  validated.delete(ctx);
-  if (!binding || binding.module !== ctx.module) {
-    throw new InvalidInputError('Typed module execution requires built-in input validation');
-  }
-  return binding.inputs;
 }

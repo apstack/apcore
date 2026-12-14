@@ -6,7 +6,15 @@
     "declarationMap": true,
     "stripInternal": true
   },
-  "files": ["src/index.ts", "src/core.ts", "src/context-keys.ts", "src/perception/index.ts"],
+  "files": [
+    "src/index.ts",
+    "src/core.ts",
+    "src/contract.ts",
+    "src/runtime.ts",
+    "src/experimental.ts",
+    "src/context-keys.ts",
+    "src/perception/index.ts"
+  ],
   "include": [],
   "exclude": ["node_modules", "dist", "tests", "**/*.test.ts"]
 }

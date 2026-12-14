@@ -13,10 +13,10 @@ import {
   STREAMING_MARKER,
   type ApprovalRequest,
 } from '../src/index.js';
-import { InMemoryGovernedApprovalHandler } from '../src/approval.js';
-import { NoopAuditSink } from '../src/audit.js';
+import { InMemoryApprovalHandler } from '../src/approval.js';
+import { InMemoryAuditSink } from '../src/audit.js';
 import { AllowAllAuthorizer, CallbackAuthorizer, type AccessDecision, type AuthorizationRequest } from '../src/authorizer.js';
-import { Middleware } from '../src/middleware/index.js';
+import type { OutcomeObserver } from '../src/resources.js';
 import { findFixturesRoot } from './spec-repo.js';
 
 interface Case {
@@ -68,7 +68,7 @@ async function makeRegistry(requiresApproval = false) {
   return { registry, execute, stream, preview };
 }
 
-class RecordingApprovalHandler extends InMemoryGovernedApprovalHandler {
+class RecordingApprovalHandler extends InMemoryApprovalHandler {
   readonly request = vi.fn((request: ApprovalRequest) => super.requestApproval(request));
   readonly verify = vi.fn(super.verifyApproval.bind(this));
 
@@ -76,7 +76,7 @@ class RecordingApprovalHandler extends InMemoryGovernedApprovalHandler {
     return this.request(request);
   }
 
-  override async verifyApproval(...args: Parameters<InMemoryGovernedApprovalHandler['verifyApproval']>) {
+  override async verifyApproval(...args: Parameters<InMemoryApprovalHandler['verifyApproval']>) {
     return this.verify(...args);
   }
 
@@ -102,8 +102,8 @@ describe('post_validation_policy.json', () => {
     const amount = testCase.rewrite_amount;
     const executor = new Executor({
       registry,
-      auditSink: new NoopAuditSink(),
-      governedApprovalHandler: approval,
+      auditSink: new InMemoryAuditSink(),
+      approvalHandler: approval,
       authorizer: postAuthorizer((request) => {
         evaluated.push(request);
         if (testCase.verdict === 'throw') throw new Error('backend-canary');
@@ -169,7 +169,7 @@ describe('post-validation policy executor integration', () => {
     const evaluate = vi.fn(() => ({ verdict: 'allow' as const }));
     const executor = new Executor({
       registry,
-      auditSink: new NoopAuditSink(),
+      auditSink: new InMemoryAuditSink(),
       authorizer: new CallbackAuthorizer(req => req.phase === 'pre_execute' ? { verdict: 'deny' } : evaluate()),
     });
     const report = await executor.validate(moduleId, input);
@@ -197,7 +197,7 @@ describe('post-validation policy executor integration', () => {
     });
     const executor = new Executor({
       registry,
-      auditSink: new NoopAuditSink(),
+      auditSink: new InMemoryAuditSink(),
       authorizer: postAuthorizer(async (request) => {
         expect(request.inputs).toEqual({ nested: { amount: 10 } });
         await Promise.resolve();
@@ -227,7 +227,7 @@ describe('post-validation policy executor integration', () => {
       description: 'Probe preflight binding', inputSchema, outputSchema: inputSchema,
       execute: (args: Record<string, unknown>) => args, preflight, preview,
     });
-    const executor = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
+    const executor = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const report = await executor.validate(moduleId, input);
     expect(report.valid).toBe(true);
     expect(preflight).toHaveBeenCalledOnce();
@@ -239,7 +239,7 @@ describe('post-validation policy executor integration', () => {
     const { registry, preview } = await makeRegistry();
     const executor = new Executor({
       registry,
-      auditSink: new NoopAuditSink(),
+      auditSink: new InMemoryAuditSink(),
       authorizer: postAuthorizer((request) => {
         Reflect.set(request.context, 'callerId', 'replacement.caller');
         return { verdict: 'allow' };
@@ -251,19 +251,19 @@ describe('post-validation policy executor integration', () => {
     expect(preview).not.toHaveBeenCalled();
   });
 
-  it('prevents error middleware from recovering a rejected policy', async () => {
+  it('prevents outcome observer from observing or recovering a rejected policy', async () => {
     const { registry, execute, stream } = await makeRegistry();
-    const onError = vi.fn(() => input);
-    class Recovery extends Middleware { override onError = onError; }
+    const observe = vi.fn();
+    const observer: OutcomeObserver = { observe };
     const executor = new Executor({
       registry,
-      auditSink: new NoopAuditSink(),
-      middlewares: [new Recovery()],
+      auditSink: new InMemoryAuditSink(),
+      outcomeObservers: [observer],
       authorizer: postAuthorizer(() => ({ verdict: 'deny' })),
     });
     await expect(executor.call(moduleId, input)).rejects.toMatchObject({ code: 'ACL_DENIED' });
     await expect(executor.stream(moduleId, input).next()).rejects.toMatchObject({ code: 'ACL_DENIED' });
-    expect(onError).not.toHaveBeenCalled();
+    expect(observe).not.toHaveBeenCalled();
     expect(execute).not.toHaveBeenCalled();
     expect(stream).not.toHaveBeenCalled();
   });
@@ -272,7 +272,7 @@ describe('post-validation policy executor integration', () => {
     const { registry, stream } = await makeRegistry();
     const executor = new Executor({
       registry,
-      auditSink: new NoopAuditSink(),
+      auditSink: new InMemoryAuditSink(),
       authorizer: postAuthorizer((request) => {
         Reflect.set(request.inputs!, 'amount', 50);
         return { verdict: 'allow' };
@@ -289,7 +289,7 @@ describe('post-validation policy executor integration', () => {
     const token = new CancelToken();
     const executor = new Executor({
       registry,
-      auditSink: new NoopAuditSink(),
+      auditSink: new InMemoryAuditSink(),
       authorizer: postAuthorizer(() => {
         token.cancel();
         return { verdict: 'allow' };
@@ -304,17 +304,17 @@ describe('post-validation policy executor integration', () => {
     const { registry } = await makeRegistry();
     const restricted = new Executor({
       registry,
-      auditSink: new NoopAuditSink(),
+      auditSink: new InMemoryAuditSink(),
       authorizer: postAuthorizer(() => ({ verdict: 'deny' })),
     });
-    const allowed = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
+    const allowed = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     await expect(restricted.call(moduleId, input)).rejects.toMatchObject({ code: 'ACL_DENIED' });
     await expect(allowed.call(moduleId, input)).resolves.toEqual(input);
   });
 
   it('rejects a supplied resume credential without a governed approval handler', async () => {
     const { registry, execute } = await makeRegistry();
-    const executor = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
+    const executor = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     await expect(executor.call(moduleId, { ...input, _approval_token: 'legacy-token' }))
       .rejects.toMatchObject({ code: 'APPROVAL_DENIED' });
     expect(execute).not.toHaveBeenCalled();
@@ -329,8 +329,8 @@ describe('post-validation policy executor integration', () => {
     const approval = new RecordingApprovalHandler('approved');
     const executor = new Executor({
       registry,
-      auditSink: new NoopAuditSink(),
-      governedApprovalHandler: approval,
+      auditSink: new InMemoryAuditSink(),
+      approvalHandler: approval,
       authorizer: postAuthorizer(() => ({ verdict: 'require_approval' })),
     });
     const result = await executor.call(moduleId, { '2': 7, '10': -0, '\u{10400}': 0.25, '\uE000': true });
@@ -362,8 +362,8 @@ describe('post-validation policy executor integration', () => {
         const approval = new RecordingApprovalHandler('pending');
         const executor = new Executor({
           registry,
-          auditSink: new NoopAuditSink(),
-          governedApprovalHandler: approval,
+          auditSink: new InMemoryAuditSink(),
+          approvalHandler: approval,
           authorizer: postAuthorizer(async (request) => {
             expect(request.inputs).toEqual({ message: 'hello' });
             await Promise.resolve();
@@ -396,7 +396,7 @@ describe('post-validation policy executor integration', () => {
       const started = new Promise<void>(resolve => { authorizationStarted = resolve; });
       const executor = new Executor({
         registry,
-        auditSink: new NoopAuditSink(),
+        auditSink: new InMemoryAuditSink(),
         authorizer: postAuthorizer(async (request) => {
           signal = request.context.cancelToken?.signal;
           authorizationStarted();

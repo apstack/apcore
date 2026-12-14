@@ -1,5 +1,5 @@
 import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
-import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { testAccessProvider } from './access-provider.js';
 /**
  * Unit tests for APCore client class.
@@ -11,14 +11,14 @@ import path from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
 
-import { AutoApproveHandler } from '../src/approval.js';
+import { InMemoryApprovalHandler } from '../src/approval.js';
 import { APCore } from './fixtures/node-host.js';
 import { TestConfig as Config } from './fixtures/settings-input.js';
 import { FunctionModule } from '../src/decorator.js';
 import { Executor } from '../src/executor.js';
 import { ACLDeniedError, InvalidInputError, ModuleNotFoundError } from '../src/errors.js';
 import { EventEmitter, type ApCoreEvent } from './legacy-events/emitter.js';
-import { Middleware } from '../src/middleware/index.js';
+import type { OutcomeObserver } from '../src/resources.js';
 import { ExecutionPolicy, PolicyRule } from '../src/policy.js';
 import { Registry } from './fixtures/node-host.js';
 import type { Context } from '../src/context.js';
@@ -40,27 +40,13 @@ function registerAdd(client: APCore, id = 'math.add'): FunctionModule {
   });
 }
 
-class TrackingMiddleware extends Middleware {
-  beforeCalled = false;
-  afterCalled = false;
+class TrackingObserver implements OutcomeObserver {
+  observed = false;
+  lastOutcome: Record<string, unknown> | null = null;
 
-  override before(
-    _moduleId: string,
-    _inputs: Record<string, unknown>,
-    _context: Context,
-  ): null {
-    this.beforeCalled = true;
-    return null;
-  }
-
-  override after(
-    _moduleId: string,
-    _inputs: Record<string, unknown>,
-    _output: Record<string, unknown>,
-    _context: Context,
-  ): null {
-    this.afterCalled = true;
-    return null;
+  observe(redactedOutcome: unknown): void {
+    this.observed = true;
+    this.lastOutcome = redactedOutcome as Record<string, unknown>;
   }
 }
 
@@ -253,31 +239,31 @@ describe('APCore.call()', () => {
 // Middleware tests
 // ---------------------------------------------------------------------------
 
-describe('APCore.use()', () => {
+describe('APCore.addOutcomeObserver()', () => {
   it('returns self for chaining', () => {
     const client = new APCore();
-    const mw = new TrackingMiddleware();
-    const result = client.use(mw);
+    const obs = new TrackingObserver();
+    const result = client.addOutcomeObserver(obs);
     expect(result).toBe(client);
   });
 
-  it('supports chaining multiple middlewares', () => {
+  it('supports chaining multiple observers', () => {
     const client = new APCore();
-    const mw1 = new TrackingMiddleware();
-    const mw2 = new TrackingMiddleware();
-    const result = client.use(mw1).use(mw2);
+    const obs1 = new TrackingObserver();
+    const obs2 = new TrackingObserver();
+    const result = client.addOutcomeObserver(obs1).addOutcomeObserver(obs2);
     expect(result).toBe(client);
   });
 
   it('fires the outcome observer during call', async () => {
     const client = new APCore();
-    const mw = new TrackingMiddleware();
-    client.use(mw);
+    const obs = new TrackingObserver();
+    client.addOutcomeObserver(obs);
     registerAdd(client);
 
     await client.call('math.add', { a: 1, b: 2 });
-    expect(mw.beforeCalled).toBe(false);
-    expect(mw.afterCalled).toBe(true);
+    expect(obs.observed).toBe(true);
+    expect(obs.lastOutcome?.['redactedOutput']).toEqual({ result: 3 });
   });
 });
 
@@ -455,76 +441,39 @@ describe('APCore normalizers', () => {
   });
 });
 
-describe('APCore outcome callback registration', () => {
-  it('registering a second callback does not trigger the duplicate-middleware warning', async () => {
+describe('APCore outcome observer registration', () => {
+  it('invokes multiple registered observers in registration order', async () => {
     const client = new APCore();
     registerAdd(client);
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const seen: string[] = [];
-    try {
-      client.useAfter(() => {
-        seen.push('first');
-        return null;
-      });
-      client.useAfter(() => {
-        seen.push('second');
-        return null;
-      });
-      client.useAfter(() => null);
-      client.useAfter(() => null);
-
-      const duplicateWarnings = warnSpy.mock.calls.filter((c) =>
-        String(c[0]).includes('Duplicate middleware registration'),
-      );
-      expect(duplicateWarnings).toEqual([]);
-    } finally {
-      warnSpy.mockRestore();
-    }
+    client.addOutcomeObserver({ observe: () => { seen.push('first'); } });
+    client.addOutcomeObserver({ observe: () => { seen.push('second'); } });
 
     await client.call('math.add', { a: 1, b: 2 });
-    expect(seen).toEqual(['second', 'first']);
+    expect(seen).toEqual(['first', 'second']);
   });
 
-  it('registering the SAME callback twice still warns', () => {
+  it('isolates exceptions thrown by an outcome observer', async () => {
     const client = new APCore();
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      const cb = () => null;
-      client.useAfter(cb);
-      client.useAfter(cb);
-      const duplicateWarnings = warnSpy.mock.calls.filter((c) =>
-        String(c[0]).includes('Duplicate middleware registration'),
-      );
-      expect(duplicateWarnings).toHaveLength(1);
-    } finally {
-      warnSpy.mockRestore();
-    }
+    registerAdd(client);
+    const seen: string[] = [];
+    client.addOutcomeObserver({ observe: () => { throw new Error('observer boom'); } });
+    client.addOutcomeObserver({ observe: () => { seen.push('survived'); } });
+
+    const out = await client.call('math.add', { a: 5, b: 3 });
+    expect(out).toEqual({ result: 8 });
+    expect(seen).toEqual(['survived']);
   });
 
-  it('a registered callback wrapper can still be removed', () => {
-    const client = new APCore();
-    client.useAfter(() => null);
-    const wrapper = client.executor.middlewares[0];
-    expect(client.remove(wrapper)).toBe(true);
-    expect(client.executor.middlewares).toHaveLength(0);
-  });
-});
-
-describe('APCore.useAfter()', () => {
-  it('returns self for chaining', () => {
-    const client = new APCore();
-    const result = client.useAfter(() => null);
-    expect(result).toBe(client);
-  });
-
-  it('fires after callback during call', async () => {
+  it('captures redacted output in observer', async () => {
     const client = new APCore();
     registerAdd(client);
 
     let capturedOutput: Record<string, unknown> | null = null;
-    client.useAfter((_moduleId, _inputs, output, _ctx) => {
-      capturedOutput = output;
-      return null;
+    client.addOutcomeObserver({
+      observe: (ev) => {
+        capturedOutput = (ev as Record<string, unknown>)['redactedOutput'] as Record<string, unknown>;
+      },
     });
 
     await client.call('math.add', { a: 5, b: 3 });
@@ -532,30 +481,29 @@ describe('APCore.useAfter()', () => {
   });
 });
 
-describe('APCore.remove()', () => {
-  it('returns true when middleware is found and removed', () => {
+describe('APCore.removeOutcomeObserver()', () => {
+  it('returns true when observer is found and removed', () => {
     const client = new APCore();
-    const mw = new TrackingMiddleware();
-    client.use(mw);
-    expect(client.remove(mw)).toBe(true);
+    const obs = new TrackingObserver();
+    client.addOutcomeObserver(obs);
+    expect(client.removeOutcomeObserver(obs)).toBe(true);
   });
 
-  it('returns false when middleware was not registered', () => {
+  it('returns false when observer was not registered', () => {
     const client = new APCore();
-    const mw = new TrackingMiddleware();
-    expect(client.remove(mw)).toBe(false);
+    const obs = new TrackingObserver();
+    expect(client.removeOutcomeObserver(obs)).toBe(false);
   });
 
-  it('middleware no longer fires after removal', async () => {
+  it('observer no longer fires after removal', async () => {
     const client = new APCore();
-    const mw = new TrackingMiddleware();
-    client.use(mw);
+    const obs = new TrackingObserver();
+    client.addOutcomeObserver(obs);
     registerAdd(client);
 
-    client.remove(mw);
+    client.removeOutcomeObserver(obs);
     await client.call('math.add', { a: 1, b: 2 });
-    expect(mw.beforeCalled).toBe(false);
-    expect(mw.afterCalled).toBe(false);
+    expect(obs.observed).toBe(false);
   });
 });
 

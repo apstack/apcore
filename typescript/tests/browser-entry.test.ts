@@ -161,8 +161,7 @@ describe('browser entry point', () => {
       'APCore',
       'Registry',
       'Executor',
-      'AutoApproveHandler',
-      'AlwaysDenyHandler',
+      'InMemoryApprovalHandler',
       'createAnnotations',
       'DEFAULT_ANNOTATIONS',
       'FunctionModule',
@@ -235,8 +234,8 @@ describe('browser entry point', () => {
     const executor = new browser.Executor({
       registry,
       authorizer: new browser.AllowAllAuthorizer(),
-      auditSink: new browser.NoopAuditSink(),
-      governedApprovalHandler: new browser.InMemoryGovernedApprovalHandler('approved'),
+      auditSink: new browser.InMemoryAuditSink(),
+      approvalHandler: new browser.InMemoryApprovalHandler('approved'),
     });
     const result = await executor.call('demo.double', { n: 5 });
     expect(result).toEqual({ r: 10 });

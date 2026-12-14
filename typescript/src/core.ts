@@ -9,3 +9,7 @@ export type { PolicyEvaluationRequest } from './policy-evaluation.js';
 export { STREAMING_MARKER, isStreamingModule } from './streaming.js';
 export type { StreamingModule } from './streaming.js';
 export type { RegistryOptions } from './registry/registry.js';
+export * from './outcome.js';
+export * from './resources.js';
+export * from './entry.js';
+export * from './approval-scope.js';

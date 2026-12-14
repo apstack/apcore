@@ -4,9 +4,7 @@
  */
 
 import { type Clock, SystemClock } from '../clock.js';
-import type { Context } from '../context.js';
-import { ModuleError } from '../errors.js';
-import { Middleware } from '../middleware/index.js';
+import type { OutcomeObserver } from '../resources.js';
 
 export interface ErrorHistoryEntry {
   readonly errorCode: string;
@@ -178,22 +176,23 @@ export class ErrorHistory {
   }
 }
 
-export class ErrorHistoryPerceptionMiddleware extends Middleware {
+export class ErrorHistoryObserver implements OutcomeObserver {
   private readonly _history: ErrorHistory;
 
   constructor(history: ErrorHistory) {
-    super();
     this._history = history;
   }
 
-  override onError(
-    moduleId: string,
-    _inputs: Record<string, unknown>,
-    error: Error,
-    _context: Context,
-  ): undefined {
-    const code = error instanceof ModuleError ? error.code : error.name || 'Error';
-    this._history.record(code, moduleId, error.message);
-    return undefined;
+  observe(redactedOutcome: unknown): void {
+    if (!redactedOutcome || typeof redactedOutcome !== 'object') return;
+    const snap = redactedOutcome as Record<string, unknown>;
+    const errorCode = snap['errorCode'];
+    const moduleOutcome = snap['moduleOutcome'];
+    if ((errorCode === null || errorCode === undefined) && moduleOutcome !== 'error') return;
+    const moduleId = typeof snap['moduleId'] === 'string' ? snap['moduleId'] : '';
+    if (!moduleId) return;
+    const code = typeof errorCode === 'string' && errorCode.length > 0 ? errorCode : 'MODULE_EXECUTE_ERROR';
+    const message = typeof snap['errorMessage'] === 'string' && snap['errorMessage'].length > 0 ? snap['errorMessage'] : code;
+    this._history.record(code, moduleId, message);
   }
 }
