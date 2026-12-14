@@ -1,141 +1,74 @@
 ---
-description: "ErrorHistory keeps a bounded, deduplicated record of recent ModuleErrors per module; entries are keyed by a cross-language error fingerprint."
+description: "Record a bounded in-memory history of Core errors and deduplicate them by fingerprint."
 ---
 
 # Error History
 
 !!! info "0.35 Architecture Transition"
-    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, `ErrorHistory` and `ErrorHistoryMiddleware` remain in **Core under `perception/`** as opt-in, bounded-memory, zero-I/O components (subject to `0.35` field validation before `1.0` freeze), with the `StorageBackend` dependency removed. Persistent storage moves to **`apcore-kit/ops`** or host sinks. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
-
-`ErrorHistory` remembers the recent errors of every module — deduplicated, bounded, and queryable per module. It is what the `system.health.summary` and `system.health.module` modules report as recent errors. `ErrorHistoryMiddleware` feeds it from the pipeline's `on_error` hook. When [system modules](./system-modules.md) are enabled, both are created and wired for you.
-
-Related pages: [Observability](./observability.md) · [Metrics and Usage](./metrics-and-usage.md) · [Error System](./error-system.md) (`ModuleError`).
+    Error history lives under Core's `perception` namespace. The [v0.34.1 Error History page](https://github.com/apstack/apcore/blob/v0.34.1/docs/features/error-history.md) describes the earlier storage and configuration APIs. See the [migration ledger](../spec/0.35-migration-ledger.md).
 
 ## How it works
 
-- **Only `ModuleError`s are recorded.** `ErrorHistoryMiddleware` passes each `ModuleError` raised by a call to `record(module_id, error)`; other exceptions are ignored. The middleware never recovers from an error.
-- **Deduplication by fingerprint.** Each error is keyed by its [fingerprint](#error-fingerprinting). Recording an error whose fingerprint is already present increments that entry's `count` and moves its `last_occurred` forward instead of adding an entry.
-- **Two bounds.** Each module keeps at most `max_entries_per_module` distinct entries (default 50); past that, the module's oldest entry is dropped. Across all modules at most `max_total_entries` (default 1000) are kept; past that, the entry with the oldest `last_occurred` is evicted, whichever module it belongs to.
-- **Timestamps** are UTC with millisecond precision and a `Z` suffix — `2026-09-16T10:30:00.123Z` (D-120).
-- **Persistence.** `ErrorHistory` is pure in-memory in `0.35.0`; hosts that need durable retention write entries through their own `AuditSink` or Kit `ops` store.
-- **Thread safety.** All operations are safe to call concurrently; `record` never raises, because it runs inside error handling.
-
-The SDKs use a min-heap keyed on `last_occurred` and a per-module index. Repeated errors refresh the eviction order. The heap's capacity stays proportional to the configured history size.
+`ErrorHistory` groups errors by the fingerprint of their code, module ID, and normalized message. Repeated errors increment the count and update the most recent observation time. The collector evicts the least recently seen entries when it reaches capacity. Snapshots expose counts and first and last observation times in monotonic milliseconds. Their types are provisional. See the [Core perception contract](../spec/0.35-core-contracts.md#6-pure-memory-perception-decoupling-contract).
 
 ## Configuration
 
-With system modules enabled, the auto-created `ErrorHistory` takes its limits from:
-
-```yaml
-sys_modules:
-  enabled: true
-  error_history:
-    max_entries_per_module: 50
-    max_total_entries: 1000
-```
-
-When you construct `ErrorHistory` yourself, pass the limits to the constructor.
+Construct a history with a finite capacity and attach its observer middleware to the executor if you want to collect observed invocation failures automatically. An application can record other errors directly. The history keeps records in process memory. For host-managed reporting, see [Kit observability](https://apcore-kit.apstack.org/spec/observability/).
 
 ## API
 
 | Operation | Python | TypeScript | Rust |
 |---|---|---|---|
-| Construct | `ErrorHistory(max_entries_per_module=50, max_total_entries=1000, store=None, storage=None)` | `new ErrorHistory({ maxEntriesPerModule, maxTotalEntries, store, storage })` | `ErrorHistory::with_limits(50, 1000)`; `with_storage_backend(per_module, total, backend)`; `with_store(store)` |
-| Record | `record(module_id, error)` | `record(moduleId, error)` | `record(module_id, &error)`; `record_at(module_id, &error, when)` |
-| One module | `get(module_id, limit=None)` | `get(moduleId, limit?)` | `get(module_id, limit: Option<usize>)` |
-| All modules | `get_all(limit=None)` | `getAll(limit?)` | `get_all(limit: Option<usize>)` |
-| Clear | — | `clear()`, `clearModule(moduleId)` | `clear(None)` / `clear(Some(module_id))` |
-| Size | — | — | `count()` |
-
-- `get` returns a module's entries newest first — Python and TypeScript order by when the entry was created, Rust by `last_occurred`. An unknown module returns an empty list.
-- `get_all` returns every retained entry, newest `last_occurred` first.
-- Rust's `ErrorHistory::new(max_entries_per_module)` sets the total limit to 100 × the per-module limit; use `with_limits` for the standard 50 / 1000.
-- `store` is an optional `ObservabilityStore` notified of every recorded entry.
-
-### ErrorEntry
-
-| Field | Type | Meaning |
-|---|---|---|
-| `module_id` | string | Module the error was recorded against |
-| `code` | string | Error code, e.g. `MODULE_EXECUTE_ERROR` (Rust field `error_code`, serialized as `code`) |
-| `message` | string | Error message of the first occurrence |
-| `ai_guidance` | string or null | `ModuleError.ai_guidance` of the first occurrence |
-| `count` | integer | Occurrences folded into this entry |
-| `first_occurred` | timestamp | First occurrence |
-| `last_occurred` | timestamp | Most recent occurrence |
-| `timestamp` | timestamp | When the entry was created (Rust: updated on every occurrence) |
-| `fingerprint` | string | 64-char lowercase hex [fingerprint](#error-fingerprinting) |
-| `top_frame` | string | Python only: `file:line:function` of the raising frame, a local diagnostic that is **not** part of the fingerprint |
-
-TypeScript uses camelCase field names (`moduleId`, `aiGuidance`, `firstOccurred`, `lastOccurred`). Rust timestamps are `DateTime<Utc>`.
+| Set capacity | `ErrorHistory(max_entries=1000)` | `new ErrorHistory({ maxEntries: 1000 })` | `ErrorHistory::new(1000, None)` |
+| Record an occurrence | `record(code, module_id, message)` | `record(code, moduleId, message)` | `record(code, module_id, message, None)` |
+| List retained entries | `entries()` | `listEntries(moduleId?)` | `list_entries(module_id)` |
+| Clear | `clear()` | `clear()` | `clear()` |
 
 ## Example
 
 === "Python"
     ```python
-    from apcore import ModuleError
     from apcore.perception import ErrorHistory, ErrorHistoryMiddleware
 
-    history = ErrorHistory(max_entries_per_module=50, max_total_entries=1000)
-
+    history = ErrorHistory(max_entries=1000)
     for order_id in (48213, 48214):
-        history.record(
-            "executor.orders.submit",
-            ModuleError("MODULE_EXECUTE_ERROR", f"Order {order_id} failed"),
-        )
+        history.record("MODULE_EXECUTE_ERROR", "orders.submit", f"Order {order_id} failed")
 
-    [entry] = history.get("executor.orders.submit")
-    print(entry.count)  # 2 — both messages normalize to "order <id> failed"
-    print(entry.last_occurred)  # e.g. 2026-09-16T10:30:00.123Z
-
-    # In a client, record automatically from every failed call:
+    [entry] = history.entries()
+    assert entry.count == 2
     middleware = ErrorHistoryMiddleware(history)
     ```
 
 === "TypeScript"
     ```typescript
-    import { ModuleError } from "apcore-js";
     import { ErrorHistory, ErrorHistoryPerceptionMiddleware } from "apcore-js/perception";
 
-    const history = new ErrorHistory({ maxEntriesPerModule: 50, maxTotalEntries: 1000 });
-
+    const history = new ErrorHistory({ maxEntries: 1000 });
     for (const orderId of [48213, 48214]) {
-      history.record(
-        "executor.orders.submit",
-        new ModuleError("MODULE_EXECUTE_ERROR", `Order ${orderId} failed`),
-      );
+      history.record("MODULE_EXECUTE_ERROR", "orders.submit", `Order ${orderId} failed`);
     }
 
-    const [entry] = history.get("executor.orders.submit");
-    console.log(entry.count); // 2 — both messages normalize to "order <id> failed"
-    console.log(entry.lastOccurred); // e.g. 2026-09-16T10:30:00.123Z
-
-    // In a client, record automatically from every failed call:
+    const [entry] = history.listEntries("orders.submit");
+    console.assert(entry.count === 2);
     const middleware = new ErrorHistoryPerceptionMiddleware(history);
     ```
 
 === "Rust"
     ```rust
-    use apcore::errors::{ErrorCode, ModuleError};
+    use std::sync::Arc;
+
     use apcore::perception::{ErrorHistory, ErrorHistoryPerceptionMiddleware};
 
-    fn main() {
-        let history = ErrorHistory::with_limits(50, 1000);
-
-        for order_id in [48213, 48214] {
-            history.record(
-                "executor.orders.submit",
-                &ModuleError::new(ErrorCode::ModuleExecuteError, format!("Order {order_id} failed")),
-            );
-        }
-
-        let entries = history.get("executor.orders.submit", None);
-        assert_eq!(entries[0].count, 2); // both messages normalize to "order <id> failed"
-
-        // In a client, record automatically from every failed call:
-        let middleware = ErrorHistoryPerceptionMiddleware::new(history.clone());
+    let history = Arc::new(ErrorHistory::new(1000, None));
+    for order_id in [48213, 48214] {
+        history.record("MODULE_EXECUTE_ERROR", "orders.submit", format!("Order {order_id} failed"), None);
     }
+
+    assert_eq!(history.list_entries(Some("orders.submit"))[0].count, 2);
+    let middleware = ErrorHistoryPerceptionMiddleware::new(history);
     ```
+
+Attach the middleware using the executor's [middleware registration API](./middleware-system.md).
 
 ## Error fingerprinting
 

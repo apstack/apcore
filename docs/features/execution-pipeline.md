@@ -873,11 +873,14 @@ module-level preflight and preview.
    arrives. The configured `execute` step runs with its scope and hooks and the built-in step
    prepares the native producer when the module supports streaming.
 2. **Chunks** — each chunk is yielded as it arrives and deep-merged into an accumulated output.
-3. **After the stream** — the strategy's `output_validation`, `middleware_after` and
-   `return_result` steps (whichever are present) run on the merged output. TypeScript resumes
-   the same invocation, with its trace and prior step outputs, at the next configured step.
-   Ordinary post-processing failures are logged and emitted as `apcore.stream.post_validation_failed`.
-   Cancellation and deadline expiry reach the consumer.
+   Under Governed Assembly Mode a native chunk is also validated against the declared output
+   schema with `required` relaxed: a chunk that does not match is **not delivered**, the stream
+   aborts with `SCHEMA_VALIDATION_ERROR`, and the receipt carries the partial merged output.
+   This is the per-chunk half of Step 10 required by
+   [0.35 Core Contracts §3](spec/0.35-core-contracts.md) ("Step 10–11 on chunks/completion").
+3. **After the stream** — `output_validation` runs on the merged output, followed by the
+   `return_result` step. Ordinary post-processing failures are logged and emitted as
+   `apcore.stream.post_validation_failed`. Cancellation and deadline expiry reach the consumer.
 
 A module without `stream()` yields a single chunk produced by the full pipeline, with ordinary
 error behaviour. See [Streaming](./streaming.md).

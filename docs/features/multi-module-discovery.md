@@ -1,126 +1,61 @@
 ---
-description: "Retirement notice for multi-class directory reflection in apcore 0.35.0: register each module explicitly instead."
+description: "Register several modules explicitly and discover them from a governed Core executor."
 ---
 
 # Multi-Module Discovery
 
 !!! info "0.35 Architecture Transition"
-    Directory-reflection multi-class discovery (`multi_class`, `entry_point`, and `dependencies` scanning) is **retired** in `apcore 0.35.0`. Core registers modules explicitly through `Registry.register()`; no SDK imports a file to enumerate its classes. Filesystem discovery and scanning belong to [`apcore-kit/toolkit`](https://apcore-kit.apstack.org/spec/toolkit-discovery/).
+    Register each module explicitly in Core, or use Kit Toolkit bindings and supported directory layouts. The [v0.34.1 Multi-Module Discovery page](https://github.com/apstack/apcore/blob/v0.34.1/docs/features/multi-module-discovery.md) describes the retired class-marker APIs. See the [migration ledger](../spec/0.35-migration-ledger.md).
 
-## Register several modules from one file
+## Register multiple modules
 
-When several modules share a source file, give each one its canonical module ID and register it explicitly:
+Give each module its own canonical ID and register it through the public Registry API. A single source file can provide multiple modules when the host registers them explicitly. Core applies the same ID, duplicate, and schema checks to every registration. See [Registry registration](./registry-system.md#contract-registryregister).
 
 === "Python"
-
     ```python
-    from apcore import Context, Module, Registry
-
-
-    class Addition(Module):
-        description = "Add two numbers"
-        input_schema = {"type": "object"}
-        output_schema = {"type": "object"}
-
-        def execute(self, inputs: dict, context: Context) -> dict:
-            return {}
-
-
-    class Subtraction(Module):
-        description = "Subtract two numbers"
-        input_schema = {"type": "object"}
-        output_schema = {"type": "object"}
-
-        def execute(self, inputs: dict, context: Context) -> dict:
-            return {}
-
+    from apcore import Registry, module
 
     registry = Registry()
-    registry.register("math.math_ops.addition", Addition())
-    registry.register("math.math_ops.subtraction", Subtraction())
-    print(registry.list())  # ['math.math_ops.addition', 'math.math_ops.subtraction']
+
+    @module(id="math.add", registry=registry)
+    def add(a: int, b: int) -> int:
+        return a + b
+
+    @module(id="math.multiply", registry=registry)
+    def multiply(a: int, b: int) -> int:
+        return a * b
     ```
 
 === "TypeScript"
-
     ```typescript
     import { Registry } from "apcore-js";
-    import type { Context, Module } from "apcore-js";
+    import type { Module } from "apcore-js";
 
-    class Addition implements Module {
-      description = "Add two numbers";
-      inputSchema = { type: "object" } as const;
-      outputSchema = { type: "object" } as const;
-      async execute(_inputs: Record<string, unknown>, _context: Context): Promise<Record<string, unknown>> {
-        return {};
-      }
+    async function registerMath(registry: Registry, add: Module, multiply: Module) {
+      await registry.register("math.add", add);
+      await registry.register("math.multiply", multiply);
     }
-
-    class Subtraction implements Module {
-      description = "Subtract two numbers";
-      inputSchema = { type: "object" } as const;
-      outputSchema = { type: "object" } as const;
-      async execute(_inputs: Record<string, unknown>, _context: Context): Promise<Record<string, unknown>> {
-        return {};
-      }
-    }
-
-    const registry = new Registry();
-    await registry.register("math.math_ops.addition", new Addition());
-    await registry.register("math.math_ops.subtraction", new Subtraction());
-    console.log(registry.list()); // ['math.math_ops.addition', 'math.math_ops.subtraction']
     ```
 
 === "Rust"
-
     ```rust
-    use apcore::{Context, Module, ModuleError, Registry};
-    use async_trait::async_trait;
-    use serde_json::{json, Value};
+    use apcore::{Module, ModuleError, Registry};
 
-    struct Addition;
-
-    #[async_trait]
-    impl Module for Addition {
-        fn description(&self) -> &str {
-            "Add two numbers"
-        }
-        fn input_schema(&self) -> Value {
-            json!({"type": "object"})
-        }
-        fn output_schema(&self) -> Value {
-            json!({"type": "object"})
-        }
-        async fn execute(&self, _inputs: Value, _ctx: &Context<Value>) -> Result<Value, ModuleError> {
-            Ok(json!({}))
-        }
-    }
-
-    struct Subtraction;
-
-    #[async_trait]
-    impl Module for Subtraction {
-        fn description(&self) -> &str {
-            "Subtract two numbers"
-        }
-        fn input_schema(&self) -> Value {
-            json!({"type": "object"})
-        }
-        fn output_schema(&self) -> Value {
-            json!({"type": "object"})
-        }
-        async fn execute(&self, _inputs: Value, _ctx: &Context<Value>) -> Result<Value, ModuleError> {
-            Ok(json!({}))
-        }
-    }
-
-    fn main() -> Result<(), ModuleError> {
-        let registry = Registry::new();
-        registry.register_module("math.math_ops.addition", Box::new(Addition))?;
-        registry.register_module("math.math_ops.subtraction", Box::new(Subtraction))?;
-        println!("{:?}", registry.list(None, None, None));
+    fn register_math(
+        registry: &Registry,
+        add: Box<dyn Module>,
+        multiply: Box<dyn Module>,
+    ) -> Result<(), ModuleError> {
+        registry.register_module("math.add", add)?;
+        registry.register_module("math.multiply", multiply)?;
         Ok(())
     }
     ```
 
-Module IDs still follow the canonical dot-separated grammar described in [PROTOCOL_SPEC §2.1](../spec/protocol-spec.md#21-directory-as-id-core-rule). See [Registry System](./registry-system.md) for registration, conflict checks, and generation lifecycle.
+## Directory discovery and bindings
+
+Use Kit Toolkit for hosts that discover modules from files. A binding document assigns a distinct module ID and target to each callable. Directory discovery uses the Toolkit's supported layout and ID derivation. See the [Binding Loader Specification](https://apcore-kit.apstack.org/spec/toolkit-bindings/) and [Toolkit Discovery Specification](https://apcore-kit.apstack.org/spec/toolkit-discovery/).
+
+## Caller-facing discovery
+
+Use the Core executor's capability discovery APIs when showing modules to a caller. The executor checks registry visibility and the host authorizer before returning a capability. See [Core executor](./core-executor.md).

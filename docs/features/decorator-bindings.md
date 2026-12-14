@@ -5,7 +5,7 @@ description: "Two ways to turn existing code into modules: function wrapping (Py
 # Decorator and YAML Bindings
 
 !!! info "0.35 Architecture Transition"
-    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, `@module` / `module()` / `FunctionModule` callable wrapping and type-inference schema generation remain in **Core**, while file-based YAML `BindingLoader` migrates to **`apcore-kit/toolkit`** (deduplicated with both scan and register entry points). See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+    Core wraps programmatically supplied functions. YAML bindings are loaded by Kit Toolkit. In `apcore 0.35.0`, `@module` / `module()` / `FunctionModule` callable wrapping and type-inference schema generation remain in **Core**, while file-based YAML `BindingLoader` migrates to **`apcore-kit/toolkit`** (deduplicated with both scan and register entry points). See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
 
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §5.11 Function-based Module Definition / §5.12 External Schema Binding.
@@ -193,7 +193,13 @@ struct Output {
 
 #[tokio::main]
 async fn main() -> Result<(), ModuleError> {
-    let mut client = APCore::new();
+    let mut governance = apcore::GovernedConfig::default();
+    governance.authorizer = Some(std::sync::Arc::new(apcore::AllowAllAuthorizer));
+    governance.audit_sink = Some(std::sync::Arc::new(apcore::NoopAuditSink));
+    let client = APCore::in_memory_governed(apcore::GovernedClientOptions {
+        governed_config: governance,
+        ..Default::default()
+    });
     client.typed_module(
         "text.upper",
         "Convert text to uppercase",
@@ -312,7 +318,7 @@ The pattern is matched against each file name (not recursively) with Algorithm A
     import { Config } from "apcore-kit/config";
     import { BindingLoader } from "apcore-kit/toolkit";
 
-    const config = Config.load("apcore.yaml"); // may set bindings.dir / bindings.pattern
+    const config = Config.load({ path: "apcore.yaml" }); // may set bindings.dir / bindings.pattern
     const registry = new Registry();
 
     const modules = await new BindingLoader().loadBindingDir(undefined, registry, undefined, config);
