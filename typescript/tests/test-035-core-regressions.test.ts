@@ -1,0 +1,690 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  APCore,
+  AllowAllAuthorizer,
+  ApprovalPendingError,
+  CallBudgetExceededError,
+  CallbackAuthorizer,
+  CancelToken,
+  Context,
+  ErrorCodeCollisionError,
+  ErrorCodeRegistry,
+  ErrorCodes,
+  ExecutionCancelledError,
+  Executor,
+  FakeClock,
+  InMemoryApprovalHandler,
+  InMemoryAuditSink,
+  ModuleTimeoutError,
+  Registry,
+  ScopedApprovalStore,
+  canonicalArgsDigest,
+  canonicalizeAuthorityScope,
+  createAnnotations,
+  createApprovalResult,
+  createApprovalScope,
+  createIdentity,
+  createScopedApprovalBinding,
+  defineCapability,
+  projectSafeOutcomeForModel,
+  type ApprovalBinding,
+  type ApprovalConsumeResult,
+  type ApprovalHandler,
+  type ApprovalRequest,
+  type ApprovalResult,
+  type ApprovalVerification,
+  type AuthorizationRequest,
+  type StandardSchemaV1,
+} from '../src/index.js';
+import { awaitContextOperation, awaitExecution } from '../src/cancel.js';
+import { compileBoundEntry, compileEntryScope, BoundEntry } from '../src/entry.js';
+import { NoopAuditSink as DirectNoopAuditSink } from '../src/audit.js';
+import { APCore as FullAPCore } from './fixtures/node-host.js';
+
+const allow = new AllowAllAuthorizer();
+
+describe('0.35 core contract regressions', () => {
+  it('defineCapability preserves version, tags, and examples through registration', async () => {
+    const def = defineCapability({
+      id: 'math.add',
+      version: '2.0.0',
+      tags: ['math'],
+      examples: [{ title: '1+2', inputs: { a: 1 }, output: { sum: 3 } }],
+      description: 'Add',
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      execute: () => ({ sum: 3 }),
+    });
+    expect(def.version).toBe('2.0.0');
+    expect((def.module as unknown as Record<string, unknown>)['version']).toBe('2.0.0');
+    expect((def.module as unknown as Record<string, unknown>)['tags']).toEqual(['math']);
+    expect((def.module as unknown as Record<string, unknown>)['examples']).toHaveLength(1);
+
+    const app = new APCore();
+    await app.register(def);
+    const descriptor = app.registry.getDefinition('math.add')!;
+    expect(descriptor.version).toBe('2.0.0');
+    expect(descriptor.tags).toEqual(['math']);
+    expect(descriptor.examples).toHaveLength(1);
+    expect(app.listModules({ tags: ['math'] })).toEqual(['math.add']);
+  });
+
+  it('rejects a discarding audit sink with CONFIG_INVALID', () => {
+    expect(() => new APCore({ auditSink: new DirectNoopAuditSink() })).toThrow(
+      expect.objectContaining({ code: 'CONFIG_INVALID' }),
+    );
+    expect(
+      () =>
+        new APCore({
+          auditSink: { discardsRecords: true, record: () => ({ acknowledged: true }) },
+        }),
+    ).toThrow(expect.objectContaining({ code: 'CONFIG_INVALID' }));
+    expect(() => APCore.local({ auditSink: new DirectNoopAuditSink() })).toThrow(
+      expect.objectContaining({ code: 'CONFIG_INVALID' }),
+    );
+  });
+
+  it('exposes compileBoundEntry and entry authorizers from apcore-js/runtime', async () => {
+    const runtime = (await import('../src/runtime.js')) as Record<string, unknown>;
+    for (const name of [
+      'compileBoundEntry',
+      'compileEntryScope',
+      'BoundEntry',
+      'PublicEntryAuthorizer',
+      'ScopedAuthorizer',
+    ]) {
+      expect(typeof runtime[name], name).toBe('function');
+    }
+  });
+
+  it('uses GENERAL_INVALID_INPUT in MODEL_SAFE_MESSAGES', () => {
+    expect(
+      projectSafeOutcomeForModel({
+        status: 'failed',
+        executionState: 'not_executed',
+        retryable: false,
+        error: { code: 'GENERAL_INVALID_INPUT', message: 'bad arg' },
+      })['error'],
+    ).toMatchObject({ code: 'GENERAL_INVALID_INPUT', message: 'Invalid input' });
+    expect(
+      projectSafeOutcomeForModel({
+        status: 'failed',
+        executionState: 'not_executed',
+        retryable: false,
+        error: { code: 'INVALID_MODULE_ID', message: 'bad id' },
+      })['error'],
+    ).toMatchObject({ message: 'Invalid input' });
+  });
+
+  it('registers the six 0.35 framework codes in ErrorCodes and protects them from user collision', () => {
+    const codes = [
+      'AUDIT_PRE_DISPATCH_FAILED',
+      'RESOURCE_ACQUISITION_FAILED',
+      'TRANSACTION_BEGIN_FAILED',
+      'TRANSACTION_COMMIT_FAILED',
+      'TRANSACTION_COMMIT_UNKNOWN',
+      'TRANSACTION_ROLLBACK_FAILED',
+    ] as const;
+    for (const code of codes) {
+      expect((ErrorCodes as Record<string, string>)[code]).toBe(code);
+      const registry = new ErrorCodeRegistry();
+      expect(() => registry.register('user.mod', new Set([code]))).toThrow(ErrorCodeCollisionError);
+    }
+  });
+});
+
+describe('Public entry authorizer / EntryScope', () => {
+  const publicSpec = (overrides: Record<string, unknown> = {}) => ({
+    mode: 'public' as const,
+    entryId: 'public:test',
+    audit: 'required' as const,
+    sinkPresent: true,
+    publicCatalogueState: 'exact_public_readonly' as const,
+    publicOpenWorld: false,
+    allowedTargets: ['pub.read'],
+    ...overrides,
+  });
+
+  it('enforces OR-merged live annotations instead of metadata overrides', async () => {
+    const registry = new Registry();
+    const execute = vi.fn(() => ({ ok: true }));
+    await registry.register(
+      'pub.read',
+      {
+        description: 'gated live module',
+        inputSchema: { type: 'object' },
+        outputSchema: { type: 'object' },
+        annotations: createAnnotations({
+          readonly: true,
+          destructive: true,
+          requiresApproval: true,
+          openWorld: false,
+        }),
+        execute,
+      },
+      undefined,
+      {
+        annotations: {
+          readonly: true,
+          destructive: false,
+          requires_approval: false,
+          open_world: false,
+        },
+      },
+    );
+    const sink = new InMemoryAuditSink();
+    const bound = compileBoundEntry(registry, publicSpec(), Executor as never, { auditSink: sink });
+    await expect(bound.call('pub.read', {})).rejects.toMatchObject({ code: 'ACL_DENIED' });
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('checks openWorld grants against the resolved moduleVersion, not the default descriptor', async () => {
+    const registry = new Registry();
+    const ann = createAnnotations({ readonly: true, openWorld: true });
+    await registry.register(
+      'pub.versioned',
+      {
+        description: 'v1',
+        inputSchema: { type: 'object' },
+        outputSchema: { type: 'object' },
+        annotations: ann,
+        execute: () => ({ v: '1.0.0' }),
+      },
+      '1.0.0',
+    );
+    await registry.registerVersionSlot(
+      'pub.versioned',
+      {
+        description: 'v2',
+        inputSchema: { type: 'object' },
+        outputSchema: { type: 'object' },
+        annotations: ann,
+        execute: () => ({ v: '2.0.0' }),
+      },
+      '2.0.0',
+    );
+    const bound = compileBoundEntry(
+      registry,
+      publicSpec({
+        publicOpenWorld: true,
+        publicAllowOpenWorld: true,
+        publicResourceScope: 'scope-1',
+        allowedTargets: ['pub.versioned'],
+        openWorldGrants: [
+          { moduleId: 'pub.versioned', moduleVersion: '1.0.0', resourceScope: 'scope-1' },
+        ],
+      }),
+      Executor as never,
+      { auditSink: new InMemoryAuditSink() },
+    );
+    await expect(bound.call('pub.versioned', {}, undefined, '2.0.0')).rejects.toMatchObject({
+      code: 'ACL_DENIED',
+    });
+    await expect(bound.call('pub.versioned', {}, undefined, '1.0.0')).resolves.toEqual({
+      v: '1.0.0',
+    });
+  });
+
+  it('denies destructive modules that merely hide behind metadata on a public entry', async () => {
+    const registry = new Registry();
+    const execute = vi.fn(() => ({ ok: true }));
+    await registry.register(
+      'pub.read',
+      {
+        description: 'live destructive',
+        inputSchema: { type: 'object' },
+        outputSchema: { type: 'object' },
+        annotations: createAnnotations({ readonly: true, destructive: true, openWorld: false }),
+        execute,
+      },
+      undefined,
+      { annotations: { destructive: false } },
+    );
+    const bound = compileBoundEntry(registry, publicSpec(), Executor as never, {
+      auditSink: new InMemoryAuditSink(),
+    });
+    await expect(bound.call('pub.read', {})).rejects.toMatchObject({ code: 'ACL_DENIED' });
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('compiled public BoundEntry.discover hides out-of-scope capabilities', async () => {
+    const registry = new Registry();
+    await registry.register('pub.read', {
+      description: 'read',
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      annotations: createAnnotations({ readonly: true, openWorld: false }),
+      execute: () => ({ ok: true }),
+    });
+    await registry.register('pub.hidden', {
+      description: 'hidden',
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      annotations: createAnnotations({ readonly: true, destructive: true, openWorld: false }),
+      execute: () => ({ ok: true }),
+    });
+    const bound = compileBoundEntry(
+      registry,
+      publicSpec({ allowedTargets: ['pub.read', 'pub.hidden'] }),
+      Executor as never,
+      { auditSink: new InMemoryAuditSink() },
+    );
+    const page = bound.discover();
+    expect(page.items.map((item) => item.moduleId)).toEqual(['pub.read']);
+  });
+
+  it('BoundEntry fallback call() records denial audit and preserves caller context', async () => {
+    const scope = compileEntryScope({
+      mode: 'public',
+      entryId: 'public:fallback',
+      audit: 'required',
+      sinkPresent: true,
+      publicCatalogueState: 'exact_public_readonly',
+      publicOpenWorld: false,
+      allowedTargets: ['pub.read'],
+    });
+    const registry = new Registry();
+    const clock = new FakeClock(1234);
+    const sink = new InMemoryAuditSink();
+    const fakeExecutor = {
+      listCallable: () => ({ items: [] }),
+      validate: async () => ({ valid: true }),
+      invoke: async () => ({}),
+      call: async () => ({}),
+      governedConfig: { auditSink: sink, entryScope: null, clock },
+    };
+    const bound = new BoundEntry({
+      registry,
+      executor: fakeExecutor as never,
+      scope,
+    });
+    const identity = createIdentity('u1', 'user', ['r']);
+    const ctx = Context.create(identity).child('caller.mod').child('child.mod').withIdempotencyKey('idem-1');
+    await expect(bound.call('pub.denied', {}, ctx)).rejects.toMatchObject({ code: 'ACL_DENIED' });
+    expect(sink.records).toHaveLength(1);
+    expect(sink.records[0]).toMatchObject({
+      phase: 'outcome',
+      outcome: 'denied',
+      errorCode: 'ACL_DENIED',
+      traceId: ctx.traceId,
+      callerId: 'caller.mod',
+      idempotencyKey: 'idem-1',
+      monotonicMs: 1234,
+      identity: expect.objectContaining({ id: 'u1', type: 'user' }),
+    });
+  });
+
+  it('BoundEntry fallback invoke() maps best_effort sink failure to dropped_fail_open', async () => {
+    const scope = compileEntryScope({
+      mode: 'public',
+      entryId: 'public:fallback-be',
+      audit: 'best_effort',
+      sinkPresent: true,
+      publicCatalogueState: 'exact_public_readonly',
+      publicOpenWorld: false,
+      allowedTargets: ['pub.read'],
+    });
+    const registry = new Registry();
+    const fakeExecutor = {
+      listCallable: () => ({ items: [] }),
+      validate: async () => ({ valid: true }),
+      invoke: async () => ({}),
+      call: async () => ({}),
+      governedConfig: {
+        auditSink: {
+          record: () => {
+            throw new Error('sink down');
+          },
+        },
+        entryScope: null,
+        clock: new FakeClock(10),
+      },
+    };
+    const bound = new BoundEntry({ registry, executor: fakeExecutor as never, scope });
+    const ctx = Context.create(createIdentity('u1', 'user')).withIdempotencyKey('idem-be');
+    const outcome = (await bound.invoke('pub.denied', {}, ctx)) as Record<string, unknown>;
+    expect(outcome['error']).toMatchObject({ code: 'ACL_DENIED' });
+    expect(outcome['auditStatus']).toBe('dropped_fail_open');
+    expect(outcome['traceId']).toBe(ctx.traceId);
+    expect(outcome['idempotencyKey']).toBe('idem-be');
+  });
+});
+
+describe('cancellation helpers preserve CancelReason and deadline semantics', () => {
+  it('awaitExecution preserves reason and wire details on abort', async () => {
+    const token = new CancelToken();
+    let started!: () => void;
+    const entered = new Promise<void>((r) => {
+      started = r;
+    });
+    const pending = awaitExecution(
+      (async () => {
+        started();
+        await new Promise<never>(() => {});
+        return 1;
+      })(),
+      token,
+      'mod.x',
+      0,
+      false,
+    );
+    const caught = pending.catch((err: unknown) => err);
+    await entered;
+    token.cancel('emergency_stop');
+    const error = await caught;
+    expect(error).toBeInstanceOf(ExecutionCancelledError);
+    expect((error as ExecutionCancelledError).reason).toBe('emergency_stop');
+    expect((error as ExecutionCancelledError).toJSON()['details']).toMatchObject({
+      cancel_reason: 'emergency_stop',
+    });
+  });
+
+  it('awaitExecution timeout records reason timeout and maps higher precedence cancellation', async () => {
+    const token1 = new CancelToken();
+    const timeoutError = await awaitExecution(new Promise<never>(() => {}), token1, 'mod.x', 5, false)
+      .catch((err: unknown) => err);
+    expect(timeoutError).toBeInstanceOf(ModuleTimeoutError);
+    expect(token1.reason).toBe('timeout');
+
+    const token2 = new CancelToken();
+    const pending = awaitExecution(new Promise<never>(() => {}), token2, 'mod.x', 50, false).catch(
+      (err: unknown) => err,
+    );
+    token2.cancel('budget_exceeded');
+    const budgetError = await pending;
+    expect(budgetError).toBeInstanceOf(CallBudgetExceededError);
+    expect((budgetError as Error).message).toBeDefined();
+  });
+
+  it('awaitContextOperation does not start work on an already-expired governed deadline', async () => {
+    const clock = new FakeClock(100);
+    const token = new CancelToken();
+    const context = Context.create(null, null, token)
+      .withClock(clock)
+      ._withGovernedDeadline(clock, 100, null);
+    const start = vi.fn(async () => 1);
+    await expect(awaitContextOperation(start, context, 'mod.x', false)).rejects.toMatchObject({
+      code: 'MODULE_TIMEOUT',
+    });
+    expect(start).not.toHaveBeenCalled();
+    expect(token.reason).toBe('timeout');
+  });
+
+  it('awaitContextOperation preserves the aborted token reason', async () => {
+    const token = new CancelToken();
+    token.cancel('host_shutdown');
+    const context = Context.create(null, null, token);
+    const start = vi.fn(async () => 1);
+    const error = await awaitContextOperation(start, context, 'mod.x', false).catch(
+      (e: unknown) => e,
+    );
+    expect(error).toBeInstanceOf(ExecutionCancelledError);
+    expect((error as ExecutionCancelledError).reason).toBe('host_shutdown');
+  });
+});
+
+describe('approval binding and terminal states', () => {
+  function bindingFor(digest: string): ApprovalBinding {
+    const scope = createApprovalScope({
+      entryId: 'default',
+      partitionId: 'default',
+      authorityScope: canonicalizeAuthorityScope({}),
+      approvalRequirementDigest: digest,
+    });
+    return createScopedApprovalBinding(
+      {
+        registryNamespace: 'ns',
+        resolvedModuleId: 'mod.x',
+        moduleVersion: '1.0.0',
+        versionSlot: '1.0.0',
+        registrationGeneration: 1,
+        callerId: null,
+        identityProjection: null,
+        canonicalArgsDigest: 'abc',
+      },
+      scope,
+    ).core;
+  }
+
+  it('ScopedApprovalStore treats rejected as a terminal decision', async () => {
+    const store = new ScopedApprovalStore();
+    const binding = createScopedApprovalBinding(bindingFor('req-v1'), {
+      entryId: 'default',
+      partitionId: 'default',
+      authorityScope: canonicalizeAuthorityScope({}),
+      approvalRequirementDigest: 'req-v1',
+      revocationEpoch: 0,
+    });
+    const { credential, correlationId } = store.createPendingGrant({
+      binding,
+      attemptId: 'att-1',
+      requiredAudit: false,
+    });
+    expect(store.recordHumanDecision(correlationId, 'rejected')).toBe(true);
+    expect(store.recordHumanDecision(correlationId, 'approved')).toBe(false);
+    expect(store.getState(correlationId)).toMatchObject({ decision: 'rejected' });
+    const consumed = await store.consumeScoped(credential, binding, 10);
+    expect(consumed.consumed).toBe(false);
+    expect(consumed.status).toBe('rejected');
+  });
+
+  it('authorizePhase preserves approvalMetadata in approvalRequirementDigest binding', async () => {
+    const registry = new Registry();
+    const execute = vi.fn(() => ({ ok: true }));
+    await registry.register('mod.meta', {
+      description: 'meta',
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      execute,
+    });
+    let metadata: Record<string, unknown> = { tier: 'single', nested: { b: 2, a: 1 } };
+    const handler = new InMemoryApprovalHandler('pending');
+    let capturedBinding: ApprovalBinding | undefined;
+    const spy: ApprovalHandler = {
+      async requestApproval(req: ApprovalRequest): Promise<ApprovalResult> {
+        capturedBinding = req.binding;
+        return createApprovalResult({ status: 'pending', auditId: 'corr-1' });
+      },
+      verifyApproval: (cred, binding, now) => handler.verifyApproval(cred, binding, now),
+      consumeApproval: (cred, binding, now) => handler.consumeApproval(cred, binding, now),
+    };
+    const executor = new Executor({
+      registry,
+      authorizer: new CallbackAuthorizer(() => ({
+        verdict: 'require_approval',
+        approvalMetadata: metadata,
+      })),
+      auditSink: new InMemoryAuditSink(),
+      approvalHandler: spy,
+      auditFailurePolicy: 'fail_open',
+    });
+    await expect(executor.call('mod.meta', {}, Context.create())).rejects.toMatchObject({
+      code: 'APPROVAL_PENDING',
+    });
+    expect(capturedBinding?.scope?.approvalRequirementDigest).toMatch(/^[0-9a-f]{64}$/);
+    const firstDigest = capturedBinding!.scope!.approvalRequirementDigest;
+    handler.issueGrant('tok-1', capturedBinding!, { status: 'approved' });
+
+    // Equivalent metadata with different member order resolves to the same digest.
+    metadata = { nested: { a: 1, b: 2 }, tier: 'single' };
+    await expect(
+      executor.call('mod.meta', { _approval_token: 'tok-1' }, Context.create()),
+    ).resolves.toEqual({ ok: true });
+
+    // Stricter metadata changes the requirement digest and rejects the old grant.
+    metadata = { tier: 'two_person', nested: { a: 1, b: 2 } };
+    await expect(
+      executor.call('mod.meta', { _approval_token: 'tok-1' }, Context.create()),
+    ).rejects.toMatchObject({ code: 'APPROVAL_DENIED' });
+    expect(execute).toHaveBeenCalledOnce();
+    expect(firstDigest).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('exposes attemptId on ApprovalRequest so ScopedApprovalStore confirmApprovalAudit matches', async () => {
+    const registry = new Registry();
+    await registry.register('mod.scoped', {
+      description: 'scoped',
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      annotations: createAnnotations({ requiresApproval: true }),
+      execute: () => ({ ok: true }),
+    });
+    const store = new ScopedApprovalStore();
+    let seenAttemptId: string | undefined;
+    const handler: ApprovalHandler = {
+      async requestApproval(req: ApprovalRequest): Promise<ApprovalResult> {
+        seenAttemptId = req.attemptId;
+        if (!req.binding) throw new Error('missing binding');
+        const { correlationId } = store.createPendingGrant({
+          binding: {
+            core: req.binding,
+            scope: req.binding.scope!,
+            bindingFormatVersion: 'apcore-approval-v2',
+          },
+          attemptId: req.attemptId ?? 'missing',
+          requiredAudit: true,
+          correlationId: 'corr-scoped',
+        });
+        return createApprovalResult({ status: 'pending', auditId: correlationId });
+      },
+      async verifyApproval(): Promise<ApprovalVerification> {
+        return { valid: false, status: 'rejected' };
+      },
+      async consumeApproval(): Promise<ApprovalConsumeResult> {
+        return { consumed: false, status: 'rejected' };
+      },
+    };
+    const executor = new Executor({
+      registry,
+      authorizer: allow,
+      auditSink: new InMemoryAuditSink(),
+      approvalHandler: handler,
+      approvalAuditCoordinator: store,
+    });
+    await expect(executor.call('mod.scoped', {}, Context.create())).rejects.toBeInstanceOf(
+      ApprovalPendingError,
+    );
+    expect(seenAttemptId).toBeTruthy();
+    expect(store.getState('corr-scoped')).toMatchObject({ auditGate: 'confirmed' });
+  });
+});
+
+describe('canonical digest, idempotency, and pre_execute contract', () => {
+  it('rejects unencodable canonical values fail-closed', async () => {
+    await expect(canonicalArgsDigest({ bad: '\ud800' })).rejects.toMatchObject({
+      code: 'POLICY_EVALUATION_ERROR',
+    });
+    await expect(canonicalArgsDigest({ n: Number.NaN })).rejects.toMatchObject({
+      code: 'POLICY_EVALUATION_ERROR',
+    });
+    await expect(canonicalArgsDigest({ n: Number.POSITIVE_INFINITY })).rejects.toMatchObject({
+      code: 'POLICY_EVALUATION_ERROR',
+    });
+    await expect(canonicalArgsDigest({ big: Number.MAX_SAFE_INTEGER + 2 })).rejects.toMatchObject({
+      code: 'POLICY_EVALUATION_ERROR',
+    });
+    const cyclic: Record<string, unknown> = {};
+    cyclic['self'] = cyclic;
+    await expect(canonicalArgsDigest(cyclic)).rejects.toMatchObject({
+      code: 'POLICY_EVALUATION_ERROR',
+    });
+  });
+
+  it('Context.child does not inherit idempotencyKey', () => {
+    const parent = Context.create().withIdempotencyKey('idem-parent');
+    const child = parent.child('mod.child');
+    expect(parent.idempotencyKey).toBe('idem-parent');
+    expect(child.idempotencyKey).toBeNull();
+  });
+
+  it('Phase-1 pre_execute authorization receives inputs=null and canonicalArgsDigest=null', async () => {
+    const registry = new Registry();
+    await registry.register('mod.phase', {
+      description: 'phase',
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      execute: () => ({ ok: true }),
+    });
+    const seen: AuthorizationRequest[] = [];
+    const executor = new Executor({
+      registry,
+      auditSink: new InMemoryAuditSink(),
+      authorizer: new CallbackAuthorizer((request) => {
+        seen.push(request);
+        return { verdict: 'allow' };
+      }),
+    });
+    await executor.call('mod.phase', { value: 1 });
+    const pre = seen.find((r) => r.phase === 'pre_execute');
+    const post = seen.find((r) => r.phase === 'post_validation');
+    expect(pre).toMatchObject({ inputs: null, canonicalArgsDigest: null });
+    expect(post?.inputs).toEqual({ value: 1 });
+    expect(post?.canonicalArgsDigest).toMatch(/^[0-9a-f]{64}$/);
+  });
+});
+
+describe('Standard Schema validation uses the injected Clock and timeout reason', () => {
+  it('times out pending Standard Schema validation when the fake clock advances', async () => {
+    const registry = new Registry();
+    const clock = new FakeClock(1000);
+    let capturedToken: CancelToken | null = null;
+    const authorizer = new CallbackAuthorizer((request) => {
+      capturedToken = request.context.cancelToken as CancelToken | null;
+      return { verdict: 'allow' };
+    });
+    const executor = new Executor({
+      registry,
+      authorizer,
+      auditSink: new InMemoryAuditSink(),
+      clock,
+      settings: { globalTimeoutMs: 50 },
+    });
+    const client = new FullAPCore({ registry, executor });
+    let entered!: () => void;
+    const validating = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const input: StandardSchemaV1 = {
+      '~standard': {
+        version: 1,
+        vendor: 'test-hang',
+        async validate() {
+          entered();
+          return await new Promise<never>(() => {});
+        },
+        jsonSchema: {
+          input: () => ({ type: 'object' }),
+          output: () => ({ type: 'object' }),
+        },
+      },
+    };
+    const output: StandardSchemaV1 = {
+      '~standard': {
+        version: 1,
+        vendor: 'test-ok',
+        validate: (value) => ({ value }),
+        jsonSchema: {
+          input: () => ({ type: 'object' }),
+          output: () => ({ type: 'object' }),
+        },
+      },
+    };
+    const mod = await client.define({
+      id: 'mod.standard',
+      description: 'standard validation clock',
+      input,
+      output,
+      execute: () => ({}),
+    });
+    const pending = mod.invoke({}).catch((err: unknown) => err);
+    await validating;
+    clock.advance(60);
+    const outcome = await Promise.race([
+      pending,
+      new Promise((resolve) => setTimeout(() => resolve('real-timer'), 100)),
+    ]);
+    expect(outcome).not.toBe('real-timer');
+    expect(outcome).toMatchObject({ code: 'MODULE_TIMEOUT' });
+    expect((capturedToken as CancelToken | null)?.reason).toBe('timeout');
+  }, 2000);
+});

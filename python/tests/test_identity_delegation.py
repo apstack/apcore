@@ -110,6 +110,7 @@ async def test_governed_approval_is_bound_to_the_delegated_authority() -> None:
     authorizer = CallbackAuthorizer(lambda request: AuthorizationDecision(verdict="require_approval"))
     with Executor(
         registry, authorizer=authorizer, audit_sink=InMemoryAuditSink(),
+        audit_failure_policy="fail_open",
         approval_handler=handler,
     ) as executor:
         with pytest.raises(ApprovalPendingError):

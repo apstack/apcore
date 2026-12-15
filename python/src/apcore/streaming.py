@@ -9,14 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
-from contextlib import AsyncExitStack, aclosing, suppress
+from contextlib import AsyncExitStack, aclosing
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from apcore.cancel import CancelToken, ExecutionCancelledError
+from apcore.cancel import CancelToken
 from apcore.context import Context
 from apcore.errors import ErrorCodes, ModuleError
 
@@ -56,6 +55,18 @@ class StreamCompletion:
     retryable: bool | None = None
 
 
+_MANDATORY_AUDIT_ERROR_CODES = frozenset({"AUDIT_POST_COMMIT_FAILED", "AUDIT_PRE_DISPATCH_FAILED"})
+
+
+def _is_mandatory_audit_error(error: BaseException | None) -> bool:
+    return (
+        error is not None
+        and not isinstance(error, asyncio.CancelledError)
+        and isinstance(error, Exception)
+        and getattr(error, "code", None) in _MANDATORY_AUDIT_ERROR_CODES
+    )
+
+
 def _stream_error_code(error: BaseException) -> str:
     if isinstance(error, asyncio.CancelledError):
         return ErrorCodes.EXECUTION_CANCELLED
@@ -68,13 +79,9 @@ class _StreamObservation:
     def __init__(
         self,
         steps: list[str],
-        monitor: Callable[[Context], None],
-        interrupt: Callable[[ModuleError], None],
         captures_completion: bool,
     ) -> None:
         self.steps = steps
-        self.monitor = monitor
-        self._interrupt = interrupt
         self.captures_completion = captures_completion
         self.cancel_token: CancelToken | None = None
         self.output: dict[str, Any] | None = None
@@ -121,14 +128,12 @@ class StreamExecution:
         source: Callable[[_StreamObservation, AsyncExitStack], AsyncGenerator[dict[str, Any], None]],
         steps: list[str],
         *,
-        timeout_error: Callable[[], ModuleError],
         captures_completion: bool = True,
         await_cleanup_on_close: bool = False,
     ) -> None:
         self._source = source
         self._await_cleanup_on_close = await_cleanup_on_close
-        self._observation = _StreamObservation(steps, self._monitor_context, self._interrupt, captures_completion)
-        self._timeout_error = timeout_error
+        self._observation = _StreamObservation(steps, captures_completion)
         self._ready = asyncio.Event()
         self._result: StreamCompletion | None = None
         self._requests: asyncio.Queue[asyncio.Future[dict[str, Any]]] = asyncio.Queue(maxsize=1)
@@ -137,10 +142,6 @@ class StreamExecution:
         self._terminal_error: Exception | None = None
         self._close_error: Exception | None = None
         self._closing = False
-        self._deadline: float | None = None
-        self._timer: asyncio.TimerHandle | None = None
-        self._watched_token: CancelToken | None = None
-        self._unsubscribe: Callable[[], None] | None = None
 
     @property
     def chunks(self) -> AsyncIterator[dict[str, Any]]:
@@ -166,7 +167,13 @@ class StreamExecution:
         try:
             return await asyncio.shield(response)
         except asyncio.CancelledError as error:
-            if self._finish(error=error) and self._producer is not None:
+            if self._await_cleanup_on_close:
+                # Let the governed producer settle its outcome audit before
+                # freezing StreamCompletion with the cancellation outcome.
+                self._observation.cancel()
+                if self._producer is not None:
+                    self._producer.cancel()
+            elif self._finish(error=error) and self._producer is not None:
                 self._producer.cancel()
             raise
         finally:
@@ -186,6 +193,8 @@ class StreamExecution:
             self._producer.cancel()
             await asyncio.gather(self._producer, return_exceptions=True)
             self._finish(closed=True)
+            if self._close_error is not None:
+                raise self._close_error
             return
         if self._finish(closed=True) and self._producer is not None:
             self._producer.cancel()
@@ -197,37 +206,6 @@ class StreamExecution:
             await asyncio.shield(self._observation.deferred_cleanup)
         if self._close_error is not None:
             raise self._close_error
-
-    def _monitor_context(self, context: Context) -> None:
-        if self._result is not None:
-            return
-        loop = asyncio.get_running_loop()
-        deadline = context.global_deadline
-        if deadline is not None and (self._deadline is None or deadline < self._deadline):
-            if self._timer is not None:
-                self._timer.cancel()
-            self._deadline = deadline
-            self._timer = loop.call_later(max(0, deadline - time.time()), self._expire)
-        token = context.cancel_token
-        if token is self._watched_token:
-            return
-        if self._unsubscribe is not None:
-            self._unsubscribe()
-        self._watched_token = token
-
-        def signal() -> None:
-            with suppress(RuntimeError):
-                loop.call_soon_threadsafe(self._interrupt, ExecutionCancelledError())
-
-        self._unsubscribe = token._listen(signal) if token is not None else None
-
-    def _expire(self) -> None:
-        if self._result is None:
-            self._interrupt(self._timeout_error())
-
-    def _interrupt(self, error: ModuleError) -> None:
-        if self._finish(error=error) and self._producer is not None:
-            self._producer.cancel()
 
     async def _drive(self) -> None:
         # One task keeps invocation and cleanup in the same async context.
@@ -251,14 +229,24 @@ class StreamExecution:
                         if not response.done():
                             response.set_result(chunk)
             if self._closing:
-                self._finish(closed=True)
+                if _is_mandatory_audit_error(caught_error):
+                    assert isinstance(caught_error, Exception)
+                    self._close_error = caught_error
+                    self._finish(error=caught_error, closed=True)
+                else:
+                    self._finish(closed=True)
             elif caught_error is not None:
                 self._finish(error=caught_error)
             else:
                 self._finish()
         except (Exception, asyncio.CancelledError) as error:
             if self._closing:
-                self._finish(closed=True)
+                if _is_mandatory_audit_error(error):
+                    assert isinstance(error, Exception)
+                    self._close_error = error
+                    self._finish(error=error, closed=True)
+                else:
+                    self._finish(closed=True)
             elif not self._finish(error=error) and not isinstance(error, asyncio.CancelledError):
                 if (
                     not self._observation.captures_completion
@@ -272,9 +260,18 @@ class StreamExecution:
     def _finish(self, *, error: BaseException | None = None, closed: bool = False) -> bool:
         if self._result is not None:
             return False
-        code = None if closed or error is None else _stream_error_code(error)
+        if closed and not (
+            error is not None
+            and not isinstance(error, asyncio.CancelledError)
+            and isinstance(error, Exception)
+        ):
+            code = None
+        elif error is None:
+            code = None
+        else:
+            code = _stream_error_code(error)
         reason: StreamCompletionReason
-        if closed:
+        if closed and code is None:
             reason = "consumer_closed"
         elif code == ErrorCodes.EXECUTION_CANCELLED:
             reason = "cancelled"
@@ -290,13 +287,6 @@ class StreamExecution:
             code,
             **self._observation.audit_metadata,
         )
-        if self._timer is not None:
-            self._timer.cancel()
-            self._timer = None
-        if self._unsubscribe is not None:
-            self._unsubscribe()
-            self._unsubscribe = None
-        self._watched_token = None
         if reason in ("consumer_closed", "cancelled", "timed_out"):
             self._observation.cancel()
         self._ready.set()

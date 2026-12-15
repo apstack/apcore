@@ -13,7 +13,7 @@ all, but the fixture looks identical either way.
 
 Found in the 0.26 sweep: `pipeline_failfast_config.json` asserted `error_type`, a
 class name all three SDKs share, and was green while they emitted three different
-wire codes. Behind that, `pipeline_step_middleware.json` declared `wrapped_in` and
+wire codes. Behind that, the now-retired `pipeline_step_middleware.json` declared `wrapped_in` and
 no driver read it — removing the `MiddlewareChainError` wrapping from two SDKs left
 every test passing.
 

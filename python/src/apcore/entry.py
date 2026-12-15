@@ -94,6 +94,7 @@ class EntrySpec:
     revocation_epoch: int = 0
     requires_pending_approval_coordination: bool = False
     has_approval_audit_coordinator: bool = False
+    partition_revocation_epochs: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -111,6 +112,7 @@ class EntryScope:
     policy_revision: str
     revocation_epoch: int
     local_instance_scope_id: str | None = None
+    partition_revocation_epochs: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
 
     def to_assembly_result(self) -> dict[str, str]:
         return {"access_source": self.access_source, "audit": self.audit_mode}
@@ -286,6 +288,12 @@ def compile_entry_scope(spec: EntrySpec) -> EntryScope:
     grants_map = MappingProxyType(
         {(g.module_id, g.module_version): g.resource_scope for g in spec.open_world_grants}
     )
+    partition_epochs = dict(spec.partition_revocation_epochs)
+    if any(
+        type(epoch) is not int or not 0 <= epoch <= (1 << 53) - 1
+        for epoch in (spec.revocation_epoch, *partition_epochs.values())
+    ) or any(not isinstance(key, str) or not key for key in partition_epochs):
+        raise AssemblyConfigError("Invalid approval revocation epoch configuration", field_name="revocation_epoch")
 
     return EntryScope(
         entry_id=entry_id,
@@ -299,6 +307,7 @@ def compile_entry_scope(spec: EntrySpec) -> EntryScope:
         policy_revision=spec.policy_revision,
         revocation_epoch=spec.revocation_epoch,
         local_instance_scope_id=local_scope_id,
+        partition_revocation_epochs=MappingProxyType(partition_epochs),
     )
 
 
@@ -358,7 +367,7 @@ _MODEL_SAFE_MESSAGES: dict[str, str] = {
     "APPROVAL_PENDING": "Approval required",
     "APPROVAL_TIMEOUT": "Approval timed out",
     "SCHEMA_VALIDATION_ERROR": "Validation failed",
-    "INVALID_INPUT": "Invalid input",
+    "GENERAL_INVALID_INPUT": "Invalid input",
     "MODULE_NOT_FOUND": "Capability not found",
     "MODULE_DISABLED": "Capability is disabled",
     "MODULE_TIMEOUT": "Execution timed out",
@@ -407,24 +416,95 @@ def project_safe_outcome_for_model(outcome: Any) -> dict[str, Any]:
     return projected
 
 
-def _target_allowed_by_scope(registry: Any, scope: EntryScope, module_id: str) -> bool:
+def _public_target_allowed(
+    scope: EntryScope,
+    module_id: str,
+    annotations: Any,
+    module_version: str | None,
+) -> bool:
+    """Check whether an already-resolved target is allowed by *scope*.
+
+    Consumes the version-resolved, OR-merged annotations computed by the
+    governed PEP / discovery path rather than re-deriving governance flags.
+    """
     if scope.allowed_targets is not None and module_id not in scope.allowed_targets:
         return False
-    if scope.mode == "public":
-        desc = registry.get_definition(module_id)
-        if desc is None:
+    if scope.mode != "public":
+        return True
+    ann = annotations
+    if ann is None:
+        return False
+    if not getattr(ann, "readonly", False) or getattr(ann, "destructive", False):
+        return False
+    if getattr(ann, "requires_approval", False):
+        return False
+    open_world = getattr(ann, "open_world", True)
+    if open_world:
+        version = module_version
+        if not version:
             return False
-        ann = getattr(desc, "annotations", None)
-        if ann is None or not getattr(ann, "readonly", False) or getattr(ann, "destructive", False):
+        if (module_id, version) not in scope.open_world_grants:
             return False
-        if getattr(ann, "requires_approval", False):
-            return False
-        open_world = getattr(ann, "open_world", True)
-        if open_world:
-            key = (module_id, getattr(desc, "version", "1.0.0"))
-            if key not in scope.open_world_grants:
-                return False
     return True
+
+
+def _resolve_effective_annotations(
+    registry: Any, module_id: str, version_hint: str | None = None
+) -> tuple[Any, str] | None:
+    from apcore.module import ModuleAnnotations
+    from apcore.schema.annotations import governance_union
+
+    try:
+        module, desc, handle = registry.resolve_slot_snapshot(module_id, version_hint=version_hint)
+    except Exception:
+        return None
+    declared = getattr(desc, "annotations", None) if desc is not None else None
+    merged = governance_union(getattr(module, "annotations", None), declared)
+    if not isinstance(merged, ModuleAnnotations):
+        merged = ModuleAnnotations()
+    version = (
+        getattr(desc, "version", None)
+        if desc is not None and getattr(desc, "version", None)
+        else getattr(handle, "version_slot", None) or "1.0.0"
+    )
+    return merged, str(version)
+
+
+def _merge_live_annotations(
+    registry: Any,
+    module_id: str,
+    annotations: Any,
+    version: str | None,
+) -> tuple[Any, str | None]:
+    resolved = _resolve_effective_annotations(registry, module_id, version)
+    if resolved is None:
+        return annotations, version
+    live_ann, resolved_version = resolved
+    from apcore.module import ModuleAnnotations
+    from apcore.schema.annotations import governance_union
+
+    merged = governance_union(live_ann, annotations) if annotations is not None else live_ann
+    if not isinstance(merged, ModuleAnnotations):
+        merged = ModuleAnnotations()
+    return merged, (version or resolved_version)
+
+
+def _target_allowed_by_scope(
+    registry: Any,
+    scope: EntryScope,
+    module_id: str,
+    *,
+    version_hint: str | None = None,
+) -> bool:
+    if scope.allowed_targets is not None and module_id not in scope.allowed_targets:
+        return False
+    if scope.mode != "public":
+        return True
+    resolved = _resolve_effective_annotations(registry, module_id, version_hint)
+    if resolved is None:
+        return False
+    ann, version = resolved
+    return _public_target_allowed(scope, module_id, ann, version)
 
 
 class PublicEntryAuthorizer:
@@ -442,7 +522,10 @@ class PublicEntryAuthorizer:
     async def authorize(self, request: Any) -> Any:
         from apcore.authorizer import AccessDecision
 
-        if _target_allowed_by_scope(self._registry, self._scope, request.module_id):
+        annotations, version = _merge_live_annotations(
+            self._registry, request.module_id, request.annotations, request.module_version
+        )
+        if _public_target_allowed(self._scope, request.module_id, annotations, version):
             return AccessDecision(verdict="allow", rule_id=f"public:{self._scope.entry_id}")
         return AccessDecision(
             verdict="deny",
@@ -453,7 +536,10 @@ class PublicEntryAuthorizer:
     def check_visibility(self, module_id: str, descriptor: Any, context: Any) -> Any:
         from apcore.authorizer import VisibilityDecision
 
-        if _target_allowed_by_scope(self._registry, self._scope, module_id):
+        annotations = getattr(descriptor, "annotations", None) if descriptor is not None else None
+        version = getattr(descriptor, "version", None) if descriptor is not None else None
+        annotations, version = _merge_live_annotations(self._registry, module_id, annotations, version)
+        if _public_target_allowed(self._scope, module_id, annotations, version):
             return VisibilityDecision(visible=True, access_hint="allowed")
         return VisibilityDecision(
             visible=False,
@@ -474,7 +560,13 @@ class ScopedAuthorizer:
         import inspect
         from apcore.authorizer import AccessDecision
 
-        if not _target_allowed_by_scope(self._registry, self._scope, request.module_id):
+        if self._scope.mode == "public":
+            annotations, version = _merge_live_annotations(
+                self._registry, request.module_id, request.annotations, request.module_version
+            )
+        else:
+            annotations, version = request.annotations, request.module_version
+        if not _public_target_allowed(self._scope, request.module_id, annotations, version):
             return AccessDecision(
                 verdict="deny",
                 reason=f"Target '{request.module_id}' is outside entry scope '{self._scope.entry_id}'",
@@ -490,7 +582,11 @@ class ScopedAuthorizer:
     def check_visibility(self, module_id: str, descriptor: Any, context: Any) -> Any:
         from apcore.authorizer import VisibilityDecision
 
-        if not _target_allowed_by_scope(self._registry, self._scope, module_id):
+        annotations = getattr(descriptor, "annotations", None) if descriptor is not None else None
+        version = getattr(descriptor, "version", None) if descriptor is not None else None
+        if self._scope.mode == "public":
+            annotations, version = _merge_live_annotations(self._registry, module_id, annotations, version)
+        if not _public_target_allowed(self._scope, module_id, annotations, version):
             return VisibilityDecision(
                 visible=False,
                 access_hint="denied",
@@ -592,7 +688,13 @@ def compile_bound_entry(
         sink_discards=actual_sink_discards,
         has_provider=(
             spec.has_provider
-            or (spec.mode == "authorized" and authorizer is not None and not spec.has_acl and spec.acl_root_state == "none" and not spec.discover)
+            or (
+                spec.mode in ("authorized", "local")
+                and authorizer is not None
+                and not spec.has_acl
+                and spec.acl_root_state == "none"
+                and not spec.discover
+            )
         ),
         provider_default_allow=spec.provider_default_allow or is_permissive_auth,
         has_host_verifier=(spec.has_host_verifier and effective_verifier is not None) or (host_verifier is not None),
@@ -684,20 +786,90 @@ class BoundEntry:
                 retryable=False,
             )
 
-    def _target_allowed_by_scope(self, module_id: str) -> bool:
-        return _target_allowed_by_scope(self._registry, self._scope, module_id)
+    def _target_allowed_by_scope(self, module_id: str, *, version_hint: str | None = None) -> bool:
+        return _target_allowed_by_scope(self._registry, self._scope, module_id, version_hint=version_hint)
 
     def _executor_enforces_scope(self) -> bool:
         gov_cfg = getattr(self._executor, "_governed_config", None)
         return gov_cfg is not None and getattr(gov_cfg, "entry_scope", None) is self._scope
+
+    def _entry_clock(self, context: Any = None) -> Any:
+        from apcore.clock import SystemClock
+
+        context_clock = getattr(context, "clock", None) if context is not None else None
+        if context_clock is not None:
+            return context_clock
+        gov_cfg = getattr(self._executor, "_governed_config", None)
+        cfg_clock = getattr(gov_cfg, "clock", None) if gov_cfg is not None else None
+        return cfg_clock if cfg_clock is not None else SystemClock()
+
+    async def _emit_scope_denial_audit(
+        self,
+        *,
+        module_id: str,
+        context: Any,
+        attempt_id: str,
+        trace_id: str,
+        audit_id: str,
+    ) -> Any:
+        failure_status: Any = (
+            "dropped_fail_open" if self._scope.audit_mode == "best_effort" else "pre_dispatch_outcome_failed"
+        )
+        gov_cfg = getattr(self._executor, "_governed_config", None)
+        if gov_cfg is None or getattr(gov_cfg, "audit_disabled", False):
+            return failure_status
+        sink = getattr(gov_cfg, "audit_sink", None)
+        if sink is None:
+            return failure_status
+        from apcore.audit import AuditRecord, is_discarding_audit_sink
+
+        if is_discarding_audit_sink(sink):
+            return failure_status
+        clock = self._entry_clock(context)
+        try:
+            rec = AuditRecord(
+                audit_id=audit_id,
+                attempt_id=attempt_id,
+                phase="outcome",
+                trace_id=trace_id,
+                module_id=module_id,
+                module_version=None,
+                version_slot=None,
+                registration_generation=None,
+                caller_id=getattr(context, "caller_id", None),
+                identity=None,
+                idempotency_key=getattr(context, "idempotency_key", None),
+                canonical_args_digest=None,
+                redacted_inputs=None,
+                redacted_output=None,
+                auth_verdict="deny",
+                auth_rule_id=f"scope:{self._scope.entry_id}",
+                approval_status="not_required",
+                approval_correlation_id=None,
+                execution_state="not_executed",
+                outcome="denied",
+                error_code="ACL_DENIED",
+                duration_ms=0,
+                monotonic_ms=clock.monotonic_ms(),
+                wall_utc_ms=clock.wall_utc_ms(),
+                auth_phase="pre_execute",
+                commit_state="not_applicable",
+            )
+            ack = await sink.record(rec)
+        except Exception:
+            return failure_status
+        return "recorded" if getattr(ack, "acknowledged", False) is True else failure_status
 
     def discover(self, context: Any = None, **options: Any) -> Any:
         self._ensure_open()
         page = self._executor.list_callable(context=context, **options)
         if self._scope.allowed_targets is None and self._scope.mode != "public":
             return page
-        filtered = [item for item in page.items if self._target_allowed_by_scope(item.module_id)]
-        return type(page)(items=filtered, next_cursor=page.next_cursor, total_count=len(filtered))
+        filtered = tuple(
+            item for item in page.items
+            if self._target_allowed_by_scope(item.module_id, version_hint=item.version)
+        )
+        return type(page)(items=filtered, next_cursor=page.next_cursor)
 
     async def preflight(
         self,
@@ -708,7 +880,7 @@ class BoundEntry:
         version_hint: str | None = None,
     ) -> Any:
         self._ensure_open()
-        if not self._target_allowed_by_scope(module_id):
+        if not self._target_allowed_by_scope(module_id, version_hint=version_hint):
             from apcore.module import PreflightCheckResult, PreflightResult
 
             return PreflightResult(
@@ -734,7 +906,9 @@ class BoundEntry:
         from apcore.outcome import resolve_invocation_outcome
 
         self._ensure_open()
-        if self._executor_enforces_scope() or self._target_allowed_by_scope(module_id):
+        if self._executor_enforces_scope() or self._target_allowed_by_scope(
+            module_id, version_hint=version_hint
+        ):
             return await self._executor.invoke(module_id, inputs, context=context, version_hint=version_hint)
 
         # Fallback for manually constructed BoundEntry whose Executor was not wrapped:
@@ -760,47 +934,14 @@ class BoundEntry:
                 error_message=error_message,
             )
 
-        gov_cfg = getattr(self._executor, "_governed_config", None)
-        sink = getattr(gov_cfg, "audit_sink", None) if gov_cfg is not None else None
         audit_id = f"aud-{uuid.uuid4().hex}"
-        audit_status: Any = "pre_dispatch_outcome_failed"
-        if sink is not None:
-            from apcore.audit import AuditRecord, is_discarding_audit_sink
-
-            if not is_discarding_audit_sink(sink):
-                try:
-                    rec = AuditRecord(
-                        audit_id=audit_id,
-                        attempt_id=attempt_id,
-                        phase="outcome",
-                        trace_id=trace_id,
-                        module_id=module_id,
-                        module_version=None,
-                        version_slot=None,
-                        registration_generation=None,
-                        caller_id=getattr(context, "caller_id", None),
-                        identity=None,
-                        idempotency_key=idempotency_key,
-                        canonical_args_digest=None,
-                        redacted_inputs=None,
-                        redacted_output=None,
-                        auth_verdict="deny",
-                        auth_rule_id=f"scope:{self._scope.entry_id}",
-                        approval_status="not_required",
-                        approval_correlation_id=None,
-                        execution_state="not_executed",
-                        outcome="denied",
-                        error_code="ACL_DENIED",
-                        duration_ms=0,
-                        monotonic_ms=0,
-                        auth_phase="pre_execute",
-                        commit_state="not_applicable",
-                    )
-                    ack = await sink.record(rec)
-                    if getattr(ack, "acknowledged", False) is True:
-                        audit_status = "recorded"
-                except Exception:
-                    audit_status = "pre_dispatch_outcome_failed"
+        audit_status = await self._emit_scope_denial_audit(
+            module_id=module_id,
+            context=context,
+            attempt_id=attempt_id,
+            trace_id=trace_id,
+            audit_id=audit_id,
+        )
         return resolve_invocation_outcome(
             invocation_id=invocation_id,
             attempt_id=attempt_id,
@@ -824,11 +965,35 @@ class BoundEntry:
         version_hint: str | None = None,
     ) -> dict[str, Any]:
         self._ensure_open()
-        if self._executor_enforces_scope() or self._target_allowed_by_scope(module_id):
+        if self._executor_enforces_scope() or self._target_allowed_by_scope(
+            module_id, version_hint=version_hint
+        ):
             return await self._executor.call_async(module_id, inputs, context=context, version_hint=version_hint)
+        if self._scope.audit_mode != "disabled":
+            await self._emit_scope_denial_audit(
+                module_id=module_id,
+                context=context,
+                attempt_id=f"att-{uuid.uuid4().hex}",
+                trace_id=getattr(context, "trace_id", None) or uuid.uuid4().hex,
+                audit_id=f"aud-{uuid.uuid4().hex}",
+            )
         from apcore.errors import ACLDeniedError
 
         raise ACLDeniedError(caller_id=getattr(context, "caller_id", None), target_id=module_id)
+
+    async def _denied_stream(self, module_id: str, context: Any) -> Any:
+        if self._scope.audit_mode != "disabled":
+            await self._emit_scope_denial_audit(
+                module_id=module_id,
+                context=context,
+                attempt_id=f"att-{uuid.uuid4().hex}",
+                trace_id=getattr(context, "trace_id", None) or uuid.uuid4().hex,
+                audit_id=f"aud-{uuid.uuid4().hex}",
+            )
+        from apcore.errors import ACLDeniedError
+
+        raise ACLDeniedError(caller_id=getattr(context, "caller_id", None), target_id=module_id)
+        yield {}  # pragma: no cover
 
     def stream(
         self,
@@ -839,7 +1004,11 @@ class BoundEntry:
         version_hint: str | None = None,
     ) -> Any:
         self._ensure_open()
-        return self._executor.stream(module_id, inputs, context=context, version_hint=version_hint)
+        if self._executor_enforces_scope() or self._target_allowed_by_scope(
+            module_id, version_hint=version_hint
+        ):
+            return self._executor.stream(module_id, inputs, context=context, version_hint=version_hint)
+        return self._denied_stream(module_id, context)
 
     def stream_with_completion(
         self,
@@ -850,7 +1019,27 @@ class BoundEntry:
         version_hint: str | None = None,
     ) -> Any:
         self._ensure_open()
-        return self._executor.stream_with_completion(module_id, inputs, context=context, version_hint=version_hint)
+        if self._executor_enforces_scope() or self._target_allowed_by_scope(
+            module_id, version_hint=version_hint
+        ):
+            return self._executor.stream_with_completion(
+                module_id, inputs, context=context, version_hint=version_hint
+            )
+        from apcore.streaming import StreamExecution
+
+        denied = self._denied_stream(module_id, context)
+
+        async def source(observation: Any, _scope: Any) -> Any:
+            if False:  # pragma: no cover - make this a valid async generator
+                yield {}
+            await denied.__anext__()
+
+        return StreamExecution(
+            source,
+            ["output_validation", "middleware_after"],
+            captures_completion=True,
+            await_cleanup_on_close=True,
+        )
 
     async def close(self) -> None:
         self._closed = True

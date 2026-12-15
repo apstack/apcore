@@ -106,7 +106,8 @@ async fn ap09_perception_observers_implement_outcome_observer_and_receive_step11
     let alerts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let alerts_clone = Arc::clone(&alerts);
 
-    let err_obs: Arc<dyn OutcomeObserver> = Arc::new(ErrorHistoryObserver::new(Arc::clone(&history)));
+    let err_obs: Arc<dyn OutcomeObserver> =
+        Arc::new(ErrorHistoryObserver::new(Arc::clone(&history)));
     let usage_obs: Arc<dyn OutcomeObserver> = Arc::new(UsageObserver::new(Arc::clone(&usage)));
     let alert_obs: Arc<dyn OutcomeObserver> = Arc::new(ThresholdAlertObserver::new(
         AlertThreshold {
@@ -176,6 +177,9 @@ async fn ap09_outcome_observer_panic_is_isolated() {
         )
         .unwrap();
     client.add_outcome_observer(Arc::new(PanickingObserver));
-    let out = client.call("demo.safe", json!({}), None, None).await.unwrap();
+    let out = client
+        .call("demo.safe", json!({}), None, None)
+        .await
+        .unwrap();
     assert_eq!(out, json!({"v": 1}));
 }

@@ -106,6 +106,7 @@ function governedExecutor(
     authorizer: new AllowAllAuthorizer(),
     auditSink: new InMemoryAuditSink(),
     approvalHandler,
+    auditFailurePolicy: 'fail_open',
     ...options,
   });
 }
@@ -491,6 +492,7 @@ describe('_approval_token versus additionalProperties: false', () => {
       authorizer: new LocalTestAuthorizer(),
       auditSink: new LocalTestAuditSink(),
       approvalHandler: handler,
+      auditFailurePolicy: 'fail_open',
       normalizers: [(_moduleId, inputs) => ({ ...inputs, message: { text: 'normalized' } })],
     });
 

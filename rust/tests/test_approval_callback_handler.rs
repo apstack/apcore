@@ -47,7 +47,10 @@ struct AsyncFailHandler;
 
 #[async_trait]
 impl ApprovalHandler for AsyncFailHandler {
-    async fn request_approval(&self, _req: &ApprovalRequest) -> Result<ApprovalResult, ModuleError> {
+    async fn request_approval(
+        &self,
+        _req: &ApprovalRequest,
+    ) -> Result<ApprovalResult, ModuleError> {
         tokio::task::yield_now().await;
         Err(ModuleError::new(
             ErrorCode::GeneralInternalError,

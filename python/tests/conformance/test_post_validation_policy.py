@@ -84,6 +84,7 @@ async def test_post_validation_policy(case: dict[str, Any]) -> None:
         registry,
         authorizer=CallbackAuthorizer(authorize),
         audit_sink=InMemoryAuditSink(),
+        audit_failure_policy="fail_open",
         approval_handler=handler,
         normalizers=[rewrite] if "rewrite_amount" in case else (),
     )

@@ -98,8 +98,8 @@ class ApprovalScope:
             raise ValueError("ApprovalScope.partition_id must be non-empty")
         if not self.approval_requirement_digest:
             raise ValueError("ApprovalScope.approval_requirement_digest must be non-empty")
-        if type(self.revocation_epoch) is not int or self.revocation_epoch < 0:
-            raise ValueError("ApprovalScope.revocation_epoch must be a non-negative integer")
+        if type(self.revocation_epoch) is not int or not 0 <= self.revocation_epoch <= (1 << 53) - 1:
+            raise ValueError("ApprovalScope.revocation_epoch must be a non-negative safe integer")
 
 
 @dataclass(frozen=True)
@@ -176,11 +176,62 @@ class ScopedApprovalStore:
         self._by_op_key: dict[str, _ScopedGrantRecord] = {}
         self._revocation_epochs: dict[str, int] = {}
         self._authoritative_now_ms = authoritative_now_ms
+        self._last_issued_credential: str | None = None
+
+    @property
+    def last_issued_credential(self) -> str | None:
+        """Return the most recently issued pending resume credential (out-of-band channel)."""
+        with self._lock:
+            return self._last_issued_credential
 
     def _store_now_ms(self, fallback_ms: int) -> int:
         if callable(self._authoritative_now_ms):
             return int(self._authoritative_now_ms())
         return fallback_ms
+
+    async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
+        """Three-method ApprovalHandler entry point: create a non-redeemable pending grant."""
+        scoped = _scoped_binding_from_core(request.binding)
+        cred, corr = self.create_pending_grant(
+            binding=scoped,
+            attempt_id=request.attempt_id or "",
+            required_audit=request.audit_required,
+        )
+        with self._lock:
+            self._last_issued_credential = cred
+        return ApprovalResult(status="pending", approval_id=None, audit_id=corr)
+
+    async def verify_approval(
+        self,
+        credential: str,
+        binding: ApprovalBinding | ScopedApprovalBinding,
+        now_ms: int,
+    ) -> ApprovalVerification:
+        """Step 7 read-only verification adapted from ApprovalBinding.scope."""
+        scoped = _scoped_binding_from_core(binding)
+        if scoped is None:
+            return ApprovalVerification(
+                valid=False,
+                status="mismatch",
+                reason="Legacy approval binding without ApprovalScope is rejected",
+            )
+        return await self.verify_scoped(credential, scoped, now_ms)
+
+    async def consume_approval(
+        self,
+        credential: str,
+        binding: ApprovalBinding | ScopedApprovalBinding,
+        now_ms: int,
+    ) -> ApprovalConsumeResult:
+        """Step 8 atomic single-use consumption adapted from ApprovalBinding.scope."""
+        scoped = _scoped_binding_from_core(binding)
+        if scoped is None:
+            return ApprovalConsumeResult(
+                consumed=False,
+                status="mismatch",
+                reason="Legacy approval binding without ApprovalScope is rejected",
+            )
+        return await self.consume_scoped(credential, scoped, now_ms)
 
     def current_revocation_epoch(self, revocation_scope: str) -> int:
         with self._lock:
@@ -189,6 +240,8 @@ class ScopedApprovalStore:
     def bump_revocation_epoch(self, revocation_scope: str) -> int:
         with self._lock:
             nxt = self._revocation_epochs.get(revocation_scope, 0) + 1
+            if nxt > (1 << 53) - 1:
+                raise OverflowError("Approval revocation epoch exhausted")
             self._revocation_epochs[revocation_scope] = nxt
             return nxt
 
@@ -237,7 +290,7 @@ class ScopedApprovalStore:
         """Record a human/approver decision without touching audit_gate or consumption."""
         with self._lock:
             rec = self._by_correlation.get(correlation_id)
-            if rec is None or rec.consumption == "consumed" or rec.decision == "expired":
+            if rec is None or rec.consumption == "consumed" or rec.decision in {"expired", "rejected"}:
                 return False
             rec.decision = decision
             return True
@@ -254,7 +307,9 @@ class ScopedApprovalStore:
             rec = self._by_correlation.get(correlation_id)
             if rec is None:
                 return AuditGateConfirmResult(False, "failed", "Unknown approval correlation_id")
-            if rec.attempt_id != attempt_id:
+            if rec.attempt_id == "":
+                rec.attempt_id = attempt_id
+            elif rec.attempt_id != attempt_id:
                 return AuditGateConfirmResult(False, rec.audit_gate, "Mismatched attempt_id")
             if not audit_id:
                 return AuditGateConfirmResult(False, rec.audit_gate, "Missing audit_id")
@@ -299,15 +354,16 @@ class ScopedApprovalStore:
             return False, "mismatch", "Legacy approval binding without ApprovalScope is rejected"
         if not scoped_bindings_equal(rec.binding, binding):
             return False, "mismatch", "Approval binding or scope mismatch"
-        if revocation_scope is not None:
-            cur_epoch = self._revocation_epochs.get(revocation_scope, 0)
-            if rec.binding.scope.revocation_epoch != cur_epoch:
-                return False, "mismatch", "Approval grant revoked by revocation_epoch increment"
+        scope = rec.binding.scope
+        if scope.revocation_epoch != self._revocation_epochs.get(scope.partition_id, 0) or (
+            revocation_scope is not None
+            and scope.revocation_epoch != self._revocation_epochs.get(revocation_scope, 0)
+        ):
+            return False, "mismatch", "Approval grant revoked or epoch unavailable"
         if rec.consumption == "consumed":
             return False, "consumed", "Approval grant already consumed"
         store_now = self._store_now_ms(now_ms)
         if rec.expires_at_ms is not None and store_now >= rec.expires_at_ms:
-            rec.decision = "expired"
             return False, "expired", "Approval grant expired"
         if rec.decision == "expired":
             return False, "expired", "Approval grant expired"
@@ -376,3 +432,17 @@ class ScopedApprovalStore:
                 status="consumed",
                 approval_correlation_id=rec.correlation_id,
             )
+
+
+
+def _scoped_binding_from_core(
+    binding: ApprovalBinding | ScopedApprovalBinding | None,
+) -> ScopedApprovalBinding | None:
+    if binding is None:
+        return None
+    if isinstance(binding, ScopedApprovalBinding):
+        return binding
+    scope = getattr(binding, "scope", None)
+    if not isinstance(scope, ApprovalScope):
+        return None
+    return ScopedApprovalBinding(core=binding, scope=scope)

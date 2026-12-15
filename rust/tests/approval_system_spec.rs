@@ -63,7 +63,10 @@ struct StatusHandler(&'static str);
 
 #[async_trait]
 impl ApprovalHandler for StatusHandler {
-    async fn request_approval(&self, _req: &ApprovalRequest) -> Result<ApprovalResult, ModuleError> {
+    async fn request_approval(
+        &self,
+        _req: &ApprovalRequest,
+    ) -> Result<ApprovalResult, ModuleError> {
         let mut result = result_with_status(self.0);
         if self.0 == "pending" {
             result.approval_id = Some("tok-1".to_string());

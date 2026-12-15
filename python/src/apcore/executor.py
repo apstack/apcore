@@ -35,6 +35,7 @@ from apcore.errors import (
     ContextBindingError,
     ErrorCodes,
     InvalidInputError,
+    ModuleError,
     ModuleTimeoutError,
 )
 from apcore.executor_settings import _MAX_MERGE_DEPTH, ExecutorSettings
@@ -157,10 +158,15 @@ class Executor:
 
         self._sync_bridge = _SyncBridge()
         self._approval_assembly_lock = threading.Lock()
+        self._extension_assembly_lock = threading.Lock()
+        self._extensions_sealed = False
+        self._extensions_reconfigured = False
+        self._assembly_outcome_observers = tuple(outcome_observers or ())
         self._active_attempts: set[asyncio.Task[Any]] = set()
+        effective_audit_sink = None if audit_disabled else audit_sink
         self._governed_config = GovernedConfig(
             authorizer=authorizer,
-            audit_sink=audit_sink,
+            audit_sink=effective_audit_sink,
             audit_failure_policy=audit_failure_policy,
             approval_handler=approval_handler,
             policy=policy,
@@ -171,7 +177,7 @@ class Executor:
             admission_guards=tuple(admission_guards or ()),
             resource_factories=tuple(resource_factories or ()),
             unit_of_work_factory=unit_of_work_factory,
-            outcome_observers=tuple(outcome_observers or ()),
+            outcome_observers=self._assembly_outcome_observers,
             approval_audit_coordinator=approval_audit_coordinator,
             entry_scope=entry_scope,
         )
@@ -183,9 +189,16 @@ class Executor:
 
     async def wait_for_active_attempts(self) -> None:
         """Wait until all currently active runtime-owned attempts and deferred cleanups finish."""
-        while self._active_attempts or self._governed_config._execution_cleanup_tasks:
-            snapshot = list(self._active_attempts) + list(self._governed_config._execution_cleanup_tasks)
+        cleanup_tasks = self._governed_config._execution_cleanup_tasks
+        while True:
+            self._active_attempts = {task for task in self._active_attempts if not task.done()}
+            for task in [task for task in cleanup_tasks if task.done()]:
+                cleanup_tasks.discard(task)
+            snapshot = list(self._active_attempts) + list(cleanup_tasks)
+            if not snapshot:
+                break
             await asyncio.gather(*snapshot, return_exceptions=True)
+            await asyncio.sleep(0)
 
     @property
     def is_governed(self) -> bool:
@@ -267,18 +280,72 @@ class Executor:
         """Attach a read-only Step 11 OutcomeObserver (isolated; cannot mutate outputs)."""
         if not callable(getattr(observer, "observe", None)):
             raise InvalidInputError("OutcomeObserver must implement observe(redacted_outcome)")
-        self._governed_config.outcome_observers = (*self._governed_config.outcome_observers, observer)
+        with self._extension_assembly_lock:
+            self._governed_config.outcome_observers = (*self._governed_config.outcome_observers, observer)
         return self
 
     def remove_outcome_observer(self, observer: Any) -> bool:
         """Remove an OutcomeObserver by identity."""
-        current = list(self._governed_config.outcome_observers)
-        for idx, existing in enumerate(current):
-            if existing is observer:
-                del current[idx]
-                self._governed_config.outcome_observers = tuple(current)
-                return True
+        with self._extension_assembly_lock:
+            current = list(self._governed_config.outcome_observers)
+            for idx, existing in enumerate(current):
+                if existing is observer:
+                    del current[idx]
+                    self._governed_config.outcome_observers = tuple(current)
+                    return True
         return False
+
+    def configure_execution_extensions(
+        self,
+        *,
+        normalizers: tuple[Callable[..., dict[str, Any]], ...],
+        admission_guards: tuple[Any, ...],
+        resource_factories: tuple[Any, ...],
+        unit_of_work_factory: Any,
+        outcome_observers: tuple[Any, ...],
+    ) -> None:
+        """Publish a host's typed extension assembly before the first attempt."""
+        with self._extension_assembly_lock:
+            if self._extensions_sealed:
+                raise ModuleError(
+                    code="CONFIG_INVALID",
+                    message="Cannot change execution extensions after execution or binding has started",
+                    retryable=False,
+                )
+            cfg = self._governed_config
+            attached = tuple(
+                observer for observer in cfg.outcome_observers
+                if not any(observer is initial for initial in self._assembly_outcome_observers)
+            )
+            cfg.normalizers = normalizers
+            cfg.admission_guards = admission_guards
+            cfg.resource_factories = resource_factories
+            cfg.unit_of_work_factory = unit_of_work_factory
+            cfg.outcome_observers = outcome_observers + attached
+            self._assembly_outcome_observers = outcome_observers
+            self._extensions_reconfigured = True
+
+    def seal_execution_extensions(self) -> None:
+        """Validate and freeze the typed extension assembly before publishing an entry."""
+        with self._extension_assembly_lock:
+            if self._extensions_sealed:
+                return
+            if self._extensions_reconfigured:
+                cfg = self._governed_config
+                installed = set()
+                factories = cfg.resource_factories
+                if cfg.unit_of_work_factory is not None:
+                    factories = (*factories, cfg.unit_of_work_factory)
+                for factory in factories:
+                    for dependency in getattr(factory, "depends_on", ()):
+                        if dependency not in installed:
+                            raise ModuleError(
+                                code="CONFIG_INVALID",
+                                message=f"Missing or unordered execution extension dependency {dependency!r}",
+                                retryable=False,
+                            )
+                    installed.add(factory.inject_key)
+            self._extensions_sealed = True
 
     def close(self) -> None:
         """Release synchronous call resources.
@@ -421,6 +488,11 @@ class Executor:
 
         if any(not c.passed for c in checks):
             return PreflightResult(valid=False, checks=checks)
+        try:
+            self.seal_execution_extensions()
+        except ModuleError as exc:
+            checks.append(PreflightCheckResult(check="extension_assembly", passed=False, error=exc.to_dict()))
+            return PreflightResult(valid=False, checks=checks)
         settings = self._governed_settings()
         return await run_governed_preflight(
             registry=self._registry,
@@ -477,6 +549,9 @@ class Executor:
         has_uow = self._governed_config.unit_of_work_factory is not None
         default_pre_commit: Any = "not_started" if has_uow else "not_applicable"
         try:
+            self.seal_execution_extensions()
+            has_uow = self._governed_config.unit_of_work_factory is not None
+            default_pre_commit = "not_started" if has_uow else "not_applicable"
             output = await self.call_async(module_id, inputs, context=cap_ctx, version_hint=version_hint)
             capture = cap_ctx._pending_audit_capture
             facts = capture.settled_facts if capture is not None else None
@@ -510,9 +585,7 @@ class Executor:
                 audit_status=a_status,
                 output=output,
             )
-        except BaseException as exc:
-            if isinstance(exc, asyncio.CancelledError):
-                raise
+        except Exception as exc:
             capture = cap_ctx._pending_audit_capture
             facts = capture.settled_facts if capture is not None else None
             diag = cap_ctx.audit_diagnostic or getattr(cap_ctx, "_audit_diagnostic", None)
@@ -569,10 +642,8 @@ class Executor:
                 corr = (
                     (facts.get("approval_correlation_id") if facts is not None else None)
                     or err_details.get("approval_correlation_id")
-                    or getattr(exc, "approval_id", None)
-                    or f"corr-{_uuid.uuid4().hex[:12]}"
                 )
-                approval_obj = OutcomeApproval(status="pending", approval_correlation_id=str(corr))
+                approval_obj = OutcomeApproval(status="pending", approval_correlation_id=corr)
             from apcore.governed import sanitize_error_message
 
             return resolve_invocation_outcome(
@@ -640,6 +711,7 @@ class Executor:
         if context is None:
             context = Context.create()
         context.bind_executor(self)
+        self.seal_execution_extensions()
         settings = self._governed_settings()
 
         # W2: Runtime-owned attempt task. Cancelling the waiter only signals the
@@ -759,7 +831,6 @@ class Executor:
         return StreamExecution(
             source,
             ["output_validation", "middleware_after"],
-            timeout_error=lambda: ModuleTimeoutError(module_id, self._settings.global_timeout_ms),
             captures_completion=capture,
             await_cleanup_on_close=True,
         )
@@ -784,6 +855,7 @@ class Executor:
         if context is None:
             context = Context.create()
         context.bind_executor(self)
+        self.seal_execution_extensions()
         settings = self._governed_settings()
         async with aclosing(
             run_governed_stream(

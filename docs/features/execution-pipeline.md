@@ -5,7 +5,7 @@ description: "The configurable execution pipeline: the Step protocol, the 11 bui
 # Execution Pipeline
 
 !!! info "0.35 Architecture Transition"
-    Core `0.35.0` runs **Governed Assembly** only. `Executor` holds a fixed governed pipeline and no longer accepts a config, strategy, or strategy-name argument. Custom strategies remain available as standalone `ExecutionStrategy` values run by `PipelineEngine`; declarative `pipeline:` compilation and step-type registration live in **`apcore-kit/config`**. See [0.35 Core Contracts](../spec/0.35-core-contracts.md).
+    Core `0.35.0` runs **Governed Assembly** only. `Executor` holds a fixed governed pipeline and no longer accepts a config, strategy, or strategy-name argument. The editable `ExecutionStrategy` / `PipelineEngine` / `Step` engine, preset strategies, `StepMiddleware`, and `builtin_steps` are removed; declarative `pipeline:` compilation and step-type registration live in **`apcore-kit/config`**. See [0.35 Core Contracts](../spec/0.35-core-contracts.md).
 
 <!-- preamble-tier-doc -->
 > **Type:** Feature reference. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md#516-pipeline-control-flow-requirements) §5.16 Pipeline Control Flow Requirements, §12.8 `validate()`, §7.4 approval gate, §6.6.3.2 and §6.6.5 governance state. Declarative configuration: [protocol-spec §5.16.1](../spec/protocol-spec.md#5161-declarative-pipeline-configuration-pipeline).
@@ -877,7 +877,7 @@ module-level preflight and preview.
    schema with `required` relaxed: a chunk that does not match is **not delivered**, the stream
    aborts with `SCHEMA_VALIDATION_ERROR`, and the receipt carries the partial merged output.
    This is the per-chunk half of Step 10 required by
-   [0.35 Core Contracts §3](spec/0.35-core-contracts.md) ("Step 10–11 on chunks/completion").
+   [0.35 Core Contracts §3](../spec/0.35-core-contracts.md) ("Step 10–11 on chunks/completion").
 3. **After the stream** — `output_validation` runs on the merged output, followed by the
    `return_result` step. Ordinary post-processing failures are logged and emitted as
    `apcore.stream.post_validation_failed`. Cancellation and deadline expiry reach the consumer.

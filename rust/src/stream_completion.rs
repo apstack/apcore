@@ -314,13 +314,6 @@ impl StreamRecorder {
         )
     }
 
-    pub(crate) fn capture_if_missing(&self, output: &Value) {
-        let mut state = self.0.lock();
-        if !state.boundary_captured && state.result.output.is_none() && output.is_object() {
-            state.result.output = Some(output.clone());
-        }
-    }
-
     pub(crate) fn mark_governed_fallback(&self) {
         self.0.lock().governed_fallback = true;
     }

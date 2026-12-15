@@ -32,8 +32,8 @@
 //!     cargo run --example approval
 
 use apcore::approval::{
-    ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult, ApprovalVerification,
-    ApprovalHandler,
+    ApprovalBinding, ApprovalConsumeResult, ApprovalHandler, ApprovalRequest, ApprovalResult,
+    ApprovalVerification,
 };
 use apcore::errors::{ErrorCode, ModuleError};
 use apcore::module::ModuleAnnotations;

@@ -217,6 +217,7 @@ describe('durable input on the governed pipeline', () => {
       authorizer: authorizerFor((request) => resume.matches(request, now)),
       auditSink: new InMemoryAuditSink(),
       approvalHandler: handler,
+      auditFailurePolicy: 'fail_open',
     });
     await expect(executor.call(moduleId, resume.arguments, Context.create(actor))).rejects.toMatchObject({
       code: 'APPROVAL_PENDING',

@@ -314,6 +314,10 @@ class ApprovalPendingError(ApprovalError):
             **kwargs,
         )
         self.details["approval_id"] = approval_id
+        correlation_id = getattr(result, "audit_id", None)
+        if correlation_id is not None:
+            # Public, non-redeemable correlation identifier (never the bearer credential).
+            self.details["approval_correlation_id"] = correlation_id
 
     @property
     def approval_id(self) -> str | None:
@@ -1076,6 +1080,12 @@ class ErrorCodes:
     INVALID_PARENT_ID = "INVALID_PARENT_ID"
     AUDIT_RESERVATION_FAILED = "AUDIT_RESERVATION_FAILED"
     AUDIT_POST_COMMIT_FAILED = "AUDIT_POST_COMMIT_FAILED"
+    AUDIT_PRE_DISPATCH_FAILED = "AUDIT_PRE_DISPATCH_FAILED"
+    RESOURCE_ACQUISITION_FAILED = "RESOURCE_ACQUISITION_FAILED"
+    TRANSACTION_BEGIN_FAILED = "TRANSACTION_BEGIN_FAILED"
+    TRANSACTION_COMMIT_FAILED = "TRANSACTION_COMMIT_FAILED"
+    TRANSACTION_COMMIT_UNKNOWN = "TRANSACTION_COMMIT_UNKNOWN"
+    TRANSACTION_ROLLBACK_FAILED = "TRANSACTION_ROLLBACK_FAILED"
 
     # Note: this class is intentionally NOT instantiated. All callers access the
     # constants as class attributes (`ErrorCodes.MODULE_NOT_FOUND`). A previous

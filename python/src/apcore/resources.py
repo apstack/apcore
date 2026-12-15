@@ -186,6 +186,8 @@ class UnitOfWork(Protocol[T]):
 
     `value` MUST be a scoped business view (e.g., repository/session) that never
     exposes commit(), rollback(), or close() to business modules.
+    Views that support concurrent borrows expose their ScopedBorrowGuard as
+    `borrow_guard` on the transaction handle for runtime-managed finalization.
     """
 
     @property
@@ -246,9 +248,13 @@ class ScopedBorrowGuard:
     def active_borrows(self) -> int:
         return self._active
 
+    def seal(self) -> None:
+        """Prevent new borrows while existing users drain."""
+        self._sealed = True
+
     async def seal_and_wait(self) -> None:
         """Prevent new borrows and wait until all active in-flight borrows finish."""
-        self._sealed = True
+        self.seal()
         await self._zero_event.wait()
 
 

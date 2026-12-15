@@ -175,6 +175,7 @@ async def test_governed_resume_rechecks_current_authority_and_approval(monkeypat
         registry,
         authorizer=CallbackAuthorizer(authorize),
         audit_sink=InMemoryAuditSink(),
+        audit_failure_policy="fail_open",
         approval_handler=handler,
     ) as executor:
         revoked = replace(_OWNER, roles=())

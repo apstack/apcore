@@ -529,8 +529,8 @@ def _begin_drain_hooks(
 class Registry:
     """Central module registry for discovering, registering, and querying modules."""
 
-    def __init__(self) -> None:
-        """Initialize an in-memory registry."""
+    def __init__(self, *, registry_namespace: str | None = None) -> None:
+        """Initialize an in-memory registry with an optional host-owned namespace."""
         # Internal state
         self._modules: dict[str, Any] = {}
         self._module_meta: dict[str, dict[str, Any]] = {}
@@ -588,7 +588,9 @@ class Registry:
         self._in_flight: set[str] = set()
 
         # 0.35 slot-qualified generation, enabled/disabled, and reload ownership state.
-        self._registry_namespace: str = f"reg-{_uuid.uuid4().hex[:12]}"
+        self._registry_namespace = (
+            registry_namespace if registry_namespace is not None else f"reg-{_uuid.uuid4().hex[:12]}"
+        )
         self._slot_generations: dict[tuple[str, str], int] = {}
         self._slot_disabled: set[tuple[str, str]] = set()
         self._slot_closed_admissions: set[tuple[str, str]] = set()

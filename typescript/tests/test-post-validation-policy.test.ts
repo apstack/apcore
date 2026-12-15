@@ -104,6 +104,7 @@ describe('post_validation_policy.json', () => {
       registry,
       auditSink: new InMemoryAuditSink(),
       approvalHandler: approval,
+      auditFailurePolicy: 'fail_open',
       authorizer: postAuthorizer((request) => {
         evaluated.push(request);
         if (testCase.verdict === 'throw') throw new Error('backend-canary');
@@ -364,6 +365,7 @@ describe('post-validation policy executor integration', () => {
           registry,
           auditSink: new InMemoryAuditSink(),
           approvalHandler: approval,
+          auditFailurePolicy: 'fail_open',
           authorizer: postAuthorizer(async (request) => {
             expect(request.inputs).toEqual({ message: 'hello' });
             await Promise.resolve();

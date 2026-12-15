@@ -535,6 +535,11 @@ impl ApprovalHandler for SpyApprovalHandler {
         if self.mode == "expire_before_consume" {
             self.clock.advance(100);
         }
+        if matches!(self.mode.as_str(), "revoke_after_verify" | "revoke_other_partition") {
+            assert!(res.valid);
+            let partition = if self.mode == "revoke_after_verify" { "default" } else { "other" };
+            self.inner.bump_revocation_epoch(partition)?;
+        }
         Ok(res)
     }
 
@@ -626,6 +631,13 @@ async fn test_final_snapshot_approval_binding_fixture() {
             "policy_requires": strict_pol && (live_req || reg_req),
         });
         let req_digest = canonical_args_digest(&req_val).unwrap();
+        let inner = Arc::new(InMemoryApprovalHandler::new("approved"));
+        let mode = case["handler_mode"].as_str().unwrap().to_string();
+        let revocation_epoch = if mode == "rebind_partition_epoch" {
+            inner.bump_revocation_epoch("default").unwrap()
+        } else {
+            0
+        };
         let binding = ApprovalBinding {
             registry_namespace: reg.registry_namespace().to_string(),
             resolved_module_id: module_id.to_string(),
@@ -641,17 +653,16 @@ async fn test_final_snapshot_approval_binding_fixture() {
                 partition_id: "default".to_string(),
                 authority_scope: apcore::approval_scope::AuthorityScope::default(),
                 approval_requirement_digest: req_digest,
-                revocation_epoch: 0,
+                revocation_epoch,
             }),
         };
 
-        let inner = Arc::new(InMemoryApprovalHandler::new("approved"));
         let supply_cred = case.get("supply_credential").and_then(Value::as_str);
-        let mode = case["handler_mode"].as_str().unwrap().to_string();
         if let Some(cred) = supply_cred {
             if matches!(
                 mode.as_str(),
                 "valid_single_use" | "expire_before_consume" | "consume_timeout"
+                    | "revoke_after_verify" | "revoke_other_partition" | "rebind_partition_epoch"
             ) {
                 let exp = if mode == "expire_before_consume" {
                     Some(1050)
@@ -696,6 +707,15 @@ async fn test_final_snapshot_approval_binding_fixture() {
         gov.approval_handler = if mode == "none" { None } else { Some(spy) };
         gov.policy = Some(policy);
         gov.clock = Some(clock.clone());
+        if mode == "rebind_partition_epoch" {
+            gov.entry_scope = Some(apcore::entry::compile_entry_scope(&apcore::entry::EntrySpec {
+                entry_id: Some("default".into()),
+                sink_present: true,
+                has_provider: true,
+                partition_revocation_epochs: [("default".into(), revocation_epoch)].into(),
+                ..Default::default()
+            }).unwrap());
+        }
 
         let exe = Arc::new(Executor::in_memory_governed(reg.clone(), gov));
 
@@ -2318,6 +2338,7 @@ async fn test_governed_public_paths_and_hardening() {
     let mut pend_gov = GovernedConfig::default();
     pend_gov.authorizer = Some(Arc::new(AllowAllAuthorizer));
     pend_gov.audit_sink = Some(pend_sink.clone());
+    pend_gov.audit_failure_policy = AuditFailurePolicy::FailOpen;
     pend_gov.approval_handler = Some(pend_handler.clone());
     let pend_exe = Executor::in_memory_governed(reg4, pend_gov);
     let pend_err = pend_exe

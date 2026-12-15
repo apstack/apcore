@@ -138,6 +138,7 @@ fn test_execution_cancelled_error_at_crate_root() {
     let err = ExecutionCancelledError {
         module_id: Some("executor.email.send_email".to_string()),
         message: "Cancelled by user request".to_string(),
+        reason: Some(apcore::CancelReason::CallerCancelled),
     };
     assert_eq!(err.module_id.as_deref(), Some("executor.email.send_email"));
     // Verify Display (thiserror) is implemented.

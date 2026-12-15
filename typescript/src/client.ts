@@ -3,14 +3,14 @@
  */
 
 import type { ApprovalHandler } from './approval.js';
-import type { AuditFailurePolicy, AuditSink } from './audit.js';
+import { isDiscardingAuditSink, type AuditFailurePolicy, type AuditSink } from './audit.js';
 import type { Authorizer } from './authorizer.js';
 import type { Clock } from './clock.js';
 import type { CallableDefinition, CapabilityPage, CapabilitySearchOptions, CapabilitySearchProvider } from './capability-discovery.js';
 import type { TSchema } from '@sinclair/typebox';
 import type { Context } from './context.js';
 import { type FunctionModule, module as createModule } from './decorator.js';
-import { InvalidInputError } from './errors.js';
+import { ConfigError, InvalidInputError } from './errors.js';
 import { Executor } from './executor.js';
 import type { ExecutorSettings } from './executor-settings.js';
 import type { InputNormalizer } from './governed.js';
@@ -158,8 +158,8 @@ export class APCore {
         );
       }
     }
-    if (opts.auditSink && opts.auditSink.discardsRecords) {
-      throw new InvalidInputError('Discarding audit sinks (including NoopAuditSink) are rejected');
+    if (isDiscardingAuditSink(opts.auditSink)) {
+      throw new ConfigError('Discarding audit sinks (including NoopAuditSink) are rejected');
     }
     this.registry = executor?.registry ?? opts.registry ?? new Registry();
     const localZeroConfig = executor === undefined && (opts.authorizer === undefined || opts.authorizer === null);
@@ -260,11 +260,11 @@ export class APCore {
    * Validation errors are still thrown synchronously.
    */
   register(
-    moduleIdOrDef: string | { readonly id: string; readonly module: unknown },
+    moduleIdOrDef: string | { readonly id: string; readonly module: unknown; readonly version?: string },
     moduleObj?: unknown,
   ): Promise<void> {
     if (typeof moduleIdOrDef !== 'string') {
-      return this.registry.register(moduleIdOrDef.id, moduleIdOrDef.module);
+      return this.registry.register(moduleIdOrDef.id, moduleIdOrDef.module, moduleIdOrDef.version);
     }
     return this.registry.register(moduleIdOrDef, moduleObj);
   }

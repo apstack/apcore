@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use apcore::approval::{
-    ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult, ApprovalVerification,
-    GovernedApprovalHandler, InMemoryGovernedApprovalHandler,
+    ApprovalBinding, ApprovalConsumeResult, ApprovalHandler, ApprovalRequest, ApprovalResult,
+    ApprovalVerification, InMemoryApprovalHandler,
 };
 use apcore::audit::{AuditPhase, InMemoryAuditSink};
 use apcore::authorizer::{
@@ -39,11 +39,11 @@ const NOTES: ModulePack = ModulePack::new(&[lookup::DECLARATION]);
 #[derive(Debug)]
 struct Review {
     arguments: Mutex<Vec<Value>>,
-    handler: InMemoryGovernedApprovalHandler,
+    handler: InMemoryApprovalHandler,
 }
 
 #[async_trait]
-impl GovernedApprovalHandler for Review {
+impl ApprovalHandler for Review {
     async fn request_approval(
         &self,
         request: &ApprovalRequest,
@@ -116,7 +116,7 @@ async fn request(app: &Router, method: &str, params: Value) -> Value {
 async fn typed_pack_and_mcp_use_the_same_governed_executor() {
     let review = Arc::new(Review {
         arguments: Mutex::new(Vec::new()),
-        handler: InMemoryGovernedApprovalHandler::new("approved"),
+        handler: InMemoryApprovalHandler::new("approved"),
     });
     let audit = Arc::new(InMemoryAuditSink::default());
     let mut options = GovernedClientOptions::default();

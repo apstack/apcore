@@ -109,6 +109,44 @@
       }
     },
     {
+      "id": "revocation_after_verification_blocks_step8",
+      "live_requires_approval": true,
+      "supply_credential": "revoked-token",
+      "handler_mode": "revoke_after_verify",
+      "expected": {
+        "error_code": "APPROVAL_DENIED",
+        "verify_calls": 1,
+        "consume_calls": 1,
+        "module_starts": 0,
+        "execution_state": "not_executed",
+        "active_leases_after": 0
+      }
+    },
+    {
+      "id": "revocation_of_another_partition_preserves_approval",
+      "live_requires_approval": true,
+      "supply_credential": "unaffected-token",
+      "handler_mode": "revoke_other_partition",
+      "expected": {
+        "error_code": null,
+        "verify_calls": 1,
+        "consume_calls": 1,
+        "module_starts": 1
+      }
+    },
+    {
+      "id": "new_approval_works_after_partition_epoch_rebind",
+      "live_requires_approval": true,
+      "supply_credential": "new-epoch-token",
+      "handler_mode": "rebind_partition_epoch",
+      "expected": {
+        "error_code": null,
+        "verify_calls": 1,
+        "consume_calls": 1,
+        "module_starts": 1
+      }
+    },
+    {
       "id": "consume_approval_timeout_aborts_fail_closed",
       "live_requires_approval": true,
       "supply_credential": "timeout-token",

@@ -61,6 +61,7 @@ describe('CallBudget', () => {
     });
     const executor = new Executor({
       registry, approvalHandler, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink(),
+      auditFailurePolicy: 'fail_open',
     });
     const execute = vi.fn(() => ({}));
     await registry.register(id, { ...definition(execute), annotations: createAnnotations({ requiresApproval: true }) });

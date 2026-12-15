@@ -146,6 +146,7 @@ async def test_governed_resume_keeps_credentials_out_of_business_inputs(stream: 
         authorizer=CallbackAuthorizer(authorize),
         approval_handler=approvals,
         audit_sink=audit,
+        audit_failure_policy="fail_open",
     )
 
     async def invoke(inputs):
@@ -353,6 +354,7 @@ class TestApprovalGateSync:
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
             audit_sink=InMemoryAuditSink(),
+            audit_failure_policy="fail_open",
             registry=registry,
             approval_handler=RequestOnlyApproval(pending_handler),
         )
@@ -478,7 +480,7 @@ class TestApprovalGateSync:
 
         approval = _ResumableApproval()
         executor = Executor(
-            registry, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), approval_handler=approval
+            registry, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), audit_failure_policy="fail_open", approval_handler=approval
         )
         with pytest.raises(ApprovalPendingError):
             executor.call("test.approval_required", {"data": "value"})
@@ -597,7 +599,7 @@ class TestApprovalGateAsync:
     async def test_approval_token_async(self, registry: Registry) -> None:
         approval = _ResumableApproval()
         executor = Executor(
-            registry, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), approval_handler=approval
+            registry, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), audit_failure_policy="fail_open", approval_handler=approval
         )
         with pytest.raises(ApprovalPendingError):
             await executor.call_async("test.approval_required")
@@ -701,6 +703,7 @@ class TestApprovalAuditEvents:
             registry,
             authorizer=AllowAllAuthorizer(),
             audit_sink=audit,
+            audit_failure_policy="fail_open",
             approval_handler=RequestOnlyApproval(request_approval),
         )
         executor.add_observer(events.append)

@@ -93,13 +93,7 @@ PERCEPTION_CASES = frozenset({
     "error_fingerprint_normalization", "fingerprint_different_errors_no_collision",
 })
 REDACTION_PATTERN_CASES = frozenset({"redaction_field_pattern_match", "redaction_value_pattern_match"})
-MIDDLEWARE_LIFECYCLE_CASES = frozenset({
-    "async_detection_coroutine_function",
-    "remove_clears_the_duplicate_identity_entry",
-    "use_twice_still_warns_about_the_duplicate",
-})
 CORE_CASE_SUCCESSORS = {
-    "middleware_hardening": {"middleware_lifecycle": MIDDLEWARE_LIFECYCLE_CASES},
     "observability_hardening": {
         "perception_pure_memory": PERCEPTION_CASES,
         "schema_redaction": REDACTION_PATTERN_CASES,
@@ -123,8 +117,10 @@ KIT_DRIVERS = {
         ("middleware_hardening", sdk): KitDriver(
             fixture="conformance/runtime/middleware_hardening.json",
             test=driver,
-            retained_core_cases=MIDDLEWARE_LIFECYCLE_CASES,
             retired_cases={
+                "async_detection_coroutine_function": "0.35 retires the editable MiddlewareManager and its middleware_lifecycle.json fixture.",
+                "remove_clears_the_duplicate_identity_entry": "0.35 retires the editable MiddlewareManager and its middleware_lifecycle.json fixture.",
+                "use_twice_still_warns_about_the_duplicate": "0.35 retires the editable MiddlewareManager and its middleware_lifecycle.json fixture.",
                 "context_namespace_apcore_prefix": "Phase 3 ledger §7.4 retires context namespace hardening cases.",
                 "context_namespace_ext_prefix": "Phase 3 ledger §7.4 retires context namespace hardening cases.",
                 "context_namespace_violation": "Phase 3 ledger §7.4 retires context namespace hardening cases.",
@@ -165,11 +161,11 @@ KIT_DRIVERS = {
         },
     ),
     **migrated_drivers("config", "gate_step_configure",
-        python="config/test_gate_step_configure_conformance.py",
-        rust="config/gate_step_configure.rs",
+        python="config/test_retired_pipeline_conformance.py",
+        rust="config/pipeline_failfast_config.rs",
         typescript="config/gate-step-configure-conformance.test.ts"),
     **migrated_drivers("config", "pipeline_failfast_config",
-        python="config/test_pipeline_failfast.py",
+        python="config/test_retired_pipeline_conformance.py",
         rust="config/pipeline_failfast_config.rs",
         typescript="config/pipeline-failfast-config-conformance.test.ts"),
     **migrated_drivers("config", "acl_agent_scoping",

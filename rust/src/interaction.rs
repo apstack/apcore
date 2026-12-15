@@ -189,17 +189,31 @@ fn check_interaction_cancellation(
 }
 
 fn cancellation_error(token: Option<&CancelToken>, module_id: Option<&str>) -> ModuleError {
-    token
-        .and_then(CancelToken::timeout_error)
-        .cloned()
-        .unwrap_or_else(|| {
-            use crate::cancel::ExecutionCancelledError;
-            match module_id {
+    use crate::cancel::{deadline_race_error_code, ExecutionCancelledError};
+    let reason = token.and_then(CancelToken::reason);
+    match deadline_race_error_code(reason) {
+        "MODULE_TIMEOUT" => {
+            let mut error = ModuleError::module_timeout(module_id.unwrap_or(""), 0);
+            "Execution was cancelled".clone_into(&mut error.message);
+            error.details.remove("timeout_ms");
+            if module_id.is_none() {
+                error.details.remove("module_id");
+            }
+            error
+        }
+        "CALL_BUDGET_EXCEEDED" => ModuleError::new(
+            crate::errors::ErrorCode::CallBudgetExceeded,
+            "Call budget exceeded",
+        ),
+        _ => {
+            let cancelled = match module_id {
                 Some(module_id) => {
                     ExecutionCancelledError::new(module_id, "Execution was cancelled")
                 }
                 None => ExecutionCancelledError::without_module("Execution was cancelled"),
             }
-            .into()
-        })
+            .with_reason(reason);
+            cancelled.into()
+        }
+    }
 }

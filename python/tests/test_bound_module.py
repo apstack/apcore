@@ -47,6 +47,7 @@ def _client(
         authorizer=authorizer or AllowAllAuthorizer(),
         approval_handler=approval_handler,
         audit_sink=InMemoryAuditSink(),
+        audit_failure_policy="fail_open" if approval_handler is not None else "fail_closed",
     ))
 
 

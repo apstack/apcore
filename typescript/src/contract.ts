@@ -135,6 +135,9 @@ export function defineCapability(options: {
     inputSchema: options.inputSchema as Module['inputSchema'],
     outputSchema: options.outputSchema as Module['outputSchema'],
     description: options.description,
+    version,
+    ...(options.tags !== undefined ? { tags: [...options.tags] } : {}),
+    ...(options.examples !== undefined ? { examples: [...options.examples] } : {}),
     ...(options.annotations ? { annotations: options.annotations } : {}),
     execute: options.execute,
   } as Module;

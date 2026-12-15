@@ -200,6 +200,7 @@ async def test_final_scope_uses_lookup_version_and_preserves_native_numeric_kind
     handler = Pending(default_decision="pending")
     with Executor(
         registry, authorizer=CallbackAuthorizer(authorize), audit_sink=InMemoryAuditSink(),
+        audit_failure_policy="fail_open",
         approval_handler=handler,
     ) as executor:
         with pytest.raises(ApprovalPendingError) as pending:

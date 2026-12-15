@@ -5,12 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import re
 import struct
 from datetime import datetime, timezone
 from enum import Enum
 from types import UnionType
-from typing import TYPE_CHECKING, Annotated, Any, Union, get_args, get_origin
+from typing import Annotated, Any, Union, get_args, get_origin
 from uuid import UUID, SafeUUID
 
 from pydantic import AliasPath, BaseModel, RootModel
@@ -20,12 +19,7 @@ from pydantic_core import TzInfo
 from apcore.errors import PolicyEvaluationError
 from apcore.utils.module_output import _validation_property_name
 
-if TYPE_CHECKING:
-    pass
-
 _SAFE_INT = (1 << 53) - 1
-_RULE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
-_EVALUATOR_TIMEOUT_SECONDS = 1.0
 
 
 def _scope_text(value: Any) -> str:

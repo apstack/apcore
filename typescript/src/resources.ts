@@ -98,6 +98,8 @@ export interface RollbackResult {
 
 export interface UnitOfWork<T = unknown> {
   readonly value: T;
+  /** Supply the guard used by a business view that supports scoped borrowing. */
+  readonly borrowGuard?: ScopedBorrowGuard;
   commit(): Promise<CommitResult>;
   rollback(): Promise<RollbackResult>;
 }

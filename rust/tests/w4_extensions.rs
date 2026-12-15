@@ -14,10 +14,12 @@ use serde_json::{json, Value};
 use tokio::sync::Notify;
 
 use apcore::approval::{
-    ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult, ApprovalVerification,
-    ApprovalHandler,
+    ApprovalBinding, ApprovalConsumeResult, ApprovalHandler, ApprovalRequest, ApprovalResult,
+    ApprovalVerification,
 };
-use apcore::approval_scope::{ApprovalAuditCoordinator, ApprovalAuditGateState, AuditGateConfirmResult};
+use apcore::approval_scope::{
+    ApprovalAuditCoordinator, ApprovalAuditGateState, AuditGateConfirmResult,
+};
 use apcore::audit::{AuditAck, AuditFailurePolicy, AuditRecord, AuditSink, InMemoryAuditSink};
 use apcore::authorizer::{
     AccessDecision, AuthorizationRequest, Authorizer, VisibilityDecision, VisibilityHint,
@@ -92,7 +94,10 @@ fn make_desc(id: &str, ann: ModuleAnnotations) -> ModuleDescriptor {
 }
 
 type AsyncExecFn = Arc<
-    dyn Fn(Value, Context<Value>) -> futures_util::future::BoxFuture<'static, Result<Value, ModuleError>>
+    dyn Fn(
+            Value,
+            Context<Value>,
+        ) -> futures_util::future::BoxFuture<'static, Result<Value, ModuleError>>
         + Send
         + Sync,
 >;
@@ -153,7 +158,10 @@ struct HangingApprovalHandler {
 
 #[async_trait]
 impl ApprovalHandler for HangingApprovalHandler {
-    async fn request_approval(&self, _req: &ApprovalRequest) -> Result<ApprovalResult, ModuleError> {
+    async fn request_approval(
+        &self,
+        _req: &ApprovalRequest,
+    ) -> Result<ApprovalResult, ModuleError> {
         self.entered.notify_one();
         std::future::pending::<()>().await;
         unreachable!()
@@ -221,11 +229,17 @@ async fn w4_iv07_request_approval_obeys_global_deadline() {
         entered: Arc::clone(&entered),
     }));
     gov.clock = Some(clock.clone());
-    let ex = Arc::new(Executor::in_memory_governed_with_settings(reg, gov, settings));
+    let ex = Arc::new(Executor::in_memory_governed_with_settings(
+        reg, gov, settings,
+    ));
 
     let ex_task = Arc::clone(&ex);
     let ctx = make_ctx(Some(Arc::clone(&clock)));
-    let handle = tokio::spawn(async move { ex_task.call("mod.a", json!({ "x": 1 }), Some(&ctx), None).await });
+    let handle = tokio::spawn(async move {
+        ex_task
+            .call("mod.a", json!({ "x": 1 }), Some(&ctx), None)
+            .await
+    });
 
     entered.notified().await;
     tokio::task::yield_now().await;
@@ -245,7 +259,10 @@ struct PendingApprovalHandler;
 
 #[async_trait]
 impl ApprovalHandler for PendingApprovalHandler {
-    async fn request_approval(&self, _req: &ApprovalRequest) -> Result<ApprovalResult, ModuleError> {
+    async fn request_approval(
+        &self,
+        _req: &ApprovalRequest,
+    ) -> Result<ApprovalResult, ModuleError> {
         let mut r = ApprovalResult::default();
         r.status = "pending".into();
         r.audit_id = Some("apr-corr-1".into());
@@ -287,7 +304,10 @@ struct FailingAuditSink;
 #[async_trait]
 impl AuditSink for FailingAuditSink {
     async fn record(&self, _entry: AuditRecord) -> Result<AuditAck, ModuleError> {
-        Err(ModuleError::new(ErrorCode::GeneralInternalError, "audit offline"))
+        Err(ModuleError::new(
+            ErrorCode::GeneralInternalError,
+            "audit offline",
+        ))
     }
 }
 
@@ -369,7 +389,10 @@ async fn w4_iv23_pending_approval_fails_closed_when_audit_or_coordinator_fails()
         .await
         .expect_err("expected AUDIT_PRE_DISPATCH_FAILED");
     assert_eq!(err_b.wire_code(), "AUDIT_PRE_DISPATCH_FAILED");
-    assert_eq!(err_b.details.get("activation_pending_reconcile"), Some(&json!(true)));
+    assert_eq!(
+        err_b.details.get("activation_pending_reconcile"),
+        Some(&json!(true))
+    );
     assert_eq!(calls.lock().unwrap().len(), 1);
 
     // Case C: audit + coordinator succeed -> APPROVAL_PENDING
@@ -457,13 +480,16 @@ async fn w4_ex03_ex10_admission_guard_abort_and_reverse_release() {
     let reg = Arc::new(Registry::new());
     reg.register(
         "mod.g",
-        Box::new(FnModule::new(ModuleAnnotations::default(), move |inputs, _ctx| {
-            let d = Arc::clone(&d_clone);
-            async move {
-                d.fetch_add(1, Ordering::SeqCst);
-                Ok(json!({ "y": inputs["x"] }))
-            }
-        })),
+        Box::new(FnModule::new(
+            ModuleAnnotations::default(),
+            move |inputs, _ctx| {
+                let d = Arc::clone(&d_clone);
+                async move {
+                    d.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({ "y": inputs["x"] }))
+                }
+            },
+        )),
         make_desc("mod.g", ModuleAnnotations::default()),
     )
     .unwrap();
@@ -648,7 +674,10 @@ impl UnitOfWorkFactory for FakeUoWFactory {
         assert!(resources.contains_key("cache"));
         self.lifecycle.lock().unwrap().push("uow:begin".into());
         if self.fail_begin {
-            return Err(ModuleError::new(ErrorCode::GeneralInternalError, "pool exhausted"));
+            return Err(ModuleError::new(
+                ErrorCode::GeneralInternalError,
+                "pool exhausted",
+            ));
         }
         Ok(Box::new(FakeUoW {
             view: Arc::new(ScopedDbView {
@@ -685,18 +714,21 @@ async fn w4_wr_resources_uow_validate_before_commit_observer_isolation_and_strea
     let dk = db_key.clone();
     reg.register(
         "mod.tx",
-        Box::new(FnModule::new(ModuleAnnotations::default(), move |inputs, ctx| {
-            let lc = Arc::clone(&lc1);
-            let ck = ck.clone();
-            let dk = dk.clone();
-            async move {
-                let cache = ctx.inject(&ck).expect("cache injected");
-                let db = ctx.inject(&dk).expect("db view injected");
-                db.insert(cache.env.clone());
-                lc.lock().unwrap().push("execute".into());
-                Ok(json!({ "y": inputs["x"].as_i64().unwrap() + 1 }))
-            }
-        })),
+        Box::new(FnModule::new(
+            ModuleAnnotations::default(),
+            move |inputs, ctx| {
+                let lc = Arc::clone(&lc1);
+                let ck = ck.clone();
+                let dk = dk.clone();
+                async move {
+                    let cache = ctx.inject(&ck).expect("cache injected");
+                    let db = ctx.inject(&dk).expect("db view injected");
+                    db.insert(cache.env.clone());
+                    lc.lock().unwrap().push("execute".into());
+                    Ok(json!({ "y": inputs["x"].as_i64().unwrap() + 1 }))
+                }
+            },
+        )),
         make_desc("mod.tx", ModuleAnnotations::default()),
     )
     .unwrap();
@@ -704,13 +736,16 @@ async fn w4_wr_resources_uow_validate_before_commit_observer_isolation_and_strea
     let lc2 = Arc::clone(&lifecycle);
     reg.register(
         "mod.badout",
-        Box::new(FnModule::new(ModuleAnnotations::default(), move |_inputs, _ctx| {
-            let lc = Arc::clone(&lc2);
-            async move {
-                lc.lock().unwrap().push("execute".into());
-                Ok(json!({ "wrong": "shape" }))
-            }
-        })),
+        Box::new(FnModule::new(
+            ModuleAnnotations::default(),
+            move |_inputs, _ctx| {
+                let lc = Arc::clone(&lc2);
+                async move {
+                    lc.lock().unwrap().push("execute".into());
+                    Ok(json!({ "wrong": "shape" }))
+                }
+            },
+        )),
         make_desc("mod.badout", ModuleAnnotations::default()),
     )
     .unwrap();
@@ -740,7 +775,13 @@ async fn w4_wr_resources_uow_validate_before_commit_observer_isolation_and_strea
     assert_eq!(out, json!({ "y": 5 }));
     assert_eq!(
         *lifecycle.lock().unwrap(),
-        vec!["open:cache", "uow:begin", "execute", "uow:commit", "close:cache"]
+        vec![
+            "open:cache",
+            "uow:begin",
+            "execute",
+            "uow:commit",
+            "close:cache"
+        ]
     );
     assert_eq!(
         observed.lock().unwrap().last().unwrap()["commit_state"],
@@ -756,7 +797,13 @@ async fn w4_wr_resources_uow_validate_before_commit_observer_isolation_and_strea
     assert_eq!(bad_err.code, ErrorCode::SchemaValidationError);
     assert_eq!(
         *lifecycle.lock().unwrap(),
-        vec!["open:cache", "uow:begin", "execute", "uow:rollback", "close:cache"]
+        vec![
+            "open:cache",
+            "uow:begin",
+            "execute",
+            "uow:rollback",
+            "close:cache"
+        ]
     );
     assert_eq!(
         observed.lock().unwrap().last().unwrap()["commit_state"],
@@ -831,13 +878,16 @@ async fn w5_iv19_real_step_timed_trace_records_all_11_stages() {
     let reg = Arc::new(Registry::new());
     reg.register(
         "mod.trace",
-        Box::new(FnModule::new(ModuleAnnotations::default(), move |inputs, _ctx| {
-            let clk = Arc::clone(&clk);
-            async move {
-                clk.advance(25);
-                Ok(json!({ "y": inputs["x"].as_i64().unwrap() * 2 }))
-            }
-        })),
+        Box::new(FnModule::new(
+            ModuleAnnotations::default(),
+            move |inputs, _ctx| {
+                let clk = Arc::clone(&clk);
+                async move {
+                    clk.advance(25);
+                    Ok(json!({ "y": inputs["x"].as_i64().unwrap() * 2 }))
+                }
+            },
+        )),
         make_desc("mod.trace", ModuleAnnotations::default()),
     )
     .unwrap();

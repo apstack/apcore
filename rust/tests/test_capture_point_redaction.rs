@@ -192,8 +192,6 @@ async fn run(redaction: RedactionConfig) -> Arc<Capture> {
     seen
 }
 
-
-
 fn value_rule() -> RedactionConfig {
     RedactionConfig::builder()
         .value_patterns(["sk-[A-Za-z0-9]{6,}"])

@@ -9,7 +9,7 @@ use crate::approval::ApprovalHandler;
 use crate::context::Context;
 use crate::decorator::typed_async_handler;
 use crate::decorator::FunctionModule;
-use crate::errors::ModuleError;
+use crate::errors::{ErrorCode, ModuleError};
 use crate::executor::Executor;
 use crate::lifecycle::{LifecycleOperation, ShutdownOptions, UnregisterOptions};
 use crate::module::ModuleAnnotations;
@@ -18,14 +18,35 @@ use crate::registry::registry::{ModuleDescriptor, Registry, DEFAULT_MODULE_VERSI
 use crate::resources::{AdmissionGuard, OutcomeObserver, ResourceFactory, UnitOfWorkFactory};
 
 /// Options for [`APCore::from_options`].
+///
+/// When [`Self::executor`] is `Some`, that preassembled executor is used as-is
+/// and all other assembly options are ignored; prefer [`APCore::try_from_options`]
+/// to reject conflicting combinations. Without an explicit executor, the client
+/// behaves like the zero-config local assembly unless an `authorizer` or
+/// `audit_sink` is supplied: `local_zero_config` defaults to
+/// `authorizer.is_none()` and `audit_disabled` defaults to `audit_sink.is_none()`.
 #[derive(Default)]
 pub struct APCoreOptions {
     pub registry: Option<Registry>,
     pub executor: Option<Executor>,
+    /// Two-phase Authorizer for the Executor built by the client.
+    pub authorizer: Option<Arc<dyn crate::authorizer::Authorizer>>,
     /// Unified 0.35 approval handler for the Executor built by the client.
     pub approval_handler: Option<Arc<dyn ApprovalHandler>>,
+    /// Unified audit sink for the Executor built by the client.
+    pub audit_sink: Option<Arc<dyn crate::audit::AuditSink>>,
+    /// Audit failure policy (defaults to fail-closed when a sink is configured).
+    pub audit_failure_policy: Option<crate::audit::AuditFailurePolicy>,
     /// Execution policy for the Executor built by the client.
     pub policy: Option<ExecutionPolicy>,
+    /// Injectable clock for the Executor built by the client.
+    pub clock: Option<Arc<dyn crate::clock::Clock>>,
+    /// Declared pure input normalizers (Step 4).
+    pub normalizers: Vec<crate::governed::InputNormalizer>,
+    /// Override local zero-config mode; defaults to `true` when no authorizer is set.
+    pub local_zero_config: Option<bool>,
+    /// Override audit-disabled mode; defaults to `true` when no audit sink is set.
+    pub audit_disabled: Option<bool>,
     pub admission_guards: Vec<Arc<dyn AdmissionGuard>>,
     pub resource_factories: Vec<Arc<dyn ResourceFactory>>,
     pub unit_of_work_factory: Option<Arc<dyn UnitOfWorkFactory>>,
@@ -159,13 +180,24 @@ impl APCore {
     }
 
     /// Assemble a client from explicit in-memory options.
+    ///
+    /// If `options.executor` is `Some`, it is adopted as-is and the remaining
+    /// assembly options are ignored (see [`Self::try_from_options`] for a
+    /// validating variant).
     #[must_use]
     pub fn from_options(options: APCoreOptions) -> Self {
         let APCoreOptions {
             registry,
             executor,
+            authorizer,
             approval_handler,
+            audit_sink,
+            audit_failure_policy,
             policy,
+            clock,
+            normalizers,
+            local_zero_config,
+            audit_disabled,
             admission_guards,
             resource_factories,
             unit_of_work_factory,
@@ -175,8 +207,19 @@ impl APCore {
         if let Some(executor) = executor {
             return Self::with_executor(executor);
         }
+        let has_authorizer = authorizer.is_some();
+        let has_audit_sink = audit_sink.is_some();
         let mut governed_config = crate::governed::GovernedConfig::default();
+        governed_config.authorizer = authorizer;
+        governed_config.audit_sink = audit_sink;
+        if let Some(policy) = audit_failure_policy {
+            governed_config.audit_failure_policy = policy;
+        }
         governed_config.policy = policy.map(Arc::new);
+        governed_config.clock = clock;
+        governed_config.normalizers = normalizers;
+        governed_config.local_zero_config = local_zero_config.unwrap_or(!has_authorizer);
+        governed_config.audit_disabled = audit_disabled.unwrap_or(!has_audit_sink);
         governed_config.approval_handler = approval_handler;
         governed_config.admission_guards = admission_guards;
         governed_config.resource_factories = resource_factories;
@@ -187,6 +230,53 @@ impl APCore {
             registry,
             governed_config,
         })
+    }
+
+    /// Validate and assemble a client from explicit in-memory options.
+    ///
+    /// Rejects a discarding audit sink with `CONFIG_INVALID`, and rejects
+    /// combining an explicit `executor` with separate governance/assembly options.
+    pub fn try_from_options(options: APCoreOptions) -> Result<Self, ModuleError> {
+        let config_invalid = |message: &str| {
+            ModuleError::new(ErrorCode::Official("CONFIG_INVALID"), message)
+                .with_retryable(false)
+                .with_user_fixable(true)
+        };
+        if let Some(executor) = options.executor.as_ref() {
+            let registry_conflict = options
+                .registry
+                .as_ref()
+                .is_some_and(|registry| !std::ptr::eq(executor.registry(), registry));
+            let conflicting = registry_conflict
+                || options.authorizer.is_some()
+                || options.approval_handler.is_some()
+                || options.audit_sink.is_some()
+                || options.audit_failure_policy.is_some()
+                || options.policy.is_some()
+                || options.clock.is_some()
+                || !options.normalizers.is_empty()
+                || options.local_zero_config.is_some()
+                || options.audit_disabled.is_some()
+                || !options.admission_guards.is_empty()
+                || !options.resource_factories.is_empty()
+                || options.unit_of_work_factory.is_some()
+                || !options.outcome_observers.is_empty()
+                || options.approval_audit_coordinator.is_some();
+            if conflicting {
+                return Err(config_invalid(
+                    "APCore cannot combine an explicit executor with governance/assembly options",
+                ));
+            }
+        } else if options
+            .audit_sink
+            .as_ref()
+            .is_some_and(|sink| sink.discards_records())
+        {
+            return Err(config_invalid(
+                "Discarding audit sinks (including NoopAuditSink) are rejected",
+            ));
+        }
+        Ok(Self::from_options(options))
     }
 
     /// Register a function as a module — convenience wrapper that creates a

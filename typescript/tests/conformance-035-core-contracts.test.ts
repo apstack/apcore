@@ -20,6 +20,7 @@ import {
   UsageObserver,
   canonicalArgsDigest,
   createAnnotations,
+  createApprovalResult,
   deadlineRaceErrorCode,
   jsonSchemaToTypeBox,
   safeCheckVisibility,
@@ -38,6 +39,7 @@ import {
   type ApprovalHandler,
 } from '../src/index.js';
 import type { OutcomeObserver } from '../src/resources.js';
+import { compileEntryScope } from '../src/entry.js';
 import type { ModuleDescriptor } from '../src/registry/types.js';
 import { findFixturesRoot } from './spec-repo.js';
 
@@ -261,6 +263,90 @@ describe('two_phase_authorization.json', () => {
 // ---------------------------------------------------------------------------
 // 2. final_snapshot_approval_binding.json
 // ---------------------------------------------------------------------------
+describe('approval_gate.json', () => {
+  for (const tc of loadFixture('approval_gate.json').test_cases) {
+    it(String(tc['id']), async () => {
+      const expected = tc['expected'] as Record<string, unknown>;
+      const defaultRequires = Boolean(tc['module_requires_approval']);
+      const sources = tc['governance_sources'] as { module: boolean; descriptor: boolean } | undefined;
+      const resume = tc['resume'] as {
+        credential: string; arguments: Record<string, unknown>; scoped_handler?: boolean;
+      } | undefined;
+      const policy = tc['execution_policy'] as { strict?: boolean } | undefined;
+      const raw = tc['approval_result'] as {
+        status: ApprovalResult['status']; reason?: string; approval_id?: string; metadata?: Record<string, unknown>;
+      } | null;
+      const moduleId = 'test.approval_gate';
+      const registry = new Registry();
+      await registry.register(moduleId, {
+        description: 'Approval gate fixture',
+        inputSchema: { type: 'object' },
+        outputSchema: { type: 'object' },
+        annotations: createAnnotations({ requiresApproval: sources?.module ?? defaultRequires }),
+        execute: (inputs: Record<string, unknown>) => inputs,
+      }, '1.0.0', { annotations: { requires_approval: sources?.descriptor ?? defaultRequires } });
+
+      let approvedBinding: ApprovalBinding | null = null;
+      let requests = 0;
+      let verifies = 0;
+      let consumes = 0;
+      const handler: ApprovalHandler = {
+        async requestApproval() {
+          requests += 1;
+          if (!raw) throw new Error('Unexpected approval request');
+          return createApprovalResult({
+            status: raw.status, reason: raw.reason, approvalId: raw.approval_id,
+            metadata: raw.metadata, auditId: 'review-public-id',
+          });
+        },
+        async verifyApproval(credential, binding) {
+          verifies += 1;
+          expect(credential).toBe(resume?.credential);
+          if (resume?.scoped_handler) {
+            const args = expected['resume_arguments'] as Record<string, unknown>;
+            expect(binding.canonicalArgsDigest).toBe(await canonicalArgsDigest(args));
+            approvedBinding = binding;
+          }
+          return approvedBinding ? { valid: true, status: 'approved' } : { valid: false, status: 'rejected' };
+        },
+        async consumeApproval(_credential, binding) {
+          consumes += 1;
+          expect(binding).toEqual(approvedBinding);
+          return { consumed: true, status: 'consumed' };
+        },
+      };
+      const requiredAudit = Boolean(tc['required_audit']);
+      const executor = new Executor({
+        registry, authorizer: new AllowAllAuthorizer(), auditDisabled: !requiredAudit,
+        auditSink: requiredAudit ? new InMemoryAuditSink() : null,
+        auditFailurePolicy: 'fail_closed',
+        approvalHandler: tc['approval_handler_configured'] ? handler : null,
+        policy: new ExecutionPolicy([], { strict: policy?.strict ?? true }),
+      });
+      const inputs = resume ? { ...resume.arguments, _approval_token: resume.credential } : { v: 1 };
+      const outcome = await executor.invoke(moduleId, inputs);
+      if (expected['outcome'] === 'proceed') {
+        expect(outcome.status).toBe('succeeded');
+        expect(outcome.output).toEqual({ v: 1 });
+      } else {
+        expect(outcome.error?.code).toBe(expected['error_code']);
+        expect(outcome.executionState).toBe('not_executed');
+        if (expected['approval_correlation_id']) {
+          expect(outcome.approval?.approvalCorrelationId).toBe(expected['approval_correlation_id']);
+          expect(JSON.stringify(outcome)).not.toContain(raw?.approval_id);
+        }
+        if (expected['recovery_action']) {
+          expect(outcome.recovery?.action).toBe(expected['recovery_action']);
+          expect(outcome.approval).toBeUndefined();
+        }
+      }
+      expect(requests).toBe(Number(!resume && Boolean(expected['gate_invoked'])));
+      expect(verifies).toBe(Number(Boolean(resume && tc['approval_handler_configured'])));
+      expect(consumes).toBe(Number(Boolean(resume?.scoped_handler)));
+    });
+  }
+});
+
 describe('final_snapshot_approval_binding.json', () => {
   const fixture = loadFixture('final_snapshot_approval_binding.json');
   const contract = fixture.driver_contract;
@@ -317,6 +403,10 @@ describe('final_snapshot_approval_binding.json', () => {
           policy_requires: Boolean(strictPol && (liveReq || regReq)),
         }),
       );
+      const innerHandler = new InMemoryApprovalHandler('approved');
+      const supplyCred = tc['supply_credential'] as string | undefined;
+      const mode = String(tc['handler_mode']);
+      const revocationEpoch = mode === 'rebind_partition_epoch' ? innerHandler.bumpRevocationEpoch('default') : 0;
       const binding: ApprovalBinding = {
         registryNamespace: reg.registryNamespace,
         resolvedModuleId: moduleId,
@@ -331,15 +421,14 @@ describe('final_snapshot_approval_binding.json', () => {
           partitionId: 'default',
           authorityScope: canonicalizeAuthorityScope({}),
           approvalRequirementDigest: reqDigest,
-          revocationEpoch: 0,
+          revocationEpoch,
         }),
       };
 
-      const innerHandler = new InMemoryApprovalHandler('approved');
-      const supplyCred = tc['supply_credential'] as string | undefined;
-      const mode = String(tc['handler_mode']);
-
-      if (supplyCred && ['valid_single_use', 'expire_before_consume', 'consume_timeout'].includes(mode)) {
+      if (supplyCred && [
+        'valid_single_use', 'expire_before_consume', 'consume_timeout',
+        'revoke_after_verify', 'revoke_other_partition', 'rebind_partition_epoch',
+      ].includes(mode)) {
         const expiresAt = mode === 'expire_before_consume' ? 1050 : 5000;
         innerHandler.issueGrant(supplyCred, binding, { status: 'approved', expiresAtMs: expiresAt });
       }
@@ -374,6 +463,10 @@ describe('final_snapshot_approval_binding.json', () => {
           if (mode === 'expire_before_consume') {
             clock.advance(100);
           }
+          if (mode === 'revoke_after_verify' || mode === 'revoke_other_partition') {
+            expect(res.valid).toBe(true);
+            innerHandler.bumpRevocationEpoch(mode === 'revoke_after_verify' ? 'default' : 'other');
+          }
           return res;
         },
         async consumeApproval(
@@ -401,6 +494,10 @@ describe('final_snapshot_approval_binding.json', () => {
         approvalHandler: mode === 'none' ? null : spyHandler,
         policy,
         clock,
+        entryScope: mode === 'rebind_partition_epoch'
+          ? compileEntryScope({ mode: 'local', entryId: 'default', sinkPresent: true, hasProvider: true,
+              partitionRevocationEpochs: { default: revocationEpoch } })
+          : undefined,
       });
 
       const callInputs: Record<string, unknown> = { ...baseInputs };
@@ -1172,6 +1269,7 @@ describe('governed public paths and hardening', () => {
       authorizer: new AllowAllAuthorizer(),
       auditSink: sink,
       approvalHandler: handler,
+      auditFailurePolicy: 'fail_open',
     });
     let caught: ModuleError | null = null;
     try {

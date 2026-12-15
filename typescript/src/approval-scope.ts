@@ -106,8 +106,8 @@ export function createApprovalScope(input: {
   if (!input.approvalRequirementDigest) {
     throw new Error('ApprovalScope.approvalRequirementDigest must be non-empty');
   }
-  if (!Number.isInteger(epoch) || epoch < 0) {
-    throw new Error('ApprovalScope.revocationEpoch must be a non-negative integer');
+  if (!Number.isSafeInteger(epoch) || epoch < 0) {
+    throw new Error('ApprovalScope.revocationEpoch must be a non-negative safe integer');
   }
   return Object.freeze({
     entryId: input.entryId,
@@ -209,6 +209,7 @@ export class ScopedApprovalStore implements ApprovalAuditCoordinator {
 
   bumpRevocationEpoch(revocationScope: string): number {
     const next = (this._revocationEpochs.get(revocationScope) ?? 0) + 1;
+    if (!Number.isSafeInteger(next)) throw new RangeError('Approval revocation epoch exhausted');
     this._revocationEpochs.set(revocationScope, next);
     return next;
   }
@@ -252,7 +253,13 @@ export class ScopedApprovalStore implements ApprovalAuditCoordinator {
 
   recordHumanDecision(correlationId: string, decision: 'approved' | 'rejected'): boolean {
     const rec = this._byCorrelation.get(correlationId);
-    if (!rec || rec.consumption === 'consumed' || rec.decision === 'expired') return false;
+    if (!rec || rec.consumption === 'consumed' || rec.decision !== 'pending') return false;
+    if (rec.expiresAtMs !== null && this._authoritativeNowMs) {
+      if (this._authoritativeNowMs() >= rec.expiresAtMs) {
+        rec.decision = 'expired';
+        return false;
+      }
+    }
     rec.decision = decision;
     return true;
   }
@@ -320,18 +327,17 @@ export class ScopedApprovalStore implements ApprovalAuditCoordinator {
     if (!rec.binding || !binding || !scopedBindingsEqual(rec.binding, binding)) {
       return { ok: false, status: 'rejected', reason: 'Approval binding or scope mismatch' };
     }
-    if (revocationScope !== undefined) {
-      const curEpoch = this._revocationEpochs.get(revocationScope) ?? 0;
-      if (rec.binding.scope.revocationEpoch !== curEpoch) {
-        return { ok: false, status: 'rejected', reason: 'Approval grant revoked' };
-      }
+    const scope = rec.binding.scope;
+    if (scope.revocationEpoch !== this.currentRevocationEpoch(scope.partitionId)
+        || (revocationScope !== undefined
+            && scope.revocationEpoch !== this.currentRevocationEpoch(revocationScope))) {
+      return { ok: false, status: 'rejected', reason: 'Approval grant revoked or epoch unavailable' };
     }
     if (rec.consumption === 'consumed') {
       return { ok: false, status: 'consumed', reason: 'Approval grant already consumed' };
     }
     const storeNow = this._storeNowMs(nowMs);
     if (rec.expiresAtMs !== null && storeNow >= rec.expiresAtMs) {
-      rec.decision = 'expired';
       return { ok: false, status: 'expired', reason: 'Approval grant expired' };
     }
     if (rec.decision === 'expired') return { ok: false, status: 'expired', reason: 'Expired' };

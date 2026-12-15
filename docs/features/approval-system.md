@@ -1,8 +1,11 @@
 ---
-description: "Approval gate at Executor Step 5: fires on the governance union, pluggable ApprovalHandler, sync and pending/resume-token flows, built-in handlers, ExecutionPolicy overrides and governance events."
+description: "Approval gate in the governed pipeline: Step 7 read-only verify and Step 8 atomic consume on the unified ApprovalHandler, merged governance annotations, ExecutionPolicy, and outcome approval projection."
 ---
 
 # Approval System
+
+!!! info "0.35 Architecture Transition"
+    Core `0.35.0` runs **Governed Assembly** only. The approval gate is enforced inside the fixed governed pipeline — Step 7 read-only `verify_approval` and Step 8 atomic `consume_approval` on the unified three-method `ApprovalHandler` protocol ([0.35 Core Contracts §2.5](../spec/0.35-core-contracts.md#25-merged-approval-gate-single-use-credentials-and-mutation-integrity)). The contract notes below describe the historical `0.34.x` gate and two-method `check_approval_for_call` bridge where they differ; the editable `ExecutionStrategy` / `PipelineEngine` engine, `StepMiddleware`, and `builtin_steps` are removed. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
 
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §7 Approval System (§7.9 Execution Policy).
@@ -527,9 +530,10 @@ The emitter is the one given to the Executor: `Executor(registry, event_emitter=
 
     | File | Purpose |
     |------|---------|
-    | `approval.py` | `ApprovalHandler` protocol, `ApprovalRequest`, `ApprovalResult`, built-in handlers |
+    | `approval.py` | Unified three-method `ApprovalHandler` protocol (`request_approval`, `verify_approval`, `consume_approval`), `ApprovalRequest`, `ApprovalResult`, `ApprovalBinding`, `ApprovalVerification`, `ApprovalConsumeResult`, `InMemoryApprovalHandler` |
+    | `approval_scope.py` | `ApprovalScope`, scoped binding, and durable approval-grant state |
+    | `governed.py` | Fixed governed pipeline Step 7 approval verification and Step 8 atomic single-use consumption |
     | `policy.py` | `ExecutionPolicy`, `PolicyRule`, `PolicyDecision` |
-    | `builtin_steps.py` | `BuiltinApprovalGate` (Step 5), governance events |
     | `errors.py` | `ApprovalError` and its three subclasses |
 
 ## Testing Strategy

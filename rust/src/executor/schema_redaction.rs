@@ -103,12 +103,14 @@ pub(super) fn redact(value: &mut Value, schema: &Value) {
     let preserve_object_root = value.is_object();
     SchemaTraversal {
         local: LocalSchemas::new(schema),
+        patterns: HashMap::new(),
     }
     .visit(value, schema, preserve_object_root);
 }
 
 struct SchemaTraversal<'a> {
     local: LocalSchemas<'a>,
+    patterns: HashMap<String, Option<jsonschema::Validator>>,
 }
 
 impl<'a> SchemaTraversal<'a> {
@@ -153,21 +155,31 @@ impl<'a> SchemaTraversal<'a> {
                         for (pat, field_schema) in pattern_props {
                             // Always use jsonschema's exact ECMA-262 engine so patternProperties
                             // matching is 100% identical to SchemaValidator (including \s, lookaheads, etc.).
-                            if let Ok(pat_validator) = jsonschema::options()
-                                .build(&serde_json::json!({ "type": "string", "pattern": pat }))
-                            {
-                                let matching_names: Vec<String> = object
+                            // Compile each pattern once per redaction traversal, not once per object node.
+                            if !self.patterns.contains_key(pat) {
+                                let compiled = jsonschema::options()
+                                    .build(&serde_json::json!({ "type": "string", "pattern": pat }))
+                                    .ok();
+                                self.patterns.insert(pat.clone(), compiled);
+                            }
+                            let matching_names: Vec<String> = {
+                                let Some(pat_validator) =
+                                    self.patterns.get(pat).and_then(Option::as_ref)
+                                else {
+                                    continue;
+                                };
+                                object
                                     .keys()
                                     .filter(|k| {
                                         pat_validator.is_valid(&Value::String((*k).clone()))
                                     })
                                     .cloned()
-                                    .collect();
-                                for name in matching_names {
-                                    matched_keys.insert(name.clone());
-                                    if let Some(field) = object.get_mut(&name) {
-                                        self.visit_child(field, field_schema);
-                                    }
+                                    .collect()
+                            };
+                            for name in matching_names {
+                                matched_keys.insert(name.clone());
+                                if let Some(field) = object.get_mut(&name) {
+                                    self.visit_child(field, field_schema);
                                 }
                             }
                         }

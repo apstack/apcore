@@ -195,6 +195,11 @@ pub struct RollbackResult {
 pub trait UnitOfWork: Send + Sync + std::fmt::Debug {
     /// Returns ONLY a scoped business view (never a commit/rollback/close control handle).
     fn value(&self) -> Arc<dyn Any + Send + Sync>;
+    /// The guard used by the business view for operations that may outlive the module body.
+    /// Return none only when the view cannot have outstanding scoped operations.
+    fn borrow_guard(&self) -> Option<&ScopedBorrowGuard> {
+        None
+    }
     async fn commit(self: Box<Self>) -> CommitResult;
     async fn rollback(self: Box<Self>) -> RollbackResult;
 }
@@ -289,19 +294,23 @@ impl ScopedBorrowGuard {
             .active
     }
 
+    /// Prevent new borrows while existing operations finish.
+    pub fn seal(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sealed = true;
+    }
+
     /// Seal against any new borrows and asynchronously wait until all active borrows drop.
     pub async fn seal_and_wait(&self) {
+        self.seal();
         loop {
             let notified = self.zero_notify.notified();
-            {
-                let mut st = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                st.sealed = true;
-                if st.active == 0 {
-                    return;
-                }
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.active_borrows() == 0 {
+                return;
             }
             notified.await;
         }

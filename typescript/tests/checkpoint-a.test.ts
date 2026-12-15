@@ -1,4 +1,10 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { findSchemasRoot } from './spec-repo.js';
+import { jsonSchemaToTypeBox } from '../src/schema/loader-pure.js';
+import type { CloseReason, ResourceScope } from '../src/resources.js';
+import { SchemaValidator } from '../src/schema/validator.js';
 import {
   InMemoryAuditSink,
   ScopedApprovalStore,
@@ -191,9 +197,8 @@ describe('Checkpoint A blocking invariants (TypeScript)', () => {
     expect((await store.verifyScoped(credential, null, 10)).valid).toBe(false);
 
     store.bumpRevocationEpoch('tenant-a');
-    expect(
-      (await store.verifyScoped(credential, baseBinding, 10, { revocationScope: 'tenant-a' })).valid,
-    ).toBe(false);
+    expect((await store.verifyScoped(credential, baseBinding, 10)).valid).toBe(false);
+    expect((await store.consumeScoped(credential, baseBinding, 10)).consumed).toBe(false);
   });
 
   it('A-4: Compound failure (ok + commit unknown + required audit fail) preserves facts & reconcile', () => {
@@ -222,6 +227,13 @@ describe('Checkpoint A blocking invariants (TypeScript)', () => {
     const proj = toConformanceProjection(outcome);
     expect(proj.audit_status).toBe('post_commit_failed');
     expect(proj.commit_state).toBe('unknown');
+    // Validate the projection against the authoritative invocation-outcome schema.
+    const schema = JSON.parse(
+      readFileSync(join(findSchemasRoot(), 'invocation-outcome.schema.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    const outcomeSchema = jsonSchemaToTypeBox(schema);
+    const validation = new SchemaValidator(false).validate(proj, outcomeSchema);
+    expect(validation.valid, JSON.stringify(validation)).toBe(true);
   });
 
   it('IV-20: InMemoryAuditSink rejects non-positive maxEntries', () => {
@@ -384,10 +396,10 @@ describe('Checkpoint A blocking invariants (TypeScript)', () => {
       auditSink: new InMemoryAuditSink(),
       resourceFactories: [{
         injectKey: createInjectKey('k'),
-        async open(scope) {
+        async open(scope: ResourceScope) {
           tok1.cancel();
           cancelEvents.push(`cancel=${scope.cancelToken.isCancelled}`);
-          return { value: 1, close: (r) => { cancelEvents.push(`close:${r}`); } };
+          return { value: 1, close: (r: CloseReason) => { cancelEvents.push(`close:${r}`); } };
         },
       }],
     });

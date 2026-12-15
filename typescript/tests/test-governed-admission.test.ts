@@ -176,7 +176,7 @@ describe('governed credential lifecycle', () => {
       metadata: { continuation: credential },
     }));
     const execute = vi.fn(() => ({ ok: true }));
-    const { executor, audit } = await runtime(execute, { approvalHandler: handler }, {
+    const { executor, audit } = await runtime(execute, { approvalHandler: handler, auditFailurePolicy: 'fail_open' }, {
       annotations: createAnnotations({ requiresApproval: true }),
     });
     const error = await executor.call(moduleId).catch((failure: unknown) => failure);

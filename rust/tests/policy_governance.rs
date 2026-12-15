@@ -8,8 +8,8 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use apcore::approval::{
-    ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult, ApprovalVerification,
-    ApprovalHandler, InMemoryApprovalHandler,
+    ApprovalBinding, ApprovalConsumeResult, ApprovalHandler, ApprovalRequest, ApprovalResult,
+    ApprovalVerification, InMemoryApprovalHandler,
 };
 use apcore::context::Context;
 use apcore::errors::{ErrorCode, ModuleError};
@@ -18,8 +18,7 @@ use apcore::module::{Module, ModuleAnnotations};
 use apcore::registry::registry::{ModuleDescriptor, Registry, DEFAULT_MODULE_VERSION};
 use apcore::{
     AllowAllAuthorizer, AuditApprovalStatus, AuditOutcome, AuditPhase, AuditRecord,
-    DenyAllAuthorizer, ExecutionPolicy, GovernedConfig, InMemoryAuditSink,
-    PolicyRule,
+    DenyAllAuthorizer, ExecutionPolicy, GovernedConfig, InMemoryAuditSink, PolicyRule,
 };
 
 // ---------------------------------------------------------------------------

@@ -21,6 +21,7 @@ def _client(
     return APCore(options=APCoreOptions(
         authorizer=AllowAllAuthorizer(),
         audit_sink=audit_sink if audit_sink is not None else InMemoryAuditSink(),
+        audit_failure_policy="fail_open" if approval_handler is not None else "fail_closed",
         approval_handler=approval_handler,
     ))
 

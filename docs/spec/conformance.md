@@ -37,7 +37,7 @@ Pipeline steps are referred to by name and number from the standard execution st
     The Level 0 / Level 1 / Level 2 tables and the 104-fixture inventory in §8.1 below describe the active **`0.34.1` baseline**. Under the `0.35.0` architectural refocus ([0.35 Core Contracts](./0.35-core-contracts.md), [0.35 Migration Ledger](./0.35-migration-ledger.md)):
 
     - **New Core P0 Conformance Fixtures (Required for `0.35.0`)**: Six cross-SDK fixtures (`two_phase_authorization`, `final_snapshot_approval_binding`, `audit_side_effect_semantics`, `registry_generation_replace`, `cancel_reason_and_clock`, `perception_pure_memory`) will verify two-phase authorization, single-use final-snapshot approval binding, pre-/post-dispatch audit side-effect safety, generation-scoped leases and conditional `commit_replace()`, `CancelReason`/`Clock`, and pure-memory `perception/`.
-    - **Fixture Partitioning**: Of the 104 baseline JSON fixtures plus 1 YAML binding document (`binding_yaml_canonical.yaml`), **56** remain in `apcore`, **39** (plus `binding_yaml_canonical.yaml`) migrate to `apcore-kit` (`config`, `runtime`, `ops`, `toolkit`), and **9** retire alongside removed legacy subsystems. Core also ships the new `0.35` fixtures, for **63 JSON fixtures** in total — with case-level splits preserving retained `ErrorHistory`, Prometheus, redaction, and lifecycle coverage (see [0.35 Migration Ledger §7](./0.35-migration-ledger.md#7-conformance-fixture-disposition-all-104-json-fixtures-plus-1-yaml-binding-document)).
+    - **Fixture Partitioning**: Of the 104 baseline JSON fixtures plus 1 YAML binding document (`binding_yaml_canonical.yaml`), **54** remain in `apcore`, **39** (plus `binding_yaml_canonical.yaml`) migrate to `apcore-kit` (`config`, `runtime`, `ops`, `toolkit`), and **11** retire alongside removed legacy subsystems. Core also ships the new `0.35` fixtures, for **60 JSON fixtures** in total — with case-level splits preserving retained `ErrorHistory`, Prometheus, redaction, and lifecycle coverage (see [0.35 Migration Ledger §7](./0.35-migration-ledger.md#7-conformance-fixture-disposition-all-104-json-fixtures-plus-1-yaml-binding-document)).
     - **Experimental (Non-Normative in `0.35`)**: Profile L0 (Edge/Sensor), Core Wire Envelope / `KernelCapabilities` / cross-SDK resume tokens, `ResourceRequirements` / `SandboxEnforcer` / `concurrency: exclusive` / `stream_backpressure`, and `AuditSigner` are explicitly **non-normative** in `0.35.x` and are **NOT** required for `1.0.0` Core conformance.
     - **`1.0.0` Freeze Gates**: Core `1.0.0` conformance requires passing all named cross-SDK behavioral, clean-artifact, and host-archetype end-to-end gates in [0.35 Migration Ledger §9](./0.35-migration-ledger.md#9-100-freeze-acceptance-gates).
 
@@ -335,7 +335,9 @@ The following requirements are not met by the SDK implementations in this reposi
 
 ## 8. Conformance Test Fixtures
 
-The repository ships **63 cross-language fixture files** under `conformance/fixtures/` covering **810 test cases**. `conformance-integrity` checks these two numbers, §8.1's per-fixture counts and its Total row against the fixtures themselves. Each fixture is consumed by all three SDK test runners (§5.2). An SDK declaring a conformance level **MUST** pass every fixture whose tested feature is required at that level (§5.3).
+The repository ships **60 cross-language fixture files** under `conformance/fixtures/` covering **791 test cases**. `conformance-integrity` checks these two numbers, §8.1's per-fixture counts and its Total row against the fixtures themselves. Each fixture is consumed by all three SDK test runners (§5.2). An SDK declaring a conformance level **MUST** pass every fixture whose tested feature is required at that level (§5.3).
+
+The closed JSON `InvocationOutcome` projection validated by SDK outcome tests is defined by [`schemas/invocation-outcome.schema.json`](https://github.com/apstack/apcore/blob/main/schemas/invocation-outcome.schema.json).
 
 ### 8.1 Fixture Inventory
 
@@ -367,14 +369,11 @@ The repository ships **63 cross-language fixture files** under `conformance/fixt
 | [`governance_state`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/governance_state.json) | 6 | `Executor.governance_state()` reports configured providers and the fixed gates (spec §6.6.5) |
 | [`identity_delegation`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/identity_delegation.json) | 17 | Trusted scope attenuation and delegated ACL authorization (spec §6.11) |
 | [`identity_system`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/identity_system.json) | 8 | Identity construction and propagation (spec §5.7) |
-| [`middleware_lifecycle`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/middleware_lifecycle.json) | 3 | Async handler detection and duplicate registration warnings before and after middleware removal |
 | [`module_output_normalization`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/module_output_normalization.json) | 1 | Typed module results through calls, streaming fallback, and native streaming |
 | [`normalize_id`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/normalize_id.json) | 23 | ID normalization (Algorithm A02): ASCII case conversion preserves existing underscores and rejects invalid source identifiers without repair (#122) |
 | [`id_conflict_reserved_words`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/id_conflict_reserved_words.json) | 9 | Reserved-word ID conflicts on the first segment only; later segments unrestricted (spec §2.6 step 2) |
 | [`pattern_matching`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/pattern_matching.json) | 12 | ACL / `match_modules` module-ID pattern matching (Algorithm A08) |
 | [`glob_matching`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/glob_matching.json) | 32 | Portable glob matching for pattern-valued values (Algorithm A25, §9.2.3) |
-| [`pipeline_hardening`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/pipeline_hardening.json) | 7 | Pipeline execution hardening: fail-fast, replace-step, run_until, a step timeout raises `MODULE_TIMEOUT` (spec §5.16, D-142) |
-| [`pipeline_step_middleware`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/pipeline_step_middleware.json) | 9 | Pipeline StepMiddleware lifecycle (spec §5.16 requirement 5) |
 | [`preflight_disclosure`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/preflight_disclosure.json) | 4 | `validate()` withholds `preflight()` / `preview()` from an ACL-denied caller (spec §12.8.5.1) |
 | [`preflight_check_reporting`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/preflight_check_reporting.json) | 7 | `validate()` reports every check, passed and failed; preview() returning null adds no check; `predicted_changes` is always present (spec §12.8, D-134, D-141) |
 | [`module_lifecycle`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/module_lifecycle.json) | 23 | Generation-scoped shutdown and removal, isolated wait budgets, stream drain and reload state transfer, approval denial, readiness recovery, compensation, invocation-scoped cancellation, and shutdown events |
@@ -404,7 +403,7 @@ The repository ships **63 cross-language fixture files** under `conformance/fixt
 | [`cancel_reason_and_clock`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/cancel_reason_and_clock.json) | 6 | `CancelReason` escalation precedence, parent-child transitions, deadline race error codes, and injectable `Clock` (0.35 §5) |
 | [`perception_pure_memory`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/perception_pure_memory.json) | 10 | `ErrorHistory` eviction and fingerprint normalization/deduplication, `UsageCollector`, and `ThresholdAlertMiddleware` hysteresis (0.35 §6) |
 | [`schema_redaction`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_redaction.json) | 8 | Schema-directed combinator redaction and in-memory field and value pattern matching with correlation fields preserved (D-152 and 0.35 migration ledger §7.4) |
-| **Total** | **810** | **63 fixtures** |
+| **Total** | **791** | **60 fixtures** |
 
 ### 8.2 Loading Fixtures from a Test Runner
 

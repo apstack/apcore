@@ -7,8 +7,8 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use apcore::{
-    APCore, CancelToken, Context, ErrorCode, Executor, ExecutorSettings, Module, OutcomeObserver,
-    ModuleError, Registry, StreamEndReason,
+    APCore, CancelToken, Context, ErrorCode, Executor, ExecutorSettings, Module, ModuleError,
+    OutcomeObserver, Registry, StreamEndReason,
 };
 use async_stream::stream;
 use async_trait::async_trait;

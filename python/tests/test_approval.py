@@ -13,6 +13,7 @@ from apcore.approval import (
     InMemoryApprovalHandler,
 )
 from apcore.context import Context
+from apcore.approval_scope import ApprovalScope, canonicalize_authority_scope
 from apcore.errors import (
     ApprovalDeniedError,
     ApprovalError,
@@ -177,6 +178,7 @@ def _sample_binding(module_id: str = "test.mod") -> ApprovalBinding:
         caller_id=None,
         identity_projection=None,
         canonical_args_digest="sha256:0000",
+        scope=ApprovalScope("default", "default", canonicalize_authority_scope(), "test-policy"),
     )
 
 

@@ -202,6 +202,7 @@ fn governed_config(authorizer: Arc<dyn Authorizer>) -> GovernedConfig {
     let mut config = GovernedConfig::default();
     config.authorizer = Some(authorizer);
     config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
+    config.audit_failure_policy = apcore::AuditFailurePolicy::FailOpen;
     config
 }
 

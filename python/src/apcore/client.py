@@ -18,7 +18,7 @@ import logging
 import threading
 from collections.abc import AsyncGenerator, Awaitable, Iterable
 from contextlib import aclosing
-from typing import Any, Callable, Literal, cast
+from typing import Any, Callable, cast
 
 from apcore.approval import ApprovalHandler
 from apcore.audit import AuditFailurePolicy, AuditSink

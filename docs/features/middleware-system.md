@@ -5,7 +5,7 @@ description: "Onion-model middleware: before/after/on_error, priority ordering, 
 # Middleware System
 
 !!! info "0.35 Architecture Transition"
-    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, the onion `Middleware` contract and `MiddlewareManager` remain in **Core** alongside opt-in pure-memory `perception/` middleware (`ErrorHistoryMiddleware`, `UsageMiddleware`, `ThresholdAlertMiddleware`); `CircuitBreakerMiddleware`, `RetryMiddleware`, and `LoggingMiddleware` migrate to **`apcore-kit/runtime`**; and `context_namespace` is **retired**. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+    This page documents the historical `0.34.x` middleware contract. In `apcore 0.35.0` the onion-model `Middleware` / `MiddlewareManager` and `StepMiddleware` contracts are **retired** in Core and Kit: hosts express those concerns through Step 4 pure `Normalizer`s, Step 8 reversible `AdmissionGuard`s, Step 9 `ResourceFactory` / `UnitOfWorkFactory`, and Step 11 read-only `OutcomeObserver`s (including the opt-in pure-memory `perception/` observers). See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
 
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §11.1 Middleware/Interceptors. This page is the canonical reference for middleware contracts; the [Writing Middleware](../guides/middleware.md) guide builds on it.

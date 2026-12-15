@@ -108,6 +108,18 @@ pub const AUDIT_RESERVATION_FAILED_CODE: &str = "AUDIT_RESERVATION_FAILED";
 /// Represented via `ModuleError::audit_post_commit_failed` to keep `ErrorCode` source-compatible with 0.34.1.
 pub const AUDIT_POST_COMMIT_FAILED_CODE: &str = "AUDIT_POST_COMMIT_FAILED";
 
+/// 0.35 Core Contracts: reserved 0.35 Core error codes that are not typed
+/// `ErrorCode` enum variants (A17 framework-code guard). User modules MUST NOT
+/// claim these codes.
+pub const CORE_035_RESERVED_CODES: &[&str] = &[
+    "AUDIT_PRE_DISPATCH_FAILED",
+    "RESOURCE_ACQUISITION_FAILED",
+    "TRANSACTION_BEGIN_FAILED",
+    "TRANSACTION_COMMIT_FAILED",
+    "TRANSACTION_COMMIT_UNKNOWN",
+    "TRANSACTION_ROLLBACK_FAILED",
+];
+
 impl ErrorCode {
     /// Construct a reserved official-layer code that is not a Core variant.
     #[must_use]
@@ -364,6 +376,11 @@ pub static FRAMEWORK_CODES: std::sync::LazyLock<HashSet<String>> = std::sync::La
         .collect();
     codes.insert(AUDIT_RESERVATION_FAILED_CODE.to_string());
     codes.insert(AUDIT_POST_COMMIT_FAILED_CODE.to_string());
+    codes.extend(
+        CORE_035_RESERVED_CODES
+            .iter()
+            .map(|code| (*code).to_string()),
+    );
     for layer in OFFICIAL_LAYER_IDS {
         if let Some(reserved) = official_layer_reserved_codes(layer) {
             codes.extend(reserved.iter().map(|code| (*code).to_string()));
@@ -456,6 +473,12 @@ static OFFICIAL_RESERVED_ALL: std::sync::LazyLock<HashSet<&'static str>> =
     });
 
 fn official_static(code: &str) -> Option<&'static str> {
+    if let Some(core_code) = CORE_035_RESERVED_CODES
+        .iter()
+        .find(|candidate| **candidate == code)
+    {
+        return Some(*core_code);
+    }
     OFFICIAL_RESERVED_ALL
         .iter()
         .find(|candidate| **candidate == code)
@@ -666,6 +689,9 @@ pub fn retryable_for_code(code: ErrorCode) -> Option<bool> {
         {
             Some(true)
         }
+        // 0.35 Core governance/reconciliation codes are never retryable:
+        // audit failures and transaction ambiguity require reconciliation.
+        ErrorCode::Official(code) if CORE_035_RESERVED_CODES.contains(&code) => Some(false),
         // Unlisted codes (e.g. MODULE_EXECUTE_ERROR) stay unset — see the
         // scope note above.
         _ => None,
@@ -716,6 +742,7 @@ pub fn user_fixable_for_code(code: ErrorCode) -> Option<bool> {
         // Official-layer codes.
         ErrorCode::Official(code) if code.starts_with("BINDING_") => Some(true),
         ErrorCode::Official(code) if code.starts_with("CONFIG_") => Some(false),
+        ErrorCode::Official(code) if CORE_035_RESERVED_CODES.contains(&code) => Some(false),
         // Unlisted codes (e.g. MODULE_EXECUTE_ERROR) stay unset.
         _ => None,
     }

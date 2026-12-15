@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use apcore::{
     APCore, AllowAllAuthorizer, AuthorizationDecision, CallbackAuthorizer, ChunkStream, Context,
-    DecisionVerdict, ExecutionPolicy, Executor, GovernedClientOptions, GovernedConfig, Module,
-    ModuleAnnotations, ModuleError, InMemoryAuditSink, Registry, StreamEndReason, StreamingModule,
+    DecisionVerdict, ExecutionPolicy, Executor, GovernedClientOptions, GovernedConfig,
+    InMemoryAuditSink, Module, ModuleAnnotations, ModuleError, Registry, StreamEndReason,
+    StreamingModule,
 };
 use async_trait::async_trait;
 use futures_util::{stream, StreamExt};

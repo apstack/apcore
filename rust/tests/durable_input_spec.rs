@@ -6,11 +6,11 @@ use std::sync::Arc;
 use apcore::authorizer::VisibilityDecision;
 use apcore::registry::registry::ModuleDescriptor;
 use apcore::{
-    prepare_input_resume, ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult,
-    ApprovalVerification, AuthorizationDecision, AuthorizationPhase, AuthorizationRequest,
-    ApprovalHandler, Authorizer, Context, DecisionVerdict, ErrorCode, Executor,
-    GovernedConfig, Identity, InMemoryApprovalHandler, InMemoryAuditSink, InputRequiredError, InputResume,
-    Module, ModuleError, PolicyEvaluationRequest, Registry, VisibilityHint,
+    prepare_input_resume, ApprovalBinding, ApprovalConsumeResult, ApprovalHandler, ApprovalRequest,
+    ApprovalResult, ApprovalVerification, AuthorizationDecision, AuthorizationPhase,
+    AuthorizationRequest, Authorizer, Context, DecisionVerdict, ErrorCode, Executor,
+    GovernedConfig, Identity, InMemoryApprovalHandler, InMemoryAuditSink, InputRequiredError,
+    InputResume, Module, ModuleError, PolicyEvaluationRequest, Registry, VisibilityHint,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -338,6 +338,7 @@ async fn governed_pipeline_rechecks_current_authority_resume_and_scoped_approval
     let mut governed = GovernedConfig::default();
     governed.authorizer = Some(guard.clone());
     governed.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
+    governed.audit_failure_policy = apcore::AuditFailurePolicy::FailOpen;
     governed.approval_handler = Some(approver.clone());
     let executor = Executor::in_memory_governed(registry, governed);
 

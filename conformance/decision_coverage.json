@@ -625,12 +625,8 @@
     },
     "D-114": {
       "title": "`remove()` clears the duplicate-identity entry",
-      "kind": "behavioural",
-      "cases": [
-        "middleware_lifecycle.json#remove_clears_the_duplicate_identity_entry",
-        "middleware_lifecycle.json#use_twice_still_warns_about_the_duplicate"
-      ],
-      "discriminates": "`use` / `remove` / `use` must produce ZERO duplicate warnings; `use` / `use` must produce one. The pair is what discriminates \u2014 either assertion alone passes for an SDK that simply stopped warning, and the decision is about CLEARING the entry on removal, not about dropping duplicate detection. Only the steps after the FIRST `use` are counted, because the first registration never warns and counting it would make both cases 1. apcore-python and apcore-rust were red: neither `remove` touched the identity registry, so a legitimate swap warned about a registration that no longer existed. apcore-rust additionally pins that removing one of TWO registrations sharing an identity leaves the survivor detectable \u2014 duplicate registration warns but succeeds, so that state is reachable."
+      "kind": "retired",
+      "note": "Retired in 0.35 with the editable `MiddlewareManager` and its `middleware_lifecycle.json` fixture; hosts use `Normalizer`, `AdmissionGuard`, `ResourceFactory` / `UnitOfWorkFactory`, and `OutcomeObserver`."
     },
     "D-115": {
       "title": "a malformed annotation value is tolerated and dropped",
@@ -939,12 +935,8 @@
     },
     "D-142": {
       "title": "a per-step timeout raises `MODULE_TIMEOUT`",
-      "kind": "behavioural",
-      "cases": [
-        "pipeline_hardening.json#step_timeout_raises_module_timeout",
-        "pipeline_hardening.json#step_within_its_timeout_runs"
-      ],
-      "discriminates": "step_timeout_raises_module_timeout is red in apcore-typescript, whose step timer rejected with a plain Error that reached the caller as MODULE_EXECUTE_ERROR; step_within_its_timeout_runs is red for a timer that fires regardless of the configured value."
+      "kind": "retired",
+      "note": "Retired in Core 0.35 with the editable pipeline engine and its `pipeline_hardening.json` fixture; declarative pipeline configuration and custom step behavior belong to `apcore-kit/config`."
     },
     "D-143": {
       "title": "the specification drops what no implementation has",

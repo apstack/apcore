@@ -55,6 +55,8 @@ Use Kit Ops to collect counters and histograms and render Prometheus text. The h
 
 Kit Ops exposes usage projections and periodic export to a host-supplied destination. The system usage modules are also maintained by Kit. See [usage collection and export](https://apcore-kit.apstack.org/spec/observability/#4-usage-collection-and-export) and the [usage module contract](https://apcore-kit.apstack.org/spec/system-modules/#usage-module-output-contract).
 
+<span id="storage"></span>
+
 ## Pluggable storage backends
 
 Core's perception collectors use bounded in-memory buffers. Use the host's telemetry and storage integrations for persistent records. See [Kit observability storage guidance](https://apcore-kit.apstack.org/spec/observability/#6-retired-surfaces) and [Core audit semantics](../spec/0.35-core-contracts.md).

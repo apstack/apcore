@@ -251,10 +251,9 @@ async def test_checkpoint_a3_approval_scope_mismatch_and_revocation() -> None:
 
     # Bumping store revocation_epoch rejects original binding
     store.bump_revocation_epoch("tenant-a")
-    v_revoked = await store.verify_scoped(
-        cred, base_binding, now_ms=10, revocation_scope="tenant-a"
-    )
+    v_revoked = await store.verify_approval(cred, base_binding, now_ms=10)
     assert v_revoked.valid is False
+    assert not (await store.consume_approval(cred, base_binding, now_ms=10)).consumed
 
 
 def test_checkpoint_a4_compound_failure_and_schema_validation(tmp_path: Path) -> None:
@@ -558,5 +557,6 @@ async def test_r4_timeout_defers_rollback_and_open_cancel_skips_begin():
     )
     out2 = await ex2.invoke("demo.r4cancel", {}, Context.create(cancel_token=tok))
     assert out2.status == "cancelled"
-    assert out2.execution_state == "not_executed"
+    # The resource callback already ran. No module code or transaction began.
+    assert out2.execution_state == "unknown"
     assert cancel_events == ["open", "close:cancelled"]

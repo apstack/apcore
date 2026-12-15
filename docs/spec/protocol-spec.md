@@ -8,7 +8,7 @@ description: "The canonical apcore protocol specification (RFC 2119): module, sc
 
 > Version: 2.0.0
 > Status: Draft
-> Draft Revision: 7
+> Draft Revision: 8
 > Last Updated: 2026-12-12
 
 !!! info "0.35 Refocus Transition Notice"
@@ -3603,241 +3603,63 @@ Adapters that opt into RFC 8693 JWT scope and actor projection **MUST** verify t
 
 ## 7. Approval System
 
+!!! info "0.35 approval cutover"
+    [Core Contracts §2.5](./0.35-core-contracts.md#25-merged-approval-gate-single-use-credentials-and-mutation-integrity)
+    defines the governed approval path. The retired Step 5 pipeline and
+    the combined verification and consumption API are documented in the
+    [0.34.1 protocol baseline](https://github.com/apstack/apcore/blob/v0.34.1/docs/spec/protocol-spec.md#7-approval-system).
+
 ### 7.1 Overview
 
-The Approval System provides **runtime enforcement** of the `requires_approval` annotation. While annotations are generally hints for AI/LLM clients, `requires_approval` is unique: when an `ApprovalHandler` is configured, the Executor **blocks execution** of modules marked `requires_approval=true` until explicit approval is granted.
-
-This mechanism is the bridge between annotation-level metadata and runtime governance: Human-in-the-Loop approval is **enforced** by the Executor, not merely hinted at.
-
-**Relationship to ACL:**
-
-| Concern | ACL (§6) | Approval System (§7) |
-|---------|----------|----------------------|
-| Question answered | "Is this caller_id **allowed** to invoke this module?" | "Does this **invocation** need human sign-off?" |
-| Mechanism | Pattern-based rule matching | Pluggable handler with external interaction |
-| Timing | Step 4 in Executor pipeline | Step 5 in Executor pipeline (after ACL) |
-| Interaction | None (deterministic rule evaluation) | May involve user dialog, webhook, or agent confirmation |
-
-A caller_id may pass ACL (they have the role to call `deploy.prod`) but still require approval for each invocation (because the module is destructive).
+Approval is part of the fixed governed execution pipeline. The runtime combines
+the module and registration requirements, the execution policy and the
+Authorizer's verdicts. It evaluates approval against the detached, validated
+snapshot before dispatch. A call that requires approval or supplies a resume
+credential requires a configured ApprovalHandler.
 
 ### 7.2 ApprovalHandler Protocol
 
-Implementations **MUST** define an `ApprovalHandler` protocol (or interface) with the following contract:
-
-```text
-Interface: ApprovalHandler
-  /**
-   * Request approval for a module execution.
-   * Implementation decides whether to block synchronously or return pending.
-   *
-   * @param request — ApprovalRequest containing module_id, arguments, context, annotations
-   * @return result — ApprovalResult with status: approved|rejected|timeout|pending
-   */
-  request_approval(request: ApprovalRequest) → ApprovalResult
-
-  /**
-   * Query the status of a pending approval.
-   * Default implementation SHOULD return rejected.
-   *
-   * @param approval_id — Identifier from a prior pending result
-   * @return result     — ApprovalResult with current status
-   */
-  check_approval(approval_id: String) → ApprovalResult
-
-  /**
-   * Authorize resumption of a specific invocation (optional, Phase B).
-   * @param approval_id — Resume credential from a prior pending result
-   * @param request    — ApprovalRequest for the current invocation
-   */
-  check_approval_for_call(approval_id: String, request: ApprovalRequest) → ApprovalResult
-```
-
-These methods **MUST** be asynchronous (async/await) in implementations that support it. An SDK **MUST** reject a request to resume an approval when the configured handler does not implement scoped resumption. Status-only handlers remain usable for fresh requests.
-
-Before returning `approved` from `check_approval_for_call`, a handler **MUST** verify the credential's expiry and match the current request to the original approved invocation. The scope **MUST** cover the trusted principal (when present), `caller_id`, canonical target ID, and the arguments. The handler **MUST** consume the approved credential atomically with successful verification. A handler using durable storage **MAY** authorize resumption after a process restart.
-
-A handler that implements final-scope resumption **MUST** explicitly advertise `supports_final_scope` in the SDK's native form. It **MUST** distinguish the final scope from legacy records and verify the resolved module version and canonical argument digest as well as the trusted principal, caller and target. Absence of a final-scope marker on a stored record **MUST NOT** match a final-scope request. An SDK **MUST NOT** expose a pending final-scope credential or pass one to a handler that has not advertised this capability. Fresh synchronous approval remains available to such a handler.
+The unified ApprovalHandler exposes `request_approval`, read-only
+`verify_approval` at Step 7, and atomic `consume_approval` at Step 8.
+[Core Contracts §2.5](./0.35-core-contracts.md#25-merged-approval-gate-single-use-credentials-and-mutation-integrity)
+defines the binding, expiry, revocation, consumption and pending audit rules.
+When required audit governs a pending flow, the bound ApprovalAuditCoordinator
+confirms the durable pending record before the runtime publishes the correlation ID.
 
 ### 7.3 Data Types
 
 #### 7.3.1 ApprovalRequest
 
-```yaml
-ApprovalRequest:
-  type: object
-  required: [module_id, arguments, context, annotations, caller_id, action]
-  properties:
-    module_id:
-      type: string
-      description: "Target module's canonical ID"
-    arguments:
-      type: object
-      description: "Detached snapshot of the business arguments at the enforcing approval gate. Step 5 uses submitted arguments. The opted-in Step 7.5 uses the validated execution inputs."
-    module_version:
-      type: [string, "null"]
-      description: "Version on the registration selected by Step 3, when supplied by the final approval gate. Null indicates no registered version."
-    canonical_args_digest:
-      type: [string, "null"]
-      pattern: "^[0-9a-f]{64}$"
-      description: "SHA-256 digest of the final-scope argument encoding. A non-null value indicates final scope. This field is private to the trusted handler contract."
-    context:
-      type: object
-      description: "Execution context (trace_id, identity, call_chain) — see §5.7 Context Parameter Specification"
-    annotations:
-      type: object
-      description: "Module's ModuleAnnotations (requires_approval is guaranteed true) — see §4.4 Module Behavior Annotations"
-    caller_id:
-      type: [string, "null"]
-      description: "The invoking module's canonical ID, read from context.caller_id; null for a top-level/external call, exactly as Context.caller_id is (§5.7) — not the \"@external\" substitution ACL evaluation makes internally"
-    action:
-      type: string
-      description: "The target module's canonical ID being requested, equal to module_id — a flat field so a handler can read request.action without cross-referencing request.module_id under a second name (decision D-03)"
-    description:
-      type: [string, "null"]
-      description: "Module's human-readable description"
-    tags:
-      type: array
-      items: { type: string }
-      description: "Module's tags"
-```
-
-**`caller_id` and `action` (D-03).** Both are populated by the approval gate that constructs the request: `caller_id = context.caller_id` and `action = module_id`. Conformance: `../../conformance/fixtures/approval_request_fields.json`.
+The handler receives the bound invocation envelope defined in
+[Core Contracts §2.5](./0.35-core-contracts.md#25-merged-approval-gate-single-use-credentials-and-mutation-integrity).
+The request includes the effective governance annotations, redacted argument
+projection and binding, trusted attempt ID and whether audit confirmation is
+required.
 
 #### 7.3.2 ApprovalResult
 
-```yaml
-ApprovalResult:
-  type: object
-  required: [status]
-  properties:
-    status:
-      type: string
-      enum: [approved, rejected, timeout, pending]
-      description: "Approval decision"
-    approved_by:
-      type: [string, "null"]
-      description: "Identifier of the approver (human, agent, policy)"
-    reason:
-      type: [string, "null"]
-      description: "Reason for rejection or additional context"
-    approval_id:
-      type: [string, "null"]
-      description: "Confidential resume credential for a pending approval"
-    metadata:
-      type: [object, "null"]
-      description: "Additional metadata from the approval process"
-    audit_id:
-      type: [string, "null"]
-      description: "Optional non-secret approval correlation identifier"
-```
+The native handler result represents its decision. A pending handler can attach
+a public non-redeemable correlation identifier. The host delivers any redeemable
+resume credential through its trusted channel. Core projects only status and
+safe correlation to callers, as defined by [Core Contracts §3.1](./0.35-core-contracts.md#31-auditrecord-and-auditsink-protocol).
 
 ### 7.4 Executor Integration (Step 5)
 
-The Approval Gate is Step 5 in the Executor's pipeline, between ACL Enforcement and Middleware Before Chain:
-
-```text
-Executor Pipeline:
-  Step  1: Context Creation
-  Step  2: Call Chain Guard
-  Step  3: Module Lookup
-  Step  4: ACL Enforcement
-  Step  5: Approval Gate
-  Step  6: Middleware Before Chain
-  Step  7: Input Validation
-  Step  8: Module Execution
-  Step  9: Output Validation
-  Step 10: Middleware After Chain
-  Step 11: Result Return
-```
-
-**Step 11 Contract:**
-
-1. `Executor.call()` **MUST** return the module's output dict unchanged (no framework envelope). Output Validation (Step 9) **MUST** have already passed before Step 11 returns.
-2. `Executor.stream()` **MUST** complete the async iterator after the last chunk; the final accumulated dict (recursive deep-merge of all yielded chunks per §5 streaming semantics) is what Step 9 validates.
-3. `Executor.validate()` **MUST** return a `PreflightResult` (§12.2) carrying per-check status, a `requires_approval` flag, and the duck-type-compatible `valid` / `errors` properties.
-4. Trace metadata (`trace_id`, `caller_id`, `call_chain`, `executor`) **MUST** be carried on the `Context` object, **MUST NOT** be attached to the return value.
-5. Side-channel emissions (events, OTel spans, audit log entries) **MAY** continue after Step 11 returns; the return value **MUST NOT** depend on side-channel completion.
-
-**Step 5 Algorithm:**
-
-```text
-Algorithm: approval_gate(module, arguments, resume_credential, context, approval_handler, policy)
-
-Input:
-  module         — Resolved module instance
-  arguments      — Business arguments at the gate
-  resume_credential — Optional private invocation credential from _approval_token
-  context        — Execution context (with identity)
-  approval_handler — Configured ApprovalHandler or null
-  policy         — Attached ExecutionPolicy or the built-in defaults
-
-Behavior:
-  1. LET annotations = resolve_effective_annotations(module, policy, ACL decision, context)
-  2. IF annotations.requires_approval is false → SKIP
-  3. IF approval_handler is null:
-       a. IF policy.strict → EMIT rejected decision and THROW ApprovalDeniedError
-       b. WARN once per module, then CONTINUE to Step 6
-  4. LET request = ApprovalRequest(module_id, snapshot of arguments, context, annotations, ...)
-     IF resume_credential is present:
-       a. IF approval_handler has no check_approval_for_call → THROW ApprovalDeniedError
-       b. LET result = approval_handler.check_approval_for_call(resume_credential, request)
-     ELSE:
-       a. LET result = approval_handler.request_approval(request)
-  5. SWITCH result.status:
-       "approved" → CONTINUE to Step 6
-       "rejected" → THROW ApprovalDeniedError(result)
-       "timeout"  → THROW ApprovalTimeoutError(result)
-       "pending"  → THROW ApprovalPendingError(result)
-```
-
-**The gate fires on the union of its governance sources (D-96, D-125).** Step 1 of the algorithm **MUST** consult `module.annotations`. When the registry also holds declared annotations for the module, the gate **MUST** include the registry declaration in its evaluation (§4.13). The effective metadata starts with the logical OR of the live and declared `requires_approval` and `destructive` values. Other annotations come from the live instance. The gate then evaluates the attached policy and the call's ACL approval requirement.
-
-The union binds **every** reader of `requires_approval` / `destructive` for a registered module, not the gate alone:
-
-| Reader | Requirement |
-|---|---|
-| Approval gate (Step 5) | Fires on the union. |
-| `Executor.validate` preflight (§7.9.5) | Reports the union, so it cannot disagree with the gate. |
-| Governance-posture accessor (§6.6.5) | Reads the union; a module gated by the pipeline **MUST NOT** be reported as ungated. |
-| `system.manifest.*` annotations | Publishes the union — an agent decides whether to call from this. |
-
-An implementation **MUST NOT** resolve this union with its metadata-merge precedence (§4.13's YAML > code), which is correct for a descriptor and wrong for a gate: the merge lets the weaker declaration win in *both* directions. Consequently a metadata `requires_approval: false` does not cancel a module that declares `true` in code, and the manifest publishes the value the gate enforces — advertising a governance flag the gate does not honour is worse than advertising none, because it is a specific claim an agent acts on.
-
-Rationale: reading only the declared annotations ignores what the module declares, and reading only the module ignores what an operator declared in configuration. Both are fail-open, and on this surface the failure direction is the whole point: requiring approval that was not strictly needed costs a prompt, skipping approval that was needed is a bypass. This mirrors §6.9, where the requirement is the union of the module annotation, the ACL rule and `gate_destructive`, and where a policy may only add.
-
-**The ACL's approval requirement reaches Step 5.** §6.1.6 lets a rule require approval for a specific call, so Step 4 produces two results and Step 5 **MUST** consult both:
-
-1. The gate fires when the module's `annotations.requires_approval` is true **or** the ACL decision for this call carried `approval_required` **or** `gate_destructive` applies — the union of §6.9 rows 3–5.
-2. An `ExecutionPolicy` override **MUST NOT** clear a requirement the ACL set (§6.9 row 4).
-3. The `ApprovalRequest` handed to the handler **MUST** carry the effective annotations, as §7.9.3 already requires; an ACL-sourced requirement makes `requires_approval` effectively true for that call.
-
-An implementation that read only the annotation would silently ignore every rule carrying `approval` — the rule would load, match, and do nothing.
-
-**Key behaviors:**
-- When an invocation requires approval and has no `ApprovalHandler`, the default gate **MUST** raise `ApprovalDeniedError` before running the module. An explicit `ExecutionPolicy(strict = false)` permits the invocation with the warning in §7.9.4.
-- When an `ExecutionPolicy` (§7.9) is attached, the gate consults it first: the policy may force approval on a module that does not declare `requires_approval`, or (with `gate_destructive`) gate a `destructive` module.
-- The `_approval_token` mechanism (Phase B) allows clients to retry after external approval without re-triggering the approval flow.
-- The `_approval_token` key **MUST** be removed from business arguments before they reach subsequent steps. This applies to an invocation whose strategy omits the approval gate as well. The executor can carry the credential separately for the approval handler. A preflight has no approval decision to resume.
-
-**Resume semantics.** When a caller retries an `APPROVAL_PENDING` call with `_approval_token` in the request arguments, the executor **MUST** re-enter the pipeline from Step 1. Implementations **MUST NOT** preserve intermediate `PipelineContext` state across suspension and resumption. The fresh traversal receives business arguments separately from the resume credential. Steps 1–4 run on both traversals, so the ACL audit entry (§6.3.1) and tracing occur once per traversal. Modules **MUST NOT** assume those steps are skipped on resume. With the default approval timing, Step 6 (`middleware_before`) and later steps run only after the gate allows the call to continue. The condition for a host to opt in to final approval is defined in §7.4.1. Neither module middleware nor the module receives the credential as a business argument. External retry and replay layers can persist `approval_id` and the original inputs to drive this flow. See [Durability Boundary §2.2](./design-durability-boundary.md) for integration patterns.
-
-**Scope of approved arguments.** Fresh and resumed requests use the same gate-time snapshot. In the standard strategy, `middleware_before` can transform those inputs after approval, and input validation checks the transformed values. A deployment that lets a transformation change the resource or action being authorized can normalize the values before the gate or enforce a separate authorization check on the transformed values.
+This anchor is retained for existing links. The governed approval gate runs in
+Step 7. The runtime extracts any resume credential at Step 1 and re-enters all
+authorization and validation on each resume. Verification in Step 7 is
+read-only. Step 8 consumes the grant after the audit reservation and final
+admission checks. The module runs only after Step 8 succeeds.
+[Core Contracts §2.3–2.5](./0.35-core-contracts.md)
+defines the authoritative ordering and errors.
 
 #### 7.4.1 Opt-in post-validation policy {#741-post-validation-policy}
 
-A host **MAY** install an instance-scoped `PolicyEvaluator` using the `policy_evaluator` extension point. The evaluator is code supplied by the host. Its asynchronous `evaluate(request)` returns a `PolicyVerdict` with `decision` set to `allow`, `deny`, or `require_approval`, and an optional static `rule_id`. `PolicyEvaluationRequest` carries the canonical target ID, its resolved registration version, `caller_id`, trusted identity, a detached snapshot of the validated execution arguments, and the sensitive instance field paths identified by the input schema as JSON Pointers. The evaluator does not receive the resume credential. Registration version refers to the selection in Step 3, including across async evaluation or reload. A host that changes a module's approval-relevant behavior without changing its version is responsible for invalidating its outstanding approvals.
-
-When an evaluator is installed, the strategy **MUST** preserve the built-in authorization and validation boundaries and run `post_validation_policy` (Step 7.5) after successful input validation and before the module call or stream producer starts. An incompatible strategy **MUST** fail configuration or invocation before execution. A skip, replacement, ignored error or recovery **MUST NOT** bypass the policy decision or dispatch values besides the covered snapshot. Policy evaluation **MUST NOT** receive inputs from a traversal that did not pass ACL and input validation. Step 4 retains its submitted-arguments ACL contract.
-
-Step 5 computes the early approval requirement without prompting, verifying, or consuming the credential. It **MAY** fail early when the built-in strict policy requires a handler and none is configured. Hosts enabling the evaluator **MUST** use before middleware solely for trusted transformations without approval-dependent side effects. Step 7.5 uses the union of the earlier requirement and the evaluator's approval requirement. `allow` **MUST NOT** clear an earlier requirement. The gate performs at most one request or one scoped verification on the final snapshot. Both required approval and submitted credentials require a handler. A submitted credential **MUST** be verified even if the current verdict is `allow`. Reject a mismatched, expired or consumed credential without a fresh approval request or execution. An evaluator's `deny` or failure is terminal before approval or dispatch.
-
-Approval uses the same pending, timeout, and explicit denial results as Step 5. The final scope binds `caller_id`, canonical target ID, resolved module version, `canonical_args_digest`, and the trusted principal when present. It binds `(identity.type, identity.id)` for a legacy principal and additionally binds the authority projection in §6.11 for a scope-enabled principal. The scope encoding is local to the producing SDK and is independent of the schema content hash. The handler **MUST** compare all scope fields as well as the final-scope marker. Scope digests **MUST NOT** be used to transfer approval between SDKs with different native numeric types.
-
-For the argument digest, the SDK **MUST** encode the effective argument object as UTF-8. Objects and arrays use compact JSON punctuation, strings use JSON escaping with Unicode scalar values preserved, and object names sort by unsigned UTF-16 code units. Encode null and booleans as JSON literals. Encode safe native integers as `i` followed by their signed decimal form and `;`. Encode finite binary64 floats as `f` followed by sixteen lowercase hex digits of their bits and `;`. Where the language has only binary64 numbers, safe integral values use integer encoding except negative zero. Safe integers are in the inclusive range `[-9007199254740991, 9007199254740991]`. Reject integers or integral floats outside the range, lone surrogates, non-finite or cyclic values, and host values for which the SDK cannot prove a lossless JSON-shaped projection. The SDK **MUST** fail closed for an unsupported value and **MUST NOT** change the business value merely to compute a digest.
-
-Preflight evaluates policy on the same validated input its dry traversal obtains after ACL, without running before middleware. It reports the combined approval requirement without prompting, consuming credentials, or emitting approval or policy-decision events. It **MUST NOT** invoke module-level preview or preflight callbacks following an authorization failure. Execution always reevaluates after normal transformations. A preflight result is not an approval or an execution permit.
-
-An evaluator has a finite timeout, defaulting to 1,000 milliseconds and bounded by the invocation deadline. Its timeout, malformed verdict, unsupported input representation, or exception is reported as `POLICY_EVALUATION_ERROR` with `retryable: true` and `user_fixable: false`. A denied verdict is `POLICY_DENIED` with `retryable: false`, `user_fixable: true`, and safe user guidance. External cancellation retains the invocation's cancellation outcome. Policy errors and `apcore.policy.decision` telemetry **MUST NOT** carry raw arguments, argument digests, credentials, or evaluator exceptions. A pending credential uses the caller-only approval delivery in §7.4. The policy event **MAY** include the decision, a safe static rule ID, and sensitive schema field paths.
+The 0.35 Authorizer evaluates both pre-admission and post-validation policy.
+[Core Contracts §2.5](./0.35-core-contracts.md#25-merged-approval-gate-single-use-credentials-and-mutation-integrity)
+defines the Authorizer inputs, decisions and fail-closed behavior, as well as
+the final approval binding. Preflight reports the approval requirement without
+prompting, verifying or consuming a grant.
 
 #### 7.4.2 Optional call-tree budgets
 
@@ -3851,7 +3673,7 @@ slot before dispatch. A budgeted strategy without the guard **MUST** fail
 before business execution. Pending approval, rejection, or cancellation
 before dispatch **MUST** release the slot. The dispatcher **MUST** atomically
 check the estimate against the cost limit and commit the slot and its initial
-charge before calling the handler or starting a stream producer. Each retry
+charge before opening resources, beginning a UnitOfWork, calling the module or starting a stream producer. Each retry
 that starts business execution **MUST** consume a slot and charge. Preflight
 **MUST NOT** check, reserve, or commit budget.
 
@@ -3892,37 +3714,26 @@ ModuleError
 │   └── ApprovalPendingError   # APPROVAL_PENDING — Awaiting external approval
 ```
 
-Each approval error **MUST** carry a `result` field containing the full `ApprovalResult`.
+Approval errors expose a safe decision projection. They **MUST NOT** contain a
+handler result carrying credentials, private metadata or raw callback text.
 
 ### 7.6 Built-in Handlers
 
-Implementations **SHOULD** provide these built-in handlers:
-
-| Handler | Behavior | Use Case |
-|---------|----------|----------|
-| `AlwaysDenyHandler` | Always returns `rejected` | Default safe behavior when no handler configured but enforcement desired |
-| `AutoApproveHandler` | Always returns `approved` | Testing and development |
-| `CallbackApprovalHandler` | Delegates to a user-provided callback | Custom approval logic |
+Core supplies an in-memory approval handler for local assembly and tests. A
+host may supply its own handler through the unified interface. An absent
+handler never satisfies an approval requirement.
 
 #### 7.6.1 The `CallbackApprovalHandler` callback {#761-the-callbackapprovalhandler-callback-v1250-104}
 
-The convenience handler exists so a decision can be supplied without implementing the full contract. It **MUST NOT** be weaker than the contract it wraps:
-
-1. The callback **MUST** be asynchronous. An approval handler is I/O-shaped — it may block waiting for human input (§7.8 Phase A) through a UI, a chat tool or similar — and a convenience wrapper that cannot express that use case is a trap rather than an affordance.
-2. The callback **MUST** be able to express failure in the host language's idiom: a raised exception, a rejected promise, an `Err`. `ApprovalHandler.request_approval` returns a fallible result, and a wrapper that can only return a value forces an author to fabricate a `"rejected"` result for an infrastructure outage — which is indistinguishable in the audit trail from a human saying no.
-3. An SDK **MAY** additionally provide a synchronous convenience constructor for decisions computable in-process, but **MUST NOT** give the synchronous one the name other SDKs give the asynchronous one. A reader who knows the handler in one SDK will assume the name means the same thing in the next.
+Hosts composing a handler from callbacks implement the three operations and
+the error semantics in [Core Contracts §2.5](./0.35-core-contracts.md#25-merged-approval-gate-single-use-credentials-and-mutation-integrity).
+The older convenience handler is preserved in the published 0.34.1 baseline.
 
 ### 7.7 Protocol Bridge Handlers
 
-Protocol bridges (such as apcore-mcp, apcore-a2a, apcore-cli) **SHOULD** provide handlers that leverage their protocol's interaction capabilities:
-
-| Bridge | Handler | Mechanism |
-|--------|---------|-----------|
-| apcore-mcp | `ElicitationApprovalHandler` | Uses MCP Elicitation protocol to show confirmation dialog in MCP clients |
-| apcore-a2a | `A2AApprovalHandler` | Uses A2A protocol interaction to request confirmation from calling agent |
-| apcore-cli | `CliApprovalHandler` | Uses interactive terminal prompt to request confirmation from user |
-
-These handlers are **not** part of the apcore core specification — they are provided by the respective bridge packages.
+Protocol-specific transports and approval interactions belong to Kit or the
+host. They project Core decisions and must preserve credential separation.
+See [Core Contracts §3.1](./0.35-core-contracts.md#31-auditrecord-and-auditsink-protocol).
 
 ### 7.8 Phased Implementation
 
@@ -3934,11 +3745,11 @@ These handlers are **not** part of the apcore core specification — they are pr
 
 #### Phase B: Asynchronous Approval (Optional)
 
-- `request_approval()` may return `status: "pending"` with an `approval_id`.
-- Client retries the tool call with `_approval_token` in arguments.
-- `check_approval_for_call(approval_id, request)` checks the current invocation and consumes an approved credential.
-- Suitable for long-running approval workflows (Slack, email, dashboard).
-- **Phase B is optional but recommended for production deployments.**
+A handler may return pending. The host owns grant storage, private delivery of
+the resume credential and the channel that informs the caller. A resume
+attempt begins at Step 1 and must satisfy Step 7 verification and Step 8
+consumption of the bound grant. [Durability Boundary §2.2](./design-durability-boundary.md)
+describes the host integration.
 
 ### 7.9 Execution Policy {#79-execution-policy-v190-76}
 
@@ -3946,7 +3757,7 @@ An **Execution Policy** is a declarative, execution-time governance layer that o
 
 #### 7.9.1 Attach Point and Precedence
 
-1. A policy **MUST** attach at the **Executor** and be consulted by the Approval Gate (Step 5, §7.4).
+1. A policy **MUST** attach at the **Executor** and be consulted by the Approval Gate (Step 7, §7.4).
 2. A policy is a set of **pattern rules**. Each rule matches a module ID using the ACL wildcard semantics (Algorithm A08, §6.2) and carries optional overrides for `requires_approval` and `destructive` (each `null`/absent = "do not override"). Rule matching consults the module ID and nothing else; the call's arguments reach resolution but never a rule (§7.9.6).
 3. Rule selection **MUST** use ACL specificity scoring (Algorithm A10, §6.4): the most specific matching rule wins. On a specificity tie, the more **restrictive** rule wins (a rule that forces `requires_approval = true` outranks one that clears it).
 4. A matched rule's non-null override **MUST** take precedence over the module's own declared or scanned annotation. This is deliberate: external governance is the platform's word over the module author's.
@@ -3965,19 +3776,12 @@ When the gate invokes the handler because a policy forced approval, the `Approva
 
 #### 7.9.4 Fail loud, not silent (security principle)
 
-A misconfigured or unreachable governance control **MUST NOT** silently allow. Concretely:
-
-1. The built-in policy **MUST** default `strict` to true. When a call needs approval and has no handler, the gate **MUST** raise `ApprovalDeniedError` (`APPROVAL_DENIED`). Given explicit `strict = false`, it **MUST** emit a warning at least once per module and continue.
-2. A `destructive` module that no approval gate covers **SHOULD** produce a warning (at least once per module).
-3. A strict-fail-closed rejection **MUST** emit `apcore.approval.decision` (status `rejected`) like any other adjudication.
-4. An implementation that loads a policy from YAML or JSON **MUST** reject unknown keys and rules missing `pattern`. Omitted policy booleans **MUST** take the built-in defaults, and explicit boolean values **MUST** be preserved.
-
-The implicit warn-and-continue behavior from earlier protocol versions is
-deprecated. During migration an application can select
-`strict = false, gate_destructive = false` explicitly to retain that behavior.
-An application that requires approval can provide an `ApprovalHandler`. Explicit
-strategies that omit the built-in approval gate remain visible in the governance
-posture report (§6.6.5).
+If approval is required or a resume credential is present, a missing handler
+**MUST** yield `APPROVAL_DENIED`. The old `strict = false` migration override
+does not waive this requirement. Audit reporting follows
+[Core Contracts §3](./0.35-core-contracts.md#3-p0-2-unified-audit-contract-and-real-side-effect-failure-semantics).
+An implementation of document-backed policy **MUST** reject unknown keys
+and rules missing `pattern`.
 
 #### 7.9.5 Preflight
 
@@ -3985,33 +3789,21 @@ posture report (§6.6.5).
 
 #### 7.9.6 Call-site inputs to policy resolution {#796-call-site-inputs-to-policy-resolution-v1240-102}
 
-Policy resolution receives the **call site** — what the module is being called with — as well as which module is being called. Governance keyed on the module alone forces an operator to gate every call to a module in order to gate some of them, which produces audit noise and weakens `requires_approval` from "this needs approval" to "this might". The pipeline holds the data at the point of the decision — the gate is Step 5, and the invocation's arguments and `Context` are in scope there — so this section makes them an input to resolution without introducing a declarative predicate over them.
-
-1. Policy resolution **MUST** receive the call site: the invocation `arguments` and the `Context`, alongside the module ID and annotations.
-2. The built-in pattern rules of §7.9.1 **MUST NOT** consult the call site. A rule set's verdict **MUST** be a function of the module ID and the annotations alone, so that it stays statically auditable and reproducible from the policy document.
-3. The call site exists so that an implementation can carry it into the audit trail and the `apcore.policy.override` event (§9.16.2). What an implementation records **MUST** be the call site's *shape* — which keys were present, their types — and **MUST NOT** be argument values, since rule 4 places this before schema validation and an argument may hold anything, including a secret. This specification defines no policy interface for a host to implement: `ExecutionPolicy` is a concrete type, and making it pluggable is deliberately not specified.
-4. The `arguments` handed to policy resolution have **NOT** been schema-validated: the approval gate is Step 5 and input validation is Step 7 (§12.8). An implementation **MUST** document this, and **MUST NOT** assume the call site is well-formed, present, or of the declared type.
-5. The framework-owned approval token (`_approval_token`, §7.4) **MUST** be stripped from `arguments` **before** policy resolution. §7.4's requirement to remove it "before passing to subsequent steps" does not reach this case on its own: policy resolution happens *inside* Step 5, ahead of any subsequent step. It is a protocol-level key, not caller input; leaving it in place puts a token into the audit trail and the `apcore.policy.override` payload.
-6. Adding the call site **MUST NOT** change the verdict any existing policy produces.
-7. What is required is the **capability**, not one API shape. An implementation **MUST** provide an explicit, backward-compatible entry point for call-site-aware resolution, and **MUST** leave the pre-existing entry point's verdicts unchanged. The form is language-idiomatic and deliberately unconstrained: an added method (`resolve_with_call_site`), keyword-only parameters, or an options object are all conforming. Forcing one shape on three languages would violate [API Surface & Naming Conventions §4](./api-surface-conventions.md), which fixes the noun across SDKs and lets the idiom differ. The constraint is real in one direction: because rule 6 forbids the new inputs from changing any verdict, widening a published signature buys nothing and costs every external caller a compile error, so a language without default arguments or overloading **SHOULD** add a method rather than widen.
-
-!!! note "A declarative argument predicate on `PolicyRule` is deliberately not specified here"
-    ACL rules discriminate on caller, target, identity type, roles, call depth and
-    argument keys (§6.1, §6.1.7); policy rules on module ID alone. Adding an argument
-    predicate to `PolicyRule` would grow a second condition language over the same
-    decision point. If one is specified, it is to be designed jointly with ACL
-    conditions.
+The gate evaluates execution policy on the validated execution snapshot.
+Core strips the resume credential at Step 1, before policy evaluation.
+Built-in module-pattern rules resolve from the module ID and governance
+annotations. An argument-aware host policy belongs in the Step 6 Authorizer
+and receives the detached, validated inputs described in
+[Core Contracts §2.5](./0.35-core-contracts.md#25-merged-approval-gate-single-use-credentials-and-mutation-integrity).
+Audit projections use the redaction and credential rules in Core Contracts §3.
 
 ### 7.10 Conformance
 
-The tiers below grade the approval subsystem alone. They are not the SDK conformance levels of [Conformance](./conformance.md): there, Tiers 1–2 are part of Level 1 (*Approval gate (Phase A)*, MUST) and Tiers 3–4 are part of Level 2 (*Approval Phase B and Execution Policy*, SHOULD).
-
-| Tier | Requirement |
-|-------|-------------|
-| **Tier 1 (Basic)** | `ApprovalHandler` protocol defined. The default gate raises `APPROVAL_DENIED` when a call needs approval and lacks a handler. |
-| **Tier 2 (Standard)** | Step 5 implemented in `call()`, `call_async()`, and `stream()` paths; `AlwaysDenyHandler` and `AutoApproveHandler` provided |
-| **Tier 3 (Full)** | Phase B support (`check_approval_for_call`, `_approval_token`); `CallbackApprovalHandler` provided; approval audit events emitted |
-| **Tier 4 (Governance)** | Execution Policy (§7.9): external override + specificity precedence, `gate_destructive`, `strict` fail-closed, effective-annotations contract, and the `apcore.approval.decision` / `apcore.policy.override` / `apcore.acl.denied` events |
+Conformance follows the approval, admission, audit and outcome contracts in
+[Core Contracts](./0.35-core-contracts.md). Check the composed entry, including
+the required-audit confirmation, authorization and binding rechecks, and
+single-use consumption on resume. The published 0.34.1 baseline records the
+historical approval tiers.
 
 ---
 
@@ -6631,6 +6423,7 @@ The specification and the SDK have independent version numbers. `CHANGELOG.md` r
 
 | Version | Date | Summary | Records |
 |---|---|---|---|
+| 2.0.0 (draft revision 8) | Unreleased | Align approval, budget admission, and error projections with the fixed 0.35 execution pipeline (§7). | [0.35 Core Contracts](./0.35-core-contracts.md) |
 | 2.0.0 (draft revision 7) | Unreleased | Apply the governed observer and timeout contracts to every capability call (§11.8). | [Governance exit decision](./legacy-compatibility-exit.md) |
 | 2.0.0 (draft revision 6) | Unreleased | Move the official ACL rule-engine sections to the APCore Kit specification while preserving every public section anchor as a forwarding stub (§6.1–§6.5). | 0.35 migration ledger §8, [Changelog](https://github.com/apstack/apcore/blob/main/CHANGELOG.md) |
 | 2.0.0 (draft revision 5) | Unreleased | Define in-process call budgets, progress and elicitation, and limit configured regex scans (§5.7.1, §7.4.2, §8.2, §10.6.1). | [#244](https://github.com/aiperceivable/apcore/issues/244), [Changelog](https://github.com/aiperceivable/apcore/blob/main/CHANGELOG.md) |
