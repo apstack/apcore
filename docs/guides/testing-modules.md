@@ -541,7 +541,7 @@ The error detail format is specified in [Schema System](../features/schema-syste
 
 ## 7. Testing error paths
 
-Assert on the error code received by the caller. A module can raise or return `ModuleError` with a domain-specific code. An unexpected Python or TypeScript exception from the module is wrapped as `MODULE_EXECUTE_ERROR`, with the original exception available as the cause. If a provider rejects a call at an earlier gate, test that dispatch never happens.
+Assert on the error code received by the caller. A module can raise or return `ModuleError` with a domain-specific code. An unexpected Python or TypeScript exception from the module is wrapped as `MODULE_EXECUTE_ERROR`. Python retains the original exception as its cause. If a provider rejects a call at an earlier gate, test that dispatch never happens.
 
 === "Python"
 
@@ -602,7 +602,6 @@ Assert on the error code received by the caller. A module can raise or return `M
       const error = await client.call('demo.broken', {}).catch((e: unknown) => e);
       expect(error).toBeInstanceOf(ModuleExecuteError);
       expect((error as ModuleExecuteError).code).toBe('MODULE_EXECUTE_ERROR');
-      expect((error as ModuleExecuteError).cause).toBeInstanceOf(Error);
     });
 
     ```
