@@ -25,12 +25,12 @@ In 5 minutes, you will install an apcore SDK, define a governed business capabil
 
 === "TypeScript"
 
-    In a new project, enable ESM and install the SDK along with TypeBox for schemas.
+    In a new project, enable ESM and install the SDK.
 
     ```bash
     npm init -y
     npm pkg set type=module
-    npm install apcore-js @sinclair/typebox
+    npm install apcore-js
     npm install --save-dev 'typescript@^5.5.0' @types/node@20
     ```
 
@@ -67,12 +67,12 @@ This example defines `billing.refund` as a `destructive` module, verifies that i
 
     from apcore import (
         APCore, APCoreOptions, AllowAllAuthorizer, ApprovalDeniedError,
-        InMemoryGovernedApprovalHandler, NoopAuditSink, SchemaValidationError,
+        InMemoryApprovalHandler, InMemoryAuditSink, SchemaValidationError,
     )
     from pydantic import Field
 
     authorizer = AllowAllAuthorizer()
-    audit_sink = NoopAuditSink()
+    audit_sink = InMemoryAuditSink()
     client = APCore(options=APCoreOptions(authorizer=authorizer, audit_sink=audit_sink))
 
 
@@ -97,7 +97,7 @@ This example defines `billing.refund` as a `destructive` module, verifies that i
         registry=client.registry,
         authorizer=authorizer,
         audit_sink=audit_sink,
-        approval_handler=InMemoryGovernedApprovalHandler(default_decision="approved"),
+        approval_handler=InMemoryApprovalHandler(default_decision="approved"),
     ))
 
     # 3. Valid calls run and return validated output.
@@ -121,40 +121,44 @@ This example defines `billing.refund` as a `destructive` module, verifies that i
 
     ```typescript
     import assert from 'node:assert/strict';
-    import { Type } from '@sinclair/typebox';
     import {
       APCore,
       AllowAllAuthorizer,
       ApprovalDeniedError,
-      InMemoryGovernedApprovalHandler,
-      NoopAuditSink,
+      InMemoryApprovalHandler,
+      InMemoryAuditSink,
       SchemaValidationError,
       createAnnotations,
     } from 'apcore-js';
 
     const authorizer = new AllowAllAuthorizer();
-    const auditSink = new NoopAuditSink();
+    const auditSink = new InMemoryAuditSink();
     const client = new APCore({ authorizer, auditSink });
 
-    const refund = client.module({
-      id: 'billing.refund',
+    await client.register('billing.refund', {
       description: 'Issue a refund for an order',
       annotations: createAnnotations({ destructive: true }),
-      inputSchema: Type.Object({
-        order_id: Type.String(),
-        amount_cents: Type.Integer({ minimum: 1 }),
-      }),
-      outputSchema: Type.Object({
-        refunded: Type.String(),
-        amount_cents: Type.Integer(),
-      }),
-      execute: (inputs) => ({
+      inputSchema: {
+        type: 'object',
+        properties: {
+          order_id: { type: 'string' },
+          amount_cents: { type: 'integer', minimum: 1 },
+        },
+        required: ['order_id', 'amount_cents'],
+      },
+      outputSchema: {
+        type: 'object',
+        properties: {
+          refunded: { type: 'string' },
+          amount_cents: { type: 'integer' },
+        },
+        required: ['refunded', 'amount_cents'],
+      },
+      execute: (inputs: Record<string, unknown>) => ({
         refunded: inputs.order_id as string,
         amount_cents: inputs.amount_cents as number,
       }),
     });
-
-    await refund.registration;
 
     // 1. Destructive modules fail closed until an approval handler is attached.
     await assert.rejects(
@@ -167,7 +171,7 @@ This example defines `billing.refund` as a `destructive` module, verifies that i
       registry: client.registry,
       authorizer,
       auditSink,
-      approvalHandler: new InMemoryGovernedApprovalHandler('approved'),
+      approvalHandler: new InMemoryApprovalHandler('approved'),
     });
 
     // 3. Valid calls run and return validated output.
@@ -197,7 +201,7 @@ This example defines `billing.refund` as a `destructive` module, verifies that i
     use apcore::errors::ModuleError;
     use apcore::{
         APCore, AllowAllAuthorizer, Context, ErrorCode, GovernedClientOptions,
-        GovernedConfig, InMemoryGovernedApprovalHandler, Module, ModuleAnnotations, NoopAuditSink,
+        GovernedConfig, InMemoryApprovalHandler, InMemoryAuditSink, Module, ModuleAnnotations,
     };
     use async_trait::async_trait;
     use serde_json::{json, Value};
@@ -253,7 +257,7 @@ This example defines `billing.refund` as a `destructive` module, verifies that i
         // 1. Destructive modules fail closed until an approval handler is configured.
         let mut governance = GovernedConfig::default();
         governance.authorizer = Some(Arc::new(AllowAllAuthorizer));
-        governance.audit_sink = Some(Arc::new(NoopAuditSink));
+        governance.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
         let without_approval = APCore::in_memory_governed(GovernedClientOptions {
             governed_config: governance.clone(),
             ..Default::default()
@@ -271,7 +275,7 @@ This example defines `billing.refund` as a `destructive` module, verifies that i
         assert_eq!(denied.code, ErrorCode::ApprovalDenied);
 
         // 2. Configure a governed approval handler.
-        governance.approval_handler = Some(Arc::new(InMemoryGovernedApprovalHandler::new("approved")));
+        governance.approval_handler = Some(Arc::new(InMemoryApprovalHandler::new("approved")));
         let client = APCore::in_memory_governed(GovernedClientOptions {
             governed_config: governance,
             ..Default::default()
@@ -307,8 +311,8 @@ This example defines `billing.refund` as a `destructive` module, verifies that i
 
     Save the example as `src/main.rs` in your Cargo project and run `cargo run`.
 
-!!! note "Replace `AutoApproveHandler` before production"
-    `AutoApproveHandler` is useful for local tests and demos. In production, wire a `CallbackApprovalHandler` or human review workflow — see the [Approval Flow cookbook](./guides/cookbook-approval-flow.md).
+!!! note "Replace the automatic approval decision before production"
+    An `InMemoryApprovalHandler` configured to approve every request is useful for local tests and demos. In production, connect an `ApprovalHandler` to your human review workflow. See the [Approval Flow cookbook](./guides/cookbook-approval-flow.md).
 
 <span id="3-preflight-validation"></span>
 

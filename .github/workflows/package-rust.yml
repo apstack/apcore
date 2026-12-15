@@ -38,12 +38,6 @@ jobs:
         with:
           ref: ${{ inputs.release_commit }}
           persist-credentials: false
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          repository: apstack/apcore-kit
-          ref: ${{ vars.APCORE_KIT_CONFORMANCE_REF || 'main' }}
-          path: apcore-kit-source
-          persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: 1.86.0
@@ -113,7 +107,8 @@ jobs:
               archive = Path("target/package") / f"apcore-macros-{workspace_macro}.crate"
               assert sha256(archive.read_bytes()).hexdigest() == macro["checksum"]
           PYTHON
-      - name: Run downstream examples against the packaged crate
+      - name: Run downstream Core examples against the packaged crate
+        id: core_consumer
         shell: bash
         env:
           CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
@@ -136,7 +131,6 @@ jobs:
             cargo +1.100.0 tree --manifest-path sdk/Cargo.toml --features macros --edges normal
           fi
           cargo +1.100.0 tree --manifest-path sdk/Cargo.toml --locked --features macros --edges normal
-          python3 "$GITHUB_WORKSPACE/apcore-kit-source/scripts/stage-rust-release.py" "$temporary/kit"
           cp sdk/Cargo.lock Cargo.lock
           python3 "$GITHUB_WORKSPACE/conformance/extract_doc_examples.py" rust "$temporary"
           cat > Cargo.toml <<'EOF'
@@ -148,7 +142,6 @@ jobs:
 
           [dependencies]
           apcore = { path = "sdk", features = ["macros"] }
-          apcore-kit = { path = "kit", default-features = false, features = ["config"], optional = true }
           async-trait = "0.1.92"
           futures-util = "0.3"
           schemars = "0.8"
@@ -156,20 +149,12 @@ jobs:
           serde_json = "1"
           tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
-          [features]
-          host-example = ["dep:apcore-kit"]
-
           [patch.crates-io]
           apcore = { path = "sdk" }
 
           [[bin]]
           name = "quick-start"
           path = "quick-start/example.rs"
-
-          [[bin]]
-          name = "governed-stream"
-          path = "governed-stream/example.rs"
-          required-features = ["host-example"]
 
           [[bin]]
           name = "typed-module"
@@ -180,9 +165,36 @@ jobs:
           path = "invocation-budget/example.rs"
           EOF
           (cd quick-start && cargo run --quiet --manifest-path ../Cargo.toml --bin quick-start)
-          (cd governed-stream && cargo +1.100.0 run --locked --quiet --manifest-path ../Cargo.toml --features host-example --bin governed-stream)
           (cd typed-module && cargo run --locked --quiet --manifest-path ../Cargo.toml --bin typed-module)
           (cd invocation-budget && cargo run --locked --quiet --manifest-path ../Cargo.toml --bin invocation-budget)
+          printf 'consumer=%s\n' "$temporary" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: apstack/apcore-kit
+          ref: ${{ vars.APCORE_KIT_CONFORMANCE_REF || 'main' }}
+          path: apcore-kit-source
+          persist-credentials: false
+      - name: Verify governed streaming with Kit
+        shell: bash
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+          CORE_CONSUMER: ${{ steps.core_consumer.outputs.consumer }}
+        run: |
+          cd "$CORE_CONSUMER"
+          python3 "$GITHUB_WORKSPACE/apcore-kit-source/scripts/stage-rust-release.py" "$CORE_CONSUMER/kit"
+          python3 - <<'PY'
+          from pathlib import Path
+
+          manifest = Path("Cargo.toml")
+          text = manifest.read_text().replace(
+              "[dependencies]\n",
+              '[dependencies]\napcore-kit = { path = "kit", default-features = false, features = ["config"] }\n',
+          )
+          manifest.write_text(text + '\n[[bin]]\nname = "governed-stream"\npath = "governed-stream/example.rs"\n')
+          PY
+          # Add Kit to the consumer lockfile seeded from the packaged SDK.
+          cargo +1.100.0 tree --edges normal >/dev/null
+          (cd governed-stream && cargo +1.100.0 run --locked --quiet --manifest-path ../Cargo.toml --bin governed-stream)
       - name: Name the prepared artifact
         id: archive
         env:
