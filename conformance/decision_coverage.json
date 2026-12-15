@@ -67,13 +67,13 @@
       "cases": [],
       "sdk_tests": {
         "python": [
-          "tests/test_core_executor_spec.py::test_call_input_module_id_over_length"
+          "tests/test_executor.py::TestCallEdgeCases::test_call_rejects_over_length_module_id_at_entry"
         ],
         "typescript": [
           "tests/test-executor.test.ts"
         ],
         "rust": [
-          "tests/core_executor_spec.rs::call_rejects_an_over_length_module_id_at_the_entry_guard"
+          "tests/conformance_035_core_contracts.rs::call_rejects_over_length_module_id_at_entry"
         ]
       },
       "discriminates": "The discriminator is WHICH CODE comes back, not that an error comes back at all. The registry enforces the same bound one step later, so an SDK with no entry check still fails the call \u2014 with INVALID_MODULE_ID replaced by MODULE_NOT_FOUND, from the wrong layer, after building the PipelineContext the guard exists to avoid. A test asserting only `raises`/`rejects` passes in both worlds.\n\nPaired with an AT-BOUND test: an id of exactly MAX_MODULE_ID_LENGTH must pass the guard and reach the registry (MODULE_NOT_FOUND). The two together pin the boundary; 'over-length is refused' alone is also satisfied by an off-by-one that refuses the bound itself.\n\nVerified red in apcore-rust by disabling the entry-guard length check, which turns the code from INVALID_MODULE_ID into MODULE_NOT_FOUND and reddens exactly the over-length test."
@@ -744,7 +744,7 @@
           "tests/governance-union.test.ts"
         ],
         "rust": [
-          "tests/test_approval_gate_decides_from_live_module.rs"
+          "tests/conformance_035_core_contracts.rs::test_final_snapshot_approval_binding_fixture"
         ]
       }
     },
@@ -795,7 +795,7 @@
       "discriminates": "Real calls distinguish a missing, allowing, or denying authorizer and an approving or rejecting approval provider. The cases assert the dispatch count and what governance_state() reports. A required approval without a provider prevents dispatch even when the caller is authorized.",
       "sdk_tests": {
         "python": [
-          "tests/test_gate_provider_binding.py"
+          "tests/conformance/test_gate_provider_binding.py::test_gate_provider_binding"
         ],
         "typescript": [
           "tests/test-gate-provider-binding.test.ts"
@@ -810,18 +810,7 @@
         "config/gate_step_configure.json#approval_gate_pure_true_rejected",
         "config/gate_step_configure.json#non_gate_step_unaffected"
       ],
-      "discriminates": "The rejected cases are red for an implementation that accepts the weakening field; non_gate_step_unaffected and gate_timeout_ms_accepted are red for one that over-rejects every configure entry on a gate.",
-      "sdk_tests": {
-        "python": [
-          "tests/test_gate_step_configure.py"
-        ],
-        "typescript": [
-          "tests/test-gate-step-configure.test.ts"
-        ],
-        "rust": [
-          "tests/test_gate_step_configure.rs"
-        ]
-      }
+      "discriminates": "Core 0.35 retires editable pipeline configuration. Kit 0.3 rejects the retired pipeline key at app assembly with CONFIG_INVALID, including both formerly allowed settings and settings that could weaken a governance gate. The Kit fixtures keep the archived case IDs."
     },
     "D-131": {
       "title": "built-in logging middleware logs the captured values",

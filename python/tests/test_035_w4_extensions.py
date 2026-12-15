@@ -809,4 +809,3 @@ async def test_w5_iv19_real_step_timed_trace_and_public_lifecycle_compose() -> N
     assert rep.status == "completed"
     assert rep.event_flush == "completed"
     assert seen_ids == [source.operation_id]
-

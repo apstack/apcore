@@ -335,7 +335,7 @@ The following requirements are not met by the SDK implementations in this reposi
 
 ## 8. Conformance Test Fixtures
 
-The repository ships **60 cross-language fixture files** under `conformance/fixtures/` covering **791 test cases**. `conformance-integrity` checks these two numbers, §8.1's per-fixture counts and its Total row against the fixtures themselves. Each fixture is consumed by all three SDK test runners (§5.2). An SDK declaring a conformance level **MUST** pass every fixture whose tested feature is required at that level (§5.3).
+The repository ships **60 cross-language fixture files** under `conformance/fixtures/` covering **795 test cases**. `conformance-integrity` checks these two numbers, §8.1's per-fixture counts and its Total row against the fixtures themselves. Each fixture is consumed by all three SDK test runners (§5.2). An SDK declaring a conformance level **MUST** pass every fixture whose tested feature is required at that level (§5.3).
 
 The closed JSON `InvocationOutcome` projection validated by SDK outcome tests is defined by [`schemas/invocation-outcome.schema.json`](https://github.com/apstack/apcore/blob/main/schemas/invocation-outcome.schema.json).
 
@@ -345,7 +345,7 @@ The closed JSON `InvocationOutcome` projection validated by SDK outcome tests is
 |---------|------:|----------------|
 | [`canonicalize_name`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/canonicalize_name.json) | 32 | Public bare-name normalization: ASCII punctuation repair, underscore preservation, non-throwing diagnostics and length limits (§2.2.1) |
 | [`annotations_extra_round_trip`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/annotations_extra_round_trip.json) | 12 | `ModuleAnnotations.extra` wire-format round-trip (spec §4.4.1) |
-| [`approval_gate`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/approval_gate.json) | 11 | Approval gate enforcement at Executor Step 5 (spec §7.4) |
+| [`approval_gate`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/approval_gate.json) | 12 | Approval gate enforcement at Executor Step 5 (spec §7.4) |
 | [`approval_request_fields`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/approval_request_fields.json) | 2 | `ApprovalRequest` carries `caller_id` (read straight off `Context.caller_id` — null on a top-level call, never the `@external` ACL sentinel) and `action` (= `module_id`), populated by the approval gate at Executor Step 5 (spec §7.3.1, D-03) |
 | [`approval_startup_report`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/approval_startup_report.json) | 3 | Required approvals remain enforced in preflight and dispatch without a provider |
 | [`call_budget`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/call_budget.json) | 3 | Call-tree reservations, actual-cost settlement, and count and cost exhaustion |
@@ -397,13 +397,13 @@ The closed JSON `InvocationOutcome` projection validated by SDK outcome tests is
 | [`artifact_reference`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/artifact_reference.json) | 34 | Opt-in artifact reference wire shape, media and byte assertions, and schema validation |
 | [`durable_input`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/durable_input.json) | 28 | Durable input request shape and resume binding to identity, caller, deadline, and answer |
 | [`two_phase_authorization`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/two_phase_authorization.json) | 8 | Two-phase `Authorizer` pre-admission, `allow_conditional`, `MODULE_DISABLED` masking, and `check_visibility()` hints (0.35 P0-1) |
-| [`final_snapshot_approval_binding`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/final_snapshot_approval_binding.json) | 9 | Live-OR-registry merge, Step 7 read-only verify vs Step 8 atomic single-use consume, concurrent resume, and governed missing-handler enforcement (0.35 P0-1) |
+| [`final_snapshot_approval_binding`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/final_snapshot_approval_binding.json) | 12 | Live-OR-registry merge, Step 7 read-only verify vs Step 8 atomic single-use consume, concurrent resume, and governed missing-handler enforcement (0.35 P0-1) |
 | [`audit_side_effect_semantics`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/audit_side_effect_semantics.json) | 9 | Pre-dispatch `intent` reservation, post-dispatch `AUDIT_POST_COMMIT_FAILED` and `fail_open` retry clamping, settlement before `on_error` and `after`, preservation of the module result, and credential redaction (0.35 P0-2) |
 | [`registry_generation_replace`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/registry_generation_replace.json) | 7 | Slot-qualified `GenerationHandle`, conditional `commit_replace`, `MODULE_RELOAD_CONFLICT`, `disable`/`enable` generation increments, and lease pinning (0.35 §4) |
 | [`cancel_reason_and_clock`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/cancel_reason_and_clock.json) | 6 | `CancelReason` escalation precedence, parent-child transitions, deadline race error codes, and injectable `Clock` (0.35 §5) |
 | [`perception_pure_memory`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/perception_pure_memory.json) | 10 | `ErrorHistory` eviction and fingerprint normalization/deduplication, `UsageCollector`, and `ThresholdAlertMiddleware` hysteresis (0.35 §6) |
 | [`schema_redaction`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_redaction.json) | 8 | Schema-directed combinator redaction and in-memory field and value pattern matching with correlation fields preserved (D-152 and 0.35 migration ledger §7.4) |
-| **Total** | **791** | **60 fixtures** |
+| **Total** | **795** | **60 fixtures** |
 
 ### 8.2 Loading Fixtures from a Test Runner
 

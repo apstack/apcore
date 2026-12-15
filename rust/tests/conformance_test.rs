@@ -1523,8 +1523,8 @@ async fn conformance_approval_gate() {
     /// instance, because that is the binding PROTOCOL_SPEC §7.4 Step 5 gates on
     /// (`annotations = module.annotations`). The descriptor below carries the
     /// same value, so this driver deliberately does NOT discriminate between
-    /// the two sources — `tests/test_approval_gate_decides_from_live_module.rs`
-    /// is the case that makes them disagree.
+    /// the two sources. The final-snapshot approval-binding fixture drives
+    /// disagreeing live and registered approval flags.
     struct SensitiveModule {
         requires_approval: bool,
     }

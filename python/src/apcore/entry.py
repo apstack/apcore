@@ -1041,4 +1041,3 @@ class BoundEntry:
 
     async def close(self) -> None:
         self._closed = True
-

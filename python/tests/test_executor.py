@@ -24,7 +24,7 @@ from apcore.errors import (
     SchemaValidationError,
 )
 from apcore.executor import Executor, ExecutorSettings
-from apcore.registry import Registry
+from apcore.registry import MAX_MODULE_ID_LENGTH, Registry
 
 # === Test Schemas ===
 
@@ -426,6 +426,16 @@ class TestCallEdgeCases:
         ex = _make_executor()
         with pytest.raises(InvalidInputError):
             ex.call("", {"name": "Alice"})
+
+    def test_call_rejects_over_length_module_id_at_entry(self) -> None:
+        executor = _make_executor()
+        at_bound = "demo." + "a" * (MAX_MODULE_ID_LENGTH - len("demo."))
+        with pytest.raises(InvalidInputError) as invalid:
+            executor.call(at_bound + "a", {})
+        assert invalid.value.code == "INVALID_MODULE_ID"
+        with pytest.raises(ModuleNotFoundError) as missing:
+            executor.call(at_bound, {})
+        assert missing.value.code == "MODULE_NOT_FOUND"
 
     def test_none_inputs_treated_as_empty(self) -> None:
         """inputs=None is treated as {}."""

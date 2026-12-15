@@ -1,7 +1,7 @@
 {
   "_comment": "What reads each declared configuration key. Enforced by conformance/check_config_key_consumers.py.\n\nconfig_key_governance.json pins that every declared key is ACCEPTED — the three SDKs agree on the key set and the default table. Nothing pinned that any key is READ, and 29 of 61 were not (apcore#118). This file is the missing half: every key states what consumes it, or states that nothing does and why.\n\nSTATUSES\n  live      — a probe in the checker SETS THE KEY through Config.set (enforced: the checker records what each probe writes and rejects one that never writes its own key) and observes an effect OUTSIDE Config, on a path the LIBRARY ITSELF drives — APCore(config=...), BindingLoader.load_bindings(..., cfg), the executor's stream merge. Three things have each produced a false `live` and each is excluded by one clause above: reading the value back from Config proves plumbing, not consumption (four observability.* keys round-trip perfectly and are consumed by nothing); reaching the behaviour by another door proves the behaviour, not the key (acl.default_effect's probe built ACL(default_effect=...) directly); and driving a helper nothing else calls proves the helper, not the library (obs.redaction.* is read only by RedactionConfig.from_config, which no SDK's src/ invokes).\n  partial   — something reads it, but not on the path an operator would expect. The reason must say what the gap is.\n  inert     — nothing reads it. A written decision, not an accident; the reason must say what was measured.\n  unaudited — not yet examined. NOT a claim that the key works.\n\nThe `ratchet` counts may fall and may not rise. Lower a ceiling in the same change that fixes or audits a key; that is what turns apcore#118 from a report into a number that has to go down.\n\nTHE RATCHET IS A LEDGER, NOT A NUMBER. Each `ratchet` ceiling MUST equal the `to` of the last `ratchet_history` entry for that status, and the entries MUST chain (`from` == the previous `to`). Editing a ceiling on its own therefore fails the checker: the number and the ledger stop agreeing. A RISE additionally requires a `reason` and a `keys` list naming the keys that moved, and each named key must actually hold that status. Falls need an entry too, so the chain stays continuous, but no `keys`.\n\nThis exists because the previous rule — \"may fall, may not rise\" — was enforced by a code comment, and the first raise under it (inert 18 -> 19 on 2026-09-10) was made in the same commit that changed the number. A ceiling guarded only by review is guarded only when someone looks.",
   "ratchet": {
-    "inert": 23,
+    "inert": 25,
     "unaudited": 0
   },
   "keys": {
@@ -232,19 +232,19 @@
     "pipeline.configure": {
       "status": "live",
       "probe": "pipeline.configure",
-      "reason": "Kit App consumes this key at governed startup and rejects attempts to weaken protected PEP steps. The 0.35 migration ledger sections 1.2 and 2 supersede legacy client mutation and retain fail-fast validation.",
+      "reason": "Kit 0.3 rejects any explicitly declared pipeline section at App startup with CONFIG_INVALID, including empty or previously supported settings.",
       "tracking": "https://github.com/aiperceivable/apcore/issues/118"
     },
     "pipeline.remove": {
       "status": "live",
       "probe": "pipeline.remove",
-      "reason": "Kit App consumes this key at governed startup and rejects removal of protected PEP steps. The 0.35 migration ledger sections 1.2 and 2 supersede the mutable legacy assembly.",
+      "reason": "Kit 0.3 rejects any explicitly declared pipeline section at App startup with CONFIG_INVALID, including empty or previously supported settings.",
       "tracking": "https://github.com/aiperceivable/apcore/issues/118"
     },
     "pipeline.steps": {
       "status": "live",
       "probe": "pipeline.steps",
-      "reason": "Kit App validates declared steps and explicitly rejects changes to its fixed governed pipeline. The migration ledger sections 1.2 and 2 retain caller-surface configuration validation and disallow weakening mandatory security gates.",
+      "reason": "Kit 0.3 rejects any explicitly declared pipeline section at App startup with CONFIG_INVALID, including empty or previously supported settings.",
       "tracking": "https://github.com/aiperceivable/apcore/issues/118"
     },
     "project.name": {
@@ -341,12 +341,12 @@
       "probe": "validation.binding.version_require_semver"
     },
     "validation.pipeline.step_name_max_length": {
-      "status": "live",
-      "probe": "validation.pipeline.step_name_max_length"
+      "status": "inert",
+      "reason": "The compatibility schema still declares this bound. Kit 0.3 rejects the editable pipeline at App startup, so there is no custom step to which the bound can apply."
     },
     "validation.pipeline.timeout_ms_max": {
-      "status": "live",
-      "probe": "validation.pipeline.timeout_ms_max"
+      "status": "inert",
+      "reason": "The compatibility schema still declares this bound. Kit 0.3 rejects the editable pipeline at App startup, so there is no custom step to which the bound can apply."
     },
     "version": {
       "status": "live",
@@ -573,6 +573,17 @@
       "date": "2026-12-11",
       "keys": ["sys_modules.control.overrides_path"],
       "reason": "The checker now reads Kit's config governance fixture. Kit removes the disk-writing OverridesStore; system.control.update_config applies in-memory settings."
+    },
+    {
+      "status": "inert",
+      "from": 23,
+      "to": 25,
+      "date": "2026-12-15",
+      "keys": [
+        "validation.pipeline.step_name_max_length",
+        "validation.pipeline.timeout_ms_max"
+      ],
+      "reason": "Kit 0.3 retires editable pipeline steps. These two bounds still appear in the compatibility schema, but there is no runtime step compiler to apply them."
     }
   ]
 }

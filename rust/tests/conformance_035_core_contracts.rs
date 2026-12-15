@@ -97,6 +97,30 @@ fn deadline_probe(clock: Arc<FakeClock>, authorizer: CallbackAuthorizer) -> Exec
 }
 
 #[tokio::test]
+async fn call_rejects_over_length_module_id_at_entry() {
+    let mut config = GovernedConfig::default();
+    config.authorizer = Some(Arc::new(AllowAllAuthorizer));
+    config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
+    let executor = Executor::in_memory_governed(Registry::new(), config);
+    let prefix = "demo.";
+    let at_bound = format!(
+        "{prefix}{}",
+        "a".repeat(apcore::registry::registry::MAX_MODULE_ID_LENGTH - prefix.len())
+    );
+    let too_long = format!("{at_bound}a");
+    let invalid = executor
+        .call(&too_long, json!({}), None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.code, ErrorCode::InvalidModuleId);
+    let missing = executor
+        .call(&at_bound, json!({}), None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, ErrorCode::ModuleNotFound);
+}
+
+#[tokio::test]
 async fn test_dispatched_timeout_obeys_module_idempotence() {
     struct PendingModule {
         started: Arc<tokio::sync::Notify>,
