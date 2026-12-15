@@ -374,10 +374,12 @@ async fn checkpoint_a3_approval_scope_five_fields_and_revocation() {
             .await
             .valid
     );
-    assert!(!store
-        .consume_scoped(&cred, Some(&base_binding), 10, None)
-        .await
-        .consumed);
+    assert!(
+        !store
+            .consume_scoped(&cred, Some(&base_binding), 10, None)
+            .await
+            .consumed
+    );
 }
 
 #[test]

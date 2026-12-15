@@ -68,6 +68,7 @@ pub struct InvocationSnapshot {
 }
 
 type SlotLockMap = Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>;
+type OutcomeObserverRegistration = (u64, Arc<dyn crate::resources::OutcomeObserver>);
 
 /// Configuration for Governed Assembly Mode on [`crate::Executor`].
 #[derive(Clone)]
@@ -91,7 +92,7 @@ pub struct GovernedConfig {
     pub last_diagnostic: Arc<Mutex<Option<AuditRecoveryPayload>>>,
     diagnostics: Arc<Mutex<VecDeque<(String, AuditRecoveryPayload)>>>,
     slot_locks: Arc<SlotLockMap>,
-    extra_outcome_observers: Arc<Mutex<Vec<(u64, Arc<dyn crate::resources::OutcomeObserver>)>>>,
+    extra_outcome_observers: Arc<Mutex<Vec<OutcomeObserverRegistration>>>,
     next_observer_id: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -1225,7 +1226,7 @@ async fn admit_steps_1_to_6(
             format!("Module is disabled: {module_id}"),
         ));
     }
-    if let Some(tr) = trace.as_deref_mut() {
+    if let Some(tr) = trace {
         tr.record("post_validation_authorization", clock);
     }
 
@@ -1453,8 +1454,6 @@ struct Step8PermitGuard {
     audit_disabled: bool,
     audit_status: Option<AuditStatus>,
     abort_error_code: Option<String>,
-    cancelled: bool,
-    timed_out: bool,
     armed: bool,
 }
 
@@ -1465,17 +1464,12 @@ impl Step8PermitGuard {
             audit_disabled,
             audit_status: None,
             abort_error_code: None,
-            cancelled: false,
-            timed_out: false,
             armed: true,
         }
     }
 
     fn set_abort_code(&mut self, code: impl Into<String>) {
-        let code = code.into();
-        self.cancelled = code == "EXECUTION_CANCELLED";
-        self.timed_out = code == "MODULE_TIMEOUT";
-        self.abort_error_code = Some(code);
+        self.abort_error_code = Some(code.into());
     }
 
     fn set_abort(&mut self, code: impl Into<String>, status: AuditStatus) {
@@ -1506,8 +1500,8 @@ impl Drop for Step8PermitGuard {
             commit_state: CommitState::NotApplicable,
             audit_status,
             error_code: self.abort_error_code.clone(),
-            timed_out: self.timed_out,
-            cancelled: self.cancelled,
+            timed_out: self.abort_error_code.as_deref() == Some("MODULE_TIMEOUT"),
+            cancelled: self.abort_error_code.as_deref() == Some("EXECUTION_CANCELLED"),
         };
         for p in &self.permits {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1659,7 +1653,8 @@ fn step9_open_error(error: ModuleError, commit_state: CommitState) -> Step9OpenE
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+// Keep resource acquisition together with each failure path that unwinds it.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn open_step9_resources(
     config: &GovernedConfig,
     context: &mut Context<Value>,
@@ -1903,6 +1898,8 @@ async fn poll_until_cancelled_or_cleaned<F: Future>(
 
 /// Share a generation lease between Step 11 and the tracked module task so
 /// audit and cooperative cleanup can settle in either order.
+// Pass the lease, guard, and budget explicitly so the tracked task holds each until cleanup.
+#[allow(clippy::too_many_arguments)]
 async fn execute_tracked_unary(
     admission: &Steps1To6,
     context: &Context<Value>,
@@ -2355,7 +2352,8 @@ async fn admit_steps_7_and_8(
             action: module_id.to_string(),
             binding: Some(binding.clone()),
             attempt_id: Some(attempt_id.to_string()),
-            audit_required: !config.audit_disabled && config.audit_failure_policy == AuditFailurePolicy::FailClosed,
+            audit_required: !config.audit_disabled
+                && config.audit_failure_policy == AuditFailurePolicy::FailClosed,
             ..ApprovalRequest::default()
         };
         let res = match await_approval_with_deadline(handler.request_approval(&req), context, clock)
@@ -3077,7 +3075,7 @@ async fn admit_steps_7_and_8(
     };
 
     let acquired_permits = permit_guard.disarm();
-    if let Some(tr) = trace.as_deref_mut() {
+    if let Some(tr) = trace {
         tr.record("dispatch_admission", clock);
     }
     let lease = Arc::new(lease);
@@ -3502,7 +3500,7 @@ async fn settle_outcome(
     if let Some(rec) = recorder {
         rec.record_governed_observers(observer_failed, &out);
     }
-    if let Some(tr) = trace.as_deref_mut() {
+    if let Some(tr) = trace {
         tr.record("audit_outcome", clock);
     }
     Ok(out)
@@ -3650,7 +3648,6 @@ pub(crate) async fn run_governed_call_with_trace_managed(
     )
     .await?;
     let last_step_ms = trace_rec.last_step_ms;
-    drop(trace_rec);
 
     let config_owned = config.clone();
     let module_id_owned = module_id.to_string();
@@ -3966,19 +3963,14 @@ pub(crate) async fn run_governed_call_with_trace_managed(
             child_token,
             completed: false,
         };
-        match rx.await {
-            Ok(res) => {
-                waiter_guard.completed = true;
-                res
-            }
-            Err(_) => {
-                waiter_guard.completed = true;
-                Err(ModuleError::new(
-                    ErrorCode::GeneralInternalError,
-                    "Runtime attempt task terminated unexpectedly before publishing outcome",
-                ))
-            }
-        }
+        let result = rx.await;
+        waiter_guard.completed = true;
+        result.map_err(|_| {
+            ModuleError::new(
+                ErrorCode::GeneralInternalError,
+                "Runtime attempt task terminated unexpectedly before publishing outcome",
+            )
+        })?
     } else {
         step9_to_11.await
     }

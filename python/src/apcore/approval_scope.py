@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import threading
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping, Protocol, Sequence, runtime_checkable
 
@@ -169,7 +170,7 @@ class ScopedApprovalStore:
     and ApprovalAuditCoordinator with independent decision / audit_gate / consumption states.
     """
 
-    def __init__(self, *, authoritative_now_ms: Any = None) -> None:
+    def __init__(self, *, authoritative_now_ms: Callable[[], int] | None = None) -> None:
         self._lock = threading.Lock()
         self._by_credential: dict[str, _ScopedGrantRecord] = {}
         self._by_correlation: dict[str, _ScopedGrantRecord] = {}

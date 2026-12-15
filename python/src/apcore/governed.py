@@ -33,6 +33,7 @@ from apcore.approval import (
     ApprovalRequest,
     ApprovalResult,
 )
+from apcore.approval_scope import AuditGateConfirmResult
 from apcore.audit import (
     AuditAck,
     AuditFailurePolicy,
@@ -40,6 +41,7 @@ from apcore.audit import (
     AuditRecord,
     AuditRecoveryPayload,
     AuditSink,
+    CommitState,
     ExecutionState,
     ModuleOutcome,
 )
@@ -1052,7 +1054,9 @@ async def _admit_steps_1_to_6(
     # Step 4: Declared pure input normalization (never sees credential).
     normalized = deepcopy(business_inputs)
     for normalizer in config.normalizers:
-        normalize_member = getattr(normalizer, "normalize", None)
+        normalize_member: Callable[[str, dict[str, Any]], dict[str, Any]] | None = getattr(
+            normalizer, "normalize", None
+        )
         if callable(normalize_member):
             result = normalize_member(module_id, normalized)
         elif callable(normalizer):
@@ -1368,10 +1372,12 @@ async def _admit_steps_7_and_8(
     else:
         delegation_chain = ()
     auth_constraints: dict[str, Any] = {}
-    if getattr(ident, "issuer", None):
-        auth_constraints["issuer"] = str(ident.issuer)
-    if getattr(ident, "type", None):
-        auth_constraints["identity_type"] = str(ident.type)
+    issuer = getattr(ident, "issuer", None)
+    if issuer:
+        auth_constraints["issuer"] = str(issuer)
+    identity_type = getattr(ident, "type", None)
+    if identity_type:
+        auth_constraints["identity_type"] = str(identity_type)
 
     authority_scope = canonicalize_authority_scope(
         permissions=[str(p) for p in raw_perms] if isinstance(raw_perms, (list, tuple, set, frozenset)) else (),
@@ -1662,7 +1668,9 @@ async def _admit_steps_7_and_8(
                         )
                     confirmed = False
                     coordinator = config.approval_audit_coordinator or config.approval_handler
-                    confirm = getattr(coordinator, "confirm_approval_audit", None)
+                    confirm: Callable[[str, str, str, str | None], Awaitable[AuditGateConfirmResult]] | None = (
+                        getattr(coordinator, "confirm_approval_audit", None)
+                    )
                     if approval_correlation_id is not None and callable(confirm):
                         try:
                             coord_res = await _await_with_cancellation(
@@ -2718,7 +2726,7 @@ async def _open_step9_resources(
     deadline_ms: int | None,
     check_boundary: Callable[[], None],
     is_stream: bool,
-) -> tuple[list[Any], Any, str]:
+) -> tuple[list[Any], Any, CommitState]:
     """Open Step 9 ResourceFactories and optional UnitOfWorkFactory, binding scoped views to context."""
     from apcore.cancel import CancelToken
     from apcore.resources import ResourceScope, make_readonly_resource_map
@@ -2743,7 +2751,7 @@ async def _open_step9_resources(
     injected: dict[Any, Any] = {}
     uow: Any = None
     has_uow = config.unit_of_work_factory is not None
-    initial_commit_state = "not_started" if has_uow else "not_applicable"
+    initial_commit_state: CommitState = "not_started" if has_uow else "not_applicable"
 
     try:
         for factory in config.resource_factories:

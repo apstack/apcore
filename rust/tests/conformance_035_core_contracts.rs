@@ -535,9 +535,16 @@ impl ApprovalHandler for SpyApprovalHandler {
         if self.mode == "expire_before_consume" {
             self.clock.advance(100);
         }
-        if matches!(self.mode.as_str(), "revoke_after_verify" | "revoke_other_partition") {
+        if matches!(
+            self.mode.as_str(),
+            "revoke_after_verify" | "revoke_other_partition"
+        ) {
             assert!(res.valid);
-            let partition = if self.mode == "revoke_after_verify" { "default" } else { "other" };
+            let partition = if self.mode == "revoke_after_verify" {
+                "default"
+            } else {
+                "other"
+            };
             self.inner.bump_revocation_epoch(partition)?;
         }
         Ok(res)
@@ -661,8 +668,12 @@ async fn test_final_snapshot_approval_binding_fixture() {
         if let Some(cred) = supply_cred {
             if matches!(
                 mode.as_str(),
-                "valid_single_use" | "expire_before_consume" | "consume_timeout"
-                    | "revoke_after_verify" | "revoke_other_partition" | "rebind_partition_epoch"
+                "valid_single_use"
+                    | "expire_before_consume"
+                    | "consume_timeout"
+                    | "revoke_after_verify"
+                    | "revoke_other_partition"
+                    | "rebind_partition_epoch"
             ) {
                 let exp = if mode == "expire_before_consume" {
                     Some(1050)
@@ -708,13 +719,16 @@ async fn test_final_snapshot_approval_binding_fixture() {
         gov.policy = Some(policy);
         gov.clock = Some(clock.clone());
         if mode == "rebind_partition_epoch" {
-            gov.entry_scope = Some(apcore::entry::compile_entry_scope(&apcore::entry::EntrySpec {
-                entry_id: Some("default".into()),
-                sink_present: true,
-                has_provider: true,
-                partition_revocation_epochs: [("default".into(), revocation_epoch)].into(),
-                ..Default::default()
-            }).unwrap());
+            gov.entry_scope = Some(
+                apcore::entry::compile_entry_scope(&apcore::entry::EntrySpec {
+                    entry_id: Some("default".into()),
+                    sink_present: true,
+                    has_provider: true,
+                    partition_revocation_epochs: [("default".into(), revocation_epoch)].into(),
+                    ..Default::default()
+                })
+                .unwrap(),
+            );
         }
 
         let exe = Arc::new(Executor::in_memory_governed(reg.clone(), gov));
@@ -1835,6 +1849,24 @@ async fn test_governed_stream_receipt_reports_validation_and_after_outcomes() {
     use apcore::{StreamEndReason, StreamFailureDisposition, StreamSkipReason, StreamStepOutcome};
     use futures_util::StreamExt;
 
+    #[derive(Debug)]
+    struct PanickingObserver {
+        audit: Arc<InMemoryAuditSink>,
+        observed: Arc<AtomicUsize>,
+    }
+    impl OutcomeObserver for PanickingObserver {
+        fn observe(&self, redacted_outcome: &Value) {
+            assert_eq!(
+                self.audit.records().last().unwrap().phase,
+                AuditPhase::Outcome
+            );
+            if redacted_outcome["error_code"].is_null() {
+                self.observed.fetch_add(1, Ordering::SeqCst);
+                panic!("observer failed");
+            }
+        }
+    }
+
     for (valid, empty) in [(true, false), (false, false), (true, true)] {
         let registry = Registry::new();
         registry
@@ -1859,23 +1891,6 @@ async fn test_governed_stream_receipt_reports_validation_and_after_outcomes() {
         let executor = Executor::in_memory_governed(registry, config);
         let after_calls = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&after_calls);
-        #[derive(Debug)]
-        struct PanickingObserver {
-            audit: Arc<InMemoryAuditSink>,
-            observed: Arc<AtomicUsize>,
-        }
-        impl OutcomeObserver for PanickingObserver {
-            fn observe(&self, redacted_outcome: &Value) {
-                assert_eq!(
-                    self.audit.records().last().unwrap().phase,
-                    AuditPhase::Outcome
-                );
-                if redacted_outcome["error_code"].is_null() {
-                    self.observed.fetch_add(1, Ordering::SeqCst);
-                    panic!("observer failed");
-                }
-            }
-        }
         executor.add_outcome_observer(Arc::new(PanickingObserver {
             audit: Arc::clone(&audit),
             observed,
@@ -2014,6 +2029,28 @@ async fn test_governed_stream_observer_timeout_or_cancellation_cannot_change_the
     use apcore::{StreamEndReason, StreamFailureDisposition, StreamStepOutcome};
     use futures_util::StreamExt;
 
+    #[derive(Debug)]
+    struct CancelOrTimeoutObserver {
+        audit: Arc<InMemoryAuditSink>,
+        token: CancelToken,
+        clock: Arc<FakeClock>,
+        cancel: bool,
+    }
+    impl OutcomeObserver for CancelOrTimeoutObserver {
+        fn observe(&self, _redacted_outcome: &Value) {
+            assert_eq!(
+                self.audit.records().last().unwrap().phase,
+                AuditPhase::Outcome
+            );
+            if self.cancel {
+                self.token.cancel();
+            } else {
+                self.clock.advance(1000);
+            }
+            panic!("observer failed after audit settlement");
+        }
+    }
+
     for (native, cancel) in [(true, true), (true, false), (false, true), (false, false)] {
         let registry = Registry::new();
         registry
@@ -2037,27 +2074,6 @@ async fn test_governed_stream_observer_timeout_or_cancellation_cannot_change_the
         config.clock = Some(clock.clone());
         let executor = Executor::in_memory_governed(registry, config);
         let token = CancelToken::new();
-        #[derive(Debug)]
-        struct CancelOrTimeoutObserver {
-            audit: Arc<InMemoryAuditSink>,
-            token: CancelToken,
-            clock: Arc<FakeClock>,
-            cancel: bool,
-        }
-        impl OutcomeObserver for CancelOrTimeoutObserver {
-            fn observe(&self, _redacted_outcome: &Value) {
-                assert_eq!(
-                    self.audit.records().last().unwrap().phase,
-                    AuditPhase::Outcome
-                );
-                if self.cancel {
-                    self.token.cancel();
-                } else {
-                    self.clock.advance(1000);
-                }
-                panic!("observer failed after audit settlement");
-            }
-        }
         executor.add_outcome_observer(Arc::new(CancelOrTimeoutObserver {
             audit: Arc::clone(&audit),
             token: token.clone(),

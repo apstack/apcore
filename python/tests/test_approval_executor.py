@@ -10,7 +10,6 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, ConfigDict
 
-from apcore import InMemoryAuditSink
 from apcore.approval import (
     ApprovalRequest,
     ApprovalResult,

@@ -402,7 +402,10 @@ impl ApprovalHandler for InMemoryApprovalHandler {
             });
         }
         if &grant.binding != binding
-            || !crate::approval_scope::epoch_matches(&guard.revocation_epochs, binding.scope.as_ref())
+            || !crate::approval_scope::epoch_matches(
+                &guard.revocation_epochs,
+                binding.scope.as_ref(),
+            )
         {
             return Ok(ApprovalVerification {
                 valid: false,

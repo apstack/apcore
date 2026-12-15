@@ -231,6 +231,8 @@ pub struct ResolveOutcomeInput {
     pub diagnostics: Vec<Value>,
 }
 
+// The ordered resolution rules combine execution, module, commit, and audit facts.
+#[allow(clippy::too_many_lines)]
 #[must_use]
 pub fn resolve_invocation_outcome(input: ResolveOutcomeInput) -> InvocationOutcome<Value> {
     let mut eff_exec = input.execution_state;

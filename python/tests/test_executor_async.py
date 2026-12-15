@@ -11,7 +11,6 @@ from typing import Any
 
 import pytest
 
-from apcore import InMemoryAuditSink
 from apcore.audit import InMemoryAuditSink
 from apcore.authorizer import AllowAllAuthorizer
 from apcore.context import Context

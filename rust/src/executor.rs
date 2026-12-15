@@ -790,6 +790,8 @@ impl Executor {
     }
 
     /// Structured 0.35 invocation entry with an optional logical `invocation_id` (shared across retries).
+    // The result and durable audit record jointly determine the structured outcome.
+    #[allow(clippy::too_many_lines)]
     pub async fn invoke_with_id(
         &self,
         module_id: &str,

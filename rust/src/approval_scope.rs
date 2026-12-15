@@ -436,14 +436,13 @@ impl ScopedApprovalStore {
             other => (
                 false,
                 "rejected",
-                Some(format!(
-                    "Approval audit_gate is {:?} (not confirmed)",
-                    other
-                )),
+                Some(format!("Approval audit_gate is {other:?} (not confirmed)")),
             ),
         }
     }
 
+    // Keep the approval store operation awaitable for callers of this API.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn verify_scoped(
         &self,
         credential: &str,
@@ -479,6 +478,8 @@ impl ScopedApprovalStore {
         }
     }
 
+    // Keep the approval store operation awaitable for callers of this API.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn consume_scoped(
         &self,
         credential: &str,

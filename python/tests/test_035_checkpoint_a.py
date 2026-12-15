@@ -9,9 +9,9 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 from pathlib import Path
+
+from typing import Any
 
 import pytest
 
@@ -302,7 +302,7 @@ def test_iv20_in_memory_audit_sink_rejects_zero_capacity() -> None:
 @pytest.mark.asyncio
 async def test_r2_executor_wires_approval_scope_and_real_audit_ack_receipt() -> None:
     """P0-04 / IV-23/24/26/27: Executor attaches ApprovalScope to ApprovalBinding and forwards AuditAck.record_id."""
-    from apcore import AllowAllAuthorizer, AuditAck, Context, Executor, Identity, InMemoryApprovalHandler, ModuleAnnotations, Registry
+    from apcore import AllowAllAuthorizer, AuditAck, Context, Identity, InMemoryApprovalHandler, ModuleAnnotations, Registry
     from apcore.entry import EntrySpec, compile_bound_entry
 
     class _NeedsApproval:

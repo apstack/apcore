@@ -7,6 +7,8 @@ integration.md, shared identically by Core and Kit App/transports.
 from __future__ import annotations
 
 import uuid
+from collections.abc import AsyncGenerator
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal, Mapping
@@ -981,7 +983,7 @@ class BoundEntry:
 
         raise ACLDeniedError(caller_id=getattr(context, "caller_id", None), target_id=module_id)
 
-    async def _denied_stream(self, module_id: str, context: Any) -> Any:
+    async def _denied_stream(self, module_id: str, context: Any) -> AsyncGenerator[dict[str, Any], None]:
         if self._scope.audit_mode != "disabled":
             await self._emit_scope_denial_audit(
                 module_id=module_id,
@@ -1025,14 +1027,10 @@ class BoundEntry:
             return self._executor.stream_with_completion(
                 module_id, inputs, context=context, version_hint=version_hint
             )
-        from apcore.streaming import StreamExecution
+        from apcore.streaming import StreamExecution, _StreamObservation
 
-        denied = self._denied_stream(module_id, context)
-
-        async def source(observation: Any, _scope: Any) -> Any:
-            if False:  # pragma: no cover - make this a valid async generator
-                yield {}
-            await denied.__anext__()
+        def source(_observation: _StreamObservation, _scope: AsyncExitStack) -> AsyncGenerator[dict[str, Any], None]:
+            return self._denied_stream(module_id, context)
 
         return StreamExecution(
             source,

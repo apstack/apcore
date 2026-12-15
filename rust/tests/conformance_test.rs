@@ -1696,7 +1696,10 @@ async fn conformance_approval_gate() {
             assert_eq!(outcome["error"]["code"], expected["error_code"], "{id}");
             assert_eq!(outcome["execution_state"], "not_executed", "{id}");
             if let Some(correlation_id) = expected["approval_correlation_id"].as_str() {
-                assert_eq!(outcome["approval"]["approval_correlation_id"], correlation_id, "{id}");
+                assert_eq!(
+                    outcome["approval"]["approval_correlation_id"], correlation_id,
+                    "{id}"
+                );
                 let credential = tc["approval_result"]["approval_id"].as_str().unwrap();
                 assert!(!outcome.to_string().contains(credential), "{id}");
             }

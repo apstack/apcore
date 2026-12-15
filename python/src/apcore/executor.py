@@ -36,7 +36,6 @@ from apcore.errors import (
     ErrorCodes,
     InvalidInputError,
     ModuleError,
-    ModuleTimeoutError,
 )
 from apcore.executor_settings import _MAX_MERGE_DEPTH, ExecutorSettings
 from apcore.governed import GovernedConfig, run_governed_call, run_governed_preflight, run_governed_stream
@@ -662,7 +661,7 @@ class Executor:
                 approval=approval_obj,
                 transient_retryable=bool(getattr(exc, "retryable", False)),
                 pending_audit_activation_failed=bool(err_details.get("activation_pending_reconcile")),
-                diagnostics=diagnostics_list,
+                diagnostics=tuple(diagnostics_list),
             )
 
     async def call_async(

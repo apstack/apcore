@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 import threading
 from pathlib import Path
 from typing import Any, AsyncIterator, Mapping
@@ -13,11 +12,9 @@ import pytest
 
 from apcore.approval import (
     ApprovalBinding,
-    ApprovalConsumeResult,
     ApprovalHandler,
     ApprovalRequest,
     ApprovalResult,
-    ApprovalVerification,
     InMemoryApprovalHandler,
 )
 from apcore.approval_scope import (
@@ -28,7 +25,7 @@ from apcore.approval_scope import (
 )
 from apcore.audit import AuditAck, AuditRecord, InMemoryAuditSink
 from apcore.authorizer import AccessDecision, AllowAllAuthorizer, CallbackAuthorizer
-from apcore.cancel import CancelToken, ExecutionCancelledError
+from apcore.cancel import CancelToken
 from apcore.clock import FakeClock
 from apcore.context import Context, Identity
 from apcore.entry import (

@@ -100,6 +100,8 @@ pub enum PublicCatalogueState {
     Unclassified,
 }
 
+// The independent flags describe caller configuration and capabilities.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct EntrySpec {
     pub mode: EntryAccessMode,
@@ -215,28 +217,30 @@ fn resolve_audit(
             }
         }
         AuditDeclaration::Required => {
-            if !sink_present {
+            if sink_present {
+                Ok(EffectiveAuditMode::Required)
+            } else {
                 Err(config_invalid(
                     "audit='required' requires a real (non-discarding) audit_sink",
                     "audit_sink",
                 ))
-            } else {
-                Ok(EffectiveAuditMode::Required)
             }
         }
         AuditDeclaration::BestEffort => {
-            if !sink_present {
+            if sink_present {
+                Ok(EffectiveAuditMode::BestEffort)
+            } else {
                 Err(config_invalid(
                     "audit='best_effort' requires a real (non-discarding) audit_sink",
                     "audit_sink",
                 ))
-            } else {
-                Ok(EffectiveAuditMode::BestEffort)
             }
         }
     }
 }
 
+// Keep assembly checks in the order that determines which configuration error is returned.
+#[allow(clippy::too_many_lines)]
 pub fn compile_entry_scope(spec: &EntrySpec) -> Result<EntryScope, ModuleError> {
     let effective_audit = resolve_audit(spec.audit, spec.sink_present, spec.sink_discards)?;
     let is_remote = spec.remote || spec.mode != EntryAccessMode::Local;
@@ -460,13 +464,15 @@ pub fn compile_entry_scope(spec: &EntrySpec) -> Result<EntryScope, ModuleError> 
 /// Drive `compile_entry_scope` from a `check-assembly.py` fixture input JSON object.
 #[must_use]
 pub fn evaluate_assembly_matrix_case(inp: &Value) -> Value {
-    let mut spec = EntrySpec::default();
-    spec.mode = match inp.get("mode").and_then(Value::as_str).unwrap_or("local") {
-        "local" => EntryAccessMode::Local,
-        "public" => EntryAccessMode::Public,
-        "host_managed" => EntryAccessMode::HostManaged,
-        "authorized" => EntryAccessMode::Authorized,
-        _ => EntryAccessMode::Omitted,
+    let mut spec = EntrySpec {
+        mode: match inp.get("mode").and_then(Value::as_str).unwrap_or("local") {
+            "local" => EntryAccessMode::Local,
+            "public" => EntryAccessMode::Public,
+            "host_managed" => EntryAccessMode::HostManaged,
+            "authorized" => EntryAccessMode::Authorized,
+            _ => EntryAccessMode::Omitted,
+        },
+        ..EntrySpec::default()
     };
     spec.remote = inp.get("remote").and_then(Value::as_bool).unwrap_or(false);
     spec.multi_tenant = inp
@@ -568,7 +574,6 @@ fn safe_model_error_message(code: &str) -> &'static str {
         "MODULE_DISABLED" => "Capability is disabled",
         "MODULE_TIMEOUT" => "Execution timed out",
         "EXECUTION_CANCELLED" => "Execution cancelled",
-        "MODULE_EXECUTE_ERROR" => "Execution failed",
         "RESOURCE_ACQUISITION_FAILED" => "Resource unavailable",
         "TRANSACTION_BEGIN_FAILED" => "Transaction failed to start",
         "TRANSACTION_COMMIT_FAILED" => "Transaction commit failed",
@@ -943,6 +948,8 @@ impl crate::authorizer::Authorizer for ScopedAuthorizer {
 }
 
 /// Validate real runtime components against `spec`, compile [`EntryScope`], and build a [`BoundEntry`].
+// Match the owned grant map accepted by BoundEntry.
+#[allow(clippy::implicit_hasher)]
 pub fn compile_bound_entry(
     registry: std::sync::Arc<crate::registry::Registry>,
     spec: &EntrySpec,
@@ -962,6 +969,8 @@ pub fn compile_bound_entry(
 }
 
 /// Compile a verified entry and attach the real approval components used by its executor.
+// Match BoundEntry's owned grant map and keep runtime component validation ordered.
+#[allow(clippy::implicit_hasher, clippy::too_many_lines)]
 pub fn compile_bound_entry_with_approval(
     registry: Arc<crate::registry::Registry>,
     spec: &EntrySpec,
@@ -1201,7 +1210,7 @@ impl BoundEntry {
         audit_id: &str,
     ) -> crate::audit::AuditStatus {
         let clock: Arc<dyn Clock> = ctx
-            .and_then(|c| c.clock())
+            .and_then(crate::context::Context::clock)
             .or_else(|| {
                 self.executor
                     .governed_config()

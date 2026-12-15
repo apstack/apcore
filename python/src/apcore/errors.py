@@ -14,7 +14,10 @@ import weakref
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import Any, Literal, TypeGuard
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard
+
+if TYPE_CHECKING:
+    from apcore.audit import CommitState, ExecutionState
 
 __all__ = [
     "ModuleError",
@@ -108,6 +111,9 @@ class ModuleError(Exception):
     _default_retryable: bool | None = None
     # Intended for trusted diagnostics. The serializable cause is a separate field.
     validator_cause: Exception | None = None
+    # Recorded on errors during governed resource acquisition and transaction setup.
+    _step9_commit_state: CommitState
+    _step9_execution_state: ExecutionState
 
     def __init__(
         self,
