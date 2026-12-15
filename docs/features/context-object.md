@@ -20,7 +20,7 @@ For caller-identity semantics see [Identity System](./identity-system.md). For `
 - Context MUST carry the `call_chain` (module IDs from root to the current invocation), maintained by the Executor.
 - Context MUST carry an `executor` reference so modules can call other modules. It is **bound by the Executor** at pipeline entry, not by `Context.create()`; see [Executor binding to Context](./core-executor.md#contract-executor-binding-to-context).
 - Context SHOULD carry an `identity` describing the caller (used by the ACL).
-- Context SHOULD expose `redacted_inputs` / `redacted_output` — the payload with `x-sensitive` fields replaced by `***REDACTED***` — so middleware can log safely.
+- Context SHOULD expose `redacted_inputs` / `redacted_output` — the payload with `x-sensitive` fields replaced by `***REDACTED***` — for safe diagnostics.
 - Context MAY carry a cooperative `cancel_token` and a dependency-injection `services` container.
 - Context MUST own a `data` map shared by reference along the call tree.
 - Context MUST support a serialization round-trip for cross-process transfer, excluding runtime-only fields.
@@ -46,8 +46,8 @@ For caller-identity semantics see [Identity System](./identity-system.md). For `
 | `call_chain` | list[string] | MUST | Read-only | Yes | Managed by the Executor; bounded by `executor.max_call_depth`. |
 | `executor` | Executor \| null | MUST (after binding) | Thread-safe | No | Bound by the Executor at pipeline entry. |
 | `identity` | Identity \| null | SHOULD | Read-only | Yes | |
-| `redacted_inputs` | map \| null | SHOULD | Read-only | Yes, when set | Set by pipeline Step 3 (`module_lookup`) from the incoming inputs, refreshed at Step 7 (`input_validation`) after before-middleware. |
-| `redacted_output` | map \| null | SHOULD | Read-only | Yes, when set | Set by Step 9 (`output_validation`). |
+| `redacted_inputs` | map \| null | SHOULD | Read-only | Yes, when set | Derived from the validated invocation snapshot at Step 5. |
+| `redacted_output` | map \| null | SHOULD | Read-only | Yes, when set | Derived from validated output at Step 10. |
 | `cancel_token` | CancelToken \| null | MAY | Thread-safe | No | A `Context.create()` parameter. See [Cancellation](./cancellation.md). |
 | `services` | T \| null | MAY | Read-only | No | Caller-supplied DI container only — never framework-owned fields. |
 | `global_deadline` | epoch seconds \| null | MAY | Read-only | No | See [`global_deadline`](./core-executor.md#global_deadline-representation-and-lifetime). |
@@ -57,7 +57,7 @@ For caller-identity semantics see [Identity System](./identity-system.md). For `
 
 ### Call-Chain Safety
 
-The Executor checks the call chain at pipeline Step 2, before any lookup or module code runs: a depth limit (`executor.max_call_depth`, default 32 → `CALL_DEPTH_EXCEEDED`), circular-call detection (`CIRCULAR_CALL`), and a bound on direct self-recursion (`executor.max_module_repeat`, default 3 → `CALL_FREQUENCY_EXCEEDED`). Modules do not re-implement these checks. The exact rules — including why A→B→A is circular while A→A is not — are Algorithm A20, explained in [Call Chain Guard](./call-chain-guard.md).
+The Executor checks the call chain at pipeline Step 1, before any lookup or module code runs: a depth limit (`executor.max_call_depth`, default 32 → `CALL_DEPTH_EXCEEDED`), circular-call detection (`CIRCULAR_CALL`), and a bound on direct self-recursion (`executor.max_module_repeat`, default 3 → `CALL_FREQUENCY_EXCEEDED`). Modules do not re-implement these checks. The exact rules — including why A→B→A is circular while A→A is not — are Algorithm A20, explained in [Call Chain Guard](./call-chain-guard.md).
 
 ### Concurrency Semantics
 
@@ -74,11 +74,11 @@ See [PROTOCOL_SPEC §12.7.2 Context.data Sharing Semantics](../spec/protocol-spe
 
 | Prefix | Owner | Examples |
 |--------|-------|----------|
-| `_apcore.` | The framework: built-in middleware, the executor, `Context.create()` | `_apcore.mw.tracing.sampled`, `_apcore.mw.circuit.state`, `_apcore.trace.flags` |
-| `ext.<vendor>.` | Reusable third-party code: middleware, adapters, integrations shipped as packages | `ext.acme.retry.count`, `ext.acme.tenant` |
+| `_apcore.` | The framework, including the executor and `Context.create()` | `_apcore.trace.flags`, `_apcore.trace.state` |
+| `ext.<vendor>.` | Reusable adapters and integrations shipped as packages | `ext.acme.retry.count`, `ext.acme.tenant` |
 | no prefix | The application's own modules and entry point | `locale`, `raw_records`, `x-correlation-id` |
 
-- `_apcore.*` is reserved. Application and third-party code MUST NOT write it, and the framework MUST NOT write `ext.*`. The canonical rules — and the `validate_context_key(writer, key)` helper each SDK exports — are in [Middleware System](./middleware-system.md#context-namespacing).
+- `_apcore.*` is reserved. Application and third-party code MUST NOT write it, and the framework MUST NOT write `ext.*`. Use `ContextKey` for typed access.
 - Unprefixed keys belong to the application that owns the call. `x-correlation-id` is the well-known key for an external correlation ID ([§5.7](../spec/protocol-spec.md#57-context-parameter-specification)).
 - Keys starting with `_` are **not serialized** when a Context crosses a process boundary. Keys named `_secret_*` also match the default `obs.redaction.sensitive_keys` patterns, so their values are redacted in logs.
 
@@ -86,14 +86,12 @@ Framework hierarchy under `_apcore.`:
 
 | Key pattern | Subsystem | Example |
 |-------------|-----------|---------|
-| `_apcore.mw.{middleware}.{field}` | Built-in middleware state | `_apcore.mw.circuit.state` |
-| `_apcore.mw.{middleware}.{field}.{module_id}` | Per-module middleware state | `_apcore.mw.retry.count.email.send` |
 | `_apcore.trace.{field}` | Inbound W3C trace state from `Context.create(trace_parent=...)` | `_apcore.trace.flags`, `_apcore.trace.state` |
 | `_apcore.executor.{field}` | Executor internals | `_apcore.executor.redacted_output` |
 
 ### Redacted Payloads
 
-`context.redacted_inputs` is the input map with every field marked `x-sensitive: true` — and every key matching the `obs.redaction.*` rules — replaced by `***REDACTED***`. Middleware that emits structured logs MUST prefer it over the raw `inputs` argument. The module itself always receives the real values. Redaction rules are described in [Redaction](./redaction.md).
+`context.redacted_inputs` is the input map with every field marked `x-sensitive: true` — and every key matching the `obs.redaction.*` rules — replaced by `***REDACTED***`. Use the redacted copies when logging payloads. The module itself always receives the real values. Redaction rules are described in [Redaction](./redaction.md).
 
 ### Field Independence — `inputs` vs. `data`
 
@@ -175,9 +173,9 @@ in the budget. Preflight runs independently of the budget.
 
     <!-- executable-example: invocation-budget -->
     ```python
-    from apcore import APCore, APCoreOptions, AllowAllAuthorizer, CallBudget, Context, NoopAuditSink
+    from apcore import APCore, APCoreOptions, AllowAllAuthorizer, CallBudget, Context, InMemoryAuditSink
 
-    client = APCore(options=APCoreOptions(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()))
+    client = APCore(options=APCoreOptions(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink()))
     budget = CallBudget(max_calls=8, max_cost=20, estimated_costs={"reports.render": 2})
     context = Context.create().with_budget(budget)
 
@@ -202,9 +200,9 @@ in the budget. Preflight runs independently of the budget.
     <!-- executable-example: invocation-budget -->
     ```typescript
     import assert from 'node:assert/strict';
-    import { APCore, AllowAllAuthorizer, CallBudget, Context, NoopAuditSink } from 'apcore-js';
+    import { APCore, AllowAllAuthorizer, CallBudget, Context, InMemoryAuditSink } from 'apcore-js';
 
-    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const budget = new CallBudget({ maxCalls: 8, maxCost: 20, estimatedCosts: { 'reports.render': 2 } });
     const context = Context.create().withBudget(budget);
     await client.register('reports.render', {
@@ -230,7 +228,7 @@ in the budget. Preflight runs independently of the budget.
     <!-- executable-example: invocation-budget -->
     ```rust
     use apcore::{
-        APCore, AllowAllAuthorizer, CallBudget, Context, GovernedClientOptions, GovernedConfig, ModuleError, NoopAuditSink,
+        APCore, AllowAllAuthorizer, CallBudget, Context, GovernedClientOptions, GovernedConfig, ModuleError, InMemoryAuditSink,
     };
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
@@ -256,7 +254,7 @@ in the budget. Preflight runs independently of the budget.
     async fn main() -> Result<(), ModuleError> {
         let mut governed_config = GovernedConfig::default();
         governed_config.authorizer = Some(Arc::new(AllowAllAuthorizer));
-        governed_config.audit_sink = Some(Arc::new(NoopAuditSink));
+        governed_config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
         let client = APCore::in_memory_governed(GovernedClientOptions {
             governed_config,
             ..Default::default()
@@ -307,14 +305,14 @@ Rust code that constructs a `Context { ... }` struct literal can migrate to
 `context.data` is untyped: two pieces of code that pick the same string key overwrite each other silently, and a reader has to know the expected type from documentation.
 
 ```python
-# In one middleware
+# In one integration
 context.data["retry_count"] = 3            # int
 
-# In another middleware, imported later
+# In another integration
 context.data["retry_count"] = "three"      # str, silently overwrites
 ```
 
-`ContextKey[T]` combines a namespaced string identifier (so collisions are visible in review) with a type parameter (so the type checker catches misuse), and puts the accessors on the **key** — `KEY.set(ctx, value)`, `KEY.get(ctx, default)`, `KEY.exists(ctx)`, `KEY.delete(ctx)`, `KEY.scoped(suffix)`. Keeping the methods on the key lets it carry both its name and its type parameter without changing the `Context` class. `ContextKey` is for middleware and custom-step extension state; state the pipeline itself needs (the resolved module, validated inputs and outputs) lives on the pipeline context, not in `data`.
+`ContextKey[T]` combines a namespaced string identifier (so collisions are visible in review) with a type parameter (so the type checker catches misuse), and puts the accessors on the **key** — `KEY.set(ctx, value)`, `KEY.get(ctx, default)`, `KEY.exists(ctx)`, `KEY.delete(ctx)`, `KEY.scoped(suffix)`. Keeping the methods on the key lets it carry both its name and its type parameter without changing the `Context` class. `ContextKey` is for application and integration state. Core keeps the invocation snapshot and settlement state in the executor.
 
 ### The `ContextKey[T]` API
 
@@ -463,7 +461,6 @@ Each SDK exports these constants (`SCREAMING_SNAKE_CASE` in Python and Rust, exp
 | `METRICS_STARTS` | `_apcore.mw.metrics.starts` | list | Reserved compatibility key. Metrics timers are invocation-local. |
 | `LOGGING_START` | `_apcore.mw.logging.start_time` | float (epoch s) | Reserved compatibility key. Logging timers are invocation-local. |
 | `REDACTED_OUTPUT` | `_apcore.executor.redacted_output` | map | Executor-redacted snapshot of the call output |
-| `RETRY_COUNT_BASE` | `_apcore.mw.retry.count` | int | Base key for `RetryMiddleware`; scoped per target module |
 
 Python additionally reserves `USAGE_STARTS` (`_apcore.mw.usage.starts`) and `LOGGING_STARTS` (`_apcore.mw.logging.starts`) for compatibility. Usage and logging timers are invocation-local.
 
@@ -821,213 +818,13 @@ The module passes its own Context to `context.executor.call(...)`; the Executor 
     fn main() {}
     ```
 
-`ObsLoggingMiddleware` is a different facility: it emits one execution record per call (inputs, outputs, timing), redacted per [§10.6.1](../spec/protocol-spec.md#1061-configured-redaction-rules-obsredaction). Install it for automatic call auditing; it does not give module code a place to write an ad-hoc line.
+### Invocation audit and telemetry
 
-### Middleware redaction
+A host configures an [audit sink](../spec/0.35-core-contracts.md#32-pre-step-9-purity-tracked-execution-boundary-and-acknowledgement-semantics) to receive structured records or attaches a [Step 11 outcome observer](./middleware-system.md#outcome-observers) to collect settled telemetry. Both receive redacted projections. Module-local log lines are emitted separately by the application's logger.
 
-=== "Python"
+### State shared across child calls
 
-    ```python
-    import logging
-
-    from apcore import Context
-    from apcore.middleware import Middleware
-
-    log = logging.getLogger(__name__)
-
-    class SafeLoggingMiddleware(Middleware):
-        def before(self, module_id: str, inputs: dict, context: Context) -> dict | None:
-            # Safe: log the redacted copy, never the raw inputs
-            log.info("Calling %s", module_id, extra={"inputs": context.redacted_inputs})
-            return None  # pass inputs through unchanged
-    ```
-
-=== "TypeScript"
-
-    ```typescript
-    import { Middleware, type Context } from "apcore-js";
-
-    export class SafeLoggingMiddleware extends Middleware {
-        override before(
-            moduleId: string,
-            _inputs: Record<string, unknown>,
-            context: Context,
-        ): Record<string, unknown> | null {
-            // Safe: log the redacted copy, never the raw inputs
-            console.info(`Calling ${moduleId}`, { inputs: context.redactedInputs });
-            return null; // pass inputs through unchanged
-        }
-    }
-    ```
-
-=== "Rust"
-
-    ```rust
-    use apcore::middleware::Middleware;
-    use apcore::{Context, ModuleError};
-    use async_trait::async_trait;
-    use serde_json::Value;
-
-    #[derive(Debug)]
-    pub struct SafeLoggingMiddleware;
-
-    #[async_trait]
-    impl Middleware for SafeLoggingMiddleware {
-        fn name(&self) -> &str { "safe_logging" }
-
-        async fn before(
-            &self,
-            module_id: &str,
-            _inputs: Value,
-            ctx: &Context<Value>,
-        ) -> Result<Option<Value>, ModuleError> {
-            // Safe: log the redacted copy, never the raw inputs
-            tracing::info!(module_id = module_id, inputs = ?ctx.redacted_inputs, "Calling module");
-            Ok(None) // pass inputs through unchanged
-        }
-
-        async fn after(
-            &self,
-            _module_id: &str,
-            _inputs: Value,
-            _output: Value,
-            _ctx: &Context<Value>,
-        ) -> Result<Option<Value>, ModuleError> {
-            Ok(None)
-        }
-
-        async fn on_error(
-            &self,
-            _module_id: &str,
-            _inputs: Value,
-            _error: &ModuleError,
-            _ctx: &Context<Value>,
-        ) -> Result<Option<Value>, ModuleError> {
-            Ok(None)
-        }
-    }
-
-    fn main() {}
-    ```
-
-### Middleware state in `data`
-
-Per-call middleware state belongs in `context.data` — never on the middleware instance, which is shared by concurrent calls ([§12.7.6](../spec/protocol-spec.md#1276-middleware-chain-atomicity)). A user middleware uses its own `ext.<vendor>.` keys:
-
-=== "Python"
-
-    ```python
-    import time
-
-    from apcore import Context
-    from apcore.middleware import Middleware
-
-    START = "ext.myapp.timing.start"
-    DURATION = "ext.myapp.timing.duration_ms"
-
-    class TimingMiddleware(Middleware):
-        def before(self, module_id: str, inputs: dict, context: Context) -> None:
-            context.data[START] = time.time()
-            return None
-
-        def after(self, module_id: str, inputs: dict, output: dict, context: Context) -> None:
-            started = context.data.pop(START, None)
-            if started is not None:
-                context.data[DURATION] = round((time.time() - started) * 1000)
-            return None
-    ```
-
-=== "TypeScript"
-
-    ```typescript
-    import { Middleware, type Context } from "apcore-js";
-
-    const START = "ext.myapp.timing.start";
-    const DURATION = "ext.myapp.timing.duration_ms";
-
-    export class TimingMiddleware extends Middleware {
-        override before(_moduleId: string, _inputs: Record<string, unknown>, context: Context): null {
-            context.data[START] = Date.now();
-            return null;
-        }
-
-        override after(
-            _moduleId: string,
-            _inputs: Record<string, unknown>,
-            _output: Record<string, unknown>,
-            context: Context,
-        ): null {
-            const started = context.data[START] as number | undefined;
-            delete context.data[START];
-            if (started !== undefined) {
-                context.data[DURATION] = Date.now() - started;
-            }
-            return null;
-        }
-    }
-    ```
-
-=== "Rust"
-
-    ```rust
-    use apcore::middleware::Middleware;
-    use apcore::{Context, ModuleError};
-    use async_trait::async_trait;
-    use serde_json::{json, Value};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    const START: &str = "ext.myapp.timing.start";
-    const DURATION: &str = "ext.myapp.timing.duration_ms";
-
-    fn now_ms() -> u64 {
-        u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis())
-            .unwrap_or(u64::MAX)
-    }
-
-    #[derive(Debug)]
-    pub struct TimingMiddleware;
-
-    #[async_trait]
-    impl Middleware for TimingMiddleware {
-        fn name(&self) -> &str { "myapp.timing" }
-
-        async fn before(
-            &self,
-            _module_id: &str,
-            _inputs: Value,
-            ctx: &Context<Value>,
-        ) -> Result<Option<Value>, ModuleError> {
-            ctx.data.write().insert(START.into(), json!(now_ms()));
-            Ok(None)
-        }
-
-        async fn after(
-            &self,
-            _module_id: &str,
-            _inputs: Value,
-            _output: Value,
-            ctx: &Context<Value>,
-        ) -> Result<Option<Value>, ModuleError> {
-            let mut data = ctx.data.write();
-            if let Some(started) = data.remove(START).and_then(|v| v.as_u64()) {
-                data.insert(DURATION.into(), json!(now_ms().saturating_sub(started)));
-            }
-            Ok(None)
-        }
-
-        async fn on_error(
-            &self,
-            _module_id: &str,
-            _inputs: Value,
-            _error: &ModuleError,
-            _ctx: &Context<Value>,
-        ) -> Result<Option<Value>, ModuleError> {
-            Ok(None)
-        }
-    }
-
-    fn main() {}
-    ```
+Use `context.data` for application state explicitly shared by a call tree, such as a locale or correlation label. Reusable libraries should use their own `ext.<vendor>.` keys. When child calls run concurrently, synchronize updates to shared values. Track individual attempt timing through the settled outcome rather than storing a shared stopwatch in `data`.
 
 ## Common `data` Uses
 
@@ -1038,7 +835,7 @@ Per-call middleware state belongs in `context.data` — never on the middleware 
 | Internationalization | `locale`, `timezone` | Set at top level, read as needed |
 | Feature flags | `feature_flags` | Set at top level |
 | Request metadata | `x-correlation-id`, `client_ip`, `session_id` | Written at the entry layer |
-| Third-party middleware state | `ext.<vendor>.…` | One vendor segment per package |
+| Third-party integration state | `ext.<vendor>.…` | One vendor segment per package |
 
 ## Dependencies
 
@@ -1060,4 +857,4 @@ Per-call middleware state belongs in `context.data` — never on the middleware 
 - [Module Interface](./module-interface.md) — how `execute(inputs, context)` consumes Context.
 - [Core Executor](./core-executor.md) — Context creation and propagation.
 - [Identity System](./identity-system.md) — caller identity and ACL.
-- [Middleware System](./middleware-system.md) — accessing Context inside middleware.
+- [Typed Execution Hooks](./middleware-system.md) — the scoped inputs supplied to each hook.

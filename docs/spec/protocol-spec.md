@@ -2131,12 +2131,12 @@ All modules **MUST** provide the following interface. Modules can be defined via
 
 **Primary approach: Decorator**
 
-The `@module` decorator (or `module()` function call) is the recommended way to define modules. It wraps a callable and auto-generates Schema from type annotations:
+A function-based declaration wraps a callable as a standard module. In Python, `@capability` derives the schema from type annotations. The host registers the declaration with an `APCore` instance before invoking it.
 
 ```python
-from apcore import module
+from apcore import capability
 
-@module(id="email.send", tags=["email"])
+@capability(id="email.send", tags=["email"])
 def send_email(to: str, subject: str, body: str) -> dict:
     """Send email to specified recipient"""
     return {"success": True, "message_id": "msg_123"}
@@ -2206,7 +2206,7 @@ Interface: Module
 
 | Pseudocode Interface | Python | Rust | Go | Java | TypeScript |
 |-----------|--------|------|----|------|------------|
-| Module definition | `@module` decorator or class with `execute()` | `trait Module` or struct | `type Module interface` or struct | `interface Module` or class | `@module` decorator or class with `execute()` |
+| Module definition | `@capability` declaration or class with `execute()` | `trait Module` or struct | `type Module interface` or struct | `interface Module` or class | `module({ execute, inputSchema, outputSchema, ... })` or class with `execute()` |
 | `execute()` | `def execute(self, inputs, context)` | `fn execute(&self, inputs, context)` | `func (m) Execute(inputs, ctx)` | `Map execute(Map, Context)` | `execute(inputs, context)` |
 | `input_schema` | `ClassVar[Type[BaseModel]]` | `type InputSchema: Serialize` | `InputSchema struct` | `Class<? extends Schema>` | `static inputSchema: ZodSchema` |
 | `Map<String, Any>` | `dict[str, Any]` | `HashMap<String, Value>` | `map[string]any` | `Map<String, Object>` | `Record<string, unknown>` |
@@ -2578,20 +2578,16 @@ class DbParamsValidator(Module):
 
 #### 5.11.1 Normative Statement
 
-Implementations **MUST** provide `module()` mechanism to wrap existing callables (functions or methods) as standard modules, auto-generating Schema from type information.
+Implementations **MUST** provide a mechanism to wrap existing callables as standard modules. The pseudocode in this section calls that operation `module(...)`. Each SDK provides its own declaration syntax and derives or configures schemas according to the language's type and schema support.
 
-`module()` is the only core concept, available in both Decorator and function call forms:
-
-- In languages supporting Decorator syntax (Python, TypeScript, Java annotations), **SHOULD** provide as Decorator form
-- In languages not supporting Decorator (Go, C), **MUST** provide as function call form
-- Both forms share the same parameter set, producing modules that **MUST** be completely equivalent in Registry/Executor/Schema behavior
+A declaration and a module registered from a callable **MUST** follow the same registry, executor, and schema contracts as a class-defined module.
 
 #### 5.11.2 Cross-language Syntax Reference
 
 | Language | Decorator Form | Function Call Form (Register Existing Code) |
 |------|---------------|--------------------------|
-| Python | `@module(id="email.send") def send(...)` | `module(service.send, id="email.send")` |
-| TypeScript | `@module({id: "email.send"}) function send(...)` | `module(service.send, {id: "email.send"})` |
+| Python | `@capability(id="email.send")` or `@client.module(id="email.send")` | `client.register(capability(id="email.send")(service.send))` |
+| TypeScript | — | `module({ id: "email.send", inputSchema, outputSchema, execute })` |
 | Java | `@Module(id="email.send") public Map send(...)` | `Apcore.module(service::send, "email.send")` |
 | Rust | `#[module(id = "email.send")] fn send(...)` | `apcore::module("email.send", \|inputs\| { ... })` |
 | Go | — None | `apcore.Module("email.send", sendEmail)` / `apcore.Module("email.send", service.Send)` |
@@ -2709,8 +2705,10 @@ Implementations **SHOULD** support both sync and async functions. The framework 
 When function parameters include `context: Context` type annotation, framework **MUST** auto-inject Context object, and this parameter **MUST NOT** appear in generated `input_schema`.
 
 ```python
-# context parameter auto-injected, doesn't appear in Schema
-@module(id="email.send")
+from apcore import Context, capability
+
+# Context is injected when the registered module is invoked.
+@capability(id="email.send")
 def send_email(to: str, subject: str, body: str, context: Context) -> dict:
     print(f"trace_id: {context.trace_id}")
     return {"success": True}
@@ -2723,7 +2721,7 @@ def send_email(to: str, subject: str, body: str, context: Context) -> dict:
 Function-defined modules and class-defined modules **MUST** be completely equivalent in:
 
 - Registration and discovery behavior in Registry
-- Executor's invocation flow (Schema validation → ACL → Middleware → Execution)
+- The [fixed governed execution sequence](./0.35-core-contracts.md#23-normative-pep-execution-sequence)
 - Schema format and validation logic
 - Error handling and error codes
 - Observability (tracing, logging, metrics)
@@ -2740,11 +2738,11 @@ Function-defined modules and class-defined modules **MUST** be completely equiva
 **Python — Decorator Form:**
 
 ```python
-from apcore import module, Context
+from apcore import Context, capability
 from typing import Annotated
 from pydantic import Field
 
-@module(id="email.send", tags=["email", "notification"])
+@capability(id="email.send", tags=["email", "notification"])
 def send_email(
     to: Annotated[str, Field(description="Recipient email")],
     subject: Annotated[str, Field(description="Email subject", max_length=200)],
@@ -2759,7 +2757,7 @@ def send_email(
 **Python — Function Call Form (Register Existing Code):**
 
 ```python
-from apcore import module
+from apcore import APCore, capability
 
 class EmailService:
     def send(self, to: str, subject: str, body: str) -> dict:
@@ -2767,7 +2765,8 @@ class EmailService:
         return {"success": True}
 
 service = EmailService()
-module(service.send, id="email.send")
+client = APCore()
+client.register(capability(id="email.send")(service.send))
 ```
 
 **Go — Function Call Form:**
@@ -3257,104 +3256,11 @@ Implementations **MUST** handle module edge cases according to the following tab
 
 ### 5.16 Pipeline Control Flow Requirements
 
-Implementations **MUST** enforce the following control flow invariants on the execution pipeline (see §5.6 and `docs/features/core-executor.md`).
-
-1. **Fail-fast on step error.** When a pipeline step raises an error, implementations **MUST** stop pipeline execution immediately and propagate the error wrapped in a `PipelineStepError` carrying the failing step name and the original error. Implementations **MUST NOT** continue to the next step unless that step is explicitly configured with `ignore_errors: true`.
-
-2. **O(1) step name resolution.** Implementations **MUST** use a hash map (dictionary) keyed by step name for all step lookups during execution. Implementations **MUST NOT** perform linear scans over a step list to locate a step by name. This requirement **MUST** be enforced at code review time.
-
-3. **Replace semantic for step configuration.** When `configure_step` targets a step name that already exists in the current pipeline strategy, implementations **MUST** replace the existing step definition entirely with the step supplied. The declarative `configure:` directive (§5.16.1) instead overrides only the fields it names; the step keeps its implementation and every field not named. In both cases implementations **MUST NOT** create a duplicate step entry or append a second handler under the same name, and the step **MUST** retain its original position in the execution order.
-
-4. **`run_until` termination predicate.** Implementations **MUST** support a `run_until` option of the pipeline engine — supplied to the engine's run or set on the pipeline context, not an `Executor.call()` option — that accepts a predicate receiving the current `PipelineState` (step name, accumulated outputs, context) and returning a boolean. When the predicate returns `true` after step N completes, implementations **MUST** skip all remaining steps and return the accumulated result from steps 1 through N. If the predicate never returns `true`, the pipeline runs to completion normally.
-
-5. **Step-level middleware ordering.** Implementations **SHOULD** support middleware scoped to individual pipeline steps. When both global middleware and step-level middleware are registered, global middleware **MUST** execute before step-level middleware in the before-phase, and after step-level middleware in the after-phase.
-
-6. **A configured `pipeline:` section MUST be applied.** When the loaded configuration
-   carries a `pipeline` section (`remove` / `configure` / `steps`, §5.16.1) and the caller
-   supplied no explicit strategy, implementations **MUST** build the execution strategy from
-   it. An implementation **MUST NOT** accept the section, validate it, and then execute the
-   default pipeline.
-
-   Rationale: failing to *remove* a configured step is fail-safe, but failing to *insert* one
-   is not — a declared audit, rate-limiting or authorization step would silently never run,
-   and the pipeline read in configuration would not be the pipeline that executes.
-
-7. **Removing a security step MUST warn.** When applying `remove`, an implementation
-   **MUST** emit a diagnostic naming each removed step that belongs to the security set —
-   `acl_check` and `approval_gate` — once for each configuration load that removes them.
-   Removing either step withdraws a protection rather than a convenience, so the operator is
-   told. The diagnostic is a load-time notice, not a refusal: the configuration is valid, the
-   operator wrote it deliberately, and an implementation **MUST NOT** reject it.
+Core **MUST** enforce the [fixed governed execution sequence](./0.35-core-contracts.md#23-normative-pep-execution-sequence). The [snapshot integrity and engine requirements](./0.35-core-contracts.md#25-merged-approval-gate-single-use-credentials-and-mutation-integrity) govern extension placement, terminal failures, and dispatch.
 
 #### 5.16.1 Declarative Pipeline Configuration (`pipeline:`)
 
-The `pipeline` section of `apcore.yaml` (`https://github.com/apstack/apcore-kit/blob/main/schemas/apcore-config.schema.json` `$defs/PipelineConfig`) customizes the standard strategy (`context_creation` … `return_result`, [execution-pipeline.md](../features/execution-pipeline.md)). It has three keys, all optional, and implementations **MUST** apply them to the standard strategy in this order:
-
-1. `remove` — names of steps to take out of the strategy.
-2. `configure` — a map from step name to field overrides for a step already in the strategy.
-3. `steps` — custom step entries to insert.
-
-```yaml
-pipeline:
-  remove: [approval_gate]
-  configure:
-    call_chain_guard:
-      timeout_ms: 2000
-  steps:
-    - name: rate_limit
-      type: rate_limit              # key into the step-type registry
-      after: acl_check              # or: before: <step name>
-      match_modules: ["api.*"]
-      config:
-        max_per_minute: 100         # constructor arguments for the step factory
-    - name: custom_audit
-      handler: "my_app.steps:CustomAuditStep"   # dynamic import, where supported
-      before: return_result
-```
-
-**`remove`.** A name that identifies no step in the strategy **MUST** fail the load with `PIPELINE_CONFIGURATION_ERROR`. A step the strategy marks non-removable cannot be removed (`STEP_NOT_REMOVABLE`). Removing `acl_check` or `approval_gate` is valid and warns (requirement 7).
-
-**`configure`.** Each key is a step name; each value overrides fields of that step, which keeps its position (requirement 3). The configurable field set is closed — exactly `match_modules`, `ignore_errors`, `pure` and `timeout_ms` (`$defs/ConfigurableStepFields`) — and it applies to any step present, built-in steps included. Implementations **MUST** fail the load with `PIPELINE_CONFIGURATION_ERROR`, naming every offending key, when an entry carries any other key or names a step not present in the strategy.
-
-**Governance gates cannot be weakened by `configure` (D-130).** On the built-in gate steps `acl_check` and `approval_gate`, implementations **MUST** fail the load with `PIPELINE_CONFIGURATION_ERROR`, naming the step and the key, for `ignore_errors: true` and for any `match_modules` (an empty list included), and on `approval_gate` for `pure: true`. The same values **MUST** be rejected when set through a programmatic step-configuration API. `timeout_ms` remains configurable, and writing a field's default value is accepted. Rationale: `ignore_errors` turns a denial into a warning and runs the call, `match_modules` exempts every module it does not match, and `pure: true` makes `validate()` run the approval gate and consult the `ApprovalHandler` during a dry run (§12.8). Removing a gate step stays possible and warns (requirement 7) — an explicit removal is visible in `governance_state()`, a weakened gate is not. Pinned by `../../conformance/fixtures/gate_step_configure.json`.
-
-The other step-entry fields are structural (`name`, `type`, `handler`, `after`, `before`) or constructor arguments (`config`), and none of them means anything for a step that already exists. A step's `requires` / `provides` capability contract is declared by its implementation and is not configurable: configuration able to rewrite it would disable the `PIPELINE_DEPENDENCY_ERROR` check ([execution-pipeline.md § ExecutionStrategy](../features/execution-pipeline.md#executionstrategy)).
-
-The canonical spelling of every field is snake_case, as in the schema. An implementation **MAY** additionally accept its idiomatic spelling (for example camelCase) at its programmatic API boundary, but **MUST** accept the canonical spelling; a configuration file carries the canonical spelling only.
-
-**`steps`.** Each entry is a `$defs/PipelineStep` object:
-
-| Field | Type | Description |
-|------|------|------|
-| `name` | string | Step name; replaces the name the step factory gives the step. Required by the schema. |
-| `type` | string | Key into the step-type registry (`register_step_type` / `registerStepType`). |
-| `handler` | string | `"module.path:Name"` reference resolved by dynamic import. |
-| `config` | object | Constructor arguments for the step factory. Default `{}`. |
-| `match_modules` | array of string | Module-ID patterns (algorithm A08, §6.2) restricting the step to matching modules. |
-| `ignore_errors` | boolean | Log step errors instead of aborting the pipeline (requirement 1). Default `false`. |
-| `pure` | boolean | Marks the step side-effect-free. Default `false`. |
-| `timeout_ms` | integer | Per-step timeout in milliseconds; `0` means none. Default `0`. A step that runs past it fails with `MODULE_TIMEOUT`, and the caller of `call()` receives that code (D-142). |
-| `after` | string | Insert immediately after the named step. |
-| `before` | string | Insert immediately before the named step. |
-
-1. An entry carrying a key outside these ten **MUST** fail the load with `PIPELINE_CONFIGURATION_ERROR` before that step is constructed.
-2. A schema-valid configuration entry contains exactly one of `type` and `handler` (`$defs/PipelineStep`). `type` resolves against the step-type registry. `handler` resolves through the host language's dynamic import, with `config` passed to the resolved factory. An entry that cannot resolve its factory fails the load. An implementation that cannot load code at runtime **MUST** reject every entry carrying `handler` with `PIPELINE_HANDLER_NOT_SUPPORTED`.
-3. The entry's `name`, `match_modules`, `ignore_errors`, `pure` and `timeout_ms` apply to the constructed step.
-4. A schema-valid configuration entry contains exactly one of `after` and `before` (`$defs/PipelineStep`). An entry with neither, or whose anchor names no step in the strategy, **MUST** fail the load with `PIPELINE_CONFIGURATION_ERROR`.
-5. Entries are inserted in declaration order, after `remove` and `configure` have been applied. Each anchor is resolved against the strategy as it stands when its entry is inserted, so an entry may anchor on a step inserted by an earlier entry and cannot anchor on a removed one. A step whose `name` is already in the strategy fails the load with `STEP_NAME_DUPLICATE`.
-
-**SDK builder compatibility.** A raw mapping passed directly to a strategy builder can bypass configuration Schema validation. Python and TypeScript first try a registered `type` when such a mapping supplies both factory fields, then fall back to `handler` if the type is unknown. Rust rejects any `handler`. All three builders use `after` when supplied with both anchors. Use one factory field and one anchor in portable configuration. Code that constructs a step instance can insert it directly through the strategy's `insert_before` or `insert_after` API.
-
-The optional `validation.pipeline.*` limits bound the step names and timeouts the section declares (§9.1.2).
-
-**Errors:**
-
-| Error Code | Trigger Condition |
-|--------|---------|
-| `PIPELINE_CONFIGURATION_ERROR` | `remove` or `configure` names a step not in the strategy; a `configure` key outside the four configurable fields; `ignore_errors: true` or `match_modules` configured on `acl_check` / `approval_gate`, or `pure: true` on `approval_gate`; a `steps` key outside the ten; an entry with no anchor; an anchor naming no step |
-| `PIPELINE_HANDLER_NOT_SUPPORTED` | `handler` in an implementation that cannot load code at runtime |
-| `STEP_NOT_REMOVABLE` | `remove` names a step the strategy marks non-removable |
-| `STEP_NAME_DUPLICATE` | An inserted step's name is already in the strategy |
+The 0.34 configurable pipeline is retired. A 0.35 host supplies providers for supported [typed hooks](../features/middleware-system.md). Host configuration **MUST NOT** remove, reorder, replace, or weaken the Core execution gates. The [v0.34.1 baseline](https://github.com/apstack/apcore/blob/v0.34.1/docs/spec/protocol-spec.md#5161-declarative-pipeline-configuration-pipeline) records the previous configuration syntax.
 
 ---
 
@@ -5035,57 +4941,11 @@ the [Kit Observability Specification](https://apcore-kit.apstack.org/spec/observ
 
 ### 11.1 Middleware/Interceptors
 
-```yaml
-middleware:
-  order: "Onion model (first in, last out)"
-
-  hooks:
-    - name: "before"
-      params: [module_id, inputs, context]
-      can_modify: [inputs, context]
-      can_abort: true
-
-    - name: "after"
-      params: [module_id, inputs, output, context]
-      can_modify: [output]
-
-    - name: "on_error"
-      params: [module_id, inputs, error, context]
-      can_retry: true
-```
+The generic middleware lifecycle is retired. [0.35 Core Contracts §2.5.C](./0.35-core-contracts.md#25-merged-approval-gate-single-use-credentials-and-mutation-integrity) defines the normalizer, admission, resource, transaction, and outcome observer boundaries.
 
 ### 11.2 Middleware Registration and Priority
 
-Middleware instances are registered in code, on the client or on the Executor. No Core
-configuration key registers a middleware instance directly. Kit's config layer may
-compile declarative `middleware` / `pipeline` entries through a registered factory
-registry, but the resulting instances are still supplied to Core explicitly. The former
-tracing middleware configuration is retired (§10.1.1).
-
-```yaml
-middleware_registration:
-  # Registration (code only)
-  methods:
-    add: "use(middleware)"                    # client or Executor
-    add_callback: "use_before(fn) / use_after(fn)"   # single-phase adapters, priority 100
-    remove: "remove(middleware)"              # removes exactly the registered instance
-
-  # Priority is a property of the middleware, not an argument of use()
-  priority:
-    range: "0-1000"
-    higher_first: true           # Higher number executes first in the before phase
-    default: 100
-    ties: "Equal priorities keep registration order"
-    out_of_range: "Rejected at construction or registration"
-
-  # Execution order example
-  execution_order:
-    request: "[1000] → [900] → [800] → [100] → Module"
-    response: "Module → [100] → [800] → [900] → [1000]"
-```
-
-Each SDK's method names and the duplicate-registration rules are in
-[middleware-system.md § Registration and Removal](../features/middleware-system.md#registration-and-removal).
+The host registers providers at their supported [typed hooks](../features/middleware-system.md). The governed sequence fixes each hook's placement.
 
 ### 11.3 Custom Extension Points {#113-custom-extension-points}
 
@@ -5093,41 +4953,11 @@ The extension manager is retired. Assemble applications using typed Core interfa
 
 ### 11.4 Framework Built-in Middleware
 
-Kit `runtime` owns circuit breaker, retry, and logging middleware, plus the
-dependency-free factory callbacks registered into the config layer. Retry follows the
-settled Core audit outcome and requires a retryable result confirmed as `not_executed`.
-See the [Kit Runtime Specification](https://apcore-kit.apstack.org/spec/runtime/#8-resilience-and-logging-middleware).
+Use an admission guard for circuit breaking, a Step 11 observer for settled logging, and an outer host driver for retries. An eligible retry starts a new attempt after the host inspects the settled Core outcome. See [Core Contracts §2.6](./0.35-core-contracts.md#26-multi-mode-parity-execute-preview-preflight-stream-resume-retry) and the [migration ledger](./0.35-migration-ledger.md).
 
 ### 11.5 Middleware Execution State Machine
 
-Middleware chain execution **MUST** follow this state machine:
-
-```text
-                                     Error branch
-  ┌──────┐    ┌────────┐    ┌─────────┐    ┌──────┐    ┌──────┐
-  │ init │───▶│ before │───▶│ execute │───▶│ after│───▶│ done │
-  └──────┘    └───┬────┘    └────┬────┘    └──┬───┘    └──────┘
-                  │              │             │
-                  │ abort        │ error       │ error
-                  ▼              ▼             ▼
-              ┌──────┐    ┌──────────┐    ┌──────┐
-              │ done │    │ on_error │───▶│ done │
-              └──────┘    └──────────┘    └──────┘
-
-State descriptions:
-  init     — Initialize middleware chain, prepare execution context
-  before   — Execute all middleware before() in order
-  execute  — Execute module's execute() method
-  after    — Execute all middleware after() in reverse order
-  on_error — Execute all middleware on_error() in reverse order
-  done     — Execution complete, return result or error
-
-Rules:
-  - before phase: If middleware returns non-None → Use as replacement input
-  - before phase: If middleware throws exception → Skip subsequent before and execute, enter on_error
-  - after phase: If middleware returns non-None → Use as replacement output
-  - on_error phase: If middleware returns non-None → Use as fallback result, stop error propagation
-```
+[Core Contracts §2.3](./0.35-core-contracts.md#23-normative-pep-execution-sequence) defines the execution and settlement sequence. See the [v0.34.1 baseline](https://github.com/apstack/apcore/blob/v0.34.1/docs/spec/protocol-spec.md#115-middleware-execution-state-machine) for the retired state machine.
 
 ### 11.6 Extension Point Interface Formalization {#116-extension-point-interface-formalization}
 
@@ -5143,7 +4973,7 @@ Core capability calls follow the [0.35 Core Contracts §2.5.C](./0.35-core-contr
 
 #### 11.8.1 on_error Cascade {#1181-on_error-cascade}
 
-The governed pipeline settles a failed attempt. An `on_error` observer **MUST NOT** replace the audited outcome. See Core Contracts §2.5.C.
+The governed pipeline settles a failed attempt. A Step 11 outcome observer **MUST NOT** replace the settled outcome. See Core Contracts §2.5.C.
 
 #### 11.8.2 before() Edges {#1182-before-edges}
 
@@ -5151,11 +4981,11 @@ Register input normalizers with the executor at assembly. The executor applies t
 
 #### 11.8.3 after() Edges {#1183-after-edges}
 
-Post-approval middleware can observe the settled result and **MUST NOT** replace it. Output validation and audit finalization precede those observers. See Core Contracts §3.3.
+Step 11 outcome observers receive a redacted snapshot after output validation and audit settlement. See Core Contracts §3.3.
 
 #### 11.8.4 Timeout Related {#1184-timeout-related}
 
-Timeout semantics follow §12.7.5. The executor settles a timeout before delivering it to `on_error` observers.
+Timeout semantics follow §12.7.5. The executor settles a timeout before notifying the Step 11 outcome observers.
 
 ## 12. SDK Implementation Guide
 
@@ -6411,7 +6241,7 @@ Each language SDK **SHOULD** provide idiomatic module definition syntax. The fol
 | Pattern | Class-based | Decorator/Attribute | Function Call | External Binding |
 |------|------------|--------------------------|-------------------------|-----------------|
 | Description | Inherit/implement Module interface | Language-native annotation | Wrap existing callable | YAML binding file |
-| Example (Python) | `class M(Module)` | `@module(id=...)` | `module(fn, id=...)` | YAML |
+| Example (Python) | `class M(Module)` | `@capability(id=...)` | `capability(id=...)(fn)` | YAML |
 | Example (TypeScript) | `class M implements Module` | — | `module({ id: ..., inputSchema, outputSchema, execute })` | YAML |
 | Example (Rust) | `impl Module for M` | — | `FunctionModule::new(annotations, input_schema, output_schema, handler)` | YAML |
 
