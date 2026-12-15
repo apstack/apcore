@@ -22,6 +22,7 @@ import {
 import type { Clock } from './clock.js';
 import { Context } from './context.js';
 import type { BoundDeclaration } from './declaration-invocation.js';
+import type { EntryScope } from './entry.js';
 import {
   ContextBindingError,
   ErrorCodes,
@@ -47,6 +48,7 @@ import { snapshotRegistryData } from './registry/metadata-pure.js';
 import { MAX_MODULE_ID_LENGTH, MODULE_ID_PATTERN } from './registry/registry.js';
 import type { Registry } from './registry/registry.js';
 import type { ModuleDescriptor } from './registry/types.js';
+import type { AdmissionGuard, OutcomeObserver, ResourceFactory, UnitOfWorkFactory } from './resources.js';
 import { governanceUnion } from './schema/annotations.js';
 import { sourceSchemaFor } from './schema/loader-pure.js';
 import {
@@ -305,6 +307,14 @@ function bindExecutorToCtx<C>(ctx: C, executor: unknown): C {
   ) as C;
 }
 
+export interface ExecutionExtensions {
+  readonly normalizers: readonly InputNormalizer[];
+  readonly admissionGuards: readonly AdmissionGuard[];
+  readonly resourceFactories: readonly ResourceFactory[];
+  readonly unitOfWorkFactory: UnitOfWorkFactory | null;
+  readonly outcomeObservers: readonly OutcomeObserver[];
+}
+
 export class Executor {
   private _registry: Registry;
   private readonly _settings: ExecutorSettings;
@@ -314,6 +324,8 @@ export class Executor {
   private readonly _coreObservers = new ObserverRegistry();
   private readonly _governedConfig: GovernedConfig;
   private readonly _activeAttempts = new Set<Promise<unknown>>();
+  private _extensionsSealed = false;
+  private _assemblyOutcomeObservers: readonly unknown[];
 
   constructor(options: {
     registry: Registry;
@@ -382,7 +394,7 @@ export class Executor {
       approvalHandler,
       policy: options.policy ?? null,
       clock: options.clock ?? null,
-      normalizers: options.normalizers ?? [],
+      normalizers: [...(options.normalizers ?? [])],
       lastDiagnostic: null,
       localZeroConfig: Boolean(options.localZeroConfig),
       auditDisabled: Boolean(options.auditDisabled),
@@ -393,6 +405,7 @@ export class Executor {
       approvalAuditCoordinator: options.approvalAuditCoordinator ?? null,
       entryScope: options.entryScope ?? null,
     };
+    this._assemblyOutcomeObservers = this._governedConfig.outcomeObservers ?? [];
     this.setCapabilitySearchProvider(options.capabilitySearchProvider ?? null);
   }
 
@@ -678,6 +691,54 @@ export class Executor {
     return this._coreObservers.remove(observer);
   }
 
+  /** Snapshot the typed extensions installed on this executor. */
+  get executionExtensions(): ExecutionExtensions {
+    const config = this._governedConfig;
+    return Object.freeze({
+      normalizers: Object.freeze([...config.normalizers]),
+      admissionGuards: Object.freeze([...((config.admissionGuards ?? []) as readonly AdmissionGuard[])]),
+      resourceFactories: Object.freeze([...((config.resourceFactories ?? []) as readonly ResourceFactory[])]),
+      unitOfWorkFactory: (config.unitOfWorkFactory ?? null) as UnitOfWorkFactory | null,
+      outcomeObservers: Object.freeze([...((config.outcomeObservers ?? []) as readonly OutcomeObserver[])]),
+    });
+  }
+
+  /** Configure typed extensions during assembly, before the first invocation or preflight. */
+  configureExecutionExtensions(options: Partial<ExecutionExtensions>): void {
+    if (this._extensionsSealed) {
+      throw new ModuleError(
+        'CONFIG_INVALID',
+        'Cannot change execution extensions after execution or binding has started',
+        {},
+        undefined,
+        undefined,
+        false,
+      );
+    }
+    const config = this._governedConfig;
+    if (options.normalizers !== undefined) config.normalizers = [...options.normalizers];
+    if (options.admissionGuards !== undefined) config.admissionGuards = [...options.admissionGuards];
+    if (options.resourceFactories !== undefined) config.resourceFactories = [...options.resourceFactories];
+    if (options.unitOfWorkFactory !== undefined) config.unitOfWorkFactory = options.unitOfWorkFactory;
+    if (options.outcomeObservers !== undefined) {
+      const attached = (config.outcomeObservers ?? []).filter(
+        (observer) => !this._assemblyOutcomeObservers.includes(observer),
+      );
+      this._assemblyOutcomeObservers = [...options.outcomeObservers];
+      config.outcomeObservers = [...this._assemblyOutcomeObservers, ...attached];
+    }
+  }
+
+  /** Freeze the extension assembly before publishing a host entry. */
+  sealExecutionExtensions(): void {
+    this._extensionsSealed = true;
+  }
+
+  /** Whether this executor enforces exactly this entry scope. */
+  isBoundToEntryScope(scope: EntryScope): boolean {
+    return this._governedConfig.entryScope === scope;
+  }
+
   /** Attach a read-only Step 11 OutcomeObserver (isolated; cannot mutate outputs). */
   addOutcomeObserver(observer: { observe(redactedOutcome: unknown): void }): Executor {
     if (!observer || typeof observer.observe !== 'function') {
@@ -801,6 +862,7 @@ export class Executor {
     versionHint: string | null | undefined,
     declaration?: BoundDeclaration,
   ): Promise<[Record<string, unknown>, PipelineTrace]> {
+    this.sealExecutionExtensions();
     try {
       this._validateModuleId(moduleId);
     } catch (err) {
@@ -1078,6 +1140,7 @@ export class Executor {
     versionHint?: string | null,
     tracker?: StreamCompletionTracker,
   ): AsyncGenerator<Record<string, unknown>> {
+    this.sealExecutionExtensions();
     let resolveAttempt!: () => void;
     const attempt = new Promise<void>((resolve) => {
       resolveAttempt = resolve;
@@ -1143,6 +1206,7 @@ export class Executor {
     context: Context | null | undefined,
     declaration?: BoundDeclaration,
   ): Promise<PreflightResult> {
+    this.sealExecutionExtensions();
     const checks: PreflightCheckResult[] = [];
 
     // Check 0: module_id format (before pipeline)

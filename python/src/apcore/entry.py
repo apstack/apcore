@@ -608,7 +608,9 @@ def compile_bound_entry(
     host_verifier: Any | None = None,
     identity_source: Any | None = None,
     approval_handler: Any | None = None,
+    policy: Any | None = None,
     approval_audit_coordinator: Any | None = None,
+    normalizers: Any | None = None,
     admission_guards: Any | None = None,
     resource_factories: Any | None = None,
     unit_of_work_factory: Any | None = None,
@@ -739,7 +741,9 @@ def compile_bound_entry(
         audit_disabled=(scope.audit_mode == "disabled"),
         local_zero_config=local_zero_config,
         approval_handler=approval_handler,
+        policy=policy,
         approval_audit_coordinator=approval_audit_coordinator,
+        normalizers=list(normalizers) if normalizers else None,
         admission_guards=list(admission_guards) if admission_guards else None,
         resource_factories=list(resource_factories) if resource_factories else None,
         unit_of_work_factory=unit_of_work_factory,
@@ -748,6 +752,7 @@ def compile_bound_entry(
         settings_provider=settings_provider,
         entry_scope=scope,
     )
+    ex.seal_execution_extensions()
     return BoundEntry(registry=registry, executor=ex, scope=scope)
 
 
@@ -779,6 +784,25 @@ class BoundEntry:
     @property
     def is_closed(self) -> bool:
         return self._closed
+
+    @property
+    def remote_governance_ready(self) -> bool:
+        """Whether this live entry is enforced by a matching remote Core runtime."""
+        from apcore.executor import Executor
+
+        return (
+            not self._closed
+            and self._scope.remote
+            and isinstance(self._executor, Executor)
+            and self._executor.registry is self._registry
+            and self._executor_enforces_scope()
+            and self._executor.remote_governance_ready
+        )
+
+    def allows_target(self, module_id: str, *, version_hint: str | None = None) -> bool:
+        """Check entry target restrictions for a host operation such as trace dispatch."""
+        self._ensure_open()
+        return self._target_allowed_by_scope(module_id, version_hint=version_hint)
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -904,6 +928,7 @@ class BoundEntry:
         context: Any = None,
         *,
         version_hint: str | None = None,
+        invocation_id: str | None = None,
     ) -> Any:
         from apcore.outcome import resolve_invocation_outcome
 
@@ -911,12 +936,16 @@ class BoundEntry:
         if self._executor_enforces_scope() or self._target_allowed_by_scope(
             module_id, version_hint=version_hint
         ):
-            return await self._executor.invoke(module_id, inputs, context=context, version_hint=version_hint)
+            if invocation_id is None:
+                return await self._executor.invoke(module_id, inputs, context=context, version_hint=version_hint)
+            return await self._executor.invoke(
+                module_id, inputs, context=context, version_hint=version_hint, invocation_id=invocation_id,
+            )
 
         # Fallback for manually constructed BoundEntry whose Executor was not wrapped:
         # Never fabricate audit_status='recorded' without a verified sink ACK.
         attempt_id = f"att-{uuid.uuid4().hex}"
-        invocation_id = f"inv-{uuid.uuid4().hex}"
+        invocation_id = invocation_id or f"inv-{uuid.uuid4().hex}"
         trace_id = getattr(context, "trace_id", None) or uuid.uuid4().hex
         idempotency_key = getattr(context, "idempotency_key", None)
         error_message = f"Target '{module_id}' is outside entry scope '{self._scope.entry_id}'"

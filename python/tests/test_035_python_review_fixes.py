@@ -147,6 +147,25 @@ def _public_bound(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.asyncio
+async def test_remote_readiness_requires_an_open_executor_with_the_same_scope_and_registry() -> None:
+    registry = Registry()
+    registry.register("read.ok", _EchoModule(ModuleAnnotations(readonly=True, open_world=False)))
+    entry = _public_bound(registry, ("read.ok",))
+    assert entry.remote_governance_ready
+    assert entry.allows_target("read.ok")
+    assert not entry.allows_target("read.other")
+    outcome = await entry.invoke("read.ok", {}, invocation_id="review-invocation")
+    assert outcome.invocation_id == "review-invocation"
+
+    mismatched = BoundEntry(registry=Registry(), executor=entry.executor, scope=entry.scope)
+    assert not mismatched.remote_governance_ready
+    await entry.close()
+    assert not entry.remote_governance_ready
+    with pytest.raises(ModuleError):
+        entry.allows_target("read.ok")
+
+
 def test_bound_entry_discover_public_filters_without_total_count_crash() -> None:
     reg = Registry()
     reg.register("read.ok", _EchoModule(ModuleAnnotations(readonly=True, open_world=False)))

@@ -12,6 +12,7 @@ export type { DrainAbortedContext, DrainAbortReason, DrainContext, LifecycleErro
 export { LifecycleCallbacks, type LifecycleCallbackScope } from '../lifecycle.js';
 
 export { Executor, REDACTED_VALUE } from '../executor.js';
+export type { ExecutionExtensions } from '../executor.js';
 export type {
   CallableDefinition, CapabilityAccessHint, CapabilityPage, CapabilitySearchOptions, CapabilitySearchProvider, ModuleSummary,
 } from '../capability-discovery.js';

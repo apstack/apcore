@@ -10,6 +10,9 @@ import { AllowAllAuthorizer, type AccessDecision, type AuthorizationRequest, typ
 import type { ApprovalHandler } from './approval.js';
 import type { Clock } from './clock.js';
 import type { ExecutorSettings } from './executor-settings.js';
+import { Executor } from './executor.js';
+import type { InputNormalizer } from './governed.js';
+import type { ExecutionPolicy } from './policy.js';
 import type { Registry } from './registry/registry.js';
 import { governanceUnion } from './schema/annotations.js';
 
@@ -88,6 +91,22 @@ export interface EntryScope {
   readonly revocationEpoch: number;
   readonly partitionRevocationEpochs?: Readonly<Record<string, number>>;
   readonly localInstanceScopeId: string | null;
+}
+
+function readonlyTargets(values: readonly string[]): ReadonlySet<string> {
+  const data = new Set(values);
+  const view: ReadonlySet<string> = Object.freeze({
+    size: data.size,
+    has: (value: string) => data.has(value),
+    entries: () => data.entries(),
+    keys: () => data.keys(),
+    values: () => data.values(),
+    [Symbol.iterator]: () => data.values(),
+    forEach(callback: (value: string, key: string, set: ReadonlySet<string>) => void, thisArg?: unknown) {
+      for (const value of data) callback.call(thisArg, value, value, view);
+    },
+  });
+  return view;
 }
 
 function resolveAudit(
@@ -291,7 +310,7 @@ export function compileEntryScope(spec: EntrySpec): EntryScope {
     multiTenant: Boolean(spec.multiTenant),
     accessSource,
     auditMode: effectiveAudit,
-    allowedTargets: spec.allowedTargets ? new Set(spec.allowedTargets) : null,
+    allowedTargets: spec.allowedTargets ? readonlyTargets(spec.allowedTargets) : null,
     policyRevision: spec.policyRevision ?? '0',
     revocationEpoch,
     partitionRevocationEpochs,
@@ -671,7 +690,9 @@ export interface CompileBoundEntryOptions {
   readonly hostVerifier?: Authorizer | null;
   readonly identitySource?: unknown;
   readonly approvalHandler?: ApprovalHandler | null;
+  readonly policy?: ExecutionPolicy | null;
   readonly approvalAuditCoordinator?: unknown;
+  readonly normalizers?: readonly InputNormalizer[];
   readonly admissionGuards?: readonly unknown[];
   readonly resourceFactories?: readonly unknown[];
   readonly unitOfWorkFactory?: unknown;
@@ -809,7 +830,9 @@ export function compileBoundEntry(
     auditDisabled: scope.auditMode === 'disabled',
     localZeroConfig,
     approvalHandler: opts.approvalHandler ?? undefined,
+    policy: opts.policy ?? undefined,
     approvalAuditCoordinator: opts.approvalAuditCoordinator ?? undefined,
+    normalizers: opts.normalizers,
     admissionGuards: opts.admissionGuards,
     resourceFactories: opts.resourceFactories,
     unitOfWorkFactory: opts.unitOfWorkFactory,
@@ -818,6 +841,8 @@ export function compileBoundEntry(
     settingsProvider: opts.settingsProvider,
     entryScope: scope,
   });
+
+  if (ex instanceof Executor) ex.sealExecutionExtensions();
 
   return new BoundEntry({
     registry,
@@ -864,6 +889,16 @@ export class BoundEntry {
     return this._closed;
   }
 
+  /** Whether this live entry is enforced by a matching remote Core runtime. */
+  get remoteGovernanceReady(): boolean {
+    return !this._closed
+      && this._scope.remote
+      && this._executor instanceof Executor
+      && this._executor.registry === this._registry
+      && this._executorEnforcesScope()
+      && this._executor.remoteGovernanceReady;
+  }
+
   private _ensureOpen(): void {
     if (this._closed) {
       throw new ModuleError('EXECUTION_CANCELLED', `BoundEntry '${this._scope.entryId}' is closed`, {}, undefined, undefined, false);
@@ -882,8 +917,7 @@ export class BoundEntry {
   }
 
   private _executorEnforcesScope(): boolean {
-    const gov = (this._executor as { governedConfig?: { entryScope?: unknown } }).governedConfig;
-    return gov?.entryScope === this._scope;
+    return this._executor instanceof Executor && this._executor.isBoundToEntryScope(this._scope);
   }
 
   discover(context?: unknown, options?: unknown): { readonly items: readonly { readonly moduleId: string }[]; readonly nextCursor?: string | null; readonly totalCount?: number } {

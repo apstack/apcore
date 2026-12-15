@@ -456,6 +456,52 @@ fn public_spec(allowed: Vec<&str>, open_world: bool) -> EntrySpec {
     }
 }
 
+#[test]
+fn remote_readiness_checks_the_entire_scope_and_registry() {
+    let registry = Arc::new(Registry::new());
+    registry
+        .register_module(
+            "demo.read",
+            Box::new(TestModule::new(
+                ModuleAnnotations {
+                    readonly: true,
+                    open_world: false,
+                    ..Default::default()
+                },
+                |inputs, _| async move { Ok(inputs) },
+            )),
+        )
+        .unwrap();
+    let entry = compile_bound_entry(
+        Arc::clone(&registry),
+        &public_spec(vec!["demo.read"], false),
+        None,
+        Some(Arc::new(InMemoryAuditSink::default())),
+        HashMap::new(),
+    )
+    .unwrap();
+    assert!(entry.remote_governance_ready());
+
+    let mut different_scope = entry.scope().clone();
+    different_scope.policy_revision = "different-policy".to_string();
+    let mismatched = BoundEntry::new(
+        registry,
+        Arc::clone(entry.executor()),
+        different_scope,
+        HashMap::new(),
+    );
+    assert!(!mismatched.remote_governance_ready());
+    let other_registry = BoundEntry::new(
+        Arc::new(Registry::new()),
+        Arc::clone(entry.executor()),
+        entry.scope().clone(),
+        HashMap::new(),
+    );
+    assert!(!other_registry.remote_governance_ready());
+    entry.close();
+    assert!(!entry.remote_governance_ready());
+}
+
 #[tokio::test]
 async fn public_entry_rejects_live_gated_module_and_ungranted_version() {
     // Trigger A: live annotations destructive/requires_approval while descriptor says readonly.

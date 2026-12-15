@@ -9,6 +9,7 @@ from apcore_kit.config import ACL, ACLAuthorizer, ACLRule
 from apcore_kit.mcp import (
     APCoreMCP,
     InMemoryApprovalStore,
+    RegistryGovernance,
     StorageBackedApprovalHandler,
 )
 from pydantic import BaseModel
@@ -52,16 +53,19 @@ class DirectReview(StorageBackedApprovalHandler):
         return self._credentials.pop(correlation_id)
 
 
+def notebook_authorizer() -> ACLAuthorizer:
+    return ACLAuthorizer(ACL(
+        [ACLRule(callers=["@external"], targets=[ARCHIVE, LOOKUP], effect="allow")],
+        default_effect="deny",
+    ))
+
+
 def build_app(
     notebook: Notebook, audit: AuditSink, approval_handler: ApprovalHandler | None = None
 ) -> tuple[APCore, BoundModule[[str], ArchiveResult]]:
-    acl = ACL(
-        [ACLRule(callers=["@external"], targets=[ARCHIVE, LOOKUP], effect="allow")],
-        default_effect="deny",
-    )
     client = APCore(
         options=APCoreOptions(
-            authorizer=ACLAuthorizer(acl),
+            authorizer=notebook_authorizer(),
             approval_handler=approval_handler,
             audit_sink=audit,
             policy=ExecutionPolicy(strict=True, gate_destructive=True),
@@ -83,7 +87,7 @@ def build_app(
     return client, archive
 
 
-def build_mcp(client: APCore, reviews: InMemoryApprovalStore) -> APCoreMCP:
+def build_mcp(client: APCore, audit: AuditSink, reviews: InMemoryApprovalStore) -> APCoreMCP:
     class LocalAuthenticator:
         def authenticate(self, headers: dict[str, str]) -> Identity | None:
             if headers.get("authorization") == LOCAL_AUTHORIZATION:
@@ -91,5 +95,9 @@ def build_mcp(client: APCore, reviews: InMemoryApprovalStore) -> APCoreMCP:
             return None
 
     return APCoreMCP(
-        client.executor, approval_store=reviews, authenticator=LocalAuthenticator(), async_tasks=False
+        client.registry,
+        governance=RegistryGovernance(authorizer=notebook_authorizer(), audit_sink=audit),
+        approval_store=reviews,
+        authenticator=LocalAuthenticator(),
+        async_tasks=False,
     )

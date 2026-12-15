@@ -165,7 +165,7 @@ impl Default for EntrySpec {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryScope {
     pub entry_id: String,
     pub mode: EntryAccessMode,
@@ -1168,6 +1168,15 @@ impl BoundEntry {
         self.closed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Whether this live entry is enforced by a matching remote Core runtime.
+    #[must_use]
+    pub fn remote_governance_ready(&self) -> bool {
+        !self.is_closed()
+            && self.scope.remote
+            && self.executor_enforces_scope()
+            && self.executor.remote_governance_ready()
+    }
+
     pub fn close(&self) {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1193,10 +1202,12 @@ impl BoundEntry {
     }
 
     fn executor_enforces_scope(&self) -> bool {
-        self.executor
-            .governed_config()
-            .and_then(|cfg| cfg.entry_scope.as_ref())
-            .is_some_and(|s| s.entry_id == self.scope.entry_id)
+        std::ptr::eq(self.registry.as_ref(), self.executor.registry())
+            && self
+                .executor
+                .governed_config()
+                .and_then(|cfg| cfg.entry_scope.as_ref())
+                .is_some_and(|scope| scope == &self.scope)
     }
 
     /// Emit the terminal outcome audit for a fallback scope denial.

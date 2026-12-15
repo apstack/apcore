@@ -145,6 +145,65 @@ describe('Public entry authorizer / EntryScope', () => {
     ...overrides,
   });
 
+  it('confirms the exact remote scope and registry while the bound entry is open', async () => {
+    const registry = new Registry();
+    await registry.register('pub.read', {
+      description: 'public read',
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      annotations: createAnnotations({ readonly: true, openWorld: false }),
+      execute: () => ({ ok: true }),
+    });
+    const bound = compileBoundEntry(registry, publicSpec(), Executor as never, {
+      auditSink: new InMemoryAuditSink(),
+    });
+    expect(bound.remoteGovernanceReady).toBe(true);
+    const targets = bound.scope.allowedTargets!;
+    expect([...targets]).toEqual(['pub.read']);
+    expect([...targets.entries()]).toEqual([['pub.read', 'pub.read']]);
+    expect([...targets.keys()]).toEqual(['pub.read']);
+    expect([...targets.values()]).toEqual(['pub.read']);
+    targets.forEach((value, key, owner) => {
+      expect(value).toBe(key);
+      expect(owner).toBe(targets);
+    });
+    expect('add' in targets).toBe(false);
+
+    const mismatched = new BoundEntry({
+      registry: new Registry(),
+      executor: bound.executor,
+      scope: bound.scope,
+    });
+    expect(mismatched.remoteGovernanceReady).toBe(false);
+    bound.close();
+    expect(bound.remoteGovernanceReady).toBe(false);
+  });
+
+  it('configures extensions during assembly and preserves separately attached observers', async () => {
+    const registry = new Registry();
+    const executor = new Executor({ registry });
+    const firstObserver = { observe: vi.fn() };
+    const additionalObserver = { observe: vi.fn() };
+    const normalizer = vi.fn((_id: string, inputs: Record<string, unknown>) => inputs);
+    const normalizers = [normalizer];
+    executor.configureExecutionExtensions({
+      normalizers,
+      admissionGuards: [],
+      resourceFactories: [],
+      unitOfWorkFactory: null,
+      outcomeObservers: [firstObserver],
+    });
+    normalizers.length = 0;
+    executor.addOutcomeObserver(additionalObserver);
+    executor.configureExecutionExtensions({ outcomeObservers: [] });
+    expect(executor.executionExtensions.normalizers).toEqual([normalizer]);
+    expect(executor.executionExtensions.outcomeObservers).toEqual([additionalObserver]);
+
+    await executor.validate('demo.missing', {});
+    expect(() => executor.configureExecutionExtensions({ normalizers: [] }))
+      .toThrow(expect.objectContaining({ code: 'CONFIG_INVALID' }));
+  });
+
   it('enforces OR-merged live annotations instead of metadata overrides', async () => {
     const registry = new Registry();
     const execute = vi.fn(() => ({ ok: true }));
