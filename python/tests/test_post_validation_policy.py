@@ -19,13 +19,12 @@ from apcore import (
     Identity,
     InvalidInputError,
     ModuleError,
-    NoopAuditSink,
+    InMemoryAuditSink,
     Registry,
 )
-from apcore.approval import InMemoryGovernedApprovalHandler
+from apcore.approval import InMemoryApprovalHandler
 from apcore.authorizer import AccessDecision, AuthorizationRequest, CallbackAuthorizer
 from apcore.executor import ExecutorSettings
-from apcore.middleware import Middleware
 
 
 class Operation:
@@ -64,7 +63,7 @@ async def test_denied_acl_prevents_provider_and_preview_disclosure() -> None:
         return AccessDecision("deny")
 
     registry, module = await _registered()
-    with Executor(registry, authorizer=CallbackAuthorizer(deny), audit_sink=NoopAuditSink()) as executor:
+    with Executor(registry, authorizer=CallbackAuthorizer(deny), audit_sink=InMemoryAuditSink()) as executor:
         report = await executor.validate_async("demo.observe", {"amount": 1})
         assert any(error["code"] == "ACL_DENIED" for error in report.errors)
         with pytest.raises(ModuleError) as denied:
@@ -104,7 +103,7 @@ async def test_module_preflight_and_preview_use_the_policy_snapshot(changed: str
     await registry.register_async("demo.observe", Inspect())
     arguments = {"order": {"amount": 1}}
     identity = Identity(id="operator", type="user", attrs={"team": "review"})
-    with Executor(registry, authorizer=CallbackAuthorizer(authorize), audit_sink=NoopAuditSink()) as executor:
+    with Executor(registry, authorizer=CallbackAuthorizer(authorize), audit_sink=InMemoryAuditSink()) as executor:
         pending = asyncio.create_task(executor.validate_async("demo.observe", arguments, Context.create(identity)))
         await asyncio.wait_for(evaluating.wait(), 1)
         if changed == "arguments":
@@ -134,13 +133,16 @@ async def test_governed_policy_uses_detached_inputs_and_cannot_recover_from_deni
         request.inputs["amount"] = 0
         return AccessDecision("allow")
 
-    class Observer(Middleware):
-        def on_error(self, *args: Any) -> dict[str, int]:
+    class RecoveryObserver:
+        def observe(self, redacted_outcome: dict[str, Any]) -> dict[str, int]:
             return {"recovered": 1}
 
     registry, module = await _registered()
     with Executor(
-        registry, authorizer=CallbackAuthorizer(authorize), audit_sink=NoopAuditSink(), middlewares=[Observer()]
+        registry,
+        authorizer=CallbackAuthorizer(authorize),
+        audit_sink=InMemoryAuditSink(),
+        outcome_observers=[RecoveryObserver()],
     ) as executor:
         with pytest.raises(ModuleError) as rejected:
             await executor.call_async("demo.observe", {"amount": -1})
@@ -155,8 +157,8 @@ async def test_authorizer_applies_only_to_its_executor() -> None:
         return AccessDecision("deny" if request.phase == "post_validation" else "allow")
 
     registry, module = await _registered()
-    configured = Executor(registry, authorizer=CallbackAuthorizer(authorize), audit_sink=NoopAuditSink())
-    other = Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
+    configured = Executor(registry, authorizer=CallbackAuthorizer(authorize), audit_sink=InMemoryAuditSink())
+    other = Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink())
     with configured, other:
         with pytest.raises(ModuleError) as rejected:
             await configured.call_async("demo.observe", {"amount": 1})
@@ -175,8 +177,8 @@ async def test_status_only_approval_handler_is_rejected_at_assembly() -> None:
             pytest.fail("A status lookup cannot authorize an invocation")
 
     registry, module = await _registered()
-    with pytest.raises(InvalidInputError, match="GovernedApprovalHandler"):
-        Executor(registry, governed_approval_handler=Legacy())
+    with pytest.raises(InvalidInputError, match="ApprovalHandler"):
+        Executor(registry, approval_handler=Legacy())
     assert module.starts == 0
 
 
@@ -185,7 +187,7 @@ async def test_final_scope_uses_lookup_version_and_preserves_native_numeric_kind
     def authorize(request: AuthorizationRequest) -> AccessDecision:
         return AccessDecision("require_approval" if request.phase == "post_validation" else "allow")
 
-    class Pending(InMemoryGovernedApprovalHandler):
+    class Pending(InMemoryApprovalHandler):
         invocation: ApprovalRequest | None = None
 
         async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
@@ -197,8 +199,9 @@ async def test_final_scope_uses_lookup_version_and_preserves_native_numeric_kind
     await registry.register_async("demo.observe", second, version="2.0.0")
     handler = Pending(default_decision="pending")
     with Executor(
-        registry, authorizer=CallbackAuthorizer(authorize), audit_sink=NoopAuditSink(),
-        governed_approval_handler=handler,
+        registry, authorizer=CallbackAuthorizer(authorize), audit_sink=InMemoryAuditSink(),
+        audit_failure_policy="fail_open",
+        approval_handler=handler,
     ) as executor:
         with pytest.raises(ApprovalPendingError) as pending:
             await executor.call_async("demo.observe", {"amount": -0.0}, version_hint="1.0.0")
@@ -237,7 +240,7 @@ async def test_post_validation_timeout_and_cancellation_remain_distinct(entry: s
     token = CancelToken()
     deadline = time.time() + 0.25 if end == "timeout" else None
     context = Context.create(cancel_token=token, global_deadline=deadline)
-    with Executor(registry, authorizer=CallbackAuthorizer(authorize), audit_sink=NoopAuditSink()) as executor:
+    with Executor(registry, authorizer=CallbackAuthorizer(authorize), audit_sink=InMemoryAuditSink()) as executor:
         if entry == "call":
             pending = asyncio.create_task(executor.call_async("demo.observe", {"amount": 1}, context))
         else:
@@ -269,7 +272,7 @@ async def test_late_non_yielding_pdp_cannot_authorize_dispatch(entry: str) -> No
 
     registry, module = await _registered()
     with Executor(
-        registry, authorizer=CallbackAuthorizer(authorize), audit_sink=NoopAuditSink(), clock=clock,
+        registry, authorizer=CallbackAuthorizer(authorize), audit_sink=InMemoryAuditSink(), clock=clock,
         settings=ExecutorSettings(global_timeout_ms=50),
     ) as executor:
         with pytest.raises(ModuleError) as rejected:

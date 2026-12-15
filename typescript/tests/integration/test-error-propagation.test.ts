@@ -1,12 +1,12 @@
 import { AllowAllAuthorizer as LocalTestAuthorizer } from '../../src/authorizer.js';
-import { NoopAuditSink as LocalTestAuditSink } from '../../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../../src/audit.js';
 import { describe, it, expect, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Executor } from '../../src/executor.js';
 import { DenyAllAuthorizer } from '../../src/authorizer.js';
 import { FunctionModule } from '../../src/decorator.js';
 import { Registry } from '../../src/registry/registry.js';
-import { Middleware } from '../../src/middleware/base.js';
+import type { OutcomeObserver } from '../../src/resources.js';
 import { Context, createIdentity } from '../../src/context.js';
 import {
   ModuleNotFoundError,
@@ -99,7 +99,7 @@ describe('Error Propagation', () => {
     ).rejects.toThrow(SchemaValidationError);
   });
 
-  it('propagates ACLDeniedError before middleware', async () => {
+  it('propagates ACLDeniedError before outcome observer', async () => {
     const registry = new Registry();
     registry.register('protected', new FunctionModule({
       execute: () => ({ data: 'secret' }),
@@ -109,20 +109,19 @@ describe('Error Propagation', () => {
       description: 'Protected module',
     }));
 
-    const middleware = new Middleware();
-    const onError = vi.spyOn(middleware, 'onError');
+    const observer: OutcomeObserver = { observe: vi.fn() };
     const executor = new Executor({
       registry,
       authorizer: new DenyAllAuthorizer(),
       auditSink: new LocalTestAuditSink(),
-      middlewares: [middleware],
+      outcomeObservers: [observer],
     });
 
     await expect(executor.call('protected')).rejects.toThrow(ACLDeniedError);
-    expect(onError).not.toHaveBeenCalled();
+    expect(observer.observe).not.toHaveBeenCalled();
   });
 
-  it('middleware observes the module error while the call retains the error outcome', async () => {
+  it('outcome observer observes the module error while the call retains the error outcome', async () => {
     const registry = new Registry();
     registry.register('failing', new FunctionModule({
       execute: () => { throw new Error('Module failed'); },
@@ -132,25 +131,17 @@ describe('Error Propagation', () => {
       description: 'Failing module',
     }));
 
-    class RecoveryMiddleware extends Middleware {
-      override onError(
-        _moduleId: string,
-        _inputs: Record<string, unknown>,
-        _error: Error,
-        _context: Context,
-      ): Record<string, unknown> | null {
-        return { recovered: true };
-      }
-    }
-
-    const observer = new RecoveryMiddleware();
-    const onError = vi.spyOn(observer, 'onError');
-    const executor = new Executor({ registry, middlewares: [observer], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
+    const observe = vi.fn();
+    const executor = new Executor({ registry, outcomeObservers: [{ observe }], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await expect(executor.call('failing', {})).rejects.toThrow('Module failed');
-    expect(onError).toHaveBeenCalledExactlyOnceWith('failing', {}, expect.any(ModuleError), expect.any(Context));
+    expect(observe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      moduleId: 'failing',
+      moduleOutcome: 'error',
+      errorCode: 'MODULE_EXECUTE_ERROR',
+    }));
   });
 
-  it('observes the same module error in reverse middleware order', async () => {
+  it('observes the same module error in observer registration order', async () => {
     const registry = new Registry();
     registry.register('failing', new FunctionModule({
       execute: () => { throw new Error('Module failed'); },
@@ -161,34 +152,12 @@ describe('Error Propagation', () => {
     }));
 
     const callOrder: string[] = [];
+    const obs1: OutcomeObserver = { observe: () => { callOrder.push('obs1'); } };
+    const obs2: OutcomeObserver = { observe: () => { callOrder.push('obs2'); } };
 
-    class MW1 extends Middleware {
-      override onError(
-        _moduleId: string,
-        _inputs: Record<string, unknown>,
-        _error: Error,
-        _context: Context,
-      ): Record<string, unknown> | null {
-        callOrder.push('mw1');
-        return { recoveredBy: 'mw1' };
-      }
-    }
-
-    class MW2 extends Middleware {
-      override onError(
-        _moduleId: string,
-        _inputs: Record<string, unknown>,
-        _error: Error,
-        _context: Context,
-      ): Record<string, unknown> | null {
-        callOrder.push('mw2');
-        return { recoveredBy: 'mw2' };
-      }
-    }
-
-    const executor = new Executor({ registry, middlewares: [new MW1(), new MW2()], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
+    const executor = new Executor({ registry, outcomeObservers: [obs1, obs2], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await expect(executor.call('failing', {})).rejects.toThrow('Module failed');
-    expect(callOrder).toEqual(['mw2', 'mw1']);
+    expect(callOrder).toEqual(['obs1', 'obs2']);
   });
 
   it('SchemaValidationError includes field path, code, and message', async () => {

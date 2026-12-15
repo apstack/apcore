@@ -36,7 +36,7 @@ async def test_approval_defaults_follow_preflight(case: dict[str, Any]) -> None:
     )
     audit_sink = InMemoryAuditSink()
     if case["input"]["client"] == "injected_executor":
-        client = APCore(executor=Executor(Registry(), policy=policy, governed=True, authorizer=authorizer, audit_sink=audit_sink))
+        client = APCore(executor=Executor(Registry(), policy=policy, authorizer=authorizer, audit_sink=audit_sink))
     else:
         client = APCore(options=APCoreOptions(policy=policy, authorizer=authorizer, audit_sink=audit_sink))
 

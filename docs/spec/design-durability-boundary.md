@@ -13,7 +13,7 @@ This page states:
 3. **How a downstream layer integrates** — vendor-neutral patterns built only from existing apcore primitives.
 4. **Gap watchlist** — decisions deferred until real usage provides evidence.
 
-[protocol-spec.md](./protocol-spec.md) is normative and wins on any conflict.
+[0.35 Core Contracts](./0.35-core-contracts.md) define the refocused execution and audit contracts. [The protocol specification](./protocol-spec.md) defines the remaining protocol rules.
 
 ---
 
@@ -45,41 +45,38 @@ This is what lets a Context cross a queue, a job board, or a persistent task sto
 
 ### 2.2 The `_approval_token` pause/resume contract (Approval Phase B)
 
-The approval gate (pipeline Step 5, [protocol-spec §7](./protocol-spec.md#7-approval-system)) is the **only** suspension point in apcore's pipeline. Its Phase B contract:
+Step 7 of the fixed pipeline decides whether approval is required. When a
+host handler returns pending, the public outcome can carry an
+`approval_correlation_id`. The host uses that identifier to locate the
+approval flow and delivers any redeemable credential through a trusted
+channel. A public error or audit record never delivers the credential.
 
-1. The gate evaluates the module and registry annotations, the ACL approval decision, and the execution policy. The default policy also requires approval for destructive modules and rejects approval-required calls when the host lacks an `ApprovalHandler`. [Protocol specification §7.4](./protocol-spec.md#74-executor-integration-step-5).
-2. If the handler returns `pending`, the executor raises `ApprovalPendingError` carrying an `approval_id`.
-3. The caller persists `approval_id` and the original inputs (apcore does not), waits for an out-of-band approval signal, and re-invokes the same module with `_approval_token = approval_id` in the arguments.
-4. On resume the executor re-enters the pipeline **from Step 1**. The gate removes `_approval_token` from the arguments and calls `handler.check_approval_for_call(token, request)` with the current invocation.
+The host stores the original request or its equivalent and permits resumption
+only from a valid decision. Submit the credential as invocation metadata or
+through the SDK's `_approval_token` carrier. Core strips the credential before
+normalization, starts a fresh traversal from Step 1, checks the current
+authorization and validated binding, then verifies in Step 7 and consumes
+in Step 8 after the audit reservation. Required audit also needs durable
+confirmation of the earlier pending record.
 
-This pause/resume cycle crosses arbitrary time gaps and process restarts, provided the application persists the `approval_id` and the original inputs. Downstream layers that need human-in-the-loop or externally-decided execution **SHOULD** model their suspension on this contract rather than introduce their own.
-
-The pipeline keeps no state across the gate (protocol-spec §7.4, *Resume semantics*): Steps 1–4 run again on resume. Middleware `before` hooks (Step 6) and the module itself (Step 8) come after the gate, so they run only on the call that is approved.
+For restart or replica continuity, the host supplies a durable store and reuses
+a registry namespace only when the bound registrations and generations are
+continuous. See [Core Contracts §2.4–2.5](./0.35-core-contracts.md).
 
 ### 2.3 The `TaskStore` interface
 
-[`AsyncTaskManager`](../features/async-tasks.md) provides single-call durable task execution: submit a module call, get a `task_id`, look up status later, persist `TaskInfo` records across restarts. Its persistence layer is the `TaskStore` interface — five **asynchronous** methods: `save`, `get`, `list`, `delete`, `list_expired` (`listExpired` in TypeScript) (D-17).
-
-Every SDK ships an `InMemoryTaskStore` reference implementation. **Production backends (Redis, SQL, file system, custom queues) are not part of apcore** — the interface is the contract; the storage choice is downstream. A store that cannot reach its backend raises `TaskStoreError` (`TASK_STORE_UNAVAILABLE`), and every manager method propagates it to the caller rather than reporting an empty or false result (D-81).
-
-A workflow runtime that wants persistent task tracking implements the five methods and passes the store to the manager — `AsyncTaskManager(executor, store=MyTaskStore())` in Python, `new AsyncTaskManager({ executor, store })` in TypeScript — without touching apcore internals.
+APCore Kit owns the optional `AsyncTaskManager` and `TaskStore`. The host
+supplies persistent storage, decides how to handle tasks left by a failed
+worker and reconciles uncertain side effects before resubmission. See the
+[Kit runtime contract](https://apcore-kit.apstack.org/spec/runtime/).
 
 ### 2.4 Built-in extension points
 
-Via `ExtensionManager` ([protocol-spec §11.3](./protocol-spec.md#113-custom-extension-points)), apcore exposes eight pluggable slots:
-
-| Extension point | Multi | Typical use by retry/replay layers |
-|---|---|---|
-| `discoverer` | single | Custom module discovery (rarely needed for durability) |
-| `middleware` | multi | **Primary integration point.** Wrap calls with retry, dedup, span recording, replay short-circuit |
-| `acl` | single | Custom access control |
-| `span_exporter` | multi | Persist trace data for replay reconstruction |
-| `module_validator` | single | Custom module validation |
-| `approval_handler` | single | **Primary suspension point.** Persist approval state externally, gate on durable decisions |
-| `policy_evaluator` | single | Evaluate validated arguments at final policy (used by durable input recovery) |
-| `capability_search_provider` | single | Custom caller-scoped capability search over registered modules |
-
-A retry/replay layer typically integrates as a custom **middleware** plus a custom **approval_handler** (and optionally a `policy_evaluator` or custom **TaskStore** when persistent task state is needed). No spec change is required for any of this.
+Core owns the typed extension slots in [the governed pipeline](./0.35-core-contracts.md#23-normative-pep-execution-sequence).
+Use the Authorizer for policy, the ApprovalHandler for approval, ResourceFactory
+and UnitOfWorkFactory for managed resources and transactions, and AuditSink or
+read-only OutcomeObservers for outcome reporting. Retry, replay and persistent
+task scheduling are host operations performed around fresh invocations.
 
 ### 2.5 Module annotations relevant to retry safety
 
@@ -122,7 +119,7 @@ apcore deliberately does **not** ship the following. They are runtime concerns.
 
 ### 3.1 Mid-pipeline checkpointing of `PipelineContext`
 
-The pipeline is stateless across invocations. There is no `CheckpointStore`, no per-step persistence, no resume from Step 6. The only suspension point is the approval gate (§2.2), and resumption re-runs the pipeline from Step 1.
+The pipeline is stateless across invocations. There is no `CheckpointStore`, no per-step persistence, no resume from Step 6. Pending approval and host-managed durable input recovery start a fresh invocation from Step 1.
 
 Mid-pipeline checkpointing would break the pipeline's stateless invariant and require every SDK to carry a generic state-machine engine. Downstream layers that need it implement it externally, typically by wrapping module calls in their own state machine and using `Context.serialize()` to persist input snapshots.
 
@@ -132,7 +129,7 @@ apcore has no notion of a "workflow", "saga", "compensation chain", "fan-out/fan
 
 ### 3.3 Cost governance, budget limits, rate-shaping
 
-Modules can carry `x-cost-per-call`, `x-sla` and similar metadata as informational hints for AI planners ([protocol-spec §4.6](./protocol-spec.md#46-module-extension-metadata-metadata)). apcore does **not** enforce them — no budget tracker, no rate-limiter in the standard surface, no central policy engine for cost. Downstream layers own enforcement, typically as custom middleware or an external policy engine that reads the metadata.
+Modules can carry `x-cost-per-call`, `x-sla` and similar metadata as informational hints. Core enforces an optional in-memory call-tree budget. Hosts own persistent quotas, cross-invocation rate enforcement and any policy that interprets this metadata.
 
 ### 3.4 Cross-call state machines
 
@@ -157,7 +154,10 @@ Recommended, vendor-neutral recipes for a retry/replay/workflow layer on top of 
 
 ### 4.1 Pattern A — Transient retry (no durability)
 
-For retries within the lifetime of one process: a `Middleware` whose `on_error` returns a `RetrySignal` for a retryable error. Every SDK ships `RetryMiddleware`, which does exactly this (see [`middleware-system.md`](../features/middleware-system.md)).
+Have the host inspect the structured invocation outcome. Submit another
+invocation only when the outcome permits retry and the domain allows it.
+Each retry re-enters the full governance pipeline. Kit's runtime layer
+provides optional retry drivers.
 
 ### 4.2 Pattern B — Crash-durable single-call retry
 
@@ -171,15 +171,12 @@ For "submit a call, survive a process restart, retry on failure with backoff":
 
 ### 4.3 Pattern C — Long-running pause for external decisions
 
-For execution that must pause indefinitely waiting on a human, an external service, or a scheduled trigger:
-
-1. Make the call require approval — `requires_approval: true` on the module, or an ACL rule with `approval: required` for the callers that need it.
-2. Implement an `ApprovalHandler` that:
-   - on `request_approval()`, persists the request to your durable store and returns `pending` with an `approval_id`;
-   - on `check_approval_for_call(token, request)`, checks the persisted decision against the current principal, caller, target, and arguments, checks its expiry, and consumes an approved credential in the same transaction.
-3. The caller catches `ApprovalPendingError`, persists the original inputs alongside `approval_id`, and re-invokes with `_approval_token = approval_id` once the decision is recorded.
-
-This is the pause/resume contract of §2.2. It crosses crashes, restarts and arbitrary time gaps.
+Persist the approval request in the host and let an authorized reviewer
+record the decision. The host delivers the private resume credential only
+through its trusted channel. A new invocation reuses the original business
+arguments and carries the credential using the supported resume carrier.
+Apply the namespace continuity, audit gate and compare-and-consume rules in
+§2.2.
 
 ### 4.4 Pattern D — Cross-process invocation
 
@@ -193,13 +190,11 @@ The round-trip is conformance-tested (`context_serialization` fixture).
 
 ### 4.5 Pattern E — Logical-call deduplication / replay short-circuit
 
-For "the same logical call MUST NOT execute side effects twice":
-
-1. The originator sets a stable identifier (UUID, ULID, business key) in `context.data["x-correlation-id"]` or an `ext.<vendor>.` key.
-2. A middleware on the worker side reads the key in `before` and consults a dedup store for a prior completion.
-3. If a prior result exists, the middleware short-circuits with the cached output (or re-raises the recorded error). Otherwise the call runs normally and the middleware records the result in `after`.
-
-The middleware owns the dedup logic; apcore guarantees only that the key survives serialization and child-context derivation.
+Use a host-owned durable receipt or application transaction to coordinate
+deduplication. The Core `idempotency_key` carries an opaque correlation
+value. The host owns its caller scope, parameter matching, retention and
+external side-effect guarantees. See
+[Core Contracts §5.3](./0.35-core-contracts.md).
 
 ---
 
@@ -213,9 +208,9 @@ These items were considered and **deliberately deferred**. They are listed so in
 | Explicit `attempt_number` field | An `ext.<vendor>.attempt` key | Same. Runtimes count attempts differently (per call vs. per workflow). |
 | `compensatable: bool` annotation | Application-level convention | Compensation is a workflow concept; apcore has no notion of paired forward/reverse modules. |
 | `deterministic: bool` annotation | `idempotent` is the closest existing primitive | Determinism (same input → same output) is stricter than idempotency and harder to verify. |
-| Dedicated `idempotency_key` field | `context.data["x-correlation-id"]` or an `ext.<vendor>.` key | apcore does not consume the key, so promoting it adds surface without behaviour. |
+| Domain idempotency | Store a submission receipt keyed by `idempotency_key` in the host. | Core carries the correlation value and the host owns domain effects. |
 | Mid-pipeline `CheckpointStore` extension point | Wrap calls externally with a state machine + `Context.serialize()` | Would break the executor's stateless invariant. |
-| Cost / budget enforcement | Application-level middleware | Cost is multi-dimensional and runtime-specific. |
+| Durable cross-call cost enforcement | Use a host budget or quota service. | Core call-tree accounting is in-memory. |
 
 Each item can become a spec proposal once a concrete downstream runtime makes a sustained, evidence-backed case.
 
@@ -242,6 +237,4 @@ This page is part of apcore's spec surface and follows the compatibility rules o
 - [`POSITIONING.md`](../POSITIONING.md) — apcore's place in the AI stack
 - [Async Tasks](../features/async-tasks.md) — `AsyncTaskManager` and the `TaskStore` interface
 - [Approval System](../features/approval-system.md) — approval handler protocol
-- [Extension System](../features/extension-system.md) — `ExtensionManager` and extension point lifecycle
-- [Middleware System](../features/middleware-system.md) — middleware contract and `RetrySignal`
 - [Context Object](../features/context-object.md) — `context.data` key convention

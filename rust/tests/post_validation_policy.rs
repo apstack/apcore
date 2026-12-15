@@ -2,18 +2,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use apcore::approval::{
-    ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult, ApprovalVerification,
-    GovernedApprovalHandler,
+    ApprovalBinding, ApprovalConsumeResult, ApprovalHandler, ApprovalRequest, ApprovalResult,
+    ApprovalVerification,
 };
 use apcore::audit::{AuditPhase, InMemoryAuditSink};
 use apcore::authorizer::{AccessDecision, VisibilityDecision};
 use apcore::errors::ErrorCode;
-use apcore::middleware::Middleware;
 use apcore::registry::ModuleDescriptor;
 use apcore::{
     AuthorizationPhase, AuthorizationRequest, Authorizer, ChunkStream, Context, DecisionVerdict,
     DenyAllAuthorizer, Executor, GovernedConfig, Identity, Module, ModuleAnnotations, ModuleError,
-    NoopAuditSink, Registry, VisibilityHint,
+    OutcomeObserver, Registry, VisibilityHint,
 };
 use async_trait::async_trait;
 use futures_util::{stream, StreamExt};
@@ -124,40 +123,11 @@ impl Authorizer for Evaluator {
 #[derive(Debug)]
 struct RecoveryObserver(AtomicUsize);
 
-#[async_trait]
-impl Middleware for RecoveryObserver {
-    fn name(&self) -> &'static str {
-        "fixture-recovery-observer"
-    }
-
-    async fn before(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _context: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        panic!("governed admission cannot run mutating middleware");
-    }
-
-    async fn after(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _output: Value,
-        _context: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
-    }
-
-    async fn on_error(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _error: &ModuleError,
-        _context: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(json!({"recovered": true})))
+impl OutcomeObserver for RecoveryObserver {
+    fn observe(&self, redacted_outcome: &Value) {
+        if !redacted_outcome["error_code"].is_null() {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -173,7 +143,7 @@ struct Approver {
 }
 
 #[async_trait]
-impl GovernedApprovalHandler for Approver {
+impl ApprovalHandler for Approver {
     async fn request_approval(
         &self,
         request: &ApprovalRequest,
@@ -231,7 +201,8 @@ impl GovernedApprovalHandler for Approver {
 fn governed_config(authorizer: Arc<dyn Authorizer>) -> GovernedConfig {
     let mut config = GovernedConfig::default();
     config.authorizer = Some(authorizer);
-    config.audit_sink = Some(Arc::new(NoopAuditSink));
+    config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
+    config.audit_failure_policy = apcore::AuditFailurePolicy::FailOpen;
     config
 }
 
@@ -346,9 +317,7 @@ async fn post_validation_policy_matches_shared_fixture() {
             }));
         }
         let executor = Executor::in_memory_governed(registry, config);
-        executor
-            .use_middleware_shared(Arc::new(RecoveryObserver(AtomicUsize::new(0))))
-            .unwrap();
+        executor.add_outcome_observer(Arc::new(RecoveryObserver(AtomicUsize::new(0))));
         let mut inputs = contract["business_input"].clone();
         override_inputs(&mut inputs, &case["inputs"]);
         let (result, requires_approval) = invoke_fixture(&executor, module_id, case, inputs).await;
@@ -580,24 +549,19 @@ async fn preflight_after_acl_denial_reaches_neither_policy_nor_preview() {
 
 #[tokio::test]
 async fn governed_call_refuses_an_unguarded_strategy() {
-    let evaluator = spy_evaluator("allow");
+    let evaluator = spy_evaluator("deny");
     let executor =
         Executor::in_memory_governed(probe_registry("1.0.0"), governed_config(evaluator.clone()));
+    // 0.35: call_with_trace no longer accepts a custom strategy; every call is governed.
     assert_eq!(
         executor
-            .call_with_trace(
-                "demo.policy",
-                json!({}),
-                None,
-                None,
-                Some(&apcore::builtin_steps::build_minimal_strategy())
-            )
+            .call_with_trace("demo.policy", json!({}), None, None)
             .await
             .unwrap_err()
             .code,
-        ErrorCode::PipelineConfigurationError
+        ErrorCode::ACLDenied
     );
-    assert!(evaluator.observed.lock().unwrap().is_empty());
+    assert!(!evaluator.observed.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -864,7 +828,7 @@ async fn admitted_module_failure_remains_terminal_after_error_observation() {
     let evaluator = spy_evaluator("allow");
     let executor = Executor::in_memory_governed(registry, governed_config(evaluator));
     let observer = Arc::new(RecoveryObserver(AtomicUsize::new(0)));
-    executor.use_middleware_shared(observer.clone()).unwrap();
+    executor.add_outcome_observer(observer.clone());
 
     let input = json!({"amount": 10, "fail_execution": true});
     let error = executor

@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import pytest
 
+import apcore.approval as approval_mod
 from apcore.approval import (
-    AlwaysDenyHandler,
+    ApprovalBinding,
     ApprovalHandler,
     ApprovalRequest,
     ApprovalResult,
-    AutoApproveHandler,
-    CallbackApprovalHandler,
+    InMemoryApprovalHandler,
 )
 from apcore.context import Context
+from apcore.approval_scope import ApprovalScope, canonicalize_authority_scope
 from apcore.errors import (
     ApprovalDeniedError,
     ApprovalError,
@@ -163,14 +164,34 @@ class TestApprovalErrors:
 
 
 # ---------------------------------------------------------------------------
-# Built-in handlers
+# Unified ApprovalHandler & InMemoryApprovalHandler (0.35 §3.2)
 # ---------------------------------------------------------------------------
 
 
-class TestAlwaysDenyHandler:
+def _sample_binding(module_id: str = "test.mod") -> ApprovalBinding:
+    return ApprovalBinding(
+        registry_namespace="default",
+        resolved_module_id=module_id,
+        module_version="1.0.0",
+        version_slot="1.0.0",
+        registration_generation=1,
+        caller_id=None,
+        identity_projection=None,
+        canonical_args_digest="sha256:0000",
+        scope=ApprovalScope("default", "default", canonicalize_authority_scope(), "test-policy"),
+    )
+
+
+class TestRetiredApprovalHandlers:
+    def test_legacy_two_method_handlers_are_retired(self) -> None:
+        for name in ("AlwaysDenyHandler", "AutoApproveHandler", "CallbackApprovalHandler"):
+            assert not hasattr(approval_mod, name)
+
+
+class TestInMemoryApprovalHandler:
     @pytest.mark.asyncio
-    async def test_request_approval_rejects(self) -> None:
-        handler = AlwaysDenyHandler()
+    async def test_request_approval_rejected_mode(self) -> None:
+        handler = InMemoryApprovalHandler(default_decision="rejected")
         ctx = Context.create()
         request = ApprovalRequest(
             module_id="test.mod",
@@ -180,23 +201,11 @@ class TestAlwaysDenyHandler:
         )
         result = await handler.request_approval(request)
         assert result.status == "rejected"
-        assert result.reason == "Always denied"
+        assert result.reason is not None
 
     @pytest.mark.asyncio
-    async def test_check_approval_rejects(self) -> None:
-        handler = AlwaysDenyHandler()
-        result = await handler.check_approval("some-id")
-        assert result.status == "rejected"
-
-    def test_satisfies_protocol(self) -> None:
-        handler = AlwaysDenyHandler()
-        assert isinstance(handler, ApprovalHandler)
-
-
-class TestAutoApproveHandler:
-    @pytest.mark.asyncio
-    async def test_request_approval_approves(self) -> None:
-        handler = AutoApproveHandler()
+    async def test_request_approval_approved_mode(self) -> None:
+        handler = InMemoryApprovalHandler(default_decision="approved")
         ctx = Context.create()
         request = ApprovalRequest(
             module_id="test.mod",
@@ -206,132 +215,29 @@ class TestAutoApproveHandler:
         )
         result = await handler.request_approval(request)
         assert result.status == "approved"
-        assert result.approved_by == "auto"
+        assert result.approved_by == "in_memory"
 
     @pytest.mark.asyncio
-    async def test_check_approval_approves(self) -> None:
-        handler = AutoApproveHandler()
-        result = await handler.check_approval("some-id")
-        assert result.status == "approved"
+    async def test_verify_and_consume_single_use_grant(self) -> None:
+        handler = InMemoryApprovalHandler(default_decision="pending")
+        binding = _sample_binding()
+        corr = handler.issue_grant("cred-1", binding, status="approved")
+
+        verification = await handler.verify_approval("cred-1", binding, now_ms=100)
+        assert verification.valid is True
+        assert verification.status == "approved"
+        assert verification.approval_correlation_id == corr
+        assert not handler.is_consumed("cred-1")
+
+        consumed = await handler.consume_approval("cred-1", binding, now_ms=101)
+        assert consumed.consumed is True
+        assert consumed.status == "consumed"
+        assert handler.is_consumed("cred-1")
+
+        replay = await handler.consume_approval("cred-1", binding, now_ms=102)
+        assert replay.consumed is False
+        assert replay.status == "already_consumed"
 
     def test_satisfies_protocol(self) -> None:
-        handler = AutoApproveHandler()
+        handler = InMemoryApprovalHandler()
         assert isinstance(handler, ApprovalHandler)
-
-
-class TestCallbackApprovalHandler:
-    @pytest.mark.asyncio
-    async def test_delegates_to_callback(self) -> None:
-        async def my_callback(request: ApprovalRequest) -> ApprovalResult:
-            return ApprovalResult(
-                status="approved",
-                approved_by="callback",
-                metadata={"module": request.module_id},
-            )
-
-        handler = CallbackApprovalHandler(my_callback)
-        ctx = Context.create()
-        request = ApprovalRequest(
-            module_id="test.mod",
-            arguments={"x": 1},
-            context=ctx,
-            annotations=ModuleAnnotations(requires_approval=True),
-        )
-        result = await handler.request_approval(request)
-        assert result.status == "approved"
-        assert result.approved_by == "callback"
-        assert result.metadata == {"module": "test.mod"}
-
-    @pytest.mark.asyncio
-    async def test_check_approval_rejects(self) -> None:
-        async def noop(request: ApprovalRequest) -> ApprovalResult:
-            return ApprovalResult(status="approved")
-
-        handler = CallbackApprovalHandler(noop)
-        result = await handler.check_approval("some-id")
-        assert result.status == "rejected"
-
-    def test_satisfies_protocol(self) -> None:
-        async def noop(request: ApprovalRequest) -> ApprovalResult:
-            return ApprovalResult(status="approved")
-
-        handler = CallbackApprovalHandler(noop)
-        assert isinstance(handler, ApprovalHandler)
-
-
-class TestCallbackApprovalHandlerRejectsSyncCallbacks:
-    """apcore#104: a synchronous callback must fail with an actionable message.
-
-    ``CallbackApprovalHandler`` declares an async callback, but nothing checked.
-    A plain function reached ``await self._callback(request)`` and died with
-    ``TypeError: object ApprovalResult can't be used in 'await' expression`` —
-    which names neither the callback nor the fix, and is emitted at the approval
-    gate rather than where the handler was constructed.
-    """
-
-    @pytest.mark.asyncio
-    async def test_sync_callback_raises_a_named_error(self) -> None:
-        def sync_callback(request: ApprovalRequest) -> ApprovalResult:
-            return ApprovalResult(status="approved")
-
-        handler = CallbackApprovalHandler(sync_callback)  # type: ignore[arg-type]
-        request = ApprovalRequest(
-            module_id="test.mod",
-            arguments={},
-            context=Context.create(),
-            annotations=ModuleAnnotations(requires_approval=True),
-        )
-        with pytest.raises(TypeError) as excinfo:
-            await handler.request_approval(request)
-
-        message = str(excinfo.value)
-        assert "CallbackApprovalHandler" in message
-        assert "sync_callback" in message, "the message must name the offending callback"
-        assert "ApprovalResult" in message, "the message must name what was returned"
-        assert "async def" in message, "the message must name the fix"
-        assert "can't be used in 'await' expression" not in message
-
-    @pytest.mark.asyncio
-    async def test_a_callback_returning_a_non_result_is_also_named(self) -> None:
-        handler = CallbackApprovalHandler(lambda request: None)  # type: ignore[arg-type,return-value]
-        request = ApprovalRequest(
-            module_id="test.mod",
-            arguments={},
-            context=Context.create(),
-            annotations=ModuleAnnotations(requires_approval=True),
-        )
-        with pytest.raises(TypeError, match="requires an async callback"):
-            await handler.request_approval(request)
-
-    @pytest.mark.asyncio
-    async def test_an_async_callback_is_unaffected(self) -> None:
-        async def async_callback(request: ApprovalRequest) -> ApprovalResult:
-            return ApprovalResult(status="approved", approved_by="cb")
-
-        handler = CallbackApprovalHandler(async_callback)
-        request = ApprovalRequest(
-            module_id="test.mod",
-            arguments={},
-            context=Context.create(),
-            annotations=ModuleAnnotations(requires_approval=True),
-        )
-        result = await handler.request_approval(request)
-        assert result.approved_by == "cb"
-
-    @pytest.mark.asyncio
-    async def test_a_callable_object_with_async_call_is_accepted(self) -> None:
-        """Detection is on the returned value, not on ``iscoroutinefunction``."""
-
-        class AsyncCallable:
-            async def __call__(self, request: ApprovalRequest) -> ApprovalResult:
-                return ApprovalResult(status="rejected", reason="nope")
-
-        handler = CallbackApprovalHandler(AsyncCallable())
-        request = ApprovalRequest(
-            module_id="test.mod",
-            arguments={},
-            context=Context.create(),
-            annotations=ModuleAnnotations(requires_approval=True),
-        )
-        result = await handler.request_approval(request)
-        assert result.status == "rejected"

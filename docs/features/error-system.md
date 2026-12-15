@@ -354,6 +354,19 @@ See [Async Tasks](./async-tasks.md).
 
     Rust additionally defines `PIPELINE_CONFIG_INVALID` for a malformed config **value** (not a missing step); Python and TypeScript report those as `PIPELINE_CONFIGURATION_ERROR`.
 
+#### Governed Execution, Resource & Transaction Errors (0.35)
+
+These six `0.35` Core error codes are emitted by the governed execution engine and made normative by [`schemas/invocation-outcome.schema.json`](https://github.com/apstack/apcore/blob/main/schemas/invocation-outcome.schema.json). They are framework-reserved codes, so user modules cannot register them.
+
+| Code | Class | Description |
+|---|---|---|
+| `AUDIT_PRE_DISPATCH_FAILED` | `ModuleError` | Required pending-approval outcome audit write or approval-audit gate confirmation failed. Under the outcome projection: `status=failed`, `execution_state=not_executed`, `retryable=false`, `recovery.action=reconcile`. |
+| `RESOURCE_ACQUISITION_FAILED` | `ModuleError` | A Step 9 `ResourceFactory` failed to acquire its lease. Under the outcome projection: `status=failed`, `execution_state=unknown`, `retryable=false`. |
+| `TRANSACTION_BEGIN_FAILED` | `ModuleError` | The Step 9 `UnitOfWorkFactory.begin()` call failed. Under the outcome projection: `status=failed`, `execution_state=unknown`, `retryable=false`. |
+| `TRANSACTION_COMMIT_FAILED` | `ModuleError` | The Step 10 `UnitOfWork.commit()` confirmed rollback. Under the outcome projection: `status=failed`, `commit_state=rolled_back`, `retryable=false`. |
+| `TRANSACTION_COMMIT_UNKNOWN` | `ModuleError` | The `UnitOfWork.commit()` acknowledgement was lost or indeterminate. Under the outcome projection: `status=failed`, `execution_state=unknown`, `commit_state=unknown`, `retryable=false`, `recovery.action=reconcile`. |
+| `TRANSACTION_ROLLBACK_FAILED` | `ModuleError` | The `UnitOfWork.rollback()` acknowledgement was lost or indeterminate. Under the outcome projection: `status=failed`, `execution_state=unknown`, `commit_state=unknown`, `retryable=false`, `recovery.action=reconcile`. |
+
 ### Default `retryable`
 
 `retryable` defaults from the error class (Python, TypeScript) or code (Rust):

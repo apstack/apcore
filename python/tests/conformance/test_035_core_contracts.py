@@ -24,7 +24,7 @@ from apcore import (
     ExecutorSettings,
     FakeClock,
     InMemoryAuditSink,
-    InMemoryGovernedApprovalHandler,
+    InMemoryApprovalHandler,
     ModuleAnnotations,
     ModuleDescriptor,
     ModuleError,
@@ -34,17 +34,17 @@ from apcore import (
 )
 from apcore.authorizer import AccessDecision, VisibilityDecision
 from apcore._post_validation_policy import _argument_digest
-from apcore.middleware import Middleware
 from apcore.perception import (
     AlertEvent,
     ErrorHistory,
-    ThresholdAlertMiddleware,
+    ThresholdAlertObserver,
     UsageCollector,
 )
 from conformance.canonical_fixtures import case_ids, load_fixture
 
 TWO_PHASE_FIXTURE = "two_phase_authorization.json"
 APPROVAL_FIXTURE = "final_snapshot_approval_binding.json"
+APPROVAL_GATE_FIXTURE = "approval_gate.json"
 AUDIT_FIXTURE = "audit_side_effect_semantics.json"
 REGISTRY_FIXTURE = "registry_generation_replace.json"
 CANCEL_CLOCK_FIXTURE = "cancel_reason_and_clock.json"
@@ -80,7 +80,9 @@ async def test_dispatched_timeout_obeys_module_idempotence(idempotent: bool) -> 
     with pytest.raises(ModuleError) as failure:
         await asyncio.wait_for(task, timeout=1)
     assert failure.value.code == "MODULE_TIMEOUT"
-    assert failure.value.retryable is idempotent
+    # 0.35 W1/W2 contract: dispatched timeout (execution_state=unknown) is NEVER auto-retryable,
+    # even when annotations.idempotent=True.
+    assert failure.value.retryable is False
 
 
 @pytest.mark.asyncio
@@ -111,7 +113,7 @@ async def test_two_phase_authorization(case: dict[str, Any]) -> None:
             return VisibilityDecision(visible=True, access_hint=case["visibility_hint"])
 
         auth = CallbackAuthorizer(lambda _r: AccessDecision(verdict="allow"), visibility_fn=vis_fn)
-        exe = Executor(reg, governed=True, authorizer=auth, audit_sink=InMemoryAuditSink())
+        exe = Executor(reg, authorizer=auth, audit_sink=InMemoryAuditSink())
         page = exe.list_callable(context=ctx)
         if expected["visible"]:
             assert [item.module_id for item in page.items] == [module_id]
@@ -173,7 +175,6 @@ async def test_two_phase_authorization(case: dict[str, Any]) -> None:
 
     exe = Executor(
         reg,
-        governed=True,
         authorizer=CallbackAuthorizer(auth_fn),
         audit_sink=InMemoryAuditSink(),
         normalizers=[normalizer],
@@ -195,6 +196,78 @@ async def test_two_phase_authorization(case: dict[str, Any]) -> None:
         assert approval_prompted is expected["approval_prompted"]
     if "phase2_called" in expected:
         assert phase2_called is expected["phase2_called"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", load_fixture(APPROVAL_GATE_FIXTURE)["test_cases"], ids=case_ids(APPROVAL_GATE_FIXTURE))
+async def test_approval_gate(case: dict[str, Any]) -> None:
+    expected = case["expected"]
+    base_requires = case.get("module_requires_approval", False)
+    sources = case.get("governance_sources", {"module": base_requires, "descriptor": base_requires})
+    module_id = "test.approval_gate"
+    resume = case.get("resume")
+    approved_binding: ApprovalBinding | None = None
+    requests = verifies = consumes = 0
+
+    class Mod:
+        description = "Approval gate fixture"
+        input_schema = output_schema = {"type": "object"}
+        annotations = ModuleAnnotations(requires_approval=sources["module"])
+
+        def execute(self, inputs: dict[str, Any], context: Context) -> dict[str, Any]:
+            return inputs
+
+    class Handler:
+        async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
+            nonlocal requests
+            requests += 1
+            return ApprovalResult(**case["approval_result"], audit_id="review-public-id")
+
+        async def verify_approval(self, credential: str, binding: ApprovalBinding, now_ms: int) -> ApprovalVerification:
+            nonlocal verifies, approved_binding
+            verifies += 1
+            assert resume is not None and credential == resume["credential"]
+            if resume.get("scoped_handler"):
+                assert binding.canonical_args_digest == _argument_digest(expected["resume_arguments"])
+                approved_binding = binding
+            return ApprovalVerification(approved_binding is not None, "approved" if approved_binding else "rejected")
+
+        async def consume_approval(self, credential: str, binding: ApprovalBinding, now_ms: int) -> ApprovalConsumeResult:
+            nonlocal consumes
+            consumes += 1
+            assert binding == approved_binding
+            return ApprovalConsumeResult(True, "consumed")
+
+    registry = Registry()
+    registry.register(module_id, Mod(), metadata={"annotations": {"requires_approval": sources["descriptor"]}})
+    required_audit = case.get("required_audit", False)
+    executor = Executor(
+        registry, authorizer=AllowAllAuthorizer(), audit_disabled=not required_audit,
+        audit_sink=InMemoryAuditSink() if required_audit else None,
+        audit_failure_policy="fail_closed",
+        approval_handler=Handler() if case["approval_handler_configured"] else None,
+        policy=ExecutionPolicy(strict=case.get("execution_policy", {}).get("strict", True)),
+    )
+    inputs = {"v": 1} if resume is None else {**resume["arguments"], "_approval_token": resume["credential"]}
+    outcome = await executor.invoke(module_id, inputs)
+    if expected["outcome"] == "proceed":
+        assert outcome.status == "succeeded"
+        assert outcome.output == {"v": 1}
+    else:
+        assert outcome.error is not None and outcome.error.code == expected["error_code"]
+        assert outcome.execution_state == "not_executed"
+        if expected.get("approval_correlation_id"):
+            assert outcome.approval is not None
+            assert outcome.approval.approval_correlation_id == expected["approval_correlation_id"]
+            credential = case["approval_result"]["approval_id"]
+            assert credential not in str(outcome.to_conformance_projection())
+        if expected.get("recovery_action"):
+            assert outcome.recovery is not None and outcome.recovery.action == expected["recovery_action"]
+            assert outcome.approval is None
+
+    assert requests == int(resume is None and expected["gate_invoked"])
+    assert verifies == int(resume is not None and case["approval_handler_configured"])
+    assert consumes == int(resume is not None and bool(resume.get("scoped_handler")))
 
 
 @pytest.mark.asyncio
@@ -234,6 +307,40 @@ async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
     clock = FakeClock(initial_monotonic_ms=1000)
     base_inputs = {"amount": 42, "secret": "s3cr3t"}
     handle = reg.current_generation_handle(module_id)
+    import hashlib
+    import json
+    from apcore.approval_scope import ApprovalScope, canonicalize_authority_scope
+    from apcore.entry import EntrySpec, compile_entry_scope
+
+    mode = case["handler_mode"]
+    inner_handler = InMemoryApprovalHandler(default_decision="approved")
+    revocation_epoch = inner_handler.bump_revocation_epoch("default") if mode == "rebind_partition_epoch" else 0
+
+    live_req = bool(case.get("live_requires_approval", False))
+    reg_req = bool(case.get("registry_requires_approval", False))
+    strict_pol = bool(case.get("execution_policy_strict", True))
+    req_payload = json.dumps(
+        {
+            "needs_approval": live_req or reg_req,
+            "ann_requires_approval": live_req or reg_req,
+            "ann_destructive": False,
+            "policy_requires": bool(strict_pol and (live_req or reg_req)),
+            "p1_requires": False,
+            "p2_requires": False,
+            "p1_metadata": None,
+            "p2_metadata": None,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    default_scope = ApprovalScope(
+        entry_id="default",
+        partition_id="default",
+        authority_scope=canonicalize_authority_scope(),
+        approval_requirement_digest=hashlib.sha256(req_payload.encode("utf-8")).hexdigest(),
+        revocation_epoch=revocation_epoch,
+    )
     binding = ApprovalBinding(
         registry_namespace=reg.registry_namespace,
         resolved_module_id=module_id,
@@ -243,13 +350,15 @@ async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
         caller_id=None,
         identity_projection=None,
         canonical_args_digest=_argument_digest(base_inputs),
+        scope=default_scope,
     )
 
-    inner_handler = InMemoryGovernedApprovalHandler(default_decision="approved")
     supply_cred = case.get("supply_credential")
-    mode = case["handler_mode"]
 
-    if supply_cred and mode in ("valid_single_use", "expire_before_consume", "consume_timeout"):
+    if supply_cred and mode in (
+        "valid_single_use", "expire_before_consume", "consume_timeout",
+        "revoke_after_verify", "revoke_other_partition", "rebind_partition_epoch",
+    ):
         expires_at = 1050 if mode == "expire_before_consume" else 5000
         inner_handler.issue_grant(supply_cred, binding, status="approved", expires_at_ms=expires_at)
 
@@ -278,6 +387,9 @@ async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
                 await verify_barrier.wait()
             if mode == "expire_before_consume":
                 clock.advance(100)
+            if mode in {"revoke_after_verify", "revoke_other_partition"}:
+                assert res.valid
+                inner_handler.bump_revocation_epoch("default" if mode == "revoke_after_verify" else "other")
             return res
 
         async def consume_approval(
@@ -293,13 +405,16 @@ async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
     policy = ExecutionPolicy(strict=bool(case.get("execution_policy_strict", True)))
     exe = Executor(
         reg,
-        governed=True,
         authorizer=AllowAllAuthorizer(),
         audit_sink=sink,
         audit_failure_policy="fail_closed",
-        governed_approval_handler=None if mode == "none" else SpyHandler(),
+        approval_handler=None if mode == "none" else SpyHandler(),
         policy=policy,
         clock=clock,
+        entry_scope=compile_entry_scope(EntrySpec(
+            mode="local", entry_id="default", sink_present=True, has_provider=True,
+            partition_revocation_epochs={"default": revocation_epoch},
+        )) if mode == "rebind_partition_epoch" else None,
     )
 
     call_inputs = dict(base_inputs)
@@ -383,21 +498,17 @@ async def test_audit_side_effect_semantics(case: dict[str, Any]) -> None:
                 return AuditAck(acknowledged=bool(case.get("outcome_ack", True)), record_id=entry.audit_id)
             return AuditAck(acknowledged=bool(case.get("intent_ack", True)), record_id=entry.audit_id)
 
-    class ObserverMw(Middleware):
-        def after(self, mid: str, inputs: dict[str, Any], output: dict[str, Any], context: Any) -> Any:
-            del mid, inputs, output, context
-            order_log.append("after")
-            return case.get("after_replacement")
-
-        def on_error(self, mid: str, inputs: dict[str, Any], error: Exception, context: Any) -> Any:
-            del mid, inputs, error, context
-            order_log.append("on_error")
-            return case.get("on_error_recovery")
+    class SpyObserver:
+        def observe(self, redacted_outcome: dict[str, Any]) -> None:
+            if redacted_outcome.get("error_code") is not None or redacted_outcome.get("module_outcome") != "ok":
+                order_log.append("on_error")
+            else:
+                order_log.append("after")
 
     reg = Registry()
     reg.register(module_id, Mod(), metadata={"version": contract["module_version"]})
 
-    handler = InMemoryGovernedApprovalHandler(default_decision="approved")
+    handler = InMemoryApprovalHandler(default_decision="approved")
     call_inputs: dict[str, Any] = {"target": "prod", "api_key": "super-secret-value"}
     if case.get("with_approval_correlation"):
         handle = reg.current_generation_handle(module_id)
@@ -417,12 +528,11 @@ async def test_audit_side_effect_semantics(case: dict[str, Any]) -> None:
     sink_present = case.get("sink_present", True)
     exe = Executor(
         reg,
-        middlewares=[ObserverMw()],
-        governed=True,
+        outcome_observers=[SpyObserver()],
         authorizer=AllowAllAuthorizer(),
         audit_sink=SpySink() if sink_present else None,
         audit_failure_policy=case["audit_policy"],
-        governed_approval_handler=handler,
+        approval_handler=handler,
     )
 
     result: dict[str, Any] | None = None
@@ -525,7 +635,7 @@ async def test_registry_generation_replace(case: dict[str, Any]) -> None:
     elif action == "disable_then_enable":
         reg.register(module_id, DummyMod("a"), metadata={"version": case["version"]})
         h1 = reg.current_generation_handle(module_id)
-        handler = InMemoryGovernedApprovalHandler()
+        handler = InMemoryApprovalHandler()
         binding = ApprovalBinding(
             registry_namespace=reg.registry_namespace,
             resolved_module_id=module_id,
@@ -543,10 +653,9 @@ async def test_registry_generation_replace(case: dict[str, Any]) -> None:
         assert h3.generation == expected["reenabled_generation"]
         exe = Executor(
             reg,
-            governed=True,
-            authorizer=AllowAllAuthorizer(),
+                authorizer=AllowAllAuthorizer(),
             audit_sink=InMemoryAuditSink(),
-            governed_approval_handler=handler,
+            approval_handler=handler,
         )
         stale_err: str | None = None
         try:
@@ -677,7 +786,7 @@ def test_perception_pure_memory(case: dict[str, Any]) -> None:
 
     elif action == "alert_breach":
         alerts: list[AlertEvent] = []
-        mw = ThresholdAlertMiddleware(
+        mw = ThresholdAlertObserver(
             on_alert=alerts.append,
             error_rate_threshold=case["error_rate_threshold"],
             min_calls=case["min_calls"],
@@ -689,7 +798,7 @@ def test_perception_pure_memory(case: dict[str, Any]) -> None:
 
     elif action == "alert_hysteresis":
         alerts = []
-        mw = ThresholdAlertMiddleware(
+        mw = ThresholdAlertObserver(
             on_alert=alerts.append,
             error_rate_threshold=case["error_rate_threshold"],
             clear_threshold=case["clear_threshold"],
@@ -702,7 +811,7 @@ def test_perception_pure_memory(case: dict[str, Any]) -> None:
     elif action == "alert_recover_and_refire":
         alerts = []
         collector = UsageCollector(max_samples=4)
-        mw = ThresholdAlertMiddleware(
+        mw = ThresholdAlertObserver(
             on_alert=alerts.append,
             collector=collector,
             error_rate_threshold=case["error_rate_threshold"],
@@ -765,7 +874,6 @@ async def test_governed_public_paths_preflight_discovery_stream_and_hardening() 
     deny_sink = InMemoryAuditSink()
     exe_deny = Executor(
         reg,
-        governed=True,
         authorizer=CallbackAuthorizer(
             lambda _r: AccessDecision(verdict="deny"),
             visibility_fn=lambda _m, _d, _c: VisibilityDecision(visible=False, access_hint="denied"),
@@ -790,7 +898,6 @@ async def test_governed_public_paths_preflight_discovery_stream_and_hardening() 
     # 3. Phase 2 allow_conditional rejected with POLICY_EVALUATION_ERROR
     exe_bad_p2 = Executor(
         reg,
-        governed=True,
         authorizer=CallbackAuthorizer(lambda _r: AccessDecision(verdict="allow_conditional")),
         audit_sink=InMemoryAuditSink(),
     )
@@ -802,7 +909,6 @@ async def test_governed_public_paths_preflight_discovery_stream_and_hardening() 
     out_sink = InMemoryAuditSink()
     exe_ok = Executor(
         reg,
-        governed=True,
         authorizer=AllowAllAuthorizer(),
         audit_sink=out_sink,
     )
@@ -814,7 +920,6 @@ async def test_governed_public_paths_preflight_discovery_stream_and_hardening() 
     # 5. Fail-open wrapping plain ValueError does not raise TypeError
     exe_fo = Executor(
         reg,
-        governed=True,
         authorizer=AllowAllAuthorizer(),
         audit_sink=InMemoryAuditSink(acknowledge=False),
         audit_failure_policy="fail_open",
@@ -829,7 +934,6 @@ async def test_governed_public_paths_preflight_discovery_stream_and_hardening() 
     stream_sink = InMemoryAuditSink()
     exe_stream = Executor(
         reg,
-        governed=True,
         authorizer=AllowAllAuthorizer(),
         audit_sink=stream_sink,
     )
@@ -929,7 +1033,7 @@ async def test_governed_call_chain_limits_apply_to_call_stream_and_preflight(
 
     registry.register("probe.target", Probe())
     with Executor(
-        registry, governed=True, settings=settings,
+        registry, settings=settings,
         authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(),
     ) as executor:
         context = Context.create()

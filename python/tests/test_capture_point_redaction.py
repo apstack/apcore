@@ -9,17 +9,16 @@ from typing import Any
 import pytest
 from pydantic import BaseModel
 
-from apcore import APCore, APCoreOptions
+from apcore import APCore, APCoreOptions, Observer
 from apcore.audit import InMemoryAuditSink
 from apcore.authorizer import AllowAllAuthorizer
 from apcore.context import Context
 from apcore.executor import ExecutorSettings
-from apcore.middleware.base import Middleware
 from apcore.utils.redaction import AuditRedactionSettings
 
 
-class _Capture(Middleware):
-    """Read redacted context fields from the post-audit observer."""
+class _Capture(Observer):
+    """Read redacted fields from the Step 11 post-audit outcome observer."""
 
     def __init__(self, audit: InMemoryAuditSink) -> None:
         self.audit = audit
@@ -27,14 +26,14 @@ class _Capture(Middleware):
         self.inputs: dict[str, Any] | None = None
         self.output: dict[str, Any] | None = None
 
-    def after(self, module_id: str, inputs: dict[str, Any], output: dict[str, Any], context: Context) -> None:
+    def observe(self, redacted_outcome: dict[str, Any]) -> None:
         intent, outcome = self.audit.records
         assert (intent.phase, outcome.phase) == ("intent", "outcome")
-        assert context.redacted_inputs == outcome.redacted_inputs == inputs
-        assert context.redacted_output == outcome.redacted_output == output
+        assert redacted_outcome["redacted_inputs"] == outcome.redacted_inputs
+        assert redacted_outcome["redacted_output"] == outcome.redacted_output
         self.early_inputs = intent.redacted_inputs
-        self.inputs = context.redacted_inputs
-        self.output = context.redacted_output
+        self.inputs = redacted_outcome["redacted_inputs"]
+        self.output = redacted_outcome["redacted_output"]
 
 
 SECRET = "sk-abcdef123456"
@@ -75,7 +74,7 @@ def _client(redaction: dict[str, Any] | None) -> tuple[APCore, _Capture]:
         authorizer=AllowAllAuthorizer(),
         audit_sink=audit,
         settings=ExecutorSettings(audit_redaction=settings if redaction is not None else None),
-        middlewares=(capture,),
+        outcome_observers=(capture,),
     ))
     return client, capture
 

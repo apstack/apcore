@@ -4,7 +4,7 @@
 use serde_json::json;
 
 use apcore::approval::{
-    AlwaysDenyHandler, ApprovalHandler, ApprovalRequest, ApprovalResult, AutoApproveHandler,
+    ApprovalBinding, ApprovalHandler, ApprovalRequest, ApprovalResult, InMemoryApprovalHandler,
 };
 
 // ---------------------------------------------------------------------------
@@ -84,12 +84,12 @@ fn test_approval_result_serialization_omits_none() {
 }
 
 // ---------------------------------------------------------------------------
-// AutoApproveHandler
+// InMemoryApprovalHandler (0.35 unified handler replacing AutoApprove / AlwaysDeny)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn test_auto_approve_handler_request_approval() {
-    let handler = AutoApproveHandler;
+    let handler = InMemoryApprovalHandler::new("approved");
     let mut req = ApprovalRequest::default();
     req.module_id = "test.mod".to_string();
     req.arguments = json!({});
@@ -98,27 +98,50 @@ async fn test_auto_approve_handler_request_approval() {
         .await
         .expect("should succeed");
     assert_eq!(result.status, "approved");
-    assert_eq!(result.approved_by.as_deref(), Some("auto"));
+    assert_eq!(result.approved_by.as_deref(), Some("in-memory"));
 }
 
 #[tokio::test]
-async fn test_auto_approve_handler_check_approval() {
-    let handler = AutoApproveHandler;
-    let result = handler
-        .check_approval("any-id")
+async fn test_auto_approve_handler_verify_and_consume_approval() {
+    let handler = InMemoryApprovalHandler::new("approved");
+    let binding = ApprovalBinding {
+        registry_namespace: "ns".to_string(),
+        resolved_module_id: "test.mod".to_string(),
+        module_version: "1.0.0".to_string(),
+        version_slot: "default".to_string(),
+        registration_generation: 1,
+        caller_id: None,
+        identity_projection: None,
+        canonical_args_digest: "d".to_string(),
+        digest_encoding_version: ApprovalBinding::DEFAULT_DIGEST_ENCODING_VERSION.to_string(),
+        scope: Some(
+            apcore::ApprovalScope::try_new(
+                "default",
+                "default",
+                apcore::AuthorityScope::default(),
+                "test-policy",
+                0,
+            )
+            .unwrap(),
+        ),
+    };
+    handler.issue_grant("tok-1", binding.clone(), "approved", None, None);
+    let verified = handler
+        .verify_approval("tok-1", &binding, 0)
         .await
         .expect("should succeed");
-    assert_eq!(result.status, "approved");
-    assert_eq!(result.approved_by.as_deref(), Some("auto"));
+    assert!(verified.valid);
+    assert_eq!(verified.status, "approved");
+    let consumed = handler
+        .consume_approval("tok-1", &binding, 0)
+        .await
+        .expect("should succeed");
+    assert!(consumed.consumed);
 }
-
-// ---------------------------------------------------------------------------
-// AlwaysDenyHandler
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn test_always_deny_handler_request_approval() {
-    let handler = AlwaysDenyHandler;
+    let handler = InMemoryApprovalHandler::new("rejected");
     let mut req = ApprovalRequest::default();
     req.module_id = "test.mod".to_string();
     req.arguments = json!({});
@@ -128,18 +151,30 @@ async fn test_always_deny_handler_request_approval() {
         .expect("should succeed");
     assert_eq!(result.status, "rejected");
     assert!(result.approved_by.is_none());
-    assert_eq!(result.reason.as_deref(), Some("Always denied"));
+    assert!(result.reason.is_some());
 }
 
 #[tokio::test]
-async fn test_always_deny_handler_check_approval() {
-    let handler = AlwaysDenyHandler;
+async fn test_always_deny_handler_verify_unknown_credential() {
+    let handler = InMemoryApprovalHandler::new("rejected");
+    let binding = ApprovalBinding {
+        registry_namespace: "ns".to_string(),
+        resolved_module_id: "test.mod".to_string(),
+        module_version: "1.0.0".to_string(),
+        version_slot: "default".to_string(),
+        registration_generation: 1,
+        caller_id: None,
+        identity_projection: None,
+        canonical_args_digest: "d".to_string(),
+        digest_encoding_version: ApprovalBinding::DEFAULT_DIGEST_ENCODING_VERSION.to_string(),
+        scope: None,
+    };
     let result = handler
-        .check_approval("any-id")
+        .verify_approval("any-id", &binding, 0)
         .await
         .expect("should succeed");
+    assert!(!result.valid);
     assert_eq!(result.status, "rejected");
-    assert_eq!(result.reason.as_deref(), Some("Always denied"));
 }
 
 // ---------------------------------------------------------------------------
@@ -148,8 +183,10 @@ async fn test_always_deny_handler_check_approval() {
 
 #[tokio::test]
 async fn test_handler_as_trait_object() {
-    let handlers: Vec<Box<dyn ApprovalHandler>> =
-        vec![Box::new(AutoApproveHandler), Box::new(AlwaysDenyHandler)];
+    let handlers: Vec<Box<dyn ApprovalHandler>> = vec![
+        Box::new(InMemoryApprovalHandler::new("approved")),
+        Box::new(InMemoryApprovalHandler::new("rejected")),
+    ];
 
     let mut req = ApprovalRequest::default();
     req.module_id = "test.mod".to_string();

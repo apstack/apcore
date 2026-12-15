@@ -11,18 +11,11 @@ use futures_core::Stream;
 use futures_util::StreamExt;
 use serde_json::Value;
 
-use crate::builtin_steps::{
-    build_internal_strategy, build_minimal_strategy, build_performance_strategy,
-    build_standard_strategy, build_testing_strategy,
-};
-use crate::cancel::{deadline_remaining, wait_for_cancellation, CancelToken};
+use crate::cancel::CancelToken;
 use crate::context::Context;
 use crate::errors::{ErrorCode, ModuleError};
-use crate::middleware::adapters::{AfterMiddleware, BeforeMiddleware};
-use crate::middleware::base::Middleware;
-use crate::middleware::manager::{MiddlewareHandle, MiddlewareManager};
 use crate::module::{PreflightCheckResult, PreflightResult};
-use crate::pipeline::{ExecutionStrategy, PipelineContext, PipelineTrace, StrategyInfo};
+use crate::pipeline::{PipelineTrace, StrategyInfo};
 use crate::registry::registry::{module_id_pattern, Registry};
 use crate::stream_completion::{StreamChunks, StreamCompletionHandle, StreamRecorder};
 use crate::utils::redaction::RedactionConfig;
@@ -251,22 +244,6 @@ pub(crate) fn deep_merge_value(base: &mut Value, overlay: &Value, depth: usize, 
     }
 }
 
-/// Resolve a preset strategy by name.
-///
-/// Built-in names: `"standard"`, `"internal"`, `"testing"`, `"performance"`, `"minimal"`.
-pub fn resolve_strategy_by_name(name: &str) -> Result<ExecutionStrategy, ModuleError> {
-    match name {
-        "standard" => Ok(build_standard_strategy()),
-        "internal" => Ok(build_internal_strategy()),
-        "testing" => Ok(build_testing_strategy()),
-        "performance" => Ok(build_performance_strategy()),
-        "minimal" => Ok(build_minimal_strategy()),
-        _ => Err(ModuleError::strategy_not_found(format!(
-            "Unknown strategy name '{name}'. Built-in presets: standard, internal, testing, performance, minimal"
-        ))),
-    }
-}
-
 /// Returns true if the schema is non-trivial (not null and not an empty object).
 pub fn has_schema(schema: &Value) -> bool {
     if schema.is_null() {
@@ -283,7 +260,7 @@ pub const REDACTED_VALUE: &str = "***REDACTED***";
 
 /// Validate a JSON value against a JSON Schema.
 ///
-/// This is the module-invocation boundary — `builtin_steps.rs` calls it for both
+/// This is the module-invocation boundary — `governed.rs` calls it for both
 /// input and output. It performs **no type coercion**, under any host
 /// configuration: a contract that declares `integer` receives an integer, and
 /// `"42"` is a type error (TYPE_MAPPING §17.3). `SchemaValidator::new()` agrees;
@@ -385,129 +362,6 @@ pub fn validate_against_schema(
     )))
 }
 
-fn stream_timeout_error(
-    token: Option<&CancelToken>,
-    module_id: &str,
-    module: &dyn crate::module::Module,
-) -> ModuleError {
-    let mut error =
-        ModuleError::module_timeout(module_id, 0).with_retryable(module.annotations().idempotent);
-    error.message = format!("Module '{module_id}' streaming aborted: global deadline exceeded");
-    error.details.remove("timeout_ms");
-    if let Some(token) = token {
-        token.cancel_after_timeout(&error);
-    }
-    error
-}
-
-pub(crate) async fn open_stream(
-    ctx: &PipelineContext,
-    module: &Arc<dyn crate::module::Module>,
-    permit: Option<Arc<crate::call_budget::BudgetPermit>>,
-) -> Result<
-    (
-        Option<crate::module::ChunkStream>,
-        Option<crate::call_budget::ActiveBudget>,
-    ),
-    ModuleError,
-> {
-    let mut context = ctx.context.clone();
-    let token = context.cancel_token.clone();
-    let deadline = context.global_deadline;
-    let opening_module = Arc::clone(module);
-    let module_id = ctx.module_id.clone();
-    let inputs = ctx.inputs.clone();
-    let lease = ctx.module_lease.clone();
-    let span = tracing::Span::current();
-    let open = move || {
-        let _lease = lease;
-        let _span = span.enter();
-        if let Some(token) = context.cancel_token.as_ref() {
-            token.check_for(&module_id)?;
-        }
-        if deadline
-            .and_then(deadline_remaining)
-            .is_some_and(|remaining| remaining.is_zero())
-        {
-            return Err(stream_timeout_error(
-                context.cancel_token.as_ref(),
-                &module_id,
-                opening_module.as_ref(),
-            ));
-        }
-        let active = permit
-            .as_ref()
-            .map(crate::call_budget::BudgetPermit::start)
-            .transpose()?;
-        if let Some(active) = active.as_ref() {
-            active.bind(&mut context);
-        }
-        let producer = match opening_module.as_streaming() {
-            Some(typed) => Some(typed.stream_typed(inputs, &context)),
-            None => opening_module.stream(inputs, &context),
-        };
-        Ok((producer, active))
-    };
-    let opening = match token.as_ref() {
-        Some(token) => token.spawn_blocking_tracked(open),
-        None => crate::runtime::spawn_blocking(open),
-    };
-    tokio::select! {
-        biased;
-        error = wait_stream_interruption(
-            token.as_ref(), deadline, &ctx.module_id, module.as_ref()
-        ) => Err(error),
-        result = opening => result.map_err(|error| {
-            ModuleError::new(ErrorCode::GeneralInternalError, format!("Opening the stream failed: {error}"))
-        })?,
-    }
-}
-
-pub(crate) fn with_stream_budget(
-    producer: crate::module::ChunkStream,
-    active: Option<crate::call_budget::ActiveBudget>,
-) -> crate::module::ChunkStream {
-    let Some(active) = active else {
-        return producer;
-    };
-    Box::pin(async_stream::stream! {
-        let _active = active;
-        let mut producer = producer;
-        while let Some(chunk) = producer.next().await {
-            yield chunk;
-        }
-    })
-}
-
-async fn wait_stream_interruption(
-    token: Option<&CancelToken>,
-    global_deadline: Option<f64>,
-    module_id: &str,
-    module: &dyn crate::module::Module,
-) -> ModuleError {
-    let timeout = async {
-        let remaining = global_deadline.and_then(deadline_remaining);
-        match remaining {
-            Some(delta) if delta.is_zero() => {}
-            Some(delta) => tokio::time::sleep(delta).await,
-            None => std::future::pending().await,
-        }
-    };
-    tokio::select! {
-        biased;
-        () = wait_for_cancellation(token) => {
-            // The unary fallback's execute step signals its token on timeout.
-            // Preserve that error if the pipeline is still unwinding hooks.
-            token.and_then(CancelToken::timeout_error).cloned().unwrap_or_else(|| {
-                crate::cancel::ExecutionCancelledError::new(
-                    module_id, "Execution was cancelled",
-                ).into()
-            })
-        }
-        () = timeout => stream_timeout_error(token, module_id, module),
-    }
-}
-
 /// Redact fields marked with `x-sensitive: true` in the schema.
 ///
 /// Returns a deep copy of `data` with sensitive values replaced by `"***REDACTED***"`.
@@ -530,10 +384,6 @@ pub fn redact_sensitive(data: &Value, schema: &Value) -> Value {
         _ => {}
     }
     redacted
-}
-
-pub(crate) fn schema_sensitive_fields(data: &Value, schema: &Value) -> Vec<String> {
-    schema_redaction::sensitive_fields(data, schema)
 }
 
 /// Redact for the executor's input/output capture point.
@@ -666,6 +516,70 @@ impl ExecutorHandle {
     }
 }
 
+/// Per-Executor active runtime-owned attempt table (W2: IV-12 / shutdown drain).
+#[derive(Debug, Default)]
+pub(crate) struct ActiveAttemptTable {
+    active: std::sync::atomic::AtomicUsize,
+    zero_notify: tokio::sync::Notify,
+}
+
+impl ActiveAttemptTable {
+    pub(crate) fn register(self: &Arc<Self>) -> ActiveAttemptGuard {
+        self.active
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ActiveAttemptGuard {
+            table: Arc::clone(self),
+        }
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.active.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) async fn wait_for_zero(&self) {
+        loop {
+            let notified = self.zero_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.count() == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+pub(crate) struct ActiveAttemptGuard {
+    table: Arc<ActiveAttemptTable>,
+}
+
+impl Drop for ActiveAttemptGuard {
+    fn drop(&mut self) {
+        if self
+            .table
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            == 1
+        {
+            self.table.zero_notify.notify_waiters();
+        }
+    }
+}
+
+pub(crate) struct WaiterDropGuard {
+    pub(crate) child_token: crate::cancel::CancelToken,
+    pub(crate) completed: bool,
+}
+
+impl Drop for WaiterDropGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.child_token
+                .cancel_with_reason(crate::cancel::CancelReason::CallerCancelled);
+        }
+    }
+}
+
 /// Responsible for executing modules with middleware, ACL, and context management.
 #[derive(Debug)]
 pub struct Executor {
@@ -673,9 +587,6 @@ pub struct Executor {
     /// Typed execution settings (host-compiled; updated in memory).
     settings: Arc<parking_lot::RwLock<ExecutorSettings>>,
     pub(crate) capability_discovery: crate::capability::DiscoveryState,
-    pub middleware_manager: Arc<MiddlewareManager>,
-    /// Read-only descriptor for the fixed governed execution path.
-    strategy: ExecutionStrategy,
     /// Unique per-Executor identity handle bound to `context.executor` at
     /// pipeline entry (apcore Issue #66 / `core-executor.md` §"Contract:
     /// Executor binding to Context"). Two `Executor` instances are
@@ -690,6 +601,8 @@ pub struct Executor {
     pub(crate) governed_config: crate::governed::GovernedConfig,
     /// Dependency-free Core observation callbacks (0.35 Core Decoupling).
     core_observers: crate::observer::ObserverRegistry,
+    /// Active runtime-owned attempts (W2: IV-12 drop-safe settlement).
+    active_attempts: Arc<ActiveAttemptTable>,
 }
 
 impl Executor {
@@ -728,13 +641,22 @@ impl Executor {
             registry: registry.into(),
             settings: Arc::new(parking_lot::RwLock::new(settings)),
             capability_discovery: crate::capability::DiscoveryState::default(),
-            middleware_manager: Arc::new(MiddlewareManager::new()),
-            strategy: ExecutionStrategy::new("governed", Vec::new())
-                .expect("fixed strategy descriptor"),
             instance_handle: Arc::new(ExecutorHandle::default()),
             governed_config: governed,
             core_observers: crate::observer::ObserverRegistry::new(),
+            active_attempts: Arc::new(ActiveAttemptTable::default()),
         }
+    }
+
+    /// Number of currently active runtime-owned attempts on this executor.
+    #[must_use]
+    pub fn active_attempts_count(&self) -> usize {
+        self.active_attempts.count()
+    }
+
+    /// Wait until all currently active runtime-owned attempts finish settling and releasing.
+    pub async fn wait_for_active_attempts(&self) {
+        self.active_attempts.wait_for_zero().await;
     }
 
     /// Replace the governance configuration during executor assembly.
@@ -750,6 +672,48 @@ impl Executor {
         Some(&self.governed_config)
     }
 
+    /// Whether this executor satisfies 0.35 remote governance invariants:
+    /// non-permissive `Authorizer`, non-local-zero-config, audit enabled with
+    /// a real (non-discarding) `AuditSink`, `FailClosed` policy (except compiled
+    /// Public entries with explicit `BestEffort`), and never a local `EntryScope`.
+    #[must_use]
+    pub fn remote_governance_ready(&self) -> bool {
+        let cfg = &self.governed_config;
+        if cfg.local_zero_config {
+            return false;
+        }
+        if let Some(scope) = &cfg.entry_scope {
+            if !scope.remote {
+                return false;
+            }
+        }
+        let Some(auth) = &cfg.authorizer else {
+            return false;
+        };
+        if auth.local_only() {
+            return false;
+        }
+        if cfg.audit_disabled {
+            return false;
+        }
+        let Some(sink) = &cfg.audit_sink else {
+            return false;
+        };
+        if sink.discards_records() {
+            return false;
+        }
+        if cfg.audit_failure_policy != crate::audit::AuditFailurePolicy::FailClosed {
+            let is_public_best_effort = cfg.entry_scope.as_ref().is_some_and(|scope| {
+                scope.mode == crate::entry::EntryAccessMode::Public
+                    && scope.audit_mode == crate::entry::EffectiveAuditMode::BestEffort
+            });
+            if !is_public_best_effort {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Register a dependency-free Core observer on this Executor.
     pub fn add_observer(&self, observer: crate::observer::Observer) -> u64 {
         self.core_observers.add(observer)
@@ -760,84 +724,22 @@ impl Executor {
         self.core_observers.remove(id)
     }
 
+    /// Register a post-settlement read-only [`crate::resources::OutcomeObserver`] (0.35 Step 11).
+    pub fn add_outcome_observer(
+        &self,
+        observer: Arc<dyn crate::resources::OutcomeObserver>,
+    ) -> u64 {
+        self.governed_config.add_outcome_observer(observer)
+    }
+
+    /// Remove a previously registered [`crate::resources::OutcomeObserver`] by handle ID.
+    pub fn remove_outcome_observer(&self, id: u64) -> bool {
+        self.governed_config.remove_outcome_observer(id)
+    }
+
     /// Get a reference to the registry.
     pub fn registry(&self) -> &Registry {
         &self.registry
-    }
-
-    /// Get the names of all middlewares in pipeline order.
-    pub fn middlewares(&self) -> Vec<String> {
-        self.middleware_manager.snapshot()
-    }
-
-    /// Find the first middleware in the chain whose name matches.
-    pub fn find_middleware(&self, name: &str) -> Option<Arc<dyn Middleware>> {
-        self.middleware_manager.find_by_name(name)
-    }
-
-    /// Add a middleware to the pipeline.
-    ///
-    /// Returns an error if the middleware's priority exceeds the allowed range.
-    ///
-    /// Takes `&self` — `MiddlewareManager` uses interior mutability, so the
-    /// executor can be held behind a shared reference and still have
-    /// middleware added after construction. This removes the previous
-    /// `Arc::get_mut` hack that panicked once the middleware manager was
-    /// cloned into a pipeline context.
-    ///
-    /// Returns the [`MiddlewareHandle`] for this registration. Keep it to remove
-    /// exactly this middleware later via [`Self::remove_handle`]; `remove(name)`
-    /// cannot, because duplicate registration only warns and two instances
-    /// answering the same `name()` is a reachable state (sync finding A-C-001).
-    /// Discarding the handle with `?;` stays valid, so existing callers are
-    /// unaffected.
-    ///
-    /// A second middleware with the same `name()` is registered and warned
-    /// about, as apcore-python and apcore-typescript warn on a duplicate
-    /// identity (see [`MiddlewareManager::add_detecting_duplicates`]).
-    #[track_caller]
-    pub fn use_middleware(
-        &self,
-        middleware: Box<dyn Middleware>,
-    ) -> Result<MiddlewareHandle, ModuleError> {
-        self.middleware_manager.add_detecting_duplicates(middleware)
-    }
-
-    /// Add an already-shared middleware handle to the pipeline.
-    ///
-    /// The counterpart to [`Self::use_middleware`] for callers that keep their
-    /// own reference (D-78).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ModuleError`] if the middleware's priority exceeds the
-    /// allowed range.
-    pub fn use_middleware_shared(
-        &self,
-        middleware: Arc<dyn Middleware>,
-    ) -> Result<MiddlewareHandle, ModuleError> {
-        self.middleware_manager.add_shared(middleware)
-    }
-
-    /// Remove a middleware by name.
-    ///
-    /// Removes the FIRST match in pipeline order. When the caller means one
-    /// specific instance, use [`Self::remove_handle`] — that is the
-    /// identity-based removal `Contract: APCore.remove` describes, which
-    /// apcore-python and apcore-typescript get from comparing the object itself.
-    pub fn remove(&self, name: &str) -> bool {
-        self.middleware_manager.remove(name)
-    }
-
-    /// Remove exactly the middleware that [`Self::use_middleware`] returned
-    /// `handle` for. Returns `false` if it is no longer registered.
-    pub fn remove_handle(&self, handle: MiddlewareHandle) -> bool {
-        self.middleware_manager.remove_handle(handle)
-    }
-
-    /// Remove a middleware by name (legacy alias).
-    pub fn remove_middleware(&self, name: &str) -> bool {
-        self.remove(name)
     }
 
     /// Validate module_id format before pipeline setup.
@@ -875,6 +777,301 @@ impl Executor {
         Ok(())
     }
 
+    /// Structured 0.35 invocation entry returning a five-dimension [`crate::outcome::InvocationOutcome`].
+    pub async fn invoke(
+        &self,
+        module_id: &str,
+        inputs: serde_json::Value,
+        ctx: Option<&Context<serde_json::Value>>,
+        version_hint: Option<&str>,
+    ) -> crate::outcome::InvocationOutcome<serde_json::Value> {
+        self.invoke_with_id(module_id, inputs, ctx, version_hint, None)
+            .await
+    }
+
+    /// Structured 0.35 invocation entry with an optional logical `invocation_id` (shared across retries).
+    // The result and durable audit record jointly determine the structured outcome.
+    #[allow(clippy::too_many_lines)]
+    pub async fn invoke_with_id(
+        &self,
+        module_id: &str,
+        inputs: serde_json::Value,
+        ctx: Option<&Context<serde_json::Value>>,
+        version_hint: Option<&str>,
+        invocation_id: Option<&str>,
+    ) -> crate::outcome::InvocationOutcome<serde_json::Value> {
+        let inv_id = invocation_id.map_or_else(
+            || format!("inv-{}", uuid::Uuid::new_v4()),
+            ToOwned::to_owned,
+        );
+        let fallback_att_id = format!("att-{}", uuid::Uuid::new_v4());
+        let base_ctx = ctx
+            .cloned()
+            .unwrap_or_else(Context::<serde_json::Value>::anonymous);
+        let (cap_ctx, capture) = base_ctx.with_audit_diagnostic_capture();
+        let trace_id = cap_ctx.trace_id.clone();
+        let idem = cap_ctx.idempotency_key().map(ToOwned::to_owned);
+        let audit_disabled = self.governed_config.audit_disabled;
+        let default_pre_commit = if self.governed_config.unit_of_work_factory.is_some() {
+            crate::audit::CommitState::NotStarted
+        } else {
+            crate::audit::CommitState::NotApplicable
+        };
+
+        match self
+            .call(module_id, inputs, Some(&cap_ctx), version_hint)
+            .await
+        {
+            Ok(output) => {
+                let facts = capture.settled_facts();
+                let diag = capture.diagnostic();
+                let audit_status = if audit_disabled {
+                    crate::audit::AuditStatus::Disabled
+                } else if let Some(ref f) = facts {
+                    f.audit_status
+                } else if matches!(
+                    diag.as_ref().map(|d| d.audit_status),
+                    Some(crate::audit::AuditStatus::DroppedFailOpen)
+                ) {
+                    crate::audit::AuditStatus::DroppedFailOpen
+                } else {
+                    crate::audit::AuditStatus::Recorded
+                };
+                let commit_state = facts
+                    .as_ref()
+                    .and_then(|f| f.commit_state)
+                    .unwrap_or(crate::audit::CommitState::NotApplicable);
+                let attempt_id = facts
+                    .as_ref()
+                    .map(|f| f.attempt_id.clone())
+                    .or_else(|| diag.as_ref().map(|d| d.attempt_id.clone()))
+                    .unwrap_or(fallback_att_id);
+                let audit_id = if audit_disabled {
+                    None
+                } else {
+                    Some(
+                        facts
+                            .as_ref()
+                            .and_then(|f| f.audit_id.clone())
+                            .or_else(|| diag.as_ref().map(|d| d.audit_id.clone()))
+                            .unwrap_or_else(|| format!("aud-{}", uuid::Uuid::new_v4())),
+                    )
+                };
+                crate::outcome::resolve_invocation_outcome(crate::outcome::ResolveOutcomeInput {
+                    invocation_id: inv_id,
+                    attempt_id,
+                    trace_id,
+                    idempotency_key: idem,
+                    audit_id,
+                    execution_state: crate::audit::ExecutionState::Executed,
+                    module_outcome: crate::audit::ModuleOutcome::Ok,
+                    commit_state,
+                    audit_status,
+                    output: Some(output),
+                    module_error_code: None,
+                    error_code: None,
+                    error_message: None,
+                    approval: None,
+                    transient_retryable: false,
+                    pending_audit_activation_failed: false,
+                    diagnostics: vec![],
+                })
+            }
+            Err(err) => {
+                let facts = capture.settled_facts();
+                let diag = capture.diagnostic();
+                let err_code = err.wire_code().to_string();
+                let details = &err.details;
+                let (
+                    exec_state,
+                    mod_out,
+                    commit_state,
+                    audit_status,
+                    audit_id,
+                    attempt_id,
+                    mod_err_code,
+                ) = if let Some(ref f) = facts {
+                    let a_status = if audit_disabled {
+                        crate::audit::AuditStatus::Disabled
+                    } else {
+                        f.audit_status
+                    };
+                    let a_id = if audit_disabled {
+                        None
+                    } else {
+                        Some(
+                            f.audit_id
+                                .clone()
+                                .unwrap_or_else(|| format!("aud-{}", uuid::Uuid::new_v4())),
+                        )
+                    };
+                    (
+                        f.execution_state,
+                        f.module_outcome,
+                        f.commit_state.unwrap_or(default_pre_commit),
+                        a_status,
+                        a_id,
+                        f.attempt_id.clone(),
+                        f.module_error_code.clone(),
+                    )
+                } else {
+                    let exec_state = diag
+                        .as_ref()
+                        .map(|d| d.execution_state)
+                        .or_else(|| {
+                            details
+                                .get("execution_state")
+                                .and_then(|v| v.as_str())
+                                .map(|s| match s {
+                                    "executed" => crate::audit::ExecutionState::Executed,
+                                    "unknown" => crate::audit::ExecutionState::Unknown,
+                                    _ => crate::audit::ExecutionState::NotExecuted,
+                                })
+                        })
+                        .unwrap_or_else(|| {
+                            if err_code == "MODULE_TIMEOUT" || err_code == "EXECUTION_CANCELLED" {
+                                crate::audit::ExecutionState::Unknown
+                            } else {
+                                crate::audit::ExecutionState::NotExecuted
+                            }
+                        });
+                    let mod_out = diag
+                        .as_ref()
+                        .map(|d| d.module_outcome)
+                        .or_else(|| {
+                            details.get("module_outcome").and_then(|v| v.as_str()).map(
+                                |s| match s {
+                                    "ok" => crate::audit::ModuleOutcome::Ok,
+                                    "error" => crate::audit::ModuleOutcome::Error,
+                                    "cancelled" => crate::audit::ModuleOutcome::Cancelled,
+                                    _ => crate::audit::ModuleOutcome::Unknown,
+                                },
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            if err_code == "EXECUTION_CANCELLED" {
+                                crate::audit::ModuleOutcome::Cancelled
+                            } else {
+                                crate::audit::ModuleOutcome::Unknown
+                            }
+                        });
+                    let audit_status = if audit_disabled {
+                        crate::audit::AuditStatus::Disabled
+                    } else if let Some(ref d) = diag {
+                        d.audit_status
+                    } else if err_code == crate::errors::AUDIT_RESERVATION_FAILED_CODE {
+                        crate::audit::AuditStatus::ReservationFailed
+                    } else if err_code == crate::errors::AUDIT_POST_COMMIT_FAILED_CODE {
+                        crate::audit::AuditStatus::PostCommitFailed
+                    } else if self.governed_config.audit_failure_policy
+                        == crate::audit::AuditFailurePolicy::FailOpen
+                    {
+                        crate::audit::AuditStatus::DroppedFailOpen
+                    } else {
+                        crate::audit::AuditStatus::PreDispatchOutcomeFailed
+                    };
+                    let audit_id = if audit_disabled {
+                        None
+                    } else {
+                        diag.as_ref().map(|d| d.audit_id.clone()).or_else(|| {
+                            details
+                                .get("audit_id")
+                                .and_then(|v| v.as_str())
+                                .map(ToOwned::to_owned)
+                        })
+                    };
+                    let attempt_id = diag
+                        .as_ref()
+                        .map(|d| d.attempt_id.clone())
+                        .or_else(|| {
+                            details
+                                .get("attempt_id")
+                                .and_then(|v| v.as_str())
+                                .map(ToOwned::to_owned)
+                        })
+                        .unwrap_or(fallback_att_id);
+                    let mod_err_code = diag
+                        .as_ref()
+                        .and_then(|d| d.module_error_code.clone())
+                        .or_else(|| {
+                            details
+                                .get("module_error_code")
+                                .and_then(|v| v.as_str())
+                                .map(ToOwned::to_owned)
+                        })
+                        .or_else(|| {
+                            if mod_out == crate::audit::ModuleOutcome::Error {
+                                Some(err_code.clone())
+                            } else {
+                                None
+                            }
+                        });
+                    (
+                        exec_state,
+                        mod_out,
+                        default_pre_commit,
+                        audit_status,
+                        audit_id,
+                        attempt_id,
+                        mod_err_code,
+                    )
+                };
+                let approval = if err_code == "APPROVAL_PENDING" {
+                    let corr = facts
+                        .as_ref()
+                        .and_then(|f| f.approval_correlation_id.clone())
+                        .or_else(|| {
+                            details
+                                .get("approval_correlation_id")
+                                .and_then(|v| v.as_str())
+                                .map(ToOwned::to_owned)
+                        });
+                    Some(crate::outcome::OutcomeApproval {
+                        status: crate::outcome::OutcomeApprovalStatus::Pending,
+                        approval_correlation_id: corr,
+                    })
+                } else {
+                    None
+                };
+                let activation_failed = details
+                    .get("activation_pending_reconcile")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let extra_diagnostics = details
+                    .get("underlying_error_code")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|code| {
+                        vec![serde_json::json!({
+                            "underlying_error_code": code,
+                        })]
+                    })
+                    .unwrap_or_default();
+                crate::outcome::resolve_invocation_outcome(crate::outcome::ResolveOutcomeInput {
+                    invocation_id: inv_id,
+                    attempt_id,
+                    trace_id,
+                    idempotency_key: idem,
+                    audit_id,
+                    execution_state: exec_state,
+                    module_outcome: mod_out,
+                    commit_state,
+                    audit_status,
+                    output: None,
+                    module_error_code: mod_err_code,
+                    error_code: Some(err_code.clone()),
+                    error_message: Some(crate::governed::sanitize_error_message(
+                        &err_code,
+                        &err.message,
+                    )),
+                    approval,
+                    transient_retryable: err.retryable == Some(true),
+                    pending_audit_activation_failed: activation_failed,
+                    diagnostics: extra_diagnostics,
+                })
+            }
+        }
+    }
+
     /// Execute (call) a module by ID with the given inputs and context.
     ///
     /// Runs the fixed governed execution path.
@@ -905,22 +1102,41 @@ impl Executor {
         }
         let mut parent = context.cloned().unwrap_or_else(Context::anonymous);
         parent.bind_executor(self.instance_handle())?;
+        let child_token = parent.cancel_token.as_ref().map_or_else(
+            crate::cancel::CancelToken::new,
+            crate::cancel::CancelToken::child,
+        );
+        parent.cancel_token = Some(child_token.clone());
+
         let settings = self.settings();
-        let result = crate::governed::run_governed_call(
+        let trace_id = parent.trace_id.clone();
+
+        // W2 (IV-12): Steps 1-8 run inline on the caller's task (preserving Rust task_locals
+        // such as CLI INVOCATION_APPROVAL / MCP AUTH_IDENTITY), and Step 9-11 execution +
+        // settlement spawns onto a runtime-owned task tracked by `self.active_attempts`.
+        let result = crate::governed::run_governed_call_with_trace_managed(
             &self.registry,
             &self.governed_config,
-            &self.middleware_manager,
-            settings.as_ref(),
+            settings,
             module_id,
             inputs,
             &parent,
             version_hint,
+            Some((Arc::clone(&self.active_attempts), child_token)),
         )
         .await;
-        let output = self.record_call_observation(module_id, &parent.trace_id, result)?;
-        let mut trace = PipelineTrace::new(module_id.to_string(), "governed".to_string());
-        trace.success = true;
-        Ok((output, trace))
+        match result {
+            Ok((output, trace)) => {
+                let output = self.record_call_observation(module_id, &trace_id, Ok(output))?;
+                Ok((output, trace))
+            }
+            Err(err) => {
+                let err = self
+                    .record_call_observation(module_id, &trace_id, Err(err))
+                    .unwrap_err();
+                Err(err)
+            }
+        }
     }
 
     fn record_call_observation(
@@ -958,6 +1174,18 @@ impl Executor {
         inputs: &serde_json::Value,
         ctx: Option<&Context<serde_json::Value>>,
     ) -> Result<PreflightResult, ModuleError> {
+        self.validate_with_version_hint(module_id, inputs, ctx, None)
+            .await
+    }
+
+    /// Run governed preflight against an explicit version slot hint.
+    pub(crate) async fn validate_with_version_hint(
+        &self,
+        module_id: &str,
+        inputs: &serde_json::Value,
+        ctx: Option<&Context<serde_json::Value>>,
+        version_hint: Option<&str>,
+    ) -> Result<PreflightResult, ModuleError> {
         // Sync finding A-D-010: validate() is a NON-THROWING preflight —
         // a malformed module_id MUST be reported as a failed check, not
         // bubble up as a `ModuleError`. apcore-python and apcore-typescript
@@ -991,7 +1219,7 @@ impl Executor {
             module_id,
             inputs.clone(),
             &context,
-            None,
+            version_hint,
         )
         .await)
     }
@@ -1105,11 +1333,9 @@ impl Executor {
                 let mut context = initial_context.unwrap_or_else(Context::<Value>::anonymous);
                 context.bind_executor(self.instance_handle())?;
                 let settings = self.settings();
-                let merge_depth = settings.max_merge_depth;
                 let mut stream = crate::governed::run_governed_stream(
                     &self.registry,
                     &self.governed_config,
-                    &self.middleware_manager,
                     settings,
                     module_id_owned.clone(),
                     inputs,
@@ -1118,33 +1344,19 @@ impl Executor {
                     recorder.clone(),
                     close_slot,
                 );
-                let mut accumulated = Value::Object(serde_json::Map::new());
                 while let Some(item) = stream.next().await {
                     match item {
-                        Ok(chunk) => {
-                            if chunk.is_object() {
-                                deep_merge_value(&mut accumulated, &chunk, 0, merge_depth);
-                            }
-                            yield chunk;
-                        }
+                        Ok(chunk) => yield chunk,
                         Err(err) => {
                             Err(err)?;
                             return;
                         }
                     }
                 }
-                if let Some(recorder) = recorder.as_ref() {
-                    recorder.capture_if_missing(&accumulated);
-                }
                 return;
             }
 
         })
-    }
-
-    /// Get a reference to the executor's execution strategy.
-    pub fn strategy(&self) -> &ExecutionStrategy {
-        &self.strategy
     }
 
     /// Report modules whose approval declaration is not wired. The governed gate is mandatory.
@@ -1208,7 +1420,25 @@ impl Executor {
     ///
     /// Use `.to_string()` on the result for a human-readable summary.
     pub fn describe_pipeline(&self) -> StrategyInfo {
-        self.strategy.info()
+        let steps = [
+            "context_creation",
+            "module_lookup",
+            "pre_execute_authorization",
+            "input_normalization",
+            "input_validation",
+            "post_validation_authorization",
+            "approval_verification",
+            "dispatch_admission",
+            "execute",
+            "output_validation",
+            "audit_outcome",
+        ];
+        StrategyInfo {
+            name: "governed".to_string(),
+            step_count: steps.len(),
+            step_names: steps.iter().map(|step| (*step).to_string()).collect(),
+            description: "Fixed governed execution pipeline".to_string(),
+        }
     }
 
     /// Strategy summary for this executor's configured pipeline.
@@ -1223,14 +1453,7 @@ impl Executor {
         inputs: Value,
         ctx: Option<&Context<Value>>,
         version_hint: Option<&str>,
-        strategy: Option<&ExecutionStrategy>,
     ) -> Result<(Value, PipelineTrace), ModuleError> {
-        if strategy.is_some() {
-            return Err(ModuleError::new(
-                ErrorCode::PipelineConfigurationError,
-                "Governed calls do not accept a strategy override",
-            ));
-        }
         self.execute_call(module_id, inputs, ctx, version_hint)
             .await
     }
@@ -1273,123 +1496,6 @@ impl Executor {
         // because `Arc::clone` increments the same strong-count.
         let h: Arc<dyn std::any::Any + Send + Sync> = self.instance_handle.clone();
         h
-    }
-
-    /// Add a before middleware.
-    pub fn use_before(
-        &self,
-        middleware: Box<dyn BeforeMiddleware>,
-    ) -> Result<MiddlewareHandle, ModuleError> {
-        self.middleware_manager
-            .add(Box::new(BoxedBeforeMiddlewareAdapter(middleware)))
-    }
-
-    /// Add an after middleware.
-    pub fn use_after(
-        &self,
-        middleware: Box<dyn AfterMiddleware>,
-    ) -> Result<MiddlewareHandle, ModuleError> {
-        self.middleware_manager
-            .add(Box::new(BoxedAfterMiddlewareAdapter(middleware)))
-    }
-}
-
-// These boxed adapters wrap `Box<dyn BeforeMiddleware>` / `Box<dyn AfterMiddleware>`
-// (unsized trait objects) into the full `Middleware` trait. They are private to
-// this module because they are only needed by `Executor::use_before` /
-// `Executor::use_after`.
-
-/// Wraps a boxed BeforeMiddleware into a full Middleware trait object.
-struct BoxedBeforeMiddlewareAdapter(Box<dyn BeforeMiddleware>);
-
-impl std::fmt::Debug for BoxedBeforeMiddlewareAdapter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BoxedBeforeMiddlewareAdapter")
-            .field("name", &self.0.name())
-            .finish()
-    }
-}
-
-#[async_trait::async_trait]
-impl Middleware for BoxedBeforeMiddlewareAdapter {
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-
-    async fn before(
-        &self,
-        module_id: &str,
-        inputs: serde_json::Value,
-        ctx: &Context<serde_json::Value>,
-    ) -> Result<Option<serde_json::Value>, ModuleError> {
-        self.0.before(module_id, inputs, ctx).await
-    }
-
-    async fn after(
-        &self,
-        _module_id: &str,
-        _inputs: serde_json::Value,
-        _output: serde_json::Value,
-        _ctx: &Context<serde_json::Value>,
-    ) -> Result<Option<serde_json::Value>, ModuleError> {
-        Ok(None)
-    }
-
-    async fn on_error(
-        &self,
-        _module_id: &str,
-        _inputs: serde_json::Value,
-        _error: &ModuleError,
-        _ctx: &Context<serde_json::Value>,
-    ) -> Result<Option<serde_json::Value>, ModuleError> {
-        Ok(None)
-    }
-}
-
-/// Wraps a boxed AfterMiddleware into a full Middleware trait object.
-struct BoxedAfterMiddlewareAdapter(Box<dyn AfterMiddleware>);
-
-impl std::fmt::Debug for BoxedAfterMiddlewareAdapter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BoxedAfterMiddlewareAdapter")
-            .field("name", &self.0.name())
-            .finish()
-    }
-}
-
-#[async_trait::async_trait]
-impl Middleware for BoxedAfterMiddlewareAdapter {
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-
-    async fn before(
-        &self,
-        _module_id: &str,
-        _inputs: serde_json::Value,
-        _ctx: &Context<serde_json::Value>,
-    ) -> Result<Option<serde_json::Value>, ModuleError> {
-        Ok(None)
-    }
-
-    async fn after(
-        &self,
-        module_id: &str,
-        inputs: serde_json::Value,
-        output: serde_json::Value,
-        ctx: &Context<serde_json::Value>,
-    ) -> Result<Option<serde_json::Value>, ModuleError> {
-        self.0.after(module_id, inputs, output, ctx).await
-    }
-
-    async fn on_error(
-        &self,
-        _module_id: &str,
-        _inputs: serde_json::Value,
-        _error: &ModuleError,
-        _ctx: &Context<serde_json::Value>,
-    ) -> Result<Option<serde_json::Value>, ModuleError> {
-        Ok(None)
     }
 }
 
@@ -1943,7 +2049,7 @@ mod tests {
         );
         let mut governance = crate::governed::GovernedConfig::default();
         governance.authorizer = Some(Arc::new(crate::AllowAllAuthorizer));
-        governance.audit_sink = Some(Arc::new(crate::NoopAuditSink));
+        governance.audit_sink = Some(Arc::new(crate::InMemoryAuditSink::default()));
         let executor = executor.with_governed(governance);
         let error = executor
             .call("test_mod", json!({}), None, None)

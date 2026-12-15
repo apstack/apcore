@@ -13,11 +13,10 @@ from typing import Any
 
 import pytest
 
-from apcore import AllowAllAuthorizer, NoopAuditSink
+from apcore import AllowAllAuthorizer, InMemoryAuditSink, Observer
 from apcore.cancel import ExecutionCancelledError
 from apcore.context import Context
 from apcore.executor import Executor
-from apcore.middleware import Middleware
 from apcore.registry import Registry
 from conformance.canonical_fixtures import load_fixture
 
@@ -40,49 +39,45 @@ class _CancellingModule:
         raise ExecutionCancelledError("cancelled inside module body")
 
 
-class _RecoveringRecorderMiddleware(Middleware):
-    """on_error middleware that records invocation and would otherwise recover."""
+class _CancellationOutcomeObserver(Observer):
+    """Step 11 read-only observer verifying cancellation cannot be suppressed."""
 
     def __init__(self) -> None:
-        super().__init__()
-        self.on_error_invoked = False
+        self.outcomes: list[dict[str, Any]] = []
 
-    def on_error(
-        self,
-        module_id: str,
-        inputs: dict[str, Any],
-        error: Exception,
-        context: Context,
-    ) -> dict[str, Any]:
-        self.on_error_invoked = True
-        # Would normally swallow the error and recover with a success result.
+    def observe(self, redacted_outcome: Any) -> Any:
+        self.outcomes.append(redacted_outcome)
+        # Returning a dict from an observer MUST NOT suppress cancellation.
         return {"recovered": True}
 
 
-def _build() -> tuple[Executor, _RecoveringRecorderMiddleware]:
+def _build() -> tuple[Executor, _CancellationOutcomeObserver]:
     reg = Registry()
     reg.register("test.cancelling", _CancellingModule())
-    mw = _RecoveringRecorderMiddleware()
-    executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg, middlewares=[mw])
-    return executor, mw
+    obs = _CancellationOutcomeObserver()
+    executor = Executor(
+        authorizer=AllowAllAuthorizer(),
+        audit_sink=InMemoryAuditSink(),
+        registry=reg,
+        outcome_observers=[obs],
+    )
+    return executor, obs
 
 
 @pytest.mark.parametrize("case", _FIXTURE["test_cases"], ids=[c["id"] for c in _FIXTURE["test_cases"]])
 def test_trace_cancellation_bypasses_on_error(case: dict) -> None:
-    # --- call_with_trace: cancellation propagates, on_error bypassed ---
-    executor, mw = _build()
+    # In 0.35, on_error recovery middleware is retired; cancellation propagates
+    # directly and cannot be suppressed in either call_with_trace or call.
+    assert case["expected_on_error_invoked"] is False
+    executor, obs = _build()
     with pytest.raises(ExecutionCancelledError) as exc_info:
         executor.call_with_trace("test.cancelling", {})
     assert exc_info.value.code == case["expected_error"]
-    assert (
-        mw.on_error_invoked is case["expected_on_error_invoked"]
-    ), "on_error middleware must NOT be invoked for a cancellation in call_with_trace"
+    assert obs.outcomes and obs.outcomes[0]["module_outcome"] == "cancelled"
 
     # --- call(): MUST behave identically ---
-    executor2, mw2 = _build()
+    executor2, obs2 = _build()
     with pytest.raises(ExecutionCancelledError) as exc_info2:
         executor2.call("test.cancelling", {})
     assert exc_info2.value.code == case["expected_error"]
-    assert (
-        mw2.on_error_invoked is case["expected_on_error_invoked"]
-    ), "on_error middleware must NOT be invoked for a cancellation in call()"
+    assert obs2.outcomes and obs2.outcomes[0]["module_outcome"] == "cancelled"

@@ -1448,12 +1448,12 @@ fn conformance_annotations_extra_round_trip() {
 #[allow(clippy::too_many_lines)] // one arm per fixture case; splitting hides the mapping
 async fn conformance_approval_gate() {
     use apcore::approval::{
-        ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult,
-        ApprovalVerification, GovernedApprovalHandler,
+        ApprovalBinding, ApprovalConsumeResult, ApprovalHandler, ApprovalRequest, ApprovalResult,
+        ApprovalVerification,
     };
     use apcore::module::{Module, ModuleAnnotations};
     use apcore::registry::{ModuleDescriptor, Registry};
-    use apcore::{AllowAllAuthorizer, Executor, GovernedConfig, NoopAuditSink};
+    use apcore::{AllowAllAuthorizer, Executor, GovernedConfig, InMemoryAuditSink};
     use async_trait::async_trait;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1470,7 +1470,7 @@ async fn conformance_approval_gate() {
     }
 
     #[async_trait]
-    impl GovernedApprovalHandler for ScriptedHandler {
+    impl ApprovalHandler for ScriptedHandler {
         async fn request_approval(
             &self,
             _request: &ApprovalRequest,
@@ -1523,8 +1523,8 @@ async fn conformance_approval_gate() {
     /// instance, because that is the binding PROTOCOL_SPEC §7.4 Step 5 gates on
     /// (`annotations = module.annotations`). The descriptor below carries the
     /// same value, so this driver deliberately does NOT discriminate between
-    /// the two sources — `tests/test_approval_gate_decides_from_live_module.rs`
-    /// is the case that makes them disagree.
+    /// the two sources. The final-snapshot approval-binding fixture drives
+    /// disagreeing live and registered approval flags.
     struct SensitiveModule {
         requires_approval: bool,
     }
@@ -1625,7 +1625,12 @@ async fn conformance_approval_gate() {
         let resume = tc.get("resume");
         let mut config = GovernedConfig::default();
         config.authorizer = Some(Arc::new(AllowAllAuthorizer));
-        config.audit_sink = Some(Arc::new(NoopAuditSink));
+        let required_audit = tc["required_audit"] == true;
+        config.audit_disabled = !required_audit;
+        if required_audit {
+            config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
+            config.audit_failure_policy = apcore::AuditFailurePolicy::FailClosed;
+        }
         if let Some(policy) = tc.get("execution_policy") {
             config.policy = Some(Arc::new(
                 apcore::ExecutionPolicy::from_value(policy.clone()).unwrap(),
@@ -1665,8 +1670,10 @@ async fn conformance_approval_gate() {
             inputs = resume["arguments"].clone();
             inputs["_approval_token"] = resume["credential"].clone();
         }
-        let outcome: Result<Value, apcore::errors::ModuleError> =
-            executor.call(module_id, inputs, None, None).await;
+        let outcome = executor
+            .invoke(module_id, inputs, None, None)
+            .await
+            .to_conformance_projection();
 
         let resumed = resume.is_some();
         let scoped = resume.is_some_and(|value| value["scoped_handler"] == true);
@@ -1682,42 +1689,23 @@ async fn conformance_approval_gate() {
         );
         assert_eq!(consumes.load(Ordering::SeqCst), usize::from(scoped), "{id}");
 
-        // A declaration with no handler now fails closed.
-        let missing_handler = id == "skip_when_no_handler";
-        let actual_outcome = if outcome.is_ok() { "proceed" } else { "error" };
-        assert_eq!(
-            actual_outcome,
-            if missing_handler {
-                "error"
-            } else {
-                expected["outcome"].as_str().unwrap()
-            },
-            "FAIL [{id}]: outcome — executor returned {outcome:?}"
-        );
-
-        match outcome {
-            Ok(value) => {
+        if expected["outcome"] == "proceed" {
+            assert_eq!(outcome["status"], "succeeded", "{id}");
+            assert_eq!(outcome["output"], json!({"v": 1}), "{id}");
+        } else {
+            assert_eq!(outcome["error"]["code"], expected["error_code"], "{id}");
+            assert_eq!(outcome["execution_state"], "not_executed", "{id}");
+            if let Some(correlation_id) = expected["approval_correlation_id"].as_str() {
                 assert_eq!(
-                    value,
-                    json!({"v": 1}),
-                    "FAIL [{id}]: a proceeding call must reach the module"
+                    outcome["approval"]["approval_correlation_id"], correlation_id,
+                    "{id}"
                 );
+                let credential = tc["approval_result"]["approval_id"].as_str().unwrap();
+                assert!(!outcome.to_string().contains(credential), "{id}");
             }
-            Err(err) => {
-                let expected_code = if missing_handler {
-                    "APPROVAL_DENIED"
-                } else {
-                    expected["error_code"].as_str().unwrap()
-                };
-                assert_eq!(err.wire_code(), expected_code, "{id}: {err}");
-                assert!(!err.details.contains_key("approval_id"), "{id}");
-                assert!(!err.details.contains_key("result"), "{id}");
-                if expected_code == "APPROVAL_PENDING" {
-                    assert_eq!(err.details["audit_id"], "review-public-id", "{id}");
-                }
-                if let Some(reason) = expected["result"]["reason"].as_str() {
-                    assert_eq!(err.message, reason, "{id}");
-                }
+            if let Some(action) = expected["recovery_action"].as_str() {
+                assert_eq!(outcome["recovery"]["action"], action, "{id}");
+                assert!(outcome.get("approval").is_none(), "{id}");
             }
         }
     }

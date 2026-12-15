@@ -1,5 +1,5 @@
 ---
-description: "Incremental chunk-based output via the statically-detectable StreamingModule interface (stream() returns an async iterator); executor's three-phase pipeline splits emit from validation."
+description: "Incremental chunk-based output via the statically-detectable StreamingModule interface (stream() returns an async iterator); governed execution validates the merged output after chunk delivery."
 ---
 
 # Streaming Support
@@ -10,7 +10,7 @@ description: "Incremental chunk-based output via the statically-detectable Strea
 
 ## Overview
 
-A streaming module produces its output as a sequence of chunks instead of one response — useful for modules that wrap LLM APIs, process large datasets, or transform data in real time. The executor's `stream()` runs a three-phase pipeline that delivers chunks to the caller as they are produced, while still running output validation and after-middleware on the combined result.
+A streaming module produces its output as a sequence of chunks instead of one response — useful for modules that wrap LLM APIs, process large datasets, or transform data in real time. The executor's `stream()` delivers chunks as the module produces them. Governed execution validates the combined output after the producer finishes.
 
 ## Streaming Module Interface
 
@@ -151,19 +151,17 @@ Each SDK exposes a language-idiomatic `StreamingModule` interface so that adapte
 - Streaming modules satisfy the [Streaming Module Interface](#streaming-module-interface) for their language.
 - The executor's `stream()` returns an async iterator that yields chunks as the module produces them.
 - Every chunk is an object; chunks are combined with a depth-capped deep merge into the output that is validated.
-- Output validation and after-middleware run on the combined output after the last chunk, not on individual chunks.
+- Output validation runs on the combined output after the last chunk.
 - A module without streaming support is called through `execute()` and its result is yielded as a single chunk.
 - Streaming modules should set the `streaming` annotation so agents can discover them.
 
 ## Three-phase streaming pipeline
 
-**Phase 1 — pipeline setup.** Steps 1–7 of the standard pipeline run as for `call()`, from context creation through input validation. The built-in `execute` step opens the native producer when available. The configured step's scope and hooks apply to this invocation.
+**Phase 1 — admission.** Steps 1–8 of governed execution resolve the module, authorize and validate the input, enforce approval, and admit dispatch.
 
-**Phase 2 — chunk emission.** The executor iterates the module's stream and yields each chunk to the caller immediately, while deep-merging it into the accumulated output. A chunk that is not an object is rejected before delivery (see [Contract: Module.stream](#contract-modulestream)). The execution deadline covers opening the producer, waiting for chunks, and processing the end of the stream. If it expires, the executor cancels the execution token and reports `MODULE_TIMEOUT`.
+**Phase 2 — chunk emission.** Step 9 opens the native producer. The executor checks each chunk's JSON object shape, yields it, and merges it into the accumulated output. The execution deadline covers producer startup and iteration. An expired deadline reports `MODULE_TIMEOUT`.
 
-**Phase 3 — post-processing.** After the last chunk, output validation (step 9) and middleware after (step 10) run on the accumulated output within the same execution deadline. An ordinary failure is logged and reported as `apcore.stream.post_validation_failed` when an event emitter is configured. Cancellation reaches the consumer as `EXECUTION_CANCELLED` and bypasses `on_error` (D-20).
-
-TypeScript resumes the same configured pipeline after the last chunk. Custom steps after the producer retain access to prior step outputs. The result step runs once after the stream drains.
+**Phase 3 — finalization.** Step 10 validates the accumulated output. Step 11 finalizes the outcome and invokes read-only observers. Cancellation reaches the consumer as `EXECUTION_CANCELLED`.
 
 ## Consuming streams
 
@@ -220,9 +218,9 @@ TypeScript resumes the same configured pipeline after the last chunk. Custom ste
 
 Use the opt-in stream completion API when the caller needs the canonical merged output and the post-processing result. The handle drives one invocation. Read the chunks to exhaustion or close the stream before awaiting completion. The legacy `stream()` entry retains its existing chunk and diagnostic behavior.
 
-The completion has a `reason` of `completed`, `failed`, `cancelled`, `timed_out`, or `consumer_closed`. A canonical error code is present when execution ended with an error. The output is a detached snapshot at the output-validation boundary. The snapshot is absent when execution ends before reaching that boundary. For native streams, it uses the same merge depth and array replacement as the executor. For unary fallback, the call still runs once. After-middleware can change the unary chunk without altering the snapshot.
+The completion has a `reason` of `completed`, `failed`, `cancelled`, `timed_out`, or `consumer_closed`. A canonical error code is present when execution ended with an error. The output is a detached snapshot at the output-validation boundary and is absent when execution ends before that boundary. Native streams merge their chunks under the configured merge-depth cap. Unary fallback executes the module once.
 
-The completion reports separate outcomes for `output_validation` and `middleware_after`. Each outcome has a status of `passed`, `failed`, or `skipped`. A skipped outcome distinguishes a step that is absent, never reached, outside its match scope, or skipped by the strategy. A failure describes whether the pipeline ignored it, recovered it, or left it unhandled. A native stream can have a `completed` reason with an ordinary post-processing failure. A deadline or cancellation during post-processing yields `timed_out` or `cancelled`, respectively. Callers that require validated success check both the reason and the step outcomes.
+Completion reports the output validation result. The compatibility field `middleware_after` (`middlewareAfter` in TypeScript) reports Step 11 outcome observation. Observer failures are recorded without changing the dispatched output. Callers that require validated success should inspect the completion reason and output validation status.
 
 The consumer can close before the first chunk or during iteration. The first terminal outcome is retained and cleanup can finish separately. In Rust, dropping the owned chunk stream closes it. A loop that borrows the stream leaves ownership with the caller.
 
@@ -339,8 +337,8 @@ rules:
     import asyncio
     from collections.abc import AsyncIterator
 
-    from apcore import APCore, APCoreOptions, Context, ModuleAnnotations, ModuleError, NoopAuditSink
-    from apcore.approval import ApprovalRequest, ApprovalResult, InMemoryGovernedApprovalHandler
+    from apcore import APCore, APCoreOptions, Context, ModuleAnnotations, ModuleError, InMemoryAuditSink
+    from apcore.approval import ApprovalRequest, ApprovalResult, InMemoryApprovalHandler
     from apcore_kit.config import ACL, ACLAuthorizer, Config
     from pydantic import BaseModel
 
@@ -375,7 +373,7 @@ rules:
         assert acl is not None
         approved = []
 
-        class DemoApproval(InMemoryGovernedApprovalHandler):
+        class DemoApproval(InMemoryApprovalHandler):
             async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
                 if request.module_id == "api.echo" and request.arguments == {"text": "hello"}:
                     approved.append(request.module_id)
@@ -383,7 +381,7 @@ rules:
                 return ApprovalResult(status="rejected", reason="Unexpected invocation")
 
         client = APCore.in_memory(APCoreOptions(
-            authorizer=ACLAuthorizer(acl), approval_handler=DemoApproval(), audit_sink=NoopAuditSink(),
+            authorizer=ACLAuthorizer(acl), approval_handler=DemoApproval(), audit_sink=InMemoryAuditSink(),
         ))
         client.register("api.echo", Echo())
         client.register("api.denied", Echo())
@@ -419,8 +417,8 @@ rules:
     import {
       ACLDeniedError,
       APCore,
-      InMemoryGovernedApprovalHandler,
-      NoopAuditSink,
+      InMemoryApprovalHandler,
+      InMemoryAuditSink,
       STREAMING_MARKER,
       createApprovalResult,
     } from "apcore-js";
@@ -450,7 +448,7 @@ rules:
     ok(acl);
 
     let approvalCalls = 0;
-    class DemoApproval extends InMemoryGovernedApprovalHandler {
+    class DemoApproval extends InMemoryApprovalHandler {
       override async requestApproval(request: ApprovalRequest): Promise<ApprovalResult> {
         approvalCalls += 1;
         equal(request.moduleId, "api.echo");
@@ -459,7 +457,7 @@ rules:
       }
     }
     const client = APCore.inMemory({
-      authorizer: new ACLAuthorizer(acl), approvalHandler: new DemoApproval(), auditSink: new NoopAuditSink(),
+      authorizer: new ACLAuthorizer(acl), approvalHandler: new DemoApproval(), auditSink: new InMemoryAuditSink(),
     });
 
     await client.register("api.echo", new EchoModule());
@@ -497,10 +495,10 @@ rules:
     };
 
     use apcore::{
-        APCore, ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult,
-        ApprovalVerification, ChunkStream, Context, ErrorCode, GovernedApprovalHandler,
-        GovernedClientOptions, GovernedConfig, InMemoryGovernedApprovalHandler, Module,
-        ModuleAnnotations, ModuleError, NoopAuditSink, StreamEndReason, StreamStepOutcome, StreamingModule,
+        APCore, ApprovalBinding, ApprovalConsumeResult, ApprovalHandler, ApprovalRequest,
+        ApprovalResult, ApprovalVerification, ChunkStream, Context, ErrorCode, GovernedClientOptions,
+        GovernedConfig, InMemoryApprovalHandler, InMemoryAuditSink, Module, ModuleAnnotations,
+        ModuleError, StreamEndReason, StreamStepOutcome, StreamingModule,
     };
     use apcore_kit::config::{ACLAuthorizer, Config, ACL};
     use async_trait::async_trait;
@@ -563,11 +561,11 @@ rules:
     #[derive(Debug, Default)]
     struct DemoApproval {
         requests: AtomicUsize,
-        grants: InMemoryGovernedApprovalHandler,
+        grants: InMemoryApprovalHandler,
     }
 
     #[async_trait]
-    impl GovernedApprovalHandler for DemoApproval {
+    impl ApprovalHandler for DemoApproval {
         async fn request_approval(&self, request: &ApprovalRequest) -> Result<ApprovalResult, ModuleError> {
             self.requests.fetch_add(1, Ordering::Relaxed);
             if request.module_id == "api.echo" && request.arguments == json!({"text": "hello"}) {
@@ -599,7 +597,7 @@ rules:
         let mut governed_config = GovernedConfig::default();
         governed_config.authorizer = Some(Arc::new(ACLAuthorizer::new(acl)));
         governed_config.approval_handler = Some(approvals.clone());
-        governed_config.audit_sink = Some(Arc::new(NoopAuditSink));
+        governed_config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
         let client = APCore::in_memory_governed(GovernedClientOptions {
             governed_config,
             ..GovernedClientOptions::default()
@@ -671,7 +669,7 @@ The annotation lets AI agents discover streamable modules and lets schema export
 ## Dependencies
 
 - **Core Executor** — runs the three-phase pipeline.
-- **Middleware System** — before-middleware runs in phase 1, after-middleware in phase 3.
+- **Governed extension points** — declared normalizers run before validation and outcome observers run after finalization.
 - **Schema System** — output validation runs on the accumulated output in phase 3.
 - **Cancellation** — a module can check its cancel token between chunks for cooperative cancellation.
 
@@ -688,7 +686,7 @@ The annotation lets AI agents discover streamable modules and lets schema export
 - **Basic streaming** — chunks arrive in order; the accumulated output is correct.
 - **Deep merge** — recursive object merge, array replacement, scalar replacement, depth cap (`conformance/fixtures/stream_aggregation.json`).
 - **Fallback** — a non-streaming module produces a single-chunk stream.
-- **Pipeline integration** — before-middleware runs before the first chunk; after-middleware runs after the last.
+- **Pipeline integration** — authorization and approval precede chunk delivery, and output validation and outcome observation follow producer completion.
 - **Validation** — output validation runs on the accumulated output; a phase-3 failure does not affect chunks already delivered.
 - **Non-object chunk** — rejected with `STREAM_CHUNK_NOT_OBJECT` and never delivered.
 - **Cancellation** — cancelling mid-stream stops emission and raises `ExecutionCancelledError`.

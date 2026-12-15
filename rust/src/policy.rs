@@ -4,9 +4,10 @@
 //! An [`ExecutionPolicy`] lets a platform operator override the governance
 //! annotations (`requires_approval`, `destructive`) of already-registered
 //! modules at execution time, independent of how the modules were registered.
-//! It attaches to the [`Executor`](crate::executor::Executor) (via
-//! [`Executor::set_policy`](crate::executor::Executor::set_policy)) and is
-//! consulted by the approval gate (Step 5).
+//! It attaches to the [`Executor`](crate::executor::Executor) via
+//! [`GovernedConfig::policy`](crate::governed::GovernedConfig::policy) (or
+//! [`Executor::with_governed`](crate::executor::Executor::with_governed)) and
+//! is consulted by the approval gate (Step 7).
 //!
 //! Precedence: a matched policy rule overrides the module's own declared or
 //! scanned annotations — external governance is the platform's word against the
@@ -31,7 +32,7 @@ use crate::utils::{calculate_specificity, match_pattern};
 
 mod evaluator;
 
-pub(crate) use evaluator::{evaluate, evaluation_error, final_arguments_digest};
+pub(crate) use evaluator::final_arguments_digest;
 pub use evaluator::{PolicyEffect, PolicyEvaluationRequest, PolicyEvaluator, PolicyVerdict};
 
 /// The framework-owned Phase B approval token key (PROTOCOL_SPEC §7.4).

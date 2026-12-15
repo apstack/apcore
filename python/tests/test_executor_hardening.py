@@ -14,12 +14,11 @@ from typing import Any
 
 import pytest
 
-from apcore import AllowAllAuthorizer, NoopAuditSink
+from apcore import AllowAllAuthorizer, InMemoryAuditSink
 from apcore.cancel import CancelToken, ExecutionCancelledError
 from apcore.context import Context
 from apcore.errors import ApprovalDeniedError
 from apcore.executor import Executor
-from apcore.middleware import Middleware
 from apcore.registry import Registry
 
 
@@ -45,7 +44,7 @@ class _ApprovalResult:
     reason = "testing unwrap"
 
 
-class _RaisingApprovalMiddleware(Middleware):
+class _RaisingApprovalMiddleware:
     """Middleware whose before() always raises ApprovalDeniedError.
 
     The middleware chain machinery will wrap this in MiddlewareChainError;
@@ -68,7 +67,7 @@ class TestCancelTokenAtCallChainGuard:
         module = _NoopModule()
         reg = Registry()
         reg.register("test.noop", module)
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=reg)
 
         token = CancelToken()
         token.cancel()
@@ -110,14 +109,20 @@ class TestGovernedTypedError:
             async def execute(self, inputs: dict[str, Any], context: Context) -> dict[str, Any]:
                 raise expected
 
-        class Observer(Middleware):
-            def on_error(self, module_id, inputs, error, context):
-                observed.append(error)
+        class ErrorObserver:
+            def observe(self, redacted_outcome: dict[str, Any]) -> None:
+                observed.append(redacted_outcome)
 
         registry = Registry()
         registry.register("test.plain", TypedFailure())
-        executor = Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()).use(Observer())
+        executor = Executor(
+            registry,
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=InMemoryAuditSink(),
+            outcome_observers=[ErrorObserver()],
+        )
         with pytest.raises(ApprovalDeniedError) as caught:
             await executor.call_async("test.plain", {})
         assert caught.value is expected
-        assert observed == [expected]
+        assert len(observed) == 1
+        assert observed[0]["error_code"] == expected.code

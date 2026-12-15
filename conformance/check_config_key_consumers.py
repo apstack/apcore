@@ -153,7 +153,7 @@ def _usage_enabled() -> str | None:
 def _usage_retention() -> str | None:
     from datetime import datetime, timedelta, timezone
 
-    from apcore.audit import NoopAuditSink
+    from apcore.audit import InMemoryAuditSink
     from apcore.authorizer import AllowAllAuthorizer
     from apcore_kit.app import create_app
     from apcore_kit.config import Config
@@ -163,7 +163,7 @@ def _usage_retention() -> str | None:
         config.set("sys_modules.enabled", True)
         config.set("sys_modules.usage.retention_hours", retention_hours)
         app = create_app(
-            config=config, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(),
+            config=config, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(),
             enable_usage=True, enable_toolkit=False,
         )
         try:
@@ -184,14 +184,17 @@ def _usage_retention() -> str | None:
 
 @probe("sys_modules.usage.bucketing_strategy")
 def _usage_bucketing() -> str | None:
-    from apcore.audit import NoopAuditSink
+    from apcore.audit import InMemoryAuditSink
     from apcore.authorizer import AllowAllAuthorizer
     from apcore_kit.app import create_app
     from apcore_kit.config import Config, ConfigError
 
     config = Config.from_defaults()
     config.set("sys_modules.usage.bucketing_strategy", "hourly")
-    app = create_app(config=config, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), enable_toolkit=False)
+    app = create_app(
+        config=config, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(),
+        enable_sys_modules=True, enable_usage=True, enable_toolkit=False,
+    )
     try:
         app.call("system.usage.summary", {})
     finally:
@@ -199,7 +202,10 @@ def _usage_bucketing() -> str | None:
 
     config.set("sys_modules.usage.bucketing_strategy", "invalid")
     try:
-        app = create_app(config=config, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), enable_toolkit=False)
+        app = create_app(
+            config=config, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(),
+            enable_sys_modules=True, enable_usage=True, enable_toolkit=False,
+        )
     except ConfigError as exc:
         if "bucketing_strategy" in str(exc):
             return None
@@ -335,7 +341,7 @@ def _max_merge_depth() -> str | None:
     """Check how typed Kit settings bound the real governed stream merge."""
     import asyncio
 
-    from apcore.audit import NoopAuditSink
+    from apcore.audit import InMemoryAuditSink
     from apcore.authorizer import AllowAllAuthorizer
     from apcore.module import ModuleAnnotations
     from apcore_kit.app import create_app
@@ -363,7 +369,7 @@ def _max_merge_depth() -> str | None:
         config = Config.from_defaults()
         config.set("stream.max_merge_depth", value)
         app = create_app(
-            config=config, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(),
+            config=config, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(),
             enable_runtime=False, enable_ops=False, enable_toolkit=False,
         )
         try:
@@ -469,52 +475,6 @@ def _version_require_semver() -> str | None:
     )
 
 
-def _pipeline_probe(key: str, value: object, step_patch: dict) -> str | None:
-    """Check one optional bound at Kit compilation and actual App startup."""
-    from apcore.pipeline import BaseStep, PipelineContext, StepResult
-    from apcore_kit.app import create_app
-    from apcore_kit.config import (
-        Config, PipelineConfigurationError, build_strategy_from_config, register_step_type, unregister_step_type,
-    )
-
-    section = {
-        "steps": [{"name": "probe_step", "type": "probe_noop", "after": "execute", **step_patch}]
-    }
-    class ProbeStep(BaseStep):
-        async def execute(self, context: PipelineContext) -> StepResult:
-            return StepResult(action="continue")
-
-    config = Config({"pipeline": section})
-    register_step_type("probe_noop", lambda _: ProbeStep("probe_noop"))
-    try:
-        strategy = build_strategy_from_config(section, config=config)
-        if not any(isinstance(step, ProbeStep) for step in strategy.steps):
-            return f"{key} default path did not compile the step being measured"
-        config.set(key, value)
-        try:
-            app = create_app(config=config, enable_runtime=False, enable_ops=False, enable_toolkit=False)
-        except PipelineConfigurationError as exc:
-            if key in str(exc):
-                return None
-            return f"{key} was not the reason App startup failed: {exc}"
-        app.close()
-        return f"{key}={value!r} did not reject a step that violates it during startup"
-    finally:
-        unregister_step_type("probe_noop")
-
-
-@probe("validation.pipeline.step_name_max_length")
-def _step_name_max_length() -> str | None:
-    return _pipeline_probe(
-        "validation.pipeline.step_name_max_length", 8, {"name": "x" * 40}
-    )
-
-
-@probe("validation.pipeline.timeout_ms_max")
-def _timeout_ms_max() -> str | None:
-    return _pipeline_probe("validation.pipeline.timeout_ms_max", 1000, {"timeout_ms": 600000})
-
-
 # ---------------------------------------------------------------------------
 # The executor limits (#118 audit, 2026-09-10)
 # ---------------------------------------------------------------------------
@@ -546,7 +506,7 @@ def _chain_limit_probe(key: str, low: int, chain_len: int, expected: str) -> str
 
     Both halves, because a limit that rejects everything passes the first.
     """
-    from apcore.audit import NoopAuditSink
+    from apcore.audit import InMemoryAuditSink
     from apcore.authorizer import AllowAllAuthorizer
     from apcore.context import Context
     from apcore_kit.app import create_app
@@ -555,7 +515,7 @@ def _chain_limit_probe(key: str, low: int, chain_len: int, expected: str) -> str
     def run(limit: int) -> str:
         config = Config({"executor": {key.rsplit(".", 1)[-1]: limit}})
         app = create_app(
-            config=config, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(),
+            config=config, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(),
             enable_runtime=False, enable_ops=False, enable_toolkit=False,
         )
         ctx = Context.create()
@@ -592,7 +552,7 @@ def _timeout_probe(key: str) -> str | None:
     """A timeout must fire below the module's own duration and not above it."""
     import asyncio
 
-    from apcore.audit import NoopAuditSink
+    from apcore.audit import InMemoryAuditSink
     from apcore.authorizer import AllowAllAuthorizer
     from apcore_kit.app import create_app
     from apcore_kit.config import Config
@@ -620,7 +580,7 @@ def _timeout_probe(key: str) -> str | None:
             "executor": {key.rsplit(".", 1)[-1]: ms},
         }
         app = create_app(
-            config=Config(doc), authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(),
+            config=Config(doc), authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(),
             enable_runtime=False, enable_ops=False, enable_toolkit=False,
         )
         app.registry.register("executor.probe.slow", _Slow())
@@ -892,22 +852,25 @@ def _acl_root() -> str | None:
 
         return build
 
-    def load_acl(where: str):
-        with _in_project({"acl": {"root": "./here"}}, build_at(where)) as (config, _):
+    with _in_project({"acl": {"root": "./here"}}, build_at("here")) as (config, _):
+        app = create_app(config=config, enable_runtime=False, enable_ops=False, enable_toolkit=False)
+        try:
+            if app.acl is None:
+                return "acl.root pointed at a directory holding global_acl.yaml and nothing was discovered"
+        finally:
+            app.close()
+
+    from apcore.entry import AssemblyConfigError
+
+    with _in_project({"acl": {"root": "./here"}}, build_at("elsewhere")) as (config, _):
+        try:
             app = create_app(config=config, enable_runtime=False, enable_ops=False, enable_toolkit=False)
-            try:
-                return app.acl
-            finally:
-                app.close()
-
-    found, missing = load_acl("here"), load_acl("elsewhere")
-
-    if found is None:
-        return "acl.root pointed at a directory holding global_acl.yaml and nothing was discovered"
-    if missing is not None:
-        # D-64's own invariant: a missing path attaches nothing rather than
-        # synthesising an empty default-deny ACL.
-        return "acl.root pointed at a directory with no ACL and something was discovered anyway"
+        except AssemblyConfigError as exc:
+            if exc.code != "CONFIG_INVALID" or "acl.root" not in str(exc):
+                return f"an explicitly configured missing ACL failed for the wrong reason: {exc}"
+        else:
+            app.close()
+            return "an explicitly configured missing ACL did not fail closed"
     return None
 
 
@@ -1140,7 +1103,7 @@ def _sys_events_enabled() -> str | None:
     for enabled in (True, False):
         config = Config.from_defaults()
         config.set("sys_modules.events.enabled", enabled)
-        app = create_app(config=config, enable_toolkit=False)
+        app = create_app(config=config, enable_events=True, enable_sys_modules=True, enable_toolkit=False)
         try:
             if (app.event_emitter is not None) != enabled:
                 return f"sys_modules.events.enabled={enabled} did not configure the app emitter"
@@ -1159,14 +1122,17 @@ def _sys_events_enabled() -> str | None:
 @probe("project.name")
 def _project_name() -> str | None:
     """The configured name is what `system.manifest.full` reports."""
-    from apcore.audit import NoopAuditSink
+    from apcore.audit import InMemoryAuditSink
     from apcore.authorizer import AllowAllAuthorizer
     from apcore_kit.app import create_app
     from apcore_kit.config import Config
 
     def manifest(name: str) -> object:
         config = Config({"version": "1.0", "project": {"name": name}})
-        app = create_app(config=config, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), enable_toolkit=False)
+        app = create_app(
+            config=config, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(),
+            enable_sys_modules=True, enable_toolkit=False,
+        )
         try:
             return app.call("system.manifest.full", {}).get("project_name")
         finally:
@@ -1181,7 +1147,7 @@ def _project_name() -> str | None:
 
 @probe("project.version")
 def _project_version() -> str | None:
-    from apcore.audit import NoopAuditSink
+    from apcore.audit import InMemoryAuditSink
     from apcore.authorizer import AllowAllAuthorizer
     from apcore_kit.app import create_app
     from apcore_kit.config import Config
@@ -1190,7 +1156,10 @@ def _project_version() -> str | None:
         config = Config.from_defaults()
         config.set("project.name", "fixture")
         config.set("project.version", version)
-        app = create_app(config=config, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), enable_toolkit=False)
+        app = create_app(
+            config=config, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(),
+            enable_sys_modules=True, enable_toolkit=False,
+        )
         try:
             project = app.call("system.health.summary", {})["project"]
         finally:
@@ -1861,71 +1830,43 @@ def _id_map_overrides() -> str | None:
 
 
 # ---------------------------------------------------------------------------
-# The declarative pipeline (D-72, spec §5.16 requirements 6 and 7)
+# Rejection of retired declarative pipeline settings in Kit 0.3.
 # ---------------------------------------------------------------------------
 
 
-def _pipeline_startup_error(section: dict) -> str | None:
-    """Observe how the fixed governed Kit App handles a declared pipeline edit."""
+def _retired_pipeline_setting(key: str, value: object) -> str | None:
+    from apcore.errors import InvalidInputError
     from apcore_kit.app import create_app
-    from apcore_kit.config import Config, PipelineConfigurationError
+    from apcore_kit.config import Config
 
-    doc = {"version": "1.0", "project": {"name": "probe"}, "pipeline": section}
-    try:
-        app = create_app(config=Config(doc), enable_runtime=False, enable_ops=False, enable_toolkit=False)
-    except PipelineConfigurationError as exc:
-        return str(exc)
-    app.close()
+    project = {"version": "1.0", "project": {"name": "probe"}}
+    for section in ({}, {"pipeline": {key: value}}):
+        config = Config({**project, **section})
+        try:
+            app = create_app(config=config, enable_runtime=False, enable_ops=False, enable_toolkit=False)
+        except InvalidInputError as exc:
+            if section and exc.code == "CONFIG_INVALID" and "Retired configuration key 'pipeline'" in str(exc):
+                continue
+            return f"pipeline.{key} startup failed for the wrong reason: {exc}"
+        app.close()
+        if section:
+            return f"app startup accepted retired pipeline.{key}"
     return None
 
 
 @probe("pipeline.remove")
 def _pipeline_remove() -> str | None:
-    message = _pipeline_startup_error({"remove": ["output_validation"]})
-    if "Cannot remove protected PEP step 'output_validation'" not in (message or ""):
-        return f"pipeline.remove did not reject removing output validation: {message!r}"
-    if _pipeline_startup_error({"remove": []}):
-        return "pipeline.remove rejected an empty, no-op removal"
-    return None
+    return _retired_pipeline_setting("remove", ["output_validation"])
 
 
 @probe("pipeline.configure")
 def _pipeline_configure() -> str | None:
-    message = _pipeline_startup_error({"configure": {"input_validation": {"ignore_errors": True}}})
-    if "Cannot weaken protected PEP step 'input_validation'" not in (message or ""):
-        return f"pipeline.configure did not reject weakening input validation: {message!r}"
-    if _pipeline_startup_error({"configure": {}}):
-        return "pipeline.configure rejected an empty, no-op configuration"
-    return None
+    return _retired_pipeline_setting("configure", {"input_validation": {"ignore_errors": True}})
 
 
 @probe("pipeline.steps")
 def _pipeline_steps() -> str | None:
-    """The governed host must reject unsupported edits rather than silently drop them."""
-    from apcore_kit.config.pipeline import register_step_type, unregister_step_type
-
-    class ProbeStep:
-        name = "probe_inserted"
-        description = "Probe step for the pipeline.steps consumer check."
-
-        def __init__(self, _config: object = None) -> None:
-            pass
-
-        async def execute(self, state: object) -> object:
-            return state
-
-    register_step_type("probe_inserted", ProbeStep)
-    try:
-        message = _pipeline_startup_error({
-            "steps": [{"name": "probe_inserted", "type": "probe_inserted", "after": "execute"}],
-        })
-    finally:
-        unregister_step_type("probe_inserted")
-    if "App uses the fixed governed pipeline" not in (message or ""):
-        return f"pipeline.steps did not report unsupported custom App steps: {message!r}"
-    if _pipeline_startup_error({"steps": []}):
-        return "pipeline.steps rejected an empty, no-op step list"
-    return None
+    return _retired_pipeline_setting("steps", [])
 
 
 @probe("extensions.ignore_patterns")

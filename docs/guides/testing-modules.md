@@ -1,5 +1,5 @@
 ---
-description: "Test apcore modules in Python, TypeScript and Rust: unit tests with a real Context, calls through the client, schema checks, middleware, error paths and approval-gated modules."
+description: "Test apcore modules in Python, TypeScript and Rust: unit tests with a real Context, calls through the client, schema checks, typed execution hooks, error paths and approval-gated modules."
 ---
 
 # Testing Modules
@@ -7,7 +7,7 @@ description: "Test apcore modules in Python, TypeScript and Rust: unit tests wit
 apcore modules are easy to test because everything around them is a real, cheap object: a `Context` is a plain value, a client with an in-memory registry costs almost nothing to create, and schemas are data you can validate directly. This guide builds a small module and tests it at each level, in pytest, Vitest and Rust's built-in test harness.
 
 !!! tip "Start small"
-    For most modules, **[§3 Unit-testing a module](#3-unit-testing-a-module)** and **[§4 Testing through the client](#4-testing-through-the-client)** give you 80% of the confidence you need. Jump to **§5–§10** only when you add middleware, custom errors, approval gates, or ACL files.
+    For most modules, **[§3 Unit-testing a module](#3-unit-testing-a-module)** and **[§4 Testing through the client](#4-testing-through-the-client)** give you 80% of the confidence you need. Jump to **§5–§10** only when you add execution hooks, custom errors, approval gates, or ACL files.
 
 ## 1. What to test where
 
@@ -15,10 +15,10 @@ apcore modules are easy to test because everything around them is a real, cheap 
 |---|---|---|
 | The module's own logic is right | Call `execute()` directly with a real `Context` | [§3](#3-unit-testing-a-module) |
 | The module behaves correctly behind the pipeline (validation, errors, output) | Call it through a fresh `APCore` client | [§4](#4-testing-through-the-client) |
-| Your middleware does what it should, in the right order | Call its hooks directly, then register it with `client.use()` | [§5](#5-testing-middleware) |
+| A typed hook behaves correctly and preserves the execution gates | Unit-test the hook, then assemble it in a fresh client | [§5](#5-testing-execution-hooks) |
 | The schema accepts and rejects the right values | `SchemaValidator` against the module's schema | [§6](#6-testing-schemas) |
 | Failures reach the caller as the right error | Assert on the error type and `code` | [§7](#7-testing-error-paths) |
-| A human-approval gate blocks and releases the call | Built-in approval handlers | [§8](#8-testing-approval-gated-modules) |
+| A human-approval gate blocks and releases the call | `InMemoryApprovalHandler` with an explicit test decision | [§8](#8-testing-approval-gated-modules) |
 | An external service is called correctly | Inject a fake through the module constructor | [§9](#9-mocking-dependencies) |
 | ACL rules allow and deny the right callers | See [ACL Configuration: Testing ACL](./acl-configuration.md#102-testing-acl) | [§10](#10-testing-acl-rules) |
 
@@ -267,7 +267,7 @@ If a module reads `identity`, `caller_id` or `data`, build its context the way t
 
 ## 4. Testing through the client
 
-A call through `APCore` runs the full pipeline: input validation, the module, output validation, and any middleware you add. Build a fresh client in each test so registrations and middleware never leak between tests.
+A call through `APCore` runs the fixed governed pipeline, including registered providers. Build a fresh client in each test so registrations and provider state stay isolated.
 
 === "Python"
 
@@ -385,221 +385,52 @@ A call through `APCore` runs the full pipeline: input validation, the module, ou
 
 To check what discovery registered, assert on `client.registry.list()` and `client.registry.has(module_id)` (Rust: `client.registry().list(None, None, None)` and `has(module_id)`).
 
-## 5. Testing middleware
+<span id="5-testing-middleware"></span>
 
-### 5.1 Hooks in isolation
+## 5. Testing execution hooks
 
-A hook is an ordinary method: call it with a real `Context` and assert on what it returns. These tests use the `ShapingMiddleware` from the [Middleware Guide](./middleware.md#5-modifying-inputs-and-outputs), which adds a default `locale` to `notify.*` inputs.
+Test a [normalizer](./middleware.md#normalize-inputs-before-validation) directly with sample data, then invoke the capability through a client assembled with that normalizer. For an admission guard, test permit acquisition and release separately and verify a rejection prevents dispatch. For an outcome observer, assert only against the redacted facts supplied to the observer.
 
-=== "Python"
+This Python test checks normalization and verifies that an outcome observer cannot change the returned value.
 
-    ```python
-    from apcore import Context
-    from my_app.middleware import ShapingMiddleware
-
-
-    def test_before_adds_a_default_locale() -> None:
-        mw, ctx = ShapingMiddleware(), Context.create()
-        assert mw.before("notify.email", {"to": "a@example.com"}, ctx) == {"to": "a@example.com", "locale": "en-US"}
+```python
+from apcore import APCore, APCoreOptions, capability
 
 
-    def test_before_leaves_other_inputs_alone() -> None:
-        mw, ctx = ShapingMiddleware(), Context.create()
-        assert mw.before("notify.email", {"locale": "fr-FR"}, ctx) is None
-        assert mw.before("greet.hello", {"name": "Ada"}, ctx) is None
-    ```
-
-=== "TypeScript"
-
-    ```typescript
-    import { describe, expect, it } from 'vitest';
-    import { Context } from 'apcore-js';
-    import { ShapingMiddleware } from '../src/middleware.js';
-
-    describe('ShapingMiddleware.before', () => {
-      const mw = new ShapingMiddleware();
-
-      it('adds a default locale', () => {
-        expect(mw.before('notify.email', { to: 'a@example.com' }, Context.create())).toEqual({
-          to: 'a@example.com',
-          locale: 'en-US',
-        });
-      });
-
-      it('leaves other inputs alone', () => {
-        expect(mw.before('notify.email', { locale: 'fr-FR' }, Context.create())).toBeNull();
-        expect(mw.before('greet.hello', { name: 'Ada' }, Context.create())).toBeNull();
-      });
-    });
-    ```
-
-=== "Rust"
-
-    ```rust
-    use apcore::context::Context;
-    use apcore::errors::ModuleError;
-    use apcore::middleware::Middleware;
-    use my_app::ShapingMiddleware;
-    use serde_json::{json, Value};
-
-    #[tokio::test]
-    async fn before_adds_a_default_locale() -> Result<(), ModuleError> {
-        let ctx = Context::<Value>::anonymous();
-        let out = ShapingMiddleware.before("notify.email", json!({ "to": "a@example.com" }), &ctx).await?;
-        assert_eq!(out, Some(json!({ "to": "a@example.com", "locale": "en-US" })));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn before_leaves_other_inputs_alone() -> Result<(), ModuleError> {
-        let ctx = Context::<Value>::anonymous();
-        assert_eq!(ShapingMiddleware.before("notify.email", json!({ "locale": "fr-FR" }), &ctx).await?, None);
-        assert_eq!(ShapingMiddleware.before("greet.hello", json!({ "name": "Ada" }), &ctx).await?, None);
-        Ok(())
-    }
-    ```
-
-### 5.2 Order through the client
-
-Register middleware with `client.use()` (Rust: `use_middleware`) and record what runs. A higher priority wraps a lower one.
-
-=== "Python"
-
-    ```python
-    from typing import Any
-
-    from apcore import APCore, Context, Middleware
-    from my_app.greet import GreetModule
+def trim_name(module_id, inputs, _context):
+    name = inputs.get("name")
+    if module_id == "greet.hello" and isinstance(name, str):
+        return {**inputs, "name": name.strip()}
+    return inputs
 
 
-    class Recorder(Middleware):
-        def __init__(self, label: str, log: list[str], priority: int) -> None:
-            super().__init__(priority=priority)
-            self._label, self._log = label, log
-
-        def before(self, module_id: str, inputs: dict[str, Any], context: Context) -> None:
-            self._log.append(f"{self._label}:before")
-
-        def after(self, module_id: str, inputs: dict[str, Any], output: dict[str, Any], context: Context) -> None:
-            self._log.append(f"{self._label}:after")
+@capability(id="greet.hello")
+def greet(name: str) -> dict[str, str]:
+    """Greet a caller by name."""
+    return {"message": f"Hello, {name}!"}
 
 
-    def test_higher_priority_wraps_lower_priority() -> None:
-        log: list[str] = []
-        client = APCore()
-        client.register("greet.hello", GreetModule())
-        # Two instances of one class: expect a duplicate-registration warning in the log.
-        client.use(Recorder("inner", log, priority=100))
-        client.use(Recorder("outer", log, priority=500))
+class Observer:
+    def __init__(self):
+        self.outcomes = []
 
-        client.call("greet.hello", {"name": "Ada"})
+    def observe(self, outcome):
+        self.outcomes.append(outcome)
+        outcome["redacted_output"]["message"] = "Different result"
 
-        assert log == ["outer:before", "inner:before", "inner:after", "outer:after"]
-    ```
 
-=== "TypeScript"
-
-    ```typescript
-    import { expect, it } from 'vitest';
-    import { APCore, Middleware, Registry } from 'apcore-js';
-    import type { Context } from 'apcore-js';
-    import { GreetModule } from '../src/greet.js';
-
-    class Recorder extends Middleware {
-      constructor(
-        private readonly label: string,
-        private readonly log: string[],
-        priority: number,
-      ) {
-        super(priority);
-      }
-
-      override before(_m: string, _i: Record<string, unknown>, _c: Context): null {
-        this.log.push(`${this.label}:before`);
-        return null;
-      }
-
-      override after(_m: string, _i: Record<string, unknown>, _o: Record<string, unknown>, _c: Context): null {
-        this.log.push(`${this.label}:after`);
-        return null;
-      }
-    }
-
-    it('higher priority wraps lower priority', async () => {
-      const log: string[] = [];
-      const registry = new Registry();
-      await registry.register('greet.hello', new GreetModule());
-      const client = new APCore({ registry });
-      // Two instances of one class: expect a duplicate-registration warning.
-      client.use(new Recorder('inner', log, 100)).use(new Recorder('outer', log, 500));
-
-      await client.call('greet.hello', { name: 'Ada' });
-
-      expect(log).toEqual(['outer:before', 'inner:before', 'inner:after', 'outer:after']);
-    });
-    ```
-
-=== "Rust"
-
-    ```rust
-    use apcore::context::Context;
-    use apcore::errors::ModuleError;
-    use apcore::middleware::Middleware;
-    use apcore::APCore;
-    use async_trait::async_trait;
-    use my_app::GreetModule;
-    use serde_json::{json, Value};
-    use std::sync::{Arc, Mutex};
-
-    #[derive(Debug)]
-    struct Recorder {
-        label: &'static str,
-        priority: u16,
-        log: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl Recorder {
-        fn record(&self, hook: &str) {
-            self.log.lock().unwrap().push(format!("{}:{hook}", self.label));
-        }
-    }
-
-    #[async_trait]
-    impl Middleware for Recorder {
-        fn name(&self) -> &str {
-            self.label
-        }
-        fn priority(&self) -> u16 {
-            self.priority
-        }
-        async fn before(&self, _: &str, _: Value, _: &Context<Value>) -> Result<Option<Value>, ModuleError> {
-            self.record("before");
-            Ok(None)
-        }
-        async fn after(&self, _: &str, _: Value, _: Value, _: &Context<Value>) -> Result<Option<Value>, ModuleError> {
-            self.record("after");
-            Ok(None)
-        }
-        async fn on_error(&self, _: &str, _: Value, _: &ModuleError, _: &Context<Value>) -> Result<Option<Value>, ModuleError> {
-            self.record("on_error");
-            Ok(None)
-        }
-    }
-
-    #[tokio::test]
-    async fn higher_priority_wraps_lower_priority() -> Result<(), ModuleError> {
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let client = APCore::new();
-        client.register("greet.hello", Box::new(GreetModule))?;
-        client.use_middleware(Box::new(Recorder { label: "inner", priority: 100, log: log.clone() }))?;
-        client.use_middleware(Box::new(Recorder { label: "outer", priority: 500, log: log.clone() }))?;
-
-        client.call("greet.hello", json!({ "name": "Ada" }), None, None).await?;
-
-        assert_eq!(*log.lock().unwrap(), ["outer:before", "inner:before", "inner:after", "outer:after"]);
-        Ok(())
-    }
-    ```
+def test_hooks_preserve_the_result():
+    observer = Observer()
+    client = APCore(options=APCoreOptions(normalizers=(trim_name,), outcome_observers=(observer,)))
+    client.register(greet)
+    try:
+        assert client.call("greet.hello", {"name": " Ada "}) == {"message": "Hello, Ada!"}
+        [outcome] = observer.outcomes
+        assert outcome["module_id"] == "greet.hello"
+        assert outcome["module_outcome"] == "ok"
+    finally:
+        client.close()
+```
 
 ## 6. Testing schemas
 
@@ -710,15 +541,7 @@ The error detail format is specified in [Schema System](../features/schema-syste
 
 ## 7. Testing error paths
 
-Assert on the error the **caller** receives, and on its `code` — that is what bridges and clients dispatch on. What arrives depends on what was raised:
-
-| Raised by | What the caller receives |
-|---|---|
-| Module or `before()` raises a `ModuleError` (any subclass) | That error, unchanged, with `trace_id` and call details added |
-| Module or `before()` raises anything else (Python, TypeScript) | `ModuleExecuteError`, code `MODULE_EXECUTE_ERROR`, with the original as `cause` |
-| Rust module or hook returns `Err(ModuleError)` | That error, unchanged apart from the same added details |
-
-A middleware `on_error()` that returns a value turns the failure into a result instead — test that separately if you use one.
+Assert on the error code received by the caller. A module can raise or return `ModuleError` with a domain-specific code. An unexpected Python or TypeScript exception from the module is wrapped as `MODULE_EXECUTE_ERROR`. Python retains the original exception as its cause. If a provider rejects a call at an earlier gate, test that dispatch never happens.
 
 === "Python"
 
@@ -726,8 +549,7 @@ A middleware `on_error()` that returns a value turns the failure into a result i
     import pytest
     from pydantic import BaseModel
 
-    from apcore import APCore, Context, InvalidInputError, Middleware, ModuleExecuteError
-    from my_app.greet import GreetModule
+    from apcore import APCore, Context, ModuleExecuteError
 
 
     class Empty(BaseModel):
@@ -752,17 +574,6 @@ A middleware `on_error()` that returns a value turns the failure into a result i
         assert isinstance(exc_info.value.cause, RuntimeError)
 
 
-    def test_module_error_from_middleware_reaches_the_caller_unchanged() -> None:
-        class Reject(Middleware):
-            def before(self, module_id: str, inputs: dict, context: Context) -> None:
-                raise InvalidInputError(message="rejected by policy")
-
-        client = APCore()
-        client.register("greet.hello", GreetModule())
-        client.use(Reject())
-        with pytest.raises(InvalidInputError) as exc_info:
-            client.call("greet.hello", {"name": "Ada"})
-        assert exc_info.value.code == "GENERAL_INVALID_INPUT"
     ```
 
 === "TypeScript"
@@ -770,9 +581,8 @@ A middleware `on_error()` that returns a value turns the failure into a result i
     ```typescript
     import { Type } from '@sinclair/typebox';
     import { expect, it } from 'vitest';
-    import { APCore, InvalidInputError, Middleware, ModuleExecuteError, Registry } from 'apcore-js';
+    import { APCore, ModuleExecuteError, Registry } from 'apcore-js';
     import type { Module } from 'apcore-js';
-    import { GreetModule } from '../src/greet.js';
 
     class BrokenModule implements Module {
       inputSchema = Type.Object({});
@@ -792,23 +602,8 @@ A middleware `on_error()` that returns a value turns the failure into a result i
       const error = await client.call('demo.broken', {}).catch((e: unknown) => e);
       expect(error).toBeInstanceOf(ModuleExecuteError);
       expect((error as ModuleExecuteError).code).toBe('MODULE_EXECUTE_ERROR');
-      expect((error as ModuleExecuteError).cause).toBeInstanceOf(Error);
     });
 
-    it('passes a ModuleError from middleware through unchanged', async () => {
-      class Reject extends Middleware {
-        override before(): null {
-          throw new InvalidInputError('rejected by policy');
-        }
-      }
-      const registry = new Registry();
-      await registry.register('greet.hello', new GreetModule());
-      const client = new APCore({ registry }).use(new Reject());
-
-      const error = await client.call('greet.hello', { name: 'Ada' }).catch((e: unknown) => e);
-      expect(error).toBeInstanceOf(InvalidInputError);
-      expect((error as InvalidInputError).code).toBe('GENERAL_INVALID_INPUT');
-    });
     ```
 
 === "Rust"
@@ -816,11 +611,9 @@ A middleware `on_error()` that returns a value turns the failure into a result i
     ```rust
     use apcore::context::Context;
     use apcore::errors::{ErrorCode, ModuleError};
-    use apcore::middleware::adapters::BeforeAdapter;
     use apcore::module::Module;
     use apcore::APCore;
     use async_trait::async_trait;
-    use my_app::GreetModule;
     use serde_json::{json, Value};
 
     struct BrokenModule;
@@ -851,29 +644,11 @@ A middleware `on_error()` that returns a value turns the failure into a result i
         assert_eq!(err.message, "database unavailable");
     }
 
-    #[tokio::test]
-    async fn module_error_from_middleware_reaches_the_caller_unchanged() {
-        let client = APCore::new();
-        client.register("greet.hello", Box::new(GreetModule)).unwrap();
-        client
-            .use_middleware(Box::new(BeforeAdapter::new(
-                "reject",
-                |_module_id: String, _inputs: Value, _ctx: Context<Value>| async move {
-                    Err::<Option<Value>, ModuleError>(ModuleError::invalid_input("rejected by policy"))
-                },
-            )))
-            .unwrap();
-
-        let err = client.call("greet.hello", json!({ "name": "Ada" }), None, None).await.unwrap_err();
-        assert_eq!(err.code, ErrorCode::GeneralInvalidInput);
-    }
     ```
 
 ## 8. Testing approval-gated modules
 
-A module that declares `requires_approval` stops at the approval gate (pipeline step 5) until an `ApprovalHandler` approves it. Test both outcomes with the built-in handlers: `AlwaysDenyHandler` and `AutoApproveHandler`. Set a handler in every such test — with none configured, the default strict gate rejects the call with `APPROVAL_DENIED`.
-
-The gate also fires when an ACL rule says `approval: required` or an `ExecutionPolicy` gates the module; see [Approval System](../features/approval-system.md).
+At Step 7, Core computes the effective approval requirement from annotations, policy, and authorization. Configure an `InMemoryApprovalHandler` with an explicit decision to test the approved and rejected paths. Without a handler, an invocation requiring approval fails closed. Preflight reports the requirement without asking for approval. See the [Approval System](../features/approval-system.md) for testing pending approvals and resume.
 
 === "Python"
 
@@ -884,11 +659,11 @@ The gate also fires when an ACL rule says `approval: required` or an `ExecutionP
     from pydantic import BaseModel
 
     from apcore import (
-        AlwaysDenyHandler,
         APCore,
+        APCoreOptions,
         ApprovalDeniedError,
-        AutoApproveHandler,
         Context,
+        InMemoryApprovalHandler,
         ModuleAnnotations,
     )
 
@@ -911,25 +686,24 @@ The gate also fires when an ACL rule says `approval: required` or an `ExecutionP
             return {"refunded": True}
 
 
-    def make_client(handler: Any) -> APCore:
-        client = APCore()
+    def make_client(handler: InMemoryApprovalHandler) -> APCore:
+        client = APCore(options=APCoreOptions(approval_handler=handler))
         client.register("billing.refund", RefundModule())
-        client.executor.set_approval_handler(handler)
         return client
 
 
     def test_denied_approval_blocks_the_call() -> None:
         with pytest.raises(ApprovalDeniedError) as exc_info:
-            make_client(AlwaysDenyHandler()).call("billing.refund", {"order_id": "o-1"})
+            make_client(InMemoryApprovalHandler(default_decision="rejected")).call("billing.refund", {"order_id": "o-1"})
         assert exc_info.value.code == "APPROVAL_DENIED"
 
 
     def test_granted_approval_lets_the_call_run() -> None:
-        assert make_client(AutoApproveHandler()).call("billing.refund", {"order_id": "o-1"}) == {"refunded": True}
+        assert make_client(InMemoryApprovalHandler(default_decision="approved")).call("billing.refund", {"order_id": "o-1"}) == {"refunded": True}
 
 
     def test_preflight_reports_the_requirement() -> None:
-        assert make_client(AutoApproveHandler()).validate("billing.refund", {"order_id": "o-1"}).requires_approval
+        assert make_client(InMemoryApprovalHandler(default_decision="approved")).validate("billing.refund", {"order_id": "o-1"}).requires_approval
     ```
 
 === "TypeScript"
@@ -938,10 +712,9 @@ The gate also fires when an ACL rule says `approval: required` or an `ExecutionP
     import { Type } from '@sinclair/typebox';
     import { expect, it } from 'vitest';
     import {
-      AlwaysDenyHandler,
       APCore,
       ApprovalDeniedError,
-      AutoApproveHandler,
+      InMemoryApprovalHandler,
       createAnnotations,
       Registry,
     } from 'apcore-js';
@@ -961,25 +734,23 @@ The gate also fires when an ACL rule says `approval: required` or an `ExecutionP
     async function makeClient(handler: ApprovalHandler): Promise<APCore> {
       const registry = new Registry();
       await registry.register('billing.refund', new RefundModule());
-      const client = new APCore({ registry });
-      client.executor.setApprovalHandler(handler);
-      return client;
+      return new APCore({ registry, approvalHandler: handler });
     }
 
     it('blocks the call when approval is denied', async () => {
-      const client = await makeClient(new AlwaysDenyHandler());
+      const client = await makeClient(new InMemoryApprovalHandler('rejected'));
       const error = await client.call('billing.refund', { order_id: 'o-1' }).catch((e: unknown) => e);
       expect(error).toBeInstanceOf(ApprovalDeniedError);
       expect((error as ApprovalDeniedError).code).toBe('APPROVAL_DENIED');
     });
 
     it('runs the call when approval is granted', async () => {
-      const client = await makeClient(new AutoApproveHandler());
+      const client = await makeClient(new InMemoryApprovalHandler('approved'));
       await expect(client.call('billing.refund', { order_id: 'o-1' })).resolves.toEqual({ refunded: true });
     });
 
     it('reports the requirement in preflight', async () => {
-      const client = await makeClient(new AutoApproveHandler());
+      const client = await makeClient(new InMemoryApprovalHandler('approved'));
       expect((await client.validate('billing.refund', { order_id: 'o-1' })).requiresApproval).toBe(true);
     });
     ```
@@ -993,8 +764,7 @@ The gate also fires when an ACL rule says `approval: required` or an `ExecutionP
     use apcore::errors::{ErrorCode, ModuleError};
     use apcore::module::Module;
     use apcore::{
-        Executor, ExecutorSettings, GovernedApprovalHandler, GovernedConfig,
-        InMemoryGovernedApprovalHandler, ModuleAnnotations, Registry,
+        APCore, APCoreOptions, ApprovalHandler, InMemoryApprovalHandler, ModuleAnnotations,
     };
     use async_trait::async_trait;
     use serde_json::{json, Value};
@@ -1024,21 +794,19 @@ The gate also fires when an ACL rule says `approval: required` or an `ExecutionP
         }
     }
 
-    // The approval handler belongs to governed assembly, so build the Executor directly.
-    fn executor_with(handler: Arc<dyn GovernedApprovalHandler>) -> Executor {
-        let registry = Registry::new();
-        registry.register_module("billing.refund", Box::new(RefundModule)).expect("register");
-        Executor::in_memory_governed_with_settings(
-            registry,
-            GovernedConfig { approval_handler: Some(handler), ..Default::default() },
-            ExecutorSettings::default(),
-        )
+    fn client_with(handler: Arc<dyn ApprovalHandler>) -> APCore {
+        let client = APCore::from_options(APCoreOptions {
+            approval_handler: Some(handler),
+            ..Default::default()
+        });
+        client.register("billing.refund", Box::new(RefundModule)).expect("register");
+        client
     }
 
     #[tokio::test]
     async fn denied_approval_blocks_the_call() {
-        let executor = executor_with(Arc::new(InMemoryGovernedApprovalHandler::new("rejected")));
-        let err = executor
+        let client = client_with(Arc::new(InMemoryApprovalHandler::new("rejected")));
+        let err = client
             .call("billing.refund", json!({ "order_id": "o-1" }), None, None)
             .await
             .unwrap_err();
@@ -1047,11 +815,11 @@ The gate also fires when an ACL rule says `approval: required` or an `ExecutionP
 
     #[tokio::test]
     async fn granted_approval_lets_the_call_run() -> Result<(), ModuleError> {
-        let executor = executor_with(Arc::new(InMemoryGovernedApprovalHandler::new("approved")));
-        let out = executor.call("billing.refund", json!({ "order_id": "o-1" }), None, None).await?;
+        let client = client_with(Arc::new(InMemoryApprovalHandler::new("approved")));
+        let out = client.call("billing.refund", json!({ "order_id": "o-1" }), None, None).await?;
         assert_eq!(out, json!({ "refunded": true }));
 
-        let preflight = executor.validate("billing.refund", &json!({ "order_id": "o-1" }), None).await?;
+        let preflight = client.validate("billing.refund", &json!({ "order_id": "o-1" }), None).await?;
         assert!(preflight.requires_approval);
         Ok(())
     }
@@ -1062,7 +830,7 @@ The gate also fires when an ACL rule says `approval: required` or an `ExecutionP
 Mock at the edge of your code, not inside apcore. Two patterns cover most cases:
 
 - **External services** (mail, payments, HTTP APIs): pass them to the module's constructor, and pass a fake in tests. The module still runs behind the real pipeline.
-- **Other modules your module calls**: register a stub module under the dependency's ID in the test client. The real executor, validation and middleware still run on the nested call.
+- **Other modules your module calls**: register a stub module under the dependency's ID in the test client. The nested call still runs through the governed executor.
 
 The example below uses the first pattern.
 
@@ -1249,7 +1017,7 @@ Load the ACL file you ship and assert on its decision for each `caller_id` / `ta
 
 ## Next steps
 
-- [Middleware Guide](./middleware.md) — writing the middleware you test in §5
+- [Typed execution hooks](../features/middleware-system.md) — the provider contracts used in §5
 - [ACL Configuration](./acl-configuration.md) — access rules and how to test them
 - [Approval System](../features/approval-system.md) — every source that triggers the approval gate
 - [Error System](../features/error-system.md) — error codes and their fields

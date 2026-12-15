@@ -70,7 +70,7 @@ Behavioral annotations (`readonly`, `destructive`, `idempotent`, `requires_appro
 
 ### Multi-surface consistency
 
-In `0.34.1`, the [execution pipeline strategies](features/execution-pipeline.md#preset-strategies) define the ordered steps across direct code, preflight, preview, streaming, and surface adapters. In `0.35.0-rc.0`, Governed Assembly makes the two-phase PEP pipeline ([0.35 Core Contracts §2.3](spec/0.35-core-contracts.md#23-normative-pep-execution-sequence)) structurally unbypassable across every surface.
+In `0.34.1`, the [execution pipeline strategies](features/execution-pipeline.md#preset-strategies) define the ordered steps across direct code, preflight, preview, streaming, and surface adapters. In `0.35.0-rc.0`, all invocation paths through the governed executor enforce the fixed PEP sequence. Hosts establish multi-surface coverage by routing each relevant entry point through that executor. [0.35 Core Contracts §2.3](spec/0.35-core-contracts.md#23-normative-pep-execution-sequence)
 
 ### Operational evidence
 
@@ -88,6 +88,7 @@ W3C `trace_id` propagation, structured `ModuleError` codes with recovery metadat
 | **Network AI gateways / sidecars** | Out-of-process proxy layer placed in front of already-deployed network services | `apcore` embeds in-process with zero network overhead and governs internal domain capabilities before they are exposed over any transport. |
 | **Agent-side guardrails** | Safety checks mounted inside an LLM agent loop | `apcore` enforces rules on the **application capability side**, independent of which LLM, agent framework, or human CLI invokes the capability. |
 | **Type-safe Web RPC frameworks** | Single-language (typically TypeScript) HTTP RPC | `apcore` provides cross-language conformance (Python, TypeScript, Rust) and capability-governance primitives (`Approval`, `Preview`, `x-sensitive`, `ai_guidance`, `CallBudget`). |
+| **Computer-use and GUI agents** | Operate existing interfaces through keyboard, mouse, and visual feedback. Agent and OS controls govern that interaction. | `apcore` evaluates validated business operations inside the application. A GUI action receives the same authorization, approval, audit, and transaction behavior as an API call when both reach the same governed capability. Hosts must route writes through that boundary to claim coverage. |
 
 ### Official Ecosystem Surfaces (`0.35.0` / `0.3.0` Target Architecture)
 

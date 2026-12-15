@@ -11,7 +11,7 @@ import {
   type BoundModule,
   type StandardSchemaV1,
 } from '../src/index.js';
-import { InMemoryGovernedApprovalHandler } from '../src/approval.js';
+import { InMemoryApprovalHandler } from '../src/approval.js';
 import { Type } from '@sinclair/typebox';
 import { inspect } from 'node:util';
 
@@ -307,7 +307,7 @@ describe('APCore.define', () => {
       Reflect.set(args, 'units', 100);
       return { verdict: units === 6 ? 'require_approval' : 'deny' } as const;
     });
-    class RecordingApproval extends InMemoryGovernedApprovalHandler {
+    class RecordingApproval extends InMemoryApprovalHandler {
       override async requestApproval(request: ApprovalRequest) {
         approved.push(request.arguments['units']);
         Reflect.set(request.arguments, 'units', 200);
@@ -319,7 +319,7 @@ describe('APCore.define', () => {
       authorizer: new CallbackAuthorizer((request) =>
         request.phase === 'post_validation' ? evaluate(request) : { verdict: 'allow_conditional' }),
       auditSink: new InMemoryAuditSink(),
-      governedApprovalHandler: new RecordingApproval('approved'),
+      approvalHandler: new RecordingApproval('approved'),
       normalizers: [(_name, args) => ({ units: String(Number(args['units']) * 2) })],
     });
     const client = new FullAPCore({ registry, executor });
@@ -338,7 +338,7 @@ describe('APCore.define', () => {
   it('checks Standard Schema after normalization and before declared approval and dispatch', async () => {
     const registry = new Registry();
     const observations: unknown[] = [];
-    class RecordingApproval extends InMemoryGovernedApprovalHandler {
+    class RecordingApproval extends InMemoryApprovalHandler {
       override async requestApproval(request: ApprovalRequest) {
         observations.push(['approval', request.arguments['units']]);
         return super.requestApproval(request);
@@ -348,7 +348,7 @@ describe('APCore.define', () => {
       registry,
       authorizer: new AllowAllAuthorizer(),
       auditSink: new InMemoryAuditSink(),
-      governedApprovalHandler: new RecordingApproval('approved'),
+      approvalHandler: new RecordingApproval('approved'),
       normalizers: [(_name, args) => {
         observations.push(['normalize', args['units']]);
         return { units: '4' };

@@ -4,13 +4,12 @@
 
 import { describe, expect, it } from 'vitest';
 import {
-  AlwaysDenyHandler,
-  AutoApproveHandler,
-  CallbackApprovalHandler,
+  InMemoryApprovalHandler,
   createApprovalRequest,
   createApprovalResult,
 } from '../src/approval.js';
-import type { ApprovalHandler, ApprovalRequest, ApprovalResult } from '../src/approval.js';
+import type { ApprovalBinding, ApprovalHandler, ApprovalRequest, ApprovalResult } from '../src/approval.js';
+import { canonicalizeAuthorityScope, createApprovalScope } from '../src/approval-scope.js';
 import { Context } from '../src/context.js';
 import {
   ApprovalDeniedError,
@@ -222,9 +221,26 @@ describe('ApprovalErrors', () => {
 // Built-in handlers
 // ---------------------------------------------------------------------------
 
-describe('AlwaysDenyHandler', () => {
-  it('rejects on requestApproval', async () => {
-    const handler = new AlwaysDenyHandler();
+describe('InMemoryApprovalHandler', () => {
+  const sampleBinding: ApprovalBinding = {
+    registryNamespace: 'default',
+    resolvedModuleId: 'test.mod',
+    moduleVersion: '1.0.0',
+    versionSlot: 'default',
+    registrationGeneration: 1,
+    callerId: null,
+    identityProjection: null,
+    canonicalArgsDigest: 'abc123',
+    scope: createApprovalScope({
+      entryId: 'default',
+      partitionId: 'default',
+      authorityScope: canonicalizeAuthorityScope({}),
+      approvalRequirementDigest: 'test-policy',
+    }),
+  };
+
+  it('rejects by default on requestApproval', async () => {
+    const handler = new InMemoryApprovalHandler();
     const ctx = Context.create();
     const request = createApprovalRequest({
       moduleId: 'test.mod',
@@ -234,25 +250,11 @@ describe('AlwaysDenyHandler', () => {
     });
     const result = await handler.requestApproval(request);
     expect(result.status).toBe('rejected');
-    expect(result.reason).toBe('Always denied');
+    expect(result.reason).toContain('rejected');
   });
 
-  it('rejects on checkApproval', async () => {
-    const handler = new AlwaysDenyHandler();
-    const result = await handler.checkApproval('some-id');
-    expect(result.status).toBe('rejected');
-  });
-
-  it('satisfies ApprovalHandler interface', () => {
-    const handler: ApprovalHandler = new AlwaysDenyHandler();
-    expect(typeof handler.requestApproval).toBe('function');
-    expect(typeof handler.checkApproval).toBe('function');
-  });
-});
-
-describe('AutoApproveHandler', () => {
-  it('approves on requestApproval', async () => {
-    const handler = new AutoApproveHandler();
+  it('approves when configured with approved default decision', async () => {
+    const handler = new InMemoryApprovalHandler('approved');
     const ctx = Context.create();
     const request = createApprovalRequest({
       moduleId: 'test.mod',
@@ -262,53 +264,42 @@ describe('AutoApproveHandler', () => {
     });
     const result = await handler.requestApproval(request);
     expect(result.status).toBe('approved');
-    expect(result.approvedBy).toBe('auto');
+    expect(result.approvedBy).toBe('in-memory');
   });
 
-  it('approves on checkApproval', async () => {
-    const handler = new AutoApproveHandler();
-    const result = await handler.checkApproval('some-id');
-    expect(result.status).toBe('approved');
+  it('issues, verifies, and consumes single-use grants', async () => {
+    const handler = new InMemoryApprovalHandler('rejected');
+    handler.issueGrant('cred-1', sampleBinding, { status: 'approved', expiresAtMs: 5000 });
+
+    const verified = await handler.verifyApproval('cred-1', sampleBinding, 1000);
+    expect(verified.valid).toBe(true);
+    expect(verified.status).toBe('approved');
+
+    const consumed = await handler.consumeApproval('cred-1', sampleBinding, 1000);
+    expect(consumed.consumed).toBe(true);
+    expect(consumed.status).toBe('consumed');
+
+    const replay = await handler.consumeApproval('cred-1', sampleBinding, 1000);
+    expect(replay.consumed).toBe(false);
+    expect(replay.status).toBe('already_consumed');
   });
 
-  it('satisfies ApprovalHandler interface', () => {
-    const handler: ApprovalHandler = new AutoApproveHandler();
+  it('rejects unknown, expired, or mismatched grants', async () => {
+    const handler = new InMemoryApprovalHandler('rejected');
+    expect((await handler.verifyApproval('missing', sampleBinding, 1000)).valid).toBe(false);
+
+    handler.issueGrant('cred-exp', sampleBinding, { status: 'approved', expiresAtMs: 1000 });
+    expect((await handler.verifyApproval('cred-exp', sampleBinding, 1000)).status).toBe('expired');
+
+    handler.issueGrant('cred-ok', sampleBinding, { status: 'approved' });
+    const otherBinding = { ...sampleBinding, resolvedModuleId: 'other.mod' };
+    expect((await handler.verifyApproval('cred-ok', otherBinding, 1000)).valid).toBe(false);
+  });
+
+  it('satisfies unified 3-method ApprovalHandler interface', () => {
+    const handler: ApprovalHandler = new InMemoryApprovalHandler();
     expect(typeof handler.requestApproval).toBe('function');
-    expect(typeof handler.checkApproval).toBe('function');
-  });
-});
-
-describe('CallbackApprovalHandler', () => {
-  it('delegates to callback', async () => {
-    const handler = new CallbackApprovalHandler(async (request: ApprovalRequest): Promise<ApprovalResult> => {
-      return createApprovalResult({
-        status: 'approved',
-        approvedBy: 'callback',
-        metadata: { module: request.moduleId },
-      });
-    });
-    const ctx = Context.create();
-    const request = createApprovalRequest({
-      moduleId: 'test.mod',
-      arguments: { x: 1 },
-      context: ctx,
-      annotations: { readonly: false, destructive: false, idempotent: false, requiresApproval: true, openWorld: true, streaming: false, cacheable: false, cacheTtl: 0, cacheKeyFields: null, paginated: false, paginationStyle: 'cursor' as const, extra: {} },
-    });
-    const result = await handler.requestApproval(request);
-    expect(result.status).toBe('approved');
-    expect(result.approvedBy).toBe('callback');
-    expect(result.metadata).toEqual({ module: 'test.mod' });
-  });
-
-  it('rejects on checkApproval by default', async () => {
-    const handler = new CallbackApprovalHandler(async () => createApprovalResult({ status: 'approved' }));
-    const result = await handler.checkApproval('some-id');
-    expect(result.status).toBe('rejected');
-  });
-
-  it('satisfies ApprovalHandler interface', () => {
-    const handler: ApprovalHandler = new CallbackApprovalHandler(async () => createApprovalResult({ status: 'approved' }));
-    expect(typeof handler.requestApproval).toBe('function');
-    expect(typeof handler.checkApproval).toBe('function');
+    expect(typeof handler.verifyApproval).toBe('function');
+    expect(typeof handler.consumeApproval).toBe('function');
   });
 });

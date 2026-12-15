@@ -1,7 +1,6 @@
 //! Local-reference traversal for schema-driven redaction.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fmt::Write;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -104,41 +103,14 @@ pub(super) fn redact(value: &mut Value, schema: &Value) {
     let preserve_object_root = value.is_object();
     SchemaTraversal {
         local: LocalSchemas::new(schema),
-        paths: None,
+        patterns: HashMap::new(),
     }
     .visit(value, schema, preserve_object_root);
 }
 
-pub(super) fn sensitive_fields(value: &Value, schema: &Value) -> Vec<String> {
-    // The traversal only reads values in collecting mode.
-    let mut snapshot = value.clone();
-    let mut traversal = SchemaTraversal {
-        local: LocalSchemas::new(schema),
-        paths: Some(SensitivePaths::default()),
-    };
-    traversal.visit(&mut snapshot, schema, false);
-    traversal
-        .paths
-        .into_iter()
-        .flat_map(|paths| paths.fields)
-        .collect()
-}
-
-#[derive(Default)]
-struct SensitivePaths {
-    current: String,
-    fields: BTreeSet<String>,
-}
-
-#[derive(Clone, Copy)]
-enum Segment<'a> {
-    Key(&'a str),
-    Index(usize),
-}
-
 struct SchemaTraversal<'a> {
     local: LocalSchemas<'a>,
-    paths: Option<SensitivePaths>,
+    patterns: HashMap<String, Option<jsonschema::Validator>>,
 }
 
 impl<'a> SchemaTraversal<'a> {
@@ -151,9 +123,7 @@ impl<'a> SchemaTraversal<'a> {
                 continue;
             }
             if !preserve_object_root && schema.get("x-sensitive") == Some(&Value::Bool(true)) {
-                if let Some(paths) = &mut self.paths {
-                    paths.fields.insert(paths.current.clone());
-                } else if !value.is_null() {
+                if !value.is_null() {
                     *value = Value::String(super::REDACTED_VALUE.to_string());
                 }
                 return;
@@ -175,7 +145,7 @@ impl<'a> SchemaTraversal<'a> {
                         for (name, field_schema) in properties {
                             if let Some(field) = object.get_mut(name) {
                                 matched_keys.insert(name.clone());
-                                self.visit_child(field, field_schema, Segment::Key(name));
+                                self.visit_child(field, field_schema);
                             }
                         }
                     }
@@ -185,21 +155,31 @@ impl<'a> SchemaTraversal<'a> {
                         for (pat, field_schema) in pattern_props {
                             // Always use jsonschema's exact ECMA-262 engine so patternProperties
                             // matching is 100% identical to SchemaValidator (including \s, lookaheads, etc.).
-                            if let Ok(pat_validator) = jsonschema::options()
-                                .build(&serde_json::json!({ "type": "string", "pattern": pat }))
-                            {
-                                let matching_names: Vec<String> = object
+                            // Compile each pattern once per redaction traversal, not once per object node.
+                            if !self.patterns.contains_key(pat) {
+                                let compiled = jsonschema::options()
+                                    .build(&serde_json::json!({ "type": "string", "pattern": pat }))
+                                    .ok();
+                                self.patterns.insert(pat.clone(), compiled);
+                            }
+                            let matching_names: Vec<String> = {
+                                let Some(pat_validator) =
+                                    self.patterns.get(pat).and_then(Option::as_ref)
+                                else {
+                                    continue;
+                                };
+                                object
                                     .keys()
                                     .filter(|k| {
                                         pat_validator.is_valid(&Value::String((*k).clone()))
                                     })
                                     .cloned()
-                                    .collect();
-                                for name in matching_names {
-                                    matched_keys.insert(name.clone());
-                                    if let Some(field) = object.get_mut(&name) {
-                                        self.visit_child(field, field_schema, Segment::Key(&name));
-                                    }
+                                    .collect()
+                            };
+                            for name in matching_names {
+                                matched_keys.insert(name.clone());
+                                if let Some(field) = object.get_mut(&name) {
+                                    self.visit_child(field, field_schema);
                                 }
                             }
                         }
@@ -214,7 +194,7 @@ impl<'a> SchemaTraversal<'a> {
                             .collect();
                         for name in extra_names {
                             if let Some(field) = object.get_mut(&name) {
-                                self.visit_child(field, additional_schema, Segment::Key(&name));
+                                self.visit_child(field, additional_schema);
                             }
                         }
                     }
@@ -225,30 +205,8 @@ impl<'a> SchemaTraversal<'a> {
         }
     }
 
-    fn visit_child(&mut self, value: &mut Value, schema: &'a Value, segment: Segment<'_>) {
-        let previous_length = self.paths.as_mut().map(|paths| {
-            let length = paths.current.len();
-            paths.current.push('/');
-            match segment {
-                Segment::Key(name) => {
-                    for character in name.chars() {
-                        match character {
-                            '~' => paths.current.push_str("~0"),
-                            '/' => paths.current.push_str("~1"),
-                            character => paths.current.push(character),
-                        }
-                    }
-                }
-                Segment::Index(index) => {
-                    let _ = write!(paths.current, "{index}");
-                }
-            }
-            length
-        });
+    fn visit_child(&mut self, value: &mut Value, schema: &'a Value) {
         self.visit(value, schema, false);
-        if let (Some(paths), Some(length)) = (&mut self.paths, previous_length) {
-            paths.current.truncate(length);
-        }
     }
 
     fn visit_items(&mut self, items: &mut [Value], schema: &'a Value) {
@@ -258,29 +216,25 @@ impl<'a> SchemaTraversal<'a> {
             .then(|| schema.get("prefixItems").and_then(Value::as_array))
             .flatten();
         if let Some(prefix) = prefix {
-            for (index, (item, item_schema)) in items.iter_mut().zip(prefix).enumerate() {
-                self.visit_child(item, item_schema, Segment::Index(index));
+            for (item, item_schema) in items.iter_mut().zip(prefix) {
+                self.visit_child(item, item_schema);
             }
         }
         match schema.get("items") {
             Some(Value::Array(tuple)) if !modern_items => {
-                for (index, (item, item_schema)) in items.iter_mut().zip(tuple).enumerate() {
-                    self.visit_child(item, item_schema, Segment::Index(index));
+                for (item, item_schema) in items.iter_mut().zip(tuple) {
+                    self.visit_child(item, item_schema);
                 }
                 if let Some(additional) = schema.get("additionalItems") {
-                    for (index, item) in items.iter_mut().enumerate().skip(tuple.len()) {
-                        self.visit_child(item, additional, Segment::Index(index));
+                    for item in items.iter_mut().skip(tuple.len()) {
+                        self.visit_child(item, additional);
                     }
                 }
             }
             Some(Value::Array(_)) | None => {}
             Some(item_schema) => {
-                for (index, item) in items
-                    .iter_mut()
-                    .enumerate()
-                    .skip(prefix.map_or(0, Vec::len))
-                {
-                    self.visit_child(item, item_schema, Segment::Index(index));
+                for item in items.iter_mut().skip(prefix.map_or(0, Vec::len)) {
+                    self.visit_child(item, item_schema);
                 }
             }
         }

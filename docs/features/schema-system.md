@@ -5,7 +5,7 @@ description: "Schema loading, validation, reference resolution, schema extension
 # Schema System
 
 !!! info "0.35 Architecture Transition"
-    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, pure in-memory Draft 2020-12 validation, hardening, in-memory JSON Pointer `$ref` resolution, protocol-neutral `to_strict_schema()`, `SchemaExporter`, and `x-sensitive` redaction remain in **Core**; file-based `SchemaLoader`, file `$ref` loading, and the shared zero-heavy-dependency `openai_strict` validator (consumed by both `BindingLoader` and `apcore-kit/mcp` converters) migrate to **`apcore-kit/toolkit`**. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+    Core validates, resolves, and exports in-memory JSON Schemas. Kit owns filesystem schema loading and provider-specific strict conversion. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
 
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §4 Schema Specification.
@@ -13,7 +13,7 @@ description: "Schema loading, validation, reference resolution, schema extension
 
 ## Overview
 
-The Schema System loads, validates, resolves (`$ref`) and exports the input/output schemas of apcore modules. It bridges human-authored YAML schema files and the runtime schema objects the executor validates against, and it exports schemas to LLM tool-calling formats.
+Core validates, resolves local references in, and exports the JSON Schemas declared by modules. Kit loads schema documents from files and converts schemas for specific providers.
 
 ## Requirements
 
@@ -30,30 +30,7 @@ The Schema System loads, validates, resolves (`$ref`) and exports the input/outp
 
 ### SchemaLoader
 
-`SchemaLoader` is the main entry point. It is constructed from a `Config` (reading `schema.root`, `schema.strategy` and `schema.max_ref_depth`), loads `<schema.root>/<module/id/path>.schema.yaml` for a module ID, resolves its `$ref`s and builds the runtime schema objects. The strategy decides how YAML and code-defined (native) schemas interact:
-
-- **`yaml_first`** (default) — use the YAML file; fall back to the native schema if there is no YAML file.
-- **`native_first`** — use the native schema; fall back to YAML if none is registered.
-- **`yaml_only`** — use only YAML; raise `SCHEMA_NOT_FOUND` if the file is missing.
-
-=== "Python"
-    ```python
-    from apcore.schema import SchemaStrategy
-
-    strategy = SchemaStrategy.YAML_FIRST
-    # SchemaStrategy.NATIVE_FIRST, SchemaStrategy.YAML_ONLY
-    print(strategy.value)  # "yaml_first"
-    ```
-=== "TypeScript"
-    ```typescript
-    import { SchemaStrategy } from "apcore-js";
-
-    const strategy: SchemaStrategy = SchemaStrategy.YAML_FIRST;
-    // SchemaStrategy.NATIVE_FIRST, SchemaStrategy.YAML_ONLY
-    console.log(strategy); // "yaml_first"
-    ```
-Rust has no in-memory `SchemaStrategy` value in `0.35.0`; the strategy is a host configuration
-choice applied by the file-loading layer in [Kit Toolkit](https://apcore-kit.apstack.org/spec/toolkit-discovery/). In Python and TypeScript it is set with the `schema.strategy` config key rather than in code.
+Kit provides file-based `SchemaLoader`, including the `yaml_first`, `native_first`, and `yaml_only` strategies. Supply the loaded schema to Core through a module's input and output schema declarations. See the [Kit binding and schema-loading contracts](https://github.com/apstack/apcore-kit/blob/main/docs/spec/toolkit-bindings.md).
 
 ### RefResolver
 

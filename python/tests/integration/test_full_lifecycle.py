@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import BaseModel
 
-from apcore.approval import InMemoryGovernedApprovalHandler
+from apcore.approval import InMemoryApprovalHandler
 from apcore.audit import InMemoryAuditSink
 from apcore.authorizer import (
     AccessDecision,
@@ -29,8 +29,8 @@ from apcore.errors import (
     ModuleError,
     SchemaValidationError,
 )
+from apcore import Observer
 from apcore.executor import Executor
-from apcore.middleware import Middleware
 from apcore.module import ModuleAnnotations
 from apcore.registry import Registry
 
@@ -70,47 +70,22 @@ class StrictOutput(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class TrackingMiddleware(Middleware):
-    """Middleware that records before/after/on_error calls for assertions."""
+class TrackingObserver(Observer):
+    """Step 11 OutcomeObserver that records ok/error outcomes for assertions."""
 
     def __init__(self) -> None:
         self.before_calls: list[str] = []
         self.after_calls: list[str] = []
         self.after_trace_ids: list[str] = []
-        self.error_calls: list[tuple[str, Exception]] = []
+        self.error_calls: list[tuple[str, str | None]] = []
 
-    def before(
-        self,
-        module_id: str,
-        inputs: dict[str, Any],
-        context: Any,
-    ) -> dict[str, Any] | None:
-        del inputs, context  # unused
-        self.before_calls.append(module_id)
-        return None
-
-    def after(
-        self,
-        module_id: str,
-        inputs: dict[str, Any],
-        output: dict[str, Any],
-        context: Any,
-    ) -> dict[str, Any] | None:
-        del inputs, output
-        self.after_calls.append(module_id)
-        self.after_trace_ids.append(context.trace_id)
-        return None
-
-    def on_error(
-        self,
-        module_id: str,
-        inputs: dict[str, Any],
-        error: Exception,
-        context: Any,
-    ) -> dict[str, Any] | None:
-        del inputs, context  # unused
-        self.error_calls.append((module_id, error))
-        return None
+    def observe(self, redacted_outcome: dict[str, Any]) -> None:
+        module_id = redacted_outcome["module_id"]
+        if redacted_outcome.get("module_outcome") == "ok":
+            self.after_calls.append(module_id)
+            self.after_trace_ids.append(redacted_outcome["trace_id"])
+        else:
+            self.error_calls.append((module_id, redacted_outcome.get("error_code")))
 
 
 # ---------------------------------------------------------------------------
@@ -226,18 +201,17 @@ class StrictModule:
 def _governed_executor(
     registry: Registry,
     *,
-    middleware: TrackingMiddleware | None = None,
+    middleware: TrackingObserver | None = None,
     authorizer: Authorizer | None = None,
-    approval_handler: InMemoryGovernedApprovalHandler | None = None,
+    approval_handler: InMemoryApprovalHandler | None = None,
     audit_sink: InMemoryAuditSink | None = None,
 ) -> Executor:
     return Executor(
         registry=registry,
-        governed=True,
-        middlewares=[middleware] if middleware is not None else [],
+        outcome_observers=[middleware] if middleware is not None else [],
         authorizer=authorizer if authorizer is not None else AllowAllAuthorizer(),
         audit_sink=audit_sink if audit_sink is not None else InMemoryAuditSink(),
-        governed_approval_handler=approval_handler,
+        approval_handler=approval_handler,
     )
 
 
@@ -254,12 +228,12 @@ class TestFullLifecycle:
         registry = Registry()
         registry.register("mod.greet", ApprovalGreetModule())
 
-        middleware = TrackingMiddleware()
+        middleware = TrackingObserver()
         audit_sink = InMemoryAuditSink()
         executor = _governed_executor(
             registry,
             middleware=middleware,
-            approval_handler=InMemoryGovernedApprovalHandler(default_decision="approved"),
+            approval_handler=InMemoryApprovalHandler(default_decision="approved"),
             audit_sink=audit_sink,
         )
 
@@ -278,8 +252,8 @@ class TestFullLifecycle:
         registry = Registry()
         registry.register("mod.greet", ApprovalGreetModule())
 
-        middleware = TrackingMiddleware()
-        handler = InMemoryGovernedApprovalHandler(default_decision="approved")
+        middleware = TrackingObserver()
+        handler = InMemoryApprovalHandler(default_decision="approved")
         request_approval = AsyncMock(wraps=handler.request_approval)
         monkeypatch.setattr(handler, "request_approval", request_approval)
         executor = _governed_executor(
@@ -302,11 +276,11 @@ class TestFullLifecycle:
         registry = Registry()
         registry.register("mod.greet", ApprovalGreetModule())
 
-        middleware = TrackingMiddleware()
+        middleware = TrackingObserver()
         executor = _governed_executor(
             registry,
             middleware=middleware,
-            approval_handler=InMemoryGovernedApprovalHandler(default_decision="rejected"),
+            approval_handler=InMemoryApprovalHandler(default_decision="rejected"),
         )
 
         with pytest.raises(ApprovalDeniedError):
@@ -322,7 +296,7 @@ class TestFullLifecycle:
         registry.register("mod.a", CallerModule())
         registry.register("mod.b", SimpleGreetModule())
 
-        middleware = TrackingMiddleware()
+        middleware = TrackingObserver()
         executor = _governed_executor(registry, middleware=middleware)
         context = Context.create()
 
@@ -351,7 +325,7 @@ class TestFullLifecycle:
         registry.register("mod.a.caller", ErrorCallerModule())
         registry.register("mod.b.error", ErrorModule())
 
-        middleware = TrackingMiddleware()
+        middleware = TrackingObserver()
         executor = _governed_executor(registry, middleware=middleware)
 
         with pytest.raises(ModuleError) as exc_info:
@@ -367,7 +341,7 @@ class TestFullLifecycle:
         registry = Registry()
         registry.register("mod.strict", StrictModule())
 
-        middleware = TrackingMiddleware()
+        middleware = TrackingObserver()
         executor = _governed_executor(registry, middleware=middleware)
 
         with pytest.raises(SchemaValidationError):

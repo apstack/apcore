@@ -213,7 +213,7 @@ A module is supplied to the framework either as a class implementing the module 
 - The return value MUST validate against `output_schema`.
 - The return value MUST NOT contain non-serializable objects (functions, open connections, etc.).
 
-The executor validates and passes the JSON object representation to after-middleware and callers. Python converts Pydantic models using their JSON field aliases. TypeScript uses the own enumerable data fields of class instances and serializes nested dates as strings. Rust modules provide JSON objects through `serde_json::Value`.
+The executor validates the JSON object representation and returns it to callers. Python converts Pydantic models using their JSON field aliases. TypeScript uses the own enumerable data fields of class instances and serializes nested dates as strings. Rust modules provide JSON objects through `serde_json::Value`.
 
 ### Errors
 
@@ -442,7 +442,8 @@ The examples below use a stand-in `Mailer` so they run as written; replace it wi
 === "Python"
 
     ```python
-    from apcore import Context, Registry, module
+    from apcore import Context, Registry
+    from apcore.decorator import module
 
     registry = Registry()
 
@@ -556,7 +557,7 @@ native diagnostics with the SDK-specific APIs below.
 
     <!-- executable-example: typed-module -->
     ```python
-    from apcore import APCore, APCoreOptions, AllowAllAuthorizer, NoopAuditSink
+    from apcore import APCore, APCoreOptions, AllowAllAuthorizer, InMemoryAuditSink
     from pydantic import BaseModel
 
 
@@ -564,7 +565,7 @@ native diagnostics with the SDK-specific APIs below.
         note_id: str
 
 
-    client = APCore(options=APCoreOptions(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()))
+    client = APCore(options=APCoreOptions(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink()))
 
 
     @client.module("notes.lookup", description="Look up a note")
@@ -598,10 +599,10 @@ native diagnostics with the SDK-specific APIs below.
     <!-- executable-example: typed-module -->
     ```typescript
     import assert from 'node:assert/strict';
-    import { APCore, AllowAllAuthorizer, NoopAuditSink } from 'apcore-js';
+    import { APCore, AllowAllAuthorizer, InMemoryAuditSink } from 'apcore-js';
     import { z } from 'zod/v4';
 
-    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const lookup = await client.define({
       id: 'notes.lookup',
       description: 'Look up a note',
@@ -631,7 +632,7 @@ native diagnostics with the SDK-specific APIs below.
     <!-- executable-example: typed-module -->
     ```rust
     use apcore::{
-        APCore, AllowAllAuthorizer, GovernedClientOptions, GovernedConfig, ModuleError, ModulePack, NoopAuditSink,
+        APCore, AllowAllAuthorizer, GovernedClientOptions, GovernedConfig, InMemoryAuditSink, ModuleError, ModulePack,
     };
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
@@ -654,7 +655,7 @@ native diagnostics with the SDK-specific APIs below.
     async fn main() -> Result<(), ModuleError> {
         let mut governed_config = GovernedConfig::default();
         governed_config.authorizer = Some(Arc::new(AllowAllAuthorizer));
-        governed_config.audit_sink = Some(Arc::new(NoopAuditSink));
+        governed_config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
         let client = APCore::in_memory_governed(GovernedClientOptions {
             governed_config,
             ..Default::default()

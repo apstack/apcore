@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from apcore import AllowAllAuthorizer, NoopAuditSink
+from apcore import AllowAllAuthorizer, InMemoryAuditSink
 from apcore.registry.registry import Registry
 from apcore.registry.version import (
     VersionedStore,
@@ -384,7 +384,7 @@ class TestExecutorVersionHint:
         reg.register("mod.exec", mod_v1, version="1.0.0")
         reg.register("mod.exec", mod_v2, version="2.0.0")
 
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=reg)
         result = executor.call("mod.exec", version_hint="1.0.0")
         assert result["version"] == "1.0.0"
 
@@ -401,7 +401,7 @@ class TestExecutorVersionHint:
         reg.register("mod.exec", mod_v1, version="1.0.0")
         reg.register("mod.exec", mod_v2, version="2.0.0")
 
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=reg)
         result = executor.call("mod.exec")
         assert result["version"] == "2.0.0"
 

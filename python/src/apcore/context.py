@@ -369,6 +369,7 @@ class _AuditDiagnosticCapture:
     claimed: bool = False
     payload: AuditRecoveryPayload | None = None
     settled_execution_state: ExecutionState | None = None
+    settled_facts: dict[str, Any] | None = None
 
 
 @dataclass
@@ -407,6 +408,15 @@ class Context(Generic[T]):
     _pending_audit_capture: _AuditDiagnosticCapture | None = field(default=None, init=False, repr=False, compare=False)
     _active_audit_capture: _AuditDiagnosticCapture | None = field(default=None, init=False, repr=False, compare=False)
     _audit_diagnostic: AuditRecoveryPayload | None = field(default=None, init=False, repr=False, compare=False)
+    _injected_resources: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
+    _governed_permits: list[Any] = field(default_factory=list, init=False, repr=False, compare=False)
+
+    def inject(self, key: Any) -> Any:
+        """Retrieve a Step 9 runtime-injected resource or scoped UnitOfWork view by InjectKey."""
+        name = key.name if hasattr(key, "name") else str(key)
+        if name not in self._injected_resources:
+            raise KeyError(f"InjectKey {name!r} is not bound in the current attempt")
+        return self._injected_resources[name]
 
     @property
     def execution_duration_ms(self) -> int | None:

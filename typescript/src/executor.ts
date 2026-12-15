@@ -4,42 +4,24 @@
  * The public executor routes every invocation through Governed Assembly.
  */
 
-import {
-  createRedactionReferenceContext,
-  resolveRedactionReference,
-  type RedactionReferenceContext,
-} from './utils/redaction-references.js';
-import type { GovernedApprovalHandler } from './approval.js';
+import type { ApprovalHandler } from './approval.js';
 import type { AuditFailurePolicy, AuditSink } from './audit.js';
 import { AllowAllAuthorizer, type Authorizer, safeCheckVisibility } from './authorizer.js';
-import type { Clock } from './clock.js';
+import { CancelToken } from './cancel.js';
 import {
-  type GovernedConfig,
-  type InputNormalizer,
-  runGovernedCall,
-  runGovernedPreflight,
-  runGovernedStream,
-} from './governed.js';
-import { ExecutionPolicy } from './policy.js';
-import {
-  CapabilityCursorStore,
-  matchesCapability,
-  normalizeCapabilitySearch,
   type CallableDefinition,
   type CapabilityAccessHint,
+  CapabilityCursorStore,
   type CapabilityPage,
   type CapabilitySearchOptions,
   type CapabilitySearchProvider,
   type ModuleSummary,
+  matchesCapability,
+  normalizeCapabilitySearch,
 } from './capability-discovery.js';
-import { CancelToken } from './cancel.js';
-import { DEFAULT_STREAM_MERGE_DEPTH, ExecutorSettings } from './executor-settings.js';
-import { createObservationEvent, type Observer, ObserverRegistry } from './observer.js';
+import type { Clock } from './clock.js';
 import { Context } from './context.js';
 import type { BoundDeclaration } from './declaration-invocation.js';
-import { governanceUnion } from './schema/annotations.js';
-import { sourceSchemaFor } from './schema/loader-pure.js';
-import { RedactionConfig, type RedactionRules } from './utils/redaction-rules.js';
 import {
   ContextBindingError,
   ErrorCodes,
@@ -47,28 +29,39 @@ import {
   ModuleError,
   ModuleNotFoundError,
 } from './errors.js';
+import { ExecutorSettings } from './executor-settings.js';
 import {
-  AfterMiddleware,
-  type Middleware,
-} from './middleware/index.js';
-import { MiddlewareManager } from './middleware/manager.js';
-import type {
-  ModuleAnnotations,
-  PreflightCheckResult,
-  PreflightResult,
-} from './module.js';
+  type GovernedConfig,
+  type InputNormalizer,
+  runGovernedCall,
+  runGovernedPreflight,
+  runGovernedStream,
+  sanitizeErrorMessage,
+} from './governed.js';
+import type { ModuleAnnotations, PreflightCheckResult, PreflightResult } from './module.js';
 import { createPreflightResult } from './module.js';
-import type {
-  GovernanceState,
-  PipelineTrace,
-  StrategyInfo,
-} from './pipeline.js';
-import { ExecutionStrategy } from './pipeline.js';
+import { type Observer, ObserverRegistry, createObservationEvent } from './observer.js';
+import type { GovernanceState, PipelineTrace, StrategyInfo } from './pipeline.js';
+import { ExecutionPolicy } from './policy.js';
 import { snapshotRegistryData } from './registry/metadata-pure.js';
 import { MAX_MODULE_ID_LENGTH, MODULE_ID_PATTERN } from './registry/registry.js';
 import type { Registry } from './registry/registry.js';
 import type { ModuleDescriptor } from './registry/types.js';
-import { createStreamExecution, StreamCompletionTracker, type StreamExecution } from './stream-completion.js';
+import { governanceUnion } from './schema/annotations.js';
+import { sourceSchemaFor } from './schema/loader-pure.js';
+import {
+  StreamCompletionTracker,
+  type StreamExecution,
+  createStreamExecution,
+} from './stream-completion.js';
+import { isMergeRecord } from './utils/chunk-merge.js';
+import {
+  type RedactionReferenceContext,
+  createRedactionReferenceContext,
+  resolveRedactionReference,
+} from './utils/redaction-references.js';
+import { RedactionConfig, type RedactionRules } from './utils/redaction-rules.js';
+import { uuidV4 as uuidv4 } from './utils/uuid.js';
 
 export const REDACTED_VALUE: string = '***REDACTED***';
 
@@ -205,15 +198,23 @@ function redactBySchema(
 }
 
 function redactArrayBySchema(
-  value: unknown[], schema: Record<string, unknown>, context: RedactionReferenceContext,
+  value: unknown[],
+  schema: Record<string, unknown>,
+  context: RedactionReferenceContext,
 ): void {
   const dialect = context.dialects.get(schema) ?? context.rootSchema['$schema'];
-  const legacyTuple = typeof dialect === 'string' && (dialect.includes('/draft-07/') || dialect.includes('/2019-09/'));
+  const legacyTuple =
+    typeof dialect === 'string' &&
+    (dialect.includes('/draft-07/') || dialect.includes('/2019-09/'));
   const tuple = legacyTuple && Array.isArray(schema['items']) ? schema['items'] : undefined;
-  const prefix = !legacyTuple && Array.isArray(schema['prefixItems']) ? schema['prefixItems'] : undefined;
+  const prefix =
+    !legacyTuple && Array.isArray(schema['prefixItems']) ? schema['prefixItems'] : undefined;
   for (let index = 0; index < value.length; index++) {
-    const itemSchema = prefix ? prefix[index] ?? schema['items']
-      : tuple ? tuple[index] ?? schema['additionalItems'] : schema['items'];
+    const itemSchema = prefix
+      ? (prefix[index] ?? schema['items'])
+      : tuple
+        ? (tuple[index] ?? schema['additionalItems'])
+        : schema['items'];
     if (isPlainObject(itemSchema)) {
       value[index] = redactBySchema(value[index], itemSchema, context);
     }
@@ -288,54 +289,7 @@ function redactSecretPrefixInList(items: unknown[]): void {
   }
 }
 
-function isMergeRecord(value: unknown): value is Record<string, unknown> {
-  if (value === null || typeof value !== 'object') return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === null || proto === Object.prototype;
-}
-
-function copyChunkValue(value: unknown, active = new Map<object, unknown>()): unknown {
-  if (!Array.isArray(value) && !isMergeRecord(value)) return value;
-  if (active.has(value)) return active.get(value);
-  const copy: Record<string, unknown> | unknown[] = Array.isArray(value) ? new Array(value.length) : {};
-  active.set(value, copy);
-  for (const [key, item] of Object.entries(value)) {
-    Object.defineProperty(copy, key, {
-      value: copyChunkValue(item, active), writable: true, enumerable: true, configurable: true,
-    });
-  }
-  active.delete(value);
-  return copy;
-}
-
-export function deepMergeChunk(
-  base: Record<string, unknown>,
-  overlay: Record<string, unknown>,
-  depth = 0,
-  maxDepth: number = DEFAULT_STREAM_MERGE_DEPTH,
-): void {
-  for (const [key, value] of Object.entries(overlay)) {
-    if (
-      depth < maxDepth &&
-      Object.hasOwn(base, key) &&
-      isMergeRecord(base[key]) &&
-      isMergeRecord(value)
-    ) {
-      deepMergeChunk(
-        base[key] as Record<string, unknown>,
-        value,
-        depth + 1,
-        maxDepth,
-      );
-    } else {
-      // At the depth cap, replace rather than recurse. Define own data keys
-      // directly so JSON properties cannot invoke inherited setters.
-      Object.defineProperty(base, key, {
-        value: copyChunkValue(value), writable: true, enumerable: true, configurable: true,
-      });
-    }
-  }
-}
+export { deepMergeChunk } from './utils/chunk-merge.js';
 
 /**
  * Bind the Executor to a Context, tolerating both the current public method
@@ -346,63 +300,80 @@ export function deepMergeChunk(
  */
 function bindExecutorToCtx<C>(ctx: C, executor: unknown): C {
   const c = ctx as any;
-  return (typeof c.withExecutor === 'function'
-    ? c.withExecutor(executor)
-    : c._withExecutor(executor)) as C;
+  return (
+    typeof c.withExecutor === 'function' ? c.withExecutor(executor) : c._withExecutor(executor)
+  ) as C;
 }
 
 export class Executor {
   private _registry: Registry;
-  private _middlewareManager: MiddlewareManager;
   private readonly _settings: ExecutorSettings;
   private readonly _settingsProvider?: () => ExecutorSettings;
   private _capabilitySearchProvider: CapabilitySearchProvider | null = null;
   private readonly _capabilityCursors = new CapabilityCursorStore();
   private readonly _coreObservers = new ObserverRegistry();
-  private readonly _callbackIds = new WeakMap<object, number>();
-  private _nextCallbackId = 0;
-  private readonly _strategy: ExecutionStrategy;
   private readonly _governedConfig: GovernedConfig;
+  private readonly _activeAttempts = new Set<Promise<unknown>>();
 
   constructor(options: {
     registry: Registry;
-    middlewares?: readonly Middleware[] | null;
     settings?: Partial<ExecutorSettings> | null;
     settingsProvider?: () => ExecutorSettings;
     policy?: ExecutionPolicy | null;
     capabilitySearchProvider?: CapabilitySearchProvider | null;
-    governed?: true;
     maxCallDepth?: number;
     maxModuleRepeat?: number;
     authorizer?: Authorizer | null;
     auditSink?: AuditSink | null;
     auditFailurePolicy?: AuditFailurePolicy;
-    governedApprovalHandler?: GovernedApprovalHandler | null;
+    approvalHandler?: ApprovalHandler | null;
     clock?: Clock | null;
     normalizers?: readonly InputNormalizer[];
+    localZeroConfig?: boolean;
+    auditDisabled?: boolean;
+    admissionGuards?: readonly unknown[];
+    resourceFactories?: readonly unknown[];
+    unitOfWorkFactory?: unknown;
+    outcomeObservers?: readonly unknown[];
+    approvalAuditCoordinator?: unknown;
+    entryScope?: unknown;
   }) {
-    if ((options.governed !== undefined && options.governed !== true) ||
-        ['acl', 'approvalHandler', 'strategy', 'policyEvaluator'].some(key =>
-          Reflect.get(options, key) != null)) {
-      throw new InvalidInputError('Use Authorizer and GovernedApprovalHandler with Governed Assembly');
+    if (
+      ['acl', 'strategy', 'policyEvaluator', 'middlewares', 'governed'].some(
+        (key) =>
+          Reflect.get(options, key) != null &&
+          !(key === 'governed' && Reflect.get(options, key) === true),
+      )
+    ) {
+      throw new InvalidInputError(
+        'Use Authorizer, ApprovalHandler, and typed extensions (normalizers, admissionGuards, resourceFactories, unitOfWorkFactory, outcomeObservers)',
+      );
     }
-    if (options.settingsProvider !== undefined &&
-        (options.settings != null || options.maxCallDepth !== undefined || options.maxModuleRepeat !== undefined)) {
+    if (
+      options.settingsProvider !== undefined &&
+      (options.settings != null ||
+        options.maxCallDepth !== undefined ||
+        options.maxModuleRepeat !== undefined)
+    ) {
       throw new InvalidInputError('A settings provider takes the place of static settings');
     }
     this._registry = options.registry;
-    this._middlewareManager = new MiddlewareManager();
-    for (const middleware of options.middlewares ?? []) this._middlewareManager.add(middleware);
     this._settingsProvider = options.settingsProvider;
     this._settings = new ExecutorSettings({
       ...options.settings,
       maxCallDepth: options.maxCallDepth ?? options.settings?.maxCallDepth,
       maxModuleRepeat: options.maxModuleRepeat ?? options.settings?.maxModuleRepeat,
     });
-    const approvalHandler = options.governedApprovalHandler ?? null;
-    if (approvalHandler !== null && (typeof approvalHandler.requestApproval !== 'function' ||
-        typeof approvalHandler.verifyApproval !== 'function' || typeof approvalHandler.consumeApproval !== 'function')) {
-      throw new InvalidInputError('The executor requires a governed approval handler');
+    const approvalHandler = options.approvalHandler ?? null;
+    if (
+      approvalHandler !== null &&
+      (typeof approvalHandler.requestApproval !== 'function' ||
+        typeof approvalHandler.verifyApproval !== 'function' ||
+        typeof approvalHandler.consumeApproval !== 'function')
+    ) {
+      throw new InvalidInputError(
+        'An ApprovalHandler implementing requestApproval, verifyApproval, and consumeApproval is required',
+      );
     }
     this._governedConfig = {
       authorizer: options.authorizer ?? null,
@@ -413,8 +384,15 @@ export class Executor {
       clock: options.clock ?? null,
       normalizers: options.normalizers ?? [],
       lastDiagnostic: null,
+      localZeroConfig: Boolean(options.localZeroConfig),
+      auditDisabled: Boolean(options.auditDisabled),
+      admissionGuards: options.admissionGuards ? [...options.admissionGuards] : [],
+      resourceFactories: options.resourceFactories ? [...options.resourceFactories] : [],
+      unitOfWorkFactory: options.unitOfWorkFactory ?? null,
+      outcomeObservers: options.outcomeObservers ? [...options.outcomeObservers] : [],
+      approvalAuditCoordinator: options.approvalAuditCoordinator ?? null,
+      entryScope: options.entryScope ?? null,
     };
-    this._strategy = new ExecutionStrategy('governed', []);
     this.setCapabilitySearchProvider(options.capabilitySearchProvider ?? null);
   }
 
@@ -424,12 +402,25 @@ export class Executor {
 
   /** Describe the fixed governed strategy. */
   describePipeline(): StrategyInfo {
-    return this._strategy.info();
-  }
-
-  /** Get the current execution strategy. */
-  get currentStrategy(): ExecutionStrategy {
-    return this._strategy;
+    const steps = [
+      'context_creation',
+      'module_lookup',
+      'pre_execute_authorization',
+      'input_normalization',
+      'input_validation',
+      'post_validation_authorization',
+      'approval_verification',
+      'dispatch_admission',
+      'execute',
+      'output_validation',
+      'audit_outcome',
+    ];
+    return {
+      name: 'governed',
+      stepCount: steps.length,
+      stepNames: steps,
+      description: 'Fixed governed execution pipeline',
+    };
   }
 
   private _moduleGovernanceAnnotations(moduleId: string): ModuleAnnotations | null {
@@ -443,20 +434,28 @@ export class Executor {
    * Summarize currently callable public registrations without executing a module.
    * A continuation uses its original ordering and rechecks visibility on each page.
    */
-  listCallable(context: Context | null = null, options: CapabilitySearchOptions = {}): CapabilityPage {
+  listCallable(
+    context: Context | null = null,
+    options: CapabilitySearchOptions = {},
+  ): CapabilityPage {
     const filters = normalizeCapabilitySearch(options);
     const parent = (context ?? Context.create()).withExecutor(this);
     const provider = this._capabilitySearchProvider;
-    const position = options.cursor == null
-      ? { candidates: this._capabilityCandidates(parent, provider, filters), offset: 0 }
-      : this._capabilityCursors.read(options.cursor, context, filters);
+    const position =
+      options.cursor == null
+        ? { candidates: this._capabilityCandidates(parent, provider, filters), offset: 0 }
+        : this._capabilityCursors.read(options.cursor, context, filters);
     const items: ModuleSummary[] = [];
     let nextCursor: string | null = null;
     for (let offset = position.offset; offset < position.candidates.length; offset++) {
       const summary = this._capabilitySummary(position.candidates[offset], parent);
       if (summary === null || !matchesCapability(summary, filters, provider === null)) continue;
       if (items.length === filters.limit) {
-        nextCursor = this._capabilityCursors.issue({ candidates: position.candidates, offset }, context, filters);
+        nextCursor = this._capabilityCursors.issue(
+          { candidates: position.candidates, offset },
+          context,
+          filters,
+        );
         break;
       }
       items.push(summary);
@@ -465,8 +464,11 @@ export class Executor {
   }
 
   /** Return complete schemas for visible IDs, in first-seen request order. */
-  getCallableDefinitions(moduleIds: readonly string[], context: Context | null = null): CallableDefinition[] {
-    if (!Array.isArray(moduleIds) || moduleIds.some(id => typeof id !== 'string')) {
+  getCallableDefinitions(
+    moduleIds: readonly string[],
+    context: Context | null = null,
+  ): CallableDefinition[] {
+    if (!Array.isArray(moduleIds) || moduleIds.some((id) => typeof id !== 'string')) {
       throw new InvalidInputError('Capability module IDs must be a list of strings');
     }
     const definitions: CallableDefinition[] = [];
@@ -479,7 +481,9 @@ export class Executor {
 
   /** Return complete schemas for one live, visible registration. */
   getCallableDefinition(
-    moduleId: string, context: Context | null = null, versionHint: string | null = null,
+    moduleId: string,
+    context: Context | null = null,
+    versionHint: string | null = null,
   ): CallableDefinition | null {
     const descriptor = this.getCallableDescriptor(moduleId, context, versionHint);
     if (descriptor === null) return null;
@@ -489,23 +493,47 @@ export class Executor {
 
   /** Obtain the authorized live descriptor for a host's protocol projection. */
   getCallableDescriptor(
-    moduleId: string, context: Context | null = null, versionHint: string | null = null,
+    moduleId: string,
+    context: Context | null = null,
+    versionHint: string | null = null,
   ): ModuleDescriptor | null {
     const parent = (context ?? Context.create()).withExecutor(this);
     const generation = this._registry.publicGeneration(moduleId);
     if (generation === null) return null;
     try {
-      const { module, descriptor, handle } = this._registry.resolveSlotSnapshot(moduleId, versionHint);
-      if (descriptor === null || descriptor.annotations?.discoverable === false ||
-          !this._registry.isEnabled(moduleId, handle.versionSlot)) return null;
+      const { module, descriptor, handle } = this._registry.resolveSlotSnapshot(
+        moduleId,
+        versionHint,
+      );
+      if (
+        descriptor === null ||
+        descriptor.annotations?.discoverable === false ||
+        !this._registry.isEnabled(moduleId, handle.versionSlot)
+      )
+        return null;
       const liveAnnotations = (module as Record<string, unknown>)['annotations'];
       const annotations = governanceUnion(liveAnnotations, descriptor.annotations);
       const visibleDescriptor = snapshotRegistryData({ ...descriptor, annotations });
-      const visibility = safeCheckVisibility(
-        this._governedConfig.authorizer, moduleId, visibleDescriptor, parent.child(moduleId),
-      );
-      if (!visibility.visible || visibility.accessHint === 'denied' ||
-          this._registry.publicGeneration(moduleId) !== generation) return null;
+      const visibility =
+        this._governedConfig.authorizer === null && this._governedConfig.localZeroConfig
+          ? {
+              visible: true,
+              accessHint: annotations?.requiresApproval
+                ? ('requires_approval' as const)
+                : ('allowed' as const),
+            }
+          : safeCheckVisibility(
+              this._governedConfig.authorizer,
+              moduleId,
+              visibleDescriptor,
+              parent.child(moduleId),
+            );
+      if (
+        !visibility.visible ||
+        visibility.accessHint === 'denied' ||
+        this._registry.publicGeneration(moduleId) !== generation
+      )
+        return null;
       const current = this._registry.currentGenerationHandle(moduleId, versionHint);
       return current.versionSlot === handle.versionSlot && current.generation === handle.generation
         ? visibleDescriptor
@@ -517,17 +545,22 @@ export class Executor {
   }
 
   private _capabilityCandidates(
-    parent: Context, provider: CapabilitySearchProvider | null, filters: ReturnType<typeof normalizeCapabilitySearch>,
+    parent: Context,
+    provider: CapabilitySearchProvider | null,
+    filters: ReturnType<typeof normalizeCapabilitySearch>,
   ): string[] {
     const ids = this._registry.list();
     if (provider === null) return ids;
-    const eligible = new Set(ids.filter(id => {
-      const summary = this._capabilitySummary(id, parent);
-      return summary !== null && matchesCapability(summary, filters, false);
-    }));
+    const eligible = new Set(
+      ids.filter((id) => {
+        const summary = this._capabilitySummary(id, parent);
+        return summary !== null && matchesCapability(summary, filters, false);
+      }),
+    );
     const ranked = provider.search(filters.query || undefined, [...eligible]);
-    if (!Array.isArray(ranked)) throw new InvalidInputError('Capability search must return a list of module IDs');
-    return [...new Set(ranked)].filter(id => eligible.has(id));
+    if (!Array.isArray(ranked))
+      throw new InvalidInputError('Capability search must return a list of module IDs');
+    return [...new Set(ranked)].filter((id) => eligible.has(id));
   }
 
   private _capabilitySummary(moduleId: string, parent: Context): ModuleSummary | null {
@@ -540,7 +573,20 @@ export class Executor {
     const liveAnn = (liveMod?.['annotations'] as ModuleAnnotations | undefined) ?? null;
     const mergedAnn = governanceUnion(liveAnn, descriptor.annotations ?? null);
     const visDescriptor: ModuleDescriptor = { ...descriptor, annotations: mergedAnn };
-    const vis = safeCheckVisibility(this._governedConfig.authorizer, moduleId, visDescriptor, parent.child(moduleId));
+    const vis =
+      this._governedConfig.authorizer === null && this._governedConfig.localZeroConfig
+        ? {
+            visible: true,
+            accessHint: mergedAnn?.requiresApproval
+              ? ('requires_approval' as const)
+              : ('allowed' as const),
+          }
+        : safeCheckVisibility(
+            this._governedConfig.authorizer,
+            moduleId,
+            visDescriptor,
+            parent.child(moduleId),
+          );
     if (!vis.visible || vis.accessHint === 'denied') return null;
     let accessHint: CapabilityAccessHint =
       vis.accessHint === 'allowed' ||
@@ -612,16 +658,15 @@ export class Executor {
     };
   }
 
-  static fromRegistry(registry: Registry, options?: Omit<ConstructorParameters<typeof Executor>[0], 'registry'>): Executor {
+  static fromRegistry(
+    registry: Registry,
+    options?: Omit<ConstructorParameters<typeof Executor>[0], 'registry'>,
+  ): Executor {
     return new Executor({ ...options, registry });
   }
 
   get registry(): Registry {
     return this._registry;
-  }
-
-  get middlewares(): Middleware[] {
-    return this._middlewareManager.snapshot();
   }
 
   /** Register a Core observer. */
@@ -631,6 +676,24 @@ export class Executor {
 
   removeObserver(observer: Observer): boolean {
     return this._coreObservers.remove(observer);
+  }
+
+  /** Attach a read-only Step 11 OutcomeObserver (isolated; cannot mutate outputs). */
+  addOutcomeObserver(observer: { observe(redactedOutcome: unknown): void }): Executor {
+    if (!observer || typeof observer.observe !== 'function') {
+      throw new InvalidInputError('OutcomeObserver must implement observe(redactedOutcome)');
+    }
+    const existing = this._governedConfig.outcomeObservers ?? [];
+    this._governedConfig.outcomeObservers = [...existing, observer];
+    return this;
+  }
+
+  removeOutcomeObserver(observer: unknown): boolean {
+    const existing = this._governedConfig.outcomeObservers ?? [];
+    const idx = existing.indexOf(observer);
+    if (idx < 0) return false;
+    this._governedConfig.outcomeObservers = [...existing.slice(0, idx), ...existing.slice(idx + 1)];
+    return true;
   }
 
   setPolicy(policy: ExecutionPolicy | null): void {
@@ -644,38 +707,6 @@ export class Executor {
     }
     this._capabilitySearchProvider = provider;
     this._capabilityCursors.clear();
-  }
-
-  use(middleware: Middleware): Executor {
-    this._middlewareManager.add(middleware);
-    return this;
-  }
-
-  private _callbackIdentity(callback: object): string {
-    let id = this._callbackIds.get(callback);
-    if (id === undefined) {
-      id = this._nextCallbackId++;
-      this._callbackIds.set(callback, id);
-    }
-    return `apcore.after.${id}`;
-  }
-
-  useAfter(
-    callback: (
-      moduleId: string,
-      inputs: Record<string, unknown>,
-      output: Record<string, unknown>,
-      context: Context,
-    ) => Record<string, unknown> | null,
-  ): Executor {
-    this._middlewareManager.add(new AfterMiddleware(callback), {
-      identityKey: this._callbackIdentity(callback),
-    });
-    return this;
-  }
-
-  remove(middleware: Middleware): boolean {
-    return this._middlewareManager.remove(middleware);
   }
 
   async call(
@@ -705,18 +736,37 @@ export class Executor {
     return true;
   }
 
-  /** Whether this assembly has an explicit authorizer for remote calls. */
+  /** Whether this assembly satisfies 0.35 remote governance invariants. */
   get remoteGovernanceReady(): boolean {
-    const authorizer = this._governedConfig.authorizer;
-    return authorizer !== null && !(authorizer instanceof AllowAllAuthorizer);
+    const cfg = this._governedConfig;
+    if (cfg.localZeroConfig) return false;
+    const scope = cfg.entryScope as
+      | { remote?: boolean; mode?: string; auditMode?: string }
+      | null
+      | undefined;
+    if (scope && !scope.remote) return false;
+    const authorizer = cfg.authorizer;
+    if (authorizer === null || authorizer instanceof AllowAllAuthorizer) return false;
+    if (cfg.auditDisabled) return false;
+    if (cfg.auditSink === null || cfg.auditSink.discardsRecords === true) return false;
+    if (cfg.auditFailurePolicy !== 'fail_closed') {
+      const isPublicBestEffort = scope?.mode === 'public' && scope?.auditMode === 'best_effort';
+      if (!isPublicBestEffort) return false;
+    }
+    return true;
   }
 
-  /** Bind a governed approval provider once during host assembly. */
-  bindGovernedApprovalHandler(handler: GovernedApprovalHandler): void {
+  /** Bind the unified three-method ApprovalHandler once during host assembly. */
+  bindApprovalHandler(handler: ApprovalHandler): void {
     const config = this._governedConfig;
-    if (typeof handler?.requestApproval !== 'function' ||
-        typeof handler.verifyApproval !== 'function' || typeof handler.consumeApproval !== 'function') {
-      throw new InvalidInputError('A governed executor and a governed approval handler are required');
+    if (
+      typeof handler?.requestApproval !== 'function' ||
+      typeof handler.verifyApproval !== 'function' ||
+      typeof handler.consumeApproval !== 'function'
+    ) {
+      throw new InvalidInputError(
+        'An ApprovalHandler implementing requestApproval, verifyApproval, and consumeApproval is required',
+      );
     }
     if (config.approvalHandler !== null) {
       throw new InvalidInputError('The supplied Core executor already has an approval handler');
@@ -732,6 +782,16 @@ export class Executor {
   private _settingsForInvocation(): ExecutorSettings {
     const settings = this._settingsProvider?.();
     return settings === undefined ? this._settings : new ExecutorSettings(settings);
+  }
+
+  get activeAttemptsCount(): number {
+    return this._activeAttempts.size;
+  }
+
+  async waitForActiveAttempts(): Promise<void> {
+    while (this._activeAttempts.size > 0) {
+      await Promise.allSettled([...this._activeAttempts]);
+    }
   }
 
   private async _callWithTrace(
@@ -755,20 +815,36 @@ export class Executor {
     let ctx = context ?? Context.create();
     ctx = bindExecutorToCtx(ctx, this);
     const settings = this._settingsForInvocation();
+    const trace: PipelineTrace = {
+      moduleId,
+      strategyName: 'governed',
+      steps: [],
+      totalDurationMs: 0,
+      success: false,
+    };
+    const attemptPromise = runGovernedCall({
+      registry: this._registry,
+      config: this._governedConfig,
+      redactFn: (data, schema) => redactSensitive(data, schema ?? {}, settings.auditRedaction),
+      moduleId,
+      inputs,
+      context: ctx,
+      versionHint,
+      declaration,
+      trace,
+      ...settings,
+    });
+    const tracked = attemptPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    this._activeAttempts.add(tracked);
+    void tracked.finally(() => {
+      this._activeAttempts.delete(tracked);
+    });
     let output: Record<string, unknown>;
     try {
-      output = await runGovernedCall({
-        registry: this._registry,
-        config: this._governedConfig,
-        middlewareManager: this._middlewareManager,
-        redactFn: (data, schema) => redactSensitive(data, schema ?? {}, settings.auditRedaction),
-        moduleId,
-        inputs,
-        context: ctx,
-        versionHint,
-        declaration,
-        ...settings,
-      });
+      output = await attemptPromise;
     } catch (err) {
       this._coreObservers.notify(
         createObservationEvent('executor.call_failed', moduleId, {
@@ -783,16 +859,157 @@ export class Executor {
         traceId: ctx.traceId,
       }),
     );
-    return [
-      output,
-      {
-        moduleId,
-        strategyName: 'governed',
-        steps: [],
-        totalDurationMs: 0,
-        success: true,
-      },
-    ];
+    return [output, trace];
+  }
+
+  async invoke<T = Record<string, unknown>>(
+    moduleId: string,
+    inputs?: Record<string, unknown> | null,
+    context?: Context | null,
+    versionHint?: string | null,
+    options?: { invocationId?: string },
+  ): Promise<import('./outcome.js').InvocationOutcome<T>> {
+    const { resolveInvocationOutcome } = await import('./outcome.js');
+    const invocationId = options?.invocationId ?? `inv-${uuidv4()}`;
+    const attemptId = `att-${uuidv4()}`;
+    const baseCtx = context ?? Context.create();
+    const captured = baseCtx.withAuditDiagnosticCapture();
+    const auditDisabled = Boolean(this._governedConfig.auditDisabled);
+    const hasUow = Boolean(this._governedConfig.unitOfWorkFactory);
+    const defaultPreCommit = hasUow ? ('not_started' as const) : ('not_applicable' as const);
+    try {
+      const output = await this.call(moduleId, inputs, captured.context, versionHint);
+      const facts = captured.settledFacts();
+      const diag = captured.diagnostic();
+      const auditStatus = auditDisabled
+        ? 'disabled'
+        : facts
+          ? facts.auditStatus
+          : diag?.auditStatus === 'dropped_fail_open'
+            ? 'dropped_fail_open'
+            : 'recorded';
+      return resolveInvocationOutcome<T>({
+        invocationId,
+        attemptId: facts?.attemptId ?? diag?.attemptId ?? attemptId,
+        traceId: captured.context.traceId,
+        idempotencyKey: captured.context.idempotencyKey,
+        auditId: auditDisabled ? null : (facts?.auditId ?? diag?.auditId ?? `aud-${uuidv4()}`),
+        executionState: 'executed',
+        moduleOutcome: 'ok',
+        commitState: facts?.commitState ?? diag?.commitState ?? 'not_applicable',
+        auditStatus,
+        output: output as T,
+      });
+    } catch (err) {
+      const facts = captured.settledFacts();
+      const diag = captured.diagnostic();
+      const modErr = err instanceof ModuleError ? err : null;
+      const errCode = modErr?.code ?? 'GENERAL_INTERNAL_ERROR';
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const details = (modErr?.details ?? {}) as Record<string, unknown>;
+      let execState: 'not_executed' | 'executed' | 'unknown';
+      let modOut: 'ok' | 'error' | 'cancelled' | 'unknown';
+      let commitSt: 'not_applicable' | 'not_started' | 'committed' | 'rolled_back' | 'unknown';
+      let auditStatus: import('./audit.js').AuditStatus;
+      let auditId: string | null;
+      let settledAttemptId: string;
+      let modErrCode: string | null;
+      if (facts) {
+        execState = facts.executionState;
+        modOut = facts.moduleOutcome;
+        commitSt = facts.commitState ?? defaultPreCommit;
+        auditStatus = auditDisabled ? 'disabled' : facts.auditStatus;
+        if (
+          !auditDisabled &&
+          auditStatus === 'pre_dispatch_outcome_failed' &&
+          this._governedConfig.auditFailurePolicy === 'fail_open'
+        ) {
+          auditStatus = 'dropped_fail_open';
+        }
+        auditId = auditDisabled ? null : (facts.auditId ?? `aud-${uuidv4()}`);
+        settledAttemptId = facts.attemptId;
+        modErrCode = facts.moduleErrorCode;
+      } else {
+        execState =
+          diag?.executionState ??
+          (details['execution_state'] as 'not_executed' | 'executed' | 'unknown' | undefined) ??
+          (errCode === 'MODULE_TIMEOUT' || errCode === 'EXECUTION_CANCELLED'
+            ? 'unknown'
+            : 'not_executed');
+        modOut =
+          diag?.moduleOutcome ??
+          (details['module_outcome'] as 'ok' | 'error' | 'cancelled' | 'unknown' | undefined) ??
+          (errCode === 'EXECUTION_CANCELLED' ? 'cancelled' : 'unknown');
+        commitSt =
+          diag?.commitState ??
+          (details['commit_state'] as
+            | 'not_applicable'
+            | 'not_started'
+            | 'committed'
+            | 'rolled_back'
+            | 'unknown'
+            | undefined) ??
+          defaultPreCommit;
+        auditStatus = auditDisabled
+          ? 'disabled'
+          : (diag?.auditStatus ??
+            (details['audit_status'] as import('./audit.js').AuditStatus | undefined) ??
+            (errCode === 'AUDIT_RESERVATION_FAILED'
+              ? 'reservation_failed'
+              : errCode === 'AUDIT_POST_COMMIT_FAILED'
+                ? 'post_commit_failed'
+                : this._governedConfig.auditFailurePolicy === 'fail_open'
+                  ? 'dropped_fail_open'
+                  : 'pre_dispatch_outcome_failed'));
+        auditId = auditDisabled
+          ? null
+          : (diag?.auditId ??
+            (typeof details['audit_id'] === 'string' ? details['audit_id'] : null));
+        settledAttemptId =
+          diag?.attemptId ??
+          (typeof details['attempt_id'] === 'string' ? details['attempt_id'] : attemptId);
+        modErrCode =
+          diag?.moduleErrorCode ??
+          (typeof details['module_error_code'] === 'string'
+            ? details['module_error_code']
+            : modOut === 'error'
+              ? errCode
+              : null);
+      }
+      const approval =
+        errCode === 'APPROVAL_PENDING'
+          ? {
+              status: 'pending' as const,
+              approvalCorrelationId:
+                facts?.approvalCorrelationId ??
+                (typeof details['approval_correlation_id'] === 'string'
+                  ? details['approval_correlation_id']
+                  : null),
+            }
+          : undefined;
+      const extraDiagnostics =
+        typeof details['underlying_error_code'] === 'string'
+          ? [Object.freeze({ underlying_error_code: details['underlying_error_code'] })]
+          : undefined;
+      return resolveInvocationOutcome<T>({
+        invocationId,
+        attemptId: settledAttemptId,
+        traceId: captured.context.traceId,
+        idempotencyKey: captured.context.idempotencyKey,
+        auditId,
+        executionState: execState,
+        moduleOutcome: modOut,
+        commitState: commitSt,
+        auditStatus,
+        moduleErrorCode: modErrCode,
+        errorCode: errCode,
+        errorMessage: sanitizeErrorMessage(errCode, errMsg),
+        approval,
+        transientRetryable: modErr?.retryable === true,
+        pendingAuditActivationFailed: details['activation_pending_reconcile'] === true,
+        diagnostics: extraDiagnostics,
+      });
+    }
   }
 
   /**
@@ -816,7 +1033,8 @@ export class Executor {
     options?: { strategy?: never } | null,
     versionHint?: string | null,
   ): Promise<[Record<string, unknown>, PipelineTrace]> {
-    if (options?.strategy != null) throw new InvalidInputError('Governed Assembly uses a fixed execution pipeline');
+    if (options?.strategy != null)
+      throw new InvalidInputError('Governed Assembly uses a fixed execution pipeline');
     return this._callWithTrace(moduleId, inputs, context, versionHint);
   }
 
@@ -843,7 +1061,13 @@ export class Executor {
     const parent = context ?? Context.create();
     const token = new CancelToken(parent.cancelToken);
     const tracker = new StreamCompletionTracker();
-    const chunks = this._stream(moduleId, inputs, parent._withCancellationScope(token), versionHint, tracker);
+    const chunks = this._stream(
+      moduleId,
+      inputs,
+      parent._withCancellationScope(token),
+      versionHint,
+      tracker,
+    );
     return createStreamExecution(chunks, token, moduleId, tracker);
   }
 
@@ -854,33 +1078,42 @@ export class Executor {
     versionHint?: string | null,
     tracker?: StreamCompletionTracker,
   ): AsyncGenerator<Record<string, unknown>> {
-    try {
-      this._validateModuleId(moduleId);
-    } catch (err) {
-      this._coreObservers.notify(
-        createObservationEvent('executor.call_failed', moduleId, {
-          errorCode: err instanceof ModuleError ? err.code : null,
-          traceId: context?.traceId ?? null,
-        }),
-      );
-      throw err;
-    }
-    let ctx = context ?? Context.create();
-    ctx = bindExecutorToCtx(ctx, this);
-    const settings = this._settingsForInvocation();
-    yield* runGovernedStream({
-      registry: this._registry,
-      config: this._governedConfig,
-      middlewareManager: this._middlewareManager,
-      redactFn: (data, schema) => redactSensitive(data, schema ?? {}, settings.auditRedaction),
-      moduleId,
-      inputs,
-      context: ctx,
-      versionHint,
-      ...settings,
-      mergeDepthCap: settings.maxStreamMergeDepth,
-      observation: tracker,
+    let resolveAttempt!: () => void;
+    const attempt = new Promise<void>((resolve) => {
+      resolveAttempt = resolve;
     });
+    this._activeAttempts.add(attempt);
+    try {
+      try {
+        this._validateModuleId(moduleId);
+      } catch (err) {
+        this._coreObservers.notify(
+          createObservationEvent('executor.call_failed', moduleId, {
+            errorCode: err instanceof ModuleError ? err.code : null,
+            traceId: context?.traceId ?? null,
+          }),
+        );
+        throw err;
+      }
+      let ctx = context ?? Context.create();
+      ctx = bindExecutorToCtx(ctx, this);
+      const settings = this._settingsForInvocation();
+      yield* runGovernedStream({
+        registry: this._registry,
+        config: this._governedConfig,
+        redactFn: (data, schema) => redactSensitive(data, schema ?? {}, settings.auditRedaction),
+        moduleId,
+        inputs,
+        context: ctx,
+        versionHint,
+        ...settings,
+        mergeDepthCap: settings.maxStreamMergeDepth,
+        observation: tracker,
+      });
+    } finally {
+      resolveAttempt();
+      this._activeAttempts.delete(attempt);
+    }
   }
 
   /**

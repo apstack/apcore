@@ -81,7 +81,9 @@ fn test_check_returns_typed_execution_cancelled_error() {
         Err(ExecutionCancelledError {
             ref message,
             ref module_id,
+            ref reason,
         }) => {
+            assert_eq!(*reason, Some(apcore::CancelReason::CallerCancelled));
             assert!(!message.is_empty());
             // A bare `check()` knows no module, so it reports none rather than
             // fabricating the "@unknown" sentinel. Parity with apcore-python
@@ -119,9 +121,14 @@ fn test_check_produces_no_module_id_detail() {
     token.cancel();
     let err: ModuleError = token.check().unwrap_err().into();
     assert!(
-        err.details.is_empty(),
+        !err.details.contains_key("module_id"),
         "check() must not fabricate a module_id: {:?}",
         err.details
+    );
+    assert_eq!(
+        err.details.get("reason").and_then(|v| v.as_str()),
+        Some("caller_cancelled"),
+        "ExecutionCancelledError must expose its structured reason in wire details"
     );
 
     // check_for() still carries it.

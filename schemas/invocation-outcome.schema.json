@@ -1,0 +1,1419 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "APCore 0.35 InvocationOutcome conformance projection",
+  "description": "Closed projection for SDK tests and trusted host consumers. Never forward an entire outcome to a model or transport. Normalized unary results and final stream aggregates only.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "invocation_id",
+    "attempt_id",
+    "trace_id",
+    "status",
+    "audit_id",
+    "audit_status",
+    "idempotency_key",
+    "execution_state",
+    "executed",
+    "module_outcome",
+    "commit_state",
+    "module_error_code",
+    "retryable"
+  ],
+  "properties": {
+    "invocation_id": {
+      "description": "Unique identifier of this invocation in the caller-visible outcome projection.",
+      "$ref": "#/$defs/id"
+    },
+    "attempt_id": {
+      "description": "Identifier of this single invocation attempt; every retry allocates a fresh attempt_id.",
+      "$ref": "#/$defs/id"
+    },
+    "trace_id": {
+      "description": "32-character lowercase hexadecimal W3C trace identifier for this invocation.",
+      "$ref": "#/$defs/id"
+    },
+    "audit_id": {
+      "description": "Identifier of the outcome audit entry, or null when audit_status is disabled.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/id"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "idempotency_key": {
+      "description": "Opaque caller-supplied idempotency key, or null when none was supplied.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1
+    },
+    "status": {
+      "description": "Terminal caller-facing status of the invocation.",
+      "enum": [
+        "succeeded",
+        "failed",
+        "denied",
+        "pending_approval",
+        "cancelled",
+        "timed_out"
+      ]
+    },
+    "execution_state": {
+      "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+      "enum": [
+        "not_executed",
+        "executed",
+        "unknown"
+      ]
+    },
+    "executed": {
+      "description": "Boolean convenience projection of execution_state: false for not_executed, true for executed, null for unknown.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "module_outcome": {
+      "description": "Outcome of the module body itself: ok, error, cancelled, or unknown.",
+      "enum": [
+        "ok",
+        "error",
+        "cancelled",
+        "unknown"
+      ]
+    },
+    "module_error_code": {
+      "description": "Non-empty module error code when module_outcome is error; null otherwise.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1
+    },
+    "audit_status": {
+      "description": "Outcome of the audit lifecycle for this attempt.",
+      "enum": [
+        "disabled",
+        "recorded",
+        "reservation_failed",
+        "pre_dispatch_outcome_failed",
+        "post_commit_failed",
+        "dropped_fail_open"
+      ]
+    },
+    "retryable": {
+      "description": "Effective retryability after Core governance clamps; true only for confirmed not_executed attempts in the frozen retryable error-code set.",
+      "type": "boolean"
+    },
+    "output": {
+      "description": "Validated module output object, present only when status is succeeded.",
+      "type": "object"
+    },
+    "error": {
+      "description": "Sanitized error payload present when status is not succeeded.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "description": "Non-empty wire error code identifying the failure.",
+          "$ref": "#/$defs/id"
+        },
+        "message": {
+          "description": "Non-empty sanitized human-readable error message.",
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "approval": {
+      "description": "Approval status projection present when approval participated in the invocation.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "approval_correlation_id"
+      ],
+      "properties": {
+        "status": {
+          "description": "Approval decision status for the invocation: not_required, pending, approved, rejected, timeout, or expired.",
+          "enum": [
+            "not_required",
+            "pending",
+            "approved",
+            "rejected",
+            "timeout",
+            "expired"
+          ]
+        },
+        "approval_correlation_id": {
+          "description": "Public non-redeemable approval correlation identifier, or null when no approval flow is correlated.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        }
+      }
+    },
+    "recovery": {
+      "description": "Caller recovery guidance present when the outcome requires remediation.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "action"
+      ],
+      "properties": {
+        "action": {
+          "description": "Recommended caller recovery action for a non-succeeded outcome.",
+          "enum": [
+            "fix_input",
+            "request_access",
+            "await_approval",
+            "discover_alternative",
+            "retry",
+            "reconcile",
+            "stop"
+          ]
+        }
+      }
+    },
+    "commit_state": {
+      "description": "UnitOfWork transaction state for this attempt: not_applicable, not_started, committed, rolled_back, or unknown.",
+      "enum": [
+        "not_applicable",
+        "not_started",
+        "committed",
+        "rolled_back",
+        "unknown"
+      ]
+    }
+  },
+  "$defs": {
+    "id": {
+      "description": "Non-empty identifier string.",
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "audit_status": {
+            "description": "Outcome of the audit lifecycle for this attempt.",
+            "const": "disabled"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "audit_id": {
+            "description": "Identifier of the outcome audit entry, or null when audit_status is disabled.",
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "audit_id": {
+            "description": "Identifier of the outcome audit entry, or null when audit_status is disabled.",
+            "$ref": "#/$defs/id"
+          }
+        }
+      }
+    },
+    {
+      "oneOf": [
+        {
+          "properties": {
+            "execution_state": {
+              "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+              "const": "not_executed"
+            },
+            "executed": {
+              "description": "Boolean convenience projection of execution_state: false for not_executed, true for executed, null for unknown.",
+              "const": false
+            }
+          }
+        },
+        {
+          "properties": {
+            "execution_state": {
+              "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+              "const": "executed"
+            },
+            "executed": {
+              "description": "Boolean convenience projection of execution_state: false for not_executed, true for executed, null for unknown.",
+              "const": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "execution_state": {
+              "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+              "const": "unknown"
+            },
+            "executed": {
+              "description": "Boolean convenience projection of execution_state: false for not_executed, true for executed, null for unknown.",
+              "const": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "if": {
+        "properties": {
+          "execution_state": {
+            "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+            "const": "not_executed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "commit_state": {
+            "description": "UnitOfWork transaction state for this attempt: not_applicable, not_started, committed, rolled_back, or unknown.",
+            "enum": [
+              "not_applicable",
+              "not_started"
+            ]
+          },
+          "module_outcome": {
+            "description": "Outcome of the module body itself: ok, error, cancelled, or unknown.",
+            "const": "unknown"
+          },
+          "module_error_code": {
+            "description": "Non-empty module error code when module_outcome is error; null otherwise.",
+            "const": null
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "execution_state": {
+            "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+            "const": "unknown"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "recovery": {
+            "description": "Caller recovery guidance present when the outcome requires remediation.",
+            "properties": {
+              "action": {
+                "description": "Recommended caller recovery action for a non-succeeded outcome.",
+                "const": "reconcile"
+              }
+            }
+          },
+          "retryable": {
+            "description": "Effective retryability after Core governance clamps; true only for confirmed not_executed attempts in the frozen retryable error-code set.",
+            "const": false
+          },
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "enum": [
+              "failed",
+              "timed_out",
+              "cancelled"
+            ]
+          }
+        },
+        "required": [
+          "recovery"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "module_outcome": {
+            "description": "Outcome of the module body itself: ok, error, cancelled, or unknown.",
+            "const": "error"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "module_error_code": {
+            "description": "Non-empty module error code when module_outcome is error; null otherwise.",
+            "$ref": "#/$defs/id"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "module_error_code": {
+            "description": "Non-empty module error code when module_outcome is error; null otherwise.",
+            "const": null
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commit_state": {
+            "description": "UnitOfWork transaction state for this attempt: not_applicable, not_started, committed, rolled_back, or unknown.",
+            "const": "committed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "module_outcome": {
+            "description": "Outcome of the module body itself: ok, error, cancelled, or unknown.",
+            "const": "ok"
+          },
+          "execution_state": {
+            "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+            "const": "executed"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commit_state": {
+            "description": "UnitOfWork transaction state for this attempt: not_applicable, not_started, committed, rolled_back, or unknown.",
+            "const": "not_started"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "execution_state": {
+            "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+            "enum": [
+              "not_executed",
+              "unknown"
+            ]
+          },
+          "module_outcome": {
+            "description": "Outcome of the module body itself: ok, error, cancelled, or unknown.",
+            "const": "unknown"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commit_state": {
+            "description": "UnitOfWork transaction state for this attempt: not_applicable, not_started, committed, rolled_back, or unknown.",
+            "const": "rolled_back"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "execution_state": {
+            "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+            "enum": [
+              "executed",
+              "unknown"
+            ]
+          },
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "enum": [
+              "failed",
+              "timed_out",
+              "cancelled"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commit_state": {
+            "description": "UnitOfWork transaction state for this attempt: not_applicable, not_started, committed, rolled_back, or unknown.",
+            "const": "unknown"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "execution_state": {
+            "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+            "const": "unknown"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "const": "succeeded"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "output"
+        ],
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "error"
+              ]
+            },
+            {
+              "required": [
+                "recovery"
+              ]
+            }
+          ]
+        },
+        "properties": {
+          "execution_state": {
+            "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+            "const": "executed"
+          },
+          "module_outcome": {
+            "description": "Outcome of the module body itself: ok, error, cancelled, or unknown.",
+            "const": "ok"
+          },
+          "audit_status": {
+            "description": "Outcome of the audit lifecycle for this attempt.",
+            "enum": [
+              "disabled",
+              "recorded",
+              "dropped_fail_open"
+            ]
+          },
+          "commit_state": {
+            "description": "UnitOfWork transaction state for this attempt: not_applicable, not_started, committed, rolled_back, or unknown.",
+            "enum": [
+              "committed",
+              "not_applicable"
+            ]
+          }
+        }
+      },
+      "else": {
+        "required": [
+          "error"
+        ],
+        "not": {
+          "required": [
+            "output"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "enum": [
+              "pending_approval",
+              "denied"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "execution_state": {
+            "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+            "const": "not_executed"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "const": "pending_approval"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "approval",
+          "recovery"
+        ],
+        "properties": {
+          "approval": {
+            "description": "Approval status projection present when approval participated in the invocation.",
+            "properties": {
+              "status": {
+                "description": "Approval decision status for the invocation: not_required, pending, approved, rejected, timeout, or expired.",
+                "const": "pending"
+              }
+            }
+          },
+          "recovery": {
+            "description": "Caller recovery guidance present when the outcome requires remediation.",
+            "properties": {
+              "action": {
+                "description": "Recommended caller recovery action for a non-succeeded outcome.",
+                "const": "await_approval"
+              }
+            }
+          },
+          "audit_status": {
+            "description": "Outcome of the audit lifecycle for this attempt.",
+            "enum": [
+              "disabled",
+              "recorded",
+              "dropped_fail_open"
+            ]
+          },
+          "error": {
+            "description": "Sanitized error payload present when status is not succeeded.",
+            "properties": {
+              "code": {
+                "description": "Non-empty wire error code identifying the failure.",
+                "const": "APPROVAL_PENDING"
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "not": {
+          "required": [
+            "approval"
+          ],
+          "properties": {
+            "approval": {
+              "description": "Approval status projection present when approval participated in the invocation.",
+              "properties": {
+                "status": {
+                  "description": "Approval decision status for the invocation: not_required, pending, approved, rejected, timeout, or expired.",
+                  "const": "pending"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "recovery": {
+            "description": "Caller recovery guidance present when the outcome requires remediation.",
+            "properties": {
+              "action": {
+                "description": "Recommended caller recovery action for a non-succeeded outcome.",
+                "const": "await_approval"
+              }
+            }
+          }
+        },
+        "required": [
+          "recovery"
+        ]
+      },
+      "then": {
+        "properties": {
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "const": "pending_approval"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "description": "Sanitized error payload present when status is not succeeded.",
+            "properties": {
+              "code": {
+                "description": "Non-empty wire error code identifying the failure.",
+                "enum": [
+                  "APPROVAL_PENDING"
+                ]
+              }
+            }
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "then": {
+        "properties": {
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "const": "pending_approval"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "const": "pending_approval"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "error": {
+            "description": "Sanitized error payload present when status is not succeeded.",
+            "properties": {
+              "code": {
+                "description": "Non-empty wire error code identifying the failure.",
+                "enum": [
+                  "APPROVAL_PENDING"
+                ]
+              }
+            }
+          }
+        },
+        "required": [
+          "error"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "description": "Sanitized error payload present when status is not succeeded.",
+            "properties": {
+              "code": {
+                "description": "Non-empty wire error code identifying the failure.",
+                "enum": [
+                  "EXECUTION_CANCELLED"
+                ]
+              }
+            }
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "then": {
+        "properties": {
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "const": "cancelled"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "const": "cancelled"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "error": {
+            "description": "Sanitized error payload present when status is not succeeded.",
+            "properties": {
+              "code": {
+                "description": "Non-empty wire error code identifying the failure.",
+                "enum": [
+                  "EXECUTION_CANCELLED"
+                ]
+              }
+            }
+          }
+        },
+        "required": [
+          "error"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "description": "Sanitized error payload present when status is not succeeded.",
+            "properties": {
+              "code": {
+                "description": "Non-empty wire error code identifying the failure.",
+                "enum": [
+                  "MODULE_TIMEOUT",
+                  "APPROVAL_TIMEOUT"
+                ]
+              }
+            }
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "then": {
+        "properties": {
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "const": "timed_out"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "const": "timed_out"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "error": {
+            "description": "Sanitized error payload present when status is not succeeded.",
+            "properties": {
+              "code": {
+                "description": "Non-empty wire error code identifying the failure.",
+                "enum": [
+                  "MODULE_TIMEOUT",
+                  "APPROVAL_TIMEOUT"
+                ]
+              }
+            }
+          }
+        },
+        "required": [
+          "error"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "description": "Sanitized error payload present when status is not succeeded.",
+            "properties": {
+              "code": {
+                "description": "Non-empty wire error code identifying the failure.",
+                "enum": [
+                  "ACL_DENIED",
+                  "POLICY_DENIED",
+                  "APPROVAL_DENIED"
+                ]
+              }
+            }
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "then": {
+        "properties": {
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "const": "denied"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "description": "Sanitized error payload present when status is not succeeded.",
+            "properties": {
+              "code": {
+                "description": "Non-empty wire error code identifying the failure.",
+                "const": "CALL_BUDGET_EXCEEDED"
+              }
+            }
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "then": {
+        "properties": {
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "const": "failed"
+          },
+          "retryable": {
+            "description": "Effective retryability after Core governance clamps; true only for confirmed not_executed attempts in the frozen retryable error-code set.",
+            "const": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "audit_status": {
+            "description": "Outcome of the audit lifecycle for this attempt.",
+            "const": "reservation_failed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "error": {
+            "description": "Sanitized error payload present when status is not succeeded.",
+            "properties": {
+              "code": {
+                "description": "Non-empty wire error code identifying the failure.",
+                "const": "AUDIT_RESERVATION_FAILED"
+              }
+            }
+          }
+        },
+        "required": [
+          "error"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "description": "Sanitized error payload present when status is not succeeded.",
+            "properties": {
+              "code": {
+                "description": "Non-empty wire error code identifying the failure.",
+                "const": "AUDIT_RESERVATION_FAILED"
+              }
+            }
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "then": {
+        "properties": {
+          "audit_status": {
+            "description": "Outcome of the audit lifecycle for this attempt.",
+            "const": "reservation_failed"
+          },
+          "execution_state": {
+            "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+            "enum": [
+              "not_executed"
+            ]
+          },
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "const": "failed"
+          },
+          "retryable": {
+            "description": "Effective retryability after Core governance clamps; true only for confirmed not_executed attempts in the frozen retryable error-code set.",
+            "const": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "audit_status": {
+            "description": "Outcome of the audit lifecycle for this attempt.",
+            "const": "post_commit_failed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "error": {
+            "description": "Sanitized error payload present when status is not succeeded.",
+            "properties": {
+              "code": {
+                "description": "Non-empty wire error code identifying the failure.",
+                "const": "AUDIT_POST_COMMIT_FAILED"
+              }
+            }
+          }
+        },
+        "required": [
+          "error"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "description": "Sanitized error payload present when status is not succeeded.",
+            "properties": {
+              "code": {
+                "description": "Non-empty wire error code identifying the failure.",
+                "const": "AUDIT_POST_COMMIT_FAILED"
+              }
+            }
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "then": {
+        "properties": {
+          "audit_status": {
+            "description": "Outcome of the audit lifecycle for this attempt.",
+            "const": "post_commit_failed"
+          },
+          "execution_state": {
+            "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+            "enum": [
+              "unknown",
+              "executed"
+            ]
+          },
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "const": "failed"
+          },
+          "retryable": {
+            "description": "Effective retryability after Core governance clamps; true only for confirmed not_executed attempts in the frozen retryable error-code set.",
+            "const": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "audit_status": {
+            "description": "Outcome of the audit lifecycle for this attempt.",
+            "const": "pre_dispatch_outcome_failed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "execution_state": {
+            "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+            "const": "not_executed"
+          },
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "enum": [
+              "denied",
+              "cancelled",
+              "failed",
+              "timed_out"
+            ]
+          },
+          "retryable": {
+            "description": "Effective retryability after Core governance clamps; true only for confirmed not_executed attempts in the frozen retryable error-code set.",
+            "const": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "description": "Sanitized error payload present when status is not succeeded.",
+            "properties": {
+              "code": {
+                "description": "Non-empty wire error code identifying the failure.",
+                "const": "AUDIT_PRE_DISPATCH_FAILED"
+              }
+            }
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "then": {
+        "properties": {
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "const": "failed"
+          },
+          "audit_status": {
+            "description": "Outcome of the audit lifecycle for this attempt.",
+            "enum": [
+              "recorded",
+              "pre_dispatch_outcome_failed"
+            ]
+          },
+          "execution_state": {
+            "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+            "const": "not_executed"
+          },
+          "recovery": {
+            "description": "Caller recovery guidance present when the outcome requires remediation.",
+            "properties": {
+              "action": {
+                "description": "Recommended caller recovery action for a non-succeeded outcome.",
+                "const": "reconcile"
+              }
+            }
+          },
+          "retryable": {
+            "description": "Effective retryability after Core governance clamps; true only for confirmed not_executed attempts in the frozen retryable error-code set.",
+            "const": false
+          }
+        },
+        "required": [
+          "recovery"
+        ],
+        "not": {
+          "required": [
+            "approval"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "description": "Sanitized error payload present when status is not succeeded.",
+            "properties": {
+              "code": {
+                "description": "Non-empty wire error code identifying the failure.",
+                "const": "TRANSACTION_COMMIT_FAILED"
+              }
+            }
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "then": {
+        "properties": {
+          "execution_state": {
+            "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+            "const": "executed"
+          },
+          "commit_state": {
+            "description": "UnitOfWork transaction state for this attempt: not_applicable, not_started, committed, rolled_back, or unknown.",
+            "const": "rolled_back"
+          },
+          "module_outcome": {
+            "description": "Outcome of the module body itself: ok, error, cancelled, or unknown.",
+            "const": "ok"
+          },
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "const": "failed"
+          },
+          "retryable": {
+            "description": "Effective retryability after Core governance clamps; true only for confirmed not_executed attempts in the frozen retryable error-code set.",
+            "const": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "description": "Sanitized error payload present when status is not succeeded.",
+            "properties": {
+              "code": {
+                "description": "Non-empty wire error code identifying the failure.",
+                "const": "TRANSACTION_COMMIT_UNKNOWN"
+              }
+            }
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "then": {
+        "properties": {
+          "execution_state": {
+            "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+            "const": "unknown"
+          },
+          "commit_state": {
+            "description": "UnitOfWork transaction state for this attempt: not_applicable, not_started, committed, rolled_back, or unknown.",
+            "const": "unknown"
+          },
+          "module_outcome": {
+            "description": "Outcome of the module body itself: ok, error, cancelled, or unknown.",
+            "const": "ok"
+          },
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "const": "failed"
+          },
+          "retryable": {
+            "description": "Effective retryability after Core governance clamps; true only for confirmed not_executed attempts in the frozen retryable error-code set.",
+            "const": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "description": "Sanitized error payload present when status is not succeeded.",
+            "properties": {
+              "code": {
+                "description": "Non-empty wire error code identifying the failure.",
+                "const": "TRANSACTION_ROLLBACK_FAILED"
+              }
+            }
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "then": {
+        "properties": {
+          "execution_state": {
+            "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+            "const": "unknown"
+          },
+          "commit_state": {
+            "description": "UnitOfWork transaction state for this attempt: not_applicable, not_started, committed, rolled_back, or unknown.",
+            "const": "unknown"
+          },
+          "module_outcome": {
+            "description": "Outcome of the module body itself: ok, error, cancelled, or unknown.",
+            "enum": [
+              "ok",
+              "error",
+              "cancelled",
+              "unknown"
+            ]
+          },
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "const": "failed"
+          },
+          "retryable": {
+            "description": "Effective retryability after Core governance clamps; true only for confirmed not_executed attempts in the frozen retryable error-code set.",
+            "const": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "description": "Sanitized error payload present when status is not succeeded.",
+            "properties": {
+              "code": {
+                "description": "Non-empty wire error code identifying the failure.",
+                "const": "TRANSACTION_BEGIN_FAILED"
+              }
+            }
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "then": {
+        "properties": {
+          "execution_state": {
+            "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+            "const": "unknown"
+          },
+          "commit_state": {
+            "description": "UnitOfWork transaction state for this attempt: not_applicable, not_started, committed, rolled_back, or unknown.",
+            "enum": [
+              "not_started",
+              "unknown"
+            ]
+          },
+          "module_outcome": {
+            "description": "Outcome of the module body itself: ok, error, cancelled, or unknown.",
+            "const": "unknown"
+          },
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "const": "failed"
+          },
+          "retryable": {
+            "description": "Effective retryability after Core governance clamps; true only for confirmed not_executed attempts in the frozen retryable error-code set.",
+            "const": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "description": "Sanitized error payload present when status is not succeeded.",
+            "properties": {
+              "code": {
+                "description": "Non-empty wire error code identifying the failure.",
+                "const": "RESOURCE_ACQUISITION_FAILED"
+              }
+            }
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "then": {
+        "properties": {
+          "execution_state": {
+            "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+            "const": "unknown"
+          },
+          "commit_state": {
+            "description": "UnitOfWork transaction state for this attempt: not_applicable, not_started, committed, rolled_back, or unknown.",
+            "enum": [
+              "not_applicable",
+              "not_started"
+            ]
+          },
+          "module_outcome": {
+            "description": "Outcome of the module body itself: ok, error, cancelled, or unknown.",
+            "const": "unknown"
+          },
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "const": "failed"
+          },
+          "retryable": {
+            "description": "Effective retryability after Core governance clamps; true only for confirmed not_executed attempts in the frozen retryable error-code set.",
+            "const": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "description": "Sanitized error payload present when status is not succeeded.",
+            "properties": {
+              "code": {
+                "description": "Non-empty wire error code identifying the failure.",
+                "const": "CIRCUIT_BREAKER_OPEN"
+              }
+            }
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "then": {
+        "properties": {
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "const": "failed"
+          },
+          "execution_state": {
+            "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+            "const": "not_executed"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "retryable": {
+            "description": "Effective retryability after Core governance clamps; true only for confirmed not_executed attempts in the frozen retryable error-code set.",
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "execution_state": {
+            "description": "Whether the Step 9 tracked execution boundary ran: not_executed, executed, or unknown.",
+            "const": "not_executed"
+          },
+          "status": {
+            "description": "Terminal caller-facing status of the invocation.",
+            "enum": [
+              "failed",
+              "timed_out"
+            ]
+          },
+          "audit_status": {
+            "description": "Outcome of the audit lifecycle for this attempt.",
+            "enum": [
+              "recorded",
+              "disabled"
+            ]
+          },
+          "error": {
+            "description": "Sanitized error payload present when status is not succeeded.",
+            "properties": {
+              "code": {
+                "description": "Non-empty wire error code identifying the failure.",
+                "enum": [
+                  "CIRCUIT_BREAKER_OPEN",
+                  "POLICY_EVALUATION_ERROR",
+                  "GENERAL_INTERNAL_ERROR",
+                  "APPROVAL_TIMEOUT",
+                  "MODULE_TIMEOUT"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "recovery": {
+            "description": "Caller recovery guidance present when the outcome requires remediation.",
+            "properties": {
+              "action": {
+                "description": "Recommended caller recovery action for a non-succeeded outcome.",
+                "const": "retry"
+              }
+            }
+          }
+        },
+        "required": [
+          "recovery"
+        ]
+      },
+      "then": {
+        "properties": {
+          "retryable": {
+            "description": "Effective retryability after Core governance clamps; true only for confirmed not_executed attempts in the frozen retryable error-code set.",
+            "const": true
+          }
+        }
+      }
+    }
+  ]
+}

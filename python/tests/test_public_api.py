@@ -100,8 +100,9 @@ class TestPublicAPIImports:
 
     def test_migrated_runtime_modules_are_absent(self):
         assert importlib.util.find_spec("apcore.async_task") is None
-        assert importlib.util.find_spec("apcore.middleware.retry") is None
-        assert importlib.util.find_spec("apcore.middleware.circuit_breaker") is None
+        # The whole middleware package is retired in 0.35, so there is no
+        # parent package to carry the old submodules either.
+        assert importlib.util.find_spec("apcore.middleware") is None
         assert not hasattr(apcore, "CircuitBreakerOpenError")
 
     def test_in_memory_client_does_not_import_host_assembly(self):
@@ -195,34 +196,18 @@ assert not set(sys.modules).intersection({
         assert importlib.util.find_spec("apcore.acl_loader") is None
         assert all(not hasattr(apcore, name) for name in ("ACL", "ACLRule", "AuditEntry", "ConditionOutcome"))
 
-    # -- Middleware --
+    # -- Retired Middleware & Pipeline Engine exports (§3.2) --
 
-    def test_middleware_importable(self):
-        from apcore import Middleware
-
-        assert Middleware is not None
-
-    def test_middleware_manager_importable(self):
-        from apcore import MiddlewareManager
-
-        assert MiddlewareManager is not None
-
-    def test_before_middleware_importable(self):
-        from apcore import BeforeMiddleware
-
-        assert BeforeMiddleware is not None
-
-    def test_after_middleware_importable(self):
-        from apcore import AfterMiddleware
-
-        assert AfterMiddleware is not None
+    def test_retired_middleware_exports_absent_from_root(self):
+        for name in ("Middleware", "MiddlewareManager", "BeforeMiddleware", "AfterMiddleware"):
+            assert not hasattr(apcore, name)
+            assert name not in apcore.__all__
 
     # -- Decorators --
 
-    def test_module_decorator_importable(self):
-        from apcore import module
-
-        assert module is not None
+    def test_top_level_module_decorator_retired(self):
+        assert not callable(getattr(apcore, "module", None))
+        assert "module" not in apcore.__all__
 
     def test_function_module_importable(self):
         from apcore import FunctionModule
@@ -284,23 +269,18 @@ assert not set(sys.modules).intersection({
     # build_strategy_from_config; the 5 named-preset builders existed in
     # apcore.builtin_steps but were not re-exported to the package root.
 
-    def test_pipeline_preset_builders_importable_from_package_root(self):
-        from apcore import (
-            build_internal_strategy,
-            build_minimal_strategy,
-            build_performance_strategy,
-            build_standard_strategy,
-            build_testing_strategy,
-        )
-
-        for fn in (
-            build_standard_strategy,
-            build_internal_strategy,
-            build_testing_strategy,
-            build_performance_strategy,
-            build_minimal_strategy,
+    def test_pipeline_preset_builders_retired_from_package_root(self):
+        for name in (
+            "build_standard_strategy",
+            "build_internal_strategy",
+            "build_testing_strategy",
+            "build_performance_strategy",
+            "build_minimal_strategy",
+            "ExecutionStrategy",
+            "PipelineEngine",
         ):
-            assert callable(fn)
+            assert not hasattr(apcore, name)
+            assert name not in apcore.__all__
 
     # -- ID conflict detection (D1-004) --
     # Regression: detect_id_conflicts, ConflictResult were defined in
@@ -360,66 +340,36 @@ assert not set(sys.modules).intersection({
 
     EXPECTED_NAMES = {
         "APCore",
-        "AsyncBoundModule",
+        "APCoreOptions",
+        "AccessHint",
+        "AdmissionGuard",
+        "AdmissionPermit",
+        "AdmissionView",
+        "AllowAllAuthorizer",
+        "APPROVAL_BINDING_FORMAT_V2",
+        "ApprovalAuditCoordinator",
+        "ApprovalAuditGateState",
+        "ApprovalBinding",
+        "ApprovalConsumeResult",
+        "ApprovalConsumptionState",
+        "ApprovalDecisionState",
         "ApprovalDeniedError",
+        "ApprovalError",
         "ApprovalHandler",
         "ApprovalPendingError",
         "ApprovalRequest",
         "ApprovalResult",
+        "ApprovalScope",
+        "ApprovalTimeoutError",
+        "ApprovalVerification",
         "ArtifactContent",
         "ArtifactRef",
         "ArtifactStore",
-        "AutoApproveHandler",
-        "BoundModule",
-        "CallBudget",
-        "CallBudgetExceededError",
-        "CallBudgetSnapshot",
-        "CancelToken",
-        "AccessHint",
-        "CallableDefinition",
-        "CapabilityPage",
-        "CapabilitySearchProvider",
-        "ModuleSummary",
-        "Context",
-        "ElicitationHandler",
-        "ElicitationResult",
-        "ErrorCodes",
-        "ExecutionPolicy",
-        "PolicyDeniedError",
-        "PolicyEvaluationError",
-        "PolicyEvaluationRequest",
-        "PolicyEvaluator",
-        "PolicyVerdict",
-        "ExecutionStrategy",
-        "Executor",
-        "ExecutorSettings",
-        "Identity",
-        "InputRequiredError",
-        "InputResume",
-        "Middleware",
-        "Module",
-        "ModuleAnnotations",
-        "ModuleError",
-        "PipelineEngine",
-        "PreflightResult",
-        "PreviewResult",
-        "ProgressReporter",
-        "Registry",
-        "SchemaExporter",
-        "SchemaValidator",
-        "ShutdownOptions",
-        "StreamCompletion",
-        "StreamExecution",
-        "StreamingModule",
-        "TraceContext",
-        "UnregisterOptions",
-        # 0.35 Core Contracts
-        "AllowAllAuthorizer",
-        "ApprovalBinding",
-        "ApprovalConsumeResult",
-        "ApprovalVerification",
+        "AssemblyConfigError",
+        "AsyncBoundModule",
         "AuditAck",
         "AuditFailurePolicy",
+        "AuditGateConfirmResult",
         "AuditOutcome",
         "AuditPhase",
         "AuditPostCommitError",
@@ -428,34 +378,66 @@ assert not set(sys.modules).intersection({
         "AuditReservationError",
         "AuditSink",
         "AuditStatus",
+        "AuthorityScope",
         "AuthorizationDecision",
         "AuthorizationPhase",
         "AuthorizationRequest",
         "Authorizer",
         "AuthorizerVisibilityDecision",
+        "BoundEntry",
+        "BoundModule",
+        "CallBudget",
+        "CallBudgetExceededError",
+        "CallBudgetSnapshot",
+        "CallableDefinition",
         "CallbackAuthorizer",
         "CancelReason",
+        "CancelToken",
+        "CapabilityDeclaration",
+        "CapabilityPage",
+        "CapabilitySearchProvider",
         "Clock",
+        "CloseReason",
+        "CommitResult",
+        "CommitResultState",
+        "CommitState",
+        "Context",
         "DecisionVerdict",
         "DenyAllAuthorizer",
+        "ElicitationHandler",
+        "ElicitationResult",
+        "EntryAccessMode",
+        "EntryScope",
+        "EntrySpec",
+        "ErrorCodes",
+        "ExecutionPolicy",
         "ExecutionState",
+        "Executor",
+        "ExecutorSettings",
         "FakeClock",
         "GenerationHandle",
-        "GovernedApprovalHandler",
+        "GovernanceState",
         "GovernedConfig",
+        "Identity",
+        "InMemoryApprovalHandler",
         "InMemoryAuditSink",
-        "InMemoryGovernedApprovalHandler",
-        "InvocationSnapshot",
-        "ModuleOutcome",
-        "NoopAuditSink",
-        "ReloadReservation",
-        "StaticAllowlistAuthorizer",
-        "SystemClock",
-        "VisibilityHint",
-        "deadline_race_error_code",
-        "safe_check_visibility",
-        "APCoreOptions",
         "InMemoryRefResolver",
+        "InjectKey",
+        "InputRequiredError",
+        "InputResume",
+        "InvocationOutcome",
+        "InvocationSnapshot",
+        "InvocationStatus",
+        "LifecycleError",
+        "LifecycleModuleReport",
+        "LifecycleOperation",
+        "LifecycleReport",
+        "Module",
+        "ModuleAnnotations",
+        "ModuleError",
+        "ModuleOutcome",
+        "ModuleSummary",
+        "Normalizer",
         "OFFICIAL_LAYER_IDS",
         "OFFICIAL_LAYER_RESERVED_CODES",
         "ObservationEvent",
@@ -463,17 +445,61 @@ assert not set(sys.modules).intersection({
         "ObserverRegistry",
         "OfficialLayerAuthority",
         "OfficialLayerToken",
-        "call",
-        "call_async",
-        "close",
-        "module",
+        "OutcomeApproval",
+        "OutcomeApprovalStatus",
+        "OutcomeError",
+        "OutcomeRecovery",
+        "PermitOutcomeFacts",
+        "PipelineTrace",
+        "PolicyDeniedError",
+        "PolicyEvaluationError",
+        "PolicyEvaluationRequest",
+        "PolicyEvaluator",
+        "PolicyRule",
+        "PolicyVerdict",
+        "PreflightResult",
+        "PreviewResult",
+        "ProgressReporter",
+        "PublicOpenWorldGrant",
+        "RETRYABLE_CANDIDATE_CODES",
+        "RecoveryAction",
+        "Registry",
+        "ReloadReservation",
+        "ResourceFactory",
+        "ResourceLease",
+        "ResourceScope",
+        "RollbackResult",
+        "RollbackResultState",
+        "SchemaExporter",
+        "SchemaValidator",
+        "ScopedApprovalBinding",
+        "ScopedApprovalStore",
+        "ScopedBorrowGuard",
+        "ScopedViewClosedError",
+        "ShutdownOptions",
+        "StaticAllowlistAuthorizer",
+        "StepResult",
+        "StepTrace",
+        "StrategyInfo",
+        "StreamCompletion",
+        "StreamExecution",
+        "StreamingModule",
+        "SystemClock",
+        "TraceContext",
+        "UnitOfWork",
+        "UnitOfWorkFactory",
+        "UnregisterOptions",
+        "VisibilityHint",
+        "capability",
+        "compile_entry_scope",
+        "deadline_race_error_code",
+        "prepare_input_resume",
+        "project_safe_outcome_for_model",
         "read_artifact",
         "redact_sensitive",
-        "prepare_input_resume",
-        "register",
-        "stream",
+        "resolve_invocation_outcome",
+        "safe_check_visibility",
         "to_strict_schema",
-        "validate",
     }
 
     def test_all_contains_all_expected_names(self):
@@ -492,21 +518,17 @@ assert not set(sys.modules).intersection({
             obj = getattr(apcore, name, _MISSING)
             assert obj is not _MISSING, f"Name '{name}' listed in __all__ but not found on module"
 
-    def test_default_client_is_lazy_and_close_resets(self):
-        """import apcore must not eagerly construct APCore(); close() releases + allows fresh create."""
+    def test_default_client_is_retired_and_local_clients_are_isolated(self):
+        """§3.2: global _default_client and top-level close() are retired; APCore.local() creates isolated clients."""
         import apcore as apcore_mod
 
-        # Force a clean slate — clear any client allocated earlier in the session.
-        apcore_mod.close()
-        # Private state check: the backing slot is now None.
-        assert apcore_mod._default_client is not None  # triggers lazy init via __getattr__
-        # Because access via __getattr__ materialises the client, we close again and assert
-        # the backing module-level name is bound to the freshly-created instance.
-        first = apcore_mod._default_client
-        apcore_mod.close()
-        second = apcore_mod._default_client
-        # After close(), a new instance is created on next access — not the same object.
+        assert not hasattr(apcore_mod, "_default_client")
+        assert not hasattr(apcore_mod, "close")
+        first = apcore_mod.APCore.local()
+        second = apcore_mod.APCore.local()
         assert first is not second
+        first.close()
+        second.close()
 
     def test_legacy_global_subscriber_apis_removed(self):
         """Subscriber registration belongs to the host registry."""

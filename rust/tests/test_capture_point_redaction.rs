@@ -19,10 +19,10 @@
 use apcore::context::{Context, Identity};
 use apcore::errors::ModuleError;
 use apcore::executor::{Executor, ExecutorSettings};
-use apcore::middleware::base::Middleware;
 use apcore::module::Module;
 use apcore::registry::{ModuleDescriptor, Registry};
 use apcore::utils::redaction::RedactionConfig;
+use apcore::OutcomeObserver;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -35,7 +35,7 @@ const MODULE_ID: &str = "executor.test.echo";
 fn trusted_executor(registry: impl Into<Arc<Registry>>, settings: ExecutorSettings) -> Executor {
     let mut governance = apcore::GovernedConfig::default();
     governance.authorizer = Some(Arc::new(apcore::AllowAllAuthorizer));
-    governance.audit_sink = Some(Arc::new(apcore::NoopAuditSink));
+    governance.audit_sink = Some(Arc::new(apcore::InMemoryAuditSink::default()));
     Executor::in_memory_governed_with_settings(registry, governance, settings)
 }
 
@@ -95,9 +95,7 @@ async fn output_capture_redacts_schema_sensitive_fields() {
         .unwrap();
     let executor = trusted_executor(registry, ExecutorSettings::default());
     let seen = Arc::new(Capture::default());
-    executor
-        .use_middleware(Box::new(CaptureHandle(seen.clone())))
-        .unwrap();
+    executor.add_outcome_observer(Arc::clone(&seen) as Arc<dyn OutcomeObserver>);
 
     let output = executor
         .call(MODULE_ID, json!({}), None, None)
@@ -117,39 +115,20 @@ struct Capture {
     output: Mutex<Option<HashMap<String, Value>>>,
 }
 
-#[async_trait]
-impl Middleware for Capture {
-    fn name(&self) -> &'static str {
-        "capture"
-    }
-    async fn before(
-        &self,
-        _id: &str,
-        _inputs: Value,
-        ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        (*self.inputs.lock()).clone_from(&ctx.redacted_inputs);
-        Ok(None)
-    }
-    async fn after(
-        &self,
-        _id: &str,
-        _inputs: Value,
-        _output: Value,
-        ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        (*self.inputs.lock()).clone_from(&ctx.redacted_inputs);
-        (*self.output.lock()).clone_from(&ctx.redacted_output);
-        Ok(None)
-    }
-    async fn on_error(
-        &self,
-        _id: &str,
-        _inputs: Value,
-        _error: &ModuleError,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
+impl OutcomeObserver for Capture {
+    fn observe(&self, redacted_outcome: &Value) {
+        if let Some(obj) = redacted_outcome
+            .get("redacted_inputs")
+            .and_then(Value::as_object)
+        {
+            *self.inputs.lock() = Some(obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        }
+        if let Some(obj) = redacted_outcome
+            .get("redacted_output")
+            .and_then(Value::as_object)
+        {
+            *self.output.lock() = Some(obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        }
     }
 }
 
@@ -188,9 +167,7 @@ async fn run(redaction: RedactionConfig) -> Arc<Capture> {
         },
     );
     let seen = Arc::new(Capture::default());
-    executor
-        .use_middleware(Box::new(CaptureHandle(Arc::clone(&seen))))
-        .expect("middleware registers");
+    executor.add_outcome_observer(Arc::clone(&seen) as Arc<dyn OutcomeObserver>);
 
     let ctx = Context::<Value>::new(Identity::new(
         "test".to_string(),
@@ -213,44 +190,6 @@ async fn run(redaction: RedactionConfig) -> Arc<Capture> {
         "the capture point must have run at all"
     );
     seen
-}
-
-/// `Middleware` needs a `Box`, and the assertions need the same object, so the
-/// registered value is a thin handle over the shared one.
-#[derive(Debug)]
-struct CaptureHandle(Arc<Capture>);
-
-#[async_trait]
-impl Middleware for CaptureHandle {
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-    async fn before(
-        &self,
-        id: &str,
-        inputs: Value,
-        ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        self.0.before(id, inputs, ctx).await
-    }
-    async fn after(
-        &self,
-        id: &str,
-        inputs: Value,
-        output: Value,
-        ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        self.0.after(id, inputs, output, ctx).await
-    }
-    async fn on_error(
-        &self,
-        id: &str,
-        inputs: Value,
-        error: &ModuleError,
-        ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        self.0.on_error(id, inputs, error, ctx).await
-    }
 }
 
 fn value_rule() -> RedactionConfig {
@@ -360,9 +299,7 @@ async fn with_no_redaction_configured_the_default_list_applies() {
 
     let executor = trusted_executor(registry, ExecutorSettings::default());
     let seen = Arc::new(Capture::default());
-    executor
-        .use_middleware(Box::new(CaptureHandle(Arc::clone(&seen))))
-        .expect("middleware registers");
+    executor.add_outcome_observer(Arc::clone(&seen) as Arc<dyn OutcomeObserver>);
 
     let ctx = Context::<Value>::new(Identity::new(
         "test".to_string(),

@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use apcore::{
-    build_minimal_strategy, APCore, AllowAllAuthorizer, ApprovalBinding, ApprovalConsumeResult,
+    APCore, AllowAllAuthorizer, ApprovalBinding, ApprovalConsumeResult, ApprovalHandler,
     ApprovalRequest, ApprovalResult, ApprovalVerification, CallBudget, CancelToken, ChunkStream,
-    Context, ErrorCode, Executor, GovernedApprovalHandler, GovernedConfig, Module,
-    ModuleAnnotations, ModuleError, NoopAuditSink, Registry,
+    Context, ErrorCode, Executor, GovernedConfig, InMemoryAuditSink, Module, ModuleAnnotations,
+    ModuleError, Registry,
 };
 use async_trait::async_trait;
 use futures_util::{stream, StreamExt};
@@ -228,7 +228,7 @@ struct Pending {
 }
 
 #[async_trait]
-impl GovernedApprovalHandler for Pending {
+impl ApprovalHandler for Pending {
     async fn request_approval(&self, _: &ApprovalRequest) -> Result<ApprovalResult, ModuleError> {
         self.requested.notify_one();
         self.release.notified().await;
@@ -262,7 +262,8 @@ async fn pending_and_cancelled_calls_release_a_concurrent_reservation() {
     let pending = Pending::default();
     let mut governance = GovernedConfig::default();
     governance.authorizer = Some(Arc::new(AllowAllAuthorizer));
-    governance.audit_sink = Some(Arc::new(NoopAuditSink));
+    governance.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
+    governance.audit_failure_policy = apcore::AuditFailurePolicy::FailOpen;
     governance.approval_handler = Some(Arc::new(pending.clone()));
     let client = Arc::new(APCore::with_executor(Executor::in_memory_governed(
         Registry::new(),
@@ -397,20 +398,22 @@ async fn a_governed_trace_rejects_custom_strategies_without_spending_budget() {
     register(&client, false, false);
     let budget = budget(Some(1), None);
     let ctx = Context::<Value>::anonymous().with_budget(Some(Arc::clone(&budget)));
-    let strategy = build_minimal_strategy();
 
-    let denied = client
+    // 0.35: custom strategy injection is statically removed from call_with_trace;
+    // every governed trace call runs the governed pipeline and tracks budget accurately.
+    let (approved, _trace) = client
         .executor()
-        .call_with_trace("test.cost", json!({}), Some(&ctx), None, Some(&strategy))
-        .await
-        .unwrap_err();
-    assert_eq!(denied.code, ErrorCode::PipelineConfigurationError);
-    assert_eq!(budget.snapshot().calls_used, 0);
-    assert_eq!(budget.snapshot().calls_reserved, 0);
-    let approved = client
-        .call("test.cost", json!({}), Some(&ctx), None)
+        .call_with_trace("test.cost", json!({}), Some(&ctx), None)
         .await
         .unwrap();
     assert_eq!(approved["started"], 1);
+    assert_eq!(budget.snapshot().calls_used, 1);
+    assert_eq!(budget.snapshot().calls_reserved, 0);
+    let denied = client
+        .executor()
+        .call_with_trace("test.cost", json!({}), Some(&ctx), None)
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code, ErrorCode::CallBudgetExceeded);
     assert_eq!(budget.snapshot().calls_used, 1);
 }

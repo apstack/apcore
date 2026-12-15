@@ -7,7 +7,7 @@ import {
   Executor,
   FakeClock,
   InMemoryAuditSink,
-  InMemoryGovernedApprovalHandler,
+  InMemoryApprovalHandler,
   ModuleError,
   Registry,
   STREAMING_MARKER,
@@ -76,13 +76,13 @@ describe('governed authorization and audit admission', () => {
       scopedContext = request.context;
       return { verdict: 'allow', ruleId: 'bound-caller' };
     });
-    const handler = new InMemoryGovernedApprovalHandler('approved');
+    const handler = new InMemoryApprovalHandler('approved');
     vi.spyOn(handler, 'verifyApproval').mockResolvedValue({ valid: true, status: 'approved' });
     const consume = vi.spyOn(handler, 'consumeApproval');
     const execute = vi.fn(() => ({ ok: true }));
     const { executor, registry, handle } = await runtime(execute, {
       authorizer,
-      governedApprovalHandler: handler,
+      approvalHandler: handler,
       auditSink: { async record(record) {
         audit.push(record);
         if (record.phase === 'intent') {
@@ -170,13 +170,13 @@ describe('governed authorization and audit admission', () => {
 describe('governed credential lifecycle', () => {
   it.each(['pending', 'rejected', 'timeout'] as const)('never publishes a bearer embedded in a %s approval response', async (status) => {
     const credential = 'private-approval-canary';
-    const handler = new InMemoryGovernedApprovalHandler(status);
+    const handler = new InMemoryApprovalHandler(status);
     vi.spyOn(handler, 'requestApproval').mockResolvedValue(createApprovalResult({
       status, approvalId: credential, auditId: `correlation-${credential}`, reason: `Provider response: ${credential}`,
       metadata: { continuation: credential },
     }));
     const execute = vi.fn(() => ({ ok: true }));
-    const { executor, audit } = await runtime(execute, { governedApprovalHandler: handler }, {
+    const { executor, audit } = await runtime(execute, { approvalHandler: handler, auditFailurePolicy: 'fail_open' }, {
       annotations: createAnnotations({ requiresApproval: true }),
     });
     const error = await executor.call(moduleId).catch((failure: unknown) => failure);
@@ -193,7 +193,7 @@ describe('governed credential lifecycle', () => {
 
   it.each(['verify', 'consume'] as const)('never publishes the supplied bearer in a failed %s result', async operation => {
     const credential = 'private-resume-canary';
-    const handler = new InMemoryGovernedApprovalHandler('approved');
+    const handler = new InMemoryApprovalHandler('approved');
     const verify = vi.spyOn(handler, 'verifyApproval').mockResolvedValue(operation === 'verify'
       ? { valid: false, status: 'rejected', reason: credential, approvalCorrelationId: credential }
       : { valid: true, status: 'approved', approvalCorrelationId: credential });
@@ -201,7 +201,7 @@ describe('governed credential lifecycle', () => {
       consumed: false, status: 'rejected', reason: credential, approvalCorrelationId: credential,
     });
     const execute = vi.fn(() => ({ ok: true }));
-    const { executor, registry, handle, audit } = await runtime(execute, { governedApprovalHandler: handler });
+    const { executor, registry, handle, audit } = await runtime(execute, { approvalHandler: handler });
     const error = await executor.call(moduleId, { _approval_token: credential }).catch((failure: unknown) => failure);
     expect(error).toMatchObject({ code: 'APPROVAL_DENIED' });
     expect(JSON.stringify(error)).not.toContain(credential);
@@ -217,10 +217,10 @@ describe('governed credential lifecycle', () => {
 
   it('fails closed without exposing an exception from credential verification', async () => {
     const credential = 'provider-private-approval-text';
-    const handler = new InMemoryGovernedApprovalHandler('approved');
+    const handler = new InMemoryApprovalHandler('approved');
     vi.spyOn(handler, 'verifyApproval').mockRejectedValue(new Error(credential));
     const execute = vi.fn(() => ({ ok: true }));
-    const { executor, audit } = await runtime(execute, { governedApprovalHandler: handler });
+    const { executor, audit } = await runtime(execute, { approvalHandler: handler });
     const error = await executor.call(moduleId, { _approval_token: credential }).catch((failure: unknown) => failure);
     expect(error).toMatchObject({ code: 'APPROVAL_DENIED' });
     expect(JSON.stringify(error)).not.toContain(credential);
@@ -239,15 +239,15 @@ describe('governed credential lifecycle', () => {
     const clock = new FakeClock(1000, 10_000);
     const token = new CancelToken();
     const started = deferred();
-    const complete = deferred<Awaited<ReturnType<InMemoryGovernedApprovalHandler['requestApproval']>>>();
-    const handler = new InMemoryGovernedApprovalHandler('approved');
+    const complete = deferred<Awaited<ReturnType<InMemoryApprovalHandler['requestApproval']>>>();
+    const handler = new InMemoryApprovalHandler('approved');
     vi.spyOn(handler, 'requestApproval').mockImplementation(() => {
       started.resolve();
       return complete.promise;
     });
     const execute = vi.fn(() => ({ ok: true }));
     const { executor, audit } = await runtime(execute, {
-      clock, settings: { globalTimeoutMs: 50 }, governedApprovalHandler: handler,
+      clock, settings: { globalTimeoutMs: 50 }, approvalHandler: handler,
     }, { annotations: createAnnotations({ requiresApproval: true }) });
     const result = expect(executor.call(moduleId, {}, Context.create(null, null, token)))
       .rejects.toMatchObject({
@@ -274,7 +274,7 @@ describe('governed credential lifecycle', () => {
     const token = new CancelToken();
     const consuming = deferred();
     const completeConsume = deferred<ApprovalConsumeResult>();
-    const handler = new InMemoryGovernedApprovalHandler('approved');
+    const handler = new InMemoryApprovalHandler('approved');
     vi.spyOn(handler, 'verifyApproval').mockResolvedValue({ valid: true, status: 'approved' });
     vi.spyOn(handler, 'consumeApproval').mockImplementation(() => {
       consuming.resolve();
@@ -282,7 +282,7 @@ describe('governed credential lifecycle', () => {
     });
     const execute = vi.fn(() => ({ ok: true }));
     const { executor, audit, registry, handle } = await runtime(execute, {
-      clock, settings: { globalTimeoutMs: 50 }, governedApprovalHandler: handler,
+      clock, settings: { globalTimeoutMs: 50 }, approvalHandler: handler,
     });
     const result = expect(executor.call(moduleId, { _approval_token: 'granted' }, Context.create(null, null, token)))
       .rejects.toMatchObject({ code: 'APPROVAL_DENIED', details: { executed: false } });
@@ -306,7 +306,7 @@ describe('governed credential lifecycle', () => {
     const consuming = deferred();
     const secondIntent = deferred();
     const records: AuditRecord[] = [];
-    const handler = new InMemoryGovernedApprovalHandler('approved');
+    const handler = new InMemoryApprovalHandler('approved');
     vi.spyOn(handler, 'verifyApproval').mockResolvedValue({ valid: true, status: 'approved' });
     const consume = vi.spyOn(handler, 'consumeApproval').mockImplementation(() => {
       consuming.resolve();
@@ -314,7 +314,7 @@ describe('governed credential lifecycle', () => {
     });
     const execute = vi.fn(() => ({ ok: true }));
     const { executor, registry, handle } = await runtime(execute, {
-      governedApprovalHandler: handler,
+      approvalHandler: handler,
       auditSink: { record(record) {
         records.push(record);
         if (record.phase === 'intent' && record.idempotencyKey === 'second') secondIntent.resolve();

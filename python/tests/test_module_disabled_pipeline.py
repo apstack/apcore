@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from apcore import AllowAllAuthorizer, NoopAuditSink
+from apcore import AllowAllAuthorizer, InMemoryAuditSink
 from apcore.errors import ModuleDisabledError
 from apcore.executor import Executor
 from apcore.registry import Registry
@@ -26,7 +26,7 @@ class TestModuleDisabledPipeline:
         """Calling a disabled module MUST raise ModuleDisabledError."""
         registry = Registry()
         registry.register("math.add", _EchoModule())
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=registry)
 
         registry.disable("math.add")
 
@@ -37,7 +37,7 @@ class TestModuleDisabledPipeline:
         """A non-disabled module must execute normally."""
         registry = Registry()
         registry.register("math.add", _EchoModule())
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=registry)
 
         result = executor.call("math.add", {"x": 1})
         assert result == {"echoed": {"x": 1}}
@@ -46,7 +46,7 @@ class TestModuleDisabledPipeline:
         """After re-enabling, the module should execute normally again."""
         registry = Registry()
         registry.register("math.add", _EchoModule())
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=registry)
 
         registry.disable("math.add")
         with pytest.raises(ModuleDisabledError):
@@ -61,7 +61,7 @@ class TestModuleDisabledPipeline:
         registry.register("math.add", _EchoModule(), version="1.0.0")
         registry.register("math.add", _EchoModule(), version="2.0.0")
         registry.disable("math.add", version_slot="1.0.0")
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=registry)
 
         with pytest.raises(ModuleDisabledError):
             executor.call("math.add", {}, version_hint="1.0.0")

@@ -1,6 +1,6 @@
 import { AllowAllAuthorizer, CallbackAuthorizer, DenyAllAuthorizer } from '../src/authorizer.js';
-import { InMemoryGovernedApprovalHandler } from '../src/approval.js';
-import { InMemoryAuditSink, NoopAuditSink } from '../src/audit.js';
+import { InMemoryApprovalHandler } from '../src/approval.js';
+import { InMemoryAuditSink } from '../src/audit.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -124,7 +124,7 @@ describe('capability discovery lifecycle and identity', () => {
   it('reports and enforces declared approval independently of the legacy strict setting', async () => {
     const { registry } = await fixtureRegistry();
     const policy = new ExecutionPolicy(null, { strict: false });
-    const executor = new Executor({ registry, policy, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
+    const executor = new Executor({ registry, policy, authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const context = requester();
 
     expect(executor.listCallable(context).items.map(item => item.accessHint)).toEqual([
@@ -135,8 +135,8 @@ describe('capability discovery lifecycle and identity', () => {
     const withApproval = new Executor({
       registry,
       authorizer: new AllowAllAuthorizer(),
-      auditSink: new NoopAuditSink(),
-      governedApprovalHandler: new InMemoryGovernedApprovalHandler('approved'),
+      auditSink: new InMemoryAuditSink(),
+      approvalHandler: new InMemoryApprovalHandler('approved'),
     });
     await expect(withApproval.call('demo.review', { message: 'test' }, context)).resolves.toEqual({});
   });
@@ -162,7 +162,7 @@ describe('capability discovery lifecycle and identity', () => {
           return { visible: allowed, accessHint: allowed ? 'allowed' : 'denied' };
         },
       );
-      const executor = new Executor({ registry, authorizer, auditSink: new NoopAuditSink() });
+      const executor = new Executor({ registry, authorizer, auditSink: new InMemoryAuditSink() });
       const other = requester().child('agent.other');
       await expect(executor.call('demo.echo', { message: 'test' }, other))
         .rejects.toMatchObject({ code: 'ACL_DENIED' });
@@ -199,7 +199,7 @@ describe('capability discovery lifecycle and identity', () => {
 
   it('rejects a continuation at its expiry boundary', async () => {
     const { registry } = await fixtureRegistry();
-    const executor = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
+    const executor = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const context = requester();
     const now = vi.spyOn(Date, 'now').mockReturnValue(1_000);
     try {
@@ -224,13 +224,13 @@ describe('capability discovery lifecycle and identity', () => {
     [{ readonly: null }, /filters must be booleans/i],
   ])('rejects invalid discovery options %j', async (options, error) => {
     const { registry } = await fixtureRegistry();
-    const executor = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
+    const executor = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     expect(() => executor.listCallable(null, options as CapabilitySearchOptions)).toThrow(error);
   });
 
   it('lists read-only capabilities and rejects malformed definition and cursor requests', async () => {
     const { registry } = await fixtureRegistry();
-    const executor = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
+    const executor = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     expect(executor.listCallable(null, { readonly: true }).items.map(item => item.moduleId)).toEqual(['demo.echo']);
     expect(() => executor.getCallableDefinitions(['demo.echo', 5] as unknown as string[]))
       .toThrow(/module IDs must be a list of strings/i);
@@ -245,7 +245,7 @@ describe('capability discovery lifecycle and identity', () => {
 
   it('rejects a capability provider that returns a non-list', async () => {
     const { registry } = await fixtureRegistry();
-    const executor = new Executor({ registry, capabilitySearchProvider: { search: () => 'demo.echo' as never }, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
+    const executor = new Executor({ registry, capabilitySearchProvider: { search: () => 'demo.echo' as never }, authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     expect(() => executor.listCallable()).toThrow(/search must return a list of module IDs/i);
   });
 
@@ -294,7 +294,7 @@ describe('capability discovery lifecycle and identity', () => {
         return { visible: allowed, accessHint: allowed ? 'allowed' : 'denied' };
       },
     );
-    const executor = new Executor({ registry, authorizer, auditSink: new NoopAuditSink() });
+    const executor = new Executor({ registry, authorizer, auditSink: new InMemoryAuditSink() });
     const context = requester();
 
     expect(executor.getCallableDefinition('demo.echo', context, '1.0.0')).toBeNull();
@@ -337,7 +337,7 @@ describe('capability discovery lifecycle and identity', () => {
   ] as CapabilitySearchOptions[])('applies structured filters before ranking: %j', async (options) => {
     const { registry } = await fixtureRegistry();
     const search = vi.fn(() => ['demo.echo', 'demo.review']);
-    const executor = new Executor({ registry, capabilitySearchProvider: { search }, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
+    const executor = new Executor({ registry, capabilitySearchProvider: { search }, authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const expected = options.tags ? 'demo.review' : 'demo.echo';
     const page = executor.listCallable(requester(), { ...options, query: ' Semantic Query ' });
     expect(search).toHaveBeenCalledExactlyOnceWith('semantic query', [expected]);

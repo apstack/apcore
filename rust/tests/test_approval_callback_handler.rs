@@ -15,9 +15,13 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use apcore::approval::{ApprovalHandler, ApprovalRequest, ApprovalResult, CallbackApprovalHandler};
+use apcore::approval::{
+    ApprovalBinding, ApprovalConsumeResult, ApprovalHandler, ApprovalRequest, ApprovalResult,
+    ApprovalVerification, InMemoryApprovalHandler,
+};
 use apcore::context::{Context, Identity};
 use apcore::errors::{ErrorCode, ModuleError};
+use async_trait::async_trait;
 use serde_json::json;
 
 fn make_request(module_id: &str) -> ApprovalRequest {
@@ -35,44 +39,97 @@ fn make_request(module_id: &str) -> ApprovalRequest {
 }
 
 // ---------------------------------------------------------------------------
-// #104 — the async, fallible constructor
+// 0.35 unified ApprovalHandler (CallbackApprovalHandler retired in §3.2)
 // ---------------------------------------------------------------------------
 
-// [callback-approval-async] `new` accepts an ordinary closure returning an
-// `async move` block. An approval decision that performs I/O now fits the
-// convenience handler in Rust, as it already did in Python and TypeScript.
-#[tokio::test]
-async fn new_accepts_an_async_callback_that_awaits() {
-    let handler = CallbackApprovalHandler::new(|req: ApprovalRequest| async move {
-        // A real handler would await a webhook here.
+#[derive(Debug)]
+struct AsyncFailHandler;
+
+#[async_trait]
+impl ApprovalHandler for AsyncFailHandler {
+    async fn request_approval(
+        &self,
+        _req: &ApprovalRequest,
+    ) -> Result<ApprovalResult, ModuleError> {
         tokio::task::yield_now().await;
-        Ok(ApprovalResult::approved(format!("slack:{}", req.module_id)))
-    });
-
-    let result = handler
-        .request_approval(&make_request("executor.crm.delete"))
-        .await
-        .expect("resolves");
-    assert_eq!(result.status, "approved");
-    assert_eq!(
-        result.approved_by.as_deref(),
-        Some("slack:executor.crm.delete")
-    );
-}
-
-// [callback-approval-fallible] The divergence #104 called the worse one: a
-// failing approval decision is now a first-class outcome, distinct from a
-// rejection. `Err` propagates out of `request_approval` rather than being
-// flattened into `"rejected"`.
-#[tokio::test]
-async fn an_async_callback_can_report_failure_rather_than_rejection() {
-    let handler = CallbackApprovalHandler::new(|_req: ApprovalRequest| async move {
-        Err::<ApprovalResult, _>(ModuleError::new(
+        Err(ModuleError::new(
             ErrorCode::GeneralInternalError,
             "approval service unreachable",
         ))
-    });
+    }
+    async fn verify_approval(
+        &self,
+        _: &str,
+        _: &ApprovalBinding,
+        _: i64,
+    ) -> Result<ApprovalVerification, ModuleError> {
+        Ok(ApprovalVerification {
+            valid: false,
+            status: "rejected".to_string(),
+            reason: Some("unsupported".to_string()),
+            approval_correlation_id: None,
+        })
+    }
+    async fn consume_approval(
+        &self,
+        _: &str,
+        _: &ApprovalBinding,
+        _: i64,
+    ) -> Result<ApprovalConsumeResult, ModuleError> {
+        Ok(ApprovalConsumeResult {
+            consumed: false,
+            status: "rejected".to_string(),
+            reason: Some("unsupported".to_string()),
+            approval_correlation_id: None,
+        })
+    }
+}
 
+#[derive(Debug)]
+struct CountingApproveHandler {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl ApprovalHandler for CountingApproveHandler {
+    async fn request_approval(&self, req: &ApprovalRequest) -> Result<ApprovalResult, ModuleError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(ctx) = &req.context {
+            ctx.data.write().insert("seen".to_string(), json!(true));
+        }
+        Ok(ApprovalResult::approved(format!("slack:{}", req.module_id)))
+    }
+    async fn verify_approval(
+        &self,
+        _: &str,
+        _: &ApprovalBinding,
+        _: i64,
+    ) -> Result<ApprovalVerification, ModuleError> {
+        Ok(ApprovalVerification {
+            valid: false,
+            status: "rejected".to_string(),
+            reason: Some("unsupported".to_string()),
+            approval_correlation_id: None,
+        })
+    }
+    async fn consume_approval(
+        &self,
+        _: &str,
+        _: &ApprovalBinding,
+        _: i64,
+    ) -> Result<ApprovalConsumeResult, ModuleError> {
+        Ok(ApprovalConsumeResult {
+            consumed: false,
+            status: "rejected".to_string(),
+            reason: Some("unsupported".to_string()),
+            approval_correlation_id: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn approval_handler_can_report_failure_rather_than_rejection() {
+    let handler = AsyncFailHandler;
     let err = handler
         .request_approval(&make_request("executor.crm.delete"))
         .await
@@ -81,127 +138,26 @@ async fn an_async_callback_can_report_failure_rather_than_rejection() {
     assert!(err.message.contains("approval service unreachable"));
 }
 
-// [callback-approval-sync] `new_sync` covers in-process decisions with no I/O,
-// and returns a Result for the same reason `new` does.
 #[tokio::test]
-async fn new_sync_accepts_a_synchronous_callback() {
-    let handler = CallbackApprovalHandler::new_sync(|req: &ApprovalRequest| {
-        Ok(if req.arguments.get("record_id").is_some() {
-            ApprovalResult::approved("policy")
-        } else {
-            ApprovalResult::rejected("no record_id")
-        })
-    });
-
-    let result = handler
-        .request_approval(&make_request("executor.crm.delete"))
-        .await
-        .expect("resolves");
-    assert_eq!(result.status, "approved");
-}
-
-#[tokio::test]
-async fn a_sync_callback_can_report_failure_too() {
-    let handler = CallbackApprovalHandler::new_sync(|_req: &ApprovalRequest| {
-        Err(ModuleError::new(
-            ErrorCode::GeneralInternalError,
-            "policy store unavailable",
-        ))
-    });
-
-    let err = handler
-        .request_approval(&make_request("a.b"))
-        .await
-        .expect_err("Err must propagate");
-    assert!(err.message.contains("policy store unavailable"));
-}
-
-// [callback-approval-dyn-coercion] Both constructors share one storage form,
-// so the struct stays non-generic and still coerces to `Box<dyn
-// ApprovalHandler>` / `Arc<dyn ApprovalHandler>` — the property that lets it
-// be handed to `Executor::set_approval_handler`.
-#[tokio::test]
-async fn both_constructors_coerce_to_the_trait_object() {
-    let handlers: Vec<Box<dyn ApprovalHandler>> = vec![
-        Box::new(CallbackApprovalHandler::new(
-            |_req: ApprovalRequest| async { Ok(ApprovalResult::approved("async")) },
-        )),
-        Box::new(CallbackApprovalHandler::new_sync(|_req| {
-            Ok(ApprovalResult::approved("sync"))
-        })),
+async fn approval_handler_coerces_to_trait_object_and_shares_context_data() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handlers: Vec<Arc<dyn ApprovalHandler>> = vec![
+        Arc::new(InMemoryApprovalHandler::new("approved")),
+        Arc::new(CountingApproveHandler {
+            calls: Arc::clone(&calls),
+        }),
     ];
 
-    for handler in &handlers {
-        let result = handler
-            .request_approval(&make_request("a.b"))
-            .await
-            .expect("resolves");
-        assert_eq!(result.status, "approved");
-    }
-
-    let _shared: Arc<dyn ApprovalHandler> = Arc::new(CallbackApprovalHandler::new_sync(|_req| {
-        Ok(ApprovalResult::approved("shared"))
-    }));
-}
-
-// [callback-approval-owned-request] The callback takes the request by value.
-// That clone shares `Context.data` (an `Arc<RwLock<…>>`), so the spec's
-// by-reference `data` semantics survive it.
-#[tokio::test]
-async fn the_owned_request_still_shares_context_data_by_reference() {
-    let request = make_request("a.b");
+    let request = make_request("executor.crm.delete");
     let ctx = request.context.clone().expect("context present");
     ctx.data.write().insert("seen".to_string(), json!(false));
 
-    let handler = CallbackApprovalHandler::new(|req: ApprovalRequest| async move {
-        let context = req.context.expect("the clone carries the context");
-        context.data.write().insert("seen".to_string(), json!(true));
-        Ok(ApprovalResult::approved("callback"))
-    });
-
-    handler.request_approval(&request).await.expect("resolves");
-
-    assert_eq!(
-        ctx.data.read().get("seen"),
-        Some(&json!(true)),
-        "Context.data sits behind an Arc<RwLock<…>>, so the request clone shares it and the \
-         spec's by-reference `data` semantics survive taking the request by value"
-    );
-}
-
-// [callback-approval-check-approval] Phase B is still unsupported, and says so
-// through the semantic constructor rather than a struct literal.
-#[tokio::test]
-async fn check_approval_rejects_with_a_reason() {
-    let handler =
-        CallbackApprovalHandler::new_sync(|_req| Ok(ApprovalResult::approved("callback")));
-
-    let result = handler.check_approval("tok-1").await.expect("resolves");
-    assert_eq!(result.status, "rejected");
-    assert!(result
-        .reason
-        .as_deref()
-        .expect("reason")
-        .contains("Phase B"));
-}
-
-// [callback-approval-called-once-per-request]
-#[tokio::test]
-async fn the_callback_runs_once_per_request() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&calls);
-    let handler = CallbackApprovalHandler::new(move |_req: ApprovalRequest| {
-        let counter = Arc::clone(&counter);
-        async move {
-            counter.fetch_add(1, Ordering::SeqCst);
-            Ok(ApprovalResult::approved("callback"))
-        }
-    });
-
-    for _ in 0..3 {
-        handler.request_approval(&make_request("a.b")).await.ok();
+    for handler in &handlers {
+        let result = handler.request_approval(&request).await.expect("resolves");
+        assert_eq!(result.status, "approved");
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ctx.data.read().get("seen"), Some(&json!(true)));
 }
 
 // ---------------------------------------------------------------------------

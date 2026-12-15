@@ -6,9 +6,9 @@ pub mod usage;
 
 pub use error_history::{
     compute_error_fingerprint, normalize_message, ErrorHistory, ErrorHistoryEntry,
-    ErrorHistoryPerceptionMiddleware,
+    ErrorHistoryObserver,
 };
 pub use threshold_alert::{
-    AlertEvent, AlertMetric, AlertState, AlertThreshold, ThresholdAlertMiddleware,
+    AlertEvent, AlertMetric, AlertState, AlertThreshold, ThresholdAlertObserver,
 };
-pub use usage::{ModuleUsageStats, UsageCollector, UsageMiddleware};
+pub use usage::{ModuleUsageStats, UsageCollector, UsageObserver};

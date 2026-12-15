@@ -219,11 +219,13 @@ The scanner locates `<stem>_meta.yaml` beside the module's canonical file, using
 
 ## Usage
 
+The following in-memory examples use a permissive authorizer and a no-op audit sink for local testing. Hosts discover filesystem modules through [Kit Toolkit](https://github.com/apstack/apcore-kit/blob/main/docs/toolkit/index.md) and register the resulting modules in Core.
+
 === "Python"
     ```python
     from pydantic import BaseModel
 
-    from apcore import Context, Executor, Registry
+    from apcore import AllowAllAuthorizer, Context, Executor, InMemoryAuditSink, Registry
 
 
     class AddInput(BaseModel):
@@ -245,7 +247,7 @@ The scanner locates `<stem>_meta.yaml` beside the module's canonical file, using
             return {"sum": inputs["a"] + inputs["b"]}
 
 
-    registry = Registry(extensions_dir="./extensions")
+    registry = Registry()
 
 
     def on_register(module_id: str, module: object) -> None:
@@ -260,17 +262,17 @@ The scanner locates `<stem>_meta.yaml` beside the module's canonical file, using
     mod = registry.get("math.add")                    # the AddModule instance
     descriptor = registry.get_definition("math.add")  # ModuleDescriptor
 
-    discovered = registry.discover()                  # modules found under ./extensions
+    executor = Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink())
+    import asyncio
 
-    executor = Executor(registry)
-    print(executor.call("math.add", {"a": 1, "b": 2}))  # {'sum': 3}
+    print(asyncio.run(executor.call("math.add", {"a": 1, "b": 2})))  # {'sum': 3}
     ```
 === "TypeScript"
     ```typescript
     import { Type } from "@sinclair/typebox";
-    import { Executor, Registry } from "apcore-js";
+    import { AllowAllAuthorizer, Executor, InMemoryAuditSink, Registry } from "apcore-js";
 
-    const registry = new Registry({ extensionsDir: "./extensions" });
+    const registry = new Registry();
 
     registry.on("register", (moduleId) => {
       console.log(`Registered: ${moduleId}`);
@@ -289,9 +291,9 @@ The scanner locates `<stem>_meta.yaml` beside the module's canonical file, using
     const mod = registry.get("math.add");
     const descriptor = registry.getDefinition("math.add");
 
-    const discovered = await registry.discover();         // modules found under ./extensions
-
-    const executor = new Executor({ registry });
+    const executor = new Executor({
+      registry, authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink(),
+    });
     console.log(await executor.call("math.add", { a: 1, b: 2 })); // { sum: 3 }
     ```
 === "Rust"
@@ -299,7 +301,7 @@ The scanner locates `<stem>_meta.yaml` beside the module's canonical file, using
     use std::sync::Arc;
 
     use apcore::registry::Registry;
-    use apcore::{Context, Executor, Module, ModuleError};
+    use apcore::{AllowAllAuthorizer, Context, Executor, GovernedConfig, InMemoryAuditSink, Module, ModuleError};
     use async_trait::async_trait;
     use serde_json::{json, Value};
 
@@ -338,7 +340,10 @@ The scanner locates `<stem>_meta.yaml` beside the module's canonical file, using
         let descriptor = registry.get_definition("math.add")?;   // Option<ModuleDescriptor>
         registry.off(handle);
 
-        let executor = Executor::new_default(Arc::new(registry));
+        let mut governance = GovernedConfig::default();
+        governance.authorizer = Some(Arc::new(AllowAllAuthorizer));
+        governance.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
+        let executor = Executor::in_memory_governed(registry, governance);
         let out = executor.call("math.add", json!({ "a": 1, "b": 2 }), None, None).await?;
         println!("{out} {module_ids:?} {filtered:?} {found} {}", descriptor.is_some());
         Ok(())

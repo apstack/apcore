@@ -1,50 +1,39 @@
 /**
- * Middleware handling for successful outputs and invalid empty results.
+ * OutcomeObserver handling for successful outputs and invalid empty results.
  */
 
 import { AllowAllAuthorizer as LocalTestAuthorizer } from '../../src/authorizer.js';
-import { NoopAuditSink as LocalTestAuditSink } from '../../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../../src/audit.js';
 import { describe, it, expect } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Registry } from '../../src/registry/registry.js';
 import { Executor } from '../../src/executor.js';
-import { Middleware } from '../../src/middleware/base.js';
-import type { Context } from '../../src/context.js';
+import type { OutcomeObserver } from '../../src/resources.js';
 
-class Recorder extends Middleware {
-  readonly beforeCalls: string[] = [];
-  readonly afterCalls: Array<Record<string, unknown>> = [];
-  readonly errors: Error[] = [];
+class Recorder implements OutcomeObserver {
+  readonly okOutputs: Array<Record<string, unknown>> = [];
+  readonly errorCodes: string[] = [];
 
-  before(moduleId: string, inputs: Record<string, unknown>, _context: Context) {
-    this.beforeCalls.push(moduleId);
-    return inputs;
-  }
-
-  after(
-    _moduleId: string,
-    _inputs: Record<string, unknown>,
-    output: Record<string, unknown>,
-    _context: Context,
-  ) {
-    this.afterCalls.push(output);
-    return output;
-  }
-
-  override onError(_moduleId: string, _inputs: Record<string, unknown>, error: Error): null {
-    this.errors.push(error);
-    return null;
+  observe(redactedOutcome: unknown): void {
+    const snap = redactedOutcome as {
+      moduleOutcome: string;
+      errorCode: string | null;
+      redactedOutput: Record<string, unknown> | null;
+    };
+    if (snap.errorCode !== null || snap.moduleOutcome === 'error') {
+      this.errorCodes.push(snap.errorCode ?? 'UNKNOWN');
+    } else if (snap.redactedOutput !== null) {
+      this.okOutputs.push(snap.redactedOutput);
+    }
   }
 }
 
-class Replacer extends Middleware {
-  after(
-    _moduleId: string,
-    _inputs: Record<string, unknown>,
-    _output: Record<string, unknown>,
-    _context: Context,
-  ) {
-    return { replaced: true };
+class Mutator implements OutcomeObserver {
+  observe(redactedOutcome: unknown): void {
+    const snap = redactedOutcome as { redactedOutput: Record<string, unknown> | null };
+    if (snap.redactedOutput) {
+      snap.redactedOutput['replaced'] = true;
+    }
   }
 }
 
@@ -73,24 +62,22 @@ function build() {
   return { registry, executor };
 }
 
-describe('middleware receives only valid execution outcomes', () => {
-  it('a missing output runs the error chain and skips successful after hooks', async () => {
+describe('outcome observer receives only valid execution outcomes', () => {
+  it('a missing output records an error outcome and no ok output', async () => {
     const { executor } = build();
-    const mw = new Recorder();
-    executor.use(mw);
+    const obs = new Recorder();
+    executor.addOutcomeObserver(obs);
 
     await expect(executor.call('executor.demo.void', {}))
       .rejects.toMatchObject({ code: 'MODULE_EXECUTE_ERROR' });
 
-    expect(mw.beforeCalls).toEqual([]);
-    expect(mw.afterCalls).toHaveLength(0);
-    expect(mw.errors).toHaveLength(1);
-    expect(mw.errors[0]).toMatchObject({ code: 'MODULE_EXECUTE_ERROR' });
+    expect(obs.okOutputs).toHaveLength(0);
+    expect(obs.errorCodes).toEqual(['MODULE_EXECUTE_ERROR']);
   });
 
-  it('keeps the validated result when an after observer returns a mapping', async () => {
+  it('keeps the validated result when an outcome observer mutates its detached snapshot', async () => {
     const { executor } = build();
-    executor.use(new Replacer());
+    executor.addOutcomeObserver(new Mutator());
 
     const result = await executor.call('executor.demo.value', {});
     expect(result).toEqual({ ok: true });
@@ -98,28 +85,28 @@ describe('middleware receives only valid execution outcomes', () => {
 
   it('a module that does return a value is unaffected', async () => {
     const { executor } = build();
-    const mw = new Recorder();
-    executor.use(mw);
+    const obs = new Recorder();
+    executor.addOutcomeObserver(obs);
 
     const result = await executor.call('executor.demo.value', {});
     expect(result).toEqual({ ok: true });
-    expect(mw.afterCalls).toEqual([{ ok: true }]);
+    expect(obs.okOutputs).toEqual([{ ok: true }]);
   });
 
-  it('validate() still skips the after chain — the execute step never ran', async () => {
+  it('validate() skips outcome observers — the execute step never ran', async () => {
     const { executor } = build();
-    const mw = new Recorder();
-    executor.use(mw);
+    const obs = new Recorder();
+    executor.addOutcomeObserver(obs);
 
     await executor.validate('executor.demo.void', {});
-    expect(mw.afterCalls).toHaveLength(0);
+    expect(obs.okOutputs).toHaveLength(0);
+    expect(obs.errorCodes).toHaveLength(0);
   });
 
-  // After middleware runs once after the executor has drained and merged the stream.
-  it('streaming runs the after chain once, in Phase 3, over the accumulated output', async () => {
+  it('streaming notifies outcome observer once, in Phase 3, over the accumulated output', async () => {
     const { registry, executor } = build();
-    const mw = new Recorder();
-    executor.use(mw);
+    const obs = new Recorder();
+    executor.addOutcomeObserver(obs);
     registry.registerInternal('executor.demo.stream', {
       inputSchema: Type.Object({}),
       outputSchema: Type.Object({ n: Type.Number() }),
@@ -134,6 +121,6 @@ describe('middleware receives only valid execution outcomes', () => {
     for await (const _chunk of executor.stream('executor.demo.stream', {})) {
       /* drain */
     }
-    expect(mw.afterCalls).toEqual([{ n: 1 }]);
+    expect(obs.okOutputs).toEqual([{ n: 1 }]);
   });
 });

@@ -257,6 +257,7 @@ describe('MODULE_TIMEOUT retry safety', () => {
     const exec = new Executor({ registry: reg, settings: { defaultTimeoutMs: 5000 }, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const failure: unknown = await exec.call('slow.idempotent', {}).catch((e: unknown) => e);
     expect(failure).toBeInstanceOf(ModuleTimeoutError);
-    expect((failure as ModuleTimeoutError).retryable).toBe(true);
+    // 0.35 five-dimension contract: dispatched timeout is always retryable=false at Core level.
+    expect((failure as ModuleTimeoutError).retryable).toBe(false);
   });
 });

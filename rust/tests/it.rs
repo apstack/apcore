@@ -26,6 +26,8 @@ mod artifact_reference_spec;
 mod call_chain_guard_spec;
 #[path = "cancellation_spec.rs"]
 mod cancellation_spec;
+#[path = "checkpoint_a.rs"]
+mod checkpoint_a;
 #[path = "conformance_env.rs"]
 mod conformance_env;
 #[path = "conformance_high_drift.rs"]
@@ -34,8 +36,18 @@ mod conformance_high_drift;
 mod context_object_spec;
 #[path = "context_serialization_test.rs"]
 mod context_serialization_test;
-#[path = "core_executor_spec.rs"]
-mod core_executor_spec;
+#[path = "regression_035_review.rs"]
+mod regression_035_review;
+#[path = "test_approval_request_fields_conformance.rs"]
+mod test_approval_request_fields_conformance;
+#[path = "w4_extensions.rs"]
+mod w4_extensions;
+// Retired in 0.35 (tested private apcore::pipeline / apcore::middleware / apcore::builtin_steps):
+// core_executor_spec, middleware_system_spec, test_approval_decision_event,
+// test_approval_gate_decides_from_live_module, test_approval_request_caller_id_action,
+// test_approval_request_live_module_metadata,
+// test_builtin_steps, test_middleware*, test_pipeline*, test_spec_decision_followup,
+// test_governance_state, test_gate_step_configure.
 #[path = "decorator_bindings_spec.rs"]
 mod decorator_bindings_spec;
 #[path = "deep_chain_v150_spec.rs"]
@@ -51,8 +63,6 @@ mod identity_immutable_test;
 mod identity_system_spec;
 #[path = "integration_test.rs"]
 mod integration_test;
-#[path = "middleware_system_spec.rs"]
-mod middleware_system_spec;
 #[path = "module_interface_spec.rs"]
 mod module_interface_spec;
 #[path = "policy_governance.rs"]
@@ -67,25 +77,13 @@ mod streaming_spec;
 mod test_approval;
 #[path = "test_approval_callback_handler.rs"]
 mod test_approval_callback_handler;
-#[path = "test_approval_decision_event.rs"]
-mod test_approval_decision_event;
-#[path = "test_approval_gate_decides_from_live_module.rs"]
-mod test_approval_gate_decides_from_live_module;
 #[path = "test_canonicalize_name.rs"]
 mod test_canonicalize_name;
 #[path = "test_module_output_normalization.rs"]
 mod test_module_output_normalization;
 
-#[path = "test_approval_request_caller_id_action.rs"]
-mod test_approval_request_caller_id_action;
-#[path = "test_approval_request_fields_conformance.rs"]
-mod test_approval_request_fields_conformance;
-#[path = "test_approval_request_live_module_metadata.rs"]
-mod test_approval_request_live_module_metadata;
 #[path = "test_binding_declarations_survive_registration.rs"]
 mod test_binding_declarations_survive_registration;
-#[path = "test_builtin_steps.rs"]
-mod test_builtin_steps;
 #[path = "test_call_chain_guard.rs"]
 mod test_call_chain_guard;
 #[path = "test_cancel.rs"]
@@ -122,33 +120,12 @@ mod test_id_conflict_reserved_words_conformance;
 mod test_inject_inbound_flags;
 #[path = "test_inject_malformed_parent_id.rs"]
 mod test_inject_malformed_parent_id;
-#[path = "test_middleware.rs"]
-mod test_middleware;
-#[path = "test_middleware_duplicate_detection.rs"]
-mod test_middleware_duplicate_detection;
-#[path = "test_middleware_hardening_conformance.rs"]
-mod test_middleware_hardening_conformance;
-mod test_middleware_identity_removal;
-#[path = "test_middleware_on_error_single_site.rs"]
-mod test_middleware_on_error_single_site;
 #[path = "test_module.rs"]
 mod test_module;
 #[path = "test_module_lifecycle_conformance.rs"]
 mod test_module_lifecycle_conformance;
 #[path = "test_observability_hardening_conformance.rs"]
 mod test_observability_hardening_conformance;
-#[path = "test_pipeline_failfast.rs"]
-mod test_pipeline_failfast;
-#[path = "test_pipeline_hardening_conformance.rs"]
-mod test_pipeline_hardening_conformance;
-#[path = "test_pipeline_step_middleware.rs"]
-mod test_pipeline_step_middleware;
-#[path = "test_pipeline_step_middleware_conformance.rs"]
-mod test_pipeline_step_middleware_conformance;
-#[path = "test_pipeline_tasks.rs"]
-mod test_pipeline_tasks;
-#[path = "test_pipeline_types.rs"]
-mod test_pipeline_types;
 #[path = "test_policy_call_site.rs"]
 mod test_policy_call_site;
 #[path = "test_preflight_disclosure_conformance.rs"]
@@ -169,8 +146,6 @@ mod test_registration_dependencies;
 mod test_registry;
 #[path = "test_registry_load_ordering.rs"]
 mod test_registry_load_ordering;
-#[path = "test_retry_signal.rs"]
-mod test_retry_signal;
 #[path = "test_schema_export_envelope_conformance.rs"]
 mod test_schema_export_envelope_conformance;
 #[path = "test_schema_exporter.rs"]
@@ -189,14 +164,10 @@ mod test_schema_validator;
 mod test_serde_wire_format;
 #[path = "test_single_sdk_defects.rs"]
 mod test_single_sdk_defects;
-#[path = "test_spec_decision_followup.rs"]
-mod test_spec_decision_followup;
 #[path = "test_stream_chunk_reject.rs"]
 mod test_stream_chunk_reject;
 #[path = "test_stream_completion.rs"]
 mod test_stream_completion;
-#[path = "test_stream_phase1_on_error.rs"]
-mod test_stream_phase1_on_error;
 #[path = "test_streaming_interface.rs"]
 mod test_streaming_interface;
 #[path = "test_suspend_resume.rs"]
@@ -211,9 +182,6 @@ mod test_trace_context_conformance;
 mod test_true_streaming;
 #[path = "test_unified_registry.rs"]
 mod test_unified_registry;
-
-#[path = "test_governance_state.rs"]
-mod test_governance_state;
 
 #[path = "test_governance_state_conformance.rs"]
 mod test_governance_state_conformance;
@@ -232,9 +200,6 @@ mod test_registry_describe_d77;
 
 #[path = "test_gate_provider_binding_conformance.rs"]
 mod test_gate_provider_binding_conformance;
-
-#[path = "test_gate_step_configure.rs"]
-mod test_gate_step_configure;
 
 #[path = "test_logging_middleware_redaction.rs"]
 mod test_logging_middleware_redaction;

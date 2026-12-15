@@ -91,7 +91,15 @@ describe('dist entry points exist', () => {
   }, IMPORT_TIMEOUT_MS);
 
   it('ships exactly the portable Core exports and their declarations', () => {
-    expect(Object.keys(pkg.exports).sort()).toEqual(['.', './context-keys', './core', './perception']);
+    expect(Object.keys(pkg.exports).sort()).toEqual([
+      '.',
+      './context-keys',
+      './contract',
+      './core',
+      './experimental',
+      './perception',
+      './runtime',
+    ]);
     expect(pkg.peerDependencies).toBeUndefined();
     for (const [subpath, entry] of Object.entries(pkg.exports) as [string, { types: string; default: string }][]) {
       expect(existsSync(resolve(ROOT, entry.types)), subpath).toBe(true);
@@ -151,7 +159,12 @@ describe('dist exports are loadable', () => {
     expect(mod.AllowAllAuthorizer).toBeTypeOf('function');
     expect(mod).not.toHaveProperty('ACL');
     expect(mod.CancelToken).toBeDefined();
-    expect(mod.MiddlewareManager).toBeDefined();
+    expect(mod).not.toHaveProperty('MiddlewareManager');
+    expect(mod).not.toHaveProperty('Middleware');
+    expect(mod).not.toHaveProperty('ExecutionStrategy');
+    expect(mod).not.toHaveProperty('PipelineEngine');
+    expect(mod).not.toHaveProperty('AutoApproveHandler');
+    expect(mod).not.toHaveProperty('NoopAuditSink');
     expect(mod).not.toHaveProperty('ExtensionManager');
     expect(mod).not.toHaveProperty('AsyncTaskManager');
     expect(mod).not.toHaveProperty('BindingLoader');

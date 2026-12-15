@@ -4,21 +4,19 @@ from __future__ import annotations
 
 import re
 
-from apcore import AllowAllAuthorizer, NoopAuditSink
+from apcore import AllowAllAuthorizer, InMemoryAuditSink, Observer
 from apcore.context import Context
 from apcore.executor import Executor
-from apcore.middleware import Middleware
 
 
-class _ContextRecorder(Middleware):
-    """Captures context objects from after() calls."""
+class _TraceRecorder(Observer):
+    """Captures trace IDs from Step 11 outcome observations."""
 
     def __init__(self):
-        self.contexts: list[Context] = []
+        self.trace_ids: list[str] = []
 
-    def after(self, module_id, inputs, output, context):
-        self.contexts.append(context)
-        return None
+    def observe(self, redacted_outcome):
+        self.trace_ids.append(redacted_outcome["trace_id"])
 
 
 class TestEndToEndFlow:
@@ -29,13 +27,16 @@ class TestEndToEndFlow:
         assert result == {"message": "Hello, Alice!"}
 
     def test_trace_id_is_32_hex_format(self, int_registry):
-        recorder = _ContextRecorder()
+        recorder = _TraceRecorder()
         executor = Executor(
-            authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=int_registry, middlewares=[recorder]
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=InMemoryAuditSink(),
+            registry=int_registry,
+            outcome_observers=[recorder],
         )
         executor.call("greet", {"name": "Alice"})
-        assert len(recorder.contexts) == 1
-        trace_id = recorder.contexts[0].trace_id
+        assert len(recorder.trace_ids) == 1
+        trace_id = recorder.trace_ids[0]
         pattern = r"^[0-9a-f]{32}$"
         assert re.match(pattern, trace_id)
 
@@ -54,11 +55,14 @@ class TestEndToEndFlow:
         assert grandchild.call_chain == ["module.a", "module.b"]
 
     def test_fresh_context_no_state_leakage(self, int_registry):
-        recorder = _ContextRecorder()
+        recorder = _TraceRecorder()
         executor = Executor(
-            authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=int_registry, middlewares=[recorder]
+            authorizer=AllowAllAuthorizer(),
+            audit_sink=InMemoryAuditSink(),
+            registry=int_registry,
+            outcome_observers=[recorder],
         )
         executor.call("greet", {"name": "Alice"})
         executor.call("greet", {"name": "Bob"})
-        assert len(recorder.contexts) == 2
-        assert recorder.contexts[0].trace_id != recorder.contexts[1].trace_id
+        assert len(recorder.trace_ids) == 2
+        assert recorder.trace_ids[0] != recorder.trace_ids[1]

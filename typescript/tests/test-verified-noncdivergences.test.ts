@@ -10,7 +10,7 @@
  */
 
 import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
-import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, it, expect, afterAll } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -18,7 +18,7 @@ import { tmpdir } from 'node:os';
 import { Type } from '@sinclair/typebox';
 import { Registry } from '../src/registry/registry.js';
 import { Executor } from '../src/executor.js';
-import { Middleware } from '../src/middleware/base.js';
+import type { OutcomeObserver } from '../src/resources.js';
 import { ExecutionCancelledError } from '../src/cancel.js';
 import { SchemaValidationError, ConfigNotFoundError } from '../src/errors.js';
 import { scanExtensions } from './fixtures/legacy-scanner.js';
@@ -35,11 +35,9 @@ const STREAMER = {
   execute: () => ({ n: 0 }),
 };
 
-class ThrowsInAfter extends Middleware {
-  constructor(private readonly _error: Error) {
-    super();
-  }
-  after(): Record<string, unknown> {
+class ThrowsInObserver implements OutcomeObserver {
+  constructor(private readonly _error: Error) {}
+  observe(): void {
     throw this._error;
   }
 }
@@ -55,7 +53,7 @@ describe('governed stream after observers', () => {
     const registry = new Registry();
     registry.registerInternal('executor.demo.stream', STREAMER);
     const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
-    executor.use(new ThrowsInAfter(new ExecutionCancelledError()));
+    executor.addOutcomeObserver(new ThrowsInObserver(new ExecutionCancelledError()));
 
     const stream = executor.streamWithCompletion('executor.demo.stream', {});
     await expect(drain(stream.chunks)).resolves.toBe(2);
@@ -70,7 +68,7 @@ describe('governed stream after observers', () => {
     const registry = new Registry();
     registry.registerInternal('executor.demo.stream', STREAMER);
     const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
-    executor.use(new ThrowsInAfter(new SchemaValidationError('boom', [])));
+    executor.addOutcomeObserver(new ThrowsInObserver(new SchemaValidationError('boom', [])));
 
     // Chunks are already delivered and cannot be recalled, so the post-stream
     // failure is logged rather than raised.

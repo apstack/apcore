@@ -4,8 +4,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import { InMemoryGovernedApprovalHandler } from '../src/approval.js';
-import { NoopAuditSink } from '../src/audit.js';
+import { InMemoryApprovalHandler } from '../src/approval.js';
+import { InMemoryAuditSink } from '../src/audit.js';
 import { AllowAllAuthorizer, DenyAllAuthorizer } from '../src/authorizer.js';
 import { Executor } from '../src/executor.js';
 import { Registry } from '../src/registry/registry.js';
@@ -48,9 +48,9 @@ describe('conformance: gate_provider_binding.json', () => {
     const executor = new Executor({
       registry,
       authorizer: setup.authorizer === null ? null : authorizers[setup.authorizer](),
-      governedApprovalHandler: setup.approval_decision === null
-        ? null : new InMemoryGovernedApprovalHandler(setup.approval_decision),
-      auditSink: new NoopAuditSink(),
+      approvalHandler: setup.approval_decision === null
+        ? null : new InMemoryApprovalHandler(setup.approval_decision),
+      auditSink: new InMemoryAuditSink(),
     });
 
     const call = executor.call(moduleId);
@@ -75,7 +75,7 @@ describe('conformance: gate_provider_binding.json', () => {
       outputSchema: { type: 'object' },
       execute: () => ({ ok: true }),
     });
-    const auditSink = new NoopAuditSink();
+    const auditSink = new InMemoryAuditSink();
     const denying = new Executor({ registry, auditSink, authorizer: new DenyAllAuthorizer() });
     const allowing = new Executor({ registry, auditSink, authorizer: new AllowAllAuthorizer() });
     await expect(denying.call(moduleId)).rejects.toMatchObject({ code: 'ACL_DENIED' });

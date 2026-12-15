@@ -4,7 +4,7 @@ import pytest
 
 from apcore import AllowAllAuthorizer, AuthorizationDecision, CallbackAuthorizer, InMemoryAuditSink
 from apcore._audit_identity import _audit_payload_extras
-from apcore.approval import ApprovalRequest, ApprovalResult, InMemoryGovernedApprovalHandler
+from apcore.approval import ApprovalRequest, ApprovalResult, InMemoryApprovalHandler
 from apcore.context import Context, Identity
 from apcore.errors import ACLDeniedError, ApprovalDeniedError, ApprovalPendingError, InvalidInputError
 from apcore.executor import Executor
@@ -87,14 +87,14 @@ async def test_scoped_identity_requires_governed_execution() -> None:
             async for _ in legacy.stream("test.run", {}, Context.create(identity)):
                 pytest.fail("A legacy executor must reject scoped callers")
 
-    with Executor(registry, governed=True, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink()) as governed:
+    with Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink()) as governed:
         assert await governed.call_async("test.run", {}, Context.create(identity)) == {"actor": "test.actor"}
         assert governed.get_callable_descriptor("test.run", Context.create(identity)) is not None
 
 
 @pytest.mark.asyncio
 async def test_governed_approval_is_bound_to_the_delegated_authority() -> None:
-    class Approval(InMemoryGovernedApprovalHandler):
+    class Approval(InMemoryApprovalHandler):
         async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
             assert request.binding is not None and request.context.identity is not None
             assert request.context.identity.attrs["key"] == "private"
@@ -109,8 +109,9 @@ async def test_governed_approval_is_bound_to_the_delegated_authority() -> None:
     handler = Approval()
     authorizer = CallbackAuthorizer(lambda request: AuthorizationDecision(verdict="require_approval"))
     with Executor(
-        registry, governed=True, authorizer=authorizer, audit_sink=InMemoryAuditSink(),
-        governed_approval_handler=handler,
+        registry, authorizer=authorizer, audit_sink=InMemoryAuditSink(),
+        audit_failure_policy="fail_open",
+        approval_handler=handler,
     ) as executor:
         with pytest.raises(ApprovalPendingError):
             await executor.call_async("test.run", {}, Context.create(original))

@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from apcore import AllowAllAuthorizer, NoopAuditSink
+from apcore import AllowAllAuthorizer, InMemoryAuditSink
 from apcore.context import Context
 from apcore.errors import ModuleError, ModuleExecuteError, SchemaValidationError
 from apcore.executor import Executor
@@ -163,7 +163,7 @@ class TestPropagateErrorExecutorIntegration:
 
         registry = Registry()
         registry.register("test.raising", RaisingModule())
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=registry)
 
         with pytest.raises(ModuleExecuteError) as exc_info:
             executor.call("test.raising", {})
@@ -186,7 +186,7 @@ class TestPropagateErrorExecutorIntegration:
 
         registry = Registry()
         registry.register("test.schema_fail", SchemaFailModule())
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=registry)
 
         with pytest.raises(SchemaValidationError) as exc_info:
             executor.call("test.schema_fail", {})

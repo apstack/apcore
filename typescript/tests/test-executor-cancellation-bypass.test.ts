@@ -6,19 +6,18 @@
  */
 
 import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
-import { InMemoryAuditSink, NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { InMemoryAuditSink, InMemoryAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, expect, it, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Executor } from '../src/executor.js';
 import { Registry } from '../src/registry/registry.js';
-import { Middleware } from '../src/middleware/base.js';
+import type { OutcomeObserver } from '../src/resources.js';
 import { ExecutionCancelledError } from '../src/cancel.js';
 
-class AlwaysRecoverMiddleware extends Middleware {
-  recovered = false;
-  override onError(): Record<string, unknown> | null {
-    this.recovered = true;
-    return { recovered: true };
+class NonSuppressingObserver implements OutcomeObserver {
+  readonly outcomes: Array<Record<string, unknown>> = [];
+  observe(redactedOutcome: unknown): void {
+    this.outcomes.push(redactedOutcome as Record<string, unknown>);
   }
 }
 
@@ -36,24 +35,25 @@ function makeCancellingRegistry(id: string): Registry {
   return reg;
 }
 
-describe('D-20 cancellation bypasses on_error (A-D-003 call)', () => {
-  it('does not notify error observers when the module cancels', async () => {
+describe('D-20 cancellation propagates without suppression (A-D-003 call)', () => {
+  it('propagates ExecutionCancelledError while read-only observer sees cancelled outcome', async () => {
     const reg = makeCancellingRegistry('test.cancel');
-    const mw = new AlwaysRecoverMiddleware();
+    const obs = new NonSuppressingObserver();
     const exec = new Executor({ registry: reg, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
-    exec.use(mw);
+    exec.addOutcomeObserver(obs);
 
     await expect(exec.call('test.cancel', {})).rejects.toBeInstanceOf(ExecutionCancelledError);
-    expect(mw.recovered).toBe(false);
+    expect(obs.outcomes).toHaveLength(1);
+    expect(obs.outcomes[0]).toMatchObject({ moduleOutcome: 'cancelled', errorCode: 'EXECUTION_CANCELLED' });
   });
 });
 
-describe('D-20 cancellation bypasses on_error (A-D-004 stream)', () => {
-  it('does not notify error observers when unary fallback cancels', async () => {
+describe('D-20 cancellation propagates without suppression (A-D-004 stream)', () => {
+  it('propagates ExecutionCancelledError when unary fallback cancels', async () => {
     const reg = makeCancellingRegistry('test.cancel.stream');
-    const mw = new AlwaysRecoverMiddleware();
+    const obs = new NonSuppressingObserver();
     const exec = new Executor({ registry: reg, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
-    exec.use(mw);
+    exec.addOutcomeObserver(obs);
 
     await expect(async () => {
       // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -61,21 +61,23 @@ describe('D-20 cancellation bypasses on_error (A-D-004 stream)', () => {
         // drain
       }
     }).rejects.toBeInstanceOf(ExecutionCancelledError);
-    expect(mw.recovered).toBe(false);
+    expect(obs.outcomes).toHaveLength(1);
+    expect(obs.outcomes[0]).toMatchObject({ moduleOutcome: 'cancelled', errorCode: 'EXECUTION_CANCELLED' });
   });
 });
 
-describe('D-20 cancellation bypasses on_error (callWithTrace)', () => {
-  it('does not notify error observers when the traced module cancels', async () => {
+describe('D-20 cancellation propagates without suppression (callWithTrace)', () => {
+  it('propagates ExecutionCancelledError when traced module cancels', async () => {
     const reg = makeCancellingRegistry('test.cancel.trace');
-    const mw = new AlwaysRecoverMiddleware();
+    const obs = new NonSuppressingObserver();
     const exec = new Executor({ registry: reg, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
-    exec.use(mw);
+    exec.addOutcomeObserver(obs);
 
     await expect(exec.callWithTrace('test.cancel.trace', {})).rejects.toBeInstanceOf(
       ExecutionCancelledError,
     );
-    expect(mw.recovered).toBe(false);
+    expect(obs.outcomes).toHaveLength(1);
+    expect(obs.outcomes[0]).toMatchObject({ moduleOutcome: 'cancelled', errorCode: 'EXECUTION_CANCELLED' });
   });
 });
 

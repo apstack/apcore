@@ -21,7 +21,7 @@ import * as path from 'node:path';
 import { Type } from '@sinclair/typebox';
 import { Executor } from '../src/executor.js';
 import { Registry } from '../src/registry/registry.js';
-import { Middleware } from '../src/middleware/base.js';
+import type { OutcomeObserver } from '../src/resources.js';
 import { ExecutionCancelledError } from '../src/cancel.js';
 import { findFixturesRoot } from './spec-repo.js';
 
@@ -31,16 +31,15 @@ function loadFixture(name: string): any {
   return JSON.parse(fs.readFileSync(path.join(FIXTURES_ROOT, `${name}.json`), 'utf-8'));
 }
 
-/** on_error middleware that records invocation and would otherwise recover. */
-class RecordingRecoverMiddleware extends Middleware {
-  onErrorInvoked = false;
-  override onError(): Record<string, unknown> | null {
-    this.onErrorInvoked = true;
-    return { recovered: true };
+/** Read-only OutcomeObserver that records settled outcomes and cannot recover cancellation. */
+class RecordingObserver implements OutcomeObserver {
+  readonly outcomes: Array<Record<string, unknown>> = [];
+  observe(redactedOutcome: unknown): void {
+    this.outcomes.push(redactedOutcome as Record<string, unknown>);
   }
 }
 
-describe('Conformance: callWithTrace cancellation bypasses on_error (A-D-001)', () => {
+describe('Conformance: callWithTrace cancellation cannot be suppressed (A-D-001)', () => {
   const fixture = loadFixture('executor_trace_cancellation');
 
   fixture.test_cases.forEach((tc: any) => {
@@ -56,10 +55,10 @@ describe('Conformance: callWithTrace cancellation bypasses on_error (A-D-001)', 
         },
       });
 
-      const mw = new RecordingRecoverMiddleware();
+      const obs = new RecordingObserver();
       const auditSink = new InMemoryAuditSink();
       const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink });
-      executor.use(mw);
+      executor.addOutcomeObserver(obs);
 
       let thrown: unknown = null;
       try {
@@ -72,8 +71,10 @@ describe('Conformance: callWithTrace cancellation bypasses on_error (A-D-001)', 
       expect(thrown).toBeInstanceOf(ExecutionCancelledError);
       expect((thrown as ExecutionCancelledError).code).toBe(tc.expected_error);
 
-      // (2) the recording on_error middleware was NOT invoked (bypassed).
-      expect(mw.onErrorInvoked).toBe(tc.expected_on_error_invoked);
+      // (2) legacy on_error recovery chain is retired; OutcomeObserver is read-only.
+      expect(tc.expected_on_error_invoked).toBe(false);
+      expect(obs.outcomes).toHaveLength(1);
+      expect(obs.outcomes[0]).toMatchObject({ moduleOutcome: 'cancelled', errorCode: tc.expected_error });
       expect(auditSink.records.at(-1)).toMatchObject({
         phase: 'outcome', outcome: 'cancelled', errorCode: tc.expected_error,
       });

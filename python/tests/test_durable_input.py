@@ -14,7 +14,7 @@ from apcore import (
     Executor,
     Identity,
     InMemoryAuditSink,
-    InMemoryGovernedApprovalHandler,
+    InMemoryApprovalHandler,
     InputRequiredError,
     InputResume,
     ModuleError,
@@ -168,15 +168,15 @@ async def test_governed_resume_rechecks_current_authority_and_approval(monkeypat
     original, latest = _Work(), _Work()
     await registry.register_async(_MODULE, original, version="1.0.0")
     await registry.register_async(_MODULE, latest, version="2.0.0")
-    handler = InMemoryGovernedApprovalHandler(default_decision="pending")
+    handler = InMemoryApprovalHandler(default_decision="pending")
     request_approval = AsyncMock(wraps=handler.request_approval)
     monkeypatch.setattr(handler, "request_approval", request_approval)
     with Executor(
         registry,
-        governed=True,
         authorizer=CallbackAuthorizer(authorize),
         audit_sink=InMemoryAuditSink(),
-        governed_approval_handler=handler,
+        audit_failure_policy="fail_open",
+        approval_handler=handler,
     ) as executor:
         revoked = replace(_OWNER, roles=())
         for arguments, actor, version, error in (

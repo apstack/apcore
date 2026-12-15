@@ -5,7 +5,7 @@ description: "Two ways to turn existing code into modules: function wrapping (Py
 # Decorator and YAML Bindings
 
 !!! info "0.35 Architecture Transition"
-    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, `@module` / `module()` / `FunctionModule` callable wrapping and type-inference schema generation remain in **Core**, while file-based YAML `BindingLoader` migrates to **`apcore-kit/toolkit`** (deduplicated with both scan and register entry points). See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+    Core wraps programmatically supplied functions. YAML bindings are loaded by Kit Toolkit. In `apcore 0.35.0`, `@module` / `module()` / `FunctionModule` callable wrapping and type-inference schema generation remain in **Core**, while file-based YAML `BindingLoader` migrates to **`apcore-kit/toolkit`** (deduplicated with both scan and register entry points). See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
 
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §5.11 Function-based Module Definition / §5.12 External Schema Binding.
@@ -18,7 +18,7 @@ Besides implementing the Module interface directly, apcore offers two ways to tu
 - **Function wrapping** (§5.11) uses a callable as a module. Python infers schemas from type hints, TypeScript can infer schemas at build time, and Rust derives schemas from the input and output types.
 - **Binding files** (§5.12) — declare modules in a YAML file that maps a `module_id` to a `target` callable, with no change to the target's code. The host binding loader turns these declarations into callable modules.
 
-Both paths produce `FunctionModule` instances that run through the full execution pipeline (ACL, approval, middleware, validation).
+Both paths produce `FunctionModule` instances that run through the governed pipeline for authorization, validation, approval, and audit.
 
 ## Function wrapping
 
@@ -136,7 +136,7 @@ Both `client.module(options)` and the package-level `module(options)` return a `
 Use `inferModuleSchemas` from `apcore-kit/toolkit` with a TypeScript `Program` to infer schemas before the compiler erases types. Put the callable in the `execute` property of an inline options object passed to the named `module` export. The compiler takes the input schema from the callable's first parameter and the output schema from its awaited return type. An explicit schema in the options takes precedence.
 
 ```typescript
-import { AllowAllAuthorizer, APCore, NoopAuditSink, module } from "apcore-js";
+import { APCore, AllowAllAuthorizer, InMemoryAuditSink, module } from "apcore-js";
 
 function toUpper(input: { text: string }): { result: string } {
   return { result: input.text.toUpperCase() };
@@ -144,7 +144,7 @@ function toUpper(input: { text: string }): { result: string } {
 
 const client = new APCore({
   authorizer: new AllowAllAuthorizer(),
-  auditSink: new NoopAuditSink(),
+  auditSink: new InMemoryAuditSink(),
 });
 await client.register("text.upper", module({ id: "text.upper", execute: toUpper }));
 console.log(await client.call("text.upper", { text: "hi" }));
@@ -193,7 +193,13 @@ struct Output {
 
 #[tokio::main]
 async fn main() -> Result<(), ModuleError> {
-    let mut client = APCore::new();
+    let mut governance = apcore::GovernedConfig::default();
+    governance.authorizer = Some(std::sync::Arc::new(apcore::AllowAllAuthorizer));
+    governance.audit_sink = Some(std::sync::Arc::new(apcore::InMemoryAuditSink::default()));
+    let client = APCore::in_memory_governed(apcore::GovernedClientOptions {
+        governed_config: governance,
+        ..Default::default()
+    });
     client.typed_module(
         "text.upper",
         "Convert text to uppercase",
@@ -312,7 +318,7 @@ The pattern is matched against each file name (not recursively) with Algorithm A
     import { Config } from "apcore-kit/config";
     import { BindingLoader } from "apcore-kit/toolkit";
 
-    const config = Config.load("apcore.yaml"); // may set bindings.dir / bindings.pattern
+    const config = Config.load({ path: "apcore.yaml" }); // may set bindings.dir / bindings.pattern
     const registry = new Registry();
 
     const modules = await new BindingLoader().loadBindingDir(undefined, registry, undefined, config);

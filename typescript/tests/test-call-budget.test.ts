@@ -1,11 +1,11 @@
 import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
-import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { AllowAllAuthorizer } from '../src/authorizer.js';
 import { InMemoryAuditSink, type AuditRecord } from '../src/audit.js';
 import { Type } from '@sinclair/typebox';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  APCore, CallBudget, CancelToken, Context, Executor, InMemoryGovernedApprovalHandler, Registry,
+  APCore, CallBudget, CancelToken, Context, Executor, InMemoryApprovalHandler, Registry,
   STREAMING_MARKER, createAnnotations, createApprovalResult,
 } from '../src/index.js';
 
@@ -53,14 +53,15 @@ describe('CallBudget', () => {
     const registry = new Registry();
     const handlerEntered = deferred();
     const answer = deferred();
-    const governedApprovalHandler = new InMemoryGovernedApprovalHandler();
-    vi.spyOn(governedApprovalHandler, 'requestApproval').mockImplementation(async () => {
+    const approvalHandler = new InMemoryApprovalHandler();
+    vi.spyOn(approvalHandler, 'requestApproval').mockImplementation(async () => {
       handlerEntered.release();
       await answer.promise;
       return createApprovalResult({ status: 'pending', auditId: 'wait' });
     });
     const executor = new Executor({
-      registry, governedApprovalHandler, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink(),
+      registry, approvalHandler, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink(),
+      auditFailurePolicy: 'fail_open',
     });
     const execute = vi.fn(() => ({}));
     await registry.register(id, { ...definition(execute), annotations: createAnnotations({ requiresApproval: true }) });
@@ -197,16 +198,16 @@ describe('CallBudget', () => {
     });
     const approvalRequested = deferred();
     const release = deferred();
-    const governedApprovalHandler = new InMemoryGovernedApprovalHandler('approved');
-    const original = governedApprovalHandler.requestApproval.bind(governedApprovalHandler);
-    vi.spyOn(governedApprovalHandler, 'requestApproval').mockImplementation(async request => {
+    const approvalHandler = new InMemoryApprovalHandler('approved');
+    const original = approvalHandler.requestApproval.bind(approvalHandler);
+    vi.spyOn(approvalHandler, 'requestApproval').mockImplementation(async request => {
       approvalRequested.release();
       await release.promise;
       return original(request);
     });
     const auditSink = new InMemoryAuditSink();
     const executor = new Executor({
-      registry, governedApprovalHandler, authorizer: new LocalTestAuthorizer(), auditSink,
+      registry, approvalHandler, authorizer: new LocalTestAuthorizer(), auditSink,
     });
     const token = new CancelToken();
     const budget = new CallBudget({ maxCalls: 1 });

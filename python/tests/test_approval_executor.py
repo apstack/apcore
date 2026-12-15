@@ -10,14 +10,10 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, ConfigDict
 
-from apcore import NoopAuditSink
 from apcore.approval import (
-    AlwaysDenyHandler,
     ApprovalRequest,
     ApprovalResult,
-    AutoApproveHandler,
-    CallbackApprovalHandler,
-    InMemoryGovernedApprovalHandler,
+    InMemoryApprovalHandler,
 )
 from apcore.audit import InMemoryAuditSink
 from apcore.authorizer import AccessDecision, AllowAllAuthorizer, CallbackAuthorizer
@@ -122,7 +118,7 @@ async def test_governed_resume_keeps_credentials_out_of_business_inputs(stream: 
     class ApprovalReport(ReportModule):
         annotations = ModuleAnnotations(streaming=True, requires_approval=True)
 
-    class PendingHandler(InMemoryGovernedApprovalHandler):
+    class PendingHandler(InMemoryApprovalHandler):
         async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
             self.binding = request.binding
             result = await super().request_approval(request)
@@ -146,10 +142,10 @@ async def test_governed_resume_keeps_credentials_out_of_business_inputs(stream: 
     audit = InMemoryAuditSink()
     executor = Executor(
         registry=registry,
-        governed=True,
         authorizer=CallbackAuthorizer(authorize),
-        governed_approval_handler=approvals,
+        approval_handler=approvals,
         audit_sink=audit,
+        audit_failure_policy="fail_open",
     )
 
     async def invoke(inputs):
@@ -176,7 +172,7 @@ async def test_governed_resume_keeps_credentials_out_of_business_inputs(stream: 
 def test_governed_rejects_a_non_string_approval_credential() -> None:
     registry = Registry()
     registry.register("test.report", ReportModule())
-    executor = Executor(registry=registry, governed=True, authorizer=AllowAllAuthorizer())
+    executor = Executor(registry=registry, authorizer=AllowAllAuthorizer())
     with pytest.raises(InvalidInputError, match="_approval_token must be a non-empty string") as exc:
         executor.call("test.report", {"report": "weekly", "_approval_token": 1})
     assert exc.value.code == "GENERAL_INVALID_INPUT"
@@ -202,9 +198,9 @@ def test_preflight_ignores_token_and_only_reports_approval() -> None:
     registry.register("test.report", ApprovalReport())
     executor = Executor(
         authorizer=AllowAllAuthorizer(),
-        audit_sink=NoopAuditSink(),
+        audit_sink=InMemoryAuditSink(),
         registry=registry,
-        governed_approval_handler=RequestOnlyApproval(CallbackApprovalHandler(handler).request_approval),
+        approval_handler=RequestOnlyApproval(handler),
     )
     result = executor.validate("test.report", {"report": "weekly", "_approval_token": 1})
     assert result.valid
@@ -226,8 +222,8 @@ def test_approval_request_arguments_are_detached_after_normalization(registry: R
     executor = Executor(
         registry,
         authorizer=AllowAllAuthorizer(),
-        audit_sink=NoopAuditSink(),
-        governed_approval_handler=RequestOnlyApproval(handler),
+        audit_sink=InMemoryAuditSink(),
+        approval_handler=RequestOnlyApproval(handler),
         normalizers=[normalize],
     )
     inputs = {"settings": {"columns": ["date"]}}
@@ -236,7 +232,7 @@ def test_approval_request_arguments_are_detached_after_normalization(registry: R
     assert captured[0].arguments == {"settings": {"columns": ["date", "subtotal"]}}
 
 
-class _ResumableApproval(InMemoryGovernedApprovalHandler):
+class _ResumableApproval(InMemoryApprovalHandler):
     def __init__(self) -> None:
         super().__init__(default_decision="pending")
         self.request = None
@@ -279,7 +275,7 @@ class TestApprovalGateSync:
         """A non-strict flag cannot override governed approval."""
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
             policy=ExecutionPolicy(strict=False),
         )
@@ -290,9 +286,9 @@ class TestApprovalGateSync:
         """Gate is skipped when module does not require approval."""
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
-            governed_approval_handler=RequestOnlyApproval(AutoApproveHandler().request_approval),
+            approval_handler=InMemoryApprovalHandler(default_decision="approved"),
         )
         result = executor.call("test.no_approval")
         assert result["status"] == "executed"
@@ -301,9 +297,9 @@ class TestApprovalGateSync:
         """Gate is skipped when module has no annotations."""
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
-            governed_approval_handler=RequestOnlyApproval(AutoApproveHandler().request_approval),
+            approval_handler=InMemoryApprovalHandler(default_decision="approved"),
         )
         result = executor.call("test.no_annotations")
         assert result["status"] == "executed"
@@ -312,9 +308,9 @@ class TestApprovalGateSync:
         """Approved result allows execution to proceed."""
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
-            governed_approval_handler=RequestOnlyApproval(AutoApproveHandler().request_approval),
+            approval_handler=InMemoryApprovalHandler(default_decision="approved"),
         )
         result = executor.call("test.approval_required")
         assert result["status"] == "executed"
@@ -323,9 +319,9 @@ class TestApprovalGateSync:
         """Rejected result raises ApprovalDeniedError."""
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
-            governed_approval_handler=RequestOnlyApproval(AlwaysDenyHandler().request_approval),
+            approval_handler=InMemoryApprovalHandler(default_decision="rejected"),
         )
         with pytest.raises(ApprovalDeniedError) as exc_info:
             executor.call("test.approval_required")
@@ -338,12 +334,11 @@ class TestApprovalGateSync:
         async def timeout_handler(request: ApprovalRequest) -> ApprovalResult:
             return ApprovalResult(status="timeout")
 
-        handler = CallbackApprovalHandler(timeout_handler)
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
-            governed_approval_handler=RequestOnlyApproval(handler.request_approval),
+            approval_handler=RequestOnlyApproval(timeout_handler),
         )
         with pytest.raises(ApprovalTimeoutError) as exc_info:
             executor.call("test.approval_required")
@@ -355,12 +350,12 @@ class TestApprovalGateSync:
         async def pending_handler(request: ApprovalRequest) -> ApprovalResult:
             return ApprovalResult(status="pending", approval_id="tok-abc", audit_id="approval-correlation")
 
-        handler = CallbackApprovalHandler(pending_handler)
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
+            audit_failure_policy="fail_open",
             registry=registry,
-            governed_approval_handler=RequestOnlyApproval(handler.request_approval),
+            approval_handler=RequestOnlyApproval(pending_handler),
         )
         with pytest.raises(ApprovalPendingError) as exc_info:
             executor.call("test.approval_required")
@@ -372,9 +367,9 @@ class TestApprovalGateSync:
         """Dict-form annotations trigger the approval gate."""
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
-            governed_approval_handler=RequestOnlyApproval(AlwaysDenyHandler().request_approval),
+            approval_handler=InMemoryApprovalHandler(default_decision="rejected"),
         )
         with pytest.raises(ApprovalDeniedError):
             executor.call("test.approval_dict")
@@ -383,24 +378,24 @@ class TestApprovalGateSync:
         """Dict-form annotations with auto-approve allow execution."""
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
-            governed_approval_handler=RequestOnlyApproval(AutoApproveHandler().request_approval),
+            approval_handler=InMemoryApprovalHandler(default_decision="approved"),
         )
         result = executor.call("test.approval_dict")
         assert result["status"] == "executed"
 
     def test_bind_approval_handler_once(self, registry: Registry) -> None:
         """A host can bind an approval provider once during assembly."""
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=registry)
         with pytest.raises(ApprovalDeniedError):
             executor.call("test.approval_required")
 
-        executor.bind_governed_approval_handler(InMemoryGovernedApprovalHandler())
+        executor.bind_approval_handler(InMemoryApprovalHandler())
         assert executor.call("test.approval_required")["status"] == "executed"
 
         with pytest.raises(ValueError, match="already has an approval handler"):
-            executor.bind_governed_approval_handler(InMemoryGovernedApprovalHandler(default_decision="rejected"))
+            executor.bind_approval_handler(InMemoryApprovalHandler(default_decision="rejected"))
         assert executor.call("test.approval_required")["status"] == "executed"
 
     def test_approval_request_carries_context(self, registry: Registry) -> None:
@@ -411,12 +406,11 @@ class TestApprovalGateSync:
             captured_requests.append(request)
             return ApprovalResult(status="approved", approved_by="test")
 
-        handler = CallbackApprovalHandler(capture_handler)
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
-            governed_approval_handler=RequestOnlyApproval(handler.request_approval),
+            approval_handler=RequestOnlyApproval(capture_handler),
         )
         executor.call("test.approval_required", {"key": "val"})
 
@@ -458,12 +452,11 @@ class TestApprovalGateSync:
 
         registry.register("test.caller", CallerModule())
 
-        handler = CallbackApprovalHandler(capture_handler)
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
-            governed_approval_handler=RequestOnlyApproval(handler.request_approval),
+            approval_handler=RequestOnlyApproval(capture_handler),
         )
         executor.call("test.caller", {"key": "val"})
 
@@ -486,7 +479,7 @@ class TestApprovalGateSync:
 
         approval = _ResumableApproval()
         executor = Executor(
-            registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), governed_approval_handler=approval
+            registry, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), audit_failure_policy="fail_open", approval_handler=approval
         )
         with pytest.raises(ApprovalPendingError):
             executor.call("test.approval_required", {"data": "value"})
@@ -501,9 +494,9 @@ class TestApprovalGateSync:
         """from_registry() passes approval_handler through."""
         executor = Executor.from_registry(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
-            governed_approval_handler=RequestOnlyApproval(AlwaysDenyHandler().request_approval),
+            approval_handler=InMemoryApprovalHandler(default_decision="rejected"),
         )
         with pytest.raises(ApprovalDeniedError):
             executor.call("test.approval_required")
@@ -514,12 +507,11 @@ class TestApprovalGateSync:
         async def unknown_handler(request: ApprovalRequest) -> ApprovalResult:
             return ApprovalResult(status="unknown_value")
 
-        handler = CallbackApprovalHandler(unknown_handler)
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
-            governed_approval_handler=RequestOnlyApproval(handler.request_approval),
+            approval_handler=RequestOnlyApproval(unknown_handler),
         )
         with pytest.raises(ApprovalDeniedError):
             executor.call("test.approval_required")
@@ -530,12 +522,11 @@ class TestApprovalGateSync:
         async def broken_handler(request: ApprovalRequest) -> ApprovalResult:
             raise RuntimeError("handler crashed")
 
-        handler = CallbackApprovalHandler(broken_handler)
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
-            governed_approval_handler=RequestOnlyApproval(handler.request_approval),
+            approval_handler=RequestOnlyApproval(broken_handler),
         )
         with pytest.raises(ApprovalDeniedError, match="could not request approval") as caught:
             executor.call("test.approval_required")
@@ -552,7 +543,7 @@ class TestApprovalGateAsync:
     async def test_missing_handler_fails_closed(self, registry: Registry) -> None:
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
             policy=ExecutionPolicy(strict=False),
         )
@@ -563,9 +554,9 @@ class TestApprovalGateAsync:
     async def test_approved_proceeds(self, registry: Registry) -> None:
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
-            governed_approval_handler=RequestOnlyApproval(AutoApproveHandler().request_approval),
+            approval_handler=InMemoryApprovalHandler(default_decision="approved"),
         )
         result = await executor.call_async("test.approval_required")
         assert result["status"] == "executed"
@@ -574,9 +565,9 @@ class TestApprovalGateAsync:
     async def test_denied_raises_error(self, registry: Registry) -> None:
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
-            governed_approval_handler=RequestOnlyApproval(AlwaysDenyHandler().request_approval),
+            approval_handler=InMemoryApprovalHandler(default_decision="rejected"),
         )
         with pytest.raises(ApprovalDeniedError):
             await executor.call_async("test.approval_required")
@@ -585,9 +576,9 @@ class TestApprovalGateAsync:
     async def test_async_module_approved(self, registry: Registry) -> None:
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
-            governed_approval_handler=RequestOnlyApproval(AutoApproveHandler().request_approval),
+            approval_handler=InMemoryApprovalHandler(default_decision="approved"),
         )
         result = await executor.call_async("test.async_approval")
         assert result["status"] == "async_executed"
@@ -596,9 +587,9 @@ class TestApprovalGateAsync:
     async def test_async_module_denied(self, registry: Registry) -> None:
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
-            governed_approval_handler=RequestOnlyApproval(AlwaysDenyHandler().request_approval),
+            approval_handler=InMemoryApprovalHandler(default_decision="rejected"),
         )
         with pytest.raises(ApprovalDeniedError):
             await executor.call_async("test.async_approval")
@@ -607,7 +598,7 @@ class TestApprovalGateAsync:
     async def test_approval_token_async(self, registry: Registry) -> None:
         approval = _ResumableApproval()
         executor = Executor(
-            registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), governed_approval_handler=approval
+            registry, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), audit_failure_policy="fail_open", approval_handler=approval
         )
         with pytest.raises(ApprovalPendingError):
             await executor.call_async("test.approval_required")
@@ -623,9 +614,9 @@ class TestApprovalGateAsync:
     async def test_dict_annotations_async(self, registry: Registry) -> None:
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
-            governed_approval_handler=RequestOnlyApproval(AlwaysDenyHandler().request_approval),
+            approval_handler=InMemoryApprovalHandler(default_decision="rejected"),
         )
         with pytest.raises(ApprovalDeniedError):
             await executor.call_async("test.approval_dict")
@@ -641,9 +632,9 @@ class TestApprovalGateStream:
     async def test_stream_approved(self, registry: Registry) -> None:
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
-            governed_approval_handler=RequestOnlyApproval(AutoApproveHandler().request_approval),
+            approval_handler=InMemoryApprovalHandler(default_decision="approved"),
         )
         chunks = []
         async for chunk in executor.stream("test.approval_required"):
@@ -655,9 +646,9 @@ class TestApprovalGateStream:
     async def test_stream_denied(self, registry: Registry) -> None:
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
-            governed_approval_handler=RequestOnlyApproval(AlwaysDenyHandler().request_approval),
+            approval_handler=InMemoryApprovalHandler(default_decision="rejected"),
         )
         with pytest.raises(ApprovalDeniedError):
             async for _ in executor.stream("test.approval_required"):
@@ -667,9 +658,9 @@ class TestApprovalGateStream:
     async def test_stream_skipped_no_approval(self, registry: Registry) -> None:
         executor = Executor(
             authorizer=AllowAllAuthorizer(),
-            audit_sink=NoopAuditSink(),
+            audit_sink=InMemoryAuditSink(),
             registry=registry,
-            governed_approval_handler=RequestOnlyApproval(AlwaysDenyHandler().request_approval),
+            approval_handler=InMemoryApprovalHandler(default_decision="rejected"),
         )
         chunks = []
         async for chunk in executor.stream("test.no_approval"):
@@ -711,7 +702,8 @@ class TestApprovalAuditEvents:
             registry,
             authorizer=AllowAllAuthorizer(),
             audit_sink=audit,
-            governed_approval_handler=RequestOnlyApproval(request_approval),
+            audit_failure_policy="fail_open",
+            approval_handler=RequestOnlyApproval(request_approval),
         )
         executor.add_observer(events.append)
         if error is None:

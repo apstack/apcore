@@ -1,51 +1,19 @@
 /**
  * Approval system: interfaces, data types, built-in handlers.
  *
- * Provides a pluggable gate at Executor Step 4.5, between ACL enforcement
- * and input validation. When a module declares requiresApproval=true and
- * an ApprovalHandler is configured, the handler is invoked before execution.
+ * Step 7 requests or verifies approval against the validated invocation.
+ * Step 8 atomically consumes a verified grant before execution.
  */
 
+import type { ApprovalScope } from './approval-scope.js';
 import type { Context } from './context.js';
-import { InvalidInputError } from './errors.js';
 import type { ModuleAnnotations } from './module.js';
-import type { PipelineContext } from './pipeline.js';
-
-// A pending credential is internal to one pipeline attempt. Step middleware
-// can inspect PipelineContext and application inputs, so neither carries it.
-const approvalCredentials = new WeakMap<PipelineContext, string | null>();
 
 /** @internal Return application inputs without exposing the approval credential. */
 export function stripApprovalToken(inputs: Record<string, unknown>): Record<string, unknown> {
   if (!('_approval_token' in inputs)) return inputs;
   const { _approval_token: _, ...argumentsOnly } = inputs;
   return argumentsOnly;
-}
-
-/** @internal Extract the credential before the pipeline visits any steps. */
-export function prepareApprovalInputs(ctx: PipelineContext): void {
-  let credential: string | null = null;
-  if ('_approval_token' in ctx.inputs) {
-    const { _approval_token: token, ...argumentsOnly } = ctx.inputs;
-    ctx.inputs = argumentsOnly;
-    if (typeof token !== 'string') throw new InvalidInputError('_approval_token must be a string');
-    credential = token;
-  }
-  approvalCredentials.set(ctx, credential);
-}
-
-/** @internal Consume the credential at the approval gate. */
-export function takeApprovalToken(ctx: PipelineContext): string | null {
-  // Low-level callers can invoke the built-in step with a raw context.
-  if (!approvalCredentials.has(ctx)) prepareApprovalInputs(ctx);
-  const credential = approvalCredentials.get(ctx) ?? null;
-  approvalCredentials.set(ctx, null);
-  return credential;
-}
-
-/** @internal Release an unused credential at the end of an invocation. */
-export function discardApprovalToken(ctx: PipelineContext): void {
-  approvalCredentials.delete(ctx);
 }
 
 /**
@@ -75,6 +43,9 @@ export interface ApprovalRequest {
   readonly canonicalArgsDigest?: string;
   /** Present when approval is bound to scoped or issuer-qualified authority. */
   readonly authorityKey?: string;
+  /** The governed attempt ID this approval belongs to. */
+  readonly attemptId?: string;
+  readonly auditRequired?: boolean;
   /** 9-field canonical binding attached in Governed Assembly Mode. */
   readonly binding?: ApprovalBinding;
 }
@@ -85,7 +56,7 @@ export interface ApprovalRequest {
  * `callerId` defaults to `null` (a top-level call) and `action` to
  * `moduleId` (D-03's populating rule, `action = module_id`) so existing
  * callers that predate both fields keep compiling and get the right value
- * for free. `BuiltinApprovalGate` (`src/builtin-steps.ts`) is the one
+ * for free. The governed approval gate (`src/governed.ts`) is the one
  * production call site and passes both explicitly from the call's own
  * `Context` and module ID rather than relying on the default.
  */
@@ -101,6 +72,8 @@ export function createApprovalRequest(options: {
   moduleVersion?: string | null;
   canonicalArgsDigest?: string;
   authorityKey?: string;
+  attemptId?: string;
+  auditRequired?: boolean;
   binding?: ApprovalBinding;
 }): ApprovalRequest {
   return Object.freeze({
@@ -113,8 +86,12 @@ export function createApprovalRequest(options: {
     description: options.description ?? null,
     tags: Object.freeze([...(options.tags ?? [])]),
     ...(options.moduleVersion !== undefined ? { moduleVersion: options.moduleVersion } : {}),
-    ...(options.canonicalArgsDigest !== undefined ? { canonicalArgsDigest: options.canonicalArgsDigest } : {}),
+    ...(options.canonicalArgsDigest !== undefined
+      ? { canonicalArgsDigest: options.canonicalArgsDigest }
+      : {}),
     ...(options.authorityKey !== undefined ? { authorityKey: options.authorityKey } : {}),
+    ...(options.attemptId !== undefined ? { attemptId: options.attemptId } : {}),
+    ...(options.auditRequired !== undefined ? { auditRequired: options.auditRequired } : {}),
     ...(options.binding !== undefined ? { binding: options.binding } : {}),
   });
 }
@@ -154,68 +131,7 @@ export function createApprovalResult(options: {
 }
 
 /**
- * Protocol for pluggable approval handlers.
- *
- * Implementations receive an ApprovalRequest and return an ApprovalResult.
- * Both methods are asynchronous.
- */
-export interface ApprovalHandler {
-  /** Opt in to issuing and consuming approvals bound to a current authority key. */
-  readonly supportsAuthorityScope?: boolean;
-  requestApproval(request: ApprovalRequest): Promise<ApprovalResult>;
-  checkApproval(approvalId: string): Promise<ApprovalResult>;
-}
-
-/**
- * Built-in handler that always rejects. Safe default for enforcement.
- */
-export class AlwaysDenyHandler implements ApprovalHandler {
-  async requestApproval(_request: ApprovalRequest): Promise<ApprovalResult> {
-    return createApprovalResult({ status: 'rejected', reason: 'Always denied' });
-  }
-
-  async checkApproval(_approvalId: string): Promise<ApprovalResult> {
-    return createApprovalResult({ status: 'rejected', reason: 'Always denied' });
-  }
-}
-
-/**
- * Built-in handler that always approves. For testing and development.
- */
-export class AutoApproveHandler implements ApprovalHandler {
-  async requestApproval(_request: ApprovalRequest): Promise<ApprovalResult> {
-    return createApprovalResult({ status: 'approved', approvedBy: 'auto' });
-  }
-
-  async checkApproval(_approvalId: string): Promise<ApprovalResult> {
-    return createApprovalResult({ status: 'approved', approvedBy: 'auto' });
-  }
-}
-
-/**
- * Built-in handler that delegates to a user-provided async callback.
- */
-export class CallbackApprovalHandler implements ApprovalHandler {
-  private _callback: (request: ApprovalRequest) => Promise<ApprovalResult>;
-
-  constructor(callback: (request: ApprovalRequest) => Promise<ApprovalResult>) {
-    this._callback = callback;
-  }
-
-  async requestApproval(request: ApprovalRequest): Promise<ApprovalResult> {
-    return this._callback(request);
-  }
-
-  async checkApproval(_approvalId: string): Promise<ApprovalResult> {
-    return createApprovalResult({
-      status: 'rejected',
-      reason: 'Phase B not supported by callback handler',
-    });
-  }
-}
-
-/**
- * 9-field canonical approval binding for single-use governed resume (0.35 Core Contracts §2.4).
+ * 0.35 v2 canonical approval binding: 9 core fields + ApprovalScope.
  */
 export interface ApprovalBinding {
   readonly registryNamespace: string;
@@ -227,10 +143,46 @@ export interface ApprovalBinding {
   readonly identityProjection: string | null;
   readonly canonicalArgsDigest: string;
   readonly digestEncodingVersion?: string;
+  readonly scope?: ApprovalScope | null;
+  readonly bindingFormatVersion?: string;
+}
+
+function deepValueEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepValueEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(objB, k)) return false;
+    if (!deepValueEqual(objA[k], objB[k])) return false;
+  }
+  return true;
+}
+
+function deepFreezeCopy<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value))
+    return Object.freeze(value.map((x) => deepFreezeCopy(x))) as unknown as T;
+  const obj = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(obj).sort()) {
+    out[k] = deepFreezeCopy(obj[k]);
+  }
+  return Object.freeze(out) as T;
 }
 
 export function approvalBindingsEqual(a: ApprovalBinding, b: ApprovalBinding): boolean {
-  return (
+  const coreMatch =
     a.registryNamespace === b.registryNamespace &&
     a.resolvedModuleId === b.resolvedModuleId &&
     a.moduleVersion === b.moduleVersion &&
@@ -239,8 +191,14 @@ export function approvalBindingsEqual(a: ApprovalBinding, b: ApprovalBinding): b
     a.callerId === b.callerId &&
     a.identityProjection === b.identityProjection &&
     a.canonicalArgsDigest === b.canonicalArgsDigest &&
-    (a.digestEncodingVersion ?? 'apcore-canon-v1') === (b.digestEncodingVersion ?? 'apcore-canon-v1')
-  );
+    (a.digestEncodingVersion ?? 'apcore-canon-v1') ===
+      (b.digestEncodingVersion ?? 'apcore-canon-v1');
+  if (!coreMatch) return false;
+  const scopeA = a.scope ?? null;
+  const scopeB = b.scope ?? null;
+  if (scopeA === null && scopeB === null) return true;
+  if (scopeA === null || scopeB === null) return false;
+  return deepValueEqual(scopeA, scopeB);
 }
 
 export interface ApprovalVerification {
@@ -258,9 +216,9 @@ export interface ApprovalConsumeResult {
 }
 
 /**
- * Governed approval handler contract separating read-only Step 7 verify from atomic Step 8 consume.
+ * Unified three-method approval handler separating read-only Step 7 verify from atomic Step 8 consume.
  */
-export interface GovernedApprovalHandler {
+export interface ApprovalHandler {
   requestApproval(request: ApprovalRequest): Promise<ApprovalResult>;
   verifyApproval(
     credential: string,
@@ -283,16 +241,30 @@ interface StoredGrant {
 }
 
 /**
- * Pure-memory reference implementation of GovernedApprovalHandler with single-use CAS semantics.
+ * Pure-memory reference implementation of ApprovalHandler with single-use CAS semantics.
  */
-export class InMemoryGovernedApprovalHandler implements GovernedApprovalHandler {
+export class InMemoryApprovalHandler implements ApprovalHandler {
   private readonly _defaultDecision: 'approved' | 'rejected' | 'pending' | 'timeout';
   private readonly _grants = new Map<string, StoredGrant>();
+  private readonly _revocationEpochs = new Map<string, number>();
   private _seq = 0;
   private _lastIssuedCredential: string | null = null;
 
   constructor(defaultDecision: 'approved' | 'rejected' | 'pending' | 'timeout' = 'rejected') {
     this._defaultDecision = defaultDecision;
+  }
+
+  /** Advance the authoritative epoch for a trusted partition in this store. */
+  bumpRevocationEpoch(partitionId: string): number {
+    const epoch = (this._revocationEpochs.get(partitionId) ?? 0) + 1;
+    if (!Number.isSafeInteger(epoch)) throw new RangeError('Approval revocation epoch exhausted');
+    this._revocationEpochs.set(partitionId, epoch);
+    return epoch;
+  }
+
+  private _epochMatches(binding: ApprovalBinding): boolean {
+    const scope = binding.scope;
+    return scope != null && scope.revocationEpoch === (this._revocationEpochs.get(scope.partitionId) ?? 0);
   }
 
   /** Out-of-band accessor for the most recently issued pending resume credential. */
@@ -314,6 +286,7 @@ export class InMemoryGovernedApprovalHandler implements GovernedApprovalHandler 
       binding: Object.freeze({
         ...binding,
         digestEncodingVersion: binding.digestEncodingVersion ?? 'apcore-canon-v1',
+        ...(binding.scope != null ? { scope: deepFreezeCopy(binding.scope) } : {}),
       }),
       status: options.status ?? 'approved',
       expiresAtMs: options.expiresAtMs ?? null,
@@ -345,7 +318,8 @@ export class InMemoryGovernedApprovalHandler implements GovernedApprovalHandler 
     return createApprovalResult({
       status: this._defaultDecision,
       approvedBy: this._defaultDecision === 'approved' ? 'in-memory' : null,
-      reason: this._defaultDecision === 'approved' ? null : `Default decision: ${this._defaultDecision}`,
+      reason:
+        this._defaultDecision === 'approved' ? null : `Default decision: ${this._defaultDecision}`,
       approvalId: null,
       auditId: corr,
     });
@@ -358,7 +332,11 @@ export class InMemoryGovernedApprovalHandler implements GovernedApprovalHandler 
   ): Promise<ApprovalVerification> {
     const grant = this._grants.get(credential);
     if (!grant) {
-      return Object.freeze({ valid: false, status: 'rejected' as const, reason: 'Unknown approval credential' });
+      return Object.freeze({
+        valid: false,
+        status: 'rejected' as const,
+        reason: 'Unknown approval credential',
+      });
     }
     if (grant.consumed) {
       return Object.freeze({
@@ -384,7 +362,7 @@ export class InMemoryGovernedApprovalHandler implements GovernedApprovalHandler 
         approvalCorrelationId: grant.correlationId,
       });
     }
-    if (!approvalBindingsEqual(grant.binding, binding)) {
+    if (!approvalBindingsEqual(grant.binding, binding) || !this._epochMatches(binding)) {
       return Object.freeze({
         valid: false,
         status: 'rejected' as const,
@@ -406,7 +384,11 @@ export class InMemoryGovernedApprovalHandler implements GovernedApprovalHandler 
   ): Promise<ApprovalConsumeResult> {
     const grant = this._grants.get(credential);
     if (!grant) {
-      return Object.freeze({ consumed: false, status: 'rejected' as const, reason: 'Unknown approval credential' });
+      return Object.freeze({
+        consumed: false,
+        status: 'rejected' as const,
+        reason: 'Unknown approval credential',
+      });
     }
     if (grant.consumed) {
       return Object.freeze({
@@ -424,7 +406,7 @@ export class InMemoryGovernedApprovalHandler implements GovernedApprovalHandler 
         approvalCorrelationId: grant.correlationId,
       });
     }
-    if (grant.status !== 'approved' || !approvalBindingsEqual(grant.binding, binding)) {
+    if (grant.status !== 'approved' || !approvalBindingsEqual(grant.binding, binding) || !this._epochMatches(binding)) {
       return Object.freeze({
         consumed: false,
         status: 'rejected' as const,

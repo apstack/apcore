@@ -399,7 +399,6 @@ impl Executor {
     ) -> Option<T> {
         let anonymous = Context::anonymous();
         let context = context.unwrap_or(&anonymous);
-        let governed = &self.governed_config;
         // Single coherent descriptor + live annotations snapshot: authorize and return the EXACT same descriptor.
         let (desc, live_ann) =
             self.registry
@@ -424,20 +423,59 @@ impl Executor {
             Some(&live_ann),
             desc.annotations.as_ref(),
         );
-        let vis = crate::authorizer::safe_check_visibility(
-            governed.authorizer.as_deref(),
-            module_id,
-            &vis_desc,
-            &context.child(module_id),
-        );
+        let vis = self.evaluate_visibility(module_id, &vis_desc, context);
         if !vis.visible || vis.access_hint == crate::authorizer::VisibilityHint::Denied {
             return None;
         }
         Some(map(&vis_desc))
     }
 
-    fn visibility_hint(&self, module_id: &str, parent: &Context<Value>) -> Option<AccessHint> {
+    /// Shared visibility evaluation for local zero-config and Authorizer-backed executors.
+    fn evaluate_visibility(
+        &self,
+        module_id: &str,
+        vis_desc: &crate::registry::ModuleDescriptor,
+        context: &Context<Value>,
+    ) -> crate::authorizer::VisibilityDecision {
         let governed = &self.governed_config;
+        if governed.authorizer.is_none() && governed.local_zero_config {
+            crate::authorizer::VisibilityDecision {
+                visible: true,
+                access_hint: if vis_desc
+                    .annotations
+                    .as_ref()
+                    .is_some_and(|a| a.requires_approval)
+                {
+                    crate::authorizer::VisibilityHint::RequiresApproval
+                } else {
+                    crate::authorizer::VisibilityHint::Allowed
+                },
+                reason: None,
+            }
+        } else {
+            crate::authorizer::safe_check_visibility(
+                governed.authorizer.as_deref(),
+                module_id,
+                vis_desc,
+                &context.child(module_id),
+            )
+        }
+    }
+
+    /// Whether effective merged annotations plus `ExecutionPolicy` require approval.
+    fn effective_requires_approval(
+        &self,
+        module_id: &str,
+        annotations: Option<&crate::module::ModuleAnnotations>,
+    ) -> bool {
+        let governed = &self.governed_config;
+        annotations.is_some_and(|a| a.requires_approval)
+            || ExecutionPolicy::effective(governed.policy.as_deref())
+                .resolve(module_id, annotations)
+                .needs_approval
+    }
+
+    fn visibility_hint(&self, module_id: &str, parent: &Context<Value>) -> Option<AccessHint> {
         let (desc, live_ann) =
             self.registry
                 .with_discoverable_descriptor(module_id, |descriptor, module| {
@@ -457,16 +495,16 @@ impl Executor {
             Some(&live_ann),
             vis_desc.annotations.as_ref(),
         );
-        let vis = crate::authorizer::safe_check_visibility(
-            governed.authorizer.as_deref(),
-            module_id,
-            &vis_desc,
-            &parent.child(module_id),
-        );
+        let vis = self.evaluate_visibility(module_id, &vis_desc, parent);
         if !vis.visible {
             return None;
         }
+        let needs_approval =
+            self.effective_requires_approval(module_id, vis_desc.annotations.as_ref());
         match vis.access_hint {
+            crate::authorizer::VisibilityHint::Allowed if needs_approval => {
+                Some(AccessHint::RequiresApproval)
+            }
             crate::authorizer::VisibilityHint::Allowed => Some(AccessHint::Allowed),
             crate::authorizer::VisibilityHint::RequiresApproval => {
                 Some(AccessHint::RequiresApproval)
@@ -479,7 +517,6 @@ impl Executor {
 
     fn discover_governed_summary(
         &self,
-        governed: &crate::governed::GovernedConfig,
         module_id: &str,
         context: &Context<Value>,
     ) -> Option<ModuleSummary> {
@@ -506,12 +543,7 @@ impl Executor {
         );
         let mut vis_desc = desc.clone();
         vis_desc.annotations.clone_from(&merged_ann);
-        let vis = crate::authorizer::safe_check_visibility(
-            governed.authorizer.as_deref(),
-            module_id,
-            &vis_desc,
-            &context.child(module_id),
-        );
+        let vis = self.evaluate_visibility(module_id, &vis_desc, context);
         if !vis.visible {
             return None;
         }
@@ -522,11 +554,7 @@ impl Executor {
             | crate::authorizer::VisibilityHint::Unknown => AccessHint::Conditional,
             crate::authorizer::VisibilityHint::Denied => return None,
         };
-        let policy = ExecutionPolicy::effective(governed.policy.as_deref());
-        let needs_approval = merged_ann.as_ref().is_some_and(|a| a.requires_approval)
-            || policy
-                .resolve(module_id, merged_ann.as_ref())
-                .needs_approval;
+        let needs_approval = self.effective_requires_approval(module_id, merged_ann.as_ref());
         if needs_approval && access_hint == AccessHint::Allowed {
             access_hint = AccessHint::RequiresApproval;
         }
@@ -554,7 +582,7 @@ impl Executor {
     }
 
     fn discover_summary(&self, module_id: &str, context: &Context<Value>) -> Option<ModuleSummary> {
-        self.discover_governed_summary(&self.governed_config, module_id, context)
+        self.discover_governed_summary(module_id, context)
     }
 }
 

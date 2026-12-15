@@ -9,6 +9,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 __all__ = [
     "AuditPhase",
     "ExecutionState",
+    "CommitState",
     "AuditStatus",
     "ModuleOutcome",
     "AuditOutcome",
@@ -19,11 +20,20 @@ __all__ = [
     "AuditSink",
     "InMemoryAuditSink",
     "NoopAuditSink",
+    "is_discarding_audit_sink",
 ]
 
 AuditPhase = Literal["intent", "outcome"]
 ExecutionState = Literal["not_executed", "executed", "unknown"]
-AuditStatus = Literal["recorded", "reservation_failed", "post_commit_failed", "dropped_fail_open"]
+CommitState = Literal["not_applicable", "not_started", "committed", "rolled_back", "unknown"]
+AuditStatus = Literal[
+    "disabled",
+    "recorded",
+    "reservation_failed",
+    "pre_dispatch_outcome_failed",
+    "post_commit_failed",
+    "dropped_fail_open",
+]
 ModuleOutcome = Literal["ok", "error", "cancelled", "unknown"]
 AuditOutcome = Literal["ok", "error", "cancelled", "denied", "approval_pending", "unknown"]
 AuditFailurePolicy = Literal["fail_closed", "fail_open"]
@@ -66,6 +76,7 @@ class AuditRecord:
     monotonic_ms: int
     wall_utc_ms: int | None = None
     auth_phase: Literal["visibility", "pre_execute", "post_validation"] | None = None
+    commit_state: CommitState = "not_applicable"
     prev_hash: str | None = None
     signature: str | None = None
 
@@ -74,7 +85,7 @@ class AuditRecord:
 class AuditRecoveryPayload:
     """Unified execution-state and recovery payload surfaced across Core and Kit."""
 
-    audit_id: str
+    audit_id: str | None
     attempt_id: str
     trace_id: str
     execution_state: ExecutionState
@@ -84,6 +95,7 @@ class AuditRecoveryPayload:
     retryable: bool
     idempotency_key: str | None = None
     module_error_code: str | None = None
+    commit_state: CommitState = "not_applicable"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -95,6 +107,7 @@ class AuditRecoveryPayload:
             "executed": self.executed,
             "audit_status": self.audit_status,
             "module_outcome": self.module_outcome,
+            "commit_state": self.commit_state,
             "module_error_code": self.module_error_code,
             "retryable": self.retryable,
         }
@@ -112,8 +125,15 @@ class AuditSink(Protocol):
 class InMemoryAuditSink:
     """Thread-safe pure-memory AuditSink for tests and embedded runtimes."""
 
-    def __init__(self, *, acknowledge: bool = True) -> None:
+    def __init__(self, *, acknowledge: bool = True, max_entries: int | None = None) -> None:
+        if max_entries is not None and (type(max_entries) is not int or max_entries <= 0):
+            from apcore.errors import InvalidInputError
+
+            raise InvalidInputError(
+                f"InMemoryAuditSink max_entries must be a positive integer, got {max_entries!r}"
+            )
         self._acknowledge = acknowledge
+        self._max_entries = max_entries
         self._lock = threading.Lock()
         self._records: list[AuditRecord] = []
 
@@ -122,14 +142,39 @@ class InMemoryAuditSink:
         with self._lock:
             return list(self._records)
 
+    def set_acknowledge(self, acknowledge: bool) -> None:
+        with self._lock:
+            self._acknowledge = acknowledge
+
+    def clear(self) -> None:
+        with self._lock:
+            self._records.clear()
+
     async def record(self, entry: AuditRecord) -> AuditAck:
         with self._lock:
+            if self._max_entries is not None:
+                while len(self._records) >= self._max_entries:
+                    self._records.pop(0)
             self._records.append(entry)
-        return AuditAck(acknowledged=self._acknowledge, record_id=entry.audit_id)
+            ack = self._acknowledge
+        return AuditAck(acknowledged=ack, record_id=entry.audit_id)
 
 
 class NoopAuditSink:
-    """Minimal AuditSink acknowledging records without retention."""
+    """Minimal AuditSink acknowledging records without retention.
+
+    Discards records (`discards_records = True`) and is rejected by 0.35
+    entry assembly whenever an audit sink is explicitly configured.
+    """
+
+    discards_records: bool = True
 
     async def record(self, entry: AuditRecord) -> AuditAck:
         return AuditAck(acknowledged=True, record_id=entry.audit_id)
+
+
+def is_discarding_audit_sink(sink: Any) -> bool:
+    """Return True if *sink* is a known discarding / no-op audit sink."""
+    if sink is None:
+        return False
+    return isinstance(sink, NoopAuditSink) or bool(getattr(sink, "discards_records", False))

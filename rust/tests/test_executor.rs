@@ -4,7 +4,6 @@ use crate::governed_client;
 
 use apcore::context::Context;
 use apcore::errors::{ErrorCode, ModuleError};
-use apcore::middleware::base::Middleware;
 use apcore::module::Module;
 use apcore::APCore;
 use async_trait::async_trait;
@@ -39,82 +38,7 @@ impl Module for AddModule {
 // Test middleware
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
-struct PrefixMiddleware;
-
-#[async_trait]
-impl Middleware for PrefixMiddleware {
-    fn name(&self) -> &'static str {
-        "prefix"
-    }
-    async fn before(
-        &self,
-        _module_id: &str,
-        mut inputs: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        // Add a prefix field to prove before() ran
-        inputs["_prefixed"] = json!(true);
-        Ok(Some(inputs))
-    }
-    async fn after(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        mut output: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        // Add a suffix field to prove after() ran
-        output["_suffixed"] = json!(true);
-        Ok(Some(output))
-    }
-    async fn on_error(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _error: &ModuleError,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
-    }
-}
-
-#[derive(Debug)]
-struct TagMiddleware;
-
-#[async_trait]
-impl Middleware for TagMiddleware {
-    fn name(&self) -> &'static str {
-        "tag"
-    }
-    async fn before(
-        &self,
-        _module_id: &str,
-        inputs: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(Some(inputs))
-    }
-    async fn after(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        mut output: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        output["_tagged"] = json!(true);
-        Ok(Some(output))
-    }
-    async fn on_error(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _error: &ModuleError,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
-    }
-}
+// Retired pre-0.35 Middleware helpers removed.
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -229,10 +153,19 @@ async fn test_apcore_call_missing_module() {
 }
 
 #[tokio::test]
-async fn governed_middleware_does_not_mutate_call_results() {
+async fn governed_observer_does_not_mutate_call_results() {
+    #[derive(Debug)]
+    struct CountingObserver(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl apcore::OutcomeObserver for CountingObserver {
+        fn observe(&self, _redacted_outcome: &serde_json::Value) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     let client = governed_client::governed_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
-    client.use_middleware(Box::new(PrefixMiddleware)).unwrap();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    client.add_outcome_observer(std::sync::Arc::new(CountingObserver(hits.clone())));
 
     let result = client
         .call("math.add", json!({"a": 1, "b": 2}), None, None)
@@ -240,26 +173,34 @@ async fn governed_middleware_does_not_mutate_call_results() {
         .unwrap();
 
     assert_eq!(result, json!({"result": 3}));
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
-async fn test_apcore_remove_middleware() {
+async fn test_apcore_remove_outcome_observer() {
+    #[derive(Debug)]
+    struct CountingObserver(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl apcore::OutcomeObserver for CountingObserver {
+        fn observe(&self, _redacted_outcome: &serde_json::Value) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     let client = governed_client::governed_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
-    client.use_middleware(Box::new(PrefixMiddleware)).unwrap();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let id = client.add_outcome_observer(std::sync::Arc::new(CountingObserver(hits.clone())));
 
-    // Remove the middleware
-    let removed = client.remove("prefix");
-    assert!(removed);
+    assert!(client.remove_outcome_observer(id));
+    assert!(!client.remove_outcome_observer(id));
 
-    // Call without middleware — no _suffixed field
     let result = client
         .call("math.add", json!({"a": 1, "b": 2}), None, None)
         .await
         .unwrap();
 
-    assert!(result.get("_suffixed").is_none());
     assert_eq!(result["result"], 3);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -351,22 +292,27 @@ async fn test_apcore_disable_nonexistent_module() {
 }
 
 #[tokio::test]
-async fn test_apcore_middleware_chaining() {
+async fn test_apcore_multiple_outcome_observers() {
+    #[derive(Debug)]
+    struct CountingObserver(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl apcore::OutcomeObserver for CountingObserver {
+        fn observe(&self, _redacted_outcome: &serde_json::Value) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     let client = governed_client::governed_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
-
-    // Verify middleware methods are truly chainable via Result<&mut Self>
-    client
-        .use_middleware(Box::new(PrefixMiddleware))
-        .unwrap()
-        .use_middleware(Box::new(TagMiddleware))
-        .unwrap();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    client.add_outcome_observer(std::sync::Arc::new(CountingObserver(hits.clone())));
+    client.add_outcome_observer(std::sync::Arc::new(CountingObserver(hits.clone())));
 
     let result = client
         .call("math.add", json!({"a": 1, "b": 2}), None, None)
         .await
         .unwrap();
     assert_eq!(result, json!({"result": 3}));
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -384,14 +330,14 @@ async fn test_apcore_list_modules_with_tags() {
 
 #[tokio::test]
 async fn test_call_with_trace_returns_output_and_trace() {
-    use apcore::pipeline::PipelineTrace;
+    use apcore::PipelineTrace;
 
     let client = governed_client::governed_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
 
     let (output, trace): (serde_json::Value, PipelineTrace) = client
         .executor()
-        .call_with_trace("math.add", json!({"a": 3, "b": 4}), None, None, None)
+        .call_with_trace("math.add", json!({"a": 3, "b": 4}), None, None)
         .await
         .unwrap();
 
@@ -399,7 +345,9 @@ async fn test_call_with_trace_returns_output_and_trace() {
     assert_eq!(output["result"], 7);
 
     assert_eq!(trace.strategy_name, "governed");
-    assert!(trace.steps.is_empty());
+    // 0.35 IV-19: real step-timed PipelineTrace records executed governed steps.
+    assert!(!trace.steps.is_empty());
+    assert!(trace.steps.iter().any(|s| s.name == "execute"));
 
     // Trace should reference the correct module.
     assert_eq!(trace.module_id, "math.add");
@@ -413,16 +361,31 @@ async fn test_call_with_trace_returns_output_and_trace() {
 
 #[tokio::test]
 async fn test_describe_pipeline_returns_strategy_info() {
-    use apcore::pipeline::StrategyInfo;
+    use apcore::StrategyInfo;
 
     let client = governed_client::governed_client();
     let info: StrategyInfo = client.executor().describe_pipeline();
 
     assert_eq!(info.name, "governed");
-    assert_eq!(info.step_count, 0);
-    assert!(info.step_names.is_empty());
+    assert_eq!(info.step_count, 11);
+    assert_eq!(
+        info.step_names,
+        vec![
+            "context_creation",
+            "module_lookup",
+            "pre_execute_authorization",
+            "input_normalization",
+            "input_validation",
+            "post_validation_authorization",
+            "approval_verification",
+            "dispatch_admission",
+            "execute",
+            "output_validation",
+            "audit_outcome",
+        ]
+    );
 
-    assert!(info.description.is_empty());
+    assert_eq!(info.description, "Fixed governed execution pipeline");
 }
 
 // Regression for sync finding A-002 — Executor.validate() must accept an

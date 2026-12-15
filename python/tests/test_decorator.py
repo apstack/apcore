@@ -11,7 +11,7 @@ from uuid import UUID
 import pytest
 from pydantic import BaseModel, Field, ValidationError
 
-from apcore import AllowAllAuthorizer, NoopAuditSink
+from apcore import AllowAllAuthorizer, InMemoryAuditSink
 from apcore.context import Context
 from apcore.decorator import (
     FunctionModule,
@@ -1045,7 +1045,7 @@ class TestDecoratorExecutorIntegration:
         def greet(name: str) -> dict:
             return {"greeting": f"Hello, {name}!"}
 
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=reg)
         result = executor.call("test.greet", {"name": "World"})
         assert result == {"greeting": "Hello, World!"}
 
@@ -1058,7 +1058,7 @@ class TestDecoratorExecutorIntegration:
         async def greet_async(name: str) -> dict:
             return {"greeting": f"Hello, {name}!"}
 
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=reg)
         result = await executor.call_async("test.async_greet", {"name": "World"})
         assert result == {"greeting": "Hello, World!"}
 
@@ -1070,7 +1070,7 @@ class TestDecoratorExecutorIntegration:
         def with_ctx(name: str, ctx: Context) -> dict:
             return {"greeting": f"Hello, {name}!", "trace_id": ctx.trace_id}
 
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=reg)
         result = executor.call("test.ctx", {"name": "World"})
         assert result["greeting"] == "Hello, World!"
         assert isinstance(result["trace_id"], str)
@@ -1084,7 +1084,7 @@ class TestDecoratorExecutorIntegration:
         def compute(x: int, y: int) -> int:
             return x + y
 
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=reg)
         result = executor.call("test.compute", {"x": 1, "y": 2})
         assert result == {"result": 3}
 
@@ -1096,7 +1096,7 @@ class TestDecoratorExecutorIntegration:
         def typed_func(name: str, age: int) -> dict:
             return {"name": name, "age": age}
 
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=reg)
         # Valid inputs
         result = executor.call("test.typed", {"name": "Alice", "age": 30})
         assert result == {"name": "Alice", "age": 30}
@@ -1118,7 +1118,7 @@ class TestDecoratorExecutorIntegration:
             "state": "ready",
             "note": {"text": "keep as JSON"},
         }
-        assert Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry).call("orders.process", inputs) == {"result": 3}
+        assert Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=registry).call("orders.process", inputs) == {"result": 3}
         assert inputs["orders"] == [{"id": "23416db0-3d95-44b0-8072-578bed43391a", "quantity": 3}]
 
     def test_bare_decorator_through_executor(self):
@@ -1130,7 +1130,7 @@ class TestDecoratorExecutorIntegration:
             return {"greeting": f"Hello, {name}!"}
 
         reg.register("bare.greet", bare_greet.apcore_module)
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=reg)
         result = executor.call("bare.greet", {"name": "World"})
         assert result == {"greeting": "Hello, World!"}
 
@@ -1143,7 +1143,7 @@ class TestDecoratorExecutorIntegration:
 
         fm = module(fn, id="test.fn")
         reg.register("test.fn", fm)
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=reg)
         result = executor.call("test.fn", {"name": "World"})
         assert result == {"greeting": "Hello, World!"}
 

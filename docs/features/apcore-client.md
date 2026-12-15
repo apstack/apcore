@@ -1,11 +1,11 @@
 ---
-description: "APCore facade over Registry, Executor, Config: zero- or full-config init, module registration/discovery, sync/async/streaming calls, middleware, events, runtime module toggling."
+description: "APCore client assembly, module registration, governed invocation, preflight, streaming, and host shutdown."
 ---
 
 # APCore Unified Client
 
 !!! info "0.35 Architecture Transition"
-    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, `APCore` slims to a pure in-memory facade configured via explicit typed options; implicit `Config`, `ACL`, `Tracing`, `Metrics`, `sys_modules`, and `EventEmitter` assembly migrates to **`apcore-kit`**. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+    Core assembles a governed in-memory client from typed options. For host configuration, discovery, tracing, event delivery, and system modules, use Kit. See the [migration ledger](../spec/0.35-migration-ledger.md).
 
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §12 SDK Implementation Guide.
@@ -13,7 +13,7 @@ description: "APCore facade over Registry, Executor, Config: zero- or full-confi
 
 ## Overview
 
-`APCore` is the recommended entry point for application code. It owns a `Registry` and an `Executor`, optionally a `Config`, and — when configuration asks for them — the system modules, the event bus, and config-driven tracing, so callers do not wire these components together by hand. It supports zero-config construction for prototypes and tests, and config-driven construction for production.
+`APCore` owns an in-memory `Registry` and a governed `Executor`. Register modules explicitly. For a shared or externally reachable host, supply a host authorizer and an audit sink.
 
 !!! tip "New to `APCore`?"
     See [Getting Started](../getting-started.md) for a 5-minute walkthrough or [Runtime Profiles](../guides/runtime-profiles.md) to choose between the default in-memory client and the full config-driven assembly.
@@ -24,97 +24,36 @@ description: "APCore facade over Registry, Executor, Config: zero- or full-confi
 
     **Unified Facade**
 
-    - Provide a single `APCore` class that wraps a Registry and an Executor, and optionally a Config and a MetricsCollector.
-    - Accept configuration as a `Config` object (`Config.load(path)` loads one from a file). Rust hosts load file configuration through Kit’s `Config` and `AppBuilder`.
-    - If no Registry or Executor is supplied, the client **MUST** create them. When an Executor is supplied, its Registry is used and a separately supplied `registry` is ignored.
-    - If a Config with `sys_modules.enabled: true` is supplied, the client **MUST** register the system modules and their middleware (see [Construction with a Config](#construction-with-a-config)).
+    - Provide a single client over a Registry and governed Executor. When the host supplies an Executor, the client uses its Registry and governance options.
 
     **Module Lifecycle**
 
-    - Support function registration (`client.module()`), direct registration (`client.register()`), and discovery (`client.discover()`).
+    - Support function registration (`client.module()`) and direct registration (`client.register()`) through the in-memory Registry.
     - Support module listing with optional tag and prefix filtering.
     - Support module description generation (`client.describe()`) for AI/LLM tool discovery.
-    - The client is ready after construction. Use `shutdown()` at the end of the host lifecycle to drain and unload the Registry. Python's reusable `close()` releases its cached synchronous event loop and event delivery resources.
+    - The client is ready after construction. Use `shutdown()` at the end of the host lifecycle to drain and unload the Registry. Python's reusable `close()` releases its cached synchronous event loop.
 
     **Execution**
 
     - Provide synchronous (`call()`, Python only), asynchronous (`call_async()` / `call()`), and streaming (`stream()`) execution that delegates to the Executor.
     - Provide a non-destructive preflight, `validate()`, that evaluates pure pipeline steps, reports the approval requirement, and runs permitted module preflight hooks ([PROTOCOL_SPEC §12.8](../spec/protocol-spec.md#128-executorvalidate-cross-language-implementation-guide)).
 
-    **Middleware, Events & Control**
-
-    - Support middleware registration (`use()` / `use_middleware()`, `use_before()`, `use_after()`) and single-registration removal.
-    - When system-module events are enabled, expose `on()` / `off()` and the `events` property (`EventEmitter` or `None`/`null`).
-    - When system modules are enabled, expose `disable()` / `enable()` delegating to `system.control.toggle_feature` through the full pipeline.
-    - <span id="global-singleton"></span>Python provides module-level convenience functions (`apcore.call()`, `apcore.module()`, …) backed by a default client; TypeScript and Rust use explicit instances only.
 
 ## Technical Design
 
 ### Initialization Modes
 
-| Mode | How | System modules |
-|------|-----|----------------|
-| Zero-config | `APCore()` / `new APCore()` / `APCore::new()` | No |
-| With a Config | `APCore(config=Config.load(...))` / `new APCore({ config })` / Kit Rust `AppBuilder::new().with_config(config).build()` | If `sys_modules.enabled` |
-| Pre-built components | Pass `registry` and/or `executor` (Rust: `APCore::with_executor` or Kit `AppBuilder`) | If the Config enables them |
+| Mode | Python | TypeScript | Rust |
+|------|--------|------------|------|
+| Empty in-memory client | `APCore()` | `new APCore()` | `APCore::new()` |
+| Explicit governance | `APCore.in_memory(APCoreOptions(...))` | `APCore.inMemory(options)` | `APCore::in_memory_governed(GovernedClientOptions { ... })` |
+| Prebuilt executor | `APCore(executor=executor)` | `new APCore({ executor })` | `APCore::with_executor(executor)` |
+
+The empty client supports local single-principal invocation with audit disabled. Supply explicit authorization and audit options when assembling a host that accepts external identities.
 
 ### Construction with a Config
 
-When a Config is supplied and the client built the Executor itself:
-
-1. **ACL discovery** — the ACL file at `acl.root` is loaded and attached. A missing file attaches **no** ACL; it does not synthesize a default-deny one (D-64).
-2. **Tracing** — when `observability.tracing.enabled: true`, a `TracingMiddleware` built from `observability.tracing.*` is installed ([§10.1.1](../spec/protocol-spec.md#1011-tracing-from-configuration-observabilitytracing)).
-
-The client applies these settings and any supplied `ExecutionPolicy` only to an Executor it builds. Rust accepts the policy and an `ApprovalHandler` through `APCoreOptions`.
-
-Then, when `sys_modules.enabled: true`:
-
-1. The read-only system modules are registered: `system.health.*`, `system.manifest.*`, `system.usage.*`.
-2. `ErrorHistoryMiddleware` and `UsageMiddleware` are added. The supplied `metrics_collector` is handed to the system modules (Python creates one when none is supplied).
-3. When `sys_modules.events.enabled: true`:
-    - one `EventEmitter` serves client subscribers, the registry, system modules, and the Executor the client builds. It carries ACL denials, policy overrides, approval decisions, and post-stream validation failures. A supplied Executor uses its own configured emitter.
-    - `PlatformNotifyMiddleware` is added (threshold events from `sys_modules.events.thresholds.*`);
-    - subscribers are instantiated from `sys_modules.events.subscribers` (see [Event System](./event-system.md));
-    - the `system.control.*` modules are registered unless `sys_modules.control.enabled: false`. `disable()` / `enable()` depend on them.
-
-By default, startup logs system-module registration failures and returns the client so callers can inspect the errors through `sys_modules_errors`, `sysModulesErrors`, or `sys_modules_errors()` in Python, TypeScript, or Rust respectively. Enable `fail_on_error` (TypeScript `failOnError`) to fail construction at the first registration error. The `SYS_MODULE_REGISTRATION_FAILED` error identifies the affected module.
-
-A supplied Registry or Executor can retain modules and middleware installed before a startup failure. Use fresh components when retrying startup. Override loading and subscriber setup follow their respective recovery rules. See [System Modules](./system-modules.md).
-
-=== "Python"
-    ```python
-    from apcore_kit.app import create_app
-    from apcore_kit.config import Config
-
-    config = Config({"sys_modules": {"enabled": True, "fail_on_error": True}})
-    client = create_app(config=config)
-    ```
-
-=== "TypeScript"
-    ```typescript
-    import { createApp } from 'apcore-kit/app';
-    import { Config } from 'apcore-kit/config';
-
-    const config = new Config({ sys_modules: { enabled: true, fail_on_error: true } });
-    const client = await createApp({ config });
-    ```
-
-=== "Rust"
-    ```rust
-    use std::{path::Path, sync::Arc};
-
-    use apcore::ModuleError;
-    use apcore_kit::{app::AppBuilder, config::Config};
-
-    fn main() -> Result<(), ModuleError> {
-        let config = Config::load_from_path(Some(Path::new("apcore.yaml")), None)?;
-        let app = AppBuilder::new().with_config(Arc::new(config)).build()?;
-        for module_id in app.registry.module_ids() {
-            println!("{module_id}");
-        }
-        Ok(())
-    }
-    ```
+Kit owns file-backed host assembly, including configuration, authorization policies, managed observability, and system modules. See [Kit host assembly](https://github.com/apstack/apcore-kit/blob/main/docs/spec/0.3-layer-architecture.md#36-layer-app--host-composition) and [configuration](https://github.com/apstack/apcore-kit/blob/main/docs/spec/config.md).
 
 ### Method Summary
 
@@ -124,10 +63,8 @@ A supplied Registry or Executor can retain modules and middleware installed befo
 | | `register(module_id, module)` | `None` (Python) / `Promise<void>` (TS) / `Result<(), ModuleError>` (Rust) | Await direct registration in TypeScript |
 | | `register_many(entries)` / `registerMany(entries)` | Same as single registration | Register `(module_id, module)` pairs in input order |
 | | `register_async(module_id, module)` / `register_many_async(entries)` (Python and Rust) | Awaited `None` (Python) / `Result<(), ModuleError>` (Rust) | Register modules with asynchronous lifecycle hooks |
-| | `discover()` | `int` (Python) / `Promise<number>` (TS) / `Result<usize, ModuleError>` (Rust, async) | Discover and register modules from `extensions.*` roots |
-| | `discover_async()` (Python and Rust) | Awaited `int` (Python) / `Result<usize, ModuleError>` (Rust) | Discover modules with asynchronous lifecycle hooks |
 | **Teardown** | `unregister_many(module_ids, *, timeout_ms=5000)` (Python) / `unregisterMany(moduleIds, timeoutMs?)` (TS) / `unregister_many(module_ids)` (Rust) | Async list of booleans, wrapped in `Result` in Rust | One result per ID in input order |
-| | `shutdown()` (Python, Rust) / `shutdown(timeoutMs = 5000)` (TS) | Coroutine resolving to `None` (Python) / `Promise<void>` (TS) / async `Result<(), ModuleError>` (Rust) | Await final cleanup of the client's Registry and event delivery |
+| | `shutdown()` (Python, Rust) / `shutdown(timeoutMs = 5000)` (TS) | Coroutine resolving to `None` (Python) / `Promise<void>` (TS) / async `Result<(), ModuleError>` (Rust) | Await final cleanup of the client's Registry |
 | | `start_shutdown(options?)` / `startShutdown(options?)` | `LifecycleOperation`, wrapped in `Result` in Rust | Start or join shutdown and inspect progress |
 | | `start_unregister_many(module_ids, options?)` / `startUnregisterMany(moduleIds, options?)` | `LifecycleOperation`, wrapped in `Result` in Rust | Start an ordered batch and get one detailed result per input |
 | **Execution** | `call(module_id, inputs?, context?, version_hint?)` | output | Python: synchronous. TypeScript/Rust: async |
@@ -138,30 +75,10 @@ A supplied Registry or Executor can retain modules and middleware installed befo
 | | `validate_async(module_id, inputs?, context?, *, version_hint?)` | `PreflightResult` | Python coroutine for non-destructive preflight |
 | **Inspection** | `list_modules(tags?, prefix?)` | sorted list of IDs | |
 | | `describe(module_id)` | Markdown string | For AI/LLM tool discovery |
-| **Middleware** | `use(middleware)` | self | Rust: `use_middleware()` (`use` is a keyword) |
-| | `use_before(callback)` | self | See [Contract: APCore.use_before](#contract-apcoreuse_before) |
-| | `use_after(callback)` | self | See [Contract: APCore.use_after](#contract-apcoreuse_after) |
-| | `remove(middleware)` | bool | Rust: `remove_handle(handle)` |
-| **Events** | `on(event_type, handler)` | subscriber handle | Exact event-type match |
-| | `off(subscriber)` | None | |
-| **Control** | `disable(module_id, reason?)` / `enable(module_id, reason?)` | dict | Via `system.control.toggle_feature` |
-| **Properties** | `registry`, `executor`, `events` | | Rust: accessor methods |
+| **Properties** | `registry`, `executor` | | Rust: accessor methods |
 
 !!! note "Sync/async"
-    Python `call()`, `validate()`, `disable()` and `enable()` are synchronous. In `async def` code, use `call_async()` for calls, `validate_async()` for preflight, and `stream()` for chunked output. In TypeScript and Rust, the call and validation methods are async.
-
-### Callback Subscribers
-
-`on()` wraps the handler in a lightweight subscriber that delivers an event only when its `event_type` **equals** the requested type — there is no glob matching. To receive several types, call `on()` once per type; to match a pattern, subscribe an `EventSubscriber` with an `event_pattern` directly on `client.events` (see [Event System](./event-system.md#subscribing)). Python and TypeScript accept sync or async handlers; Rust takes a `Fn(&ApCoreEvent)` closure.
-
-### Error Behavior
-
-| Condition | Error |
-|-----------|-------|
-| Config file missing (`Config.load`) | `ConfigNotFoundError` (`CONFIG_NOT_FOUND`); Rust: `ModuleError` with `ErrorCode::ConfigNotFound` |
-| Config file invalid (`Config.load`) | `ConfigError` (`CONFIG_INVALID`); Rust: `ErrorCode::ConfigInvalid` |
-| `on()` / `off()` without events enabled | `SysModulesDisabledError` (`SYS_MODULES_DISABLED`); Rust: `ErrorCode::SysModulesDisabled` |
-| `disable()` / `enable()` without system modules | `SysModulesDisabledError` (`SYS_MODULES_DISABLED`); Rust: `ErrorCode::SysModulesDisabled` |
+    Python `call()` and `validate()` are synchronous. In `async def` code, use `call_async()` for calls, `validate_async()` for preflight, and `stream()` for chunked output. In TypeScript and Rust, the call and validation methods are async.
 
 ### Language-Specific Adaptations
 
@@ -170,38 +87,24 @@ A supplied Registry or Executor can retain modules and middleware installed befo
 | Spec method | TypeScript | Notes |
 |-------------|------------|-------|
 | `call_async()` | `callAsync()` | Alias of `call()` |
-| `use_before()` / `use_after()` | `useBefore()` / `useAfter()` | camelCase |
 | `list_modules(tags, prefix)` | `listModules({ tags, prefix })` | Options object |
-| Step middleware | `addStepMiddleware(middleware)` | Registers Executor step middleware and returns the client |
-| Constructor | `new APCore({ registry, executor, config, metricsCollector, policy, toggleState, failOnError })` | Options object |
+| Constructor | `new APCore({ registry, authorizer, auditSink, approvalHandler, policy })` | Options object |
 
 **Rust:**
 
 | Spec method | Rust | Notes |
 |-------------|------|-------|
-| `use()` | `use_middleware(Box<dyn Middleware>)` | Returns `Result<&Self, ModuleError>`; `use_middleware_handle()` returns a `MiddlewareHandle` instead |
-| `use_before()` | `use_before(Box<dyn BeforeMiddleware>)` | Takes a `BeforeMiddleware` trait object, not a closure; returns `Result<&Self, ModuleError>` |
-| `use_after()` | `use_after(Box<dyn AfterMiddleware>)` | Same shape as `use_before` |
-| `remove()` | `remove_handle(MiddlewareHandle) -> bool` | See [Contract: APCore.remove](#contract-apcoreremove) |
-| `on()` | `on(&mut self, event_type, impl Fn(&ApCoreEvent))` | Returns `Result<String, ModuleError>` — a subscriber ID. `on_subscriber()` takes a `Box<dyn EventSubscriber>` |
-| `off()` | `off(&mut self, &str) -> Result<bool, ModuleError>` | `bool` reports whether the ID was found; `off_by_type()` removes every handler for a type |
 | `stream()` | `stream()` | Returns `Pin<Box<dyn Stream<Item = Result<Value, ModuleError>>>>` — poll it with `StreamExt::next` |
 | `validate()` | `validate()` | Returns `Result<PreflightResult, ModuleError>` |
-| `disable()` / `enable()` | `async fn disable(&self, &str, Option<&str>)` | Returns `Result<Value, ModuleError>` |
 | `module()` | `module(module_id, description, input_schema, output_schema, documentation, tags, version, metadata, examples, display, handler)` | Builds a `FunctionModule` from explicit metadata and a handler closure; `impl Module` + `register()` covers anything more |
 | `policy` constructor input | `APCoreOptions::policy` | Applied to the Executor the client builds |
-| `events` / `registry` / `executor` | `events()` / `registry()` / `executor()` | Accessor methods |
-| Constructors | `new()`, `with_config(config)`, `from_path(path)?`, `with_components(registry, config)`, `with_options(registry, executor, config, metrics_collector)`, `try_with_options(options)`, `try_start(options)` | `try_start` reports ACL and pipeline configuration errors during construction |
+| `registry` / `executor` | `registry()` / `executor()` | Accessor methods |
+| Constructors | `new()`, `from_options(options)`, `in_memory_governed(options)` | Local and explicitly governed assembly |
 
 **Rust-only methods:**
 
 | Method | Purpose |
 |--------|---------|
-| `with_components(registry, config)` | Build a client around a pre-configured Registry |
-| `with_options(registry, executor, config, metrics_collector)` | Construct a client from optional components with lenient system-module startup |
-| `try_with_options(APCoreOptions)` | Return a `SysModuleError` for system-module registration failures when `fail_on_error` is set. Configuration failures are returned by invocations. |
-| `try_start(APCoreOptions)` | Return an `APCoreStartupError` if ACL or pipeline initialization fails, or if system-module registration fails with `fail_on_error` set. |
-| `reload()` | Re-read the `Config` from its source file. Does **not** re-discover modules — call `discover()` for that |
 | `typed_module(module_id, description, options, handler)` | Register an async function module with schemas derived from its Rust input and output types |
 | `registry_arc()` / `executor_arc()` | Clone a shared `Arc` handle to the Registry or Executor |
 
@@ -215,7 +118,7 @@ Batch unregistration closes each ID to new calls when that entry begins, waits f
 
 For modules with dependencies, pass providers before their dependents at registration and reverse that order at removal.
 
-During host exit, stop accepting external requests and shut down any background task managers owned by the host. Then await `client.shutdown()`. It closes Registry admission, stops its file watcher, drains and unloads modules including hidden registrations, and shuts down client-owned event delivery. Call it only after every user of an injected Registry is ready to release it. Create a fresh client and Registry to start again.
+During host exit, stop accepting external requests and shut down any background task managers owned by the host. Then await `client.shutdown()`. It closes Registry admission, then drains and unloads every registration. Call it only after every user of an injected Registry is ready to release it. Create a fresh client and Registry to start again.
 
 Python's instance method `client.close()` releases its synchronous call loop and event delivery resources while keeping the client, subscriptions, and registrations available for reuse. The module-level `apcore.close()` ends the default client's lifecycle and clears the singleton. Other module-level calls create a fresh client on demand. From an active asyncio loop, the module-level function defers unloading registrations with in-flight calls until those calls finish.
 
@@ -224,7 +127,7 @@ Python's instance method `client.close()` releases its synchronous call loop and
     ```python
     import asyncio
 
-    from apcore import APCore, Context
+    from apcore import APCore, APCoreOptions, AllowAllAuthorizer, Context, InMemoryAuditSink
     from pydantic import BaseModel
 
     class Input(BaseModel):
@@ -242,7 +145,7 @@ Python's instance method `client.close()` releases its synchronous call loop and
             return {"ok": True}
 
     async def main() -> None:
-        client = APCore()
+        client = APCore.in_memory(APCoreOptions(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink()))
         try:
             client.register_many([("host.ping", Ping()), ("host.status", Ping())])
             assert await client.call_async("host.ping", {}) == {"ok": True}
@@ -257,7 +160,7 @@ Python's instance method `client.close()` releases its synchronous call loop and
 
     ```typescript
     import assert from "node:assert/strict";
-    import { APCore } from "apcore-js";
+    import { APCore, AllowAllAuthorizer, InMemoryAuditSink } from "apcore-js";
 
     const ping = {
       description: "Report that the module is ready",
@@ -270,7 +173,7 @@ Python's instance method `client.close()` releases its synchronous call loop and
       execute: () => ({ ok: true }),
     };
 
-    const client = new APCore();
+    const client = APCore.inMemory({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     try {
       await client.registerMany([["host.ping", { ...ping }], ["host.status", { ...ping }]]);
       assert.deepEqual(await client.call("host.ping", {}), { ok: true });
@@ -284,7 +187,8 @@ Python's instance method `client.close()` releases its synchronous call loop and
 
     ```rust
     use apcore::errors::ModuleError;
-    use apcore::{APCore, Context, Module};
+    use apcore::{APCore, AllowAllAuthorizer, Context, GovernedClientOptions, GovernedConfig, InMemoryAuditSink, Module};
+    use std::sync::Arc;
     use async_trait::async_trait;
     use serde_json::{json, Value};
 
@@ -311,7 +215,13 @@ Python's instance method `client.close()` releases its synchronous call loop and
 
     #[tokio::main]
     async fn main() -> Result<(), ModuleError> {
-        let client = APCore::new();
+        let mut governance = GovernedConfig::default();
+        governance.authorizer = Some(Arc::new(AllowAllAuthorizer));
+        governance.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
+        let client = APCore::in_memory_governed(GovernedClientOptions {
+            governed_config: governance,
+            ..Default::default()
+        });
         let result: Result<(), ModuleError> = async {
             let entries: [(&str, Box<dyn Module>); 2] =
                 [("host.ping", Box::new(Ping)), ("host.status", Box::new(Ping))];
@@ -329,11 +239,13 @@ Python's instance method `client.close()` releases its synchronous call loop and
 
 ### Quick Start
 
+These examples use explicit local-development adapters. Use your authorization policy and audit sink for hosted calls.
+
 === "Python"
     ```python
-    from apcore import APCore
+    from apcore import APCore, APCoreOptions, AllowAllAuthorizer, InMemoryAuditSink
 
-    client = APCore()
+    client = APCore.in_memory(APCoreOptions(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink()))
 
     @client.module(id="math.add", description="Add two numbers")
     def add(a: int, b: int) -> dict:
@@ -345,9 +257,9 @@ Python's instance method `client.close()` releases its synchronous call loop and
 === "TypeScript"
     ```typescript
     import { Type } from "@sinclair/typebox";
-    import { APCore } from "apcore-js";
+    import { APCore, AllowAllAuthorizer, InMemoryAuditSink } from "apcore-js";
 
-    const client = new APCore();
+    const client = APCore.inMemory({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
 
     const addition = client.module({
         id: "math.add",
@@ -366,7 +278,8 @@ Python's instance method `client.close()` releases its synchronous call loop and
     use apcore::context::Context;
     use apcore::errors::ModuleError;
     use apcore::module::Module;
-    use apcore::APCore;
+    use apcore::{APCore, AllowAllAuthorizer, GovernedClientOptions, GovernedConfig, InMemoryAuditSink};
+    use std::sync::Arc;
     use async_trait::async_trait;
     use serde_json::{json, Value};
 
@@ -390,7 +303,13 @@ Python's instance method `client.close()` releases its synchronous call loop and
 
     #[tokio::main]
     async fn main() -> Result<(), ModuleError> {
-        let client = APCore::new();
+        let mut governance = GovernedConfig::default();
+        governance.authorizer = Some(Arc::new(AllowAllAuthorizer));
+        governance.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
+        let client = APCore::in_memory_governed(GovernedClientOptions {
+            governed_config: governance,
+            ..Default::default()
+        });
         client.register("math.add", Box::new(AddModule))?;
         let result = client.call("math.add", json!({"a": 10, "b": 5}), None, None).await?;
         println!("{result}"); // {"sum":15}
@@ -400,68 +319,19 @@ Python's instance method `client.close()` releases its synchronous call loop and
 
 ### Production Setup
 
-Core `0.35.0` has no implicit configuration, event bus, or system-module assembly. Hosts
-compose those through **`apcore-kit`** and pass the resulting Registry and Executor to Core.
-
-=== "Python"
-    ```python
-    from apcore_kit.app import create_app
-    from apcore_kit.config import Config
-
-    app = create_app(config=Config.load("apcore.yaml"))
-    for module_id in app.registry.list():
-        print(module_id)
-    ```
-=== "TypeScript"
-    ```typescript
-    import { createApp } from "apcore-kit/app";
-    import { Config } from "apcore-kit/config";
-
-    const app = await createApp({ config: Config.load("apcore.yaml") });
-    console.log(app.registry.list());
-    ```
-=== "Rust"
-    ```rust
-    use std::{path::Path, sync::Arc};
-    use apcore::ModuleError;
-    use apcore_kit::{app::AppBuilder, config::Config};
-
-    fn main() -> Result<(), ModuleError> {
-        let config = Config::load_from_path(Some(Path::new("apcore.yaml")), None)?;
-        let app = AppBuilder::new().with_config(Arc::new(config)).build()?;
-        for module_id in app.registry.module_ids() {
-            println!("{module_id}");
-        }
-        Ok(())
-    }
-    ```
+Assemble a production host through Kit when the application needs file-backed configuration, discovery, system modules, or event delivery. See the [Kit getting-started guide](https://github.com/apstack/apcore-kit/blob/main/docs/getting-started.md) and [Kit configuration](https://github.com/apstack/apcore-kit/blob/main/docs/spec/config.md). Provide an application authorizer and a durable audit sink.
 
 ## Dependencies
 
-- **Registry** — Module registration, discovery, and lookup.
-- **Executor** — Module execution, middleware, ACL, and approval.
-- **Config Bus** — Configuration loading and system module setup.
-- **Event System** — Event emission and subscription (optional).
-- **System Modules** — Health, manifest, usage, and control modules (optional).
-- **Observability** — [metrics and usage](./metrics-and-usage.md) and [Kit `ops`](https://apcore-kit.apstack.org/spec/observability/) (optional).
-
-??? info "Python SDK reference"
-    Not a protocol requirement — the Python SDK's source layout for users of `apcore-python`.
-
-    | File | Purpose |
-    |------|---------|
-    | `src/apcore/client.py` | `APCore`, `_CallbackSubscriber` |
-    | `src/apcore/__init__.py` | Module-level singleton functions |
+- **Registry** — Module registration and lookup.
+- **Executor** — Governed authorization, validation, approval, and dispatch.
+- **Host services** — Kit supplies file-backed configuration, discovery, event delivery, and system modules.
 
 ## Testing Strategy
 
 - **Zero-config tests** verify that `APCore()` creates a working Registry and Executor.
-- **Config tests** verify that a `Config` applies ACL discovery, configured tracing, and — with `sys_modules.enabled` — registers the system modules.
 - **Registration tests** verify that `client.module()` / `register()` make modules callable, and that a supplied Executor's Registry is the one the client writes to.
 - **Execution tests** verify that `call()`, `call_async()`, `stream()` and `validate()` delegate to the Executor.
-- **Middleware tests** verify `use()`, `use_before()`, `use_after()` and removal.
-- **Event tests** verify `on()` / `off()` and the `SYS_MODULES_DISABLED` error when events are off.
-- **Control tests** verify that `disable()` / `enable()` route through `system.control.toggle_feature` and raise `SYS_MODULES_DISABLED` without system modules.
 
 <span id="execution"></span>
 
@@ -480,12 +350,12 @@ compose those through **`apcore-kit`** and pass the resulting Registry and Execu
 - Pipeline errors (`ACL_DENIED`, `APPROVAL_*`, `CALL_DEPTH_EXCEEDED`, `MODULE_TIMEOUT`, …) and errors raised by the module propagate as their typed error — see [Contract: Executor.call](./core-executor.md#contract-executorcall)
 
 ### Returns
-- On success: `dict`/`Record<string, unknown>`/`serde_json::Value` — the module's validated output (after-middleware applied)
+- On success: `dict`/`Record<string, unknown>`/`serde_json::Value` — the module's validated output
 
 ### Properties
 - async: synchronous in Python (`call_async` is the coroutine form); async in TypeScript and Rust
 - thread_safe: true
-- pure: false (spans, metrics, middleware hooks, events)
+- pure: false (governed dispatch, audit, and outcome observation)
 - idempotent: false (module `execute` is not guaranteed idempotent)
 
 ## Contract: APCore.call_async
@@ -508,42 +378,6 @@ compose those through **`apcore-kit`** and pass the resulting Registry and Execu
 Python `call_async()` is a coroutine distinct from the blocking `call()`. TypeScript `callAsync()` is an alias of `call()`. Rust has no `call_async` because `APCore::call` is already `async`. Implementations **MUST NOT** give `call_async` behaviour that differs from `call` beyond the calling convention.
 
 <span id="event-system"></span>
-
-## Contract: APCore.on
-
-### Inputs
-- `event_type` (str/string/&str, required) — canonical event type (e.g. `"apcore.registry.module_registered"`). Matched by **exact equality**; a glob such as `"apcore.registry.*"` is compared literally and matches no framework event.
-- `handler` (callable/function/closure, required) — receives each matching `ApCoreEvent`. Python and TypeScript accept sync or async handlers; Rust takes `impl Fn(&ApCoreEvent) + Send + Sync + 'static`.
-
-### Errors
-- `SysModulesDisabledError(code=SYS_MODULES_DISABLED)` — events are not enabled (`events` is `None`/`null`). Rust: `ModuleError` with `ErrorCode::SysModulesDisabled`.
-
-### Returns
-- Python/TypeScript: the created `EventSubscriber` — pass it to `off()`.
-- Rust: `Result<String, ModuleError>` — the subscriber ID.
-
-### Properties
-- async: false
-- thread_safe: true
-- pure: false (adds a subscriber to the emitter)
-- idempotent: false (registering the same handler twice creates two subscriptions)
-
-## Contract: APCore.off
-
-### Inputs
-- `subscriber` — the value `on()` returned (Rust: the subscriber ID `&str`)
-
-### Errors
-- `SysModulesDisabledError(code=SYS_MODULES_DISABLED)` — events are not enabled (same guard as `on()`).
-
-### Returns
-- Python/TypeScript: None/void. Rust: `Result<bool, ModuleError>` — `true` when a subscriber with that ID was removed.
-
-### Properties
-- async: false
-- thread_safe: true
-- pure: false (removes a subscriber from the emitter)
-- idempotent: true (removing an absent subscriber is a no-op)
 
 ## Contract: APCore.stream
 
@@ -601,7 +435,7 @@ In Python, `await client.validate_async(...)` runs the same preflight on the cal
 - `PreflightResult` with:
   - `valid: bool` — `true` only when every check passed
   - `checks: list[PreflightCheckResult]` — one entry per check that ran. `module_id` comes first. Pure pipeline steps contribute checks such as `context`, `call_chain`, `module_lookup`, `acl`, and `schema` (Steps 1–4 and 7 in the standard strategy). `module_preflight` and `module_preview` are appended when the module provides those hooks and ACL permits disclosure ([§12.8.5.1](../spec/protocol-spec.md#12851-module-level-preflight-check-7)).
-  - `requires_approval: bool` — the governance-effective approval requirement the Step 5 gate would enforce; reported, never enforced (no `ApprovalHandler` is invoked)
+  - `requires_approval: bool` — the governance-effective approval requirement the Step 7 gate would enforce; reported, never enforced (no `ApprovalHandler` is invoked)
   - `errors` — the failed checks' `error` values
 
 ### Properties
@@ -612,64 +446,11 @@ In Python, `await client.validate_async(...)` runs the same preflight on the cal
 
 <span id="module-control"></span>
 
-## Contract: APCore.disable
-
-### Inputs
-- `module_id` (str/string/&str, required) — module to disable; passed to `system.control.toggle_feature`
-- `reason` (str/string, optional) — audit reason; defaults to `"Disabled via APCore client"` (Rust: `Option<&str>`)
-
-### Errors
-- `SysModulesDisabledError(code=SYS_MODULES_DISABLED)` — system modules are not enabled. Rust: `ErrorCode::SysModulesDisabled`.
-- Errors from `system.control.toggle_feature` propagate unchanged — for example `MODULE_NOT_FOUND` for an unregistered `module_id`, or for `toggle_feature` itself when events or `sys_modules.control.enabled` are off.
-
-### Returns
-- The `toggle_feature` result: at least `success`, `module_id`, `enabled` (`false`).
-
-### Properties
-- async: synchronous in Python; async in TypeScript and Rust
-- thread_safe: true
-- pure: false (mutates this client's toggle state; emits `apcore.module.toggled`)
-- idempotent: true
-
-## Contract: APCore.enable
-
-### Inputs
-- `module_id` (str/string/&str, required)
-- `reason` (str/string, optional) — defaults to `"Enabled via APCore client"`
-
-### Errors
-- As for `APCore.disable`.
-
-### Returns
-- The `toggle_feature` result: at least `success`, `module_id`, `enabled` (`true`).
-
-### Properties
-- async: synchronous in Python; async in TypeScript and Rust
-- thread_safe: true
-- pure: false
-- idempotent: true
-
 ## Contract: APCore.__init__
 
-### Inputs
-- `registry` (Registry, optional) — ignored when `executor` is supplied; a Registry built from `config` otherwise
-- `executor` (Executor, optional) — uses its own ACL, tracing, approval, policy, and event-emitter wiring
-- `config` (Config, optional) — when absent the client runs zero-config, with no system modules
-- `metrics_collector` (MetricsCollector, optional) — handed to the system modules
-- `policy` (ExecutionPolicy, optional) — applied to an Executor the client builds
-- `fail_on_error` (bool, optional, default `false`; `failOnError` in TypeScript) — stop construction on the first system-module registration failure
+Pass the typed assembly options to configure a registry, authorizer, approval handler, audit sink, execution policy, and typed hooks. An existing governed Executor carries its own registry and governance configuration. Combine it only with assembly options permitted by the SDK.
 
-### Errors
-- `SYS_MODULE_REGISTRATION_FAILED` when a module cannot register and strict startup is enabled. Lenient startup records recovered registration errors on the client.
-
-### Returns
-- A fully initialized `APCore` instance.
-
-### Properties
-- async: false
-- thread_safe: false (do not share a partially constructed instance)
-- pure: false (builds components, registers system modules, installs middleware)
-- idempotent: false
+The constructor returns a client ready to register and invoke modules.
 
 ## Contract: APCore.module
 
@@ -820,25 +601,6 @@ Use `snapshot()` inside a lifecycle callback to inspect its operation, and await
     }
     ```
 
-## Contract: APCore.discover
-
-### Inputs
-- None — roots come from the client's Config (`extensions.root` / `extensions.roots`, `extensions.max_depth`, `id_map.overrides`), or the default root when no Config was given.
-
-### Errors
-- `CircularDependencyError` — circular inter-module dependencies in the discovered set
-- `ConfigNotFoundError(code=CONFIG_NOT_FOUND)` — a configured extension root does not exist
-- Per-file failures (import, validation, `on_load()`) are logged and skipped
-
-### Returns
-- The number of modules registered by this pass.
-
-### Properties
-- async: synchronous in Python; async in TypeScript (ESM entry points are loaded with dynamic `import()`) and Rust (`Result<usize, ModuleError>`; `Ok(0)` when no discoverer is configured). The outcome — count, errors, skipped files — is the same in all three.
-- thread_safe: true
-- pure: false (loads code, mutates the registry)
-- idempotent: false (re-discovering already-registered modules reports duplicates)
-
 ## Contract: APCore.list_modules
 
 ### Inputs
@@ -874,143 +636,8 @@ Use `snapshot()` inside a lifecycle callback to inspect its operation, and await
 - pure: true
 - idempotent: true
 
-<span id="middleware"></span>
+<span id="middleware"></span><span id="contract-apcoreremove"></span>
 
-## Contract: APCore.use / APCore.use_middleware
+## Extending governed execution
 
-### Inputs
-- `middleware` (Middleware instance, required) — its `priority` (0–1000, default 100) orders the chain; higher runs first, equal priorities keep registration order. See [Middleware System](./middleware-system.md).
-
-### Errors
-- Priority above 1000: `ValueError` (Python), `RangeError` (TypeScript), `ModuleError` with `GENERAL_INVALID_INPUT` (Rust)
-
-### Returns
-- `self` for chaining (Rust: `Result<&Self, ModuleError>`).
-
-### Properties
-- async: false
-- thread_safe: true
-- pure: false (mutates the middleware chain)
-- idempotent: false (registering the same instance twice runs it twice; duplicate registration warns but succeeds)
-
-## Contract: APCore.use_before
-
-### Inputs
-- Python/TypeScript: `callback(module_id, inputs, context)` — returns replacement inputs or `None`/`null`. It is wrapped in a `BeforeMiddleware` with priority 100.
-- Rust: `Box<dyn BeforeMiddleware>` — a trait object implementing `name()` and `async fn before(&self, module_id, inputs: Value, ctx) -> Result<Option<Value>, ModuleError>`.
-
-### Errors
-- As for `APCore.use` — registration goes through the same manager.
-- Errors raised by the callback at execution time abort the call and run the `on_error` chain.
-
-### Returns
-- `self` for chaining (Rust: `Result<&Self, ModuleError>`).
-
-### Properties
-- async: false (the callback itself may be async in Python)
-- thread_safe: true
-- pure: false
-- idempotent: false
-
-## Contract: APCore.use_after
-
-### Inputs
-- Python/TypeScript: `callback(module_id, inputs, output, context)` — returns replacement output or `None`/`null`. Wrapped in an `AfterMiddleware` with priority 100.
-- Rust: `Box<dyn AfterMiddleware>` — `name()` and `async fn after(&self, module_id, inputs: Value, output: Value, ctx) -> Result<Option<Value>, ModuleError>`.
-
-### Errors
-- As for `APCore.use_before`.
-
-### Returns
-- `self` for chaining (Rust: `Result<&Self, ModuleError>`).
-
-### Properties
-- async: false
-- thread_safe: true
-- pure: false
-- idempotent: false
-
-## Contract: APCore.remove
-
-### Inputs
-- Python/TypeScript: `middleware` — the object passed to `use()`; compared by identity (`is` / `===`).
-- Rust: a `MiddlewareHandle` obtained from `use_middleware_handle()`, passed to `remove_handle()`. `use_middleware` consumes the `Box`, so the handle is the identity the caller keeps.
-
-An SDK that cannot take the middleware object back **MUST** issue a token at registration that removes exactly one registration, and **MUST NOT** present name-based removal as satisfying this contract. Rust's `remove(name)` / `remove_middleware(&dyn Middleware)` match by `name()` and drop the first match in pipeline order.
-
-### Errors
-- None
-
-### Returns
-- `true` when the registration was found and removed; `false` otherwise.
-
-### Properties
-- async: false
-- thread_safe: true
-- pure: false
-- idempotent: true
-
-## Contract: APCore.with_components
-
-**SDK scope:** Rust only.
-
-### Inputs
-- `registry` (`Registry`, required)
-- `config` (`Config`, required)
-
-### Errors
-- None — it delegates to `with_options(Some(registry), None, Some(config), None)`.
-
-### Returns
-- A client built around `registry`, with a new Executor over it.
-
-### Properties
-- async: false
-- thread_safe: false
-- pure: false (as `with_options`)
-- idempotent: false
-
-## Contract: APCore.with_options
-
-**SDK scope:** Rust only. Python and TypeScript accept the same options on the constructor.
-
-### Inputs
-- `registry` (`Option<Registry>`) — ignored when `executor` is given
-- `executor` (`Option<Executor>`) — used as-is; config-driven ACL discovery, tracing and event-emitter wiring are skipped for it
-- `config` (`Option<Config>`) — `Config::default()` when absent
-- `metrics_collector` (`Option<MetricsCollector>`) — used when system modules are enabled
-
-### Errors
-- System-module registration errors are logged and available through `sys_modules_errors()`.
-
-### Returns
-- A fully initialized `APCore`.
-
-### Properties
-- async: false
-- thread_safe: false
-- pure: false
-- idempotent: false
-
-## Contract: APCore.reload
-
-**SDK scope:** Rust only — Python and TypeScript reload through `Config` itself.
-
-### Inputs
-- None
-
-### Errors
-- `ModuleError(code=RELOAD_FAILED)` — the Config was not loaded from a file
-- `ModuleError(code=MODULE_RELOAD_CONFLICT)` — the Config changed concurrently during the reload
-- Any error `Config::load` raises for the file
-
-### Returns
-- `Result<(), ModuleError>`
-
-### Properties
-- async: false
-- thread_safe: false (takes `&mut self`)
-- pure: false (replaces the in-memory Config; mounted namespaces are replayed)
-- idempotent: true while the file is unchanged
-
-`reload()` does not re-discover modules; call `discover()` afterwards for that.
+The 0.35 client assembles declared normalizers, admission guards, resource factories, units of work, and outcome observers through typed options. See [Governed extension points](./middleware-system.md) and the [migration ledger](../spec/0.35-migration-ledger.md) for middleware migration.

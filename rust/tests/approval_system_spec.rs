@@ -21,8 +21,8 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use apcore::approval::{
-    AlwaysDenyHandler, ApprovalHandler, ApprovalRequest, ApprovalResult, AutoApproveHandler,
-    CallbackApprovalHandler,
+    ApprovalBinding, ApprovalConsumeResult, ApprovalHandler, ApprovalRequest, ApprovalResult,
+    ApprovalVerification, InMemoryApprovalHandler,
 };
 use apcore::context::Context;
 use apcore::errors::{ErrorCode, ModuleError};
@@ -58,20 +58,53 @@ fn result_with_status(status: &str) -> ApprovalResult {
     result
 }
 
-/// A handler whose `request_approval` resolves to the given status.
-/// Mirrors the Python `_status_handler` helper.
-fn status_handler(status: &'static str) -> CallbackApprovalHandler {
-    // apcore#104: `new` is now async + fallible (parity with apcore-python /
-    // apcore-typescript); `new_sync` is the in-process, no-I/O form, and still
-    // returns a Result so a decision that could not be made is distinguishable
-    // from a rejection.
-    CallbackApprovalHandler::new_sync(move |_req| {
-        let mut result = result_with_status(status);
-        if status == "pending" {
+#[derive(Debug)]
+struct StatusHandler(&'static str);
+
+#[async_trait]
+impl ApprovalHandler for StatusHandler {
+    async fn request_approval(
+        &self,
+        _req: &ApprovalRequest,
+    ) -> Result<ApprovalResult, ModuleError> {
+        let mut result = result_with_status(self.0);
+        if self.0 == "pending" {
             result.approval_id = Some("tok-1".to_string());
         }
         Ok(result)
-    })
+    }
+    async fn verify_approval(
+        &self,
+        _: &str,
+        _: &ApprovalBinding,
+        _: i64,
+    ) -> Result<ApprovalVerification, ModuleError> {
+        Ok(ApprovalVerification {
+            valid: false,
+            status: "rejected".to_string(),
+            reason: None,
+            approval_correlation_id: None,
+        })
+    }
+    async fn consume_approval(
+        &self,
+        _: &str,
+        _: &ApprovalBinding,
+        _: i64,
+    ) -> Result<ApprovalConsumeResult, ModuleError> {
+        Ok(ApprovalConsumeResult {
+            consumed: false,
+            status: "rejected".to_string(),
+            reason: None,
+            approval_correlation_id: None,
+        })
+    }
+}
+
+/// A handler whose `request_approval` resolves to the given status.
+/// Mirrors the Python `_status_handler` helper.
+fn status_handler(status: &'static str) -> StatusHandler {
+    StatusHandler(status)
 }
 
 /// Read the canonical SCREAMING_SNAKE_CASE wire code for an `ErrorCode`.
@@ -131,7 +164,7 @@ fn approval_system_request_approval_input_request_caller_id_action_required() {
 async fn approval_system_request_approval_error_approval_denied() {
     // A handler that rejects yields a result that maps to ApprovalDeniedError
     // with code APPROVAL_DENIED.
-    let handler = AlwaysDenyHandler;
+    let handler = InMemoryApprovalHandler::new("rejected");
     let result = handler
         .request_approval(&make_request("test.mod", json!({})))
         .await
@@ -187,7 +220,7 @@ async fn approval_system_request_approval_error_approval_pending() {
 async fn approval_system_request_approval_property_async() {
     // request_approval is an async trait method; awaiting it resolves to an
     // ApprovalResult.
-    let handler = AutoApproveHandler;
+    let handler = InMemoryApprovalHandler::new("approved");
     let req = make_request("test.mod", json!({}));
     let fut = handler.request_approval(&req);
     let result = fut.await.expect("future resolves");
@@ -200,13 +233,48 @@ async fn approval_system_request_approval_property_thread_safe() {
     // N concurrent request_approval calls with distinct inputs complete without
     // panic and each returns the result correlated with its own input.
     let n = 12usize;
-    let handler: Arc<dyn ApprovalHandler> = Arc::new(CallbackApprovalHandler::new_sync(|req| {
-        let mut metadata = std::collections::HashMap::new();
-        metadata.insert("mod".to_string(), json!(req.module_id));
-        let mut result = result_with_status("approved");
-        result.metadata = Some(metadata);
-        Ok(result)
-    }));
+    #[derive(Debug)]
+    struct EchoModuleHandler;
+    #[async_trait]
+    impl ApprovalHandler for EchoModuleHandler {
+        async fn request_approval(
+            &self,
+            req: &ApprovalRequest,
+        ) -> Result<ApprovalResult, ModuleError> {
+            let mut metadata = std::collections::HashMap::new();
+            metadata.insert("mod".to_string(), json!(req.module_id));
+            let mut result = result_with_status("approved");
+            result.metadata = Some(metadata);
+            Ok(result)
+        }
+        async fn verify_approval(
+            &self,
+            _: &str,
+            _: &ApprovalBinding,
+            _: i64,
+        ) -> Result<ApprovalVerification, ModuleError> {
+            Ok(ApprovalVerification {
+                valid: false,
+                status: "rejected".to_string(),
+                reason: None,
+                approval_correlation_id: None,
+            })
+        }
+        async fn consume_approval(
+            &self,
+            _: &str,
+            _: &ApprovalBinding,
+            _: i64,
+        ) -> Result<ApprovalConsumeResult, ModuleError> {
+            Ok(ApprovalConsumeResult {
+                consumed: false,
+                status: "rejected".to_string(),
+                reason: None,
+                approval_correlation_id: None,
+            })
+        }
+    }
+    let handler: Arc<dyn ApprovalHandler> = Arc::new(EchoModuleHandler);
 
     let mut join_handles = Vec::with_capacity(n);
     for i in 0..n {
@@ -238,16 +306,50 @@ async fn approval_system_request_approval_property_idempotent() {
     // different outcomes for identical inputs across calls; the type does not
     // force same-outcome. We observe a non-idempotent handler producing
     // distinct results for the same request.
+    #[derive(Debug)]
+    struct FlipHandler(Arc<std::sync::atomic::AtomicUsize>);
+    #[async_trait]
+    impl ApprovalHandler for FlipHandler {
+        async fn request_approval(
+            &self,
+            _req: &ApprovalRequest,
+        ) -> Result<ApprovalResult, ModuleError> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(result_with_status(if n == 0 {
+                "approved"
+            } else {
+                "rejected"
+            }))
+        }
+        async fn verify_approval(
+            &self,
+            _: &str,
+            _: &ApprovalBinding,
+            _: i64,
+        ) -> Result<ApprovalVerification, ModuleError> {
+            Ok(ApprovalVerification {
+                valid: false,
+                status: "rejected".to_string(),
+                reason: None,
+                approval_correlation_id: None,
+            })
+        }
+        async fn consume_approval(
+            &self,
+            _: &str,
+            _: &ApprovalBinding,
+            _: i64,
+        ) -> Result<ApprovalConsumeResult, ModuleError> {
+            Ok(ApprovalConsumeResult {
+                consumed: false,
+                status: "rejected".to_string(),
+                reason: None,
+                approval_correlation_id: None,
+            })
+        }
+    }
     let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let c = Arc::clone(&counter);
-    let handler = CallbackApprovalHandler::new_sync(move |_req| {
-        let n = c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(result_with_status(if n == 0 {
-            "approved"
-        } else {
-            "rejected"
-        }))
-    });
+    let handler = FlipHandler(Arc::clone(&counter));
 
     let req = make_request("test.mod", json!({}));
     let first = handler.request_approval(&req).await.expect("resolves");
@@ -278,8 +380,32 @@ async fn approval_system_request_approval_property_pure() {
             Ok(result_with_status("approved"))
         }
 
-        async fn check_approval(&self, _id: &str) -> Result<ApprovalResult, ModuleError> {
-            Ok(result_with_status("rejected"))
+        async fn verify_approval(
+            &self,
+            _: &str,
+            _: &ApprovalBinding,
+            _: i64,
+        ) -> Result<ApprovalVerification, ModuleError> {
+            Ok(ApprovalVerification {
+                valid: false,
+                status: "rejected".to_string(),
+                reason: None,
+                approval_correlation_id: None,
+            })
+        }
+
+        async fn consume_approval(
+            &self,
+            _: &str,
+            _: &ApprovalBinding,
+            _: i64,
+        ) -> Result<ApprovalConsumeResult, ModuleError> {
+            Ok(ApprovalConsumeResult {
+                consumed: false,
+                status: "rejected".to_string(),
+                reason: None,
+                approval_correlation_id: None,
+            })
         }
     }
 
@@ -299,11 +425,9 @@ async fn approval_system_request_approval_property_protocol_conformance() {
     // All built-in handlers exposing request_approval satisfy the
     // ApprovalHandler trait (verified by holding them behind `dyn`).
     let handlers: Vec<Box<dyn ApprovalHandler>> = vec![
-        Box::new(AlwaysDenyHandler),
-        Box::new(AutoApproveHandler),
-        Box::new(CallbackApprovalHandler::new_sync(|_r| {
-            Ok(result_with_status("approved"))
-        })),
+        Box::new(InMemoryApprovalHandler::new("rejected")),
+        Box::new(InMemoryApprovalHandler::new("approved")),
+        Box::new(StatusHandler("approved")),
     ];
     assert_eq!(handlers.len(), 3);
     for handler in &handlers {

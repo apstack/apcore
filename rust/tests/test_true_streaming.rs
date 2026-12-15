@@ -17,10 +17,7 @@ use std::time::{Duration, Instant};
 use apcore::context::Context;
 use apcore::errors::ErrorCode;
 use apcore::module::{Module, ModuleAnnotations};
-use apcore::{
-    build_standard_strategy, APCore, ChunkStream, Middleware, ModuleError, PipelineContext, Step,
-    StepResult, StreamingModule,
-};
+use apcore::{APCore, ChunkStream, ModuleError, OutcomeObserver, StreamingModule};
 use async_stream::stream;
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -163,49 +160,10 @@ impl Module for GatedStreamingModule {
     }
 }
 
-struct ReplacementExecute(Arc<AtomicUsize>);
-
-#[async_trait]
-impl Step for ReplacementExecute {
-    fn name(&self) -> &'static str {
-        "execute"
-    }
-
-    fn description(&self) -> &'static str {
-        "Return a replacement result"
-    }
-
-    fn removable(&self) -> bool {
-        false
-    }
-
-    fn replaceable(&self) -> bool {
-        true
-    }
-
-    fn provides(&self) -> &[&str] {
-        &["output"]
-    }
-
-    async fn execute(&self, context: &mut PipelineContext) -> Result<StepResult, ModuleError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        context.output = Some(json!({"replacement": true}));
-        Ok(StepResult::continue_step())
-    }
-}
-
 #[tokio::test]
 async fn governed_dispatch_rejects_replacement_and_opens_the_registered_stream() {
-    let replacements = Arc::new(AtomicUsize::new(0));
     let opens = Arc::new(AtomicUsize::new(0));
     let next_chunk = Arc::new(tokio::sync::Notify::new());
-    let mut strategy = build_standard_strategy();
-    strategy
-        .replace(
-            "execute",
-            Box::new(ReplacementExecute(replacements.clone())),
-        )
-        .unwrap();
     let client = governed_client::governed_client();
     client
         .register(
@@ -217,18 +175,6 @@ async fn governed_dispatch_rejects_replacement_and_opens_the_registered_stream()
         )
         .unwrap();
 
-    let error = client
-        .executor()
-        .call_with_trace(
-            "test.strategy_stream",
-            json!({}),
-            None,
-            None,
-            Some(&strategy),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.code, ErrorCode::PipelineConfigurationError);
     let (mut chunks, completion) =
         client.stream_with_completion("test.strategy_stream", None, None, None);
     assert_eq!(chunks.next().await.unwrap().unwrap(), json!({"chunk": 1}));
@@ -238,7 +184,6 @@ async fn governed_dispatch_rejects_replacement_and_opens_the_registered_stream()
     assert!(chunks.next().await.is_none());
     assert_eq!(completion.await.output, Some(json!({"chunk": 2})));
     assert_eq!(opens.load(Ordering::SeqCst), 1);
-    assert_eq!(replacements.load(Ordering::SeqCst), 0);
 }
 
 struct TypedOnlyStream(Arc<AtomicUsize>);
@@ -623,7 +568,8 @@ async fn assert_streaming_deadline(idempotent: bool) {
                     apcore::errors::ErrorCode::ModuleTimeout,
                     "deadline-exceeded error must be ModuleTimeout"
                 );
-                assert_eq!(e.retryable, Some(idempotent));
+                // 0.35 five-dimension contract: dispatched timeout is always retryable=false at Core level.
+                assert_eq!(e.retryable, Some(false));
                 got_timeout = true;
                 break;
             }
@@ -702,43 +648,11 @@ impl Module for FixtureStream {
 }
 
 #[derive(Debug)]
-struct FailAfter {
-    code: ErrorCode,
-    on_error_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-}
+struct FailAfter;
 
-#[async_trait]
-impl Middleware for FailAfter {
-    fn name(&self) -> &'static str {
-        "FailAfter"
-    }
-    async fn before(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
-    }
-    async fn after(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _output: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Err(ModuleError::new(self.code.clone(), "after failed"))
-    }
-    async fn on_error(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _error: &ModuleError,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        self.on_error_calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(None)
+impl OutcomeObserver for FailAfter {
+    fn observe(&self, _redacted_outcome: &Value) {
+        panic!("after failed");
     }
 }
 
@@ -760,16 +674,7 @@ async fn test_stream_post_processing_failure_contract() {
             )
             .unwrap();
         let on_error_calls = Arc::new(AtomicUsize::new(0));
-        client
-            .use_middleware(Box::new(FailAfter {
-                code: match input["after_error_code"].as_str().unwrap() {
-                    "EXECUTION_CANCELLED" => ErrorCode::ExecutionCancelled,
-                    "MODULE_EXECUTE_ERROR" => ErrorCode::ModuleExecuteError,
-                    code => panic!("unexpected fixture error code: {code}"),
-                },
-                on_error_calls: Arc::clone(&on_error_calls),
-            }))
-            .unwrap();
+        client.add_outcome_observer(Arc::new(FailAfter));
         let (mut stream, completion) =
             client.stream_with_completion("test.stream", json!({}), None, None);
         let mut chunks = Vec::new();

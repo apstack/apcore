@@ -21,8 +21,8 @@ use serde_json::{json, Value};
 
 use apcore::errors::retryable_for_code;
 use apcore::{
-    ChunkStream, Context, ErrorCode, Executor, ExecutorSettings, Middleware, Module, ModuleError,
-    Registry,
+    ChunkStream, Context, ErrorCode, Executor, ExecutorSettings, Module, ModuleError,
+    OutcomeObserver, Registry,
 };
 
 // ---------------------------------------------------------------------------
@@ -210,50 +210,20 @@ impl Module for SensitiveStreamModule {
     }
 }
 
-/// Rewrites the output in `after()`, and records what it saw.
+/// Records observation of the redacted output in Step 11.
 #[derive(Debug)]
-struct AfterMiddleware {
+struct AfterObserver {
     after_calls: Arc<AtomicUsize>,
     redacted_output: Arc<Mutex<Option<Value>>>,
 }
 
-#[async_trait]
-impl Middleware for AfterMiddleware {
-    fn name(&self) -> &str {
-        "after-probe"
-    }
-    async fn before(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
-    }
-    async fn after(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        output: Value,
-        ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
+impl OutcomeObserver for AfterObserver {
+    fn observe(&self, redacted_outcome: &Value) {
         self.after_calls.fetch_add(1, Ordering::SeqCst);
-        *self.redacted_output.lock().unwrap() = ctx
-            .redacted_output
-            .as_ref()
-            .map(|m| Value::Object(m.clone().into_iter().collect()));
-        let mut out = output;
-        out["decorated"] = json!(true);
-        Ok(Some(out))
-    }
-    async fn on_error(
-        &self,
-        _module_id: &str,
-        _inputs: Value,
-        _error: &ModuleError,
-        _ctx: &Context<Value>,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok(None)
+        let out = redacted_outcome.get("redacted_output").cloned();
+        if out.as_ref().is_some_and(|v| !v.is_null()) {
+            *self.redacted_output.lock().unwrap() = out;
+        }
     }
 }
 
@@ -308,12 +278,10 @@ async fn stream_fallback_yields_the_validated_output_after_observation() {
         registry_with("executor.str1.plain", Box::new(PlainModule)),
         ExecutorSettings::default(),
     );
-    executor
-        .use_middleware(Box::new(AfterMiddleware {
-            after_calls: Arc::clone(&after_calls),
-            redacted_output: Arc::new(Mutex::new(None)),
-        }))
-        .expect("add middleware");
+    executor.add_outcome_observer(Arc::new(AfterObserver {
+        after_calls: Arc::clone(&after_calls),
+        redacted_output: Arc::new(Mutex::new(None)),
+    }));
 
     let items = drain(&executor, "executor.str1.plain", json!({})).await;
     assert_eq!(items.len(), 1, "one fallback chunk");
@@ -336,12 +304,10 @@ async fn streamed_call_populates_redacted_output() {
         registry_with("executor.mw002.stream", Box::new(SensitiveStreamModule)),
         ExecutorSettings::default(),
     );
-    executor
-        .use_middleware(Box::new(AfterMiddleware {
-            after_calls: Arc::new(AtomicUsize::new(0)),
-            redacted_output: Arc::clone(&redacted),
-        }))
-        .expect("add middleware");
+    executor.add_outcome_observer(Arc::new(AfterObserver {
+        after_calls: Arc::new(AtomicUsize::new(0)),
+        redacted_output: Arc::clone(&redacted),
+    }));
 
     let items = drain(&executor, "executor.mw002.stream", json!({})).await;
     assert!(items.iter().all(std::result::Result::is_ok), "{items:?}");

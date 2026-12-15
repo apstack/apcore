@@ -10,13 +10,12 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
-from apcore.errors import ModuleError
-from apcore.middleware.base import Middleware
+from apcore.resources import Observer
 
 __all__ = [
     "ErrorEntry",
     "ErrorHistory",
-    "ErrorHistoryMiddleware",
+    "ErrorHistoryObserver",
     "normalize_message",
     "compute_fingerprint",
 ]
@@ -122,20 +121,22 @@ class ErrorHistory:
             return len(self._entries)
 
 
-class ErrorHistoryMiddleware(Middleware):
-    """Opt-in observer middleware recording module errors into pure-memory ErrorHistory."""
+class ErrorHistoryObserver(Observer):
+    """Step 11 read-only observer recording module errors into pure-memory ErrorHistory."""
 
     def __init__(self, history: ErrorHistory) -> None:
         self._history = history
 
-    def on_error(
-        self,
-        module_id: str,
-        inputs: dict[str, Any],
-        error: Exception,
-        context: Any,
-    ) -> Any:
-        del inputs, context
-        code = error.code if isinstance(error, ModuleError) else type(error).__name__
-        self._history.record(code, module_id, str(error))
-        return None
+    def observe(self, redacted_outcome: Any) -> None:
+        if not isinstance(redacted_outcome, dict):
+            return
+        error_code = redacted_outcome.get("error_code")
+        module_outcome = redacted_outcome.get("module_outcome")
+        if error_code is None and module_outcome != "error":
+            return
+        module_id = str(redacted_outcome.get("module_id", ""))
+        if not module_id:
+            return
+        code = str(error_code or "MODULE_EXECUTE_ERROR")
+        message = str(redacted_outcome.get("error_message") or code)
+        self._history.record(code, module_id, message)

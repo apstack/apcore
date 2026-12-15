@@ -4,13 +4,14 @@ use std::sync::Arc;
 
 use apcore::client::GovernedClientOptions;
 use apcore::{
-    APCore, AllowAllAuthorizer, Executor, ExecutorSettings, GovernedConfig, NoopAuditSink, Registry,
+    APCore, AllowAllAuthorizer, Executor, ExecutorSettings, GovernedConfig, InMemoryAuditSink,
+    Registry,
 };
 
 pub fn governed_config() -> GovernedConfig {
     let mut config = GovernedConfig::default();
     config.authorizer = Some(Arc::new(AllowAllAuthorizer));
-    config.audit_sink = Some(Arc::new(NoopAuditSink));
+    config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
     config
 }
 

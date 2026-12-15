@@ -5,29 +5,54 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::approval::GovernedApprovalHandler;
+use crate::approval::ApprovalHandler;
 use crate::context::Context;
 use crate::decorator::typed_async_handler;
 use crate::decorator::FunctionModule;
-use crate::errors::ModuleError;
+use crate::errors::{ErrorCode, ModuleError};
 use crate::executor::Executor;
 use crate::lifecycle::{LifecycleOperation, ShutdownOptions, UnregisterOptions};
-use crate::middleware::adapters::{AfterMiddleware, BeforeMiddleware};
-use crate::middleware::base::Middleware;
-use crate::middleware::manager::MiddlewareHandle;
 use crate::module::ModuleAnnotations;
 use crate::policy::ExecutionPolicy;
 use crate::registry::registry::{ModuleDescriptor, Registry, DEFAULT_MODULE_VERSION};
+use crate::resources::{AdmissionGuard, OutcomeObserver, ResourceFactory, UnitOfWorkFactory};
 
 /// Options for [`APCore::from_options`].
+///
+/// When [`Self::executor`] is `Some`, that preassembled executor is used as-is
+/// and all other assembly options are ignored; prefer [`APCore::try_from_options`]
+/// to reject conflicting combinations. Without an explicit executor, the client
+/// behaves like the zero-config local assembly unless an `authorizer` or
+/// `audit_sink` is supplied: `local_zero_config` defaults to
+/// `authorizer.is_none()` and `audit_disabled` defaults to `audit_sink.is_none()`.
 #[derive(Default)]
 pub struct APCoreOptions {
     pub registry: Option<Registry>,
     pub executor: Option<Executor>,
-    /// Approval handler for the Executor built by the client.
-    pub approval_handler: Option<Arc<dyn GovernedApprovalHandler>>,
+    /// Two-phase Authorizer for the Executor built by the client.
+    pub authorizer: Option<Arc<dyn crate::authorizer::Authorizer>>,
+    /// Unified 0.35 approval handler for the Executor built by the client.
+    pub approval_handler: Option<Arc<dyn ApprovalHandler>>,
+    /// Unified audit sink for the Executor built by the client.
+    pub audit_sink: Option<Arc<dyn crate::audit::AuditSink>>,
+    /// Audit failure policy (defaults to fail-closed when a sink is configured).
+    pub audit_failure_policy: Option<crate::audit::AuditFailurePolicy>,
     /// Execution policy for the Executor built by the client.
     pub policy: Option<ExecutionPolicy>,
+    /// Injectable clock for the Executor built by the client.
+    pub clock: Option<Arc<dyn crate::clock::Clock>>,
+    /// Declared pure input normalizers (Step 4).
+    pub normalizers: Vec<crate::governed::InputNormalizer>,
+    /// Override local zero-config mode; defaults to `true` when no authorizer is set.
+    pub local_zero_config: Option<bool>,
+    /// Override audit-disabled mode; defaults to `true` when no audit sink is set.
+    pub audit_disabled: Option<bool>,
+    pub admission_guards: Vec<Arc<dyn AdmissionGuard>>,
+    pub resource_factories: Vec<Arc<dyn ResourceFactory>>,
+    pub unit_of_work_factory: Option<Arc<dyn UnitOfWorkFactory>>,
+    pub outcome_observers: Vec<Arc<dyn OutcomeObserver>>,
+    pub approval_audit_coordinator:
+        Option<Arc<dyn crate::approval_scope::ApprovalAuditCoordinator>>,
 }
 
 /// Options for [`APCore::in_memory_governed`].
@@ -38,7 +63,6 @@ pub struct APCoreOptions {
 pub struct GovernedClientOptions {
     pub registry: Option<Registry>,
     pub governed_config: crate::governed::GovernedConfig,
-    pub middlewares: Vec<Box<dyn Middleware>>,
 }
 
 /// Optional module metadata for [`APCore::typed_module`].
@@ -76,19 +100,58 @@ impl Default for APCore {
 }
 
 impl APCore {
-    /// Create an empty governed client with in-memory defaults.
+    /// Create a zero-config local single-principal client (0.35 PG-01).
     ///
-    /// Install an authorizer and audit sink using [`Self::in_memory_governed`]
-    /// before invoking registered modules.
+    /// Performs zero implicit ACL, Identity, or AuditSink construction
+    /// (`audit_status = disabled`, `audit_id = None`).
     pub fn new() -> Self {
-        Self::in_memory()
+        Self::local()
+    }
+
+    /// Explicit local single-principal client (equivalent to [`Self::new`]).
+    #[must_use]
+    pub fn local() -> Self {
+        let mut cfg = crate::governed::GovernedConfig::default();
+        cfg.local_zero_config = true;
+        cfg.audit_disabled = true;
+        Self::in_memory_governed(GovernedClientOptions {
+            governed_config: cfg,
+            ..GovernedClientOptions::default()
+        })
+    }
+
+    /// Structured 0.35 invocation entry returning a five-dimension [`crate::outcome::InvocationOutcome`].
+    pub async fn invoke(
+        &self,
+        module_id: &str,
+        inputs: Value,
+        ctx: Option<&Context<Value>>,
+        version_hint: Option<&str>,
+    ) -> crate::outcome::InvocationOutcome<Value> {
+        self.executor
+            .invoke(module_id, inputs, ctx, version_hint)
+            .await
+    }
+
+    /// Structured 0.35 invocation entry with an optional logical `invocation_id` (shared across retries).
+    pub async fn invoke_with_id(
+        &self,
+        module_id: &str,
+        inputs: Value,
+        ctx: Option<&Context<Value>>,
+        version_hint: Option<&str>,
+        invocation_id: Option<&str>,
+    ) -> crate::outcome::InvocationOutcome<Value> {
+        self.executor
+            .invoke_with_id(module_id, inputs, ctx, version_hint, invocation_id)
+            .await
     }
 
     /// Assemble a client from an empty registry and in-memory defaults.
     /// File discovery and config-driven integrations are skipped during startup.
     #[must_use]
     pub fn in_memory() -> Self {
-        Self::in_memory_governed(GovernedClientOptions::default())
+        Self::local()
     }
 
     /// Assemble a pure-memory governed client (0.35 Core Decoupling).
@@ -100,15 +163,9 @@ impl APCore {
         let GovernedClientOptions {
             registry,
             governed_config,
-            middlewares,
         } = options;
         let registry = Arc::new(registry.unwrap_or_default());
         let executor = Executor::in_memory_governed(Arc::clone(&registry), governed_config);
-        for mw in middlewares {
-            if let Err(err) = executor.use_middleware(mw) {
-                tracing::warn!("Skipping middleware during in_memory_governed construction: {err}");
-            }
-        }
         Self::with_executor(executor)
     }
 
@@ -123,26 +180,103 @@ impl APCore {
     }
 
     /// Assemble a client from explicit in-memory options.
+    ///
+    /// If `options.executor` is `Some`, it is adopted as-is and the remaining
+    /// assembly options are ignored (see [`Self::try_from_options`] for a
+    /// validating variant).
     #[must_use]
     pub fn from_options(options: APCoreOptions) -> Self {
         let APCoreOptions {
             registry,
             executor,
+            authorizer,
             approval_handler,
+            audit_sink,
+            audit_failure_policy,
             policy,
-            ..
+            clock,
+            normalizers,
+            local_zero_config,
+            audit_disabled,
+            admission_guards,
+            resource_factories,
+            unit_of_work_factory,
+            outcome_observers,
+            approval_audit_coordinator,
         } = options;
         if let Some(executor) = executor {
             return Self::with_executor(executor);
         }
+        let has_authorizer = authorizer.is_some();
+        let has_audit_sink = audit_sink.is_some();
         let mut governed_config = crate::governed::GovernedConfig::default();
+        governed_config.authorizer = authorizer;
+        governed_config.audit_sink = audit_sink;
+        if let Some(policy) = audit_failure_policy {
+            governed_config.audit_failure_policy = policy;
+        }
         governed_config.policy = policy.map(Arc::new);
+        governed_config.clock = clock;
+        governed_config.normalizers = normalizers;
+        governed_config.local_zero_config = local_zero_config.unwrap_or(!has_authorizer);
+        governed_config.audit_disabled = audit_disabled.unwrap_or(!has_audit_sink);
         governed_config.approval_handler = approval_handler;
+        governed_config.admission_guards = admission_guards;
+        governed_config.resource_factories = resource_factories;
+        governed_config.unit_of_work_factory = unit_of_work_factory;
+        governed_config.outcome_observers = outcome_observers;
+        governed_config.approval_audit_coordinator = approval_audit_coordinator;
         Self::in_memory_governed(GovernedClientOptions {
             registry,
             governed_config,
-            ..GovernedClientOptions::default()
         })
+    }
+
+    /// Validate and assemble a client from explicit in-memory options.
+    ///
+    /// Rejects a discarding audit sink with `CONFIG_INVALID`, and rejects
+    /// combining an explicit `executor` with separate governance/assembly options.
+    pub fn try_from_options(options: APCoreOptions) -> Result<Self, ModuleError> {
+        let config_invalid = |message: &str| {
+            ModuleError::new(ErrorCode::Official("CONFIG_INVALID"), message)
+                .with_retryable(false)
+                .with_user_fixable(true)
+        };
+        if let Some(executor) = options.executor.as_ref() {
+            let registry_conflict = options
+                .registry
+                .as_ref()
+                .is_some_and(|registry| !std::ptr::eq(executor.registry(), registry));
+            let conflicting = registry_conflict
+                || options.authorizer.is_some()
+                || options.approval_handler.is_some()
+                || options.audit_sink.is_some()
+                || options.audit_failure_policy.is_some()
+                || options.policy.is_some()
+                || options.clock.is_some()
+                || !options.normalizers.is_empty()
+                || options.local_zero_config.is_some()
+                || options.audit_disabled.is_some()
+                || !options.admission_guards.is_empty()
+                || !options.resource_factories.is_empty()
+                || options.unit_of_work_factory.is_some()
+                || !options.outcome_observers.is_empty()
+                || options.approval_audit_coordinator.is_some();
+            if conflicting {
+                return Err(config_invalid(
+                    "APCore cannot combine an explicit executor with governance/assembly options",
+                ));
+            }
+        } else if options
+            .audit_sink
+            .as_ref()
+            .is_some_and(|sink| sink.discards_records())
+        {
+            return Err(config_invalid(
+                "Discarding audit sinks (including NoopAuditSink) are rejected",
+            ));
+        }
+        Ok(Self::from_options(options))
     }
 
     /// Register a function as a module — convenience wrapper that creates a
@@ -438,90 +572,14 @@ impl APCore {
         self.registry.list(tags, prefix, None)
     }
 
-    /// Register a middleware in the execution pipeline.
-    ///
-    /// Returns an error if the middleware's priority exceeds the allowed range.
-    /// Returns `&Self` for chaining. Takes `&self` — the underlying
-    /// `MiddlewareManager` uses interior mutability, so middleware can be
-    /// added after `APCore` has been shared behind an `Arc` or a shared
-    /// reference.
-    ///
-    /// **Cross-language note:** The Python and TypeScript SDKs expose this
-    /// method as `use()`. Rust names it `use_middleware` because `use` is a
-    /// reserved keyword.
-    #[track_caller]
-    pub fn use_middleware(
-        &self,
-        middleware: Box<dyn Middleware>,
-    ) -> Result<&Self, crate::errors::ModuleError> {
-        self.executor.use_middleware(middleware)?;
-        Ok(self)
+    /// Register a post-settlement read-only [`OutcomeObserver`] (0.35 Step 11).
+    pub fn add_outcome_observer(&self, observer: Arc<dyn OutcomeObserver>) -> u64 {
+        self.executor.add_outcome_observer(observer)
     }
 
-    /// Add a middleware and keep a token that names exactly this registration.
-    ///
-    /// The chaining form above returns `&Self`, which is what most call sites
-    /// want; this one returns the [`MiddlewareHandle`] instead, for a caller
-    /// that intends to remove this specific middleware later via
-    /// [`remove_handle`](Self::remove_handle).
-    ///
-    /// `Contract: APCore.remove` removes by IDENTITY — apcore-python and
-    /// apcore-typescript take the middleware object back and compare it with
-    /// `is` / `===`. Rust cannot: `use_middleware` consumes the `Box`, so the
-    /// caller has no object left to hand back. The handle is that identity.
-    /// It matters because duplicate registration only WARNS — it never fails —
-    /// so two instances answering the same `name()` is a reachable state, and
-    /// [`remove`](Self::remove) drops whichever comes first in pipeline order
-    /// rather than the one the caller meant (sync finding A-C-001).
-    #[track_caller]
-    pub fn use_middleware_handle(
-        &self,
-        middleware: Box<dyn Middleware>,
-    ) -> Result<MiddlewareHandle, crate::errors::ModuleError> {
-        self.executor.use_middleware(middleware)
-    }
-
-    /// Remove exactly the middleware that
-    /// [`use_middleware_handle`](Self::use_middleware_handle) returned `handle`
-    /// for. Returns `false` if it is no longer registered — idempotent, like
-    /// the two peer SDKs' `remove`.
-    pub fn remove_handle(&self, handle: MiddlewareHandle) -> bool {
-        self.executor.remove_handle(handle)
-    }
-
-    /// Remove a middleware by its name string.
-    ///
-    /// This is a Rust-specific convenience that accepts a `&str` directly.
-    /// For an API closer to Python/TypeScript (which accept the middleware
-    /// object), see [`remove_middleware`](Self::remove_middleware).
-    ///
-    /// **Deprecation notice (D1-006):** the Python and TypeScript SDKs expose
-    /// `remove(middleware)` accepting the middleware object — not a name string.
-    /// Prefer [`remove_middleware`](Self::remove_middleware) for cross-language
-    /// consistency. The name-based form will be removed in a future major release.
-    pub fn remove(&self, name: &str) -> bool {
-        self.executor.remove(name)
-    }
-
-    /// Remove a middleware by reference, extracting its name via
-    /// [`Middleware::name()`].
-    ///
-    /// This mirrors the shape of the Python and TypeScript `remove(middleware)`
-    /// API, which accept the middleware object directly — but not its
-    /// semantics: the middleware is matched by its
-    /// [`name()`](Middleware::name), so with two instances answering the same
-    /// name it removes whichever comes first in pipeline order, not the one
-    /// passed in.
-    ///
-    /// The reason is NOT that trait objects cannot be compared by identity —
-    /// `Arc::ptr_eq` has ignored vtable metadata since Rust 1.76, below this
-    /// crate's MSRV. It is that [`use_middleware`](Self::use_middleware)
-    /// consumes the `Box`, so by the time a caller wants to remove one it holds
-    /// no pointer to compare against. For identity-exact removal, register with
-    /// [`use_middleware_handle`](Self::use_middleware_handle) and remove with
-    /// [`remove_handle`](Self::remove_handle) (sync finding A-C-001).
-    pub fn remove_middleware(&self, middleware: &dyn Middleware) -> bool {
-        self.executor.remove(middleware.name())
+    /// Remove a previously registered [`OutcomeObserver`] by handle ID.
+    pub fn remove_outcome_observer(&self, id: u64) -> bool {
+        self.executor.remove_outcome_observer(id)
     }
 
     /// Get a reference to the registry.
@@ -603,23 +661,5 @@ impl APCore {
     /// when `module_id` is not registered.
     pub fn describe(&self, module_id: &str) -> Result<String, ModuleError> {
         self.registry.describe(module_id)
-    }
-
-    /// Add a before callback middleware. Returns `&Self` for chaining.
-    pub fn use_before(
-        &self,
-        middleware: Box<dyn BeforeMiddleware>,
-    ) -> Result<&Self, crate::errors::ModuleError> {
-        self.executor.use_before(middleware)?;
-        Ok(self)
-    }
-
-    /// Add an after callback middleware. Returns `&Self` for chaining.
-    pub fn use_after(
-        &self,
-        middleware: Box<dyn AfterMiddleware>,
-    ) -> Result<&Self, crate::errors::ModuleError> {
-        self.executor.use_after(middleware)?;
-        Ok(self)
     }
 }

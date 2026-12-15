@@ -11,6 +11,7 @@ import { attachBudget, inheritBudget, recordBudgetCost, type CallBudget } from '
 import { ContextBindingError, InvalidInputError } from './errors.js';
 import { addCallCleanup, copyObservationState, governedDuration } from './execution-lifetime.js';
 import type { TraceParent } from './trace-context.js';
+import type { AdmissionPermit, InjectKey } from './resources.js';
 
 import { detachIdentity, hasScopeCeiling, identityFromWire, identityToWire, type Identity } from './identity.js';
 
@@ -47,6 +48,10 @@ export class Context<T = null> {
   private _governedDeadlineMs: number | null = null;
   private _progressReporter: ProgressReporter | null = null;
   private _elicitationHandler: ElicitationHandler | null = null;
+  /** @internal Step 9 injected resources bound for the current attempt only. */
+  private _injectedResources: Map<string, unknown> = new Map();
+  /** @internal Step 8 acquired admission permits for the current attempt only. */
+  private _governedPermits: AdmissionPermit[] = [];
   /** One notice per process: this accessor can be hit once per module call. */
 
   /**
@@ -163,6 +168,30 @@ export class Context<T = null> {
       services ?? (null as S),
       globalDeadline ?? null,
     );
+  }
+
+  /** Retrieve a Step 9 runtime-injected resource or scoped UnitOfWork view by InjectKey. */
+  inject<R>(key: InjectKey<R>): R {
+    const name = typeof key === 'string' ? key : key.name;
+    if (!this._injectedResources.has(name)) {
+      throw new Error(`InjectKey '${name}' is not bound in the current attempt`);
+    }
+    return this._injectedResources.get(name) as R;
+  }
+
+  /** @internal */
+  _setInjectedResources(entries: Map<string, unknown>): void {
+    this._injectedResources = entries;
+  }
+
+  /** @internal */
+  _setGovernedPermits(permits: AdmissionPermit[]): void {
+    this._governedPermits = permits;
+  }
+
+  /** @internal */
+  _getGovernedPermits(): AdmissionPermit[] {
+    return this._governedPermits;
   }
 
   /**
@@ -326,6 +355,7 @@ export class Context<T = null> {
     context: Context<T>;
     diagnostic: () => AuditRecoveryPayload | null;
     settledExecutionState: () => ExecutionState | null;
+    settledFacts: () => import('./audit-capture.js').SettledOutcomeFacts | null;
   } {
     const context = this._derive();
     return { context, ...attachAuditCapture(context) };

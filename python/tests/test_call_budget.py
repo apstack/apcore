@@ -7,21 +7,21 @@ from typing import Any
 import pytest
 
 from apcore import (
-    APCore, APCoreOptions, AllowAllAuthorizer, CallBudget, CancelToken, Context, InMemoryAuditSink, Middleware,
+    APCore, APCoreOptions, AllowAllAuthorizer, CallBudget, CancelToken, Context, InMemoryAuditSink,
 )
-from apcore.approval import ApprovalRequest, ApprovalResult, InMemoryGovernedApprovalHandler
+from apcore.approval import ApprovalRequest, ApprovalResult, InMemoryApprovalHandler
 from apcore.audit import AuditRecord
 from apcore.errors import ApprovalPendingError, CallBudgetExceededError, InvalidInputError, ModuleError
-from apcore.middleware.base import RetrySignal
 from conformance.canonical_fixtures import load_fixture
 
 
 def _client(
-    *, approval_handler: InMemoryGovernedApprovalHandler | None = None, audit_sink: InMemoryAuditSink | None = None
+    *, approval_handler: InMemoryApprovalHandler | None = None, audit_sink: InMemoryAuditSink | None = None
 ) -> APCore:
     return APCore(options=APCoreOptions(
         authorizer=AllowAllAuthorizer(),
         audit_sink=audit_sink if audit_sink is not None else InMemoryAuditSink(),
+        audit_failure_policy="fail_open" if approval_handler is not None else "fail_closed",
         approval_handler=approval_handler,
     ))
 
@@ -139,7 +139,7 @@ async def test_handler_can_preserve_its_result_after_a_reported_cost_overrun() -
 
 
 async def test_pending_approval_precedes_the_dispatch_cost_check() -> None:
-    client = _client(approval_handler=InMemoryGovernedApprovalHandler(default_decision="pending"))
+    client = _client(approval_handler=InMemoryApprovalHandler(default_decision="pending"))
 
     @client.module("budget.review", requires_approval=True)
     def review() -> bool:
@@ -156,7 +156,7 @@ async def test_pending_approval_precedes_the_dispatch_cost_check() -> None:
 async def test_budget_holds_a_concurrent_slot_then_releases_on_pending() -> None:
     entered, unblock = asyncio.Event(), asyncio.Event()
 
-    class PendingHandler(InMemoryGovernedApprovalHandler):
+    class PendingHandler(InMemoryApprovalHandler):
         async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
             entered.set()
             await unblock.wait()
@@ -196,13 +196,6 @@ async def test_budget_charges_distinct_invocations_and_counts_streams_once() -> 
             raise ValueError("once")
         return retry
 
-    class RetryOnce(Middleware):
-        def on_error(
-            self, module_id: str, inputs: dict[str, Any], error: Exception, context: Any
-        ) -> RetrySignal | None:
-            return RetrySignal({"retry": True}) if not inputs.get("retry") else None
-
-    client.use(RetryOnce())
     budget = CallBudget(max_calls=3, estimated_costs={"budget.retry": 2, "budget.stream": 1})
     ctx: Context[Any] = Context.create().with_budget(budget)
     with pytest.raises(ModuleError):

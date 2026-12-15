@@ -4,8 +4,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
-import { InMemoryGovernedApprovalHandler } from '../src/approval.js';
-import { NoopAuditSink } from '../src/audit.js';
+import { InMemoryApprovalHandler } from '../src/approval.js';
+import { InMemoryAuditSink } from '../src/audit.js';
 import { AllowAllAuthorizer, DenyAllAuthorizer } from '../src/authorizer.js';
 import { Executor } from '../src/executor.js';
 import { ExecutionPolicy } from '../src/policy.js';
@@ -58,13 +58,13 @@ describe('conformance: governance_state.json', () => {
         execute,
       });
     }
-    const handler = new InMemoryGovernedApprovalHandler('rejected');
+    const handler = new InMemoryApprovalHandler('rejected');
     const requestApproval = vi.spyOn(handler, 'requestApproval');
     const executor = new Executor({
       registry,
       authorizer: setup.authorizer_attached ? new DenyAllAuthorizer() : null,
-      governedApprovalHandler: setup.approval_handler_attached ? handler : null,
-      auditSink: new NoopAuditSink(),
+      approvalHandler: setup.approval_handler_attached ? handler : null,
+      auditSink: new InMemoryAuditSink(),
     });
 
     const state = executor.governanceState();
@@ -99,7 +99,7 @@ describe('conformance: approval_startup_report.json', () => {
     const executor = new Executor({
       registry,
       authorizer: new AllowAllAuthorizer(),
-      auditSink: new NoopAuditSink(),
+      auditSink: new InMemoryAuditSink(),
       policy: ExecutionPolicy.fromObject(policy),
     });
 

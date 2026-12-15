@@ -8,28 +8,21 @@
  *   2. Sibling ../apcore/ directory (standard workspace layout & CI)
  */
 
-import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
-import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
-import { describe, it, expect, beforeEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import * as yaml from 'js-yaml';
-import { normalizeToCanonicalId } from '../src/utils/normalize.js';
-import { matchPattern, matchGlob, calculateSpecificity } from '../src/utils/pattern.js';
-import {
-  ExecutionStrategy,
-  PipelineEngine,
-  PipelineStepError,
-  PipelineStepNotFoundError,
-} from '../src/pipeline.js';
-import type { Step, StepResult, PipelineContext, PipelineState } from '../src/pipeline.js';
-import { AllowAllAuthorizer, CallbackAuthorizer } from '../src/authorizer.js';
+import type { TSchema } from '@sinclair/typebox';
+import { Type } from '@sinclair/typebox';
+import { describe, expect, it, vi } from 'vitest';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { InMemoryAuditSink } from '../src/audit.js';
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { AllowAllAuthorizer, CallbackAuthorizer } from '../src/authorizer.js';
+import { CancelToken } from '../src/cancel.js';
 import { Context, createIdentity } from '../src/context.js';
-import { negotiateVersion } from '../src/version.js';
+import { APCore as CoreProfile, Registry as CoreRegistry } from '../src/core.js';
+import { FunctionModule } from '../src/decorator.js';
 import { ErrorCodeRegistry } from '../src/error-code-registry.js';
 import { ErrorCodes } from '../src/errors.js';
-import { guardCallChain } from '../src/utils/call-chain.js';
 import {
   // CallDepthExceededError / CallFrequencyExceededError stay: the call_chain
   // positive cases probe the limit boundary with them. CircularCallError is
@@ -37,54 +30,29 @@ import {
   // code through the SDK's own registry, not as a class (apcore#93).
   CallDepthExceededError,
   CallFrequencyExceededError,
-  ApprovalDeniedError,
-  ApprovalError,
-  ApprovalPendingError,
-  ApprovalTimeoutError,
   ContextBindingError,
 } from '../src/errors.js';
-import { CancelToken } from '../src/cancel.js';
-import { jsonSchemaToTypeBox, contentHashAsync } from '../src/schema/loader-pure.js';
-import { InMemoryRefResolver } from '../src/schema/in-memory-ref-resolver.js';
-import { SchemaValidator } from '../src/schema/validator.js';
-import type { TSchema } from '@sinclair/typebox';
-import { deepMergeChunk } from '../src/executor.js';
-import { APCore as CoreProfile, Registry as CoreRegistry } from '../src/core.js';
-import { ExecutionPolicy, PolicyRule } from '../src/policy.js';
-import {
-  createAnnotations,
-  annotationsToJSON,
-  annotationsFromJSON,
-} from '../src/module.js';
-import { BuiltinApprovalGate, buildStandardStrategy } from '../src/builtin-steps.js';
-import { AutoApproveHandler, InMemoryGovernedApprovalHandler, type ApprovalResult } from '../src/approval.js';
-import { parseDependencies } from '../src/registry/metadata-pure.js';
-import { ModuleIdConflictError } from '../src/errors.js';
-import {
-  CircuitBreakerWrapper,
-  resolveSubscriberType,
-  CircuitState,
-  FileSubscriber,
-  StdoutSubscriber,
-  FilterSubscriber,
-} from './legacy-events/index.js';
-import type { EventSubscriber } from './legacy-events/index.js';
-import { ModuleReloadConflictError } from '../src/errors.js';
-import { EventEmitter } from './legacy-events/index.js';
-import {
-  MiddlewareManager,
-  isAsyncHandler,
-} from '../src/middleware/index.js';
-import { Executor } from '../src/executor.js';
-import { Registry } from '../src/registry/registry.js';
-import { APCore } from './fixtures/node-host.js';
-import { FunctionModule } from '../src/decorator.js';
-import { Type } from '@sinclair/typebox';
 import { ModuleError } from '../src/errors.js';
-import { ErrorHistory, computeErrorFingerprint as computeFingerprint, normalizeErrorMessage as normalizeMessage } from '../src/perception/error-history.js';
+import { deepMergeChunk } from '../src/executor.js';
+import { Executor } from '../src/executor.js';
+import { annotationsFromJSON, annotationsToJSON, createAnnotations } from '../src/module.js';
+import {
+  ErrorHistory,
+  computeErrorFingerprint as computeFingerprint,
+  normalizeErrorMessage as normalizeMessage,
+} from '../src/perception/error-history.js';
+import { ExecutionPolicy, PolicyRule } from '../src/policy.js';
+import { Registry } from '../src/registry/registry.js';
+import { InMemoryRefResolver } from '../src/schema/in-memory-ref-resolver.js';
+import { contentHashAsync, jsonSchemaToTypeBox } from '../src/schema/loader-pure.js';
+import { SchemaValidator } from '../src/schema/validator.js';
+import { TraceContext } from '../src/trace-context.js';
+import { guardCallChain } from '../src/utils/call-chain.js';
+import { normalizeToCanonicalId } from '../src/utils/normalize.js';
+import { matchGlob, matchPattern } from '../src/utils/pattern.js';
 import { RedactionConfig } from '../src/utils/redaction-rules.js';
 import { DEFAULT_REDACTION_FIELD_PATTERNS } from '../src/utils/redaction-rules.js';
-import { TraceContext } from '../src/trace-context.js';
+import { negotiateVersion } from '../src/version.js';
 import { findFixturesRoot, findSchemasRoot } from './spec-repo.js';
 
 // ---------------------------------------------------------------------------
@@ -214,8 +182,9 @@ describe('apcore Conformance Suite (TypeScript)', () => {
     normalizeFixture.test_cases.forEach((tc: any) => {
       it(tc.id, () => {
         if (tc.expected_error) {
-          expect(() => normalizeToCanonicalId(tc.local_id, tc.language))
-            .toThrow(`Normalized ID '${tc.expected_normalized}'`);
+          expect(() => normalizeToCanonicalId(tc.local_id, tc.language)).toThrow(
+            `Normalized ID '${tc.expected_normalized}'`,
+          );
           return;
         }
         expect(normalizeToCanonicalId(tc.local_id, tc.language)).toBe(tc.expected);
@@ -270,7 +239,11 @@ describe('apcore Conformance Suite (TypeScript)', () => {
         // weakest assertion available, satisfied by any error at all and by
         // every wrong wire code. The declared value now reaches `error.code`.
         if (tc.expected_error !== undefined) {
-          assertWireCode(tc.id, tc.expected_error, captureThrow(() => negotiateVersion(tc.declared, tc.sdk)));
+          assertWireCode(
+            tc.id,
+            tc.expected_error,
+            captureThrow(() => negotiateVersion(tc.declared, tc.sdk)),
+          );
         } else {
           expect(negotiateVersion(tc.declared, tc.sdk)).toBe(tc.expected);
         }
@@ -304,7 +277,11 @@ describe('apcore Conformance Suite (TypeScript)', () => {
         // item 2: a private translation table in this file is what let four
         // unreadable config fields look covered).
         if (tc.expected_error !== undefined) {
-          assertWireCode(tc.id, tc.expected_error, captureThrow(() => callGuard(tc, tc.call_chain)));
+          assertWireCode(
+            tc.id,
+            tc.expected_error,
+            captureThrow(() => callGuard(tc, tc.call_chain)),
+          );
           return;
         }
         if (tc.expected !== 'ok') {
@@ -714,14 +691,18 @@ describe('apcore Conformance Suite (TypeScript)', () => {
           if (tc.expected_warning === false) expect(warned).toBe(false);
           return;
         }
-        if (tc.id === 'deserialize_legacy_flattened_form' || tc.id === 'nested_takes_precedence_over_flattened') {
+        if (
+          tc.id === 'deserialize_legacy_flattened_form' ||
+          tc.id === 'nested_takes_precedence_over_flattened'
+        ) {
           // Deserialize from wire format (may include legacy flattened keys)
           const ann = annotationsFromJSON(tc.input_serialized);
           expect(ann.extra).toEqual(tc.expected_deserialized_extra);
           if (tc.expected_reserialized) {
             const reserialized = annotationsToJSON(ann);
-            expect(stripDiscoverableForPilot(reserialized, tc.expected_reserialized))
-              .toEqual(tc.expected_reserialized);
+            expect(stripDiscoverableForPilot(reserialized, tc.expected_reserialized)).toEqual(
+              tc.expected_reserialized,
+            );
           }
           return;
         }
@@ -766,8 +747,9 @@ describe('apcore Conformance Suite (TypeScript)', () => {
           extra: tc.input.extra ?? {},
         });
         const serialized = annotationsToJSON(ann);
-        expect(stripDiscoverableForPilot(serialized, tc.expected_serialized))
-          .toEqual(tc.expected_serialized);
+        expect(stripDiscoverableForPilot(serialized, tc.expected_serialized)).toEqual(
+          tc.expected_serialized,
+        );
 
         // Deserialize back and check extra
         const restored = annotationsFromJSON(serialized as Record<string, unknown>);
@@ -810,130 +792,6 @@ describe('apcore Conformance Suite (TypeScript)', () => {
     return Boolean(sources.module) || Boolean(sources.descriptor);
   }
 
-  describe('Approval Gate', () => {
-    const approvalFixture = loadFixture('approval_gate');
-
-    approvalFixture.test_cases.forEach((tc: any) => {
-      it(tc.id, async () => {
-        if (tc.resume?.scoped_handler) {
-          const registry = new Registry();
-          const moduleId = 'test.module';
-          const execute = vi.fn((args: Record<string, unknown>) => args);
-          await registry.register(moduleId, {
-            inputSchema: { type: 'object' },
-            outputSchema: { type: 'object' },
-            description: 'Approval resume fixture',
-            annotations: createAnnotations({ requiresApproval: declaredRequiresApproval(tc) }),
-            execute,
-          });
-          const approval = new InMemoryGovernedApprovalHandler('pending');
-          const request = vi.spyOn(approval, 'requestApproval');
-          const verify = vi.spyOn(approval, 'verifyApproval');
-          const executor = new Executor({
-            registry,
-            authorizer: new AllowAllAuthorizer(),
-            auditSink: new InMemoryAuditSink(),
-            governedApprovalHandler: approval,
-          });
-          await expect(executor.call(moduleId, tc.resume.arguments)).rejects.toMatchObject({ code: 'APPROVAL_PENDING' });
-          const binding = request.mock.lastCall?.[0].binding;
-          expect(binding).toBeDefined();
-          approval.issueGrant(tc.resume.credential, binding!);
-          const output = await executor.call(moduleId, { ...tc.resume.arguments, _approval_token: tc.resume.credential });
-          expect(tc.expected.outcome).toBe('proceed');
-          expect(output).toEqual(tc.expected.resume_arguments);
-          expect(execute.mock.lastCall?.[0]).toEqual(tc.expected.resume_arguments);
-          expect(verify).toHaveBeenCalledWith(tc.resume.credential, binding, expect.any(Number));
-          expect(verify.mock.calls.length > 0).toBe(tc.expected.gate_invoked);
-          return;
-        }
-
-        // Build a mock handler whenever the fixture says one is configured.
-        // (It used to be built only when `approval_result` was also present,
-        // which made `skip_when_approval_not_required` — handler configured,
-        // module does not declare requires_approval — run with no handler at
-        // all, i.e. it tested the wrong skip branch.)
-        let handler: any = null;
-        let handlerCalls = 0;
-        if (tc.approval_handler_configured) {
-          const raw = tc.approval_result ?? { status: 'approved' };
-          const result: ApprovalResult = {
-            status: raw.status,
-            approvedBy: raw.approved_by ?? null,
-            reason: raw.reason ?? null,
-            approvalId: raw.approval_id ?? null,
-            metadata: raw.metadata ?? null,
-          };
-          handler = {
-            requestApproval: async () => {
-              handlerCalls += 1;
-              return result;
-            },
-            checkApproval: async () => {
-              handlerCalls += 1;
-              return result;
-            },
-          };
-        }
-
-        const policy = tc.execution_policy ? ExecutionPolicy.fromObject(tc.execution_policy) : null;
-        const gate = new BuiltinApprovalGate(handler, policy);
-
-        const mod: Record<string, unknown> = {
-          annotations: {
-            requiresApproval: declaredRequiresApproval(tc),
-          },
-          description: null,
-          tags: [],
-        };
-
-        const ctx = Context.create();
-        const pipeCtx: any = {
-          moduleId: 'test.module',
-          module: mod,
-          inputs: tc.resume ? { ...tc.resume.arguments, _approval_token: tc.resume.credential } : {},
-          context: ctx,
-        };
-
-        if (tc.expected.outcome === 'proceed') {
-          const result = await gate.execute(pipeCtx);
-          expect(result.action).toBe('continue');
-        } else {
-          // error expected
-          let thrown: Error | null = null;
-          try {
-            await gate.execute(pipeCtx);
-          } catch (e) {
-            thrown = e as Error;
-          }
-          expect(thrown).not.toBeNull();
-          // The wire code is the cross-language contract; the class name is
-          // per-SDK (apcore-rust has ErrorCode variants, not classes).
-          expect((thrown as ModuleError).code).toBe(tc.expected.error_code);
-          if (tc.expected.error_code === 'APPROVAL_DENIED') {
-            expect(thrown).toBeInstanceOf(ApprovalDeniedError);
-          } else if (tc.expected.error_code === 'APPROVAL_PENDING') {
-            expect(thrown).toBeInstanceOf(ApprovalPendingError);
-            expect((thrown as ApprovalPendingError).approvalId).toBe(tc.expected.approval_id);
-          } else if (tc.expected.error_code === 'APPROVAL_TIMEOUT') {
-            expect(thrown).toBeInstanceOf(ApprovalTimeoutError);
-          }
-          if ('result' in tc.expected) {
-            const result = (thrown as ApprovalError).result as Record<string, unknown>;
-            const fields = Object.fromEntries(Object.entries(tc.expected.result).map(([key]) => [
-              key, result[key === 'approval_id' ? 'approvalId' : key],
-            ]));
-            expect(fields).toEqual(tc.expected.result);
-          }
-        }
-        // Whether the gate actually consulted the handler — the discriminator
-        // for both skip cases, which otherwise look identical to "proceed".
-        expect(handlerCalls > 0).toBe(tc.expected.gate_invoked);
-      });
-    });
-  });
-
-  // --- core_profile_governance ---
   describe('Core profile governance', () => {
     const governanceFixture = loadFixture('core_profile_governance');
     const moduleId = 'governance.review';
@@ -941,20 +799,30 @@ describe('apcore Conformance Suite (TypeScript)', () => {
     for (const { id, input, expected, governed_expected } of governanceFixture.test_cases) {
       it(id, async () => {
         const source = input.approval_source;
-        const authorizer = source === 'acl'
-          ? new CallbackAuthorizer(() => ({ verdict: 'require_approval' }))
-          : new AllowAllAuthorizer();
+        const authorizer =
+          source === 'acl'
+            ? new CallbackAuthorizer(() => ({ verdict: 'require_approval' }))
+            : new AllowAllAuthorizer();
         const auditSink = new InMemoryAuditSink();
         const want = governed_expected ?? expected;
-        const rules = source === 'policy_rule'
-          ? [new PolicyRule(moduleId, { requiresApproval: true })]
-          : [];
+        const rules =
+          source === 'policy_rule' ? [new PolicyRule(moduleId, { requiresApproval: true })] : [];
         const policy = input.execution_policy
           ? ExecutionPolicy.fromObject(input.execution_policy)
-          : rules.length ? new ExecutionPolicy(rules) : undefined;
-        const client = input.client === 'injected_executor'
-          ? new CoreProfile({ executor: new Executor({ registry: new CoreRegistry(), governed: true, authorizer, auditSink, policy }) })
-          : new CoreProfile({ authorizer, auditSink, policy });
+          : rules.length
+            ? new ExecutionPolicy(rules)
+            : undefined;
+        const client =
+          input.client === 'injected_executor'
+            ? new CoreProfile({
+                executor: new Executor({
+                  registry: new CoreRegistry(),
+                  authorizer,
+                  auditSink,
+                  policy,
+                }),
+              })
+            : new CoreProfile({ authorizer, auditSink, policy });
         let executions = 0;
         await client.register(moduleId, {
           description: 'Review a pending change',
@@ -984,7 +852,6 @@ describe('apcore Conformance Suite (TypeScript)', () => {
       });
     }
   });
-
 
   // --- Core Schema Structure Conformance ---
   describe('Core Schema Structure Conformance', () => {
@@ -1052,7 +919,9 @@ describe('apcore Conformance Suite (TypeScript)', () => {
   // Exercise the Core reference resolution and schema conversion stages.
   const moduleSchema = (schema: Record<string, unknown>): TSchema => {
     const resolved = new InMemoryRefResolver().resolve(schema);
-    return jsonSchemaToTypeBox(typeof resolved === 'boolean' ? resolved ? {} : { not: {} } : resolved);
+    return jsonSchemaToTypeBox(
+      typeof resolved === 'boolean' ? (resolved ? {} : { not: {} }) : resolved,
+    );
   };
 
   // --- SH-1. Union type: anyOf/oneOf/allOf exhaustive evaluation ---
@@ -1130,312 +999,16 @@ describe('apcore Conformance Suite (TypeScript)', () => {
     });
   });
 
-  // ---------------------------------------------------------------------------
-  // Pipeline Hardening (Issue #33)
-  // ---------------------------------------------------------------------------
-
-  function makeHardeningStep(
-    name: string,
-    opts: {
-      ignoreErrors?: boolean;
-      throws?: boolean;
-    } = {},
-  ): Step {
-    return {
-      name,
-      description: `Step ${name}`,
-      removable: true,
-      replaceable: true,
-      ignoreErrors: opts.ignoreErrors,
-      execute: async (): Promise<StepResult> => {
-        if (opts.throws) throw new Error(`Step ${name} failed`);
-        return { action: 'continue' };
-      },
-    };
-  }
-
-  function makeHardeningContext(moduleId = 'test.module'): PipelineContext {
-    return {
-      moduleId,
-      inputs: {},
-      context: new Context('trace-id', null, []),
-    };
-  }
-
-  const pipelineHardeningFixture = loadFixture('pipeline_hardening');
-
-  describe('Pipeline Hardening (Issue #33)', () => {
-    // 1. fail_fast_on_step_error
-    it('fail_fast_on_step_error', async () => {
-      const tc = pipelineHardeningFixture.test_cases.find((t: any) => t.id === 'fail_fast_on_step_error');
-      expect(tc).toBeDefined();
-
-      const { step: failingStepName, raises, ignore_errors } = tc.input;
-      const stepNames: string[] = tc.expected.steps_executed;
-
-      const steps = stepNames.map((n: string) =>
-        makeHardeningStep(n, {
-          throws: n === failingStepName && raises === true,
-          ignoreErrors: n === failingStepName ? ignore_errors : undefined,
-        }),
-      );
-      const strategy = new ExecutionStrategy('default', steps);
-      const engine = new PipelineEngine();
-      const ctx = makeHardeningContext();
-
-      let thrown: unknown = null;
-      try {
-        await engine.run(strategy, ctx);
-      } catch (e) {
-        thrown = e;
-      }
-
-      expect(thrown).not.toBeNull();
-      expect(thrown).toBeInstanceOf(PipelineStepError);
-      const err = thrown as PipelineStepError;
-      expect(err.code).toBe(tc.expected.error_code);
-      expect(tc.expected.stopped).toBe(true);
-
-      const executedNames = err.pipelineTrace!.steps
-        .filter((s: any) => !s.skipped)
-        .map((s: any) => s.name);
-      expect(executedNames).toEqual(stepNames);
-    });
-
-    // 2. continue_on_ignored_error
-    it('continue_on_ignored_error', async () => {
-      const tc = pipelineHardeningFixture.test_cases.find((t: any) => t.id === 'continue_on_ignored_error');
-      expect(tc).toBeDefined();
-
-      const strategy = new ExecutionStrategy('default', [
-        makeHardeningStep('before'),
-        makeHardeningStep(tc.input.step, { throws: true, ignoreErrors: tc.input.ignore_errors }),
-        makeHardeningStep('after'),
-      ]);
-      const engine = new PipelineEngine();
-      const ctx = makeHardeningContext();
-
-      const [, trace] = await engine.run(strategy, ctx);
-      expect(trace.success).toBe(true);
-      expect(tc.expected.stopped).toBe(false);
-      expect(tc.expected.continued).toBe(true);
-    });
-
-    // 3. replace_semantic_no_duplicate
-    it('replace_semantic_no_duplicate', async () => {
-      const tc = pipelineHardeningFixture.test_cases.find((t: any) => t.id === 'replace_semantic_no_duplicate');
-      expect(tc).toBeDefined();
-
-      const strategy = new ExecutionStrategy('default', [
-        makeHardeningStep(tc.input.configure_step),
-      ]);
-
-      // Call configureStep the number of times specified in the fixture
-      for (let i = 0; i < tc.input.times; i++) {
-        strategy.configureStep(tc.input.configure_step, makeHardeningStep(tc.input.configure_step));
-      }
-
-      const count = strategy.steps.filter((s) => s.name === tc.input.configure_step).length;
-      expect(count).toBe(tc.expected.step_count_for_name);
-    });
-
-    // 4. run_until_stops_early
-    it('run_until_stops_early', async () => {
-      const tc = pipelineHardeningFixture.test_cases.find((t: any) => t.id === 'run_until_stops_early');
-      expect(tc).toBeDefined();
-
-      const stopAfter: string = tc.input.run_until_after;
-      const strategy = new ExecutionStrategy('default', [
-        makeHardeningStep('context_creation'),
-        makeHardeningStep('module_lookup'),
-        makeHardeningStep('execute'),
-        makeHardeningStep('return_result'),
-      ]);
-      const engine = new PipelineEngine();
-      const ctx = makeHardeningContext();
-      ctx.runUntil = (state: PipelineState) => state.stepName === stopAfter;
-
-      const [, trace] = await engine.run(strategy, ctx);
-      expect(trace.success).toBe(true);
-
-      const executedSteps = trace.steps.filter((s) => !s.skipped);
-      const lastExecuted = executedSteps[executedSteps.length - 1];
-      expect(lastExecuted.name).toBe(tc.expected.last_step_executed);
-      // `expect(tc.expected.steps_after_skipped).toBe(true)` used to stand here:
-      // it compared the fixture to itself and could not fail on SDK behaviour.
-      // The observation is the trace — steps after the run_until stop point must
-      // not appear in it at all.
-      const allNames = trace.steps.map((s) => s.name);
-      if (tc.expected['steps_after_skipped']) {
-        expect(allNames).not.toContain('execute');
-        expect(allNames).not.toContain('return_result');
-      }
-    });
-
-    // 5. step_lookup_is_not_linear
-    it('step_lookup_is_not_linear', () => {
-      const tc = pipelineHardeningFixture.test_cases.find((t: any) => t.id === 'step_lookup_is_not_linear');
-      expect(tc).toBeDefined();
-      expect(tc.expected.lookup_complexity).toBe('O(1)');
-
-      const stepCount: number = tc.input.step_count;
-      const steps = Array.from({ length: stepCount }, (_, i) =>
-        makeHardeningStep(`step_${i}`),
-      );
-      const strategy = new ExecutionStrategy('default', steps);
-
-      // Verify findStepIndex provides O(1) lookup (Map-backed)
-      expect(typeof strategy.findStepIndex).toBe('function');
-      for (let i = 0; i < stepCount; i++) {
-        expect(strategy.findStepIndex(`step_${i}`)).toBe(i);
-      }
-      expect(strategy.findStepIndex('nonexistent')).toBeUndefined();
-    });
-
-    for (const tc of pipelineHardeningFixture.test_cases.filter((c: any) => c.input.custom_step)) {
-      it(tc.id, async () => {
-        const registry = new Registry();
-        const moduleId = 'fixture.module';
-        registry.register(moduleId, new FunctionModule({
-          execute: () => ({}), moduleId,
-          inputSchema: Type.Object({}), outputSchema: Type.Object({}),
-          description: 'Step timeout fixture module',
-        }));
-        const strategy = buildStandardStrategy({
-          registry, settings: null, acl: null, approvalHandler: null,
-          middlewareManager: new MiddlewareManager(),
-        });
-        const custom = tc.input.custom_step;
-        let completed = false;
-        strategy.insertAfter(custom.after, {
-          name: custom.name, description: 'Fixture-driven timed step',
-          removable: true, replaceable: true, timeoutMs: tc.input.timeout_ms,
-          execute: async (): Promise<StepResult> => {
-            await new Promise((resolve) => setTimeout(resolve, custom.sleep_ms));
-            completed = true;
-            return { action: 'continue' };
-          },
-        });
-        const result = new PipelineEngine().run(strategy, { moduleId, inputs: {}, context: Context.create() });
-        if ('call_error_code' in tc.expected) {
-          await expect(result).rejects.toMatchObject({
-            cause: expect.objectContaining({ code: tc.expected.call_error_code }),
-          });
-          expect(completed).toBe(false);
-        } else if ('call_succeeds' in tc.expected) {
-          const [output] = await result;
-          expect(output).toEqual({});
-          expect(completed).toBe(tc.expected.call_succeeds);
-        } else {
-          throw new Error(`Unhandled timeout expectation in ${tc.id}`);
-        }
-      });
-    }
-
-  });
-
-  // ---------------------------------------------------------------------------
-  // Middleware Architecture Hardening (Issue #42)
-  // ---------------------------------------------------------------------------
-
-  const middlewareLifecycleFixture = loadFixture('middleware_lifecycle');
-
-  describe('Core middleware lifecycle', () => {
-    // --- 9. async_detection_coroutine_function ---
-    it('async_detection_coroutine_function', () => {
-      const tc = middlewareLifecycleFixture.test_cases.find(
-        (t: any) => t.id === 'async_detection_coroutine_function',
-      );
-      expect(tc).toBeDefined();
-      expect(tc.expected.is_async).toBe(true);
-
-      // TypeScript equivalent: handler.constructor.name === 'AsyncFunction'
-      async function asyncFn() {
-        return 'result';
-      }
-      function syncFn() {
-        return 'result';
-      }
-
-      expect(isAsyncHandler(asyncFn)).toBe(true); // async function detected correctly
-      expect(isAsyncHandler(syncFn)).toBe(false); // sync function correctly not async
-
-      // Confirm that calling asyncFn() instanceof Promise is NOT a valid detection
-      // method (per spec §1.5): it invokes the function side-effectfully
-      expect(asyncFn instanceof Promise).toBe(tc.expected.incorrect_method_result.result_on_uncalled_function);
-    });
-
-    // --- 10-11. D-114 — `remove` clears the duplicate-identity entry ---
-    //
-    // This SDK is the authority for the decision and already conformed; the
-    // cases exist so it cannot regress silently, which is what the coverage map
-    // is for. The registry records the FIRST registration so a later duplicate
-    // can be traced back to it, and a stale entry corrupts that record in both
-    // directions.
-    it('remove_clears_the_duplicate_identity_entry', () => {
-      const tc = middlewareLifecycleFixture.test_cases.find(
-        (t: any) => t.id === 'remove_clears_the_duplicate_identity_entry',
-      );
-      const executor: any = new Executor({ registry: new Registry(), authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
-      const mw = { name: tc.input.middleware_name, before: async () => null };
-
-      executor.use(mw);
-      // Only the steps AFTER the first `use` are observed: the first
-      // registration never warns, and counting it would make both cases 1.
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-      for (const step of (tc.input.sequence as string[]).slice(1)) {
-        if (step === 'use') executor.use(mw);
-        else if (step === 'remove') executor.remove(mw);
-        else throw new Error(`unknown step ${step}`);
-      }
-      const duplicates = warn.mock.calls.filter((c) =>
-        String(c[0]).toLowerCase().includes('duplicate'),
-      ).length;
-      warn.mockRestore();
-
-      expect(duplicates).toBe(tc.expected.duplicate_warnings);
-    });
-
-    it('use_twice_still_warns_about_the_duplicate', () => {
-      // The control. Without it an SDK that simply stopped warning passes, and
-      // the decision is about CLEARING the entry, not dropping the warning.
-      const tc = middlewareLifecycleFixture.test_cases.find(
-        (t: any) => t.id === 'use_twice_still_warns_about_the_duplicate',
-      );
-      const executor: any = new Executor({ registry: new Registry(), authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
-      const mw = { name: tc.input.middleware_name, before: async () => null };
-
-      executor.use(mw);
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-      for (const step of (tc.input.sequence as string[]).slice(1)) {
-        if (step === 'use') executor.use(mw);
-        else if (step === 'remove') executor.remove(mw);
-        else throw new Error(`unknown step ${step}`);
-      }
-      const duplicates = warn.mock.calls.filter((c) =>
-        String(c[0]).toLowerCase().includes('duplicate'),
-      ).length;
-      warn.mockRestore();
-
-      expect(duplicates).toBe(tc.expected.duplicate_warnings);
-    });
-  });
-
-  // ---------------------------------------------------------------------------
-  // Observability Hardening (Issue #43)
-  // ---------------------------------------------------------------------------
-
   const perceptionFixture = loadFixture('perception_pure_memory');
   const patternRedactionFixture = loadFixture('schema_redaction');
 
   describe('Error history and redaction', () => {
     // --- 4. error_history_evicts_oldest_first ---
-    it("error_history_evicts_oldest_first", () => {
+    it('error_history_evicts_oldest_first', () => {
       const tc = perceptionFixture.test_cases.find(
-        (t: any) => t.id === "error_history_evicts_oldest_first",
+        (t: any) => t.id === 'error_history_evicts_oldest_first',
       );
       expect(tc).toBeDefined();
-
 
       const history = new ErrorHistory({ maxEntries: tc.input.max_total_entries });
 
@@ -1459,9 +1032,9 @@ describe('apcore Conformance Suite (TypeScript)', () => {
     });
 
     // --- 5. error_fingerprint_dedup_same_error ---
-    it("error_fingerprint_dedup_same_error", () => {
+    it('error_fingerprint_dedup_same_error', () => {
       const tc = perceptionFixture.test_cases.find(
-        (t: any) => t.id === "error_fingerprint_dedup_same_error",
+        (t: any) => t.id === 'error_fingerprint_dedup_same_error',
       );
       expect(tc).toBeDefined();
 
@@ -1476,9 +1049,9 @@ describe('apcore Conformance Suite (TypeScript)', () => {
     });
 
     // --- 6. error_fingerprint_normalization ---
-    it("error_fingerprint_normalization", () => {
+    it('error_fingerprint_normalization', () => {
       const tc = perceptionFixture.test_cases.find(
-        (t: any) => t.id === "error_fingerprint_normalization",
+        (t: any) => t.id === 'error_fingerprint_normalization',
       );
       expect(tc).toBeDefined();
 
@@ -1496,9 +1069,9 @@ describe('apcore Conformance Suite (TypeScript)', () => {
     });
 
     // --- 7. fingerprint_different_errors_no_collision ---
-    it("fingerprint_different_errors_no_collision", () => {
+    it('fingerprint_different_errors_no_collision', () => {
       const tc = perceptionFixture.test_cases.find(
-        (t: any) => t.id === "fingerprint_different_errors_no_collision",
+        (t: any) => t.id === 'fingerprint_different_errors_no_collision',
       );
       expect(tc).toBeDefined();
 
@@ -1509,9 +1082,9 @@ describe('apcore Conformance Suite (TypeScript)', () => {
     });
 
     // --- 8. redaction_field_pattern_match ---
-    it("redaction_field_pattern_match", () => {
+    it('redaction_field_pattern_match', () => {
       const tc = patternRedactionFixture.test_cases.find(
-        (t: any) => t.id === "redaction_field_pattern_match",
+        (t: any) => t.id === 'redaction_field_pattern_match',
       );
       expect(tc).toBeDefined();
 
@@ -1527,14 +1100,18 @@ describe('apcore Conformance Suite (TypeScript)', () => {
 
       // Verify protected fields are present (not redacted from log metadata)
       expect(redacted.trace_id === tc.input.log_entry.trace_id).toBe(tc.expected.trace_id_present);
-      expect(redacted.caller_id === tc.input.log_entry.caller_id).toBe(tc.expected.caller_id_present);
-      expect(redacted.module_id === tc.input.log_entry.module_id).toBe(tc.expected.module_id_present);
+      expect(redacted.caller_id === tc.input.log_entry.caller_id).toBe(
+        tc.expected.caller_id_present,
+      );
+      expect(redacted.module_id === tc.input.log_entry.module_id).toBe(
+        tc.expected.module_id_present,
+      );
     });
 
     // --- 9. redaction_value_pattern_match ---
-    it("redaction_value_pattern_match", () => {
+    it('redaction_value_pattern_match', () => {
       const tc = patternRedactionFixture.test_cases.find(
-        (t: any) => t.id === "redaction_value_pattern_match",
+        (t: any) => t.id === 'redaction_value_pattern_match',
       );
       expect(tc).toBeDefined();
 
@@ -1549,10 +1126,13 @@ describe('apcore Conformance Suite (TypeScript)', () => {
       expect(redacted.inputs).toEqual(tc.expected.logged_inputs);
 
       expect(redacted.trace_id === tc.input.log_entry.trace_id).toBe(tc.expected.trace_id_present);
-      expect(redacted.caller_id === tc.input.log_entry.caller_id).toBe(tc.expected.caller_id_present);
-      expect(redacted.module_id === tc.input.log_entry.module_id).toBe(tc.expected.module_id_present);
+      expect(redacted.caller_id === tc.input.log_entry.caller_id).toBe(
+        tc.expected.caller_id_present,
+      );
+      expect(redacted.module_id === tc.input.log_entry.module_id).toBe(
+        tc.expected.module_id_present,
+      );
     });
-
   });
 
   // ---------------------------------------------------------------------------
@@ -1702,7 +1282,13 @@ describe('apcore Conformance Suite (TypeScript)', () => {
           expect(dropped).toBe(tc.expected.tracestate_dropped_count);
         }
 
-        if (tc.expected.injected_traceparent !== undefined || tc.expected.parent_id_in_output !== undefined || tc.expected.injected_trace_flags !== undefined || tc.expected.reinjected_tracestate !== undefined || tc.expected.extracted_trace_flags !== undefined) {
+        if (
+          tc.expected.injected_traceparent !== undefined ||
+          tc.expected.parent_id_in_output !== undefined ||
+          tc.expected.injected_trace_flags !== undefined ||
+          tc.expected.reinjected_tracestate !== undefined ||
+          tc.expected.extracted_trace_flags !== undefined
+        ) {
           // Build a Context that carries the inbound TraceParent so inject()
           // round-trips traceFlags and tracestate.
           const ctx = new Context(tp.traceId, null, [], null, null);
@@ -1829,7 +1415,14 @@ describe('apcore Conformance Suite (TypeScript)', () => {
           }),
         );
       }
-      return { executor: new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() }), executorsSeen: () => [...seen] };
+      return {
+        executor: new Executor({
+          registry,
+          authorizer: new LocalTestAuthorizer(),
+          auditSink: new LocalTestAuditSink(),
+        }),
+        executorsSeen: () => [...seen],
+      };
     }
 
     fixture.test_cases.forEach((tc: any) => {
@@ -1872,7 +1465,11 @@ describe('apcore Conformance Suite (TypeScript)', () => {
           }
           case 'create_with_global_deadline': {
             const ctx = Context.create(
-              undefined, undefined, undefined, undefined, undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
               tc.input.global_deadline as number,
             );
             expect(ctx.globalDeadline).toBe(expected['global_deadline']);
@@ -2059,7 +1656,12 @@ describe('apcore Conformance Suite (TypeScript)', () => {
             // assert the field never reaches the wire, so a remote deadline
             // cannot ride in on it.
             const withDeadline = Context.create(
-              undefined, undefined, undefined, undefined, undefined, 1234567890.5,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              1234567890.5,
             );
             const wire = withDeadline.toJSON();
             // apcore#92: asserted against the value, not gated on its truthiness.

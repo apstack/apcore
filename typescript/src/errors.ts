@@ -242,7 +242,7 @@ export class ModuleNotFoundError extends ModuleError {
       options?.traceId,
       options?.retryable,
       options?.aiGuidance ??
-        `Module '${moduleId}' does not exist in the registry. Verify the module ID spelling. Use system.manifest.full to list available modules.`,
+        `Module '${moduleId}' does not exist in the registry. Verify the module ID spelling or query the host's available capability catalog.`,
       options?.userFixable,
       options?.suggestion,
     );
@@ -262,7 +262,7 @@ export class ModuleDisabledError extends ModuleError {
       options?.traceId,
       options?.retryable,
       options?.aiGuidance ??
-        `Module '${moduleId}' is currently disabled. Use system.control.toggle_feature to re-enable it, or find an alternative module.`,
+        `Module '${moduleId}' is currently disabled. Select an enabled capability or request the host to re-enable it.`,
       options?.userFixable,
       options?.suggestion,
     );
@@ -1276,7 +1276,13 @@ export const ErrorCodes = Object.freeze({
   APPROVAL_TIMEOUT: 'APPROVAL_TIMEOUT',
   APPROVAL_PENDING: 'APPROVAL_PENDING',
   AUDIT_RESERVATION_FAILED: 'AUDIT_RESERVATION_FAILED',
+  AUDIT_PRE_DISPATCH_FAILED: 'AUDIT_PRE_DISPATCH_FAILED',
   AUDIT_POST_COMMIT_FAILED: 'AUDIT_POST_COMMIT_FAILED',
+  RESOURCE_ACQUISITION_FAILED: 'RESOURCE_ACQUISITION_FAILED',
+  TRANSACTION_BEGIN_FAILED: 'TRANSACTION_BEGIN_FAILED',
+  TRANSACTION_COMMIT_FAILED: 'TRANSACTION_COMMIT_FAILED',
+  TRANSACTION_COMMIT_UNKNOWN: 'TRANSACTION_COMMIT_UNKNOWN',
+  TRANSACTION_ROLLBACK_FAILED: 'TRANSACTION_ROLLBACK_FAILED',
   POLICY_DENIED: 'POLICY_DENIED',
   POLICY_EVALUATION_ERROR: 'POLICY_EVALUATION_ERROR',
   VERSION_INCOMPATIBLE: 'VERSION_INCOMPATIBLE',

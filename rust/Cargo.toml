@@ -1,6 +1,6 @@
 [package]
 name = "apcore"
-version = "0.35.0-rc.0"
+version = "0.35.0"
 edition = "2021"
 # Minimum supported Rust version. Verified with `cargo +1.86 check --all-features`.
 # The language constraint is `std::task::Waker::noop()` (used by the
@@ -58,6 +58,10 @@ required-features = ["macros"]
 [[example]]
 name = "execution_policy"
 path = "examples/execution_policy.rs"
+
+[[test]]
+name = "ap09_retired_api"
+path = "tests/ap09_retired_api.rs"
 
 [[test]]
 name = "conformance_test"

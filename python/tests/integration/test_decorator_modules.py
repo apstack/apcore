@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from apcore import AllowAllAuthorizer, NoopAuditSink
+from apcore import AllowAllAuthorizer, InMemoryAuditSink
 from apcore.decorator import module
 from apcore.errors import SchemaValidationError
 from apcore.executor import Executor
@@ -21,7 +21,7 @@ class TestDecoratorModules:
         def add(a: int, b: int) -> dict:
             return {"sum": a + b}
 
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=registry)
         result = executor.call("test.add", {"a": 3, "b": 4})
         assert result == {"sum": 7}
 
@@ -32,7 +32,7 @@ class TestDecoratorModules:
         def typed_func(x: int) -> dict:
             return {"result": x}
 
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=registry)
         result = executor.call("test.typed", {"x": 42})
         assert result == {"result": 42}
 
@@ -43,7 +43,7 @@ class TestDecoratorModules:
         def strict_func(x: int) -> dict:
             return {"result": x}
 
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=registry)
         with pytest.raises(SchemaValidationError):
             executor.call("test.strict", {"x": "not_an_int"})
 
@@ -55,6 +55,6 @@ class TestDecoratorModules:
         async def async_double(n: int) -> dict:
             return {"result": n * 2}
 
-        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), registry=registry)
         result = await executor.call_async("test.async_double", {"n": 5})
         assert result == {"result": 10}

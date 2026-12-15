@@ -310,7 +310,7 @@ class _CapabilityDiscovery:
         from apcore.module import ModuleAnnotations
 
         authorizer = executor._governed_config.authorizer
-        if authorizer is None:
+        if authorizer is None and not executor._governed_config.local_zero_config:
             return None
         selected = executor.registry._discovery_registration(module_id, version_hint)
         if selected is None:
@@ -329,6 +329,15 @@ class _CapabilityDiscovery:
         prospective = context.child(module_id)
         if prospective.caller_id is None:
             prospective.caller_id = context.caller_id
+        if authorizer is None:
+            mapped = VisibilityDecision(
+                True,
+                approval_required=bool(desc.annotations.requires_approval),
+                approval_conditional=False,
+            )
+            if _still_current(executor, module_id, version_hint, selected):
+                return selected, mapped
+            return None
         vis = safe_check_visibility(authorizer, module_id, desc, prospective)
         if not vis.visible or vis.access_hint == "denied":
             return None

@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 
 from apcore import APCore, APCoreOptions, BoundModule, ExecutionPolicy, Identity
-from apcore.approval import ApprovalRequest, ApprovalResult, GovernedApprovalHandler
+from apcore.approval import ApprovalHandler, ApprovalRequest, ApprovalResult
 from apcore.audit import AuditSink
 from apcore_kit.config import ACL, ACLAuthorizer, ACLRule
 from apcore_kit.mcp import (
@@ -53,7 +53,7 @@ class DirectReview(StorageBackedApprovalHandler):
 
 
 def build_app(
-    notebook: Notebook, audit: AuditSink, approval_handler: GovernedApprovalHandler | None = None
+    notebook: Notebook, audit: AuditSink, approval_handler: ApprovalHandler | None = None
 ) -> tuple[APCore, BoundModule[[str], ArchiveResult]]:
     acl = ACL(
         [ACLRule(callers=["@external"], targets=[ARCHIVE, LOOKUP], effect="allow")],

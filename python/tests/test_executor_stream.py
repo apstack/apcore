@@ -10,7 +10,7 @@ import pytest
 from conformance.canonical_fixtures import load_fixture
 from pydantic import BaseModel, Field
 
-from apcore import NoopAuditSink
+from apcore import Observer
 from apcore.audit import InMemoryAuditSink
 from apcore.authorizer import AllowAllAuthorizer
 from apcore.cancel import CancelToken, ExecutionCancelledError
@@ -18,7 +18,6 @@ from apcore.client import APCore, APCoreOptions
 from apcore.context import Context
 from apcore.errors import InvalidInputError, ModuleError, ModuleExecuteError, ModuleNotFoundError, ModuleTimeoutError
 from apcore.executor import Executor
-from apcore.middleware import Middleware
 from apcore.module import ModuleAnnotations
 from apcore.registry import Registry
 
@@ -79,12 +78,17 @@ class DisjointKeyModule:
 def _make_executor(
     module: Any = None,
     module_id: str = "test.module",
-    middlewares: list[Middleware] | None = None,
+    outcome_observers: list[Any] | None = None,
 ) -> Executor:
     reg = Registry()
     if module is not None:
         reg.register(module_id, module)
-    return Executor(registry=reg, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), middlewares=middlewares)
+    return Executor(
+        registry=reg,
+        authorizer=AllowAllAuthorizer(),
+        audit_sink=InMemoryAuditSink(),
+        outcome_observers=outcome_observers,
+    )
 
 
 class TestExecutorStream:
@@ -110,17 +114,14 @@ class TestExecutorStream:
     async def test_after_uses_the_observers_registered_when_the_stream_started(self) -> None:
         recorded: list[str] = []
 
-        class RecordingMiddleware(Middleware):
-            def before(self, module_id, inputs, context):
-                recorded.append("before")
-
-            def after(self, module_id, inputs, output, context):
+        class RecordingObserver(Observer):
+            def observe(self, redacted_outcome: dict[str, Any]) -> None:
                 recorded.append("after")
 
-        middleware = RecordingMiddleware()
-        executor = _make_executor(StreamingModule(), middlewares=[middleware])
+        observer = RecordingObserver()
+        executor = _make_executor(StreamingModule(), outcome_observers=[observer])
         async for _ in executor.stream("test.module", {"count": 1}):
-            assert executor.remove(middleware)
+            assert executor.remove_outcome_observer(observer)
         assert recorded == ["after"]
 
     async def test_closing_client_stream_closes_the_module_source(self) -> None:
@@ -201,27 +202,11 @@ class TestExecutorStream:
         mod = StreamingModule()
         log: list[str] = []
 
-        class TrackingMiddleware(Middleware):
-            def before(
-                self,
-                module_id: str,
-                inputs: dict[str, Any],
-                context: Context,
-            ) -> dict[str, Any] | None:
-                log.append("before")
-                return None
-
-            def after(
-                self,
-                module_id: str,
-                inputs: dict[str, Any],
-                output: dict[str, Any],
-                context: Context,
-            ) -> dict[str, Any] | None:
+        class TrackingObserver(Observer):
+            def observe(self, redacted_outcome: dict[str, Any]) -> None:
                 log.append("after")
-                return None
 
-        ex = _make_executor(module=mod, module_id="counter", middlewares=[TrackingMiddleware()])
+        ex = _make_executor(module=mod, module_id="counter", outcome_observers=[TrackingObserver()])
 
         chunks: list[dict[str, Any]] = []
         async for chunk in ex.stream("counter", {"count": 2}):
@@ -235,19 +220,12 @@ class TestExecutorStream:
 
         after_output: dict[str, Any] = {}
 
-        class CaptureAfter(Middleware):
-            def after(
-                self,
-                module_id: str,
-                inputs: dict[str, Any],
-                output: dict[str, Any],
-                context: Context,
-            ) -> dict[str, Any] | None:
+        class CaptureAfter(Observer):
+            def observe(self, redacted_outcome: dict[str, Any]) -> None:
                 nonlocal after_output
-                after_output = dict(output)
-                return None
+                after_output = dict(redacted_outcome["redacted_output"])
 
-        ex = _make_executor(module=mod, module_id="disjoint", middlewares=[CaptureAfter()])
+        ex = _make_executor(module=mod, module_id="disjoint", outcome_observers=[CaptureAfter()])
 
         chunks: list[dict[str, Any]] = []
         async for chunk in ex.stream("disjoint", {}):
@@ -276,19 +254,12 @@ class TestExecutorStream:
 
         after_output: dict[str, Any] = {}
 
-        class CaptureAfter(Middleware):
-            def after(
-                self,
-                module_id: str,
-                inputs: dict[str, Any],
-                output: dict[str, Any],
-                context: Context,
-            ) -> dict[str, Any] | None:
+        class CaptureAfter(Observer):
+            def observe(self, redacted_outcome: dict[str, Any]) -> None:
                 nonlocal after_output
-                after_output = output
-                return None
+                after_output = redacted_outcome["redacted_output"]
 
-        ex = _make_executor(module=NestedStreamModule(), module_id="nested", middlewares=[CaptureAfter()])
+        ex = _make_executor(module=NestedStreamModule(), module_id="nested", outcome_observers=[CaptureAfter()])
 
         chunks: list[dict[str, Any]] = []
         async for chunk in ex.stream("nested", {}):
@@ -334,20 +305,16 @@ class TestStreamPostValidationFailure:
                 for chunk in case["input"]["chunks"]:
                     yield chunk
 
-        class FailingAfter(Middleware):
-            def after(self, module_id: str, args: dict[str, Any], output: dict[str, Any], context: Context) -> None:
+        class FailingAfter(Observer):
+            def observe(self, redacted_outcome: dict[str, Any]) -> None:
                 if inputs["after_error_code"] == "EXECUTION_CANCELLED":
                     raise ExecutionCancelledError()
-                raise ModuleExecuteError(module_id, "after failed")
-
-            def on_error(self, module_id: str, args: dict[str, Any], error: Exception, context: Context) -> None:
-                nonlocal on_error_calls
-                on_error_calls += 1
+                raise ModuleExecuteError(redacted_outcome["module_id"], "after failed")
 
         registry = Registry()
         registry.register("test.stream", FixtureModule())
         executor = Executor(
-            registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), middlewares=[FailingAfter()]
+            registry, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(), outcome_observers=[FailingAfter()]
         )
         execution = executor.stream_with_completion("test.stream", {"count": len(inputs["chunks"])})
         chunks = [chunk async for chunk in execution.chunks]
@@ -374,7 +341,7 @@ class TestStreamPostValidationFailure:
             async for chunk in execution.chunks:
                 chunks.append(chunk)
         assert failure.value.code == "SCHEMA_VALIDATION_ERROR"
-        assert len(chunks) == 2
+        assert len(chunks) == 0
         intent, outcome = audit.records
         assert intent.attempt_id == outcome.attempt_id
         assert outcome.phase == "outcome"
@@ -457,19 +424,12 @@ class TestStreamChunkShapeValidation:
 
         after_output: dict[str, Any] = {}
 
-        class CaptureAfter(Middleware):
-            def after(
-                self,
-                module_id: str,
-                inputs: dict[str, Any],
-                output: dict[str, Any],
-                context: Context,
-            ) -> dict[str, Any] | None:
+        class CaptureAfter(Observer):
+            def observe(self, redacted_outcome: dict[str, Any]) -> None:
                 nonlocal after_output
-                after_output = dict(output)
-                return None
+                after_output = dict(redacted_outcome["redacted_output"])
 
-        ex = _make_executor(module=mod, module_id="disjoint", middlewares=[CaptureAfter()])
+        ex = _make_executor(module=mod, module_id="disjoint", outcome_observers=[CaptureAfter()])
 
         delivered: list[dict[str, Any]] = []
         async for chunk in ex.stream("disjoint", {}):
@@ -514,4 +474,5 @@ class TestStreamGlobalDeadline:
         # At least one chunk produced before deadline hit.
         assert len(collected) >= 1
         assert len(collected) < 10  # Did not run to completion.
-        assert exc.value.retryable is idempotent
+        # 0.35 five-dimension contract: dispatched timeout is always retryable=False at Core level.
+        assert exc.value.retryable is False

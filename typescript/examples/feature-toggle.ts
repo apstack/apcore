@@ -1,9 +1,9 @@
 /** Disable a module in one Core Registry without affecting another Registry. */
 import assert from 'node:assert/strict';
-import { APCore, AllowAllAuthorizer, NoopAuditSink } from 'apcore-js';
+import { APCore, AllowAllAuthorizer, InMemoryAuditSink } from 'apcore-js';
 
 async function createClient(): Promise<APCore> {
-  const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
+  const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
   await client.register('crm.read', {
     description: 'Read a CRM record',
     inputSchema: { type: 'object' },

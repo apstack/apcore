@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [0.35.0-rc.0] - 2026-12-11
+## [0.35.0] - 2026-12-11
 
 ### Added
 
@@ -23,10 +23,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Protocol 2.0.0 draft revision 8 forwards the approval cutover to the
+  fixed 0.35 pipeline and documents separate verification, consumption
+  and public correlation.
+
 - Move the official ACL rule engine, YAML configuration, filesystem discovery,
-  runtime middleware, system modules, observability exporters, and surface
-  adapters to APCore Kit `0.3.0`. Core keeps only the PEP pipeline, PDP
-  interfaces, in-memory registry, schema validation, and minimal stubs.
+  system modules, observability exporters, and surface adapters to APCore Kit
+  `0.3.0`. Core keeps only the PEP pipeline, PDP interfaces, in-memory
+  registry, schema validation, and minimal stubs.
+- Retire the editable `Middleware` execution chain in the same generation.
+  It is **not** moved to Kit: `apcore::middleware`, the root re-exports
+  (`Middleware`, `MiddlewareHandle`, `MiddlewareRegistration`, the
+  `*Middleware` adapters and `TracingMiddleware`), and Kit's
+  `CircuitBreakerMiddleware` / `RetryMiddleware` / `LoggingMiddleware` are all
+  removed. Hosts express the same concerns through Step 8 `AdmissionGuard`,
+  Step 9 `ResourceFactory` / `UnitOfWorkFactory`, and Step 11
+  `OutcomeObserver`.
 - Replace the legacy `protocol-spec.md` ACL rule-engine sections with anchor-
   preserving forwarding links to the Kit ACL rule engine specification.
 - Align the feature and guide pages with the new boundary: examples for
@@ -49,14 +61,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Remove the concrete Core ACL implementation, `ACLRuleError`,
   `SysModuleRegistrationError`, `SysModulesDisabledError`, and their
   framework error-code reservations.
+- Remove the public `apcore::middleware` module and its root re-exports,
+  including `Middleware`, `MiddlewareHandle`, `MiddlewareRegistration`,
+  `BeforeMiddleware`, `AfterMiddleware`, `OnErrorOutcome`, `RetrySignal`,
+  `TracingMiddleware`, and `SamplingStrategy`. The module, its
+  `MiddlewareManager`, and the editable `ExecutionStrategy` / `PipelineEngine`
+  / `Step` engine are deleted outright in every SDK: Python
+  (`builtin_steps.py`, the `pipeline` engine, `middleware/`), TypeScript
+  (`builtin-steps.ts`, the `pipeline` engine, `middleware/`), and Rust
+  (`builtin_steps.rs`, `middleware/`, the `pipeline` engine). `pipeline` now
+  exports only the `PipelineTrace` / `StepTrace` / `StepResult` /
+  `StrategyInfo` vocabulary the fixed governed engine emits. The
+  middleware/step/pipeline conformance tests are removed with them.
 - Remove the migrated ACL and system-module conformance fixtures and retire
   the legacy middleware on-error recovery fixture from Core.
 - Move the 16 host configuration, ACL, binding, metadata, and system-module
   schemas to `apcore-kit`; Core now ships only `module-schema`,
   `module-schema-export`, and `artifact-ref`.
-- Remove the migrated and retired conformance fixtures from Core. Core now
-  ships 63 JSON fixtures; the remaining 39 moved fixtures plus
-  `binding_yaml_canonical.yaml` live in `apcore-kit`.
+- Remove the migrated and retired conformance fixtures from Core. The retired
+  editable pipeline and middleware fixtures (`pipeline_hardening.json`,
+  `pipeline_step_middleware.json`, `middleware_lifecycle.json`) are removed
+  with their drivers. Core now ships 60 JSON fixtures; the remaining 39 moved
+  fixtures plus `binding_yaml_canonical.yaml` live in `apcore-kit`.
+- Document every property of `schemas/invocation-outcome.schema.json`, link
+  the authoritative outcome projection from the conformance specification and
+  README, and align the feature and contract docs with the fixed governed
+  pipeline and the six new 0.35 Core error codes.
 - Remove the compatibility `registry.conflicts`, `registry.dependencies`, and
   `middleware.context_namespace` modules. Conflict checks live in
   `registry.validation`; dependency ordering and context namespace policy are

@@ -71,11 +71,18 @@ export { module, FunctionModule } from '../decorator.js';
 export {
   createApprovalRequest,
   createApprovalResult,
-  AlwaysDenyHandler,
-  AutoApproveHandler,
-  CallbackApprovalHandler,
+  approvalBindingsEqual,
+  InMemoryApprovalHandler,
 } from '../approval.js';
-export type { ApprovalRequest, ApprovalResult, ApprovalHandler } from '../approval.js';
+export type {
+  ApprovalRequest,
+  ApprovalResult,
+  ApprovalHandler,
+  ApprovalBinding,
+  ApprovalVerification,
+  ApprovalConsumeResult,
+} from '../approval.js';
+export { defineCapability, type CapabilityDefinition } from '../contract.js';
 
 // Access-provider interface for hosts running a legacy local strategy.
 export type { AccessCheckOptions, AccessDecision, AclProvider, GovernanceProjection, VisibilityDecision } from '../acl-provider.js';
@@ -182,70 +189,14 @@ export {
 } from '../error-code-registry.js';
 export { negotiateDocumentVersion, negotiateVersion, VersionIncompatibleError } from '../version.js';
 
-// ---- Middleware (in-memory primitives) -----------------------------------
-export {
-  Middleware,
-  RetrySignal,
-  MiddlewareManager,
-  MiddlewareChainError,
-  BeforeMiddleware,
-  AfterMiddleware,
-  isAsyncHandler,
-} from '../middleware/index.js';
+// ---- Read-only pipeline telemetry types ----------------------------------
 export type {
-} from '../middleware/index.js';
-
-// ---- Pipeline ------------------------------------------------------------
-export {
-  ExecutionStrategy,
-  PipelineEngine,
-  PipelineAbortError,
-  StepNotFoundError,
-  StepNotRemovableError,
-  StepNotReplaceableError,
-  StepNameDuplicateError,
-  StrategyNotFoundError,
-  PipelineStepError,
-  PipelineStepNotFoundError,
-  PipelineDependencyError,
-  ConfigurationError,
-  GOVERNANCE_GATE,
-  gateWeakeningError,
-  gateWeakeningFields,
-  governanceGateOf,
-} from '../pipeline.js';
-export type {
-  Step,
   StepResult,
-  PipelineContext,
-  GovernanceGateMarker,
-  PipelineState,
   StepTrace,
   PipelineTrace,
   StrategyInfo,
-  StepMiddleware,
+  GovernanceState,
 } from '../pipeline.js';
-
-// ---- Built-in pipeline steps ---------------------------------------------
-export {
-  BuiltinContextCreation,
-  BuiltinCallChainGuard,
-  BuiltinModuleLookup,
-  BuiltinACLCheck,
-  BuiltinApprovalGate,
-  BuiltinInputValidation,
-  BuiltinMiddlewareBefore,
-  BuiltinExecute,
-  BuiltinOutputValidation,
-  BuiltinMiddlewareAfter,
-  BuiltinReturnResult,
-  buildStandardStrategy,
-  buildInternalStrategy,
-  buildTestingStrategy,
-  buildPerformanceStrategy,
-  buildMinimalStrategy,
-} from '../builtin-steps.js';
-export type { StandardStrategyDeps } from '../builtin-steps.js';
 
 // ---- 0.35 Core Contracts -------------------------------------------------
 export { SystemClock, FakeClock } from '../clock.js';
@@ -268,7 +219,7 @@ export type {
 } from '../authorizer.js';
 export {
   InMemoryAuditSink,
-  NoopAuditSink,
+  isDiscardingAuditSink,
   auditRecoveryToDetails,
 } from '../audit.js';
 export type {
@@ -284,16 +235,6 @@ export type {
   AuditRecoveryPayload,
   AuditSink,
 } from '../audit.js';
-export {
-  approvalBindingsEqual,
-  InMemoryGovernedApprovalHandler,
-} from '../approval.js';
-export type {
-  ApprovalBinding,
-  ApprovalVerification,
-  ApprovalConsumeResult,
-  GovernedApprovalHandler,
-} from '../approval.js';
 export {
   CANCEL_REASON_PRECEDENCE,
   deadlineRaceErrorCode,
@@ -313,10 +254,10 @@ export type {
 } from '../governed.js';
 export {
   ErrorHistory,
-  ErrorHistoryPerceptionMiddleware,
+  ErrorHistoryObserver,
   UsageCollector,
-  UsageMiddleware,
-  ThresholdAlertMiddleware,
+  UsageObserver,
+  ThresholdAlertObserver,
 } from '../perception/index.js';
 export type {
   ErrorHistoryEntry,

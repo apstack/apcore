@@ -15,13 +15,13 @@ import inspect
 
 import pytest
 
+from approval_provider_fixture import RequestOnlyApproval
+
 from apcore.approval import (
-    AlwaysDenyHandler,
     ApprovalHandler,
     ApprovalRequest,
     ApprovalResult,
-    AutoApproveHandler,
-    CallbackApprovalHandler,
+    InMemoryApprovalHandler,
 )
 from apcore.context import Context
 from apcore.errors import (
@@ -47,13 +47,13 @@ def _make_request(module_id: str = "test.mod", **arguments: object) -> ApprovalR
     )
 
 
-def _status_handler(status: str) -> CallbackApprovalHandler:
+def _status_handler(status: str) -> RequestOnlyApproval:
     """A handler whose request_approval resolves to the given status."""
 
     async def _cb(request: ApprovalRequest) -> ApprovalResult:
         return ApprovalResult(status=status, approval_id="tok-1" if status == "pending" else None)
 
-    return CallbackApprovalHandler(_cb)
+    return RequestOnlyApproval(_cb)
 
 
 # ---------------------------------------------------------------------------
@@ -119,7 +119,7 @@ class TestErrors:
         A handler that rejects yields a result that maps to ApprovalDeniedError
         with code APPROVAL_DENIED.
         """
-        handler = AlwaysDenyHandler()
+        handler = InMemoryApprovalHandler(default_decision="rejected")
         result = await handler.request_approval(_make_request())
         assert result.status == "rejected"
 
@@ -169,7 +169,7 @@ class TestProperties:
         request_approval is a coroutine function; awaiting it resolves to an
         ApprovalResult.
         """
-        handler = AutoApproveHandler()
+        handler = InMemoryApprovalHandler(default_decision="approved")
         assert inspect.iscoroutinefunction(handler.request_approval)
         coro = handler.request_approval(_make_request())
         assert inspect.iscoroutine(coro)
@@ -190,7 +190,7 @@ class TestProperties:
             await asyncio.sleep(0)
             return ApprovalResult(status="approved", metadata={"mod": request.module_id})
 
-        handler = CallbackApprovalHandler(_cb)
+        handler = RequestOnlyApproval(_cb)
         requests = [_make_request(module_id=f"mod.{i}", idx=i) for i in range(n)]
         results = await asyncio.gather(*(handler.request_approval(req) for req in requests))
 
@@ -213,7 +213,7 @@ class TestProperties:
         async def _cb(request: ApprovalRequest) -> ApprovalResult:
             return ApprovalResult(status=next(states))
 
-        handler = CallbackApprovalHandler(_cb)
+        handler = RequestOnlyApproval(_cb)
         request = _make_request()
         first = await handler.request_approval(request)
         second = await handler.request_approval(request)
@@ -229,16 +229,14 @@ class TestProperties:
         single request_approval call, visible via a public query on the handler.
         """
 
-        class RecordingHandler:
+        class RecordingHandler(InMemoryApprovalHandler):
             def __init__(self) -> None:
+                super().__init__(default_decision="approved")
                 self.calls: list[str] = []
 
             async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
                 self.calls.append(request.module_id)
                 return ApprovalResult(status="approved")
-
-            async def check_approval(self, approval_id: str) -> ApprovalResult:
-                return ApprovalResult(status="rejected")
 
         handler = RecordingHandler()
         assert handler.calls == []
@@ -260,9 +258,9 @@ class TestProtocolConformance:
         runtime-checkable ApprovalHandler protocol.
         """
         for handler in (
-            AlwaysDenyHandler(),
-            AutoApproveHandler(),
-            CallbackApprovalHandler(lambda r: _coro_approved()),
+            InMemoryApprovalHandler(default_decision="rejected"),
+            InMemoryApprovalHandler(default_decision="approved"),
+            RequestOnlyApproval(lambda r: _coro_approved()),
         ):
             assert isinstance(handler, ApprovalHandler)
 

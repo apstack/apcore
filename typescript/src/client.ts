@@ -2,15 +2,15 @@
  * High-level client for apcore to simplify interaction.
  */
 
-import type { GovernedApprovalHandler } from './approval.js';
-import type { AuditFailurePolicy, AuditSink } from './audit.js';
+import type { ApprovalHandler } from './approval.js';
+import { isDiscardingAuditSink, type AuditFailurePolicy, type AuditSink } from './audit.js';
 import type { Authorizer } from './authorizer.js';
 import type { Clock } from './clock.js';
 import type { CallableDefinition, CapabilityPage, CapabilitySearchOptions, CapabilitySearchProvider } from './capability-discovery.js';
 import type { TSchema } from '@sinclair/typebox';
 import type { Context } from './context.js';
 import { type FunctionModule, module as createModule } from './decorator.js';
-import { InvalidInputError } from './errors.js';
+import { ConfigError, InvalidInputError } from './errors.js';
 import { Executor } from './executor.js';
 import type { ExecutorSettings } from './executor-settings.js';
 import type { InputNormalizer } from './governed.js';
@@ -20,7 +20,6 @@ import {
   type UnregisterOptions,
 } from './lifecycle.js';
 import type { ExecutionPolicy } from './policy.js';
-import type { Middleware } from './middleware/index.js';
 import { createAnnotations, type ModuleAnnotations, type ModuleExample, type PreflightResult, type ResourceLimits } from './module.js';
 import type { StreamExecution } from './stream-completion.js';
 import { Registry } from './registry/registry.js';
@@ -38,14 +37,17 @@ export interface APCoreOptions {
   registry?: Registry;
   executor?: Executor;
   authorizer?: Authorizer | null;
-  approvalHandler?: GovernedApprovalHandler | null;
+  approvalHandler?: ApprovalHandler | null;
   auditSink?: AuditSink | null;
   auditFailurePolicy?: AuditFailurePolicy;
   policy?: ExecutionPolicy | null;
   clock?: Clock | null;
-  middlewares?: readonly Middleware[];
   normalizers?: readonly InputNormalizer[];
-  governed?: boolean;
+  admissionGuards?: readonly unknown[];
+  resourceFactories?: readonly unknown[];
+  unitOfWorkFactory?: unknown;
+  outcomeObservers?: readonly unknown[];
+  approvalAuditCoordinator?: unknown;
   settings?: Partial<ExecutorSettings>;
   maxCallDepth?: number;
   maxModuleRepeat?: number;
@@ -123,8 +125,9 @@ export class APCore {
     if ('config' in opts || 'plugins' in opts) {
       throw new InvalidInputError('Core APCore accepts only in-memory options; assemble host configuration in Kit');
     }
-    if (opts.governed === false) {
-      throw new InvalidInputError('APCore requires governed mode');
+    if (['acl', 'strategy', 'policyEvaluator', 'middlewares', 'governed'].some(key =>
+          Reflect.get(opts, key) != null && !(key === 'governed' && Reflect.get(opts, key) === true))) {
+      throw new InvalidInputError('Use Authorizer, ApprovalHandler, and typed extensions (normalizers, admissionGuards, resourceFactories, unitOfWorkFactory, outcomeObservers)');
     }
     const executor = opts.executor;
     if (executor !== undefined) {
@@ -142,8 +145,12 @@ export class APCore {
       if (opts.settings !== undefined) conflicts.push('settings');
       if (opts.maxCallDepth !== undefined) conflicts.push('maxCallDepth');
       if (opts.maxModuleRepeat !== undefined) conflicts.push('maxModuleRepeat');
-      if (opts.middlewares?.length) conflicts.push('middlewares');
       if (opts.normalizers?.length) conflicts.push('normalizers');
+      if (opts.admissionGuards?.length) conflicts.push('admissionGuards');
+      if (opts.resourceFactories?.length) conflicts.push('resourceFactories');
+      if (opts.unitOfWorkFactory != null) conflicts.push('unitOfWorkFactory');
+      if (opts.outcomeObservers?.length) conflicts.push('outcomeObservers');
+      if (opts.approvalAuditCoordinator != null) conflicts.push('approvalAuditCoordinator');
       if (opts.capabilitySearchProvider !== undefined) conflicts.push('capabilitySearchProvider');
       if (conflicts.length > 0) {
         throw new InvalidInputError(
@@ -151,23 +158,47 @@ export class APCore {
         );
       }
     }
+    if (isDiscardingAuditSink(opts.auditSink)) {
+      throw new ConfigError('Discarding audit sinks (including NoopAuditSink) are rejected');
+    }
     this.registry = executor?.registry ?? opts.registry ?? new Registry();
+    const localZeroConfig = executor === undefined && (opts.authorizer === undefined || opts.authorizer === null);
+    const auditDisabled = executor === undefined && (opts.auditSink === undefined || opts.auditSink === null);
     this.executor = executor ?? new Executor({
       registry: this.registry,
       policy: opts.policy ?? null,
       capabilitySearchProvider: opts.capabilitySearchProvider,
-      ...(opts.middlewares ? { middlewares: [...opts.middlewares] } : {}),
-      governed: true,
       authorizer: opts.authorizer ?? null,
-      governedApprovalHandler: opts.approvalHandler ?? null,
+      approvalHandler: opts.approvalHandler ?? null,
       auditSink: opts.auditSink ?? null,
       auditFailurePolicy: opts.auditFailurePolicy ?? 'fail_closed',
       clock: opts.clock ?? null,
       normalizers: opts.normalizers,
+      admissionGuards: opts.admissionGuards,
+      resourceFactories: opts.resourceFactories,
+      unitOfWorkFactory: opts.unitOfWorkFactory,
+      outcomeObservers: opts.outcomeObservers,
+      approvalAuditCoordinator: opts.approvalAuditCoordinator,
       settings: opts.settings,
       maxCallDepth: opts.maxCallDepth,
       maxModuleRepeat: opts.maxModuleRepeat,
+      localZeroConfig,
+      auditDisabled,
     });
+  }
+
+  static local(options?: APCoreOptions): APCore {
+    return new APCore(options);
+  }
+
+  async invoke<T = Record<string, unknown>>(
+    moduleId: string,
+    inputs?: Record<string, unknown> | null,
+    context?: Context | null,
+    versionHint?: string | null,
+    options?: { invocationId?: string },
+  ): Promise<import('./outcome.js').InvocationOutcome<T>> {
+    return this.executor.invoke<T>(moduleId, inputs, context, versionHint, options);
   }
 
   /** Whether this client uses in-memory governed assembly. */
@@ -228,8 +259,14 @@ export class APCore {
    * an `onLoad` rejection surfaces here instead of as an unhandled rejection.
    * Validation errors are still thrown synchronously.
    */
-  register(moduleId: string, moduleObj: unknown): Promise<void> {
-    return this.registry.register(moduleId, moduleObj);
+  register(
+    moduleIdOrDef: string | { readonly id: string; readonly module: unknown; readonly version?: string },
+    moduleObj?: unknown,
+  ): Promise<void> {
+    if (typeof moduleIdOrDef !== 'string') {
+      return this.registry.register(moduleIdOrDef.id, moduleIdOrDef.module, moduleIdOrDef.version);
+    }
+    return this.registry.register(moduleIdOrDef, moduleObj);
   }
 
   /** Register modules in input order and retain earlier successes if an entry fails. */
@@ -347,26 +384,18 @@ export class APCore {
   }
 
   /**
-   * Add class-based middleware. Returns self for chaining.
+   * Attach a read-only Step 11 OutcomeObserver. Returns self for chaining.
    */
-  use(middleware: Middleware): APCore {
-    this.executor.use(middleware);
+  addOutcomeObserver(observer: { observe(redactedOutcome: unknown): void }): APCore {
+    this.executor.addOutcomeObserver(observer);
     return this;
   }
 
   /**
-   * Add after function middleware. Returns self for chaining.
+   * Remove a Step 11 OutcomeObserver by identity.
    */
-  useAfter(callback: (moduleId: string, inputs: Record<string, unknown>, output: Record<string, unknown>, context: Context) => Record<string, unknown> | null): APCore {
-    this.executor.useAfter(callback);
-    return this;
-  }
-
-  /**
-   * Remove middleware by identity. Returns true if found and removed.
-   */
-  remove(middleware: Middleware): boolean {
-    return this.executor.remove(middleware);
+  removeOutcomeObserver(observer: unknown): boolean {
+    return this.executor.removeOutcomeObserver(observer);
   }
 
   /**

@@ -1,30 +1,22 @@
-// examples/v022-tour.ts — Tour of v0.22.0 features
-// Run: node examples/v022-tour.ts   (Node 23+, or 22.6+ with --experimental-strip-types)
-//      npx tsx examples/v022-tour.ts  (any Node)
-// The file is an ESM module using top-level await; ts-node is not a dependency
-// of this repo.
-//
-// Demonstrates four Core APIs in a single runnable script.
+// examples/v022-tour.ts — Tour of Core typed context, streaming, observers, and async registry
+// Run: node examples/v022-tour.ts
 
-import { AllowAllAuthorizer, NoopAuditSink } from 'apcore-js';
 import { Type } from '@sinclair/typebox';
 import {
+  AllowAllAuthorizer,
   APCore,
   Context,
   ContextKey,
   FunctionModule,
+  InMemoryAuditSink,
   isStreamingModule,
-  MiddlewareManager,
-  Middleware,
   Registry,
   STREAMING_MARKER,
+  type OutcomeObserver,
   type StreamingModule,
 } from 'apcore-js';
 
-// ---------------------------------------------------------------------------
-// 1. ContextKey<T> typed context state (#63)
-// ---------------------------------------------------------------------------
-console.log('\n--- 1. ContextKey<T> typed context state (#63) ---');
+console.log('\n--- 1. ContextKey<T> typed context state ---');
 const RequestIdKey = new ContextKey<string>('demo.requestId');
 const RetryCountKey = new ContextKey<number>('demo.retryCount');
 
@@ -37,10 +29,7 @@ console.log('retryCount exists:', RetryCountKey.exists(ctx1));
 const Scoped = RequestIdKey.scoped('sub');
 console.log('scoped key name:', Scoped['name']);
 
-// ---------------------------------------------------------------------------
-// 2. StreamingModule interface (#62)
-// ---------------------------------------------------------------------------
-console.log('\n--- 2. StreamingModule interface (#62) ---');
+console.log('\n--- 2. StreamingModule interface ---');
 class Counter implements StreamingModule {
   readonly moduleId = 'demo.counter';
   readonly description = 'Streams integers 0..n-1';
@@ -48,7 +37,6 @@ class Counter implements StreamingModule {
   readonly outputSchema = Type.Object({ value: Type.Number() });
   readonly [STREAMING_MARKER] = true as const;
 
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
   async execute(_inputs: Record<string, unknown>, _context: Context): Promise<Record<string, unknown>> {
     throw new Error('Use stream()');
   }
@@ -69,35 +57,15 @@ for await (const chunk of counter.stream({ n: 3 }, Context.create())) {
   console.log('  chunk:', chunk);
 }
 
-// ---------------------------------------------------------------------------
-// 3. Middleware duplicate detection (#64)
-// ---------------------------------------------------------------------------
-console.log('\n--- 3. Middleware duplicate detection (#64) ---');
-const mgr = new MiddlewareManager();
-class TimingMw extends Middleware {
-  override before(
-    _moduleId: string,
-    _inputs: Record<string, unknown>,
-    _context: Context,
-  ): null {
-    return null;
-  }
-}
-mgr.add(new TimingMw());
-// Duplicate identity (default: constructor name). Detection WARNS — it does not
-// throw — so an existing application never breaks on an accidental double
-// registration; the console.warn carries both registration sites.
-mgr.add(new TimingMw());
-console.log('Duplicate TimingMw registered — see the [apcore:middleware] warning above.');
-mgr.add(new TimingMw(), { allowDuplicate: true });
-console.log('Two TimingMw instances coexist via allowDuplicate.');
-mgr.add(new TimingMw(), { identityKey: 'metrics-timing' });
-console.log('Third TimingMw registered under custom identityKey.');
+console.log('\n--- 3. Step 11 OutcomeObserver ---');
+const timingObserver: OutcomeObserver = {
+  observe(outcome) {
+    const snap = outcome as { moduleId?: string; durationMs?: number };
+    console.log('  observed module:', snap.moduleId, 'durationMs:', snap.durationMs);
+  },
+};
 
-// ---------------------------------------------------------------------------
-// 4. Registry async deferred-publish (#65)
-// ---------------------------------------------------------------------------
-console.log('\n--- 4. Registry async deferred-publish (#65) ---');
+console.log('\n--- 4. Registry async deferred-publish ---');
 const reg = new Registry();
 class SlowLoader extends FunctionModule {
   constructor() {
@@ -109,19 +77,21 @@ class SlowLoader extends FunctionModule {
       execute: () => ({ ok: true }),
     });
   }
-  // TODO: in production, async onLoad typically warms caches, opens
-  // connection pools, or fetches remote schemas.
   async onLoad(): Promise<void> {
     await new Promise((r) => setTimeout(r, 50));
   }
 }
 const loadPromise = reg.register('demo.slow', new SlowLoader());
-console.log('Before await: has(demo.slow) =', reg.has('demo.slow')); // false — deferred
+console.log('Before await: has(demo.slow) =', reg.has('demo.slow'));
 await loadPromise;
-console.log('After  await: has(demo.slow) =', reg.has('demo.slow')); // true
+console.log('After  await: has(demo.slow) =', reg.has('demo.slow'));
 
-// Touch APCore to demonstrate end-to-end client wiring is unchanged.
-const _client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
-void _client; // suppress unused
+const client = new APCore({
+  registry: reg,
+  authorizer: new AllowAllAuthorizer(),
+  auditSink: new InMemoryAuditSink(),
+  outcomeObservers: [timingObserver],
+});
+await client.call('demo.slow', {});
 
-console.log('\nv0.22.0 tour complete.');
+console.log('\nCore tour complete.');

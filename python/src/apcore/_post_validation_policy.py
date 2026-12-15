@@ -2,39 +2,24 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import math
-import re
 import struct
-import time
-from copy import copy, deepcopy
 from datetime import datetime, timezone
 from enum import Enum
 from types import UnionType
-from typing import TYPE_CHECKING, Annotated, Any, Union, get_args, get_origin
+from typing import Annotated, Any, Union, get_args, get_origin
 from uuid import UUID, SafeUUID
 
 from pydantic import AliasPath, BaseModel, RootModel
 from pydantic.fields import FieldInfo
 from pydantic_core import TzInfo
 
-from apcore.cancel import _await_with_cancellation, _AwaitDeadlineExpired
-from apcore.context import _APPROVAL_TOKEN_KEY
-from apcore.decorator import FunctionModule
 from apcore.errors import PolicyEvaluationError
-from apcore.policy import PolicyEvaluationRequest, PolicyEvaluator, PolicyVerdict
 from apcore.utils.module_output import _validation_property_name
 
-if TYPE_CHECKING:
-    from apcore.cancel import CancelToken
-    from apcore.context import Context
-    from apcore.pipeline import PipelineContext
-
 _SAFE_INT = (1 << 53) - 1
-_RULE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
-_EVALUATOR_TIMEOUT_SECONDS = 1.0
 
 
 def _scope_text(value: Any) -> str:
@@ -140,119 +125,3 @@ def _project_function_arguments(arguments: dict[str, Any], fields: dict[str, Fie
         name: _project_function_value(value, fields[name].annotation if name in fields else Any)
         for name, value in arguments.items()
     }
-
-
-class _PolicyInvocation:
-    """Record the selected invocation before middleware or provider callbacks."""
-
-    def __init__(self, ctx: PipelineContext, version: str | None) -> None:
-        self.module_id = ctx.module_id
-        self.module = ctx.module
-        self.version = version
-        self.caller_id = ctx.context.caller_id
-        try:
-            identity = ctx.context.identity
-            self.authority_key = identity.authority_key() if identity is not None else None
-            self.identity = deepcopy(identity)
-        except Exception:
-            raise PolicyEvaluationError() from None
-        self.arguments: dict[str, Any] | None = None
-        self._native_arguments: dict[str, Any] | None = None
-        self._function_fields: dict[str, FieldInfo] | None = None
-        self.digest: str | None = None
-        self.authorized = False
-
-    def capture(self, ctx: PipelineContext) -> None:
-        arguments = ctx.validated_inputs
-        if arguments is None or _APPROVAL_TOKEN_KEY in arguments:
-            raise PolicyEvaluationError()
-        try:
-            if isinstance(self.module, FunctionModule):
-                self._function_fields = dict(getattr(self.module.input_schema, "model_fields", {}))
-                projected = _project_function_arguments(arguments, self._function_fields)
-                self.digest = _argument_digest(projected)
-                self._native_arguments = deepcopy(arguments)
-                if (
-                    _argument_digest(_project_function_arguments(self._native_arguments, self._function_fields))
-                    != self.digest
-                ):
-                    raise PolicyEvaluationError()
-                self.arguments = projected
-            else:
-                self.digest = _argument_digest(arguments)
-                self.arguments = deepcopy(arguments)
-        except Exception:
-            raise PolicyEvaluationError() from None
-
-    def _check_binding(self, ctx: PipelineContext) -> None:
-        identity = ctx.context.identity
-        if (
-            ctx.module_id != self.module_id
-            or ctx.module is not self.module
-            or ctx.context.caller_id != self.caller_id
-            or identity != self.identity
-            or (self.authority_key is not None and (identity is None or identity.authority_key() != self.authority_key))
-        ):
-            raise PolicyEvaluationError()
-
-    def checked_arguments(self, ctx: PipelineContext, *, dispatch: bool = False) -> dict[str, Any]:
-        self._check_binding(ctx)
-        capture = deepcopy(self.arguments)
-        current = ctx.validated_inputs
-        if self._function_fields is not None:
-            try:
-                if current is None or current != self._native_arguments:
-                    raise PolicyEvaluationError()
-                current = _project_function_arguments(current, self._function_fields)
-            except Exception:
-                raise PolicyEvaluationError() from None
-        if (
-            current is None
-            or capture is None
-            or self.digest is None
-            or _argument_digest(current) != self.digest
-            or _argument_digest(capture) != self.digest
-        ):
-            raise PolicyEvaluationError()
-        if dispatch and self._native_arguments is not None:
-            return self._native_arguments
-        return capture
-
-    def preflight_snapshot(self, ctx: PipelineContext) -> tuple[dict[str, Any], Context[Any]]:
-        self._check_binding(ctx)
-        if self.arguments is None or self.digest is None or _argument_digest(self.arguments) != self.digest:
-            raise PolicyEvaluationError()
-        context = copy(ctx.context)
-        context.identity = deepcopy(self.identity)
-        context.call_chain = list(ctx.context.call_chain)
-        return self.arguments, context
-
-
-async def _evaluate_policy(
-    evaluator: PolicyEvaluator,
-    request: PolicyEvaluationRequest,
-    token: CancelToken | None,
-    deadline: float | None,
-) -> PolicyVerdict:
-    """Bound a trusted provider independently of its cancellation cooperation."""
-    remaining = _EVALUATOR_TIMEOUT_SECONDS
-    if deadline is not None:
-        remaining = min(remaining, deadline - time.time())
-    try:
-        return await _await_with_cancellation(lambda: _read_verdict(evaluator, request), token, remaining)
-    except _AwaitDeadlineExpired:
-        raise PolicyEvaluationError() from None
-
-
-async def _read_verdict(evaluator: PolicyEvaluator, request: PolicyEvaluationRequest) -> PolicyVerdict:
-    try:
-        verdict = await evaluator.evaluate(request)
-        if isinstance(verdict, PolicyVerdict) and verdict.decision in ("allow", "deny", "require_approval"):
-            return verdict
-    except (Exception, asyncio.CancelledError):
-        pass
-    raise PolicyEvaluationError()
-
-
-def _safe_rule_id(rule_id: str | None) -> str | None:
-    return rule_id if isinstance(rule_id, str) and _RULE_ID.fullmatch(rule_id) else None
