@@ -15,6 +15,10 @@ on:
     paths: *package-paths
   workflow_call:
     inputs:
+      core_only:
+        description: Build and verify reusable Core candidate artifacts without pairing Kit
+        type: boolean
+        default: false
       release_commit:
         type: string
         default: ''
@@ -162,15 +166,18 @@ jobs:
           (cd invocation-budget && node ../compiled/invocation-budget/example.js)
           printf 'consumer=%s\n' "$temporary" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: inputs.core_only != true || inputs.release_commit != ''
         with:
           node-version: '22'
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        if: inputs.core_only != true || inputs.release_commit != ''
         with:
           repository: apstack/apcore-kit
           ref: ${{ vars.APCORE_KIT_CONFORMANCE_REF || 'main' }}
           path: apcore-kit-source
           persist-credentials: false
       - name: Build Kit against the candidate Core tarball
+        if: inputs.core_only != true || inputs.release_commit != ''
         shell: bash
         run: |
           archive=( "$GITHUB_WORKSPACE"/dist-archives/*.tgz )
@@ -184,9 +191,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/kit-npm"
           pnpm pack --pack-destination "$RUNNER_TEMP/kit-npm"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: inputs.core_only != true || inputs.release_commit != ''
         with:
           node-version: '20.10.0'
       - name: Run paired checks on the Kit Node floor
+        if: inputs.core_only != true || inputs.release_commit != ''
         shell: bash
         env:
           CORE_CONSUMER: ${{ steps.core_floor.outputs.consumer }}

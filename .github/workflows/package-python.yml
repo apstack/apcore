@@ -15,6 +15,10 @@ on:
     paths: *package-paths
   workflow_call:
     inputs:
+      core_only:
+        description: Build and verify reusable Core candidate artifacts without pairing Kit
+        type: boolean
+        default: false
       release_commit:
         type: string
         default: ''
@@ -93,12 +97,14 @@ jobs:
           (cd invocation-budget && "$temporary/venv/bin/python" -I example.py)
           printf 'consumer=%s\n' "$temporary" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        if: inputs.core_only != true || inputs.release_commit != ''
         with:
           repository: apstack/apcore-kit
           ref: ${{ vars.APCORE_KIT_CONFORMANCE_REF || 'main' }}
           path: apcore-kit-source
           persist-credentials: false
       - name: Verify governed streaming with Kit
+        if: inputs.core_only != true || inputs.release_commit != ''
         shell: bash
         env:
           CORE_CONSUMER: ${{ steps.core_consumer.outputs.consumer }}
