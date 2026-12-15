@@ -21,7 +21,7 @@ The Cancellation System provides cooperative cancellation for module executions.
 - Modules **MUST** be able to check the token at any point during execution via `check()` (alias `raise_if_cancelled()`), which raises `ExecutionCancelledError` if the token has been cancelled.
 - The token **MUST** be attachable to a `Context` object and propagated to child contexts for nested calls.
 - The pipeline **MUST** check the token at Step 2 (call-chain guard) and again at Step 8 (immediately before invoking the module) (D-21).
-- `ExecutionCancelledError` **MUST** bypass the `on_error` middleware chain (D-20).
+- `ExecutionCancelledError` terminates the invocation and proceeds through governed outcome finalization.
 - The token **MUST** support `reset()` for reuse in testing scenarios.
 
 ## Technical Design
@@ -196,7 +196,8 @@ Modules performing long-running work **SHOULD** check the cancel token between u
     ```python
     import asyncio
 
-    from apcore import Context, module
+    from apcore import Context
+    from apcore.decorator import module
 
 
     async def process_item(item: str) -> str:
