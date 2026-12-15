@@ -27,8 +27,8 @@ from typing import Any
 
 import pytest
 
+from apcore import AllowAllAuthorizer, NoopAuditSink
 from apcore.cancel import CancelToken
-from apcore.config import Config
 from apcore.context import Context, Identity
 from apcore.errors import (
     CallDepthExceededError,
@@ -37,7 +37,7 @@ from apcore.errors import (
     InvalidInputError,
     ModuleNotFoundError,
 )
-from apcore.executor import Executor
+from apcore.executor import Executor, ExecutorSettings
 from apcore.pipeline import (
     BaseStep,
     ExecutionStrategy,
@@ -46,7 +46,6 @@ from apcore.pipeline import (
     StepResult,
 )
 from apcore.registry import Registry
-
 
 # ---------------------------------------------------------------------------
 # Minimal module + registry/executor helpers
@@ -71,8 +70,8 @@ def _make_registry(module_id: str = "test.echo") -> Registry:
     return reg
 
 
-def _make_executor(module_id: str = "test.echo", config: Config | None = None) -> Executor:
-    return Executor(registry=_make_registry(module_id), config=config)
+def _make_executor(module_id: str = "test.echo", settings: ExecutorSettings | None = None) -> Executor:
+    return Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=_make_registry(module_id), settings=settings)
 
 
 # ---------------------------------------------------------------------------
@@ -179,8 +178,8 @@ class TestExecutorCallContract:
         State machine / Edge Cases: when call_chain length reaches
         max_call_depth the executor raises CALL_DEPTH_EXCEEDED.
         """
-        config = Config(data={"executor": {"max_call_depth": 2}})
-        ex = _make_executor(config=config)
+        config = ExecutorSettings(max_call_depth=2)
+        ex = _make_executor(settings=config)
         ctx = Context.create()
         ctx.call_chain = ["a", "b", "c"]
         with pytest.raises(CallDepthExceededError) as exc_info:
@@ -401,7 +400,7 @@ class TestExecutorBindingContract:
         passed to another Executor.
         """
         ex_a = _make_executor()
-        ex_b = Executor(registry=_make_registry())
+        ex_b = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=_make_registry())
         ctx = Context.create()
         ex_a.call("test.echo", {"name": "x"}, context=ctx)
         assert ctx.executor is ex_a

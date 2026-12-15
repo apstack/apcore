@@ -55,9 +55,7 @@ pub trait Middleware: Send + Sync + std::fmt::Debug {
     fn name(&self) -> &str;
 
     /// Optional downcast hook. Returns `Some(self as &dyn Any)` for middleware
-    /// that need to be located and reconfigured in the chain (e.g.
-    /// `TracingMiddleware`, whose exporter is set by span_exporter extensions —
-    /// sync finding A-D-18). Defaults to `None`; most middleware never need it.
+    /// that need to be located and reconfigured in the chain.
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         None
     }

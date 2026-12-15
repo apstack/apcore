@@ -1,3 +1,4 @@
+import { testAccessProvider } from './access-provider.js';
 /**
  * PROTOCOL_SPEC 5.16.1 "Governance gates cannot be weakened by `configure`"
  * (D-130).
@@ -9,7 +10,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { ACL } from '../src/acl.js';
+
 import {
   BuiltinACLCheck,
   BuiltinApprovalGate,
@@ -17,16 +18,16 @@ import {
   buildStandardStrategy,
 } from '../src/builtin-steps.js';
 import { MiddlewareManager } from '../src/middleware/manager.js';
-import { ConfigurationError, buildStrategyFromConfig } from '../src/pipeline-config.js';
+import { ConfigurationError } from '../src/pipeline.js';
 import { ExecutionStrategy } from '../src/pipeline.js';
 import type { Step } from '../src/pipeline.js';
 import { Registry } from '../src/registry/registry.js';
 
 function deps(): Parameters<typeof buildStandardStrategy>[0] {
   return {
-    config: null,
+    settings: null,
     registry: new Registry(),
-    acl: new ACL([], 'deny'),
+    acl: testAccessProvider('deny'),
     approvalHandler: null,
     middlewareManager: new MiddlewareManager(),
   };
@@ -41,14 +42,7 @@ function thrown(fn: () => unknown): unknown {
   return null;
 }
 
-async function thrownAsync(fn: () => Promise<unknown>): Promise<unknown> {
-  try {
-    await fn();
-  } catch (err) {
-    return err;
-  }
-  return null;
-}
+
 
 function expectGateRejection(error: unknown, step: string, keys: readonly string[]): void {
   expect(error).toBeInstanceOf(ConfigurationError);
@@ -58,7 +52,7 @@ function expectGateRejection(error: unknown, step: string, keys: readonly string
 }
 
 const weakenedAcl = (): Step =>
-  Object.assign(new BuiltinACLCheck(new ACL([], 'deny')), { ignoreErrors: true });
+  Object.assign(new BuiltinACLCheck(testAccessProvider('deny')), { ignoreErrors: true });
 
 describe('D-130: programmatic step configuration cannot weaken a governance gate', () => {
   it('rejects a weakened gate passed to configureStep', () => {
@@ -114,49 +108,5 @@ describe('D-130: programmatic step configuration cannot weaken a governance gate
     });
     const strategy = buildStandardStrategy(deps());
     expect(() => strategy.configureStep('input_validation', lenient)).not.toThrow();
-  });
-});
-
-describe('D-130: pipeline.configure on a gate', () => {
-  it('names every offending key, in both spellings', async () => {
-    const error = await thrownAsync(() =>
-      buildStrategyFromConfig(
-        { configure: { approval_gate: { ignoreErrors: true, match_modules: ['x.*'], pure: true } } },
-        deps(),
-      ),
-    );
-    expectGateRejection(error, 'approval_gate', ['match_modules', 'ignore_errors', 'pure']);
-  });
-
-  it('rejects an empty match_modules list on either gate', async () => {
-    for (const gate of ['acl_check', 'approval_gate']) {
-      const error = await thrownAsync(() =>
-        buildStrategyFromConfig({ configure: { [gate]: { match_modules: [] } } }, deps()),
-      );
-      expectGateRejection(error, gate, ['match_modules']);
-    }
-  });
-
-  it('accepts pure: false on acl_check', async () => {
-    const strategy = await buildStrategyFromConfig(
-      { configure: { acl_check: { pure: false } } },
-      deps(),
-    );
-    expect(strategy.steps.find((s) => s.name === 'acl_check')?.pure).toBe(false);
-  });
-
-  it('accepts the default values and timeout_ms', async () => {
-    const strategy = await buildStrategyFromConfig(
-      {
-        configure: {
-          // `pure: true` is acl_check's own value — validate() must run it.
-          acl_check: { pure: true, ignore_errors: false, match_modules: null, timeout_ms: 250 },
-          approval_gate: { pure: false, timeoutMs: 1000 },
-        } as never,
-      },
-      deps(),
-    );
-    expect(strategy.steps.find((s) => s.name === 'acl_check')?.timeoutMs).toBe(250);
-    expect(strategy.steps.find((s) => s.name === 'approval_gate')?.timeoutMs).toBe(1000);
   });
 });

@@ -24,7 +24,10 @@ use apcore::context::{Context, Identity};
 use apcore::errors::{ErrorCode, ModuleError};
 use apcore::module::{Module, ModuleAnnotations};
 use apcore::registry::registry::{ModuleDescriptor, Registry};
-use apcore::{ExecutionCancelledError, Executor, Middleware, OnErrorOutcome};
+use apcore::{
+    AllowAllAuthorizer, ExecutionCancelledError, Executor, GovernedConfig, Middleware,
+    NoopAuditSink, OnErrorOutcome,
+};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
@@ -173,7 +176,10 @@ fn build_executor(on_error_invoked: Arc<AtomicBool>) -> Executor {
             cancelling_descriptor(),
         )
         .unwrap();
-    let executor = Executor::new(registry, Arc::new(apcore::Config::from_defaults()));
+    let mut config = GovernedConfig::default();
+    config.authorizer = Some(Arc::new(AllowAllAuthorizer));
+    config.audit_sink = Some(Arc::new(NoopAuditSink));
+    let executor = Executor::in_memory_governed(registry, config);
     executor
         .use_middleware(Box::new(RecordingRecoveryMiddleware { on_error_invoked }))
         .unwrap();

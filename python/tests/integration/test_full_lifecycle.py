@@ -1,22 +1,26 @@
 """Full lifecycle integration tests for the execution pipeline.
 
-Tests verify the COMPLETE pipeline with ACL + Approval + Middleware + Schema
-validation all enabled simultaneously. These are NOT isolated unit tests --
-they exercise register -> validate -> execute -> result flows.
+Tests exercise authorization, approval, audit, input validation, and
+outcome observers through real module invocations.
 """
 
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import BaseModel
 
-from apcore.acl import ACL, ACLRule
-from apcore.approval import (
-    ApprovalRequest,
-    ApprovalResult,
-    CallbackApprovalHandler,
+from apcore.approval import InMemoryGovernedApprovalHandler
+from apcore.audit import InMemoryAuditSink
+from apcore.authorizer import (
+    AccessDecision,
+    AllowAllAuthorizer,
+    AuthorizationRequest,
+    Authorizer,
+    CallbackAuthorizer,
+    DenyAllAuthorizer,
 )
 from apcore.context import Context, Identity
 from apcore.errors import (
@@ -72,6 +76,7 @@ class TrackingMiddleware(Middleware):
     def __init__(self) -> None:
         self.before_calls: list[str] = []
         self.after_calls: list[str] = []
+        self.after_trace_ids: list[str] = []
         self.error_calls: list[tuple[str, Exception]] = []
 
     def before(
@@ -91,8 +96,9 @@ class TrackingMiddleware(Middleware):
         output: dict[str, Any],
         context: Any,
     ) -> dict[str, Any] | None:
-        del inputs, output, context  # unused
+        del inputs, output
         self.after_calls.append(module_id)
+        self.after_trace_ids.append(context.trace_id)
         return None
 
     def on_error(
@@ -217,38 +223,22 @@ class StrictModule:
 # ---------------------------------------------------------------------------
 
 
-def _make_acl_allow(target: str) -> ACL:
-    """Create an ACL that allows all callers to reach target pattern."""
-    return ACL(
-        rules=[ACLRule(callers=["*"], targets=[target], effect="allow")],
-        default_effect="deny",
+def _governed_executor(
+    registry: Registry,
+    *,
+    middleware: TrackingMiddleware | None = None,
+    authorizer: Authorizer | None = None,
+    approval_handler: InMemoryGovernedApprovalHandler | None = None,
+    audit_sink: InMemoryAuditSink | None = None,
+) -> Executor:
+    return Executor(
+        registry=registry,
+        governed=True,
+        middlewares=[middleware] if middleware is not None else [],
+        authorizer=authorizer if authorizer is not None else AllowAllAuthorizer(),
+        audit_sink=audit_sink if audit_sink is not None else InMemoryAuditSink(),
+        governed_approval_handler=approval_handler,
     )
-
-
-def _make_acl_deny(target: str) -> ACL:
-    """Create an ACL that denies all callers for target pattern."""
-    return ACL(
-        rules=[ACLRule(callers=["*"], targets=[target], effect="deny")],
-        default_effect="deny",
-    )
-
-
-def _make_approving_handler() -> CallbackApprovalHandler:
-    """Create a CallbackApprovalHandler that always approves."""
-
-    async def _approve(request: ApprovalRequest) -> ApprovalResult:
-        return ApprovalResult(status="approved", approved_by="test")
-
-    return CallbackApprovalHandler(_approve)
-
-
-def _make_denying_handler() -> CallbackApprovalHandler:
-    """Create a CallbackApprovalHandler that always denies."""
-
-    async def _deny(request: ApprovalRequest) -> ApprovalResult:
-        return ApprovalResult(status="rejected", reason="denied by test")
-
-    return CallbackApprovalHandler(_deny)
 
 
 # ---------------------------------------------------------------------------
@@ -260,49 +250,52 @@ class TestFullLifecycle:
     """Integration tests for the complete execution pipeline."""
 
     def test_full_pipeline_all_gates_enabled(self) -> None:
-        """All gates pass: ACL allows, approval approves, middleware runs."""
+        """An approved call records its intent and outcome and returns its result."""
         registry = Registry()
         registry.register("mod.greet", ApprovalGreetModule())
 
         middleware = TrackingMiddleware()
-        acl = _make_acl_allow("mod.*")
-        handler = _make_approving_handler()
-
-        executor = Executor(
-            registry=registry,
-            middlewares=[middleware],
-            acl=acl,
-            approval_handler=handler,
+        audit_sink = InMemoryAuditSink()
+        executor = _governed_executor(
+            registry,
+            middleware=middleware,
+            approval_handler=InMemoryGovernedApprovalHandler(default_decision="approved"),
+            audit_sink=audit_sink,
         )
 
         result = executor.call("mod.greet", {"name": "Alice"})
 
         assert result == {"message": "Hello, Alice!"}
-        assert "mod.greet" in middleware.before_calls
-        assert "mod.greet" in middleware.after_calls
-        assert len(middleware.error_calls) == 0
+        assert middleware.before_calls == []
+        assert middleware.after_calls == ["mod.greet"]
+        assert middleware.error_calls == []
+        assert [(record.phase, record.approval_status) for record in audit_sink.records] == [
+            ("intent", "approved"),
+            ("outcome", "approved"),
+        ]
 
-    def test_full_pipeline_acl_denies_before_approval(self) -> None:
-        """ACL denies: approval handler and middleware must NOT be called."""
+    def test_full_pipeline_authorization_denies_before_approval(self, monkeypatch: pytest.MonkeyPatch) -> None:
         registry = Registry()
         registry.register("mod.greet", ApprovalGreetModule())
 
         middleware = TrackingMiddleware()
-        acl = _make_acl_deny("mod.*")
-        handler = _make_approving_handler()
-
-        executor = Executor(
-            registry=registry,
-            middlewares=[middleware],
-            acl=acl,
+        handler = InMemoryGovernedApprovalHandler(default_decision="approved")
+        request_approval = AsyncMock(wraps=handler.request_approval)
+        monkeypatch.setattr(handler, "request_approval", request_approval)
+        executor = _governed_executor(
+            registry,
+            middleware=middleware,
+            authorizer=DenyAllAuthorizer(),
             approval_handler=handler,
         )
 
         with pytest.raises(ACLDeniedError):
             executor.call("mod.greet", {"name": "Alice"})
 
-        assert len(middleware.before_calls) == 0
-        assert len(middleware.after_calls) == 0
+        request_approval.assert_not_called()
+        assert middleware.before_calls == []
+        assert middleware.after_calls == []
+        assert middleware.error_calls == []
 
     def test_full_pipeline_approval_denied_before_middleware(self) -> None:
         """Approval denies: middleware must NOT be called, module NOT executed."""
@@ -310,21 +303,18 @@ class TestFullLifecycle:
         registry.register("mod.greet", ApprovalGreetModule())
 
         middleware = TrackingMiddleware()
-        acl = _make_acl_allow("mod.*")
-        handler = _make_denying_handler()
-
-        executor = Executor(
-            registry=registry,
-            middlewares=[middleware],
-            acl=acl,
-            approval_handler=handler,
+        executor = _governed_executor(
+            registry,
+            middleware=middleware,
+            approval_handler=InMemoryGovernedApprovalHandler(default_decision="rejected"),
         )
 
         with pytest.raises(ApprovalDeniedError):
             executor.call("mod.greet", {"name": "Alice"})
 
-        assert len(middleware.before_calls) == 0
-        assert len(middleware.after_calls) == 0
+        assert middleware.before_calls == []
+        assert middleware.after_calls == []
+        assert middleware.error_calls == []
 
     def test_nested_module_call_full_lifecycle(self) -> None:
         """Module A calls Module B; trace_id shared, middleware runs for both."""
@@ -333,21 +323,15 @@ class TestFullLifecycle:
         registry.register("mod.b", SimpleGreetModule())
 
         middleware = TrackingMiddleware()
-        acl = _make_acl_allow("mod.*")
+        executor = _governed_executor(registry, middleware=middleware)
+        context = Context.create()
 
-        executor = Executor(
-            registry=registry,
-            middlewares=[middleware],
-            acl=acl,
-        )
-
-        result = executor.call("mod.a", {"name": "Bob"})
+        result = executor.call("mod.a", {"name": "Bob"}, context=context)
 
         assert result == {"message": "Hi, Bob!"}
-        assert "mod.a" in middleware.before_calls
-        assert "mod.b" in middleware.before_calls
-        assert "mod.a" in middleware.after_calls
-        assert "mod.b" in middleware.after_calls
+        assert middleware.before_calls == []
+        assert middleware.after_calls == ["mod.b", "mod.a"]
+        assert middleware.after_trace_ids == [context.trace_id, context.trace_id]
 
     def test_context_data_shared_between_nested_calls(self) -> None:
         """Module A sets context.data; Module B reads the same data (reference semantics)."""
@@ -355,8 +339,7 @@ class TestFullLifecycle:
         registry.register("mod.a.writer", DataSharingCallerModule())
         registry.register("mod.b.reader", DataReaderModule())
 
-        acl = _make_acl_allow("mod.*")
-        executor = Executor(registry=registry, acl=acl)
+        executor = _governed_executor(registry)
 
         result = executor.call("mod.a.writer", {"name": "X"})
 
@@ -369,66 +352,40 @@ class TestFullLifecycle:
         registry.register("mod.b.error", ErrorModule())
 
         middleware = TrackingMiddleware()
-        acl = _make_acl_allow("mod.*")
-
-        executor = Executor(
-            registry=registry,
-            middlewares=[middleware],
-            acl=acl,
-        )
+        executor = _governed_executor(registry, middleware=middleware)
 
         with pytest.raises(ModuleError) as exc_info:
             executor.call("mod.a.caller", {"name": "Z"})
 
         error = exc_info.value
         assert error.trace_id is not None
-        # Middleware on_error should fire for the outer module
-        assert len(middleware.error_calls) >= 1
+        assert [module_id for module_id, _ in middleware.error_calls] == ["mod.b.error", "mod.a.caller"]
+        assert middleware.after_calls == []
 
     def test_schema_validation_in_full_pipeline(self) -> None:
-        """Invalid inputs must raise SchemaValidationError.
-
-        v0.17: middleware_before runs BEFORE input_validation (swap).
-        So middleware IS called even when validation later fails.
-        """
+        """Input validation rejects malformed calls before outcome observers."""
         registry = Registry()
         registry.register("mod.strict", StrictModule())
 
         middleware = TrackingMiddleware()
-        acl = _make_acl_allow("mod.*")
-
-        executor = Executor(
-            registry=registry,
-            middlewares=[middleware],
-            acl=acl,
-        )
+        executor = _governed_executor(registry, middleware=middleware)
 
         with pytest.raises(SchemaValidationError):
             executor.call("mod.strict", {"name": "Alice"})
 
-        # v0.17: middleware_before runs before validation, so before IS called
-        assert len(middleware.before_calls) == 1
-        # after is NOT called because pipeline aborts at validation
-        assert len(middleware.after_calls) == 0
+        assert middleware.before_calls == []
+        assert middleware.after_calls == []
+        assert middleware.error_calls == []
 
-    def test_full_pipeline_with_acl_conditions(self) -> None:
-        """ACL rule with identity_types condition: allow/deny based on identity."""
+    def test_full_pipeline_with_identity_based_authorization(self) -> None:
         registry = Registry()
         registry.register("mod.cond", SimpleGreetModule())
 
-        acl = ACL(
-            rules=[
-                ACLRule(
-                    callers=["*"],
-                    targets=["mod.cond"],
-                    effect="allow",
-                    conditions={"identity_types": ["service"]},
-                ),
-            ],
-            default_effect="deny",
-        )
+        def authorize(request: AuthorizationRequest) -> AccessDecision:
+            identity = request.context.identity
+            return AccessDecision(verdict="allow" if identity is not None and identity.type == "service" else "deny")
 
-        executor = Executor(registry=registry, acl=acl)
+        executor = _governed_executor(registry, authorizer=CallbackAuthorizer(authorize))
 
         # Call with matching identity type: should succeed
         service_ctx = Context.create(

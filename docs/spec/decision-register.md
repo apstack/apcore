@@ -94,7 +94,7 @@ them.
 | D-60 | ACL rules: insertion order, first match wins (no priority field) | In force | — | [2026-05 log](./2026-05-decision-log.md#d-60-acl-priority-field-implement-deny-wins-at-equal-priority) |
 | D-61 | Rust `compute_delay_ms` truncates to whole milliseconds | In force | — | [2026-05 log](./2026-05-decision-log.md#d-61-compute_delay-rounding-for-fractional-values) |
 | D-62 | `ExtensionManager.apply()` idempotency | Superseded by D-78 | — | [2026-05 log](./2026-05-decision-log.md#d-62-apply-idempotency-for-extensionmanager) |
-| D-63 | `ExtensionManager` `get` / `get_all` / `unregister` in every SDK | In force; refined by D-91, D-108, D-128 | — | [2026-05 log](./2026-05-decision-log.md#d-63-extensionmanagergetget_allunregister-api) |
+| D-63 | `ExtensionManager` `get` / `get_all` / `unregister` in every SDK | Retired in 0.35.0 with `ExtensionManager` | — | [2026-05 log](./2026-05-decision-log.md#d-63-extensionmanagergetget_allunregister-api) |
 | D-64 | `acl.root` drives ACL discovery; default `./acl` | In force | 0.25.0 | [2026-05 log](./2026-05-decision-log.md#d-64-aclroot-dead-key-activate-config-driven-acl-discovery-unify-default) |
 | D-65 | `include:` cross-file configuration composition | Proposed — RFC not adopted | — | [2026-05 log](./2026-05-decision-log.md#d-65-include-cross-file-configuration-composition) |
 | D-66 | ACL audit: the ACL file's `audit:` block is the home | In force | v1.45.0 | [config-surface log](./2026-09-config-surface-decisions.md#d-66-aclaudit-two-declared-homes-one-has-to-go) |
@@ -109,7 +109,7 @@ them.
 | D-75 | `Executor.call` must enforce the module-ID length bound at entry | In force | v1.49.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-75-executorcall-must-enforce-the-module-id-length-bound-at-entry) |
 | D-76 | `ContextFactory.create_context(request)` | In force | v1.49.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-76-contextfactorycreate_contextrequest) |
 | D-77 | `Registry.describe` returns a string; a structured override falls through | In force | v1.49.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-77-registrydescribe-returns-a-string-a-structured-override-falls-through) |
-| D-78 | `ExtensionManager.apply` must not drain the store | In force | v1.49.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-78-extensionmanagerapply-must-not-drain-the-store) |
+| D-78 | `ExtensionManager.apply` must not drain the store | Retired in 0.35.0 with `ExtensionManager` | v1.49.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-78-extensionmanagerapply-must-not-drain-the-store) |
 | D-79 | A stalled topological sort is not a cycle | In force | v1.49.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-79-a-stalled-topological-sort-is-not-a-cycle) |
 | D-80 | The registry event set is closed, and `file_changed` is in it | In force | v1.49.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-80-the-registry-event-set-is-closed-and-file_changed-is-in-it) |
 | D-81 | `TaskStoreError` must reach the caller | In force | v1.49.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-81-taskstoreerror-must-reach-the-caller) |
@@ -122,7 +122,7 @@ them.
 | D-88 | Index-keyed warning dedupe must be cleared on index shift | In force | v1.49.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-88-index-keyed-warning-dedupe-must-be-cleared-on-index-shift) |
 | D-89 | Deprecation warning cadence | Amended in v1.59.0 | v1.49.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-89-deprecation-warning-cadence) |
 | D-90 | `reset()` must not substitute the cancellation handle | In force | v1.49.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-90-reset-must-not-substitute-the-cancellation-handle) |
-| D-91 | A removal method a host cannot call does not satisfy the contract | In force | v1.49.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-91-a-removal-method-a-host-cannot-call-does-not-satisfy-the-contract) |
+| D-91 | A removal method a host cannot call does not satisfy the contract | Retired in 0.35.0 with `ExtensionManager` | v1.49.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-91-a-removal-method-a-host-cannot-call-does-not-satisfy-the-contract) |
 | D-92 | `TaskStoreError` must exist before it can be raised | In force | v1.50.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#the-remaining-adjudications) |
 | D-93 | The contextual-audit redaction list is a superset with bare substrings | In force | v1.50.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#security-defects) |
 | D-94 | Symlink confinement runs before the dir/file split | In force; extended by D-127 | v1.50.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#security-defects) |
@@ -139,7 +139,7 @@ them.
 | D-105 | The executor's ACL step takes the async path | In force | v1.50.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#the-remaining-adjudications) |
 | D-106 | A p99 beyond the largest bucket is that bucket, not zero | In force | v1.50.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#the-remaining-adjudications) |
 | D-107 | Per-class markers are the only multi-class opt-in | In force | v1.50.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#the-remaining-adjudications) |
-| D-108 | An unknown extension point is an error; an empty one is not | In force | v1.51.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-108-an-unknown-extension-point-is-an-error-an-empty-one-is-not) |
+| D-108 | An unknown extension point is an error; an empty one is not | Retired in 0.35.0 with `ExtensionManager` | v1.51.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-108-an-unknown-extension-point-is-an-error-an-empty-one-is-not) |
 | D-109 | Only the healthy/degraded boundary is configurable | In force | v1.51.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-109-only-the-healthydegraded-boundary-is-configurable) |
 | D-110 | `project_name` defaults to `"apcore"` | In force | v1.51.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-110-project_name-defaults-to-apcore) |
 | D-111 | A bulk reload audits per module, with a correlation id | In force (audit schema corrected in v1.58.0) | v1.51.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-111-a-bulk-reload-audits-per-module-with-a-correlation-id) |
@@ -159,7 +159,7 @@ them.
 | D-125 | D-96 binds every SDK and every governance reader | In force | v1.54.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-125-d-96-binds-every-sdk-and-every-governance-reader) |
 | D-126 | A `version_hint` an implementation does not resolve by MUST NOT be silent | In force | v1.55.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-126-a-version_hint-an-implementation-does-not-resolve-by-must-not-be-silent) |
 | D-127 | A symlink is recorded once, under its canonical real path | In force | v1.56.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#o-1-resolved-as-d-127-spec-v1560) |
-| D-128 | `unregister` removes by identity, not equality | In force | v1.57.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-128-unregister-removes-by-identity-not-equality) |
+| D-128 | `unregister` removes by identity, not equality | Retired in 0.35.0 with `ExtensionManager` | v1.57.0 | [deep-chain log](./2026-09-deep-chain-decisions.md#d-128-unregister-removes-by-identity-not-equality) |
 | D-129 | Providers reach the gate they configure | In force | v1.61.0 | [divergence log](./2026-09-divergence-decisions.md#d-129-providers-reach-the-gate-they-configure) |
 | D-130 | `configure` cannot weaken a governance gate | In force | v1.61.0 | [divergence log](./2026-09-divergence-decisions.md#d-130-configure-cannot-weaken-a-governance-gate) |
 | D-131 | Built-in logging middleware logs the captured values | In force | v1.61.0 | [divergence log](./2026-09-divergence-decisions.md#d-131-built-in-logging-middleware-logs-the-captured-values) |

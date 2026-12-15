@@ -2,6 +2,8 @@
 
 Runnable demos for the Python SDK. Each top-level file is a standalone script — no setup beyond `pip install -e .` (or `pip install apcore`) at the repo root.
 
+[Kit App ACL examples](https://github.com/apstack/apcore-kit/tree/main/python/examples/app) cover code-driven policies and `acl.root` discovery. The [Kit binding example](https://github.com/apstack/apcore-kit/tree/main/python/examples/bindings/format_date) loads a YAML binding and calls it through the Core Executor.
+
 ## Quick start
 
 ```bash
@@ -17,14 +19,11 @@ python examples/simple_client.py
 | [`global_client.py`](global_client.py) | Module-level `apcore.module` / `apcore.call` — no explicit client. | `python examples/global_client.py` |
 | [`cancel_token.py`](cancel_token.py) | Cooperative cancellation: cancel a long-running module via `CancelToken` mid-flight. | `python examples/cancel_token.py` |
 | [`pipeline_demo.py`](pipeline_demo.py) | The 11-step `ExecutionStrategy` pipeline — introspection, step-middleware tracing, and orchestration via `insert_after` / `replace`. See note below. | `python examples/pipeline_demo.py` |
-| [`acl_agent_governance.py`](acl_agent_governance.py) | End-to-end AI-agent tool governance (issue #72): registers real tools, wires a default-deny ACL into `APCore`, has agents of different roles actually call the tools (allowed → real result, denied → `ACLDeniedError`), and prints the audit trail. Self-checks every decision against the cross-language contract. | `python examples/acl_agent_governance.py` |
-| [`acl_config_driven.py`](acl_config_driven.py) | Config-driven ACL discovery (D-64, issue #74): declares `acl.root` in `apcore.yaml` + a default-deny `acl/global_acl.yaml`, and `APCore(config=...)` auto-wires enforcement via `ACL.discover` — no manual `set_acl`. Allowed call returns a result; denied call raises `ACLDeniedError`. Contrast with the manual path in `acl_agent_governance.py`. | `python examples/acl_config_driven.py` |
 | [`approval.py`](approval.py) | Human-in-the-loop approval gate: a `requires_approval` tool, an `ApprovalHandler` that approves/rejects per request, calls that execute or raise `ApprovalDeniedError`. Companion to the ACL demo (ACL = who may call; approval = sensitive-op gate). | `python examples/approval.py` |
 | [`execution_policy.py`](execution_policy.py) | Execution-time governance policy (issue #76): an external `ExecutionPolicy` forces approval on naive, already-registered modules, makes `destructive` imply approval via `gate_destructive`, and fails **closed** with `strict=True` when a gated module has no handler. Companion to `approval.py` (declared gate) — this governs modules from the outside. | `python examples/execution_policy.py` |
-| [`feature_toggle.py`](feature_toggle.py) | Runtime feature toggle: `disable()` / `enable()` a tool (blocked calls raise `ModuleDisabledError`), plus per-instance `ToggleState` isolation across two `APCore` instances (issue #71). | `python examples/feature_toggle.py` |
+| [`feature_toggle.py`](feature_toggle.py) | Enable and disable a tool through its Registry, and verify isolation between two clients. | `python examples/feature_toggle.py` |
 | [`middleware.py`](middleware.py) | User-facing `use_before` / `use_after` middleware: a before hook augments inputs, an after hook transforms output, with an ordered trace proving hook order. | `python examples/middleware.py` |
-| [`events.py`](events.py) | Lifecycle event bus: enable `sys_modules.events`, subscribe via `on(...)`, and observe `apcore.registry.module_registered` / `apcore.module.toggled` events as the tool is registered, called, and toggled. | `python examples/events.py` |
-| [`bindings/format_date/run.py`](bindings/format_date/run.py) | Loading a YAML binding (`format_date.binding.yaml` → `format_date.py`) via `BindingLoader` and calling it through `Executor`. | `python examples/bindings/format_date/run.py` |
+| [`events.py`](events.py) | Observe in-memory Registry state changes and their slot generations. | `python examples/events.py` |
 
 ### Module reference files
 

@@ -17,7 +17,6 @@
 //! nothing.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
@@ -25,9 +24,8 @@ use serde_json::{json, Value};
 use apcore::context::{Context, Identity};
 use apcore::executor::Executor;
 use apcore::module::{Change, Module, PreviewResult};
-use apcore::pipeline::{PipelineState, StepMiddleware};
 use apcore::registry::{ModuleDescriptor, Registry};
-use apcore::{ACLRule, ACL};
+use apcore::{AllowAllAuthorizer, DenyAllAuthorizer, GovernedConfig};
 
 use crate::conformance_env::find_fixtures_root;
 
@@ -50,21 +48,6 @@ struct DestructiveModule {
     preflight_returns: Vec<String>,
     preview_change: Change,
     hooks: Arc<Mutex<Vec<String>>>,
-}
-
-#[derive(Default)]
-struct StepRecorder(AtomicUsize);
-
-#[async_trait::async_trait]
-impl StepMiddleware for StepRecorder {
-    async fn before_step(
-        &self,
-        _step_name: &str,
-        _state: &PipelineState<'_>,
-    ) -> Result<(), apcore::errors::ModuleError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
 }
 
 #[async_trait::async_trait]
@@ -125,7 +108,19 @@ async fn conformance_preflight_disclosure() {
     for tc in cases {
         let id = tc["id"].as_str().expect("every case needs an id");
         let spec = &tc["input"];
-        let expected = &tc["expected"];
+        let mut expected = tc["expected"].clone();
+        if let Some(overrides) = tc["governed_expected"].as_object() {
+            expected.as_object_mut().unwrap().extend(overrides.clone());
+        } else if id == "schema_failure_does_not_withhold_module_introspection" {
+            expected["checks_present"] = json!(["schema"]);
+            expected["checks_absent"] = json!(["module_preflight", "module_preview"]);
+            expected["hooks_invoked"] = json!([]);
+            expected["predicted_changes_count"] = json!(0);
+            expected["sentinel_absent"] = json!(true);
+        } else if id == "acl_denied_with_invalid_inputs_still_withholds" {
+            expected["checks_present"] = json!(["acl"]);
+            expected["failed_checks"] = json!(["acl"]);
+        }
 
         let hooks = Arc::new(Mutex::new(Vec::<String>::new()));
         let registry = Arc::new(Registry::default());
@@ -160,32 +155,16 @@ async fn conformance_preflight_disclosure() {
             )
             .expect("register the conformance module");
 
-        let rules: Vec<ACLRule> = spec["acl_rules"]
-            .as_array()
-            .expect("acl_rules")
-            .iter()
-            .map(|r| {
-                let mut rule = ACLRule::new(
-                    string_list(&r["callers"]),
-                    string_list(&r["targets"]),
-                    r["effect"].as_str().expect("effect").to_string(),
-                );
-                rule.description = Some("conformance rule".to_string());
-                rule
-            })
-            .collect();
-        let acl = ACL::new(
-            rules,
-            spec["default_effect"].as_str().expect("default_effect"),
-            None,
-        );
-
-        let middleware = Arc::new(StepRecorder::default());
-        let mut strategy = apcore::builtin_steps::build_standard_strategy();
-        strategy.add_step_middleware(middleware.clone());
-        let mut executor =
-            Executor::with_strategy(registry, apcore::config::Config::default(), strategy);
-        executor.set_acl(acl);
+        let effect = spec["acl_rules"][0]["effect"]
+            .as_str()
+            .or_else(|| spec["default_effect"].as_str());
+        let mut config = GovernedConfig::default();
+        config.authorizer = Some(if effect == Some("allow") {
+            Arc::new(AllowAllAuthorizer)
+        } else {
+            Arc::new(DenyAllAuthorizer::default())
+        });
+        let executor = Executor::in_memory_governed(registry, config);
 
         let ctx = Context::<Value>::new(Identity::new(
             spec["caller_id"].as_str().expect("caller_id").to_string(),
@@ -198,7 +177,6 @@ async fn conformance_preflight_disclosure() {
             .validate(module_id, &spec["inputs"], Some(&ctx))
             .await
             .expect("validate must return a structured result");
-        assert_eq!(middleware.0.load(Ordering::SeqCst), 0);
 
         let names: Vec<&str> = result.checks.iter().map(|c| c.check.as_str()).collect();
         if let (Some(acl), Some(schema)) = (

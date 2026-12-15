@@ -3,8 +3,7 @@
 // Each test verifies that a Rust enum variant serializes to the exact JSON string
 // expected by the Python and TypeScript SDKs on the wire.
 
-use apcore::registry::conflicts::{ConflictSeverity, ConflictType};
-use apcore::schema::loader::SchemaStrategy;
+use apcore::registry::validation::{ConflictSeverity, ConflictType};
 
 // ---------------------------------------------------------------------------
 // ConflictType — snake_case wire format
@@ -66,85 +65,12 @@ fn conflict_severity_deserializes_from_snake_case() {
 }
 
 // ---------------------------------------------------------------------------
-// TaskStatus — already had snake_case; verify it remains correct
-// ---------------------------------------------------------------------------
-
-#[test]
-fn task_status_pending_serializes_to_snake_case() {
-    use apcore::async_task::TaskStatus;
-    let json = serde_json::to_string(&TaskStatus::Pending).unwrap();
-    assert_eq!(json, r#""pending""#);
-}
-
-#[test]
-fn task_status_running_serializes_to_snake_case() {
-    use apcore::async_task::TaskStatus;
-    let json = serde_json::to_string(&TaskStatus::Running).unwrap();
-    assert_eq!(json, r#""running""#);
-}
-
-#[test]
-fn task_status_completed_serializes_to_snake_case() {
-    use apcore::async_task::TaskStatus;
-    let json = serde_json::to_string(&TaskStatus::Completed).unwrap();
-    assert_eq!(json, r#""completed""#);
-}
-
-#[test]
-fn task_status_failed_serializes_to_snake_case() {
-    use apcore::async_task::TaskStatus;
-    let json = serde_json::to_string(&TaskStatus::Failed).unwrap();
-    assert_eq!(json, r#""failed""#);
-}
-
-#[test]
-fn task_status_cancelled_serializes_to_snake_case() {
-    use apcore::async_task::TaskStatus;
-    let json = serde_json::to_string(&TaskStatus::Cancelled).unwrap();
-    assert_eq!(json, r#""cancelled""#);
-}
-
-// ---------------------------------------------------------------------------
-// SchemaStrategy — snake_case wire format (matches Python: "yaml_first", etc.)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn schema_strategy_yaml_first_serializes_to_snake_case() {
-    let json = serde_json::to_string(&SchemaStrategy::YamlFirst).unwrap();
-    assert_eq!(json, r#""yaml_first""#);
-}
-
-#[test]
-fn schema_strategy_native_first_serializes_to_snake_case() {
-    let json = serde_json::to_string(&SchemaStrategy::NativeFirst).unwrap();
-    assert_eq!(json, r#""native_first""#);
-}
-
-#[test]
-fn schema_strategy_yaml_only_serializes_to_snake_case() {
-    let json = serde_json::to_string(&SchemaStrategy::YamlOnly).unwrap();
-    assert_eq!(json, r#""yaml_only""#);
-}
-
-#[test]
-fn schema_strategy_deserializes_from_snake_case() {
-    let value: SchemaStrategy = serde_json::from_str(r#""yaml_first""#).unwrap();
-    assert_eq!(value, SchemaStrategy::YamlFirst);
-
-    let value: SchemaStrategy = serde_json::from_str(r#""native_first""#).unwrap();
-    assert_eq!(value, SchemaStrategy::NativeFirst);
-
-    let value: SchemaStrategy = serde_json::from_str(r#""yaml_only""#).unwrap();
-    assert_eq!(value, SchemaStrategy::YamlOnly);
-}
-
-// ---------------------------------------------------------------------------
 // ConflictResult round-trip
 // ---------------------------------------------------------------------------
 
 #[test]
 fn conflict_result_round_trips_via_json() {
-    use apcore::registry::conflicts::ConflictResult;
+    use apcore::registry::validation::ConflictResult;
 
     let original = ConflictResult {
         conflict_type: ConflictType::DuplicateId,

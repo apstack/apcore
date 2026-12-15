@@ -1,0 +1,199 @@
+/**
+ * Pure-memory bounded ErrorHistory and observer middleware (0.35 Core Contracts §2.7).
+ * Portable, zero storage or I/O dependencies, byte-identical SHA-256 fingerprinting across SDKs.
+ */
+
+import { type Clock, SystemClock } from '../clock.js';
+import type { Context } from '../context.js';
+import { ModuleError } from '../errors.js';
+import { Middleware } from '../middleware/index.js';
+
+export interface ErrorHistoryEntry {
+  readonly errorCode: string;
+  readonly moduleId: string;
+  readonly message: string;
+  readonly fingerprint: string;
+  count: number;
+  readonly firstSeenMs: number;
+  lastSeenMs: number;
+}
+
+const UUID_RE = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/g;
+const TIMESTAMP_RE = /\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?/g;
+const ID_RE = /\b\d{4,}\b/g;
+
+/** Canonical 5-step normalization matching Python and Rust perception fingerprinting. */
+export function normalizeErrorMessage(message: string): string {
+  return message
+    .replace(UUID_RE, '<UUID>')
+    .replace(TIMESTAMP_RE, '<TIMESTAMP>')
+    .replace(ID_RE, '<ID>')
+    .trim()
+    .toLowerCase();
+}
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+/** Portable synchronous pure-JS SHA-256 returning 64 lowercase hex chars (zero node:crypto). */
+function sha256SyncHex(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(bytes);
+  buf[bytes.length] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, '0')).join('');
+}
+
+/** Compute SHA-256(errorCode:moduleId:normalizeErrorMessage(message)). */
+export function computeErrorFingerprint(errorCode: string, moduleId: string, message: string): string {
+  return sha256SyncHex(`${errorCode}:${moduleId}:${normalizeErrorMessage(message)}`);
+}
+
+export class ErrorHistory {
+  private readonly _maxEntries: number;
+  private readonly _clock: Clock;
+  private readonly _entries = new Map<string, ErrorHistoryEntry>();
+
+  constructor(options: { maxEntries?: number; clock?: Clock } = {}) {
+    const maxEntries = options.maxEntries ?? 1000;
+    if (maxEntries <= 0) {
+      throw new RangeError('maxEntries must be positive');
+    }
+    this._maxEntries = maxEntries;
+    this._clock = options.clock ?? new SystemClock();
+  }
+
+  record(
+    errorCode: string,
+    moduleId: string,
+    message: string,
+    fingerprint?: string,
+  ): ErrorHistoryEntry {
+    const nowMs = this._clock.monotonicMs();
+    const fp = fingerprint ?? computeErrorFingerprint(errorCode, moduleId, message);
+    const existing = this._entries.get(fp);
+    if (existing) {
+      existing.count += 1;
+      existing.lastSeenMs = nowMs;
+      this._entries.delete(fp);
+      this._entries.set(fp, existing);
+      return existing;
+    }
+    while (this._entries.size >= this._maxEntries) {
+      const oldestKey = this._entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      this._entries.delete(oldestKey);
+    }
+    const entry: ErrorHistoryEntry = {
+      errorCode,
+      moduleId,
+      message,
+      fingerprint: fp,
+      count: 1,
+      firstSeenMs: nowMs,
+      lastSeenMs: nowMs,
+    };
+    this._entries.set(fp, entry);
+    return entry;
+  }
+
+  listEntries(moduleId?: string): ErrorHistoryEntry[] {
+    const all = [...this._entries.values()];
+    if (moduleId === undefined) return all;
+    return all.filter((e) => e.moduleId === moduleId);
+  }
+
+  clear(): void {
+    this._entries.clear();
+  }
+
+  get size(): number {
+    return this._entries.size;
+  }
+}
+
+export class ErrorHistoryPerceptionMiddleware extends Middleware {
+  private readonly _history: ErrorHistory;
+
+  constructor(history: ErrorHistory) {
+    super();
+    this._history = history;
+  }
+
+  override onError(
+    moduleId: string,
+    _inputs: Record<string, unknown>,
+    error: Error,
+    _context: Context,
+  ): undefined {
+    const code = error instanceof ModuleError ? error.code : error.name || 'Error';
+    this._history.record(code, moduleId, error.message);
+    return undefined;
+  }
+}

@@ -10,7 +10,7 @@
 
 > **Define once. Govern every call.**
 >
-> An embeddable microframework for application capabilities that agents and code can call.
+> An embeddable, cross-language standard library for application capabilities that agents and code can call.
 
 **MCP tells an agent what it *can* call. apcore decides whether *this* call — with these arguments, by this identity — should run at all, and leaves evidence that it did.**
 
@@ -77,11 +77,11 @@ New to apcore? Follow the **[5-Minute Getting Started Guide](https://apcore.apst
 |-------|-------------|
 | `Middleware` | Pipeline hooks -- before/after/on_error interception |
 | `BeforeMiddleware` / `AfterMiddleware` | Single-phase middleware adapters |
-| `LoggingMiddleware` | Structured logging middleware |
+| `LoggingMiddleware` from `apcore_kit.runtime` | Structured logging middleware |
 | `RetryMiddleware` | Automatic retry with backoff |
 | `ErrorHistoryMiddleware` | Records errors into ErrorHistory |
 | `PlatformNotifyMiddleware` | Emits events on error rate/latency spikes |
-| `ObsLoggingMiddleware` | Observability-aware structured logging middleware |
+| `ObsLoggingMiddleware` from `apcore_kit.ops` | Observability-aware structured logging middleware |
 | `CircuitBreakerMiddleware` | Circuit breaker keyed on `(module_id, caller_id)` (OPEN/CLOSED/HALF_OPEN) |
 
 **Schema**
@@ -100,14 +100,13 @@ New to apcore? Follow the **[5-Minute Getting Started Guide](https://apcore.apst
 | `TracingMiddleware` | Distributed tracing with span export |
 | `BatchSpanProcessor` | Non-blocking OTEL span export with configurable queue (`from apcore.observability import BatchSpanProcessor`) |
 | `MetricsMiddleware` / `MetricsCollector` | Call count, latency, error rate metrics |
-| `ContextLogger` | Context-aware structured logging with `RedactionConfig` |
+| `ContextLogger` from `apcore_kit.ops` | Context-aware structured logging with `RedactionConfig` |
 | `ErrorHistory` | Min-heap error ring buffer with SHA-256 fingerprint deduplication |
 | `UsageCollector` | Per-module usage statistics, trends, and Prometheus export |
 | `UsageMiddleware` | Per-call usage tracking middleware |
 | `TraceContext` | W3C Trace Context propagation (traceparent/tracestate) |
 | `InMemoryExporter` | Span exporter that stores spans in memory |
 | `StdoutExporter` | Span exporter that writes spans to stdout |
-| `OTLPExporter` | Span exporter using OpenTelemetry Protocol |
 | `render_prometheus_metrics` | Renders Prometheus exposition text from `MetricsCollector` and optional `UsageCollector` (`from apcore.observability import render_prometheus_metrics`); use `create_prometheus_server` from `apcore_kit.toolkit` (APCore Kit) for HTTP serving |
 
 **Events & Extensions**
@@ -115,8 +114,6 @@ New to apcore? Follow the **[5-Minute Getting Started Guide](https://apcore.apst
 | Class | Description |
 |-------|-------------|
 | `EventEmitter` | Event system -- subscribe, emit, flush |
-| `WebhookSubscriber` | Built-in webhook event subscriber (A2A event delivery lives in `apcore_kit.a2a`, installed with `apcore-kit[a2a]`) |
-| `ExtensionManager` | Unified extension point management |
 | `AsyncTaskManager` | Background module execution with pluggable `TaskStore`, retry, and reaper |
 | `TaskStore` / `InMemoryTaskStore` | Pluggable async task persistence backend |
 | `RetryPolicy` / `BackoffStrategy` | **Deprecated** — per-task retry configuration. Use `RetryConfig` for cross-language field-name parity. |
@@ -263,17 +260,19 @@ Install the base package for the in-memory Core profile:
 pip install apcore
 ```
 
-Install `apcore[all]` for the full host assembly (`apcore.full`), or select individual extras (`config`, `discovery`, `observability`, `events`):
+Install `apcore-kit[app]` for a Python host that reads configuration and loads modules from disk.
 
 ```bash
-pip install "apcore[all]"
+pip install "apcore-kit[app]"
 ```
 
 ```python
-from apcore.full import APCore, Config
+from apcore_kit.app import create_app
+from apcore_kit.config import Config
+from apcore_kit.toolkit import create_discovery_registry
 
-client = APCore(config=Config.load("apcore.yaml"))
-client.discover()
+config = Config.load("apcore.yaml")
+client = create_app(config=config, registry=create_discovery_registry(config=config))
 ```
 
 The default approval gate rejects approval-required calls when no `ApprovalHandler` is configured and requires approval for `destructive` modules by default. See the [Runtime Profiles guide](https://apcore.apstack.org/guides/runtime-profiles/).
@@ -281,7 +280,7 @@ The default approval gate rejects approval-required calls when no `ApprovalHandl
 ### Development
 
 ```bash
-pip install -e ".[dev]"
+python -m pip install --group dev -e .
 ```
 
 ## Quick Start
@@ -374,10 +373,9 @@ result = client.call("weather", {"city": "Tokyo"})
 ### Add middleware
 
 ```python
-from apcore import LoggingMiddleware, TracingMiddleware
+from apcore_kit.runtime import LoggingMiddleware
 
 client.use(LoggingMiddleware())
-client.use(TracingMiddleware())
 ```
 
 
@@ -505,14 +503,14 @@ class GetUserModule:
 
 ---
 
-### `send_email` — Destructive module with sensitive fields and ContextLogger
+### `send_email` — Destructive module with sensitive fields and host logging
 
-Shows `x-sensitive` on schema fields (for log redaction), `ModuleAnnotations` with metadata, `ModuleExample` for AI-perceivable documentation, and `ContextLogger` usage. Schema redaction follows local JSON pointers, anchors, and self references through object, array, and composition schemas, including positional prefixes, tuple items, and their tail schemas; recursive references are evaluated alongside the data without schema expansion or external retrieval.
+Shows `x-sensitive` on schema fields (for log redaction), `ModuleAnnotations` with metadata, `ModuleExample` for AI-perceivable documentation, and host logging. Schema redaction follows local JSON pointers, anchors, and self references through object, array, and composition schemas, including positional prefixes, tuple items, and their tail schemas; recursive references are evaluated alongside the data without schema expansion or external retrieval.
 
 ```python
 from pydantic import BaseModel, Field
 from apcore.module import ModuleAnnotations, ModuleExample
-from apcore.observability import ContextLogger
+import logging
 
 class SendEmailInput(BaseModel):
     to: str
@@ -542,8 +540,8 @@ class SendEmailModule:
     ]
 
     def execute(self, inputs: dict, context) -> dict:
-        logger = ContextLogger.from_context(context, name="send_email")
-        logger.info("Sending email", extra={"to": inputs["to"], "subject": inputs["subject"]})
+        logger = logging.getLogger("send_email")
+        logger.info("Sending email", extra={"trace_id": context.trace_id})
         message_id = f"msg-{hash(inputs['to']) % 100000:05d}"
         logger.info("Email sent successfully", extra={"message_id": message_id})
         return {"status": "sent", "message_id": message_id}

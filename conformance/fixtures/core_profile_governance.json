@@ -35,7 +35,8 @@
     {
       "id": "explicit_warn_and_continue",
       "input": {"approval_source": "annotation", "client": "default", "execution_policy": {"strict": false}},
-      "expected": {"requires_approval": true, "error_code": null, "executions": 1}
+      "expected": {"requires_approval": true, "error_code": null, "executions": 1},
+      "governed_expected": {"requires_approval": true, "error_code": "APPROVAL_DENIED", "executions": 0}
     },
     {
       "id": "injected_executor_uses_default_gate",

@@ -20,10 +20,9 @@
  *     conversion entry point). The union/oneOf exhaustive-evaluation marker
  *     (`x-apcore-keyword`) is written by `jsonSchemaToTypeBox`, so conversion
  *     through it is required for the union contracts to behave per spec.
- *   - Python's `content_hash(schema)` maps to the TS `contentHash(schema)`
+ *   - Python's `content_hash(schema)` maps to the TS `contentHashAsync(schema)`
  *     (sync, Node-only, SHA-256 over canonical sorted-key JSON).
- *   - Python's `RefResolver(schemas_dir, max_depth).resolve_ref(...)/.resolve(...)`
- *     maps to the TS `RefResolver(schemasDir, maxDepth).resolveRef(...)/.resolve(...)`
+ *   - Core uses InMemoryRefResolver for document references.
  *     (camelCase). TS `resolve(schema, currentFile?)` takes no per-call dir.
  *
  * These tests are READ-ONLY contract verification — they never modify src/.
@@ -37,8 +36,8 @@ import {
 } from '../src/errors.js';
 import * as errorsMod from '../src/errors.js';
 import { SchemaValidator } from '../src/schema/validator.js';
-import { RefResolver } from '../src/schema/ref-resolver.js';
-import { jsonSchemaToTypeBox, contentHash } from '../src/schema/loader.js';
+import { InMemoryRefResolver } from '../src/schema/in-memory-ref-resolver.js';
+import { jsonSchemaToTypeBox, contentHashAsync } from '../src/schema/loader-pure.js';
 import type { SchemaValidationResult } from '../src/schema/types.js';
 
 // ---------------------------------------------------------------------------
@@ -178,16 +177,14 @@ describe('schema-system contract: Schema.validate', () => {
 });
 
 // ===========================================================================
-// Contract: RefResolver -- $ref resolution
-//   TS surface: new RefResolver(schemasDir, maxDepth)
-//               .resolveRef(refString, currentFile, ...) / .resolve(schema)
+// Contract: InMemoryRefResolver -- $ref resolution
+//   TS surface: new InMemoryRefResolver(documents, { maxDepth }).resolve(schema)
 // ===========================================================================
 
-describe('schema-system contract: RefResolver', () => {
-  it('schema_system.resolve_ref.input.construction: constructed with schemasDir (required) and maxDepth (default 32)', () => {
-    // Construction with only schemasDir must succeed (maxDepth defaults to 32).
-    const resolver = new RefResolver('/tmp');
-    expect(resolver).toBeInstanceOf(RefResolver);
+describe('schema-system contract: InMemoryRefResolver', () => {
+  it('schema_system.resolve_ref.input.construction: uses a default reference depth', () => {
+    const resolver = new InMemoryRefResolver();
+    expect(resolver).toBeInstanceOf(InMemoryRefResolver);
     // Default depth of 32 is exercised: a single inline ref resolves without a
     // depth error (a depth<=0 default would have thrown).
     const out = resolver.resolve({
@@ -195,13 +192,13 @@ describe('schema-system contract: RefResolver', () => {
       properties: { addr: { $ref: '#/definitions/Address' } },
       definitions: { Address: { type: 'string' } },
     });
-    expect((out['properties'] as Record<string, Record<string, unknown>>)['addr']).toEqual({
+    expect(((out as Record<string, unknown>)['properties'] as Record<string, Record<string, unknown>>)['addr']).toEqual({
       type: 'string',
     });
   });
 
-  it('schema_system.resolve_ref.input.resolve_ref_params: resolveRef accepts a $ref string + currentFile (null for inline)', () => {
-    const resolver = new RefResolver('/tmp');
+  it('schema_system.resolve_ref.input.resolve_ref_params: resolve accepts an inline schema', () => {
+    const resolver = new InMemoryRefResolver();
     // Inline local $ref resolves against the in-memory document via resolve().
     const schema = {
       type: 'object',
@@ -209,26 +206,26 @@ describe('schema-system contract: RefResolver', () => {
       definitions: { Address: { type: 'string' } },
     };
     const out = resolver.resolve(schema);
-    expect((out['properties'] as Record<string, Record<string, unknown>>)['addr']).toEqual({
+    expect(((out as Record<string, unknown>)['properties'] as Record<string, Record<string, unknown>>)['addr']).toEqual({
       type: 'string',
     });
   });
 
   it('schema_system.resolve.return.inline_resolved: local #/definitions $ref is inlined into the parent document', () => {
-    const resolver = new RefResolver('/tmp');
+    const resolver = new InMemoryRefResolver();
     const schema = {
       type: 'object',
       properties: { addr: { $ref: '#/definitions/Address' } },
       definitions: { Address: { type: 'string', minLength: 2 } },
     };
     const out = resolver.resolve(schema);
-    const addr = (out['properties'] as Record<string, Record<string, unknown>>)['addr'];
+    const addr = ((out as Record<string, unknown>)['properties'] as Record<string, Record<string, unknown>>)['addr'];
     expect(addr['type']).toBe('string');
     expect(addr['minLength']).toBe(2);
   });
 
   it('schema_system.resolve.side_effect.input_not_mutated: input document is not mutated (resolved copy returned)', () => {
-    const resolver = new RefResolver('/tmp');
+    const resolver = new InMemoryRefResolver();
     const schema = {
       type: 'object',
       properties: { addr: { $ref: '#/definitions/Address' } },
@@ -242,7 +239,7 @@ describe('schema-system contract: RefResolver', () => {
   });
 
   it('schema_system.resolve.error.circular_ref: $ref cycle throws SchemaCircularRefError(SCHEMA_CIRCULAR_REF)', () => {
-    const resolver = new RefResolver('/tmp');
+    const resolver = new InMemoryRefResolver();
     const schema = {
       $ref: '#/definitions/A',
       definitions: {
@@ -266,10 +263,10 @@ describe('schema-system contract: RefResolver', () => {
     // that code exists in apcore-typescript (matching apcore-python). The SDK
     // raises SchemaNotFoundError(code=SCHEMA_NOT_FOUND) instead. This asserts
     // the ACTUAL behavior; the spec-named symbol is covered by a skip below.
-    const resolver = new RefResolver('/tmp');
+    const resolver = new InMemoryRefResolver();
     let caught: unknown;
     try {
-      resolver.resolveRef('#/definitions/DoesNotExist', null);
+      resolver.resolve({ $ref: '#/definitions/DoesNotExist' });
     } catch (e) {
       caught = e;
     }
@@ -289,23 +286,17 @@ describe('schema-system contract: RefResolver', () => {
     throw new Error('unreachable: symbol now exists; revisit divergence');
   });
 
-  it('schema_system.resolve_ref.property.async_false: resolve and resolveRef are synchronous', () => {
-    // Mirror Python intent: neither resolve nor resolveRef is async. The
-    // whole-document resolve() returns a plain object (not a Promise), and
-    // resolveRef is a synchronous method (it throws synchronously on a missing
-    // local pointer rather than rejecting a Promise).
-    const resolver = new RefResolver('/tmp');
+  it('schema_system.resolve_ref.property.async_false: resolution and errors are synchronous', () => {
+    const resolver = new InMemoryRefResolver();
     const out = resolver.resolve({
       type: 'object',
       properties: { addr: { $ref: '#/definitions/Address' } },
       definitions: { Address: { type: 'string' } },
     });
     expect(out instanceof Promise).toBe(false);
-    // resolveRef raises synchronously (no Promise rejection) for an unresolved
-    // standalone local pointer — confirming it is not async.
     let threwSync = false;
     try {
-      resolver.resolveRef('#/definitions/Address', null);
+      resolver.resolve({ $ref: '#/definitions/Address' });
     } catch {
       threwSync = true;
     }
@@ -314,13 +305,13 @@ describe('schema-system contract: RefResolver', () => {
 
   it('schema_system.resolve.property.thread_safe: >=8 concurrent resolutions return correctly inlined documents', async () => {
     const resolveOne = (idx: number): Record<string, unknown> => {
-      const resolver = new RefResolver('/tmp');
+      const resolver = new InMemoryRefResolver();
       const schema = {
         type: 'object',
         properties: { v: { $ref: '#/definitions/V' } },
         definitions: { V: { type: 'integer', const: idx } },
       };
-      return resolver.resolve(schema);
+      return resolver.resolve(schema) as Record<string, unknown>;
     };
 
     const results = await Promise.all(
@@ -328,13 +319,13 @@ describe('schema-system contract: RefResolver', () => {
     );
     expect(results.length).toBeGreaterThanOrEqual(8);
     results.forEach((out, i) => {
-      const v = (out['properties'] as Record<string, Record<string, unknown>>)['v'];
+      const v = ((out as Record<string, unknown>)['properties'] as Record<string, Record<string, unknown>>)['v'];
       expect(v['const']).toBe(i);
     });
   });
 
   it('schema_system.resolve.property.idempotent: re-resolving the same input yields an equal resolved document', () => {
-    const resolver = new RefResolver('/tmp');
+    const resolver = new InMemoryRefResolver();
     const schema = {
       type: 'object',
       properties: { addr: { $ref: '#/definitions/Address' } },
@@ -346,7 +337,7 @@ describe('schema-system contract: RefResolver', () => {
   });
 
   it('schema_system.resolve.error.max_depth_exceeded: exceeding maxDepth throws SchemaMaxDepthExceededError(SCHEMA_MAX_DEPTH_EXCEEDED)', () => {
-    const resolver = new RefResolver('/tmp', 3);
+    const resolver = new InMemoryRefResolver(undefined, { maxDepth: 3 });
     const schema = {
       $ref: '#/definitions/A',
       definitions: {
@@ -505,59 +496,47 @@ describe('schema-system contract: Schema.validate_recursive', () => {
 });
 
 // ===========================================================================
-// Contract: Schema.content_hash  ->  contentHash(schema)
+// Contract: Schema.content_hash  ->  contentHashAsync(schema)
 // ===========================================================================
 
 describe('schema-system contract: Schema.content_hash', () => {
-  it('schema_system.content_hash.input.schema_dict: contentHash accepts a single schema and returns a string', () => {
-    const digest = contentHash({ type: 'object' });
+  it('schema_system.content_hash.input.schema_dict: contentHashAsync accepts a single schema and resolves to a string', async () => {
+    const digest = await contentHashAsync({ type: 'object' });
     expect(typeof digest).toBe('string');
   });
 
-  it('schema_system.content_hash.return.hex_digest: lowercase hexadecimal SHA-256 digest (64 chars)', () => {
-    const digest = contentHash(CONSTRAINT_SCHEMA);
+  it('schema_system.content_hash.return.hex_digest: lowercase hexadecimal SHA-256 digest (64 chars)', async () => {
+    const digest = await contentHashAsync(CONSTRAINT_SCHEMA);
     expect(typeof digest).toBe('string');
     expect(digest.length).toBe(64);
     expect(digest).toBe(digest.toLowerCase());
     expect(/^[0-9a-f]{64}$/.test(digest)).toBe(true);
   });
 
-  it('schema_system.content_hash.error.no_raise: does not throw for a serializable schema dict', () => {
-    let digest = '';
-    expect(() => {
-      digest = contentHash({ a: 1, b: [1, 2, { c: 'd' }] });
-    }).not.toThrow();
-    expect(digest.length).toBe(64);
+  it('schema_system.content_hash.error.no_raise: does not throw for a serializable schema dict', async () => {
+    await expect(contentHashAsync({ a: 1, b: [1, 2, { c: 'd' }] })).resolves.toMatch(/^[0-9a-f]{64}$/);
   });
 
-  it('schema_system.content_hash.property.canonical_dedup: key ordering does not affect the digest; distinct content differs', () => {
+  it('schema_system.content_hash.property.canonical_dedup: key ordering does not affect the digest; distinct content differs', async () => {
     const a = { b: 1, a: 2, z: { y: 1, x: 2 } };
     const b = { a: 2, z: { x: 2, y: 1 }, b: 1 };
-    expect(contentHash(a)).toBe(contentHash(b));
-    expect(contentHash({ a: 1 })).not.toBe(contentHash({ a: 2 }));
+    expect(await contentHashAsync(a)).toBe(await contentHashAsync(b));
+    expect(await contentHashAsync({ a: 1 })).not.toBe(await contentHashAsync({ a: 2 }));
   });
 
-  it('schema_system.content_hash.property.idempotent: repeated calls agree and input is not mutated', () => {
+  it('schema_system.content_hash.property.idempotent: repeated calls agree and input is not mutated', async () => {
     const schema = { type: 'object', properties: { x: { type: 'string' } } };
     const snapshot = JSON.stringify(schema);
-    const first = contentHash(schema);
-    const second = contentHash(schema);
+    const first = await contentHashAsync(schema);
+    const second = await contentHashAsync(schema);
     expect(first).toBe(second);
     expect(JSON.stringify(schema)).toBe(snapshot);
   });
 
-  it('schema_system.content_hash.property.async_false: contentHash is a synchronous callable', () => {
-    const digest = contentHash(CONSTRAINT_SCHEMA);
-    // Cast through `unknown`: `digest` is statically typed `string`, so a direct
-    // `instanceof` is a compile error — the runtime check still proves it is not a Promise.
-    expect((digest as unknown) instanceof Promise).toBe(false);
-    expect(typeof digest).toBe('string');
-  });
-
   it('schema_system.content_hash.property.thread_safe: >=8 concurrent hashes of the same schema all agree', async () => {
-    const expected = contentHash(CONSTRAINT_SCHEMA);
+    const expected = await contentHashAsync(CONSTRAINT_SCHEMA);
     const digests = await Promise.all(
-      Array.from({ length: 8 }, () => Promise.resolve().then(() => contentHash(CONSTRAINT_SCHEMA))),
+      Array.from({ length: 8 }, () => Promise.resolve().then(() => contentHashAsync(CONSTRAINT_SCHEMA))),
     );
     expect(digests.length).toBeGreaterThanOrEqual(8);
     expect(digests.every((d) => d === expected)).toBe(true);

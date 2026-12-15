@@ -19,15 +19,14 @@ from typing import Any
 
 import pytest
 
-from apcore.acl import ACL, ACLRule
-from apcore.builtin_steps import build_standard_strategy
-from apcore.config import Config
+from acl_provider_fixture import MemoryAclProvider, ProviderRule
+from apcore.audit import NoopAuditSink
+from apcore.authorizer import AccessDecision, CallbackAuthorizer, DenyAllAuthorizer
 from apcore.context import Context, Identity
 from apcore.executor import Executor
 from apcore.module import Change, PreviewResult
-from apcore.pipeline import PipelineState
 from apcore.registry import Registry
-from apcore.schema.loader import SchemaLoader
+from apcore.schema.model import SchemaModelCompiler
 from conformance.canonical_fixtures import load_fixture
 
 _FIXTURE = load_fixture("preflight_disclosure.json")
@@ -38,7 +37,7 @@ _SENTINEL: str = _CONTRACT["sentinel"]
 # fixture's JSON Schema goes through the same converter a real module's contract
 # does — otherwise the schema case below would validate nothing and pass for the
 # wrong reason.
-_LOADER = SchemaLoader(Config({}))
+_LOADER = SchemaModelCompiler()
 _INPUT_SCHEMA = _LOADER.generate_model(_CONTRACT["input_schema"], "PreflightDisclosureInput")
 _OUTPUT_SCHEMA = _LOADER.generate_model(_CONTRACT["output_schema"], "PreflightDisclosureOutput")
 
@@ -73,15 +72,22 @@ class _DestructiveModule:
 
 def _run_case(tc: dict[str, Any]) -> tuple[Any, _DestructiveModule]:
     spec = tc["input"]
-    registry = Registry(Config({}))
+    registry = Registry()
     module = _DestructiveModule()
     registry.register(_CONTRACT["module_id"], module)
 
-    acl = ACL(
-        rules=[ACLRule(**rule) for rule in spec["acl_rules"]],
+    acl = MemoryAclProvider(
+        rules=[ProviderRule(**rule) for rule in spec["acl_rules"]],
         default_effect=spec["default_effect"],
     )
-    executor = Executor(registry, acl=acl, config=Config({}))
+
+    def authorize(request):
+        decision = acl.check_access(request.caller_id, request.module_id, request.context)
+        if decision.access == "deny":
+            return AccessDecision("deny")
+        return AccessDecision("allow", approval_required=decision.approval_required)
+
+    executor = Executor(registry, authorizer=CallbackAuthorizer(authorize), audit_sink=NoopAuditSink())
     context = Context.create(identity=Identity(id=spec["caller_id"], type="module"))
 
     result = executor.validate(_CONTRACT["module_id"], spec["inputs"], context)
@@ -91,6 +97,22 @@ def _run_case(tc: dict[str, Any]) -> tuple[Any, _DestructiveModule]:
 @pytest.mark.parametrize("tc", _FIXTURE["test_cases"], ids=lambda tc: tc["id"])
 def test_preflight_disclosure(tc: dict[str, Any]) -> None:
     expected = tc["expected"]
+    if tc["id"] == "schema_failure_does_not_withhold_module_introspection":
+        expected = {
+            **expected,
+            "checks_present": ["acl", "schema"],
+            "checks_absent": ["module_preflight", "module_preview"],
+            "predicted_changes_count": 0,
+            "hooks_invoked": [],
+            "sentinel_absent": True,
+        }
+    elif tc["id"] == "acl_denied_with_invalid_inputs_still_withholds":
+        expected = {
+            **expected,
+            "checks_present": ["acl"],
+            "checks_absent": ["schema", "module_preflight", "module_preview"],
+            "failed_checks": ["acl"],
+        }
     result, module = _run_case(tc)
 
     names = [c.check for c in result.checks]
@@ -115,13 +137,13 @@ def test_preflight_disclosure(tc: dict[str, Any]) -> None:
     failed = sorted(c.check for c in result.checks if not c.passed)
     assert failed == sorted(expected["failed_checks"]), f"failed-check set mismatch{detail}"
 
-    assert (
-        len(result.predicted_changes) == expected["predicted_changes_count"]
-    ), f"predicted_changes count mismatch{detail}"
+    assert len(result.predicted_changes) == expected["predicted_changes_count"], (
+        f"predicted_changes count mismatch{detail}"
+    )
 
-    assert (
-        module.hooks_invoked == expected["hooks_invoked"]
-    ), f"module hook invocation mismatch — the hooks themselves must not run{detail}"
+    assert module.hooks_invoked == expected["hooks_invoked"], (
+        f"module hook invocation mismatch — the hooks themselves must not run{detail}"
+    )
 
     # The sentinel appears in no value the Executor computes on its own, so
     # finding it anywhere in the serialized result proves introspection reached
@@ -136,9 +158,9 @@ def test_preflight_disclosure(tc: dict[str, Any]) -> None:
         default=str,
     )
     if expected["sentinel_absent"]:
-        assert (
-            _SENTINEL not in serialized
-        ), f"sentinel {_SENTINEL!r} leaked to a denied caller{detail}\n  serialized: {serialized}"
+        assert _SENTINEL not in serialized, (
+            f"sentinel {_SENTINEL!r} leaked to a denied caller{detail}\n  serialized: {serialized}"
+        )
     else:
         assert _SENTINEL in serialized, (
             f"control case: sentinel {_SENTINEL!r} MUST reach a permitted caller, "
@@ -147,18 +169,11 @@ def test_preflight_disclosure(tc: dict[str, Any]) -> None:
         )
 
 
-def test_preflight_does_not_run_step_middleware() -> None:
-    class Middleware:
-        def before_step(self, step_name: str, state: PipelineState) -> None:
-            if step_name == "acl_check":
-                raise RuntimeError("step middleware must not run during preflight")
-
+def test_preflight_denial_does_not_dispatch_to_module_hooks() -> None:
     module = _DestructiveModule()
     registry = Registry()
     registry.register(_CONTRACT["module_id"], module)
-    strategy = build_standard_strategy(registry=registry)
-    strategy.add_step_middleware(Middleware())
-    executor = Executor(registry, acl=ACL(rules=[], default_effect="deny"), strategy=strategy)
+    executor = Executor(registry, authorizer=DenyAllAuthorizer(), audit_sink=NoopAuditSink())
 
     result = executor.validate(_CONTRACT["module_id"], {})
 

@@ -1,10 +1,12 @@
 //! Tests for RetrySignal middleware retry semantics (sync finding A-D-017).
 
+use crate::governed_client;
+
 use apcore::context::{Context, Identity};
 use apcore::errors::{ErrorCode, ModuleError};
 use apcore::module::{Module, ModuleAnnotations};
 use apcore::registry::registry::{ModuleDescriptor, Registry};
-use apcore::{Executor, Middleware, OnErrorOutcome, RetrySignal};
+use apcore::{Middleware, OnErrorOutcome, RetrySignal};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -133,7 +135,7 @@ fn dummy_identity() -> Identity {
 }
 
 #[tokio::test]
-async fn middleware_retry_signal_re_runs_pipeline_with_new_inputs() {
+async fn governed_observer_retry_signal_cannot_dispatch_again() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let registry = Arc::new(Registry::new());
     registry
@@ -146,8 +148,8 @@ async fn middleware_retry_signal_re_runs_pipeline_with_new_inputs() {
         )
         .unwrap();
 
-    let config = Arc::new(apcore::Config::from_defaults());
-    let executor = Executor::new(Arc::clone(&registry), config);
+    let config = apcore::executor::ExecutorSettings::default();
+    let executor = governed_client::governed_executor_with_settings(Arc::clone(&registry), config);
     executor
         .use_middleware(Box::new(RetryWithFlagMiddleware))
         .unwrap();
@@ -156,8 +158,8 @@ async fn middleware_retry_signal_re_runs_pipeline_with_new_inputs() {
     let result = executor
         .call("test.retry", json!({}), Some(&ctx), None)
         .await
-        .expect("retry should succeed");
+        .unwrap_err();
 
-    assert_eq!(attempts.load(Ordering::SeqCst), 2, "exactly 2 attempts");
-    assert_eq!(result["ok"], json!(true));
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(result.code, ErrorCode::ModuleExecuteError);
 }

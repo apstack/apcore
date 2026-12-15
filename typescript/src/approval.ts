@@ -75,6 +75,8 @@ export interface ApprovalRequest {
   readonly canonicalArgsDigest?: string;
   /** Present when approval is bound to scoped or issuer-qualified authority. */
   readonly authorityKey?: string;
+  /** 9-field canonical binding attached in Governed Assembly Mode. */
+  readonly binding?: ApprovalBinding;
 }
 
 /**
@@ -99,6 +101,7 @@ export function createApprovalRequest(options: {
   moduleVersion?: string | null;
   canonicalArgsDigest?: string;
   authorityKey?: string;
+  binding?: ApprovalBinding;
 }): ApprovalRequest {
   return Object.freeze({
     moduleId: options.moduleId,
@@ -112,6 +115,7 @@ export function createApprovalRequest(options: {
     ...(options.moduleVersion !== undefined ? { moduleVersion: options.moduleVersion } : {}),
     ...(options.canonicalArgsDigest !== undefined ? { canonicalArgsDigest: options.canonicalArgsDigest } : {}),
     ...(options.authorityKey !== undefined ? { authorityKey: options.authorityKey } : {}),
+    ...(options.binding !== undefined ? { binding: options.binding } : {}),
   });
 }
 
@@ -156,14 +160,10 @@ export function createApprovalResult(options: {
  * Both methods are asynchronous.
  */
 export interface ApprovalHandler {
-  /** Opt in to issuing and consuming approvals bound to the final invocation. */
-  readonly supportsFinalScope?: boolean;
   /** Opt in to issuing and consuming approvals bound to a current authority key. */
   readonly supportsAuthorityScope?: boolean;
   requestApproval(request: ApprovalRequest): Promise<ApprovalResult>;
   checkApproval(approvalId: string): Promise<ApprovalResult>;
-  /** Validate the current call's identity, target and arguments, then consume the approval. */
-  checkApprovalForCall?(approvalId: string, request: ApprovalRequest): Promise<ApprovalResult>;
 }
 
 /**
@@ -210,6 +210,233 @@ export class CallbackApprovalHandler implements ApprovalHandler {
     return createApprovalResult({
       status: 'rejected',
       reason: 'Phase B not supported by callback handler',
+    });
+  }
+}
+
+/**
+ * 9-field canonical approval binding for single-use governed resume (0.35 Core Contracts §2.4).
+ */
+export interface ApprovalBinding {
+  readonly registryNamespace: string;
+  readonly resolvedModuleId: string;
+  readonly moduleVersion: string;
+  readonly versionSlot: string;
+  readonly registrationGeneration: number;
+  readonly callerId: string | null;
+  readonly identityProjection: string | null;
+  readonly canonicalArgsDigest: string;
+  readonly digestEncodingVersion?: string;
+}
+
+export function approvalBindingsEqual(a: ApprovalBinding, b: ApprovalBinding): boolean {
+  return (
+    a.registryNamespace === b.registryNamespace &&
+    a.resolvedModuleId === b.resolvedModuleId &&
+    a.moduleVersion === b.moduleVersion &&
+    a.versionSlot === b.versionSlot &&
+    a.registrationGeneration === b.registrationGeneration &&
+    a.callerId === b.callerId &&
+    a.identityProjection === b.identityProjection &&
+    a.canonicalArgsDigest === b.canonicalArgsDigest &&
+    (a.digestEncodingVersion ?? 'apcore-canon-v1') === (b.digestEncodingVersion ?? 'apcore-canon-v1')
+  );
+}
+
+export interface ApprovalVerification {
+  readonly valid: boolean;
+  readonly status: 'approved' | 'rejected' | 'pending' | 'expired' | 'consumed';
+  readonly reason?: string | null;
+  readonly approvalCorrelationId?: string | null;
+}
+
+export interface ApprovalConsumeResult {
+  readonly consumed: boolean;
+  readonly status: 'consumed' | 'rejected' | 'expired' | 'already_consumed';
+  readonly reason?: string | null;
+  readonly approvalCorrelationId?: string | null;
+}
+
+/**
+ * Governed approval handler contract separating read-only Step 7 verify from atomic Step 8 consume.
+ */
+export interface GovernedApprovalHandler {
+  requestApproval(request: ApprovalRequest): Promise<ApprovalResult>;
+  verifyApproval(
+    credential: string,
+    binding: ApprovalBinding,
+    nowMs: number,
+  ): Promise<ApprovalVerification>;
+  consumeApproval(
+    credential: string,
+    binding: ApprovalBinding,
+    nowMs: number,
+  ): Promise<ApprovalConsumeResult>;
+}
+
+interface StoredGrant {
+  readonly binding: ApprovalBinding;
+  readonly status: 'approved' | 'rejected' | 'pending';
+  readonly expiresAtMs: number | null;
+  readonly correlationId: string;
+  consumed: boolean;
+}
+
+/**
+ * Pure-memory reference implementation of GovernedApprovalHandler with single-use CAS semantics.
+ */
+export class InMemoryGovernedApprovalHandler implements GovernedApprovalHandler {
+  private readonly _defaultDecision: 'approved' | 'rejected' | 'pending' | 'timeout';
+  private readonly _grants = new Map<string, StoredGrant>();
+  private _seq = 0;
+  private _lastIssuedCredential: string | null = null;
+
+  constructor(defaultDecision: 'approved' | 'rejected' | 'pending' | 'timeout' = 'rejected') {
+    this._defaultDecision = defaultDecision;
+  }
+
+  /** Out-of-band accessor for the most recently issued pending resume credential. */
+  get lastIssuedCredential(): string | null {
+    return this._lastIssuedCredential;
+  }
+
+  issueGrant(
+    credential: string,
+    binding: ApprovalBinding,
+    options: {
+      status?: 'approved' | 'rejected' | 'pending';
+      expiresAtMs?: number | null;
+      correlationId?: string | null;
+    } = {},
+  ): string {
+    const corr = options.correlationId ?? `corr-${++this._seq}`;
+    this._grants.set(credential, {
+      binding: Object.freeze({
+        ...binding,
+        digestEncodingVersion: binding.digestEncodingVersion ?? 'apcore-canon-v1',
+      }),
+      status: options.status ?? 'approved',
+      expiresAtMs: options.expiresAtMs ?? null,
+      correlationId: corr,
+      consumed: false,
+    });
+    this._lastIssuedCredential = credential;
+    return corr;
+  }
+
+  async requestApproval(request: ApprovalRequest): Promise<ApprovalResult> {
+    const corr = `corr-${++this._seq}`;
+    if (this._defaultDecision === 'pending') {
+      const cred = `cred-${this._seq}-${Math.random().toString(36).slice(2, 10)}`;
+      if (request.binding) {
+        this.issueGrant(cred, request.binding, { status: 'pending', correlationId: corr });
+      } else {
+        this._lastIssuedCredential = cred;
+      }
+      // Never place a redeemable bearer credential in public approvalId or auditId.
+      return createApprovalResult({
+        status: 'pending',
+        approvedBy: null,
+        reason: 'Approval pending',
+        approvalId: null,
+        auditId: corr,
+      });
+    }
+    return createApprovalResult({
+      status: this._defaultDecision,
+      approvedBy: this._defaultDecision === 'approved' ? 'in-memory' : null,
+      reason: this._defaultDecision === 'approved' ? null : `Default decision: ${this._defaultDecision}`,
+      approvalId: null,
+      auditId: corr,
+    });
+  }
+
+  async verifyApproval(
+    credential: string,
+    binding: ApprovalBinding,
+    nowMs: number,
+  ): Promise<ApprovalVerification> {
+    const grant = this._grants.get(credential);
+    if (!grant) {
+      return Object.freeze({ valid: false, status: 'rejected' as const, reason: 'Unknown approval credential' });
+    }
+    if (grant.consumed) {
+      return Object.freeze({
+        valid: false,
+        status: 'consumed' as const,
+        reason: 'Approval credential already consumed',
+        approvalCorrelationId: grant.correlationId,
+      });
+    }
+    if (grant.expiresAtMs !== null && nowMs >= grant.expiresAtMs) {
+      return Object.freeze({
+        valid: false,
+        status: 'expired' as const,
+        reason: 'Approval credential expired',
+        approvalCorrelationId: grant.correlationId,
+      });
+    }
+    if (grant.status !== 'approved') {
+      return Object.freeze({
+        valid: false,
+        status: grant.status,
+        reason: `Approval status is ${grant.status}`,
+        approvalCorrelationId: grant.correlationId,
+      });
+    }
+    if (!approvalBindingsEqual(grant.binding, binding)) {
+      return Object.freeze({
+        valid: false,
+        status: 'rejected' as const,
+        reason: 'Approval binding mismatch',
+        approvalCorrelationId: grant.correlationId,
+      });
+    }
+    return Object.freeze({
+      valid: true,
+      status: 'approved' as const,
+      approvalCorrelationId: grant.correlationId,
+    });
+  }
+
+  async consumeApproval(
+    credential: string,
+    binding: ApprovalBinding,
+    nowMs: number,
+  ): Promise<ApprovalConsumeResult> {
+    const grant = this._grants.get(credential);
+    if (!grant) {
+      return Object.freeze({ consumed: false, status: 'rejected' as const, reason: 'Unknown approval credential' });
+    }
+    if (grant.consumed) {
+      return Object.freeze({
+        consumed: false,
+        status: 'already_consumed' as const,
+        reason: 'Approval credential already consumed',
+        approvalCorrelationId: grant.correlationId,
+      });
+    }
+    if (grant.expiresAtMs !== null && nowMs >= grant.expiresAtMs) {
+      return Object.freeze({
+        consumed: false,
+        status: 'expired' as const,
+        reason: 'Approval credential expired',
+        approvalCorrelationId: grant.correlationId,
+      });
+    }
+    if (grant.status !== 'approved' || !approvalBindingsEqual(grant.binding, binding)) {
+      return Object.freeze({
+        consumed: false,
+        status: 'rejected' as const,
+        reason: 'Approval binding mismatch or unapproved',
+        approvalCorrelationId: grant.correlationId,
+      });
+    }
+    grant.consumed = true;
+    return Object.freeze({
+      consumed: true,
+      status: 'consumed' as const,
+      approvalCorrelationId: grant.correlationId,
     });
   }
 }

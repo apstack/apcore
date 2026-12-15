@@ -4,6 +4,9 @@ description: "Pattern-based ACL with first-match-wins evaluation: wildcard and @
 
 # Access Control System
 
+!!! info "0.35 Architecture Transition"
+    The contract notes on this page describe the historical `0.34.x` rule engine. The usage examples show the supported `0.35` assembly. In `apcore 0.35.0`, Core **introduces** the unbypassable two-phase PEP `Authorizer` interface and minimal in-memory stubs ([0.35 Core Contracts §2](../spec/0.35-core-contracts.md#2-p0-1-two-phase-authorization-pep-pipeline-and-final-snapshot-approval-binding)), while the official YAML `ACL` rule engine (`ACLRule`, `acl_handlers`, `acl_loader`) migrates to **`apcore-kit/config`** implementing `Authorizer`. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §6 ACL Specification.
 
@@ -12,7 +15,7 @@ description: "Pattern-based ACL with first-match-wins evaluation: wildcard and @
 
 Pattern-based Access Control List (ACL) with first-match-wins evaluation for module access control. The system enforces which callers may invoke which target modules, using wildcard patterns, special identity patterns (`@external`, `@system`), and optional conditions based on identity type, roles, call depth and the call's argument keys. A rule can also require human approval for the calls it allows. Configuration is loaded from an ACL YAML file (which also configures audit delivery) and can be hot-reloaded at runtime.
 
-An ACL is enforced only when one is attached to the Executor. If no ACL file is found at `acl.root` and none is set programmatically, **no ACL is attached and no access check runs** — a missing file does not produce a default-deny ACL (D-64). `default_effect` comes from the ACL file itself; the `acl.default_effect` key in `apcore.yaml` has no effect.
+In the `0.34.x` assembly, an ACL was enforced only when one was attached to the Executor. If no ACL file is found at `acl.root` and none is set programmatically, **no ACL is attached and no access check runs** — a missing file does not produce a default-deny ACL (D-64). `default_effect` comes from the ACL file itself; the `acl.default_effect` key in `apcore.yaml` has no effect.
 
 !!! tip "Looking for a hands-on setup guide?"
     See the [ACL Configuration Guide](../guides/acl-configuration.md) for copy-paste YAML examples, common patterns, and unit-testing recipes.
@@ -350,7 +353,7 @@ Normative behavioral contract. All SDK implementations MUST satisfy these guaran
 
 - `ConfigNotFoundError(config_path=yaml_path)` — file does not exist at `yaml_path`.
 - `ACLRuleError` — YAML parse failure, top-level value is not a mapping, `default_effect` is not `"allow"` or `"deny"`, `rules` key is absent, `rules` value is not a list, any rule entry is not a mapping, any rule is missing a required key (`callers`, `targets`, or `effect`) or carries a key outside the closed set (`callers`, `targets`, `effect`, `approval`, `description`, `conditions`), `effect` value is not `"allow"` or `"deny"`, `approval` is not `"required"` / `"not_required"` or is `"required"` on a `deny` rule, `callers`/`targets` value is not a list, or a `callers`/`targets` array's shape is outside [§6.2.1](../spec/protocol-spec.md#621-compound-operators-in-pattern-arrays)'s closure (empty, an empty element, `$or` with no operands, `$not` with none or more than one, or a reserved token away from index 0).
-- `ConfigError` (`CONFIG_INVALID`) — the `audit:` block fails `$defs/AuditConfig` in `schemas/acl-config.schema.json` (wrong type or unknown key inside the block). Other unrecognised root keys are ignored.
+- `ConfigError` (`CONFIG_INVALID`) — the `audit:` block fails `$defs/AuditConfig` in `https://github.com/apstack/apcore-kit/blob/main/schemas/acl-config.schema.json` (wrong type or unknown key inside the block). Other unrecognised root keys are ignored.
 - **NOT** an error: a rule referencing an unregistered condition key. `register_condition()` writes to a runtime, process-wide registry, and `acl.root` discovery commonly runs before application code has registered anything, so failing here would reject valid configurations on ordering alone. Loading warns; [`validate_rules()`](#contract-aclvalidate_rules) is the deterministic check to run once registration is complete; and [§6.1.1](../spec/protocol-spec.md#611-unevaluable-conditions-v1220-100) guarantees the rule cannot silently pass traffic either way.
 
 ### Returns
@@ -414,61 +417,10 @@ Config-driven activation of the `acl.root` key (D-64). `discover()` resolves `ac
 
 ### Usage
 
-With `acl.root` set in `apcore.yaml`, enforcement is wired automatically — no manual `ACL.load()` / `set_acl()` needed. `default_effect` and `audit:` belong in the ACL file, not here:
-
-```yaml
-# apcore.yaml
-acl:
-  root: ./acl            # directory holding global_acl.yaml (default: ./acl)
-```
-
-=== "Python"
-    ```python
-    from apcore import ACL, APCore, Config
-
-    # APCore calls ACL.discover(config) and attaches the result.
-    # If ./acl/global_acl.yaml exists, enforcement is active; if not, no ACL is attached.
-    app = APCore(config=Config.load("apcore.yaml"))
-
-    # Equivalent explicit form:
-    acl = ACL.discover(Config.load("apcore.yaml"))
-    if acl is not None:
-        app.executor.set_acl(acl)
-    ```
-=== "TypeScript"
-    ```typescript
-    import { ACL, APCore, Config } from "apcore-js/full";
-
-    // APCore calls ACL.discover(config) and attaches the result.
-    const app = new APCore({ config: Config.load("apcore.yaml") });
-
-    // Equivalent explicit form:
-    const acl = ACL.discover(Config.load("apcore.yaml"));
-    if (acl !== null) {
-        app.executor.setAcl(acl);
-    }
-    ```
-=== "Rust"
-    ```rust
-    use std::path::Path;
-
-    use apcore::{ACL, APCore, Config, Executor, ModuleError, Registry};
-
-    fn main() -> Result<(), ModuleError> {
-        // APCore::with_config calls ACL::discover(&config) and attaches the result.
-        let config = Config::load(Path::new("apcore.yaml"))?;
-        let _app = APCore::with_config(config.clone());
-
-        // Equivalent explicit form. `set_acl` needs `&mut Executor`, so configure
-        // the Executor before handing it to APCore.
-        let mut executor = Executor::new(Registry::default(), config.clone());
-        if let Some(acl) = ACL::discover(&config)? {
-            executor.set_acl(acl);
-        }
-        let _explicit = APCore::with_options(None, Some(executor), Some(config), None);
-        Ok(())
-    }
-    ```
+The Kit YAML settings and supported assembly are documented in the [ACL
+Configuration Guide](../guides/acl-configuration.md#2-quick-start).
+The Core constructors that discovered and installed ACL files belonged to
+the 0.34 assembly.
 
 ## Audit Delivery
 
@@ -790,104 +742,57 @@ Condition handlers are registered at runtime into a process-wide registry, and a
 
 ## Usage
 
+Use Kit's YAML ACL engine as the Core two-phase authorizer. The host supplies the
+audit sink separately to record admission and execution outcomes.
+
 === "Python"
+
     ```python
-    from apcore import ACL, ACLRule, APCore, Context, Identity
+    from apcore import APCore, APCoreOptions
+    from apcore.audit import InMemoryAuditSink
+    from apcore_kit.config import ACL, ACLAuthorizer
 
-    # Load ACL from YAML
-    acl = ACL.load("acl.yaml")
-
-    # Check access
-    identity = Identity(id="api.gateway", type="service", roles=["reader"])
-    ctx = Context.create(identity=identity)
-    allowed = acl.check("api.gateway", "db.query", ctx)          # bool
-    decision = acl.check_access("api.gateway", "db.query", ctx)  # access + approval_required
-
-    # Runtime modification
-    acl.add_rule(ACLRule(
-        callers=["admin.*"],
-        targets=["*"],
-        effect="allow",
-        description="Admins can call any module",
+    acl = ACL.load("./acl/global_acl.yaml")
+    client = APCore(options=APCoreOptions(
+        authorizer=ACLAuthorizer(acl),
+        audit_sink=InMemoryAuditSink(),
     ))
-
-    # Wire into the executor. set_acl() propagates the ACL to the pipeline's
-    # acl_check step; assigning an attribute does not.
-    client = APCore()
-    client.executor.set_acl(acl)
-
-    # set_acl() warns when the running strategy has no acl_check step, but the
-    # warning is a one-shot log line. To OBSERVE the state at any later point:
-    assert client.executor.governance_state().builtin_acl_gate_wired
     ```
+
 === "TypeScript"
+
     ```typescript
-    import { ACL, APCore, Context, createIdentity } from "apcore-js/full";
+    import { APCore, InMemoryAuditSink } from "apcore-js";
+    import { ACL, ACLAuthorizer } from "apcore-kit/config";
 
-    // Load ACL from YAML (synchronous)
-    const acl = ACL.load("acl.yaml");
-
-    // Check access
-    const identity = createIdentity("api.gateway", "service", ["reader"]);
-    const ctx = Context.create(identity);
-    const allowed = acl.check("api.gateway", "db.query", ctx);          // boolean
-    const decision = acl.checkAccess("api.gateway", "db.query", ctx);  // access + approvalRequired
-
-    // Runtime modification — ACLRule is a plain object
-    acl.addRule({
-        callers: ["admin.*"],
-        targets: ["*"],
-        effect: "allow",
-        description: "Admins can call any module",
+    const acl = ACL.load("./acl/global_acl.yaml");
+    const client = new APCore({
+      authorizer: new ACLAuthorizer(acl),
+      auditSink: new InMemoryAuditSink(),
     });
-
-    // Wire into the executor. setAcl() propagates the ACL to the pipeline's
-    // acl_check step; assigning a field does not.
-    const client = new APCore();
-    client.executor.setAcl(acl);
-    console.assert(client.executor.governanceState().builtinAclGateWired);
     ```
+
 === "Rust"
+
     ```rust
-    use std::collections::HashMap;
+    use std::sync::Arc;
 
-    use apcore::{ACLRule, APCore, Config, Context, Executor, Identity, ModuleError, Registry, ACL};
-    use serde_json::Value;
+    use apcore::{APCore, GovernedClientOptions, ModuleError};
+    use apcore::audit::InMemoryAuditSink;
+    use apcore_kit::config::{ACL, ACLAuthorizer};
 
-    fn main() -> Result<(), ModuleError> {
-        // Load ACL from YAML
-        let mut acl = ACL::load("acl.yaml")?;
-
-        // Check access
-        let identity = Identity::new(
-            "api.gateway".to_string(),
-            "service".to_string(),
-            vec!["reader".to_string()],
-            HashMap::new(),
-        );
-        let ctx: Context<Value> =
-            Context::create(Some(identity), None, None, None, Value::Null, None);
-        let _allowed = acl.check(Some("api.gateway"), "db.query", Some(&ctx));
-        let _decision = acl.check_access(Some("api.gateway"), "db.query", Some(&ctx), None);
-
-        // Runtime modification — ACLRule is #[non_exhaustive]: build with new(),
-        // then assign the optional fields.
-        let mut rule = ACLRule::new(vec!["admin.*".to_string()], vec!["*".to_string()], "allow");
-        rule.description = Some("Admins can call any module".to_string());
-        acl.try_add_rule(rule)?;
-
-        // `APCore` exposes only `executor() -> &Executor`, and set_acl needs &mut,
-        // so attach the ACL before handing the Executor to APCore.
-        let mut executor = Executor::new(Registry::default(), Config::default());
-        executor.set_acl(acl);
-        let client = APCore::with_options(None, Some(executor), None, None);
-        assert!(client.executor().governance_state().builtin_acl_gate_wired);
-        Ok(())
+    fn build_client() -> Result<APCore, ModuleError> {
+        let acl = ACL::load("./acl/global_acl.yaml")?;
+        let mut options = GovernedClientOptions::default();
+        options.governed_config.authorizer = Some(Arc::new(ACLAuthorizer::new(acl)));
+        options.governed_config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
+        Ok(APCore::in_memory_governed(options))
     }
     ```
 
-!!! warning "An attached ACL is not an enforced one"
-    `acl_check` is a pipeline step, and the `internal`, `testing` and `minimal` strategies all remove it — so `set_acl()` on an executor running one of those leaves the ACL attached and never consulted. [`governance_state()`](./core-executor.md#governance-state-api) reports `acl_configured` and `builtin_acl_gate_wired` separately for exactly this reason ([PROTOCOL_SPEC §6.6.5](../spec/protocol-spec.md#665-governance-state-query)).
+In governed assembly, the Core executor consults the authorizer before and
+after validation. The post-validation check can use the validated arguments.
+An approval-required decision enters the Core approval gate.
 
 ## Dependencies
 

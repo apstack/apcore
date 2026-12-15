@@ -4,14 +4,14 @@
 //! execution pipeline, with NO framework integration required. It is the natural
 //! companion to `examples/acl_agent_governance.rs` — ACL governs *who* may call a
 //! tool; Approval is the *human-in-the-loop gate* for the sensitive ones. The gate
-//! fires at Executor Step 5, after ACL passes and before middleware runs. See the
+//! follows authorization of the validated invocation. See the
 //! spec repo's `docs/features/approval-system.md`.
 //!
 //! It
 //!
 //! 1. registers a sensitive tool that declares `requires_approval=true`
 //!    (`executor.crm.delete`) and a normal tool that does not (`executor.crm.read`),
-//! 2. wires a `CallbackApprovalHandler` whose decision depends on the request — it
+//! 2. wires a governed reviewer whose decision depends on the request. It
 //!    approves only when the caller passes `confirmed=true`, and rejects otherwise
 //!    (the kind of policy a real reviewer UI would enforce), and
 //! 3. runs scenarios that actually CALL the tools.
@@ -31,14 +31,21 @@
 //! Run (from the apcore-rust repo root):
 //!     cargo run --example approval
 
-use apcore::approval::{ApprovalRequest, ApprovalResult, CallbackApprovalHandler};
+use apcore::approval::{
+    ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult, ApprovalVerification,
+    GovernedApprovalHandler,
+};
 use apcore::errors::{ErrorCode, ModuleError};
 use apcore::module::ModuleAnnotations;
-use apcore::{Config, Context, Executor, Identity, Module, Registry};
+use apcore::{
+    AllowAllAuthorizer, Context, Executor, GovernedConfig, Identity, Module, NoopAuditSink,
+    Registry,
+};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 /// A trivial tool module that returns a canned result — stands in for a real
 /// `executor.*` capability so the demo exercises actual execution. It declares
@@ -191,18 +198,54 @@ async fn run_scenarios(executor: &Executor, scenarios: &[Scenario]) -> u32 {
     failures
 }
 
+#[derive(Debug)]
+struct DemoReviewer;
+
+#[async_trait]
+impl GovernedApprovalHandler for DemoReviewer {
+    async fn request_approval(
+        &self,
+        request: &ApprovalRequest,
+    ) -> Result<ApprovalResult, ModuleError> {
+        Ok(review(request))
+    }
+
+    async fn verify_approval(
+        &self,
+        _: &str,
+        _: &ApprovalBinding,
+        _: i64,
+    ) -> Result<ApprovalVerification, ModuleError> {
+        Ok(ApprovalVerification {
+            valid: false,
+            status: "rejected".into(),
+            reason: None,
+            approval_correlation_id: None,
+        })
+    }
+
+    async fn consume_approval(
+        &self,
+        _: &str,
+        _: &ApprovalBinding,
+        _: i64,
+    ) -> Result<ApprovalConsumeResult, ModuleError> {
+        Ok(ApprovalConsumeResult {
+            consumed: false,
+            status: "rejected".into(),
+            reason: None,
+            approval_correlation_id: None,
+        })
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    let mut executor = Executor::new(build_registry(), Config::default());
-    // apcore#104: `CallbackApprovalHandler::new` is async and fallible (parity
-    // with apcore-python and apcore-typescript); `new_sync` is the in-process,
-    // no-I/O form. Both return a `Result`, so a handler that could not reach
-    // its approval service reports a FAILURE rather than fabricating a
-    // "rejected" result that reads in the audit log like a human saying no.
-    // This reviewer is pure, so it always succeeds.
-    executor.set_approval_handler(Box::new(CallbackApprovalHandler::new_sync(|req| {
-        Ok(review(req))
-    })));
+    let mut governance = GovernedConfig::default();
+    governance.authorizer = Some(Arc::new(AllowAllAuthorizer));
+    governance.audit_sink = Some(Arc::new(NoopAuditSink));
+    governance.approval_handler = Some(Arc::new(DemoReviewer));
+    let executor = Executor::in_memory_governed(build_registry(), governance);
 
     #[rustfmt::skip]
     let scenarios = [

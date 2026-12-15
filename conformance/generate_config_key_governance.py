@@ -6,8 +6,8 @@ This script projects it into the two derived arrays the fixture pins —
 `allowed_keys` and `canonical_defaults` — so the fixture can never become a
 second, drifting source of truth.
 
-    python3 conformance/generate_config_key_governance.py           # verify (CI)
-    python3 conformance/generate_config_key_governance.py --write   # regenerate
+    python3 conformance/generate_config_key_governance.py --kit-root ../apcore-kit
+    python3 conformance/generate_config_key_governance.py --kit-root ../apcore-kit --write
 
 Exit status is 1 when the fixture no longer matches the schemas, and the diff
 names the offending keys.
@@ -27,18 +27,18 @@ SENTINEL = "__NO_DEFAULT__"
 # (schema file, dot-path prefix). A namespace schema describes the subtree under
 # its own name, so its keys are prefixed on the way in.
 SOURCES: list[tuple[str, str]] = [
-    ("schemas/apcore-config.schema.json", ""),
-    ("schemas/defaults.schema.json", ""),
-    ("schemas/sys-modules.schema.json", "sys_modules"),
+    ("apcore-config.schema.json", ""),
+    ("defaults.schema.json", ""),
+    ("sys-modules.schema.json", "sys_modules"),
 ]
 
 # The default table an SDK must reproduce verbatim. defaults.schema.json exists
 # to declare it; apcore-config.schema.json's `default:` annotations document the
 # user-facing config file and are not the SDK's table.
-DEFAULT_TABLE_SOURCE = "schemas/defaults.schema.json"
+DEFAULT_TABLE_SOURCE = "defaults.schema.json"
 
 
-def schema_store() -> dict:
+def schema_store(schema_dir: Path) -> dict:
     """Every schema in `schemas/`, keyed by basename and by `$id`.
 
     `$id` is a canonical identifier, not a fetch instruction. Without a local
@@ -49,7 +49,7 @@ def schema_store() -> dict:
     that file separately. Silent degradation that still exits 0.
     """
     store: dict = {}
-    for path in sorted((REPO / "schemas").glob("*.schema.json")):
+    for path in sorted(schema_dir.glob("*.schema.json")):
         doc = json.loads(path.read_text())
         store[path.name] = doc
         if "$id" in doc:
@@ -113,21 +113,20 @@ def flatten(schema: dict, defs: dict, prefix: str = "", out: dict | None = None,
     return out
 
 
-def load(rel: str, prefix: str = "", store: dict | None = None) -> dict:
-    doc = json.loads((REPO / rel).read_text())
+def load(doc: dict, prefix: str, store: dict) -> dict:
     return flatten(doc, doc.get("$defs", {}), prefix, store=store)
 
 
-def derive() -> dict:
-    store = schema_store()
+def derive(schema_dir: Path) -> dict:
+    store = schema_store(schema_dir)
     allowed: dict = {}
     for rel, prefix in SOURCES:
-        allowed.update(load(rel, prefix, store))
+        allowed.update(load(store[rel], prefix, store))
     # sys-modules.schema.json is reached twice — once through apcore-config's
     # $defs/SysModulesConfig delegation, once as its own SOURCES entry. Both
     # yield the same prefixed paths, so the merge is idempotent; the explicit
     # entry stays because §9.10 names it a canonical source in its own right.
-    canon = {k: v for k, v in load(DEFAULT_TABLE_SOURCE, "", store).items() if v != SENTINEL}
+    canon = {k: v for k, v in load(store[DEFAULT_TABLE_SOURCE], "", store).items() if v != SENTINEL}
     return {
         "allowed_keys": sorted(allowed),
         "canonical_defaults": dict(sorted(canon.items())),
@@ -136,17 +135,20 @@ def derive() -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--kit-root", type=Path, help="use Kit's host schemas and fixture")
     ap.add_argument("--write", action="store_true", help="regenerate instead of verifying")
     args = ap.parse_args()
 
-    derived = derive()
-    fixture = json.loads(FIXTURE.read_text())
+    root = args.kit_root or REPO
+    fixture_path = root / "conformance/config/config_key_governance.json" if args.kit_root else FIXTURE
+    derived = derive(root / "schemas")
+    fixture = json.loads(fixture_path.read_text())
 
     if args.write:
         fixture["allowed_keys"] = derived["allowed_keys"]
         fixture["canonical_defaults"] = derived["canonical_defaults"]
-        FIXTURE.write_text(json.dumps(fixture, indent=2, ensure_ascii=False) + "\n")
-        print(f"regenerated {FIXTURE.relative_to(REPO)}: "
+        fixture_path.write_text(json.dumps(fixture, indent=2, ensure_ascii=False) + "\n")
+        print(f"regenerated {fixture_path}: "
               f"{len(derived['allowed_keys'])} allowed keys, "
               f"{len(derived['canonical_defaults'])} canonical defaults")
         return 0
@@ -176,7 +178,8 @@ def main() -> int:
             print(f"canonical_defaults {key}: fixture={fx[key]!r} schema={dv[key]!r}", file=sys.stderr)
 
     if failed:
-        print("\nRun: python3 conformance/generate_config_key_governance.py --write",
+        kit_arg = f" --kit-root {args.kit_root}" if args.kit_root else ""
+        print(f"\nRun: python3 conformance/generate_config_key_governance.py{kit_arg} --write",
               file=sys.stderr)
         return 1
 

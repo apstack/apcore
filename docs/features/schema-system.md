@@ -4,6 +4,9 @@ description: "Schema loading, validation, reference resolution, schema extension
 
 # Schema System
 
+!!! info "0.35 Architecture Transition"
+    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, pure in-memory Draft 2020-12 validation, hardening, in-memory JSON Pointer `$ref` resolution, protocol-neutral `to_strict_schema()`, `SchemaExporter`, and `x-sensitive` redaction remain in **Core**; file-based `SchemaLoader`, file `$ref` loading, and the shared zero-heavy-dependency `openai_strict` validator (consumed by both `BindingLoader` and `apcore-kit/mcp` converters) migrate to **`apcore-kit/toolkit`**. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §4 Schema Specification.
 
@@ -49,18 +52,8 @@ The Schema System loads, validates, resolves (`$ref`) and exports the input/outp
     // SchemaStrategy.NATIVE_FIRST, SchemaStrategy.YAML_ONLY
     console.log(strategy); // "yaml_first"
     ```
-=== "Rust"
-    ```rust
-    use apcore::schema::SchemaStrategy;
-
-    fn main() {
-        let strategy = SchemaStrategy::YamlFirst;
-        // SchemaStrategy::NativeFirst, SchemaStrategy::YamlOnly
-        println!("{strategy:?}");
-    }
-    ```
-
-In practice the strategy is set with the `schema.strategy` config key rather than in code.
+Rust has no in-memory `SchemaStrategy` value in `0.35.0`; the strategy is a host configuration
+choice applied by the file-loading layer in [Kit Toolkit](https://apcore-kit.apstack.org/spec/toolkit-discovery/). In Python and TypeScript it is set with the `schema.strategy` config key rather than in code.
 
 ### RefResolver
 
@@ -131,7 +124,7 @@ the adapter layer ([§4.17](../spec/protocol-spec.md#417-export-profiles)).
     }
     ```
 
-`Registry.export_schema(module_id, strict)` exports a registered module's input and output schemas in the generic shape; pass `strict=true` to apply strict-mode conversion.
+`Registry.export_schema(module_id, strict)` exports a registered module's input and output schemas in the generic shape; pass `strict=true` to apply strict-mode conversion. Core serialization is **JSON-only**; YAML is a host/toolkit concern, so Core carries no PyYAML/js-yaml dependency.
 
 ### LLM extension fields
 
@@ -272,9 +265,10 @@ Resolved schemas are cached in two levels: module ID → content hash, and conte
 
 === "Python"
     ```python
-    from apcore.config import Config
-    from apcore.schema import SchemaLoader, SchemaValidator
+    from apcore.schema import SchemaValidator
     from apcore.schema.strict import to_strict_schema
+    from apcore_kit.config import Config
+    from apcore_kit.toolkit import SchemaLoader
 
     # The loader reads schema.root / schema.strategy from the Config;
     # load() takes a MODULE ID, not a file path.
@@ -294,8 +288,8 @@ Resolved schemas are cached in two levels: module ID → content hash, and conte
 === "TypeScript"
     ```typescript
     import { SchemaValidator, toStrictSchema } from "apcore-js";
-    import { Config } from "apcore-js/config";
-    import { SchemaLoader } from "apcore-js/full";
+    import { Config } from "apcore-kit/config";
+    import { SchemaLoader } from "apcore-kit/toolkit";
 
     // The loader reads schema.root / schema.strategy from the Config;
     // load() takes a MODULE ID and is synchronous.
@@ -316,13 +310,13 @@ Resolved schemas are cached in two levels: module ID → content hash, and conte
 === "Rust"
     ```rust
     use apcore::errors::ModuleError;
-    use apcore::schema::{to_strict_schema, SchemaLoader, SchemaValidator};
-    use apcore::Config;
+    use apcore::schema::{to_strict_schema, SchemaValidator};
+    use apcore_kit::{config::Config, toolkit::SchemaLoader};
     use serde_json::json;
 
     fn main() -> Result<(), ModuleError> {
         // with_config() reads schema.root / schema.strategy; load() takes a MODULE ID.
-        let config = Config::from_defaults();
+        let config = Config::default();
         let mut loader = SchemaLoader::with_config(&config, None);
         let schema_def = loader.load("executor.email.send_email")?;
 
@@ -404,7 +398,8 @@ Cross-language fixtures in `conformance/fixtures/`: `schema_validation.json`, `s
 |---|---|---|---|
 | Python | `RefResolver(schemas_dir, max_depth=32)` | `resolve(schema, current_file=None)` | `resolve_ref(ref_string, current_file, ...)` |
 | TypeScript | `new RefResolver(schemasDir, maxDepth = 32)` | `resolve(schema, currentFile?)` | `resolveRef(refString, currentFile, ...)` |
-| Rust | `RefResolver::new()` / `RefResolver::with_max_depth(n)`, then `.with_schemas_dir(dir)` / `.with_current_file(file)` | `resolve(&schema)` | — |
+| Rust Core | `InMemoryRefResolver::new(documents, max_depth)` | `resolve(&schema)` | — |
+| Rust Kit | `FileRefResolver::new()` / `FileRefResolver::with_max_depth(n)`, then `.with_schemas_dir(dir)` / `.with_current_file(file)` | `resolve(&schema)` | — |
 
 `SchemaLoader` builds its resolver from `schema.root` and `schema.max_ref_depth`; most callers never construct one directly.
 

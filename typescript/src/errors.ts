@@ -23,9 +23,6 @@ export const USER_FIXABLE_BY_CODE: Readonly<Record<string, boolean>> = Object.fr
   GENERAL_INVALID_INPUT: true,
   MODULE_NOT_FOUND: true,
   VERSION_CONSTRAINT_INVALID: true,
-  BINDING_SCHEMA_INFERENCE_FAILED: true,
-  BINDING_SCHEMA_MODE_CONFLICT: true,
-  BINDING_STRICT_SCHEMA_INCOMPATIBLE: true,
   DEPENDENCY_NOT_FOUND: true,
   DEPENDENCY_VERSION_MISMATCH: true,
   // Governance / system / structural / transient — not caller-fixable by input:
@@ -202,25 +199,6 @@ export class ConfigError extends ModuleError {
       options?.suggestion,
     );
     this.name = 'ConfigError';
-  }
-}
-
-export class ACLRuleError extends ModuleError {
-  static override readonly DEFAULT_RETRYABLE: boolean | null = false;
-
-  constructor(message: string, options?: ErrorOptions) {
-    super(
-      'ACL_RULE_ERROR',
-      message,
-      {},
-      options?.cause,
-      options?.traceId,
-      options?.retryable,
-      options?.aiGuidance,
-      options?.userFixable,
-      options?.suggestion,
-    );
-    this.name = 'ACLRuleError';
   }
 }
 
@@ -544,205 +522,6 @@ export class InvalidInputError extends ModuleError {
   }
 }
 
-export class BindingInvalidTargetError extends ModuleError {
-  static override readonly DEFAULT_RETRYABLE: boolean | null = false;
-
-  constructor(target: string, options?: ErrorOptions) {
-    super(
-      'BINDING_INVALID_TARGET',
-      `Invalid binding target '${target}'. Expected format: 'module.path:callable_name'.`,
-      { target },
-      options?.cause,
-      options?.traceId,
-      options?.retryable,
-      options?.aiGuidance,
-      options?.userFixable,
-      options?.suggestion,
-    );
-    this.name = 'BindingInvalidTargetError';
-  }
-}
-
-export class BindingModuleNotFoundError extends ModuleError {
-  static override readonly DEFAULT_RETRYABLE: boolean | null = false;
-
-  constructor(modulePath: string, options?: ErrorOptions) {
-    super(
-      'BINDING_MODULE_NOT_FOUND',
-      `Cannot import module '${modulePath}'.`,
-      { modulePath },
-      options?.cause,
-      options?.traceId,
-      options?.retryable,
-      options?.aiGuidance,
-      options?.userFixable,
-      options?.suggestion,
-    );
-    this.name = 'BindingModuleNotFoundError';
-  }
-}
-
-export class BindingCallableNotFoundError extends ModuleError {
-  static override readonly DEFAULT_RETRYABLE: boolean | null = false;
-
-  constructor(callableName: string, modulePath: string, options?: ErrorOptions) {
-    super(
-      'BINDING_CALLABLE_NOT_FOUND',
-      `Cannot find callable '${callableName}' in module '${modulePath}'.`,
-      { callableName, modulePath },
-      options?.cause,
-      options?.traceId,
-      options?.retryable,
-      options?.aiGuidance,
-      options?.userFixable,
-      options?.suggestion,
-    );
-    this.name = 'BindingCallableNotFoundError';
-  }
-}
-
-export class BindingNotCallableError extends ModuleError {
-  static override readonly DEFAULT_RETRYABLE: boolean | null = false;
-
-  constructor(target: string, options?: ErrorOptions) {
-    super(
-      'BINDING_NOT_CALLABLE',
-      `Resolved target '${target}' is not callable.`,
-      { target },
-      options?.cause,
-      options?.traceId,
-      options?.retryable,
-      options?.aiGuidance,
-      options?.userFixable,
-      options?.suggestion,
-    );
-    this.name = 'BindingNotCallableError';
-  }
-}
-
-export class BindingSchemaInferenceFailedError extends ModuleError {
-  static override readonly DEFAULT_RETRYABLE: boolean | null = false;
-
-  constructor(
-    target: string,
-    moduleId?: string,
-    filePath?: string,
-    remediation?: string,
-    options?: ErrorOptions,
-  ) {
-    const loc = filePath ? `${filePath}: ` : '';
-    const modPart = moduleId ? `binding '${moduleId}' ` : '';
-    const rem =
-      remediation ??
-      'no schema source detected. Provide one of: target input/output as TypeBox schemas, zod schemas, ' +
-        'class-validator-decorated DTO, or use the typia adapter. ' +
-        'Alternatively specify input_schema/output_schema explicitly.';
-    super(
-      'BINDING_SCHEMA_INFERENCE_FAILED',
-      `${loc}${modPart}auto schema inference failed for target '${target}'. ${rem} See protocol-spec §5.12.5`,
-      { target, moduleId, filePath },
-      options?.cause,
-      options?.traceId,
-      options?.retryable,
-      options?.aiGuidance,
-      options?.userFixable,
-      options?.suggestion,
-    );
-    this.name = 'BindingSchemaInferenceFailedError';
-  }
-}
-
-/**
- * Deprecated alias for {@link BindingSchemaInferenceFailedError}.
- * Per protocol-spec §5.12.8, the canonical name is
- * BindingSchemaInferenceFailedError. Emits a one-shot deprecation warning on
- * first construction.
- *
- * The removal target is **1.0.0**. An earlier revision of this comment also
- * named 0.20.0 in its prose while the `@deprecated` tag said 1.0.0; 0.20.0
- * shipped in May 2026 with the alias still present, so the prose deadline was
- * both contradictory and already lapsed. 1.0.0 is the operative one.
- *
- * @deprecated Will be removed in 1.0.0. Use {@link BindingSchemaInferenceFailedError} instead.
- */
-let _bindingSchemaMissingWarned = false;
-export class BindingSchemaMissingError extends BindingSchemaInferenceFailedError {
-  constructor(
-    target: string,
-    moduleId?: string,
-    filePath?: string,
-    remediation?: string,
-    options?: ErrorOptions,
-  ) {
-    super(target, moduleId, filePath, remediation, options);
-    if (!_bindingSchemaMissingWarned) {
-      _bindingSchemaMissingWarned = true;
-      console.warn(
-        '[apcore:errors] BindingSchemaMissingError is deprecated and scheduled for removal in 0.20.0. ' +
-          'Use BindingSchemaInferenceFailedError instead. See protocol-spec §5.12.8',
-      );
-    }
-  }
-}
-
-export class BindingSchemaModeConflictError extends ModuleError {
-  static override readonly DEFAULT_RETRYABLE: boolean | null = false;
-
-  constructor(moduleId: string, modesListed: string[], filePath?: string, options?: ErrorOptions) {
-    const loc = filePath ? `${filePath}: ` : '';
-    super(
-      'BINDING_SCHEMA_MODE_CONFLICT',
-      `${loc}binding '${moduleId}' specifies multiple schema modes (${modesListed.join(', ')}). ` +
-        'Choose one. See protocol-spec §5.12.2',
-      { moduleId, modesListed, filePath },
-      options?.cause,
-      options?.traceId,
-      options?.retryable,
-      options?.aiGuidance,
-      options?.userFixable,
-      options?.suggestion,
-    );
-    this.name = 'BindingSchemaModeConflictError';
-  }
-}
-
-/**
- * Raised when auto_schema: strict is requested but the inferred schema contains
- * features incompatible with strict mode (e.g., `anyOf`, `oneOf`, recursive `$ref`).
- * See protocol-spec §5.12.5.
- */
-export class BindingStrictSchemaIncompatibleError extends ModuleError {
-  static override readonly DEFAULT_RETRYABLE: boolean | null = false;
-
-  constructor(
-    moduleId: string,
-    featuresListed: string[],
-    filePath?: string,
-    line?: number,
-    options?: ErrorOptions,
-  ) {
-    const loc = filePath ? (line !== undefined ? `${filePath}:${line}: ` : `${filePath}: `) : '';
-    super(
-      'BINDING_STRICT_SCHEMA_INCOMPATIBLE',
-      `${loc}binding '${moduleId}' uses auto_schema: strict but inferred schema ` +
-        `contains incompatible features: ${featuresListed.join(', ')}. ` +
-        'See protocol-spec §5.12.5',
-      { moduleId, featuresListed, filePath, line },
-      options?.cause,
-      options?.traceId,
-      options?.retryable,
-      options?.aiGuidance,
-      options?.userFixable,
-      options?.suggestion,
-    );
-    this.name = 'BindingStrictSchemaIncompatibleError';
-  }
-}
-
-/**
- * Raised when a function parameter has no type annotation or a forward
- * reference cannot be resolved during auto-schema inference.
- */
 export class FuncMissingTypeHintError extends ModuleError {
   static override readonly DEFAULT_RETRYABLE: boolean | null = false;
 
@@ -783,25 +562,6 @@ export class FuncMissingReturnTypeError extends ModuleError {
       options?.suggestion,
     );
     this.name = 'FuncMissingReturnTypeError';
-  }
-}
-
-export class BindingFileInvalidError extends ModuleError {
-  static override readonly DEFAULT_RETRYABLE: boolean | null = false;
-
-  constructor(filePath: string, reason: string, options?: ErrorOptions) {
-    super(
-      'BINDING_FILE_INVALID',
-      `Invalid binding file '${filePath}': ${reason}`,
-      { filePath, reason },
-      options?.cause,
-      options?.traceId,
-      options?.retryable,
-      options?.aiGuidance,
-      options?.userFixable,
-      options?.suggestion,
-    );
-    this.name = 'BindingFileInvalidError';
   }
 }
 
@@ -1060,8 +820,8 @@ export class CallBudgetExceededError extends ModuleError {
 export class PolicyEvaluationError extends ModuleError {
   static override readonly DEFAULT_RETRYABLE = true;
 
-  constructor(moduleId: string) {
-    super(ErrorCodes.POLICY_EVALUATION_ERROR, 'The invocation policy could not be evaluated.', { moduleId },
+  constructor(moduleId: string, message?: string) {
+    super(ErrorCodes.POLICY_EVALUATION_ERROR, message ?? 'The invocation policy could not be evaluated.', { moduleId },
       undefined, undefined, undefined, undefined, false);
     this.name = 'PolicyEvaluationError';
   }
@@ -1200,75 +960,6 @@ export class ErrorFormatterDuplicateError extends ModuleError {
   }
 }
 
-export class TaskLimitExceededError extends ModuleError {
-  static override readonly DEFAULT_RETRYABLE: boolean | null = true;
-
-  constructor(maxTasks: number, options?: ErrorOptions) {
-    super(
-      'TASK_LIMIT_EXCEEDED',
-      `Task limit reached (${maxTasks})`,
-      { maxTasks },
-      options?.cause,
-      options?.traceId,
-      options?.retryable,
-      options?.aiGuidance,
-      options?.userFixable,
-      options?.suggestion,
-    );
-    this.name = 'TaskLimitExceededError';
-  }
-}
-
-/**
- * Raised when a `TaskStore` backend is unreachable or refuses an operation.
- *
- * Spec v1.50.0, D-92. `async-tasks.md` declares
- * `TaskStoreError(code=TASK_STORE_UNAVAILABLE)` on eight surfaces — every
- * `TaskStore` method and every `AsyncTaskManager` method that touches the
- * store — and no SDK defined it, so no caller could ever catch it. A declared
- * error type that no implementation can raise is the "declared surface reaches
- * no mechanism" shape PROTOCOL_SPEC §9.1.3 forbids for configuration keys, here
- * applied to an error contract.
- *
- * The bundled {@link InMemoryTaskStore} cannot fail and therefore never raises
- * this; that is exactly why the type is **exported** rather than merely raised
- * internally. The hosts who need it are the ones writing the network-backed
- * stores the contract was written for: they raise it, and `AsyncTaskManager`
- * propagates it (D-81) rather than mapping a store outage onto "task not found"
- * / an empty list / a `cancel` that returns true for a save that never landed.
- *
- * Landed here late: D-92 was implemented in apcore-python in the v1.50.0 wave
- * and missed in this SDK and apcore-rust. Nothing noticed until
- * `error_codes.json` gained a case asserting that the code is framework-reserved
- * — an SDK that has never defined it does not collide, so the case is red for
- * exactly the state the decision corrects.
- */
-export class TaskStoreError extends ModuleError {
-  static override readonly DEFAULT_RETRYABLE: boolean | null = true;
-
-  constructor(operation = '', reason = '', options?: ErrorOptions) {
-    let detail = operation
-      ? `TaskStore operation '${operation}' failed`
-      : 'TaskStore is unavailable';
-    if (reason) detail = `${detail}: ${reason}`;
-    const details: Record<string, unknown> = {};
-    if (operation) details['operation'] = operation;
-    if (reason) details['reason'] = reason;
-    super(
-      'TASK_STORE_UNAVAILABLE',
-      detail,
-      Object.keys(details).length > 0 ? details : undefined,
-      options?.cause,
-      options?.traceId,
-      options?.retryable,
-      options?.aiGuidance,
-      options?.userFixable,
-      options?.suggestion,
-    );
-    this.name = 'TaskStoreError';
-  }
-}
-
 export class VersionConstraintError extends ModuleError {
   static override readonly DEFAULT_RETRYABLE: boolean | null = false;
 
@@ -1338,36 +1029,6 @@ export class InvalidSegmentError extends ModuleError {
   }
 }
 
-export class CircuitBreakerOpenError extends ModuleError {
-  // The circuit closes again after its recovery window, so the same call
-  // later may succeed (protocol-spec §8.6, D-135).
-  static override readonly DEFAULT_RETRYABLE: boolean | null = true;
-
-  constructor(moduleId: string, callerId: string | null = null, options?: ErrorOptions) {
-    super(
-      'CIRCUIT_BREAKER_OPEN',
-      `Circuit breaker OPEN for module '${moduleId}' (caller: ${callerId ?? 'unknown'}). Wait for the recovery window.`,
-      { moduleId, callerId },
-      options?.cause,
-      options?.traceId,
-      options?.retryable,
-      options?.aiGuidance ??
-        `The circuit breaker for '${moduleId}' is open due to high error rates. The module call was short-circuited. Wait for the recovery window to elapse before retrying.`,
-      options?.userFixable,
-      options?.suggestion,
-    );
-    this.name = 'CircuitBreakerOpenError';
-  }
-
-  get moduleId(): string {
-    return this.details['moduleId'] as string;
-  }
-
-  get callerId(): string | null {
-    return this.details['callerId'] as string | null;
-  }
-}
-
 export class IdTooLongError extends ModuleError {
   static override readonly DEFAULT_RETRYABLE: boolean | null = false;
 
@@ -1390,10 +1051,15 @@ export class IdTooLongError extends ModuleError {
 export class ModuleReloadConflictError extends ModuleError {
   static override readonly DEFAULT_RETRYABLE: boolean | null = false;
 
-  constructor(options?: ErrorOptions) {
+  constructor(messageOrOptions?: string | ErrorOptions, maybeOptions?: ErrorOptions) {
+    const message =
+      typeof messageOrOptions === 'string'
+        ? messageOrOptions
+        : "'module_id' and 'path_filter' are mutually exclusive; provide exactly one";
+    const options = typeof messageOrOptions === 'string' ? maybeOptions : messageOrOptions;
     super(
       'MODULE_RELOAD_CONFLICT',
-      "'module_id' and 'path_filter' are mutually exclusive; provide exactly one",
+      message,
       {},
       options?.cause,
       options?.traceId,
@@ -1406,63 +1072,63 @@ export class ModuleReloadConflictError extends ModuleError {
   }
 }
 
-export class SysModuleRegistrationError extends ModuleError {
+export class AuditReservationError extends ModuleError {
   static override readonly DEFAULT_RETRYABLE: boolean | null = false;
 
-  constructor(moduleId: string, cause?: Error, options?: ErrorOptions) {
+  constructor(
+    message = 'Pre-dispatch audit reservation failed',
+    details?: Record<string, unknown>,
+    options?: ErrorOptions,
+  ) {
+    const payload: Record<string, unknown> = {
+      execution_state: 'not_executed',
+      executed: false,
+      audit_status: 'reservation_failed',
+      ...(details ?? {}),
+    };
     super(
-      'SYS_MODULE_REGISTRATION_FAILED',
-      `System module registration failed: ${moduleId}`,
-      { moduleId },
-      cause ?? options?.cause,
-      options?.traceId,
-      options?.retryable,
-      options?.aiGuidance,
-      options?.userFixable,
-      options?.suggestion,
-    );
-    this.name = 'SysModuleRegistrationError';
-  }
-}
-
-/**
- * Raised when an APCore client method requires sys_modules to be enabled.
- *
- * Cross-language equivalent of Rust's `ModuleError(code=SysModulesDisabled)`
- * and Python's `SysModulesDisabledError`. Replaces bare `Error` in
- * `APCore.on/off/disable/enable` so callers can dispatch on
- * `error.code === 'SYS_MODULES_DISABLED'` instead of catching generic
- * `Error`.
- */
-export class SysModulesDisabledError extends ModuleError {
-  static override readonly DEFAULT_RETRYABLE: boolean | null = false;
-
-  constructor(message: string, options?: ErrorOptions) {
-    super(
-      'SYS_MODULES_DISABLED',
+      'AUDIT_RESERVATION_FAILED',
       message,
-      undefined,
+      payload,
       options?.cause,
       options?.traceId,
-      options?.retryable,
+      false,
       options?.aiGuidance,
-      options?.userFixable,
+      options?.userFixable ?? false,
       options?.suggestion,
     );
-    this.name = 'SysModulesDisabledError';
+    this.name = 'AuditReservationError';
   }
 }
 
-/**
- * Raised when `TraceContext.inject` gets a `parentId` override that is not 16
- * lowercase hex characters (`^[0-9a-f]{16}$`).
- *
- * `userFixable` defaults to `true` on the class rather than through
- * `USER_FIXABLE_BY_CODE`, because that map is asserted equal to
- * `error_recovery_metadata.json`, which does not enumerate this code. The value
- * matches apcore-python `InvalidParentIdError` and apcore-rust
- * `user_fixable_for_code`: the caller fixes it by passing a valid span id.
- */
+export class AuditPostCommitError extends ModuleError {
+  static override readonly DEFAULT_RETRYABLE: boolean | null = false;
+
+  constructor(
+    message = 'Post-dispatch audit outcome recording failed',
+    details?: Record<string, unknown>,
+    options?: ErrorOptions,
+  ) {
+    const payload: Record<string, unknown> = {
+      ...(details ?? {}),
+      audit_status: (details?.['audit_status'] as string | undefined) ?? 'post_commit_failed',
+      retryable: false,
+    };
+    super(
+      'AUDIT_POST_COMMIT_FAILED',
+      message,
+      payload,
+      options?.cause,
+      options?.traceId,
+      false,
+      options?.aiGuidance,
+      options?.userFixable ?? false,
+      options?.suggestion,
+    );
+    this.name = 'AuditPostCommitError';
+  }
+}
+
 export class InvalidParentIdError extends ModuleError {
   static override readonly DEFAULT_RETRYABLE: boolean | null = false;
 
@@ -1582,7 +1248,6 @@ export const ErrorCodes = Object.freeze({
   CONFIG_BIND_ERROR: 'CONFIG_BIND_ERROR',
   CONFIG_ENV_MAP_CONFLICT: 'CONFIG_ENV_MAP_CONFLICT' as const,
   ERROR_FORMATTER_DUPLICATE: 'ERROR_FORMATTER_DUPLICATE',
-  ACL_RULE_ERROR: 'ACL_RULE_ERROR',
   ACL_DENIED: 'ACL_DENIED',
   MODULE_NOT_FOUND: 'MODULE_NOT_FOUND',
   MODULE_DISABLED: 'MODULE_DISABLED',
@@ -1605,20 +1270,13 @@ export const ErrorCodes = Object.freeze({
   INVALID_MODULE_ID: 'INVALID_MODULE_ID',
   FUNC_MISSING_TYPE_HINT: 'FUNC_MISSING_TYPE_HINT',
   FUNC_MISSING_RETURN_TYPE: 'FUNC_MISSING_RETURN_TYPE',
-  BINDING_INVALID_TARGET: 'BINDING_INVALID_TARGET',
-  BINDING_MODULE_NOT_FOUND: 'BINDING_MODULE_NOT_FOUND',
-  BINDING_CALLABLE_NOT_FOUND: 'BINDING_CALLABLE_NOT_FOUND',
-  BINDING_NOT_CALLABLE: 'BINDING_NOT_CALLABLE',
-  BINDING_SCHEMA_MISSING: 'BINDING_SCHEMA_MISSING',
-  BINDING_SCHEMA_INFERENCE_FAILED: 'BINDING_SCHEMA_INFERENCE_FAILED',
-  BINDING_SCHEMA_MODE_CONFLICT: 'BINDING_SCHEMA_MODE_CONFLICT',
-  BINDING_STRICT_SCHEMA_INCOMPATIBLE: 'BINDING_STRICT_SCHEMA_INCOMPATIBLE',
-  BINDING_FILE_INVALID: 'BINDING_FILE_INVALID',
   CIRCULAR_DEPENDENCY: 'CIRCULAR_DEPENDENCY',
   MIDDLEWARE_CHAIN_ERROR: 'MIDDLEWARE_CHAIN_ERROR',
   APPROVAL_DENIED: 'APPROVAL_DENIED',
   APPROVAL_TIMEOUT: 'APPROVAL_TIMEOUT',
   APPROVAL_PENDING: 'APPROVAL_PENDING',
+  AUDIT_RESERVATION_FAILED: 'AUDIT_RESERVATION_FAILED',
+  AUDIT_POST_COMMIT_FAILED: 'AUDIT_POST_COMMIT_FAILED',
   POLICY_DENIED: 'POLICY_DENIED',
   POLICY_EVALUATION_ERROR: 'POLICY_EVALUATION_ERROR',
   VERSION_INCOMPATIBLE: 'VERSION_INCOMPATIBLE',
@@ -1626,17 +1284,11 @@ export const ErrorCodes = Object.freeze({
   GENERAL_NOT_IMPLEMENTED: 'GENERAL_NOT_IMPLEMENTED',
   DEPENDENCY_NOT_FOUND: 'DEPENDENCY_NOT_FOUND',
   DEPENDENCY_VERSION_MISMATCH: 'DEPENDENCY_VERSION_MISMATCH',
-  TASK_LIMIT_EXCEEDED: 'TASK_LIMIT_EXCEEDED',
-  TASK_STORE_UNAVAILABLE: 'TASK_STORE_UNAVAILABLE',
-  REAPER_ALREADY_RUNNING: 'REAPER_ALREADY_RUNNING',
   VERSION_CONSTRAINT_INVALID: 'VERSION_CONSTRAINT_INVALID',
   MODULE_ID_CONFLICT: 'MODULE_ID_CONFLICT',
   INVALID_SEGMENT: 'INVALID_SEGMENT',
   ID_TOO_LONG: 'ID_TOO_LONG',
-  CIRCUIT_BREAKER_OPEN: 'CIRCUIT_BREAKER_OPEN',
   MODULE_RELOAD_CONFLICT: 'MODULE_RELOAD_CONFLICT',
-  SYS_MODULE_REGISTRATION_FAILED: 'SYS_MODULE_REGISTRATION_FAILED',
-  SYS_MODULES_DISABLED: 'SYS_MODULES_DISABLED',
   DUPLICATE_MODULE_ID: 'DUPLICATE_MODULE_ID',
   STREAMING_INTERFACE_MISMATCH: 'STREAMING_INTERFACE_MISMATCH',
   CONTEXT_BINDING_ERROR: 'CONTEXT_BINDING_ERROR',

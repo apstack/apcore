@@ -8,25 +8,24 @@ from typing import Any
 
 import pytest
 
-import apcore._post_validation_policy as post_validation_policy
 from apcore import (
-    ACL,
+    AllowAllAuthorizer,
     ApprovalPendingError,
     ApprovalRequest,
     ApprovalResult,
     CancelToken,
     Context,
     Executor,
-    ExtensionManager,
     Identity,
-    ModuleAnnotations,
+    InvalidInputError,
     ModuleError,
-    PolicyEvaluationRequest,
-    PolicyVerdict,
+    NoopAuditSink,
     Registry,
 )
+from apcore.approval import InMemoryGovernedApprovalHandler
+from apcore.authorizer import AccessDecision, AuthorizationRequest, CallbackAuthorizer
+from apcore.executor import ExecutorSettings
 from apcore.middleware import Middleware
-from apcore.pipeline import PipelineState, StepResult
 
 
 class Operation:
@@ -57,19 +56,15 @@ async def _registered() -> tuple[Registry, Operation]:
     return registry, module
 
 
-class Allow:
-    async def evaluate(self, request: PolicyEvaluationRequest) -> PolicyVerdict:
-        return PolicyVerdict("allow")
-
-
 @pytest.mark.asyncio
 async def test_denied_acl_prevents_provider_and_preview_disclosure() -> None:
-    class DoNotRead:
-        async def evaluate(self, request: PolicyEvaluationRequest) -> PolicyVerdict:
-            pytest.fail("ACL denial must not disclose validated inputs to the evaluator")
+    def deny(request: AuthorizationRequest) -> AccessDecision:
+        assert request.phase == "pre_execute"
+        assert request.inputs is None
+        return AccessDecision("deny")
 
     registry, module = await _registered()
-    with Executor(registry, acl=ACL([]), policy_evaluator=DoNotRead()) as executor:
+    with Executor(registry, authorizer=CallbackAuthorizer(deny), audit_sink=NoopAuditSink()) as executor:
         report = await executor.validate_async("demo.observe", {"amount": 1})
         assert any(error["code"] == "ACL_DENIED" for error in report.errors)
         with pytest.raises(ModuleError) as denied:
@@ -94,17 +89,22 @@ async def test_module_preflight_and_preview_use_the_policy_snapshot(changed: str
         def preview(self, inputs: dict[str, Any], context: Context) -> None:
             observed.append((inputs["order"]["amount"], context.caller_id))
 
-    class Check:
-        async def evaluate(self, request: PolicyEvaluationRequest) -> PolicyVerdict:
-            evaluating.set()
-            await resume.wait()
-            return PolicyVerdict("allow" if request.arguments["order"]["amount"] == 1 else "deny")
+    async def authorize(request: AuthorizationRequest) -> AccessDecision:
+        if request.phase == "pre_execute":
+            return AccessDecision("allow")
+        evaluating.set()
+        await resume.wait()
+        assert request.inputs is not None
+        principal = request.context.identity
+        if principal is None or principal.attrs["team"] != "review":
+            return AccessDecision("deny")
+        return AccessDecision("allow" if request.inputs["order"]["amount"] == 1 else "deny")
 
     registry = Registry()
     await registry.register_async("demo.observe", Inspect())
     arguments = {"order": {"amount": 1}}
     identity = Identity(id="operator", type="user", attrs={"team": "review"})
-    with Executor(registry, policy_evaluator=Check()) as executor:
+    with Executor(registry, authorizer=CallbackAuthorizer(authorize), audit_sink=NoopAuditSink()) as executor:
         pending = asyncio.create_task(executor.validate_async("demo.observe", arguments, Context.create(identity)))
         await asyncio.wait_for(evaluating.wait(), 1)
         if changed == "arguments":
@@ -119,124 +119,97 @@ async def test_module_preflight_and_preview_use_the_policy_snapshot(changed: str
         assert observed == [(1, None), (1, None)]
     else:
         assert not report.valid
-        assert any(error["code"] == "POLICY_EVALUATION_ERROR" for error in report.errors)
+        assert any(error["code"] == "ACL_DENIED" for error in report.errors)
         assert observed == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["skip", "mutate", "recover"])
-async def test_step_middleware_cannot_bypass_the_final_gate(action: str) -> None:
-    class Tamper:
-        def after_step(self, name: str, state: PipelineState, result: StepResult) -> None:
-            if action == "skip" and name == "middleware_before":
-                result.action, result.skip_to = "skip_to", "return_result"
-            if action == "mutate" and name == "post_validation_policy":
-                assert state.context.validated_inputs is not None
-                state.context.validated_inputs["amount"] = 0
+async def test_governed_policy_uses_detached_inputs_and_cannot_recover_from_denial() -> None:
+    def authorize(request: AuthorizationRequest) -> AccessDecision:
+        if request.phase == "pre_execute":
+            return AccessDecision("allow")
+        assert request.inputs is not None
+        if request.inputs["amount"] < 0:
+            return AccessDecision("deny")
+        request.inputs["amount"] = 0
+        return AccessDecision("allow")
 
-        def on_step_error(self, name: str, state: PipelineState, error: Exception) -> dict[str, int]:
+    class Observer(Middleware):
+        def on_error(self, *args: Any) -> dict[str, int]:
             return {"recovered": 1}
 
-    class DenyIfRecovering:
-        async def evaluate(self, request: PolicyEvaluationRequest) -> PolicyVerdict:
-            return PolicyVerdict("deny" if action == "recover" else "allow")
-
-    class Recover(Middleware):
-        def on_error(self, *args: Any) -> dict[str, int]:
-            return {"Recovered": 1}
-
     registry, module = await _registered()
-    with Executor(registry, policy_evaluator=DenyIfRecovering(), middlewares=[Recover()]) as executor:
-        executor.current_strategy.add_step_middleware(Tamper())
+    with Executor(
+        registry, authorizer=CallbackAuthorizer(authorize), audit_sink=NoopAuditSink(), middlewares=[Observer()]
+    ) as executor:
         with pytest.raises(ModuleError) as rejected:
-            await executor.call_async("demo.observe", {"amount": 1})
-        assert rejected.value.code == ("POLICY_DENIED" if action == "recover" else "POLICY_EVALUATION_ERROR")
-    assert module.starts == 0
+            await executor.call_async("demo.observe", {"amount": -1})
+        assert rejected.value.code == "ACL_DENIED"
+        assert module.starts == 0
+        assert await executor.call_async("demo.observe", {"amount": 1}) == {"amount": 1}
 
 
 @pytest.mark.asyncio
-async def test_extension_applies_only_to_its_executor_and_requires_safe_strategy() -> None:
-    class Deny:
-        async def evaluate(self, request: PolicyEvaluationRequest) -> PolicyVerdict:
-            return PolicyVerdict("deny")
+async def test_authorizer_applies_only_to_its_executor() -> None:
+    def authorize(request: AuthorizationRequest) -> AccessDecision:
+        return AccessDecision("deny" if request.phase == "post_validation" else "allow")
 
     registry, module = await _registered()
-    manager = ExtensionManager()
-    manager.register("policy_evaluator", Deny())
-    with Executor(registry) as configured, Executor(registry) as other:
-        manager.apply(registry, configured)
+    configured = Executor(registry, authorizer=CallbackAuthorizer(authorize), audit_sink=NoopAuditSink())
+    other = Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
+    with configured, other:
         with pytest.raises(ModuleError) as rejected:
             await configured.call_async("demo.observe", {"amount": 1})
-        assert rejected.value.code == "POLICY_DENIED"
-        with pytest.raises(ModuleError) as incompatible:
-            await configured.call_async_with_trace("demo.observe", {"amount": 1}, strategy="minimal")
-        assert incompatible.value.code == "PIPELINE_CONFIGURATION_ERROR"
+        assert rejected.value.code == "ACL_DENIED"
         assert module.starts == 0
         assert await other.call_async("demo.observe", {"amount": 1}) == {"amount": 1}
 
 
 @pytest.mark.asyncio
-async def test_unversioned_handler_cannot_authorize_final_resumption() -> None:
+async def test_status_only_approval_handler_is_rejected_at_assembly() -> None:
     class Legacy:
         async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
-            return ApprovalResult("pending", approval_id="legacy-approval")
+            pytest.fail("An incompatible provider cannot participate in governed construction")
 
         async def check_approval(self, approval_id: str) -> ApprovalResult:
             pytest.fail("A status lookup cannot authorize an invocation")
 
-        async def check_approval_for_call(self, approval_id: str, request: ApprovalRequest) -> ApprovalResult:
-            pytest.fail("A legacy scope cannot authorize a final credential")
-
     registry, module = await _registered()
-    module.annotations = ModuleAnnotations(requires_approval=True)
-    with Executor(registry, policy_evaluator=Allow(), approval_handler=Legacy()) as executor:
-        for args in ({"amount": 1}, {"amount": 1, "_approval_token": "legacy-approval"}):
-            with pytest.raises(ModuleError) as rejected:
-                await executor.call_async("demo.observe", args)
-            assert rejected.value.code == "APPROVAL_DENIED"
-            assert "legacy-approval" not in str(rejected.value.to_dict())
+    with pytest.raises(InvalidInputError, match="GovernedApprovalHandler"):
+        Executor(registry, governed_approval_handler=Legacy())
     assert module.starts == 0
 
 
 @pytest.mark.asyncio
 async def test_final_scope_uses_lookup_version_and_preserves_native_numeric_kinds() -> None:
-    class Required:
-        async def evaluate(self, request: PolicyEvaluationRequest) -> PolicyVerdict:
-            return PolicyVerdict("require_approval")
+    def authorize(request: AuthorizationRequest) -> AccessDecision:
+        return AccessDecision("require_approval" if request.phase == "post_validation" else "allow")
 
-    class Pending:
-        supports_final_scope = True
-
-        def __init__(self) -> None:
-            self.scope: tuple[str | None, str | None] | None = None
+    class Pending(InMemoryGovernedApprovalHandler):
+        invocation: ApprovalRequest | None = None
 
         async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
-            self.scope = request.module_version, request.canonical_args_digest
-            return ApprovalResult("pending", approval_id="final-approval")
-
-        async def check_approval(self, approval_id: str) -> ApprovalResult:
-            pytest.fail("A status lookup cannot authorize an invocation")
-
-        async def check_approval_for_call(self, approval_id: str, request: ApprovalRequest) -> ApprovalResult:
-            if approval_id == "final-approval" and self.scope == (
-                request.module_version,
-                request.canonical_args_digest,
-            ):
-                self.scope = None
-                return ApprovalResult("approved")
-            return ApprovalResult("rejected")
+            self.invocation = request
+            return await super().request_approval(request)
 
     registry, first = await _registered()
     second = Operation()
     await registry.register_async("demo.observe", second, version="2.0.0")
-    handler = Pending()
-    with Executor(registry, policy_evaluator=Required(), approval_handler=handler) as executor:
+    handler = Pending(default_decision="pending")
+    with Executor(
+        registry, authorizer=CallbackAuthorizer(authorize), audit_sink=NoopAuditSink(),
+        governed_approval_handler=handler,
+    ) as executor:
         with pytest.raises(ApprovalPendingError) as pending:
             await executor.call_async("demo.observe", {"amount": -0.0}, version_hint="1.0.0")
-        assert pending.value.approval_id == "final-approval"
-        assert handler.scope is not None and handler.scope[0] == "1.0.0"
+        assert pending.value.result.approval_id is None
+        assert handler.invocation is not None and handler.invocation.module_version == "1.0.0"
+        assert handler.invocation.binding is not None
+        credential = handler.last_issued_credential
+        assert credential is not None
+        handler.issue_grant(credential, handler.invocation.binding, status="approved")
 
-        resume = {"amount": -0.0, "_approval_token": pending.value.approval_id}
+        resume = {"amount": -0.0, "_approval_token": credential}
         for args, version in ((resume, "2.0.0"), (dict(resume, amount=0.0), "1.0.0")):
             with pytest.raises(ModuleError) as rejected:
                 await executor.call_async("demo.observe", args, version_hint=version)
@@ -249,20 +222,22 @@ async def test_final_scope_uses_lookup_version_and_preserves_native_numeric_kind
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["call", "stream"])
 @pytest.mark.parametrize("end", ["timeout", "cancellation"])
-async def test_evaluator_timeout_and_cancellation_remain_distinct(entry: str, end: str) -> None:
+async def test_post_validation_timeout_and_cancellation_remain_distinct(entry: str, end: str) -> None:
     evaluating = asyncio.Event()
 
-    class Wait:
-        async def evaluate(self, request: PolicyEvaluationRequest) -> PolicyVerdict:
-            evaluating.set()
-            await asyncio.Future()
-            pytest.fail("The policy evaluator should be bounded")
+    async def authorize(request: AuthorizationRequest) -> AccessDecision:
+        if request.phase == "pre_execute":
+            return AccessDecision("allow")
+        evaluating.set()
+        await asyncio.Future()
+        pytest.fail("The authorizer should be bounded")
+
 
     registry, module = await _registered()
     token = CancelToken()
     deadline = time.time() + 0.25 if end == "timeout" else None
     context = Context.create(cancel_token=token, global_deadline=deadline)
-    with Executor(registry, policy_evaluator=Wait()) as executor:
+    with Executor(registry, authorizer=CallbackAuthorizer(authorize), audit_sink=NoopAuditSink()) as executor:
         if entry == "call":
             pending = asyncio.create_task(executor.call_async("demo.observe", {"amount": 1}, context))
         else:
@@ -273,7 +248,7 @@ async def test_evaluator_timeout_and_cancellation_remain_distinct(entry: str, en
             token.cancel()
         with pytest.raises(ModuleError) as rejected:
             await asyncio.wait_for(pending, timeout=2)
-        expected = "EXECUTION_CANCELLED" if end == "cancellation" else "POLICY_EVALUATION_ERROR"
+        expected = "EXECUTION_CANCELLED" if end == "cancellation" else "MODULE_TIMEOUT"
         assert rejected.value.code == expected
         if entry == "stream":
             assert (await stream.completion()).error_code == expected
@@ -282,23 +257,28 @@ async def test_evaluator_timeout_and_cancellation_remain_distinct(entry: str, en
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["call", "stream"])
-async def test_late_non_yielding_policy_cannot_authorize_dispatch(entry: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(post_validation_policy, "_EVALUATOR_TIMEOUT_SECONDS", 0.02)
+async def test_late_non_yielding_pdp_cannot_authorize_dispatch(entry: str) -> None:
+    from apcore.clock import FakeClock
 
-    class LateAllow:
-        async def evaluate(self, request: PolicyEvaluationRequest) -> PolicyVerdict:
-            time.sleep(0.05)
-            return PolicyVerdict("allow")
+    clock = FakeClock(500)
+
+    def authorize(request: AuthorizationRequest) -> AccessDecision:
+        if request.phase == "post_validation":
+            clock.advance(50)
+        return AccessDecision("allow")
 
     registry, module = await _registered()
-    with Executor(registry, policy_evaluator=LateAllow()) as executor:
+    with Executor(
+        registry, authorizer=CallbackAuthorizer(authorize), audit_sink=NoopAuditSink(), clock=clock,
+        settings=ExecutorSettings(global_timeout_ms=50),
+    ) as executor:
         with pytest.raises(ModuleError) as rejected:
             if entry == "call":
                 await executor.call_async("demo.observe", {"amount": 1})
             else:
                 stream = executor.stream_with_completion("demo.observe", {"amount": 1})
                 await anext(stream.chunks)
-        assert rejected.value.code == "POLICY_EVALUATION_ERROR"
+        assert rejected.value.code == "MODULE_TIMEOUT"
         if entry == "stream":
-            assert (await stream.completion()).error_code == "POLICY_EVALUATION_ERROR"
+            assert (await stream.completion()).error_code == "MODULE_TIMEOUT"
     assert module.starts == 0

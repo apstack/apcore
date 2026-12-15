@@ -11,23 +11,17 @@ from uuid import UUID
 import pytest
 from pydantic import BaseModel, Field, ValidationError
 
+from apcore import AllowAllAuthorizer, NoopAuditSink
 from apcore.context import Context
 from apcore.decorator import (
     FunctionModule,
-    generate_input_model,
-    generate_output_model,
     _context_param_name,
     _make_auto_id,
+    generate_input_model,
+    generate_output_model,
     module,
 )
 from apcore.errors import (
-    BindingCallableNotFoundError,
-    BindingFileInvalidError,
-    BindingInvalidTargetError,
-    BindingModuleNotFoundError,
-    BindingNotCallableError,
-    BindingSchemaInferenceFailedError,
-    BindingSchemaMissingError,
     FuncMissingReturnTypeError,
     FuncMissingTypeHintError,
     ModuleError,
@@ -90,112 +84,6 @@ class TestFuncMissingReturnTypeError:
         assert isinstance(err, ModuleError)
 
 
-class TestBindingInvalidTargetError:
-    """Tests for BindingInvalidTargetError."""
-
-    def test_has_correct_code_and_includes_target(self):
-        """Error code is BINDING_INVALID_TARGET and details include the target string."""
-        err = BindingInvalidTargetError(target="no_colon_here")
-        assert err.code == "BINDING_INVALID_TARGET"
-        assert err.details["target"] == "no_colon_here"
-
-    def test_inherits_from_module_error(self):
-        """Error inherits from ModuleError."""
-        err = BindingInvalidTargetError(target="bad")
-        assert isinstance(err, ModuleError)
-
-
-class TestBindingModuleNotFoundError:
-    """Tests for BindingModuleNotFoundError."""
-
-    def test_has_correct_code_and_includes_module_path(self):
-        """Error code is BINDING_MODULE_NOT_FOUND and details include the module path."""
-        err = BindingModuleNotFoundError(module_path="myapp.missing")
-        assert err.code == "BINDING_MODULE_NOT_FOUND"
-        assert err.details["module_path"] == "myapp.missing"
-
-    def test_inherits_from_module_error(self):
-        """Error inherits from ModuleError."""
-        err = BindingModuleNotFoundError(module_path="x")
-        assert isinstance(err, ModuleError)
-
-
-class TestBindingCallableNotFoundError:
-    """Tests for BindingCallableNotFoundError."""
-
-    def test_has_correct_code_and_includes_callable_name(self):
-        """Error code is BINDING_CALLABLE_NOT_FOUND and details include callable name and module path."""
-        err = BindingCallableNotFoundError(callable_name="send", module_path="myapp.email")
-        assert err.code == "BINDING_CALLABLE_NOT_FOUND"
-        assert err.details["callable_name"] == "send"
-        assert err.details["module_path"] == "myapp.email"
-
-    def test_inherits_from_module_error(self):
-        """Error inherits from ModuleError."""
-        err = BindingCallableNotFoundError(callable_name="x", module_path="y")
-        assert isinstance(err, ModuleError)
-
-
-class TestBindingNotCallableError:
-    """Tests for BindingNotCallableError."""
-
-    def test_has_correct_code(self):
-        """Error code is BINDING_NOT_CALLABLE."""
-        err = BindingNotCallableError(target="myapp.email:NOT_A_FUNC")
-        assert err.code == "BINDING_NOT_CALLABLE"
-
-    def test_inherits_from_module_error(self):
-        """Error inherits from ModuleError."""
-        err = BindingNotCallableError(target="x")
-        assert isinstance(err, ModuleError)
-
-
-class TestBindingSchemaInferenceFailedError:
-    """Tests for BindingSchemaInferenceFailedError (canonical name in spec 1.0)."""
-
-    def test_has_correct_code(self):
-        """Error code is BINDING_SCHEMA_INFERENCE_FAILED."""
-        err = BindingSchemaInferenceFailedError(target="myapp:func")
-        assert err.code == "BINDING_SCHEMA_INFERENCE_FAILED"
-
-    def test_inherits_from_module_error(self):
-        """Error inherits from ModuleError."""
-        err = BindingSchemaInferenceFailedError(target="x")
-        assert isinstance(err, ModuleError)
-
-    def test_legacy_alias_points_to_canonical(self):
-        """BindingSchemaMissingError is a deprecated alias for the canonical class."""
-        assert BindingSchemaMissingError is BindingSchemaInferenceFailedError
-
-    def test_includes_module_id_and_remediation_in_message(self):
-        """Message includes module_id and remediation hint when supplied."""
-        err = BindingSchemaInferenceFailedError(
-            target="myapp:func",
-            module_id="app.thing",
-            file_path="b.yaml",
-            line=12,
-        )
-        assert "app.thing" in err.message
-        assert "b.yaml:12" in err.message
-        assert "See protocol-spec §5.12.5" in err.message
-
-
-class TestBindingFileInvalidError:
-    """Tests for BindingFileInvalidError."""
-
-    def test_has_correct_code_and_includes_file_path(self):
-        """Error code is BINDING_FILE_INVALID and details include the file path."""
-        err = BindingFileInvalidError(file_path="/etc/bindings.yaml", reason="empty file")
-        assert err.code == "BINDING_FILE_INVALID"
-        assert err.details["file_path"] == "/etc/bindings.yaml"
-        assert err.details["reason"] == "empty file"
-
-    def test_inherits_from_module_error(self):
-        """Error inherits from ModuleError."""
-        err = BindingFileInvalidError(file_path="x.yaml", reason="bad")
-        assert isinstance(err, ModuleError)
-
-
 class TestAllErrorsInheritFromModuleError:
     """Cross-cutting test ensuring all 8 new errors inherit from ModuleError."""
 
@@ -204,12 +92,6 @@ class TestAllErrorsInheritFromModuleError:
         [
             (FuncMissingTypeHintError, {"function_name": "f", "parameter_name": "p"}),
             (FuncMissingReturnTypeError, {"function_name": "f"}),
-            (BindingInvalidTargetError, {"target": "t"}),
-            (BindingModuleNotFoundError, {"module_path": "m"}),
-            (BindingCallableNotFoundError, {"callable_name": "c", "module_path": "m"}),
-            (BindingNotCallableError, {"target": "t"}),
-            (BindingSchemaMissingError, {"target": "t"}),
-            (BindingFileInvalidError, {"file_path": "f", "reason": "r"}),
         ],
     )
     def test_inherits_from_module_error(self, error_cls, kwargs):
@@ -229,24 +111,6 @@ class TestAllErrorsInheritFromModuleError:
                 FuncMissingReturnTypeError,
                 {"function_name": "f"},
                 "FUNC_MISSING_RETURN_TYPE",
-            ),
-            (BindingInvalidTargetError, {"target": "t"}, "BINDING_INVALID_TARGET"),
-            (
-                BindingModuleNotFoundError,
-                {"module_path": "m"},
-                "BINDING_MODULE_NOT_FOUND",
-            ),
-            (
-                BindingCallableNotFoundError,
-                {"callable_name": "c", "module_path": "m"},
-                "BINDING_CALLABLE_NOT_FOUND",
-            ),
-            (BindingNotCallableError, {"target": "t"}, "BINDING_NOT_CALLABLE"),
-            (BindingSchemaInferenceFailedError, {"target": "t"}, "BINDING_SCHEMA_INFERENCE_FAILED"),
-            (
-                BindingFileInvalidError,
-                {"file_path": "f", "reason": "r"},
-                "BINDING_FILE_INVALID",
             ),
         ],
     )
@@ -1181,7 +1045,7 @@ class TestDecoratorExecutorIntegration:
         def greet(name: str) -> dict:
             return {"greeting": f"Hello, {name}!"}
 
-        executor = Executor(registry=reg)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg)
         result = executor.call("test.greet", {"name": "World"})
         assert result == {"greeting": "Hello, World!"}
 
@@ -1194,7 +1058,7 @@ class TestDecoratorExecutorIntegration:
         async def greet_async(name: str) -> dict:
             return {"greeting": f"Hello, {name}!"}
 
-        executor = Executor(registry=reg)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg)
         result = await executor.call_async("test.async_greet", {"name": "World"})
         assert result == {"greeting": "Hello, World!"}
 
@@ -1206,7 +1070,7 @@ class TestDecoratorExecutorIntegration:
         def with_ctx(name: str, ctx: Context) -> dict:
             return {"greeting": f"Hello, {name}!", "trace_id": ctx.trace_id}
 
-        executor = Executor(registry=reg)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg)
         result = executor.call("test.ctx", {"name": "World"})
         assert result["greeting"] == "Hello, World!"
         assert isinstance(result["trace_id"], str)
@@ -1220,7 +1084,7 @@ class TestDecoratorExecutorIntegration:
         def compute(x: int, y: int) -> int:
             return x + y
 
-        executor = Executor(registry=reg)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg)
         result = executor.call("test.compute", {"x": 1, "y": 2})
         assert result == {"result": 3}
 
@@ -1232,7 +1096,7 @@ class TestDecoratorExecutorIntegration:
         def typed_func(name: str, age: int) -> dict:
             return {"name": name, "age": age}
 
-        executor = Executor(registry=reg)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg)
         # Valid inputs
         result = executor.call("test.typed", {"name": "Alice", "age": 30})
         assert result == {"name": "Alice", "age": 30}
@@ -1254,7 +1118,7 @@ class TestDecoratorExecutorIntegration:
             "state": "ready",
             "note": {"text": "keep as JSON"},
         }
-        assert Executor(registry=registry).call("orders.process", inputs) == {"result": 3}
+        assert Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=registry).call("orders.process", inputs) == {"result": 3}
         assert inputs["orders"] == [{"id": "23416db0-3d95-44b0-8072-578bed43391a", "quantity": 3}]
 
     def test_bare_decorator_through_executor(self):
@@ -1266,7 +1130,7 @@ class TestDecoratorExecutorIntegration:
             return {"greeting": f"Hello, {name}!"}
 
         reg.register("bare.greet", bare_greet.apcore_module)
-        executor = Executor(registry=reg)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg)
         result = executor.call("bare.greet", {"name": "World"})
         assert result == {"greeting": "Hello, World!"}
 
@@ -1279,7 +1143,7 @@ class TestDecoratorExecutorIntegration:
 
         fm = module(fn, id="test.fn")
         reg.register("test.fn", fm)
-        executor = Executor(registry=reg)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg)
         result = executor.call("test.fn", {"name": "World"})
         assert result == {"greeting": "Hello, World!"}
 
@@ -1299,9 +1163,11 @@ class TestBoundMethodModules:
     """#123: a bound method cannot carry ``apcore_module``; decorating one must not half-register."""
 
     def test_client_module_accepts_bound_method(self) -> None:
-        from apcore.client import APCore
+        from apcore.audit import InMemoryAuditSink
+        from apcore.authorizer import AllowAllAuthorizer
+        from apcore.client import APCore, APCoreOptions
 
-        client = APCore()
+        client = APCore(options=APCoreOptions(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink()))
         greeter = _Greeter("hi")
         wrapped = client.module(id="greeter.greet")(greeter.greet)
 

@@ -2,23 +2,19 @@
 
 from __future__ import annotations
 
+
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from pydantic import BaseModel, ConfigDict
 
-from apcore.acl import ACL, ACLRule
-from apcore.approval import (
-    AlwaysDenyHandler,
-    ApprovalRequest,
-    ApprovalResult,
-    AutoApproveHandler,
-    CallbackApprovalHandler,
-)
+from apcore.approval import ApprovalRequest, ApprovalResult, InMemoryGovernedApprovalHandler
+from apcore.audit import InMemoryAuditSink
+from apcore.authorizer import AllowAllAuthorizer, Authorizer, DenyAllAuthorizer
 from apcore.context import Context, Identity
 from apcore.errors import ACLDeniedError, ApprovalDeniedError, ApprovalPendingError
 from apcore.executor import Executor
-from apcore.extensions import ExtensionManager
 from apcore.middleware import Middleware
 from apcore.module import ModuleAnnotations
 from apcore.registry import Registry
@@ -95,121 +91,122 @@ def registry() -> Registry:
     return reg
 
 
+def governed_executor(
+    registry: Registry,
+    handler: InMemoryGovernedApprovalHandler,
+    *,
+    authorizer: Authorizer | None = None,
+    middleware: RecordingMiddleware | None = None,
+) -> Executor:
+    return Executor(
+        registry=registry,
+        governed=True,
+        authorizer=AllowAllAuthorizer() if authorizer is None else authorizer,
+        governed_approval_handler=handler,
+        audit_sink=InMemoryAuditSink(),
+        middlewares=[] if middleware is None else [middleware],
+    )
+
+
 # ---------------------------------------------------------------------------
 # Integration tests
 # ---------------------------------------------------------------------------
 
 
-class TestApprovalWithACL:
-    def test_acl_deny_fires_before_approval(self, registry: Registry) -> None:
-        """ACL deny (Step 4) prevents reaching approval gate (Step 4.5)."""
-        acl = ACL(rules=[ACLRule(callers=["*"], targets=["admin.*"], effect="deny")])
-
-        approval_called = False
-
-        async def track_handler(request: ApprovalRequest) -> ApprovalResult:
-            nonlocal approval_called
-            approval_called = True
-            return ApprovalResult(status="approved")
-
-        handler = CallbackApprovalHandler(track_handler)
-        executor = Executor(registry=registry, acl=acl, approval_handler=handler)
+class TestApprovalWithAuthorization:
+    def test_authorization_denies_before_approval(self, registry: Registry, monkeypatch: pytest.MonkeyPatch) -> None:
+        handler = InMemoryGovernedApprovalHandler()
+        request_approval = AsyncMock(wraps=handler.request_approval)
+        monkeypatch.setattr(handler, "request_approval", request_approval)
+        executor = governed_executor(registry, handler, authorizer=DenyAllAuthorizer())
 
         with pytest.raises(ACLDeniedError):
             executor.call("admin.delete_user", {"user_id": "123"})
 
-        assert not approval_called, "Approval handler should not be called when ACL denies"
+        request_approval.assert_not_called()
 
-    def test_acl_allow_then_approval_deny(self, registry: Registry) -> None:
-        """ACL allows but approval denies."""
-        acl = ACL(rules=[ACLRule(callers=["*"], targets=["admin.*"], effect="allow")])
-
-        executor = Executor(registry=registry, acl=acl, approval_handler=AlwaysDenyHandler())
+    def test_authorization_allows_then_approval_denies(self, registry: Registry) -> None:
+        executor = governed_executor(registry, InMemoryGovernedApprovalHandler(default_decision="rejected"))
         with pytest.raises(ApprovalDeniedError):
             executor.call("admin.delete_user", {"user_id": "123"})
 
-    def test_acl_allow_then_approval_approve(self, registry: Registry) -> None:
-        """ACL allows and approval approves."""
-        acl = ACL(rules=[ACLRule(callers=["*"], targets=["*"], effect="allow")])
-
-        executor = Executor(registry=registry, acl=acl, approval_handler=AutoApproveHandler())
+    def test_authorization_and_approval_allow_dispatch(self, registry: Registry) -> None:
+        executor = governed_executor(registry, InMemoryGovernedApprovalHandler())
         result = executor.call("admin.delete_user", {"user_id": "123"})
         assert result["deleted"] is True
 
 
 class TestApprovalWithMiddleware:
-    def test_middleware_runs_after_approval(self, registry: Registry) -> None:
-        """Middleware before/after still executes when approval passes."""
+    def test_outcome_observer_runs_after_approval(self, registry: Registry, monkeypatch: pytest.MonkeyPatch) -> None:
         mw = RecordingMiddleware()
-        executor = Executor(
-            registry=registry,
-            middlewares=[mw],
-            approval_handler=AutoApproveHandler(),
-        )
+        handler = InMemoryGovernedApprovalHandler()
+        sequence = Mock()
+        request_approval = AsyncMock(wraps=handler.request_approval)
+        after = Mock(wraps=mw.after)
+        sequence.attach_mock(request_approval, "request_approval")
+        sequence.attach_mock(after, "after")
+        monkeypatch.setattr(handler, "request_approval", request_approval)
+        monkeypatch.setattr(mw, "after", after)
+        executor = governed_executor(registry, handler, middleware=mw)
         result = executor.call("admin.delete_user", {"user_id": "123"})
         assert result["deleted"] is True
-        assert "admin.delete_user" in mw.before_calls
-        assert "admin.delete_user" in mw.after_calls
+        assert not mw.before_calls
+        assert mw.after_calls == ["admin.delete_user"]
+        request_approval.assert_awaited_once()
+        assert [entry[0] for entry in sequence.mock_calls] == ["request_approval", "after"]
 
     def test_middleware_not_reached_on_approval_deny(self, registry: Registry) -> None:
-        """Middleware is NOT invoked when approval is denied (Step 4.5 < Step 6)."""
         mw = RecordingMiddleware()
-        executor = Executor(
-            registry=registry,
-            middlewares=[mw],
-            approval_handler=AlwaysDenyHandler(),
+        executor = governed_executor(
+            registry, InMemoryGovernedApprovalHandler(default_decision="rejected"), middleware=mw
         )
         with pytest.raises(ApprovalDeniedError):
             executor.call("admin.delete_user", {"user_id": "123"})
 
-        assert len(mw.before_calls) == 0, "Middleware should not run when approval denied"
-        assert len(mw.after_calls) == 0
+        assert not mw.before_calls
+        assert not mw.after_calls
+        assert not mw.error_calls
 
-    def test_safe_module_with_middleware_and_handler(self, registry: Registry) -> None:
-        """Safe module (no approval) still goes through middleware normally."""
+    def test_safe_module_runs_without_requesting_approval(
+        self, registry: Registry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         mw = RecordingMiddleware()
-        executor = Executor(
-            registry=registry,
-            middlewares=[mw],
-            approval_handler=AlwaysDenyHandler(),
-        )
+        handler = InMemoryGovernedApprovalHandler(default_decision="rejected")
+        request_approval = AsyncMock(wraps=handler.request_approval)
+        monkeypatch.setattr(handler, "request_approval", request_approval)
+        executor = governed_executor(registry, handler, middleware=mw)
         result = executor.call("data.read")
         assert result["data"] == "safe"
-        assert "data.read" in mw.before_calls
-        assert "data.read" in mw.after_calls
+        assert not mw.before_calls
+        assert mw.after_calls == ["data.read"]
+        request_approval.assert_not_called()
 
 
-class TestApprovalCallback:
-    def test_callback_receives_identity(self, registry: Registry) -> None:
-        """CallbackApprovalHandler receives identity from context."""
-        captured: list[ApprovalRequest] = []
-
-        async def capture(request: ApprovalRequest) -> ApprovalResult:
-            captured.append(request)
-            return ApprovalResult(status="approved", approved_by="callback")
-
-        handler = CallbackApprovalHandler(capture)
-        executor = Executor(registry=registry, approval_handler=handler)
+class TestApprovalHandler:
+    def test_handler_receives_identity(self, registry: Registry, monkeypatch: pytest.MonkeyPatch) -> None:
+        handler = InMemoryGovernedApprovalHandler()
+        request_approval = AsyncMock(wraps=handler.request_approval)
+        monkeypatch.setattr(handler, "request_approval", request_approval)
+        executor = governed_executor(registry, handler)
         identity = Identity(id="user-42", type="user", roles=("admin",))
         ctx = Context.create(identity=identity)
 
         executor.call("admin.delete_user", {"user_id": "123"}, context=ctx)
 
-        assert len(captured) == 1
-        assert captured[0].context.identity is not None
-        assert captured[0].context.identity.id == "user-42"
-        assert "admin" in captured[0].context.identity.roles
+        request_approval.assert_awaited_once()
+        request = request_approval.await_args.args[0]
+        assert request.context.identity == identity
+        assert request.binding.resolved_module_id == "admin.delete_user"
 
-    def test_callback_conditional_approval(self, registry: Registry) -> None:
-        """CallbackApprovalHandler can make conditional decisions."""
-
+    def test_handler_conditional_approval(self, registry: Registry, monkeypatch: pytest.MonkeyPatch) -> None:
         async def conditional(request: ApprovalRequest) -> ApprovalResult:
             if request.context.identity and "admin" in request.context.identity.roles:
                 return ApprovalResult(status="approved", approved_by="policy")
             return ApprovalResult(status="rejected", reason="Admin role required")
 
-        handler = CallbackApprovalHandler(conditional)
-        executor = Executor(registry=registry, approval_handler=handler)
+        handler = InMemoryGovernedApprovalHandler()
+        monkeypatch.setattr(handler, "request_approval", conditional)
+        executor = governed_executor(registry, handler)
 
         # Admin user → approved
         admin_ctx = Context.create(
@@ -227,96 +224,84 @@ class TestApprovalCallback:
         assert "Admin role required" in exc_info.value.message
 
 
-class TestApprovalPhaseB:
-    def test_pending_then_resume_with_token(self, registry: Registry) -> None:
-        class PhaseBHandler:
-            pending_args: dict[str, Any] | None = None
-
-            async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
-                self.pending_args = dict(request.arguments)
-                return ApprovalResult(status="pending", approval_id="pending-tok-1")
-
-            async def check_approval(self, approval_id: str) -> ApprovalResult:
-                raise AssertionError("The status query cannot authorize execution")
-
-            async def check_approval_for_call(self, approval_id: str, request: ApprovalRequest) -> ApprovalResult:
-                assert request.module_id == "admin.delete_user"
-                assert request.context.identity is not None
-                assert request.context.identity.id == "operator"
-                assert request.arguments == self.pending_args
-                assert approval_id == "pending-tok-1"
-                self.pending_args = None
-                return ApprovalResult(status="approved", approved_by="reviewer")
-
-        handler = PhaseBHandler()
-        executor = Executor(registry=registry, approval_handler=handler)
+class TestGovernedApprovalResumption:
+    def test_pending_grant_can_resume_only_one_matching_call(
+        self, registry: Registry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        handler = InMemoryGovernedApprovalHandler(default_decision="pending")
+        request_approval = AsyncMock(wraps=handler.request_approval)
+        monkeypatch.setattr(handler, "request_approval", request_approval)
+        observer = RecordingMiddleware()
+        executor = governed_executor(registry, handler, middleware=observer)
         caller_context = Context.create(identity=Identity(id="operator", type="user"))
         with pytest.raises(ApprovalPendingError) as exc_info:
             executor.call("admin.delete_user", {"user_id": "123"}, context=caller_context)
 
-        result = executor.call(
-            "admin.delete_user",
-            {"user_id": "123", "_approval_token": exc_info.value.approval_id},
-            context=caller_context,
-        )
-        assert result["deleted"] is True
-        assert handler.pending_args is None
+        credential = handler.last_issued_credential
+        assert credential is not None
+        assert exc_info.value.approval_id is None
+        correlation_id = exc_info.value.result.audit_id
+        assert correlation_id and correlation_id != credential
+        assert not observer.after_calls
+        request_approval.assert_awaited_once()
+        request = request_approval.await_args.args[0]
+        assert request.binding is not None
+        handler.issue_grant(credential, request.binding, correlation_id=correlation_id)
 
-    def test_legacy_handler_is_status_only(self, registry: Registry) -> None:
-        executor = Executor(registry=registry, approval_handler=AutoApproveHandler())
-        assert executor.call("admin.delete_user", {"user_id": "123"})["deleted"] is True
-        with pytest.raises(ApprovalDeniedError, match="scoped resumption"):
-            executor.call("admin.delete_user", {"user_id": "123", "_approval_token": "test-resume-credential"})
+        inputs = {"user_id": "123", "_approval_token": credential}
+        with pytest.raises(ApprovalDeniedError, match="binding mismatch"):
+            executor.call(
+                "admin.delete_user", {"user_id": "456", "_approval_token": credential}, context=caller_context
+            )
+        with pytest.raises(ApprovalDeniedError, match="binding mismatch"):
+            executor.call(
+                "admin.delete_user", inputs, context=Context.create(identity=Identity(id="other", type="user"))
+            )
+        assert not handler.is_consumed(credential)
+        assert not observer.after_calls
+
+        assert executor.call("admin.delete_user", inputs, context=caller_context) == {"deleted": True, "user_id": "123"}
+        assert handler.is_consumed(credential)
+        with pytest.raises(ApprovalDeniedError, match="already consumed"):
+            executor.call("admin.delete_user", inputs, context=caller_context)
+        assert observer.after_calls == ["admin.delete_user"]
+        request_approval.assert_awaited_once()
 
 
-class TestApprovalExtensionManager:
-    def test_extension_manager_wires_handler(self, registry: Registry) -> None:
-        """ExtensionManager can register and wire an approval handler."""
-        em = ExtensionManager()
-        em.register("approval_handler", AutoApproveHandler())
+class TestLegacyApprovalExit:
+    def test_status_only_handler_is_rejected_at_assembly(self, registry: Registry) -> None:
+        from apcore.approval import AutoApproveHandler
+        from apcore.errors import InvalidInputError
 
-        executor = Executor(registry=registry)
-        em.apply(registry, executor)
-
-        result = executor.call("admin.delete_user", {"user_id": "123"})
-        assert result["deleted"] is True
-
-    def test_extension_manager_deny_handler(self, registry: Registry) -> None:
-        """ExtensionManager with AlwaysDenyHandler blocks execution."""
-        em = ExtensionManager()
-        em.register("approval_handler", AlwaysDenyHandler())
-
-        executor = Executor(registry=registry)
-        em.apply(registry, executor)
-
-        with pytest.raises(ApprovalDeniedError):
-            executor.call("admin.delete_user", {"user_id": "123"})
+        with pytest.raises(InvalidInputError, match="GovernedApprovalHandler"):
+            Executor(registry, governed_approval_handler=AutoApproveHandler())
 
 
 class TestApprovalImports:
-    def test_all_types_importable_from_apcore(self) -> None:
-        """All approval types are importable from the apcore package."""
+    def test_governed_approval_types_importable_from_apcore(self) -> None:
         from apcore import (
-            AlwaysDenyHandler,
+            ApprovalBinding,
+            ApprovalConsumeResult,
             ApprovalDeniedError,
             ApprovalError,
-            ApprovalHandler,
             ApprovalPendingError,
             ApprovalRequest,
             ApprovalResult,
             ApprovalTimeoutError,
-            AutoApproveHandler,
-            CallbackApprovalHandler,
+            ApprovalVerification,
+            GovernedApprovalHandler,
+            InMemoryGovernedApprovalHandler,
         )
 
         # Verify they are the correct types
-        assert AlwaysDenyHandler is not None
+        assert ApprovalBinding is not None
+        assert ApprovalConsumeResult is not None
         assert ApprovalDeniedError is not None
         assert ApprovalError is not None
-        assert ApprovalHandler is not None
         assert ApprovalPendingError is not None
         assert ApprovalRequest is not None
         assert ApprovalResult is not None
         assert ApprovalTimeoutError is not None
-        assert AutoApproveHandler is not None
-        assert CallbackApprovalHandler is not None
+        assert ApprovalVerification is not None
+        assert GovernedApprovalHandler is not None
+        assert InMemoryGovernedApprovalHandler is not None

@@ -1,5 +1,7 @@
 //! Tests for Executor, MiddlewareManager, and APCore client integration.
 
+use crate::governed_client;
+
 use apcore::context::Context;
 use apcore::errors::{ErrorCode, ModuleError};
 use apcore::middleware::base::Middleware;
@@ -149,10 +151,12 @@ async fn test_global_deadline_set_by_context_creation() {
     // Spec (A-D-201): when executor.global_timeout > 0, BuiltinContextCreation
     // MUST populate ctx.global_deadline with now + global_timeout (fractional
     // seconds since UNIX epoch — same unit BuiltinExecute reads at line 500).
-    let mut config = apcore::config::Config::default();
-    config.set("sys_modules.enabled", json!(false));
-    config.set("executor.global_timeout", json!(60_000_u64));
-    let client = APCore::with_config(config);
+    let mut config = apcore::executor::ExecutorSettings::default();
+    config.global_timeout = 60_000_u64;
+    let client = APCore::with_executor(governed_client::governed_executor_with_settings(
+        apcore::Registry::new(),
+        config,
+    ));
     client
         .register("probe.deadline", Box::new(DeadlineProbeModule))
         .unwrap();
@@ -180,10 +184,12 @@ async fn test_global_deadline_set_by_context_creation() {
 #[tokio::test]
 async fn test_global_deadline_unset_when_timeout_zero() {
     // executor.global_timeout = 0 means "no global deadline" — leave it None.
-    let mut config = apcore::config::Config::default();
-    config.set("sys_modules.enabled", json!(false));
-    config.set("executor.global_timeout", json!(0_u64));
-    let client = APCore::with_config(config);
+    let mut config = apcore::executor::ExecutorSettings::default();
+    config.global_timeout = 0_u64;
+    let client = APCore::with_executor(governed_client::governed_executor_with_settings(
+        apcore::Registry::new(),
+        config,
+    ));
     client
         .register("probe.deadline", Box::new(DeadlineProbeModule))
         .unwrap();
@@ -200,7 +206,7 @@ async fn test_global_deadline_unset_when_timeout_zero() {
 
 #[tokio::test]
 async fn test_apcore_register_and_call() {
-    let client = APCore::new();
+    let client = governed_client::governed_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
 
     let result = client
@@ -213,7 +219,7 @@ async fn test_apcore_register_and_call() {
 
 #[tokio::test]
 async fn test_apcore_call_missing_module() {
-    let client = APCore::new();
+    let client = governed_client::governed_client();
     let err = client
         .call("nonexistent", json!({}), None, None)
         .await
@@ -223,8 +229,8 @@ async fn test_apcore_call_missing_module() {
 }
 
 #[tokio::test]
-async fn test_apcore_middleware_before_and_after() {
-    let client = APCore::new();
+async fn governed_middleware_does_not_mutate_call_results() {
+    let client = governed_client::governed_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
     client.use_middleware(Box::new(PrefixMiddleware)).unwrap();
 
@@ -233,15 +239,12 @@ async fn test_apcore_middleware_before_and_after() {
         .await
         .unwrap();
 
-    // after() should have added _suffixed
-    assert_eq!(result["_suffixed"], true);
-    // result should still have the computation
-    assert_eq!(result["result"], 3);
+    assert_eq!(result, json!({"result": 3}));
 }
 
 #[tokio::test]
 async fn test_apcore_remove_middleware() {
-    let client = APCore::new();
+    let client = governed_client::governed_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
     client.use_middleware(Box::new(PrefixMiddleware)).unwrap();
 
@@ -261,7 +264,7 @@ async fn test_apcore_remove_middleware() {
 
 #[tokio::test]
 async fn test_apcore_list_modules() {
-    let client = APCore::new();
+    let client = governed_client::governed_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
 
     let modules = client.list_modules(None, None);
@@ -270,7 +273,7 @@ async fn test_apcore_list_modules() {
 
 #[tokio::test]
 async fn test_apcore_describe_module() {
-    let client = APCore::new();
+    let client = governed_client::governed_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
 
     // describe() returns the cross-SDK Markdown envelope (0.27), not the bare
@@ -282,11 +285,7 @@ async fn test_apcore_describe_module() {
 
 #[tokio::test]
 async fn test_apcore_registry_accessor() {
-    // Disable auto-registration of sys_modules so the registry only holds
-    // what this test registers explicitly.
-    let mut config = apcore::config::Config::default();
-    config.set("sys_modules.enabled", json!(false));
-    let client = APCore::with_config(config);
+    let client = governed_client::governed_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
 
     assert!(client.registry().has("math.add"));
@@ -294,14 +293,16 @@ async fn test_apcore_registry_accessor() {
 }
 
 #[tokio::test]
-async fn test_apcore_with_components() {
-    use apcore::config::Config;
+async fn test_apcore_with_executor() {
+    use apcore::executor::ExecutorSettings;
     use apcore::registry::registry::Registry;
 
     let registry = Registry::new();
-    // Verify with_components builds a working client from registry + config
-    let config = Config::default();
-    let client = APCore::with_components(registry, config);
+    // Verify the client runs against the supplied executor
+    let config = ExecutorSettings::default();
+    let client = APCore::with_executor(governed_client::governed_executor_with_settings(
+        registry, config,
+    ));
     client.register("math.add", Box::new(AddModule)).unwrap();
 
     let result = client
@@ -313,25 +314,12 @@ async fn test_apcore_with_components() {
 
 #[tokio::test]
 async fn test_apcore_disable_enable() {
-    // Enable sys_modules (opt-in; default is false per spec — sync finding
-    // A-D-11) and sys_modules.events so the control modules get registered.
-    let mut config = apcore::config::Config::default();
-    config.set("sys_modules.enabled", json!(true));
-    config.set("sys_modules.events.enabled", json!(true));
-    let client = APCore::try_start(apcore::APCoreOptions {
-        config: Some(config),
-        approval_handler: Some(Box::new(apcore::AutoApproveHandler)),
-        ..Default::default()
-    })
-    .unwrap();
-    // Unique module id: the disabled-set is a process-global ToggleState (sync
-    // finding A-D-12), so a shared id could leak into other tests in this
-    // binary while this test transiently disables it.
+    let client = governed_client::governed_client();
     let module_id = "math.add.toggle_test";
     client.register(module_id, Box::new(AddModule)).unwrap();
 
-    // Disable through the pipeline.
-    let result = client.disable(module_id, Some("test")).await;
+    // Registry enablement is visible to the pipeline.
+    let result = client.registry().disable(module_id);
     assert!(result.is_ok(), "disable should succeed: {result:?}");
 
     // Next call should fail with ModuleDisabled.
@@ -342,7 +330,7 @@ async fn test_apcore_disable_enable() {
     assert_eq!(call_err.code, ErrorCode::ModuleDisabled);
 
     // Re-enable and call should succeed again.
-    let result = client.enable(module_id, Some("test")).await;
+    let result = client.registry().enable(module_id);
     assert!(result.is_ok(), "enable should succeed: {result:?}");
 
     let ok = client
@@ -354,27 +342,17 @@ async fn test_apcore_disable_enable() {
 
 #[tokio::test]
 async fn test_apcore_disable_nonexistent_module() {
-    // System modules are opt-in (default false; sync finding A-D-11).
-    let mut config = apcore::config::Config::default();
-    config.set("sys_modules.enabled", json!(true));
-    config.set("sys_modules.events.enabled", json!(true));
-    let client = APCore::try_start(apcore::APCoreOptions {
-        config: Some(config),
-        approval_handler: Some(Box::new(apcore::AutoApproveHandler)),
-        ..Default::default()
-    })
-    .unwrap();
-
+    let client = governed_client::governed_client();
     let err = client
-        .disable("nonexistent.module", None)
-        .await
+        .registry()
+        .disable("nonexistent.module")
         .expect_err("disable on nonexistent should fail");
     assert_eq!(err.code, ErrorCode::ModuleNotFound);
 }
 
 #[tokio::test]
 async fn test_apcore_middleware_chaining() {
-    let client = APCore::new();
+    let client = governed_client::governed_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
 
     // Verify middleware methods are truly chainable via Result<&mut Self>
@@ -384,29 +362,16 @@ async fn test_apcore_middleware_chaining() {
         .use_middleware(Box::new(TagMiddleware))
         .unwrap();
 
-    // Verify both middleware were applied
     let result = client
         .call("math.add", json!({"a": 1, "b": 2}), None, None)
         .await
         .unwrap();
-    assert!(
-        result.get("_suffixed").is_some(),
-        "PrefixMiddleware after() should add _suffixed"
-    );
-    assert!(
-        result.get("_tagged").is_some(),
-        "TagMiddleware after() should add _tagged"
-    );
+    assert_eq!(result, json!({"result": 3}));
 }
 
 #[tokio::test]
 async fn test_apcore_list_modules_with_tags() {
-    // Disable auto-registration so sys_modules don't add unexpected
-    // `system.*` modules to the list.
-    let mut config = apcore::config::Config::default();
-    config.set("sys_modules.enabled", json!(false));
-    let client = APCore::with_config(config);
-
+    let client = governed_client::governed_client();
     // Verify list_modules accepts &[&str] for tags
     let modules = client.list_modules(Some(&["math"]), None);
     assert!(modules.is_empty());
@@ -421,7 +386,7 @@ async fn test_apcore_list_modules_with_tags() {
 async fn test_call_with_trace_returns_output_and_trace() {
     use apcore::pipeline::PipelineTrace;
 
-    let client = APCore::new();
+    let client = governed_client::governed_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
 
     let (output, trace): (serde_json::Value, PipelineTrace) = client
@@ -433,11 +398,8 @@ async fn test_call_with_trace_returns_output_and_trace() {
     // Output should contain the correct result.
     assert_eq!(output["result"], 7);
 
-    // Trace must contain at least one recorded step.
-    assert!(
-        !trace.steps.is_empty(),
-        "PipelineTrace should have at least one step; got zero"
-    );
+    assert_eq!(trace.strategy_name, "governed");
+    assert!(trace.steps.is_empty());
 
     // Trace should reference the correct module.
     assert_eq!(trace.module_id, "math.add");
@@ -453,34 +415,14 @@ async fn test_call_with_trace_returns_output_and_trace() {
 async fn test_describe_pipeline_returns_strategy_info() {
     use apcore::pipeline::StrategyInfo;
 
-    let client = APCore::new();
+    let client = governed_client::governed_client();
     let info: StrategyInfo = client.executor().describe_pipeline();
 
-    // The default strategy has a non-empty name.
-    assert!(
-        !info.name.is_empty(),
-        "StrategyInfo.name should not be empty"
-    );
+    assert_eq!(info.name, "governed");
+    assert_eq!(info.step_count, 0);
+    assert!(info.step_names.is_empty());
 
-    // There must be at least one step in a non-trivial strategy.
-    assert!(
-        info.step_count > 0,
-        "StrategyInfo.step_count should be > 0; got {}",
-        info.step_count
-    );
-
-    // step_names length must match step_count.
-    assert_eq!(
-        info.step_names.len(),
-        info.step_count,
-        "step_names.len() should equal step_count"
-    );
-
-    // Description should be non-empty.
-    assert!(
-        !info.description.is_empty(),
-        "StrategyInfo.description should not be empty"
-    );
+    assert!(info.description.is_empty());
 }
 
 // Regression for sync finding A-002 — Executor.validate() must accept an
@@ -490,7 +432,7 @@ async fn test_describe_pipeline_returns_strategy_info() {
 async fn test_validate_accepts_optional_context() {
     use apcore::context::{Context, Identity};
 
-    let client = APCore::new();
+    let client = governed_client::governed_client();
     client.register("math.add", Box::new(AddModule)).unwrap();
 
     // Path 1: validate with no context — anonymous external context synthesized internally.
@@ -532,7 +474,7 @@ async fn test_validate_accepts_optional_context() {
 // Rust with apcore-python and apcore-typescript.
 #[tokio::test]
 async fn test_validate_returns_preflight_failure_for_invalid_module_id() {
-    let client = APCore::new();
+    let client = governed_client::governed_client();
     let result = client
         .validate("INVALID_UPPERCASE_ID", &json!({}), None)
         .await

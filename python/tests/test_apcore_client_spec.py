@@ -5,40 +5,25 @@ Each test carries its verbatim clause id (formatted
 ``apcore_client.<method>.<kind>.<detail>``) in a leading docstring so that
 cross-language test rows line up.
 
-TESTS ONLY — production source is never modified here.
-
-Cross-language note on error TYPES
-----------------------------------
-The feature spec's "Error Behavior" table lists ``RuntimeError`` (Python) for
-``on()``/``off()``/``disable()``/``enable()`` when sys_modules/events are not
-enabled. The authoritative Python SDK source has since upgraded this to the
-typed ``SysModulesDisabledError`` (``code == "SYS_MODULES_DISABLED"``) — see
-``src/apcore/errors.py`` and the per-method docstrings in ``src/apcore/client.py``
-which explicitly state it "Replaces bare ``RuntimeError``". These contract
-tests assert the REAL type + code the SDK raises (the source of truth), which
-remains dispatchable cross-language via the stable ``SYS_MODULES_DISABLED``
-code.
 """
 
 from __future__ import annotations
 
 import asyncio
 import inspect
-from typing import Any
+from typing import Any, Callable
 
 import pytest
 
-from apcore.approval import AutoApproveHandler
-from apcore.client import APCore, _CallbackSubscriber
-from apcore.config import Config
+from apcore.audit import InMemoryAuditSink
+from apcore.authorizer import AllowAllAuthorizer
+from apcore.client import APCore, APCoreOptions
 from apcore.context import Context
 from apcore.errors import (
     InvalidInputError,
     ModuleExecuteError,
     ModuleNotFoundError,
-    SysModulesDisabledError,
 )
-from apcore.events.emitter import ApCoreEvent
 from apcore.middleware.base import Middleware
 
 
@@ -47,21 +32,19 @@ from apcore.middleware.base import Middleware
 # ---------------------------------------------------------------------------
 
 
-def _sys_config() -> Config:
-    """Config with sys_modules + events enabled (production-like client)."""
-    return Config(
-        {
-            "sys_modules": {
-                "enabled": True,
-                "events": {"enabled": True},
-            },
-        }
-    )
+def _governed_client(
+    *normalizers: Callable[[str, dict[str, Any], Context[Any]], dict[str, Any]],
+) -> APCore:
+    return APCore(options=APCoreOptions(
+        authorizer=AllowAllAuthorizer(),
+        audit_sink=InMemoryAuditSink(),
+        normalizers=normalizers,
+    ))
 
 
 def _client_with_module(module_id: str = "math.add") -> APCore:
-    """Zero-config client with a single deterministic add module registered."""
-    client = APCore()
+    """Register a deterministic add module with explicit in-memory providers."""
+    client = _governed_client()
 
     @client.module(id=module_id, description="Add two numbers")
     def add(a: int = 0, b: int = 0) -> dict:
@@ -132,7 +115,7 @@ def test_call_error_schema_validation_error() -> None:
 
     Inputs that violate the module's input_schema -> SCHEMA_VALIDATION_ERROR.
     """
-    client = APCore()
+    client = _governed_client()
 
     @client.module(id="math.strict", description="Strict typed add")
     def strict_add(a: int, b: int) -> dict:
@@ -153,7 +136,7 @@ def test_call_error_handler_propagates_unchanged() -> None:
     (code MODULE_EXECUTE_ERROR) whose original cause is preserved unchanged on
     ``__cause__`` / ``.cause`` and echoed in the message.
     """
-    client = APCore()
+    client = _governed_client()
     sentinel = RuntimeError("boom-from-handler")
 
     @client.module(id="util.raiser", description="Always raises")
@@ -199,7 +182,7 @@ def test_call_property_idempotent_false() -> None:
     call is declared NOT idempotent: a stateful counter module returns
     different observable output on the second identical call.
     """
-    client = APCore()
+    client = _governed_client()
     state = {"n": 0}
 
     @client.module(id="util.counter", description="Increments a counter")
@@ -255,193 +238,6 @@ def test_stop_property_idempotent_true() -> None:
     client = APCore()
     client.stop()  # type: ignore[attr-defined]
     client.stop()  # type: ignore[attr-defined]
-
-
-# ===========================================================================
-# Contract: APCoreClient.on
-# ===========================================================================
-
-
-def test_on_input_event_type_empty_filters_no_match() -> None:
-    """apcore_client.on.input.event_type.non_empty
-
-    event_type is matched by exact equality inside the subscriber; an empty
-    event_type subscription never fires for a real, non-empty event type.
-    """
-    client = APCore(config=_sys_config())
-    received: list[ApCoreEvent] = []
-    client.on("", lambda e: received.append(e))
-    assert client.events is not None
-    client.events.emit(
-        ApCoreEvent(
-            event_type="apcore.registry.module_registered",
-            module_id=None,
-            timestamp="2026-01-01T00:00:00Z",
-            severity="info",
-            data={},
-        )
-    )
-    client.events.flush()
-    assert received == []
-
-
-def test_on_error_runtime_without_events() -> None:
-    """apcore_client.on.error.SYS_MODULES_DISABLED
-
-    on() without events enabled raises the typed SysModulesDisabledError
-    (code SYS_MODULES_DISABLED). This is the SDK's upgrade of the spec's
-    nominal RuntimeError; the stable code keeps it cross-language dispatchable.
-    """
-    client = APCore()
-    with pytest.raises(SysModulesDisabledError) as exc:
-        client.on("apcore.health.error_threshold_exceeded", lambda e: None)
-    assert exc.value.code == "SYS_MODULES_DISABLED"
-    assert "Events are not enabled" in str(exc.value)
-
-
-def test_on_property_thread_safe() -> None:
-    """apcore_client.on.property.thread_safe
-
-    >=8 concurrent subscriptions with distinct handlers -> all registered,
-    all fire for the matching event, no exception.
-    """
-    client = APCore(config=_sys_config())
-    counters = [0] * 10
-
-    def make(idx: int):
-        def handler(_e: ApCoreEvent) -> None:
-            counters[idx] += 1
-
-        return handler
-
-    async def subscribe_all() -> None:
-        await asyncio.gather(*[asyncio.to_thread(client.on, "evt.shared", make(i)) for i in range(10)])
-
-    asyncio.run(subscribe_all())
-    assert client.events is not None
-    client.events.emit(
-        ApCoreEvent(
-            event_type="evt.shared",
-            module_id=None,
-            timestamp="2026-01-01T00:00:00Z",
-            severity="info",
-            data={},
-        )
-    )
-    client.events.flush()
-    assert counters == [1] * 10
-
-
-def test_on_property_idempotent_false() -> None:
-    """apcore_client.on.property.idempotent_false
-
-    Registering the same handler twice creates two independent subscriptions
-    that each fire (handler invoked twice per event).
-    """
-    client = APCore(config=_sys_config())
-    calls: list[int] = []
-    handler = lambda _e: calls.append(1)  # noqa: E731
-    client.on("evt.dup", handler)
-    client.on("evt.dup", handler)
-    assert client.events is not None
-    client.events.emit(
-        ApCoreEvent(
-            event_type="evt.dup",
-            module_id=None,
-            timestamp="2026-01-01T00:00:00Z",
-            severity="info",
-            data={},
-        )
-    )
-    client.events.flush()
-    assert len(calls) == 2
-
-
-def test_on_returns_event_subscriber() -> None:
-    """apcore_client.on.returns.subscriber
-
-    on() returns the created subscriber object usable with off().
-    """
-    client = APCore(config=_sys_config())
-    sub = client.on("evt.x", lambda _e: None)
-    assert isinstance(sub, _CallbackSubscriber)
-    assert sub.event_type == "evt.x"
-
-
-# ===========================================================================
-# Contract: APCoreClient.off
-# ===========================================================================
-
-
-def test_off_error_runtime_without_events() -> None:
-    """apcore_client.off.error.SYS_MODULES_DISABLED
-
-    off() without events enabled raises SysModulesDisabledError (same guard as
-    on()). Spec nominal type RuntimeError -> typed in source; stable code.
-    """
-    client = APCore()
-    with pytest.raises(SysModulesDisabledError) as exc:
-        client.off(object())  # type: ignore[arg-type]
-    assert exc.value.code == "SYS_MODULES_DISABLED"
-
-
-def test_off_property_idempotent_true() -> None:
-    """apcore_client.off.property.idempotent_true
-
-    Unsubscribing the same subscriber twice is a no-op the second time
-    (no error, handler no longer fires).
-    """
-    client = APCore(config=_sys_config())
-    calls: list[int] = []
-    sub = client.on("evt.off", lambda _e: calls.append(1))
-    client.off(sub)
-    client.off(sub)  # second off() must not raise
-    assert client.events is not None
-    client.events.emit(
-        ApCoreEvent(
-            event_type="evt.off",
-            module_id=None,
-            timestamp="2026-01-01T00:00:00Z",
-            severity="info",
-            data={},
-        )
-    )
-    client.events.flush()
-    assert calls == []
-
-
-def test_off_property_thread_safe() -> None:
-    """apcore_client.off.property.thread_safe
-
-    >=8 concurrent unsubscribes of distinct subscribers -> no exception, all
-    removed (no handler fires afterwards).
-    """
-    client = APCore(config=_sys_config())
-    calls = [0] * 10
-    subs = []
-    for i in range(10):
-
-        def make(idx: int):
-            return lambda _e: calls.__setitem__(idx, calls[idx] + 1)
-
-        subs.append(client.on("evt.toff", make(i)))
-
-    async def unsubscribe_all() -> None:
-        await asyncio.gather(*[asyncio.to_thread(client.off, s) for s in subs])
-
-    asyncio.run(unsubscribe_all())
-    assert client.events is not None
-    client.events.emit(
-        ApCoreEvent(
-            event_type="evt.toff",
-            module_id=None,
-            timestamp="2026-01-01T00:00:00Z",
-            severity="info",
-            data={},
-        )
-    )
-    client.events.flush()
-    assert calls == [0] * 10
 
 
 # ===========================================================================
@@ -629,118 +425,6 @@ async def test_validate_property_thread_safe() -> None:
 
 
 # ===========================================================================
-# Contract: APCoreClient.disable
-# ===========================================================================
-
-
-def test_disable_error_runtime_without_sys_modules() -> None:
-    """apcore_client.disable.error.SYS_MODULES_DISABLED
-
-    disable() without sys_modules raises SysModulesDisabledError
-    (code SYS_MODULES_DISABLED). Spec nominal RuntimeError -> typed in source.
-    """
-    client = APCore()
-    with pytest.raises(SysModulesDisabledError) as exc:
-        client.disable("some.module")
-    assert exc.value.code == "SYS_MODULES_DISABLED"
-    assert "disable() requires sys_modules" in str(exc.value)
-
-
-def test_disable_input_reason_default() -> None:
-    """apcore_client.disable.input.reason.default
-
-    With sys_modules enabled, disable() returns a result dict reporting the
-    module disabled (enabled=False). reason defaults when omitted.
-    """
-    client = APCore(config=_sys_config())
-    client.executor.set_approval_handler(AutoApproveHandler())
-
-    @client.module(id="risky.module", description="A risky module")
-    def risky() -> dict:
-        return {}
-
-    result = client.disable("risky.module")
-    assert isinstance(result, dict)
-    assert result.get("module_id") == "risky.module"
-    assert result.get("enabled") is False
-
-
-def test_disable_property_idempotent_true() -> None:
-    """apcore_client.disable.property.idempotent_true
-
-    Disabling an already-disabled module succeeds without error and remains
-    disabled (enabled stays False).
-    """
-    client = APCore(config=_sys_config())
-    client.executor.set_approval_handler(AutoApproveHandler())
-
-    @client.module(id="risky.dup", description="risky")
-    def risky() -> dict:
-        return {}
-
-    first = client.disable("risky.dup")
-    second = client.disable("risky.dup")
-    assert first.get("enabled") is False
-    assert second.get("enabled") is False
-
-
-# ===========================================================================
-# Contract: APCoreClient.enable
-# ===========================================================================
-
-
-def test_enable_error_runtime_without_sys_modules() -> None:
-    """apcore_client.enable.error.SYS_MODULES_DISABLED
-
-    enable() without sys_modules raises SysModulesDisabledError
-    (code SYS_MODULES_DISABLED).
-    """
-    client = APCore()
-    with pytest.raises(SysModulesDisabledError) as exc:
-        client.enable("some.module")
-    assert exc.value.code == "SYS_MODULES_DISABLED"
-    assert "enable() requires sys_modules" in str(exc.value)
-
-
-def test_enable_input_reason_default() -> None:
-    """apcore_client.enable.input.reason.default
-
-    enable() returns a result dict reporting the module enabled (enabled=True).
-    """
-    client = APCore(config=_sys_config())
-    client.executor.set_approval_handler(AutoApproveHandler())
-
-    @client.module(id="risky.enable", description="risky")
-    def risky() -> dict:
-        return {}
-
-    client.disable("risky.enable")
-    result = client.enable("risky.enable")
-    assert isinstance(result, dict)
-    assert result.get("module_id") == "risky.enable"
-    assert result.get("enabled") is True
-
-
-def test_enable_property_idempotent_true() -> None:
-    """apcore_client.enable.property.idempotent_true
-
-    Enabling an already-enabled module succeeds without error (enabled stays
-    True).
-    """
-    client = APCore(config=_sys_config())
-    client.executor.set_approval_handler(AutoApproveHandler())
-
-    @client.module(id="risky.reenable", description="risky")
-    def risky() -> dict:
-        return {}
-
-    first = client.enable("risky.reenable")
-    second = client.enable("risky.reenable")
-    assert first.get("enabled") is True
-    assert second.get("enabled") is True
-
-
-# ===========================================================================
 # Contract: APCore.__init__
 # ===========================================================================
 
@@ -749,24 +433,11 @@ def test_init_zero_config_creates_registry_and_executor() -> None:
     """apcore_client.__init__.input.zero_config
 
     Zero-config APCore() auto-creates a functional Registry and Executor and
-    runs with no system modules (events is None).
+    leaves system modules to the host.
     """
     client = APCore()
     assert client.registry is not None
     assert client.executor is not None
-    assert client.events is None
-
-
-def test_init_no_error_on_sys_modules_failure() -> None:
-    """apcore_client.__init__.error.no_raise
-
-    __init__ never raises for sys_modules registration failure; construction
-    completes and the instance is usable.
-    """
-    # A config with sys_modules disabled constructs cleanly with no context.
-    client = APCore(config=Config({"sys_modules": {"enabled": False}}))
-    assert isinstance(client, APCore)
-    assert client.events is None
 
 
 def test_init_property_async_false() -> None:
@@ -777,17 +448,6 @@ def test_init_property_async_false() -> None:
     """
     assert not inspect.iscoroutinefunction(APCore.__init__)
     assert isinstance(APCore(), APCore)
-
-
-def test_init_property_pure_false_registers_sys_modules() -> None:
-    """apcore_client.__init__.property.pure_false
-
-    With sys_modules enabled, construction has side effects: system modules are
-    registered and the events emitter becomes available.
-    """
-    client = APCore(config=_sys_config())
-    assert client.events is not None
-    assert any(mid.startswith("system.") for mid in client.list_modules())
 
 
 # ===========================================================================
@@ -932,41 +592,6 @@ def test_register_property_thread_safe() -> None:
 # ===========================================================================
 # Contract: APCore.discover
 # ===========================================================================
-
-
-def test_discover_error_config_not_found(tmp_path: Any) -> None:
-    """apcore_client.discover.error.ConfigNotFoundError
-
-    A configured extension root that does not exist -> ConfigNotFoundError.
-    """
-    from apcore.errors import ConfigNotFoundError
-
-    missing = tmp_path / "does_not_exist"
-    client = APCore(config=Config({"extensions": {"root": str(missing)}}))
-    with pytest.raises(ConfigNotFoundError):
-        client.discover()
-
-
-def test_discover_returns_int_count(tmp_path: Any) -> None:
-    """apcore_client.discover.returns.int_count
-
-    discover() returns an int count of modules registered (0 for an empty but
-    existing root).
-
-    The extension root is wired through a Registry constructed with the config
-    (the supported path); APCore(config=...) directs config to the executor and
-    leaves the registry on its default root, so the registry is configured
-    explicitly and injected via ``registry=``.
-    """
-    from apcore.registry import Registry
-
-    root = tmp_path / "extensions"
-    root.mkdir()
-    registry = Registry(config=Config({"extensions": {"root": str(root)}}))
-    client = APCore(registry=registry)
-    count = client.discover()
-    assert isinstance(count, int)
-    assert count == 0
 
 
 # ===========================================================================
@@ -1133,45 +758,33 @@ def test_use_before_returns_self() -> None:
     assert returned is client
 
 
-async def test_use_before_invoked_before_execute() -> None:
-    """apcore_client.use_before.side_effect.1.before_execute
+def test_governed_normalization_passes_validated_inputs_to_execute() -> None:
+    def normalize(_module_id: str, inputs: dict[str, Any], _context: Context[Any]) -> dict[str, Any]:
+        return {**inputs, "value": int(inputs["value"])}
 
-    The registered before-callback runs before module execute (observed via an
-    ordered log captured during a real call).
-    """
-    client = APCore()
-    order: list[str] = []
+    client = _governed_client(normalize)
 
-    @client.module(id="ord.mod", description="ordered")
-    def mod() -> dict:
-        order.append("execute")
-        return {}
+    @client.module(id="ord.mod", description="Return the validated value")
+    def mod(value: int) -> dict:
+        assert type(value) is int
+        return {"value": value}
 
-    # Before-callbacks receive (module_id, inputs, context); returning None
-    # leaves the inputs unchanged.
-    client.use_before(lambda module_id, inputs, context: order.append("before"))
-    client.call("ord.mod", {})
-    assert order == ["before", "execute"]
+    arguments = {"value": "5"}
+    assert client.call("ord.mod", arguments) == {"value": 5}
+    assert arguments == {"value": "5"}
 
 
-def test_use_before_property_idempotent_false() -> None:
-    """apcore_client.use_before.property.idempotent_false
+def test_governed_normalizers_preserve_assembly_order() -> None:
+    def increment(_module_id: str, inputs: dict[str, Any], _context: Context[Any]) -> dict[str, Any]:
+        return {**inputs, "value": inputs["value"] + 1}
 
-    Registering the same callback twice inserts two wrappers; it fires twice
-    per execution.
-    """
-    client = APCore()
-    fired: list[int] = []
+    client = _governed_client(increment, increment)
 
-    @client.module(id="ord.dup", description="ordered")
-    def mod() -> dict:
-        return {}
+    @client.module(id="ord.dup", description="Return the validated value")
+    def mod(value: int) -> dict:
+        return {"value": value}
 
-    cb = lambda module_id, inputs, context: fired.append(1)  # noqa: E731
-    client.use_before(cb)
-    client.use_before(cb)
-    client.call("ord.dup", {})
-    assert len(fired) == 2
+    assert client.call("ord.dup", {"value": 0}) == {"value": 2}
 
 
 # ===========================================================================
@@ -1194,7 +807,7 @@ async def test_use_after_invoked_after_execute() -> None:
 
     The registered after-callback runs after module execute (ordered log).
     """
-    client = APCore()
+    client = _governed_client()
     order: list[str] = []
 
     @client.module(id="ord.after", description="ordered")
@@ -1215,7 +828,7 @@ def test_use_after_property_idempotent_false() -> None:
     Registering the same callback twice inserts two wrappers; it fires twice
     per execution.
     """
-    client = APCore()
+    client = _governed_client()
     fired: list[int] = []
 
     @client.module(id="ord.afterdup", description="ordered")

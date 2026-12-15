@@ -4,6 +4,9 @@ description: "Onion-model middleware: before/after/on_error, priority ordering, 
 
 # Middleware System
 
+!!! info "0.35 Architecture Transition"
+    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, the onion `Middleware` contract and `MiddlewareManager` remain in **Core** alongside opt-in pure-memory `perception/` middleware (`ErrorHistoryMiddleware`, `UsageMiddleware`, `ThresholdAlertMiddleware`); `CircuitBreakerMiddleware`, `RetryMiddleware`, and `LoggingMiddleware` migrate to **`apcore-kit/runtime`**; and `context_namespace` is **retired**. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §11.1 Middleware/Interceptors. This page is the canonical reference for middleware contracts; the [Writing Middleware](../guides/middleware.md) guide builds on it.
 
@@ -141,7 +144,7 @@ Tracing and logging are described in [Observability](./observability.md), metric
 
 ### TracingMiddleware from Configuration
 
-When the loaded Config sets `observability.tracing.enabled: true`, the client installs one `TracingMiddleware` ([Observability § Tracing from configuration](./observability.md#tracing-from-configuration)) built from `observability.tracing.strategy`, `sampling_rate`, `exporter` (`stdout` default, `otlp`) and `otlp_endpoint` ([§10.1.1](../spec/protocol-spec.md#1011-tracing-from-configuration-observabilitytracing)). Nothing is installed for a caller-supplied Executor, and configuration never adds a second tracing middleware.
+In `0.34.x`, the loaded Config could install one `TracingMiddleware` from `observability.tracing.*`. In `0.35.0`, self-built tracing is retired: hosts attach a standard OpenTelemetry integration or an `AuditSink`. See [Observability](./observability.md).
 
 ```yaml
 observability:
@@ -155,7 +158,7 @@ observability:
 
 ### RetryMiddleware
 
-`RetryMiddleware` acts in `on_error`: when the error is retryable (`error.retryable` is true), it waits for the backoff delay and returns a `RetrySignal` with the original inputs, so the Executor re-runs the pipeline. After `max_retries` retries, or for a non-retryable error, it returns nothing and the error propagates. The retry count is kept in `context.data["_apcore.mw.retry.count.{module_id}"]` and cleared on success.
+`RetryMiddleware` requests a retry for a retryable error with a confirmed `not_executed` state. It waits for the configured backoff and returns a `RetrySignal` with the original inputs. Governed execution treats error hooks as observers. A host that retries an eligible failure starts a fresh invocation with its own admission and audit records. The middleware keeps its count in `context.data["_apcore.mw.retry.count.{module_id}"]` and clears it on success.
 
 | `RetryConfig` field | Default | Meaning |
 |---------------------|---------|---------|
@@ -168,14 +171,15 @@ observability:
 === "Python"
     ```python
     from apcore import APCore
-    from apcore.middleware import RetryConfig, RetryMiddleware
+    from apcore_kit.runtime import RetryConfig, RetryMiddleware
 
     client = APCore()
     client.use(RetryMiddleware(RetryConfig(max_retries=5, strategy="fixed", base_delay_ms=200)))
     ```
 === "TypeScript"
     ```typescript
-    import { APCore, RetryMiddleware } from "apcore-js";
+    import { APCore } from "apcore-js";
+    import { RetryMiddleware } from "apcore-kit/runtime";
 
     const client = new APCore();
     client.use(new RetryMiddleware({ maxRetries: 5, strategy: "fixed", baseDelayMs: 200 }));
@@ -183,17 +187,17 @@ observability:
 === "Rust"
     ```rust
     use apcore::errors::ModuleError;
-    use apcore::middleware::{RetryConfig, RetryMiddleware};
     use apcore::APCore;
+    use apcore_kit::runtime::{RetryConfig, RetryMiddleware};
 
     fn main() -> Result<(), ModuleError> {
-        let mut config = RetryConfig::default(); // #[non_exhaustive]: start from Default
+        let mut config = RetryConfig::default();
         config.max_retries = 5;
         config.strategy = "fixed".to_string();
         config.base_delay_ms = 200;
 
         let client = APCore::new();
-        client.use_middleware(Box::new(RetryMiddleware::new(config)))?;
+        client.use_middleware(Box::new(RetryMiddleware::new(config, 100)))?;
         Ok(())
     }
     ```
@@ -210,7 +214,7 @@ observability:
 === "Python"
     ```python
     from apcore import APCore
-    from apcore.middleware import CircuitBreakerMiddleware
+    from apcore_kit.runtime import CircuitBreakerMiddleware
 
     client = APCore()
     client.use(CircuitBreakerMiddleware(
@@ -221,7 +225,8 @@ observability:
     ```
 === "TypeScript"
     ```typescript
-    import { APCore, CircuitBreakerMiddleware } from "apcore-js";
+    import { APCore } from "apcore-js";
+    import { CircuitBreakerMiddleware } from "apcore-kit/runtime";
 
     const client = new APCore();
     client.use(new CircuitBreakerMiddleware({
@@ -233,8 +238,8 @@ observability:
 === "Rust"
     ```rust
     use apcore::errors::ModuleError;
-    use apcore::middleware::CircuitBreakerMiddleware;
     use apcore::APCore;
+    use apcore_kit::runtime::CircuitBreakerMiddleware;
 
     fn main() -> Result<(), ModuleError> {
         let client = APCore::new();
@@ -599,10 +604,7 @@ A timing `StepMiddleware`:
     ```
 === "Rust"
     ```rust
-    use apcore::{
-        build_standard_strategy, Config, Executor, ModuleError, PipelineState, Registry,
-        StepMiddleware,
-    };
+    use apcore::{build_standard_strategy, ModuleError, PipelineState, StepMiddleware};
     use async_trait::async_trait;
     use serde_json::Value;
     use std::collections::HashMap;
@@ -647,10 +649,9 @@ A timing `StepMiddleware`:
     }
 
     fn main() {
-        // Populate the strategy BEFORE constructing the executor.
+        // Populate the strategy before running it through PipelineEngine.
         let mut strategy = build_standard_strategy();
         strategy.add_step_middleware(Arc::new(TimingStepMiddleware::default()));
-        let _executor = Executor::with_strategy(Registry::new(), Config::from_defaults(), strategy);
     }
     ```
 

@@ -5,7 +5,7 @@ Drives the canonical ``apcore/conformance/fixtures/schema_keyword_parity.json``
 
 Unlike ``test_schema_hardening.py`` — which feeds raw JSON Schema to the
 ``jsonschema`` library via ``validate_schema_dict()`` — this file drives the
-code path a real module invocation goes through: ``SchemaLoader.generate_model()``
+code path a real module invocation goes through: ``SchemaModelCompiler.generate_model()``
 converts the JSON Schema to a Pydantic model, and ``model_validate(strict=True)``
 performs the check (see ``BuiltinInputValidation`` in
 ``src/apcore/builtin_steps.py``). ``strict=True`` is part of that path, not an
@@ -28,10 +28,11 @@ from typing import Any
 import pydantic
 import pytest
 
-from apcore import APCore
-from apcore.config import Config
+from apcore import APCore, APCoreOptions
+from apcore.audit import InMemoryAuditSink
+from apcore.authorizer import AllowAllAuthorizer
 from apcore.errors import SchemaValidationError
-from apcore.schema.loader import SchemaLoader
+from apcore.schema.model import SchemaModelCompiler
 from conformance.canonical_fixtures import load_fixture
 
 # Read the canonical fixture in the spec repo, not a vendored snapshot, so a
@@ -68,7 +69,7 @@ class TestKeywordParityFixture:
         data = tc["input"]
         expected: bool = tc["expected_valid"]
 
-        loader = SchemaLoader(Config({}))
+        loader = SchemaModelCompiler()
         model = loader.generate_model(schema, f"KeywordParity_{tc['id']}")
 
         error: pydantic.ValidationError | None = None
@@ -99,7 +100,7 @@ class TestKeywordParityFixture:
         ids=lambda tc: tc["id"],
     )
     def test_raw_json_schema_through_public_module_boundary(self, tc: dict[str, Any]) -> None:
-        client = APCore()
+        client = APCore(options=APCoreOptions(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink()))
         schema = tc["schema"]
         data = tc["input"]
         open_schema = {"type": "object"}

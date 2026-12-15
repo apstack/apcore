@@ -17,6 +17,8 @@ export interface RedactionReferenceContext {
   readonly resources: ReadonlyMap<string, RedactionSchemaResource>;
   readonly scopes: WeakMap<object, string>;
   readonly dialects: WeakMap<object, unknown>;
+  readonly hasDynamicReferences: boolean;
+  readonly fallback?: RedactionReferenceContext;
 }
 
 const DEFAULT_ROOT_URI = 'https://apcore.invalid/redaction-root';
@@ -55,7 +57,7 @@ function schemaChildren(
   const draft2019 = typeof dialect === 'string' && dialect.includes('/2019-09/');
   const mapKeys = draft7
     ? ['definitions', 'properties', 'patternProperties', 'dependencies']
-    : SCHEMA_MAPS.filter((key) => key !== 'definitions' && key !== 'dependencies');
+    : SCHEMA_MAPS.filter((key) => key !== 'definitions');
   const arrayKeys =
     draft7 || draft2019
       ? SCHEMA_ARRAYS.filter((key) => key !== 'prefixItems')
@@ -124,6 +126,9 @@ function indexSchemaScope(
 
 export function createRedactionReferenceContext(
   rootSchema: Record<string, unknown>,
+  // The fallback is a catalog container. Its individual resource IDs are
+  // addressable, while the container's synthetic root stays internal.
+  fallback?: RedactionReferenceContext,
 ): RedactionReferenceContext {
   const identifier = rootSchema['$id'];
   const rootUri = withoutFragment(
@@ -143,6 +148,7 @@ export function createRedactionReferenceContext(
     },
   ];
   const visited = new Set<object>();
+  let hasDynamicReferences = false;
   while (pending.length > 0) {
     const current = pending.pop();
     if (current === undefined || visited.has(current.schema)) continue;
@@ -150,10 +156,28 @@ export function createRedactionReferenceContext(
     const scope = indexSchemaScope(current, resources);
     scopes.set(scope.schema, scope.baseUri);
     dialects.set(scope.schema, scope.dialect);
+    hasDynamicReferences ||= typeof scope.schema['$dynamicRef'] === 'string';
+    const reference = scope.schema['$ref'];
+    if (!hasDynamicReferences && fallback?.hasDynamicReferences && typeof reference === 'string') {
+      const targetUri = resolveSchemaUri(reference, scope.baseUri);
+      hasDynamicReferences = targetUri !== undefined && fallbackResourceAt(fallback, withoutFragment(targetUri)) !== undefined;
+    }
     for (const child of schemaChildren(scope.schema, scope.dialect))
       pending.push({ ...scope, schema: child });
   }
-  return { rootSchema, rootUri, resources, scopes, dialects };
+  return { rootSchema, rootUri, resources, scopes, dialects, hasDynamicReferences, ...(fallback && { fallback }) };
+}
+
+export function schemaResourceUri(context: RedactionReferenceContext, schema: Record<string, unknown>): string {
+  return context.scopes.get(schema) ?? context.fallback?.scopes.get(schema) ?? context.rootUri;
+}
+
+function resourceAt(context: RedactionReferenceContext, uri: string): RedactionSchemaResource | undefined {
+  return context.resources.get(uri) ?? fallbackResourceAt(context.fallback, uri);
+}
+
+function fallbackResourceAt(catalog: RedactionReferenceContext | undefined, uri: string): RedactionSchemaResource | undefined {
+  return catalog?.rootUri === uri ? undefined : catalog?.resources.get(uri);
 }
 
 export function resolveLocalSchemaReference(
@@ -161,9 +185,9 @@ export function resolveLocalSchemaReference(
   context: RedactionReferenceContext,
   fromSchema = context.rootSchema,
 ): Record<string, unknown> | boolean | undefined {
-  const uri = resolveSchemaUri(reference, context.scopes.get(fromSchema) ?? context.rootUri);
+  const uri = resolveSchemaUri(reference, schemaResourceUri(context, fromSchema));
   if (uri === undefined) return undefined;
-  const resource = context.resources.get(withoutFragment(uri));
+  const resource = resourceAt(context, withoutFragment(uri));
   if (resource === undefined) return undefined;
   let pointer: string;
   try {
@@ -195,4 +219,42 @@ export function resolveRedactionReference(
 ): Record<string, unknown> | undefined {
   const target = resolveLocalSchemaReference(reference, context, fromSchema);
   return isSchema(target) ? target : undefined;
+}
+
+/** Apply Draft 2020-12 dynamic scope only to a fragment naming a dynamic anchor. */
+export function resolveLocalDynamicSchemaReference(
+  reference: string,
+  context: RedactionReferenceContext,
+  fromSchema: Record<string, unknown>,
+  outerScope: Iterable<string>,
+): Record<string, unknown> | boolean | undefined {
+  const target = resolveLocalSchemaReference(reference, context, fromSchema);
+  const anchor = target === undefined ? undefined : localDynamicAnchorName(reference, target);
+  return anchor === undefined ? target : selectDynamicAnchor(context, anchor, outerScope) ?? target;
+}
+
+/** Use the static target to distinguish a dynamic anchor from a plain anchor or pointer. */
+export function localDynamicAnchorName(
+  reference: string,
+  target: Record<string, unknown> | boolean,
+): string | undefined {
+  if (!isSchema(target)) return undefined;
+  const anchor = target['$dynamicAnchor'];
+  const fragmentStart = reference.indexOf('#');
+  if (typeof anchor !== 'string' || fragmentStart < 0) return undefined;
+  return decodeURIComponent(reference.slice(fragmentStart + 1)) === anchor ? anchor : undefined;
+}
+
+export function selectDynamicAnchor(
+  context: RedactionReferenceContext,
+  anchor: string,
+  outerScope: Iterable<string>,
+): Record<string, unknown> | undefined {
+  // The initial target is the fallback. The outermost resource with the
+  // matching dynamic anchor takes precedence.
+  for (const uri of outerScope) {
+    const candidate: Record<string, unknown> | undefined = resourceAt(context, uri)?.anchors.get(anchor);
+    if (candidate?.['$dynamicAnchor'] === anchor) return candidate;
+  }
+  return undefined;
 }

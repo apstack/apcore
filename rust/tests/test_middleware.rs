@@ -1,58 +1,11 @@
-//! Tests for middleware pipeline and RetryMiddleware.
+//! Tests for middleware pipeline.
 
 use apcore::context::{Context, Identity};
-use apcore::errors::{ErrorCode, ModuleError};
+use apcore::errors::ModuleError;
 use apcore::middleware::base::Middleware;
-use apcore::middleware::{RetryConfig, RetryMiddleware};
-use apcore::module::Module;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-
-// -- Test module that fails N times then succeeds --
-
-#[allow(dead_code)]
-struct FailNTimesModule {
-    #[allow(dead_code)]
-    fail_count: std::sync::atomic::AtomicU32,
-    max_fails: u32,
-}
-
-#[allow(dead_code)]
-impl FailNTimesModule {
-    fn new(max_fails: u32) -> Self {
-        Self {
-            fail_count: std::sync::atomic::AtomicU32::new(0),
-            max_fails,
-        }
-    }
-}
-
-#[async_trait]
-impl Module for FailNTimesModule {
-    fn input_schema(&self) -> Value {
-        json!({})
-    }
-    fn output_schema(&self) -> Value {
-        json!({})
-    }
-    fn description(&self) -> &'static str {
-        "Fails N times then succeeds"
-    }
-    async fn execute(&self, _inputs: Value, _ctx: &Context<Value>) -> Result<Value, ModuleError> {
-        let count = self
-            .fail_count
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if count < self.max_fails {
-            Err(
-                ModuleError::new(ErrorCode::ModuleExecuteError, "intentional failure")
-                    .with_retryable(true),
-            )
-        } else {
-            Ok(json!({"ok": true}))
-        }
-    }
-}
 
 // -- Test middleware that tracks calls --
 
@@ -111,126 +64,6 @@ impl Middleware for TrackingMiddleware {
 }
 
 // -- Tests --
-
-#[test]
-fn test_retry_config_defaults() {
-    let config = RetryConfig::default();
-    assert_eq!(config.max_retries, 3);
-    assert_eq!(config.strategy, "exponential");
-    assert_eq!(config.base_delay_ms, 100);
-    assert_eq!(config.max_delay_ms, 5000);
-    assert!(config.jitter);
-}
-
-#[tokio::test]
-async fn test_retry_middleware_skips_non_retryable() {
-    let mw = RetryMiddleware::new(RetryConfig::default());
-    let ctx = Context::<Value>::new(Identity::new(
-        "test".into(),
-        "test".into(),
-        vec![],
-        HashMap::default(),
-    ));
-    // A code the policy resolves to Some(false) — a governance refusal, which
-    // is the shape this test exists to refuse. `MODULE_EXECUTE_ERROR` alone
-    // would only prove the `None` branch, and since apcore#36 that is no longer
-    // the only non-retryable shape.
-    let error = ModuleError::new(ErrorCode::ACLDenied, "denied");
-    assert_eq!(error.retryable, Some(false), "precondition");
-    let result = mw
-        .on_error("test.mod", json!({}), &error, &ctx)
-        .await
-        .unwrap();
-    assert!(result.is_none(), "Should not retry non-retryable errors");
-
-    // The other non-retryable shape: left unset for the module author.
-    let unset = ModuleError::new(ErrorCode::ModuleExecuteError, "fail");
-    assert_eq!(unset.retryable, None, "precondition");
-    let result = mw
-        .on_error("test.mod", json!({}), &unset, &ctx)
-        .await
-        .unwrap();
-    assert!(
-        result.is_none(),
-        "Should not retry errors with retryable unset"
-    );
-}
-
-#[tokio::test]
-async fn test_retry_middleware_retries_retryable_error() {
-    let mut retry_cfg = RetryConfig::default();
-    retry_cfg.max_retries = 2;
-    retry_cfg.strategy = "fixed".to_string();
-    retry_cfg.base_delay_ms = 1; // minimal delay for tests
-    retry_cfg.max_delay_ms = 1;
-    retry_cfg.jitter = false;
-    let mw = RetryMiddleware::new(retry_cfg);
-    let ctx = Context::<Value>::new(Identity::new(
-        "test".into(),
-        "test".into(),
-        vec![],
-        HashMap::default(),
-    ));
-    let error = ModuleError::new(ErrorCode::ModuleExecuteError, "fail").with_retryable(true);
-
-    // First retry should succeed (count 0 < max 2)
-    let result = mw
-        .on_error("test.mod", json!({"x": 1}), &error, &ctx)
-        .await
-        .unwrap();
-    assert!(result.is_some(), "Should return inputs for retry");
-
-    // Second retry (count 1 < max 2)
-    let result = mw
-        .on_error("test.mod", json!({"x": 1}), &error, &ctx)
-        .await
-        .unwrap();
-    assert!(result.is_some(), "Should return inputs for second retry");
-
-    // Third attempt should be rejected (count 2 >= max 2)
-    let result = mw
-        .on_error("test.mod", json!({"x": 1}), &error, &ctx)
-        .await
-        .unwrap();
-    assert!(result.is_none(), "Should stop after max_retries");
-}
-
-#[tokio::test]
-async fn test_retry_middleware_resets_on_success() {
-    let mut retry_cfg = RetryConfig::default();
-    retry_cfg.max_retries = 2;
-    retry_cfg.strategy = "fixed".to_string();
-    retry_cfg.base_delay_ms = 1;
-    retry_cfg.max_delay_ms = 1;
-    retry_cfg.jitter = false;
-    let mw = RetryMiddleware::new(retry_cfg);
-    let ctx = Context::<Value>::new(Identity::new(
-        "test".into(),
-        "test".into(),
-        vec![],
-        HashMap::default(),
-    ));
-    let error = ModuleError::new(ErrorCode::ModuleExecuteError, "fail").with_retryable(true);
-
-    // First retry
-    let _ = mw
-        .on_error("test.mod", json!({}), &error, &ctx)
-        .await
-        .unwrap();
-
-    // Simulate success — after() should reset count
-    let _ = mw
-        .after("test.mod", json!({}), json!({}), &ctx)
-        .await
-        .unwrap();
-
-    // After reset, retry should work again (count back to 0)
-    let result = mw
-        .on_error("test.mod", json!({}), &error, &ctx)
-        .await
-        .unwrap();
-    assert!(result.is_some(), "Should retry after reset");
-}
 
 #[tokio::test]
 async fn test_middleware_manager_pipeline_order() {

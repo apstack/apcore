@@ -8,26 +8,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 
-use crate::observability::span::Span;
-
 static NEXT_EXECUTION: AtomicU64 = AtomicU64::new(1);
-
-#[derive(Debug, Clone)]
-pub(crate) struct SpanLink {
-    pub trace_id: String,
-    pub span_id: String,
-    pub sampled: bool,
-}
 
 #[derive(Debug, Default)]
 struct ExecutionState {
     active: Mutex<HashMap<u64, ExecutionRecord>>,
     changed: tokio::sync::Notify,
     cancelled: tokio::sync::Notify,
-    retirement_requested: AtomicBool,
     timeout_error: OnceLock<Box<ModuleError>>,
     middleware_timings: Mutex<HashMap<usize, std::time::Instant>>,
-    tracing_spans: parking_lot::Mutex<Vec<(usize, Span, bool)>>,
     abort_requested: AtomicBool,
 }
 
@@ -70,6 +59,63 @@ impl<F: Future> Future for TrackedExecution<F> {
 }
 
 use crate::errors::{ErrorCode, ModuleError};
+
+/// Typed cancellation reason ordered by severity precedence (0.35 Core Contracts §2.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelReason {
+    CallerCancelled,
+    Timeout,
+    BudgetExceeded,
+    HostShutdown,
+    EmergencyStop,
+}
+
+impl CancelReason {
+    #[must_use]
+    pub const fn precedence(self) -> u8 {
+        match self {
+            Self::EmergencyStop => 5,
+            Self::HostShutdown => 4,
+            Self::BudgetExceeded => 3,
+            Self::Timeout => 2,
+            Self::CallerCancelled => 1,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EmergencyStop => "emergency_stop",
+            Self::HostShutdown => "host_shutdown",
+            Self::BudgetExceeded => "budget_exceeded",
+            Self::Timeout => "timeout",
+            Self::CallerCancelled => "caller_cancelled",
+        }
+    }
+
+    #[must_use]
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "emergency_stop" => Some(Self::EmergencyStop),
+            "host_shutdown" => Some(Self::HostShutdown),
+            "budget_exceeded" => Some(Self::BudgetExceeded),
+            "timeout" => Some(Self::Timeout),
+            "caller_cancelled" => Some(Self::CallerCancelled),
+            _ => None,
+        }
+    }
+}
+
+/// Deterministic error code selection when deadline expiration races cancellation.
+#[must_use]
+pub const fn deadline_race_error_code(reason: Option<CancelReason>) -> &'static str {
+    match reason {
+        Some(CancelReason::BudgetExceeded) => "CALL_BUDGET_EXCEEDED",
+        Some(CancelReason::Timeout) => "MODULE_TIMEOUT",
+        _ => "EXECUTION_CANCELLED",
+    }
+}
 
 /// Error raised when an execution is cancelled mid-flight.
 ///
@@ -153,9 +199,28 @@ impl From<ExecutionCancelledError> for ModuleError {
 #[derive(Debug, Clone)]
 pub struct CancelToken {
     cancelled: Arc<AtomicBool>,
+    reason: Arc<Mutex<Option<CancelReason>>>,
     parent: Option<Arc<CancelToken>>,
     executions: Arc<ExecutionState>,
-    parent_span: Option<SpanLink>,
+    cancellation_observed: Option<Arc<AtomicBool>>,
+}
+
+/// Non-owning identity of an invocation's cancellation scope.
+#[derive(Debug)]
+pub struct InvocationScope(std::sync::Weak<AtomicBool>);
+
+impl InvocationScope {
+    /// Whether this scope still has an owner.
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+
+    /// Whether this token belongs to the same invocation.
+    #[must_use]
+    pub fn matches(&self, token: &CancelToken) -> bool {
+        self.0.ptr_eq(&Arc::downgrade(&token.cancelled))
+    }
 }
 
 impl CancelToken {
@@ -164,14 +229,17 @@ impl CancelToken {
     pub fn new() -> Self {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
+            reason: Arc::new(Mutex::new(None)),
             parent: None,
             executions: Arc::new(ExecutionState::default()),
-            parent_span: None,
+            cancellation_observed: None,
         }
     }
 
-    pub(crate) fn invocation_scope(&self) -> std::sync::Weak<AtomicBool> {
-        Arc::downgrade(&self.cancelled)
+    /// Observe the identity and lifetime of this invocation without retaining it.
+    #[must_use]
+    pub fn invocation_scope(&self) -> InvocationScope {
+        InvocationScope(Arc::downgrade(&self.cancelled))
     }
 
     pub(crate) fn start_middleware_timing(&self, middleware: usize) {
@@ -190,88 +258,73 @@ impl CancelToken {
             .remove(&middleware)
     }
 
-    fn active_span_link(&self, trace_id: Option<&str>) -> Option<SpanLink> {
-        let spans = self.executions.tracing_spans.lock();
-        let (_, span, sampled) = spans
-            .iter()
-            .rev()
-            .find(|(_, span, _)| trace_id.is_none_or(|id| id == span.trace_id))?;
-        Some(SpanLink {
-            trace_id: span.trace_id.clone(),
-            span_id: span.span_id.clone(),
-            sampled: *sampled,
-        })
-    }
-
-    pub(crate) fn span_link(&self, trace_id: &str) -> Option<SpanLink> {
-        self.active_span_link(Some(trace_id)).or_else(|| {
-            self.parent_span
-                .as_ref()
-                .filter(|span| span.trace_id == trace_id)
-                .cloned()
-        })
-    }
-
-    pub(crate) fn begin_span(&self, middleware: usize, span: Span, sampled: bool) {
-        self.executions
-            .tracing_spans
-            .lock()
-            .push((middleware, span, sampled));
-    }
-
-    pub(crate) fn take_span(&self, middleware: usize) -> Option<(Span, bool)> {
-        let mut spans = self.executions.tracing_spans.lock();
-        let index = spans.iter().rposition(|(id, _, _)| *id == middleware)?;
-        let (_, span, sampled) = spans.remove(index);
-        Some((span, sampled))
-    }
-
-    pub(crate) fn with_active_span(&self, trace_id: &str, apply: impl FnOnce(&mut Span)) -> bool {
-        for scope in std::iter::successors(Some(self), |scope| scope.parent.as_deref()) {
-            let mut spans = scope.executions.tracing_spans.lock();
-            if let Some((_, span, _)) = spans
-                .iter_mut()
-                .rev()
-                .find(|(_, span, _)| span.trace_id == trace_id)
-            {
-                apply(span);
-                return true;
-            }
-        }
-        false
-    }
-
     /// Derive an independently cancellable token that observes its parent.
     #[must_use]
     pub fn child(&self) -> Self {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
+            reason: Arc::new(Mutex::new(None)),
             parent: Some(Arc::new(self.clone())),
             executions: Arc::new(ExecutionState::default()),
-            parent_span: self
-                .active_span_link(None)
-                .or_else(|| self.parent_span.clone()),
+            cancellation_observed: None,
         }
     }
 
-    /// Signal cancellation.
+    /// Alias for [`Self::child`] matching cross-SDK `derive()` naming.
+    #[must_use]
+    pub fn derive(&self) -> Self {
+        self.child()
+    }
+
+    /// Signal cancellation with the default `CallerCancelled` reason.
     pub fn cancel(&self) {
+        self.cancel_with_reason(CancelReason::CallerCancelled);
+    }
+
+    /// Signal cancellation with an explicit typed reason (escalates by severity precedence).
+    pub fn cancel_with_reason(&self, reason: CancelReason) {
+        {
+            let mut guard = self
+                .reason
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match *guard {
+                None => *guard = Some(reason),
+                Some(current) if reason.precedence() > current.precedence() => {
+                    *guard = Some(reason);
+                }
+                _ => {}
+            }
+        }
         self.cancelled.store(true, Ordering::SeqCst);
         self.executions.cancelled.notify_waiters();
     }
 
-    /// Cancel the call directly admitted to a retiring registration.
-    pub(crate) fn cancel_for_retirement(&self) {
-        if !self.is_cancelled() {
-            self.executions
-                .retirement_requested
-                .store(true, Ordering::Release);
-            self.cancel();
+    /// Return the effective highest-precedence cancellation reason across this token and ancestors.
+    #[must_use]
+    pub fn reason(&self) -> Option<CancelReason> {
+        let mut best: Option<CancelReason> = None;
+        let mut current = Some(self);
+        while let Some(tok) = current {
+            let own = *tok
+                .reason
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(r) = own {
+                best = match best {
+                    None => Some(r),
+                    Some(prev) if r.precedence() > prev.precedence() => Some(r),
+                    Some(prev) => Some(prev),
+                };
+            }
+            current = tok.parent.as_deref();
         }
+        best
     }
 
-    pub(crate) fn retirement_requested(&self) -> bool {
-        self.executions.retirement_requested.load(Ordering::Acquire)
+    /// Cancel the call directly admitted to a retiring registration.
+    pub(crate) fn cancel_for_retirement(&self) {
+        self.cancel();
     }
 
     /// Publish the call's timeout before signalling its cooperative cancellation.
@@ -285,6 +338,15 @@ impl CancelToken {
         self.executions.timeout_error.get().map(Box::as_ref)
     }
 
+    /// Return a view of this invocation's token that records module-side
+    /// observation without capturing the runtime's own cancellation checks.
+    pub(crate) fn observe_cancellation(&self) -> (Self, Arc<AtomicBool>) {
+        let observed = Arc::new(AtomicBool::new(false));
+        let mut token = self.clone();
+        token.cancellation_observed = Some(Arc::clone(&observed));
+        (token, observed)
+    }
+
     /// Wait until this invocation or one of its parents is cancelled.
     /// Wait for a cooperative cancellation signal from this token or its parent.
     pub async fn cancelled(&self) {
@@ -295,6 +357,9 @@ impl CancelToken {
         // Register with each ancestor before rechecking the flag.
         if !self.is_cancelled() {
             futures_util::future::select_all(notifications).await;
+            if let Some(observed) = &self.cancellation_observed {
+                observed.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -414,9 +479,9 @@ impl CancelToken {
         }
     }
 
-    /// Background task cancellation may interrupt only its own invocation tree.
-    /// The public cancel() and executor deadlines remain cooperative.
-    pub(crate) async fn abort_owned_executions(&self) {
+    /// Abort and drain tracked executions owned by this token and its descendants.
+    /// Hosts should signal cancellation before aborting an owned background task.
+    pub async fn abort_owned_executions(&self) {
         self.executions
             .abort_requested
             .store(true, Ordering::Release);
@@ -443,6 +508,9 @@ impl CancelToken {
         let mut token = self;
         loop {
             if token.cancelled.load(Ordering::SeqCst) {
+                if let Some(observed) = &self.cancellation_observed {
+                    observed.store(true, Ordering::Release);
+                }
                 return true;
             }
             match token.parent.as_deref() {
@@ -506,6 +574,10 @@ impl CancelToken {
 
     /// Reset the cancellation flag.
     pub fn reset(&self) {
+        *self
+            .reason
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.cancelled.store(false, Ordering::SeqCst);
     }
 }

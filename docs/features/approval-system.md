@@ -17,7 +17,7 @@ The gate considers the module's own flags, the registry's declared annotations, 
 The Approval System is architecturally separate from the ACL System. ACL answers "who is allowed to call this module?" while Approval answers "does this particular invocation need sign-off before proceeding?"
 
 !!! tip "Looking for a step-by-step recipe?"
-    See the [Cookbook — Approval Flow](../guides/cookbook-approval-flow.md) for runnable Python, TypeScript, and Rust examples covering both immediate decisions (Phase A) and async `pending` / `_approval_token` resume (Phase B).
+    See the [Cookbook — Approval Flow](../guides/cookbook-approval-flow.md) for runnable Python and TypeScript examples covering both immediate decisions (Phase A) and async `pending` / `_approval_token` resume (Phase B). The credential-bound Rust shape is shown below.
 
 <span id="requirements"></span>
 
@@ -326,9 +326,11 @@ rules:
     ```
 === "Rust"
     ```rust
+    use std::sync::Arc;
+
     use apcore::{
-        APCore, AutoApproveHandler, Config, ExecutionPolicy, Executor, ModuleError, PolicyRule,
-        Registry,
+        APCore, APCoreOptions, ExecutionPolicy, InMemoryGovernedApprovalHandler, ModuleError,
+        PolicyRule, Registry,
     };
 
     fn main() -> Result<(), ModuleError> {
@@ -338,11 +340,12 @@ rules:
         .with_gate_destructive(true)
         .with_strict(true);
 
-        let mut executor = Executor::new(Registry::default(), Config::default());
-        executor.set_policy(Some(policy));
-        executor.set_approval_handler(Box::new(AutoApproveHandler));
-
-        let _client = APCore::with_options(None, Some(executor), None, None);
+        let _client = APCore::from_options(APCoreOptions {
+            registry: Some(Registry::default()),
+            policy: Some(policy),
+            approval_handler: Some(Arc::new(InMemoryGovernedApprovalHandler::new("approved"))),
+            ..Default::default()
+        });
         Ok(())
     }
     ```
@@ -447,15 +450,20 @@ The emitter is the one given to the Executor: `Executor(registry, event_emitter=
     ```
 === "Rust"
     ```rust
+    use std::sync::Arc;
+
     use apcore::{
-        APCore, ApprovalHandler, ApprovalRequest, ApprovalResult, Config, Executor, ModuleError,
-        Registry,
+        APCore, APCoreOptions, ApprovalBinding, ApprovalConsumeResult, ApprovalRequest,
+        ApprovalResult, ApprovalVerification, GovernedApprovalHandler,
+        InMemoryGovernedApprovalHandler, ModuleError, Registry,
     };
     use async_trait::async_trait;
 
-    // The trait requires Debug (`ApprovalHandler: Send + Sync + Debug`), so derive it.
+    // `GovernedApprovalHandler` requires Debug, so derive it.
     #[derive(Debug)]
-    struct SlackApprovalHandler;
+    struct SlackApprovalHandler {
+        grants: InMemoryGovernedApprovalHandler,
+    }
 
     async fn ask_slack(_module_id: &str, _arguments: &serde_json::Value) -> bool {
         // Replace with a real Slack round-trip.
@@ -463,29 +471,46 @@ The emitter is the one given to the Executor: `Executor(registry, event_emitter=
     }
 
     #[async_trait]
-    impl ApprovalHandler for SlackApprovalHandler {
+    impl GovernedApprovalHandler for SlackApprovalHandler {
         async fn request_approval(
             &self,
             request: &ApprovalRequest,
         ) -> Result<ApprovalResult, ModuleError> {
             if ask_slack(&request.module_id, &request.arguments).await {
-                Ok(ApprovalResult::approved("slack_user"))
+                self.grants.request_approval(request).await
             } else {
                 Ok(ApprovalResult::rejected("declined in Slack"))
             }
         }
 
-        async fn check_approval(&self, _approval_id: &str) -> Result<ApprovalResult, ModuleError> {
-            Ok(ApprovalResult::rejected("Phase B not supported by this handler"))
+        async fn verify_approval(
+            &self,
+            credential: &str,
+            binding: &ApprovalBinding,
+            now_ms: i64,
+        ) -> Result<ApprovalVerification, ModuleError> {
+            self.grants.verify_approval(credential, binding, now_ms).await
+        }
+
+        async fn consume_approval(
+            &self,
+            credential: &str,
+            binding: &ApprovalBinding,
+            now_ms: i64,
+        ) -> Result<ApprovalConsumeResult, ModuleError> {
+            self.grants.consume_approval(credential, binding, now_ms).await
         }
     }
 
     fn main() {
-        // `APCore` exposes only `executor() -> &Executor`, and `set_approval_handler`
-        // needs `&mut` — configure the Executor first, then hand it to APCore.
-        let mut executor = Executor::new(Registry::default(), Config::default());
-        executor.set_approval_handler(Box::new(SlackApprovalHandler));
-        let _client = APCore::with_options(None, Some(executor), None, None);
+        let handler = SlackApprovalHandler {
+            grants: InMemoryGovernedApprovalHandler::new("rejected"),
+        };
+        let _client = APCore::from_options(APCoreOptions {
+            registry: Some(Registry::default()),
+            approval_handler: Some(Arc::new(handler)),
+            ..Default::default()
+        });
     }
     ```
 

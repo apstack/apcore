@@ -1,5 +1,5 @@
 /**
- * Registry types: ModuleDescriptor, DiscoveredModule, DependencyInfo.
+ * Registry types: ModuleDescriptor, DependencyInfo.
  */
 
 import type { ModuleAnnotations, ModuleExample } from '../module.js';
@@ -40,13 +40,6 @@ export interface ModuleDescriptor {
    * (sync finding A-D-004).
    */
   dependencies: DependencyInfo[];
-}
-
-export interface DiscoveredModule {
-  filePath: string;
-  canonicalId: string;
-  metaPath: string | null;
-  namespace: string | null;
 }
 
 export interface DependencyInfo {

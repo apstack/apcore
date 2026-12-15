@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { snakeToPascal, resolveEntryPoint } from '../../src/registry/entry-point.js';
+import { snakeToPascal, resolveEntryPoint } from '../fixtures/legacy-entry-point.js';
 import { ModuleLoadError } from '../../src/errors.js';
 
 function validModuleSource(name: string): string {

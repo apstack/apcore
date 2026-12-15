@@ -2,15 +2,88 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use apcore::authorizer::{VisibilityDecision, VisibilityHint};
 use apcore::{
-    CapabilityQuery, CapabilitySearchProvider, Config, Context, Executor, Identity, Module,
-    ModuleAnnotations, ModuleError, PolicyEvaluationRequest, PolicyEvaluator, PolicyVerdict,
-    Registry, ACL,
+    AccessHint, AllowAllAuthorizer, AuthorizationDecision, AuthorizationRequest, Authorizer,
+    CapabilityQuery, CapabilitySearchProvider, Context, DenyAllAuthorizer, Executor,
+    GovernedConfig, Identity, Module, ModuleAnnotations, ModuleError, NoopAuditSink, Registry,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use super::conformance_env;
+
+#[derive(Debug)]
+struct DiscoveryAccess {
+    case_id: String,
+    access_checks: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Authorizer for DiscoveryAccess {
+    async fn authorize(
+        &self,
+        request: &AuthorizationRequest,
+    ) -> Result<AuthorizationDecision, ModuleError> {
+        self.access_checks.fetch_add(1, Ordering::Relaxed);
+        if self.case_id == "required_context"
+            && request.caller_id.as_deref() == Some("worker.reader")
+            && request.module_id == "demo.included"
+        {
+            Ok(AuthorizationDecision::allow())
+        } else {
+            Ok(AuthorizationDecision::deny("fixture decision"))
+        }
+    }
+
+    fn check_visibility(
+        &self,
+        target: &str,
+        _: &apcore::registry::ModuleDescriptor,
+        context: &Context<Value>,
+    ) -> Result<VisibilityDecision, ModuleError> {
+        let caller = context.caller_id.as_deref();
+        let frame = Some(context);
+        let case_id = self.case_id.as_str();
+        let visible = match target {
+            "demo.echo" => match case_id {
+                "unauthorized_role_omits_both_levels"
+                | "possible_deny_prevents_disclosure"
+                | "argument_only_grant_has_no_authorized_fallback"
+                | "module_requires_approval" => false,
+                "prospective_nested_context_depth" | "required_context" => {
+                    caller == Some("worker.reader")
+                        && frame.is_some_and(|ctx| ctx.call_chain.len() == 2)
+                }
+                "authenticated_role_grant" => frame
+                    .and_then(|ctx| ctx.identity.as_ref())
+                    .is_some_and(|identity| identity.roles().iter().any(|role| role == "reader")),
+                _ => true,
+            },
+            "demo.review" => matches!(
+                case_id,
+                "module_requires_approval"
+                    | "hide_definite_approval_from_summaries"
+                    | "lexical_tag_filter_only_changes_summary"
+            ),
+            "demo.included" if case_id == "required_context" => caller == Some("worker.reader"),
+            "demo.hidden" => true,
+            _ => false,
+        };
+        let hint = if !visible {
+            VisibilityHint::Denied
+        } else if matches!(
+            case_id,
+            "possible_approval_does_not_prevent_proven_visibility"
+                | "policy_is_reported_as_conditional_without_evaluation"
+        ) {
+            VisibilityHint::Conditional
+        } else {
+            VisibilityHint::Allowed
+        };
+        Ok(VisibilityDecision::new(visible, hint))
+    }
+}
 
 struct DiscoveryModule {
     annotations: ModuleAnnotations,
@@ -49,13 +122,11 @@ fn schema() -> Value {
     json!({"type":"object", "properties":{"message":{"type":"string"}}})
 }
 
-struct NeverEvaluate;
-
-#[async_trait]
-impl PolicyEvaluator for NeverEvaluate {
-    async fn evaluate(&self, _: &PolicyEvaluationRequest) -> Result<PolicyVerdict, ModuleError> {
-        panic!("discovery must not call the policy evaluator")
-    }
+fn executor_with_authorizer(authorizer: impl Authorizer + 'static) -> Executor {
+    let mut governance = GovernedConfig::default();
+    governance.authorizer = Some(Arc::new(authorizer));
+    governance.audit_sink = Some(Arc::new(NoopAuditSink));
+    Executor::in_memory_governed(Registry::new(), governance)
 }
 
 fn reader(id: &str, roles: Vec<String>) -> Context<Value> {
@@ -94,22 +165,12 @@ fn test_capability_discovery_conformance() {
         let input = &case["input"];
         let expected = &case["expected"];
         let audit = Arc::new(AtomicUsize::new(0));
-        let audit_capture = Arc::clone(&audit);
-        let mut executor = Executor::new(Registry::new(), Config::default());
-        executor.set_acl(ACL::new(
-            serde_json::from_value(input["rules"].clone()).unwrap(),
-            "deny",
-            Some(Arc::new(move |_| {
-                audit_capture.fetch_add(1, Ordering::Relaxed);
-            })),
-        ));
+        let executor = executor_with_authorizer(DiscoveryAccess {
+            case_id: case_id.to_owned(),
+            access_checks: Arc::clone(&audit),
+        });
         for module in fixture["driver_contract"]["modules"].as_array().unwrap() {
             register(&executor, module);
-        }
-        if input["policy_evaluator"].as_bool() == Some(true) {
-            executor
-                .set_policy_evaluator(Some(Arc::new(NeverEvaluate)))
-                .unwrap();
         }
         let mut context = reader(
             "test-user",
@@ -184,7 +245,7 @@ impl CapabilitySearchProvider for BroadProvider {
 
 #[test]
 fn test_capability_cursor_is_bound_and_rechecks_current_registrations() {
-    let executor = Executor::new(Registry::new(), Config::default());
+    let executor = executor_with_authorizer(AllowAllAuthorizer);
     for id in ["demo.a", "demo.b", "demo.disabled"] {
         register(&executor, &json!({"module_id": id}));
     }
@@ -230,16 +291,9 @@ fn test_capability_cursor_is_bound_and_rechecks_current_registrations() {
 
 #[test]
 fn test_scoped_capability_cursor_rejects_new_subject_or_effective_scope() {
-    let mut executor = Executor::new(Registry::new(), Config::default());
-    executor.set_acl(ACL::new(
-        serde_json::from_value(json!([{
-            "callers": ["@external"], "targets": ["demo.*"],
-            "effect": "allow", "conditions": {"scopes": ["read"]}
-        }]))
-        .unwrap(),
-        "deny",
-        None,
-    ));
+    let mut governed = GovernedConfig::default();
+    governed.authorizer = Some(Arc::new(AllowAllAuthorizer));
+    let executor = Executor::in_memory_governed(Registry::new(), governed);
     for id in ["demo.a", "demo.b"] {
         register(&executor, &json!({"module_id": id}));
     }
@@ -280,7 +334,7 @@ fn test_scoped_capability_cursor_rejects_new_subject_or_effective_scope() {
 
 #[test]
 fn test_capability_descriptors_check_current_version_and_same_version_replacement() {
-    let executor = Executor::new(Registry::new(), Config::default());
+    let executor = executor_with_authorizer(AllowAllAuthorizer);
     register(
         &executor,
         &json!({"module_id": "demo.replace", "description": "old metadata"}),
@@ -304,63 +358,9 @@ fn test_capability_descriptors_check_current_version_and_same_version_replacemen
     assert_eq!(old.description, "old metadata");
 }
 
-#[cfg(feature = "sys-modules")]
-#[tokio::test]
-async fn test_manifest_search_uses_the_originating_frame_and_acl() {
-    let mut config = Config::default();
-    config.set("sys_modules.enabled", json!(true));
-    let mut executor = Executor::new(Registry::new(), config.clone());
-    let rules = serde_json::from_value(json!([
-        {"callers": ["worker.reader"], "targets": ["system.manifest.search"], "effect": "allow"},
-        {"callers": ["system.manifest.search"], "targets": ["demo.privileged"], "effect": "allow"},
-        {"callers": ["worker.reader"], "targets": ["demo.ordinary"], "effect": "allow",
-         "conditions": {"max_call_depth": 2}}
-    ]))
-    .unwrap();
-    executor.set_acl(ACL::new(rules, "deny", None));
-    register(&executor, &json!({"module_id": "demo.privileged"}));
-    register(&executor, &json!({"module_id": "demo.ordinary"}));
-    let client = apcore::APCore::try_start(apcore::APCoreOptions {
-        executor: Some(executor),
-        config: Some(config),
-        ..Default::default()
-    })
-    .unwrap();
-    let mut requester = reader("requester", vec![]);
-    requester.call_chain.push("worker.reader".into());
-    let args = json!({"prefix": "demo."});
-    let result = client
-        .call(
-            "system.manifest.search",
-            args.clone(),
-            Some(&requester),
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(result["items"].as_array().unwrap().len(), 1);
-    assert_eq!(result["items"][0]["module_id"], "demo.ordinary");
-    assert_eq!(result["next_cursor"], Value::Null);
-    assert!(client
-        .call(
-            "system.manifest.search",
-            json!({"query": null}),
-            Some(&requester),
-            None
-        )
-        .await
-        .is_err());
-    assert!(client
-        .call("system.manifest.search", args, None, None)
-        .await
-        .is_err());
-}
-
 #[test]
-fn test_capability_discovery_fails_closed_without_the_stock_gate() {
-    let mut strategy = apcore::builtin_steps::build_standard_strategy();
-    strategy.remove("acl_check").unwrap();
-    let executor = Executor::with_strategy(Registry::new(), Config::default(), strategy);
+fn test_capability_discovery_fails_closed_without_an_authorizer() {
+    let executor = Executor::new_default(Registry::new());
     register(&executor, &json!({"module_id": "demo.private"}));
     let page = executor
         .list_callable(None, CapabilityQuery::default())
@@ -373,29 +373,7 @@ fn test_capability_discovery_fails_closed_without_the_stock_gate() {
 
 #[test]
 fn test_scoped_discovery_requires_acl_before_dispatch() {
-    use apcore::builtin_steps::{
-        BuiltinACLCheck, BuiltinContextCreation, BuiltinExecute, BuiltinModuleLookup,
-    };
-    let strategy = apcore::ExecutionStrategy::new(
-        "late-acl",
-        vec![
-            Box::new(BuiltinContextCreation),
-            Box::new(BuiltinModuleLookup::default()),
-            Box::new(BuiltinExecute),
-            Box::new(BuiltinACLCheck),
-        ],
-    )
-    .unwrap();
-    let mut executor = Executor::with_strategy(Registry::new(), Config::default(), strategy);
-    executor.set_acl(ACL::new(
-        serde_json::from_value(json!([{
-            "callers": ["@external"], "targets": ["demo.private"],
-            "effect": "allow", "conditions": {"scopes": ["read"]}
-        }]))
-        .unwrap(),
-        "deny",
-        None,
-    ));
+    let executor = executor_with_authorizer(DenyAllAuthorizer::default());
     register(&executor, &json!({"module_id": "demo.private"}));
     let identity = Identity::new("reader".into(), "user".into(), vec![], HashMap::new())
         .with_authority(Some(vec!["read".into()]), None)
@@ -407,21 +385,11 @@ fn test_scoped_discovery_requires_acl_before_dispatch() {
 }
 
 #[tokio::test]
-async fn test_capability_visibility_requires_context_creation_for_the_target() {
-    let strategy = apcore::pipeline_config::build_strategy_from_config(&json!({
-        "configure": {"context_creation": {"match_modules": ["demo.included"]}}
-    }))
-    .unwrap();
-    let mut executor = Executor::with_strategy(Registry::new(), Config::default(), strategy);
-    executor.set_acl(ACL::new(
-        vec![apcore::ACLRule::new(
-            vec!["worker.reader".into()],
-            vec!["demo.*".into()],
-            "allow",
-        )],
-        "deny",
-        None,
-    ));
+async fn test_capability_visibility_uses_the_authorized_caller_and_target() {
+    let executor = executor_with_authorizer(DiscoveryAccess {
+        case_id: "required_context".to_owned(),
+        access_checks: Arc::new(AtomicUsize::new(0)),
+    });
     for module_id in ["demo.included", "demo.skipped"] {
         register(&executor, &json!({"module_id": module_id}));
     }
@@ -444,34 +412,14 @@ async fn test_capability_visibility_requires_context_creation_for_the_target() {
 }
 
 #[test]
-fn test_capability_hint_tracks_the_legacy_unguarded_approval_profile() {
-    let mut executor = Executor::new(Registry::new(), Config::default());
-    let mut acl_rule = apcore::ACLRule::new(
-        vec!["@external".into()],
-        vec!["demo.approve".into()],
-        "allow",
-    );
-    acl_rule.approval = Some(apcore::ApprovalRequirement::Required);
-    executor.set_acl(ACL::new(vec![acl_rule], "deny", None));
-    executor.set_policy(Some(apcore::ExecutionPolicy::default().with_strict(false)));
+fn test_capability_hint_preserves_the_governed_approval_requirement() {
+    let executor = executor_with_authorizer(AllowAllAuthorizer);
     register(
         &executor,
         &json!({"module_id": "demo.approve", "requires_approval": true}),
     );
-
     let page = executor
         .list_callable(None, CapabilityQuery::default())
         .unwrap();
-    assert_eq!(page.items[0].access_hint, apcore::AccessHint::Allowed);
-
-    executor
-        .set_policy_evaluator(Some(Arc::new(NeverEvaluate)))
-        .unwrap();
-    let page = executor
-        .list_callable(None, CapabilityQuery::default())
-        .unwrap();
-    assert_eq!(
-        page.items[0].access_hint,
-        apcore::AccessHint::RequiresApproval
-    );
+    assert_eq!(page.items[0].access_hint, AccessHint::RequiresApproval);
 }

@@ -4,9 +4,12 @@ description: "ErrorHistory keeps a bounded, deduplicated record of recent Module
 
 # Error History
 
+!!! info "0.35 Architecture Transition"
+    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, `ErrorHistory` and `ErrorHistoryMiddleware` remain in **Core under `perception/`** as opt-in, bounded-memory, zero-I/O components (subject to `0.35` field validation before `1.0` freeze), with the `StorageBackend` dependency removed. Persistent storage moves to **`apcore-kit/ops`** or host sinks. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+
 `ErrorHistory` remembers the recent errors of every module — deduplicated, bounded, and queryable per module. It is what the `system.health.summary` and `system.health.module` modules report as recent errors. `ErrorHistoryMiddleware` feeds it from the pipeline's `on_error` hook. When [system modules](./system-modules.md) are enabled, both are created and wired for you.
 
-Related pages: [Observability](./observability.md) · [Metrics and Usage](./metrics-and-usage.md#pluggable-storage-backends) (storage backends) · [Error System](./error-system.md) (`ModuleError`).
+Related pages: [Observability](./observability.md) · [Metrics and Usage](./metrics-and-usage.md) · [Error System](./error-system.md) (`ModuleError`).
 
 ## How it works
 
@@ -14,7 +17,7 @@ Related pages: [Observability](./observability.md) · [Metrics and Usage](./metr
 - **Deduplication by fingerprint.** Each error is keyed by its [fingerprint](#error-fingerprinting). Recording an error whose fingerprint is already present increments that entry's `count` and moves its `last_occurred` forward instead of adding an entry.
 - **Two bounds.** Each module keeps at most `max_entries_per_module` distinct entries (default 50); past that, the module's oldest entry is dropped. Across all modules at most `max_total_entries` (default 1000) are kept; past that, the entry with the oldest `last_occurred` is evicted, whichever module it belongs to.
 - **Timestamps** are UTC with millisecond precision and a `Z` suffix — `2026-09-16T10:30:00.123Z` (D-120).
-- **Persistence.** Each recorded entry is also saved to the collector's [`StorageBackend`](./metrics-and-usage.md#pluggable-storage-backends) under the namespace `error_history`, keyed by fingerprint (D-113).
+- **Persistence.** `ErrorHistory` is pure in-memory in `0.35.0`; hosts that need durable retention write entries through their own `AuditSink` or Kit `ops` store.
 - **Thread safety.** All operations are safe to call concurrently; `record` never raises, because it runs inside error handling.
 
 The SDKs use a min-heap keyed on `last_occurred` and a per-module index. Repeated errors refresh the eviction order. The heap's capacity stays proportional to the configured history size.
@@ -47,7 +50,7 @@ When you construct `ErrorHistory` yourself, pass the limits to the constructor.
 - `get` returns a module's entries newest first — Python and TypeScript order by when the entry was created, Rust by `last_occurred`. An unknown module returns an empty list.
 - `get_all` returns every retained entry, newest `last_occurred` first.
 - Rust's `ErrorHistory::new(max_entries_per_module)` sets the total limit to 100 × the per-module limit; use `with_limits` for the standard 50 / 1000.
-- `store` is an optional `ObservabilityStore` notified of every recorded entry (see [storage backends](./metrics-and-usage.md#pluggable-storage-backends)).
+- `store` is an optional `ObservabilityStore` notified of every recorded entry.
 
 ### ErrorEntry
 
@@ -71,8 +74,7 @@ TypeScript uses camelCase field names (`moduleId`, `aiGuidance`, `firstOccurred`
 === "Python"
     ```python
     from apcore import ModuleError
-    from apcore.middleware import ErrorHistoryMiddleware
-    from apcore.observability import ErrorHistory
+    from apcore.perception import ErrorHistory, ErrorHistoryMiddleware
 
     history = ErrorHistory(max_entries_per_module=50, max_total_entries=1000)
 
@@ -92,7 +94,8 @@ TypeScript uses camelCase field names (`moduleId`, `aiGuidance`, `firstOccurred`
 
 === "TypeScript"
     ```typescript
-    import { ErrorHistory, ErrorHistoryMiddleware, ModuleError } from "apcore-js/full";
+    import { ModuleError } from "apcore-js";
+    import { ErrorHistory, ErrorHistoryPerceptionMiddleware } from "apcore-js/perception";
 
     const history = new ErrorHistory({ maxEntriesPerModule: 50, maxTotalEntries: 1000 });
 
@@ -108,13 +111,13 @@ TypeScript uses camelCase field names (`moduleId`, `aiGuidance`, `firstOccurred`
     console.log(entry.lastOccurred); // e.g. 2026-09-16T10:30:00.123Z
 
     // In a client, record automatically from every failed call:
-    const middleware = new ErrorHistoryMiddleware(history);
+    const middleware = new ErrorHistoryPerceptionMiddleware(history);
     ```
 
 === "Rust"
     ```rust
     use apcore::errors::{ErrorCode, ModuleError};
-    use apcore::observability::{ErrorHistory, ErrorHistoryMiddleware};
+    use apcore::perception::{ErrorHistory, ErrorHistoryPerceptionMiddleware};
 
     fn main() {
         let history = ErrorHistory::with_limits(50, 1000);
@@ -130,7 +133,7 @@ TypeScript uses camelCase field names (`moduleId`, `aiGuidance`, `firstOccurred`
         assert_eq!(entries[0].count, 2); // both messages normalize to "order <id> failed"
 
         // In a client, record automatically from every failed call:
-        let middleware = ErrorHistoryMiddleware::new(history.clone());
+        let middleware = ErrorHistoryPerceptionMiddleware::new(history.clone());
     }
     ```
 
@@ -168,7 +171,7 @@ Every SDK exports the two functions, so you can compute a fingerprint without re
 
 === "Python"
     ```python
-    from apcore.observability import compute_fingerprint, normalize_message
+    from apcore.perception import compute_fingerprint, normalize_message
 
     message = "Order 48213 failed at 2026-09-16T10:30:00Z (request a1b2c3d4-e5f6-7890-abcd-ef1234567890)"
     print(normalize_message(message))  # order <id> failed at <timestamp> (request <uuid>)
@@ -177,21 +180,21 @@ Every SDK exports the two functions, so you can compute a fingerprint without re
 
 === "TypeScript"
     ```typescript
-    import { computeFingerprint, normalizeMessage } from "apcore-js/full";
+    import { computeErrorFingerprint, normalizeErrorMessage } from "apcore-js/perception";
 
     const message =
       "Order 48213 failed at 2026-09-16T10:30:00Z (request a1b2c3d4-e5f6-7890-abcd-ef1234567890)";
-    console.log(normalizeMessage(message)); // order <id> failed at <timestamp> (request <uuid>)
-    console.log(computeFingerprint("MODULE_EXECUTE_ERROR", "executor.orders.submit", message));
+    console.log(normalizeErrorMessage(message)); // order <id> failed at <timestamp> (request <uuid>)
+    console.log(computeErrorFingerprint("MODULE_EXECUTE_ERROR", "executor.orders.submit", message));
     ```
 
 === "Rust"
     ```rust
-    use apcore::observability::{compute_fingerprint, normalize_message};
+    use apcore::perception::{compute_error_fingerprint, normalize_message};
 
     fn main() {
         let message = "Order 48213 failed at 2026-09-16T10:30:00Z (request a1b2c3d4-e5f6-7890-abcd-ef1234567890)";
         println!("{}", normalize_message(message)); // order <id> failed at <timestamp> (request <uuid>)
-        println!("{}", compute_fingerprint("MODULE_EXECUTE_ERROR", "executor.orders.submit", message));
+        println!("{}", compute_error_fingerprint("MODULE_EXECUTE_ERROR", "executor.orders.submit", message));
     }
     ```

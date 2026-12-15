@@ -26,7 +26,7 @@ use apcore::context::Context;
 use apcore::errors::ModuleError;
 use apcore::middleware::adapters::{AfterMiddleware, BeforeMiddleware};
 use apcore::module::Module;
-use apcore::APCore;
+use apcore::{APCore, Executor, Registry};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::process::ExitCode;
@@ -128,7 +128,8 @@ impl AfterMiddleware for RecordAfter {
 
 /// Wire the tool + hooks onto a fresh client sharing one trace.
 fn build_client(trace: &Trace) -> Result<APCore, ModuleError> {
-    let client = APCore::new();
+    let executor = Executor::new_default(Registry::new());
+    let client = APCore::with_executor(executor);
     client.register(
         "executor.math.add",
         Box::new(AddModule {

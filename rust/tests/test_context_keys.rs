@@ -2,8 +2,7 @@
 
 use apcore::context_key::ContextKey;
 use apcore::context_keys::{
-    LOGGING_START, METRICS_STARTS, REDACTED_OUTPUT, RETRY_COUNT_BASE, TRACING_SAMPLED,
-    TRACING_SPANS,
+    LOGGING_START, METRICS_STARTS, REDACTED_OUTPUT, TRACING_SAMPLED, TRACING_SPANS,
 };
 
 #[test]
@@ -35,17 +34,6 @@ fn test_redacted_output_name() {
 }
 
 #[test]
-fn test_retry_count_base_name() {
-    assert_eq!(RETRY_COUNT_BASE.name.as_ref(), "_apcore.mw.retry.count");
-}
-
-#[test]
-fn test_retry_count_base_scoped() {
-    let scoped = RETRY_COUNT_BASE.scoped("my_module");
-    assert_eq!(scoped.name.as_ref(), "_apcore.mw.retry.count.my_module");
-}
-
-#[test]
 fn test_all_keys_are_context_key_instances() {
     // Compile-time verification: all constants are ContextKey<_> instances.
     // If any were not, this function would fail to compile.
@@ -55,5 +43,4 @@ fn test_all_keys_are_context_key_instances() {
     assert_is_context_key(&METRICS_STARTS);
     assert_is_context_key(&LOGGING_START);
     assert_is_context_key(&REDACTED_OUTPUT);
-    assert_is_context_key(&RETRY_COUNT_BASE);
 }

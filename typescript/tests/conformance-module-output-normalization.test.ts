@@ -1,3 +1,5 @@
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Type } from '@sinclair/typebox';
@@ -64,7 +66,7 @@ describe('module output normalization', () => {
         },
       };
       registry.register(moduleId, variants[kind as keyof typeof variants]);
-      const executor = new Executor({ registry });
+      const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
       const recorder = new Recorder();
       executor.use(recorder);
 
@@ -91,7 +93,7 @@ describe('module output normalization', () => {
         execute: () => output,
         async *stream() { yield output; },
       });
-      const executor = new Executor({ registry });
+      const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
       await expect(executor.call(moduleId, {})).rejects.toMatchObject({ code: 'MODULE_EXECUTE_ERROR' });
       await expect(executor.stream(moduleId, {}).next()).rejects.toMatchObject({
@@ -114,7 +116,7 @@ describe('module output normalization', () => {
       outputSchema: Type.Object({}),
       execute: () => new WithProtoProperty(),
     });
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const result = await executor.call(moduleId, {});
 
     expect(Object.getPrototypeOf(result)).toBe(Object.prototype);

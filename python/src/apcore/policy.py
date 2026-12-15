@@ -222,7 +222,7 @@ class ExecutionPolicy:
             gate_destructive=True,
             strict=True,
         )
-        executor = Executor(registry, approval_handler=handler, policy=policy)
+        executor = Executor(registry, governed_approval_handler=handler, policy=policy)
     """
 
     def __init__(

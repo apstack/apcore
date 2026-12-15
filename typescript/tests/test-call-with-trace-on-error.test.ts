@@ -1,12 +1,10 @@
 /**
- * Regression for A-D-EXEC-004 / spec D-19 — `callWithTrace` MUST share
- * `call()`'s error semantics. In particular it MUST run the `on_error`
- * middleware chain so a recovery dict returned from middleware reaches
- * the caller paired with the trace, instead of being shadowed by an
- * unconditional rethrow.
+ * `callWithTrace` shares the governed error and observer contract of `call`.
  */
 
-import { describe, expect, it } from 'vitest';
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { InMemoryAuditSink, NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { describe, expect, it, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Executor } from '../src/executor.js';
 import { Registry } from '../src/registry/registry.js';
@@ -25,7 +23,7 @@ class RecoveringMiddleware extends Middleware {
 }
 
 describe('callWithTrace D-19 — runs on_error middleware (A-D-EXEC-004)', () => {
-  it('returns the middleware recovery result paired with the trace', async () => {
+  it('reports the settled error with trace context to the middleware observer', async () => {
     const reg = new Registry();
     reg.register('test.failing', {
       id: 'test.failing',
@@ -37,15 +35,24 @@ describe('callWithTrace D-19 — runs on_error middleware (A-D-EXEC-004)', () =>
       },
     });
 
-    const exec = new Executor({ registry: reg });
-    exec.use(new RecoveringMiddleware());
+    const auditSink = new InMemoryAuditSink();
+    const exec = new Executor({ registry: reg, authorizer: new LocalTestAuthorizer(), auditSink });
+    const middleware = new RecoveringMiddleware();
+    const observer = vi.spyOn(middleware, 'onError');
+    exec.use(middleware);
+    const context = Context.create();
 
-    const [output, trace] = await exec.callWithTrace('test.failing', {});
-    expect(output).toEqual({ recovered: true, fallback: 'value' });
-    expect(trace).toBeDefined();
+    const error = { code: 'MODULE_EXECUTE_ERROR', traceId: context.traceId };
+    await expect(exec.callWithTrace('test.failing', {}, context)).rejects.toMatchObject(error);
+    expect(observer).toHaveBeenCalledExactlyOnceWith(
+      'test.failing', {}, expect.objectContaining(error), expect.any(Context),
+    );
+    expect(auditSink.records.at(-1)).toMatchObject({
+      phase: 'outcome', errorCode: error.code, traceId: context.traceId,
+    });
   });
 
-  it('rethrows when no middleware recovers', async () => {
+  it('rethrows when no middleware is configured', async () => {
     const reg = new Registry();
     reg.register('test.failing2', {
       id: 'test.failing2',
@@ -57,7 +64,7 @@ describe('callWithTrace D-19 — runs on_error middleware (A-D-EXEC-004)', () =>
       },
     });
 
-    const exec = new Executor({ registry: reg });
+    const exec = new Executor({ registry: reg, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await expect(exec.callWithTrace('test.failing2', {})).rejects.toThrow('still broken');
   });
 });

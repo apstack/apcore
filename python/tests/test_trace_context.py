@@ -46,9 +46,9 @@ class TestTraceContextInject:
     def test_inject_uses_span_id_from_tracing_stack(self):
         ctx = Context.create()
         # Simulate a tracing span on the stack
-        from apcore.observability.tracing import Span
+        from types import SimpleNamespace
 
-        span = Span(trace_id=ctx.trace_id, name="test", start_time=0.0, span_id="abcdef0123456789")
+        span = SimpleNamespace(span_id="abcdef0123456789")
         ctx.data["_apcore.mw.tracing.spans"] = [span]
 
         headers = TraceContext.inject(ctx)

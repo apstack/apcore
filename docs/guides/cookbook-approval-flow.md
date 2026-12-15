@@ -153,36 +153,8 @@ The handler returns `approved` or `rejected` before the call continues. `Callbac
     console.log(result); // { refund_id: 'rf_o-1' }
     ```
 
-=== "Rust"
-    ```rust
-    use apcore::{APCore, ApprovalResult, CallbackApprovalHandler, Config, Executor, Registry};
-    use std::sync::Arc;
+Core 0.35 wires approvals through `GovernedApprovalHandler` in governed assembly; see the [Approval System](../features/approval-system.md#usage) for the Rust handler example.
 
-    // `APCore::executor()` is read-only, so build the Executor, attach the
-    // handler, then hand the Executor to the client.
-    fn build_client() -> Result<APCore, ModuleError> {
-        let mut executor = Executor::new(Arc::new(Registry::new()), Arc::new(Config::default()));
-        executor.set_approval_handler(Box::new(CallbackApprovalHandler::new(|request| async move {
-            if request.arguments["amount_cents"].as_i64().unwrap_or(0) <= 10_000 {
-                Ok(ApprovalResult::approved("policy:small-refund"))
-            } else {
-                Ok(ApprovalResult::rejected("refunds over 100.00 need a reviewer"))
-            }
-        })));
-        let client = APCore::with_options(None, Some(executor), None, None);
-        client.register("finance.refund", Box::new(RefundModule))?;
-        Ok(client)
-    }
-
-    #[tokio::main]
-    async fn main() -> Result<(), ModuleError> {
-        let client = build_client()?;
-        let args = json!({"order_id": "o-1", "amount_cents": 2_500, "reason": "duplicate"});
-        let result = client.call("finance.refund", args, None, None).await?;
-        println!("{result}"); // {"refund_id":"rf_o-1"}
-        Ok(())
-    }
-    ```
 
 A `rejected` result reaches the caller as `APPROVAL_DENIED`; `timeout` as `APPROVAL_TIMEOUT`.
 
@@ -352,126 +324,8 @@ Phase B uses a scoped handler. This example keeps short-lived approvals in memor
     console.log(resumed); // { refund_id: 'rf_o-2' }
     ```
 
-=== "Rust"
-    ```rust
-    use apcore::{APCore, ApprovalHandler, ApprovalRequest, ApprovalResult, Config, Context, ErrorCode, Executor, Identity, ModuleError, Registry};
-    use async_trait::async_trait;
-    use serde_json::{json, Value};
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
-    use uuid::Uuid;
+The Rust review-queue handler implements `GovernedApprovalHandler` (`request_approval`, `verify_approval`, `consume_approval`) in `0.35.0`; see the [Approval System](../features/approval-system.md#usage) for the credential-bound shape.
 
-    #[derive(Debug)]
-    struct Review {
-        scope: Value,
-        expiry: Instant,
-        decision: ApprovalResult,
-    }
-
-    #[derive(Debug, Default)]
-    struct ReviewQueueHandler {
-        reviews: Mutex<HashMap<String, Review>>,
-    }
-
-    fn scope_of(request: &ApprovalRequest) -> Value {
-        let identity = request.context.as_ref().and_then(|ctx| ctx.identity.as_ref());
-        let principal = identity.map(|identity| [identity.identity_type(), identity.id()]);
-        json!([principal, request.caller_id, request.module_id, request.arguments])
-    }
-
-    impl ReviewQueueHandler {
-        fn record(&self, approval_id: &str, approved: bool, reviewer: &str) {
-            let mut reviews = self.reviews.lock().unwrap();
-            let entry = reviews.get_mut(approval_id).expect("pending review");
-            entry.decision = if approved {
-                ApprovalResult::approved(reviewer)
-            } else {
-                ApprovalResult::rejected(format!("rejected by {reviewer}"))
-            };
-        }
-    }
-
-    #[async_trait]
-    impl ApprovalHandler for ReviewQueueHandler {
-        async fn request_approval(&self, request: &ApprovalRequest) -> Result<ApprovalResult, ModuleError> {
-            let approval_id = Uuid::new_v4().to_string();
-            let mut decision = ApprovalResult::default();
-            decision.status = "pending".to_owned();
-            decision.approval_id = Some(approval_id.clone());
-            self.reviews.lock().unwrap().insert(approval_id, Review {
-                scope: scope_of(request),
-                expiry: Instant::now() + Duration::from_secs(300),
-                decision: decision.clone(),
-            });
-            Ok(decision)
-        }
-
-        async fn check_approval(&self, approval_id: &str) -> Result<ApprovalResult, ModuleError> {
-            let reviews = self.reviews.lock().unwrap();
-            let Some(entry) = reviews.get(approval_id) else {
-                return Ok(ApprovalResult::rejected("No pending review"));
-            };
-            let mut result = ApprovalResult::default();
-            result.status = entry.decision.status.clone();
-            Ok(result)
-        }
-
-        async fn check_approval_for_call(
-            &self, approval_id: &str, request: &ApprovalRequest,
-        ) -> Result<ApprovalResult, ModuleError> {
-            let mut reviews = self.reviews.lock().unwrap();
-            let Some(entry) = reviews.get(approval_id) else {
-                return Ok(ApprovalResult::rejected("No pending review"));
-            };
-            if entry.scope != scope_of(request) {
-                return Ok(ApprovalResult::rejected("Review scope differs"));
-            }
-            if Instant::now() >= entry.expiry {
-                reviews.remove(approval_id);
-                let mut result = ApprovalResult::default();
-                result.status = "timeout".to_owned();
-                return Ok(result);
-            }
-            let result = entry.decision.clone();
-            if result.status == "approved" {
-                reviews.remove(approval_id);
-            }
-            Ok(result)
-        }
-    }
-
-    #[tokio::main]
-    async fn main() -> Result<(), ModuleError> {
-        let queue = Arc::new(ReviewQueueHandler::default());
-        let mut executor = Executor::new(Arc::new(Registry::new()), Arc::new(Config::default()));
-        executor.set_approval_handler_shared(queue.clone());
-        let client = APCore::with_options(None, Some(executor), None, None);
-        client.register("finance.refund", Box::new(RefundModule))?;
-
-        let args = json!({"order_id": "o-2", "amount_cents": 25_000, "reason": "damaged"});
-        let context = Context::new(Identity::new("requester".into(), "user".into(), vec![], HashMap::new()));
-        let approval_id = match client.call("finance.refund", args.clone(), Some(&context), None).await {
-            // The approval id travels in the error's details.
-            Err(e) if e.code == ErrorCode::ApprovalPending => e.details["approval_id"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(), // persist it together with args
-            Err(e) => return Err(e),
-            Ok(_) => unreachable!("the refund is gated"),
-        };
-
-        // Later, after the reviewer has signed off:
-        queue.record(&approval_id, true, "alice@example.com");
-        let mut resume = args.clone();
-        resume["_approval_token"] = json!(approval_id);
-        let result = client.call("finance.refund", resume, Some(&context), None).await?;
-        println!("{result}"); // {"refund_id":"rf_o-2"}
-        Ok(())
-    }
-    ```
-
-The Rust tab replaces the Phase A `main` and `build_client`; the Python and TypeScript tabs continue the Phase A file.
 
 ## 4. What happens when no handler is attached
 

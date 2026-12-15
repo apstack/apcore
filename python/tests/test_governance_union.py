@@ -29,12 +29,12 @@ from typing import Any
 
 import pytest
 
+from apcore import AllowAllAuthorizer, NoopAuditSink
 from apcore.approval import ApprovalHandler, ApprovalResult
-from apcore.config import Config
+from approval_provider_fixture import RequestOnlyApproval
 from apcore.executor import Executor
 from apcore.module import ModuleAnnotations
 from apcore.registry import Registry
-from apcore.sys_modules.manifest import ManifestModule
 
 MODULE_ID = "executor.probe.governance"
 
@@ -77,10 +77,12 @@ class CountingHandler(ApprovalHandler):
 
 
 def _executor(registry: Registry, handler: ApprovalHandler | None = None) -> Executor:
-    ex = Executor(registry=registry, config=Config({}))
-    if handler is not None:
-        ex.set_approval_handler(handler)
-    return ex
+    return Executor(
+        registry,
+        authorizer=AllowAllAuthorizer(),
+        audit_sink=NoopAuditSink(),
+        governed_approval_handler=RequestOnlyApproval(handler.request_approval) if handler is not None else None,
+    )
 
 
 class TestMetadataDeclaredGovernanceIsEnforced:
@@ -126,9 +128,9 @@ class TestMetadataDeclaredGovernanceIsEnforced:
 
         report = _executor(registry).validate(MODULE_ID, {})
 
-        assert (
-            report.requires_approval is True
-        ), "reporting False here sends the caller into a gate it was told would not fire"
+        assert report.requires_approval is True, (
+            "reporting False here sends the caller into a gate it was told would not fire"
+        )
 
     def test_governance_state_reads_a_metadata_declared_requirement(self) -> None:
         """A serve-time adapter may refuse to start over this flag."""
@@ -140,32 +142,6 @@ class TestMetadataDeclaredGovernanceIsEnforced:
         registry._module_meta["system.control.probe"]["annotations"] = ModuleAnnotations(requires_approval=True)
 
         assert _executor(registry).governance_state().all_control_modules_require_approval is True
-
-    def test_the_manifest_advertises_what_the_gate_enforces(self) -> None:
-        """The manifest is what an agent reads to decide whether to call.
-
-        The discriminating case for this SDK is a metadata ``false`` over a code
-        ``true``: ``merge_annotations`` gives the descriptor ``false`` by
-        YAML > code precedence, while the gate — reading the union — fires. A
-        manifest projected off the descriptor alone therefore advertised
-        ``requires_approval: false`` for a call that will be stopped.
-        """
-        registry = Registry()
-        registry.register(
-            MODULE_ID,
-            DeclaringModule(),
-            metadata={"annotations": {"requires_approval": False}},
-        )
-        assert (
-            registry.get_definition(MODULE_ID).annotations.requires_approval is False
-        ), "precondition: the descriptor really does carry the lowered value"
-
-        entry = ManifestModule(registry).execute({"module_id": MODULE_ID}, None)
-
-        assert entry["annotations"]["requires_approval"] is True, (
-            "the gate fires on this module; a manifest that advertises "
-            "requires_approval=False for it is worse than one that says nothing"
-        )
 
 
 class TestTheUnionIsAUnion:

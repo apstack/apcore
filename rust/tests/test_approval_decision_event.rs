@@ -1,13 +1,10 @@
-// Regression test for D10-001: BuiltinApprovalGate must emit an
-// `approval_decision` audit/observability event when an approval is resolved.
-//
-// Cross-SDK parity with apcore-python (`_emit_audit`) and apcore-typescript:
-// when a tracing span stack is present in `ctx.data` (TRACING_SPANS), the gate
-// appends an `approval_decision` event carrying
-// `{module_id, status, approved_by, reason, approval_id}` to the active span.
+//! Approval decisions carry audit metadata through the Core observer.
+
+use crate::governed_client;
+use governed_client::governed_config;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -17,7 +14,7 @@ use apcore::errors::ModuleError;
 use apcore::module::{Module, ModuleAnnotations};
 use apcore::pipeline::{PipelineContext, Step};
 use apcore::registry::registry::{ModuleDescriptor, Registry, DEFAULT_MODULE_VERSION};
-use apcore::{AutoApproveHandler, BuiltinApprovalGate, TRACING_SPANS};
+use apcore::{AutoApproveHandler, BuiltinApprovalGate};
 
 #[derive(Debug)]
 struct NoopModule;
@@ -72,7 +69,7 @@ fn descriptor_requiring_approval(module_id: &str, module: &NoopModule) -> Module
 }
 
 #[tokio::test]
-async fn test_approval_gate_emits_approval_decision_span_event() {
+async fn test_approval_gate_emits_approval_decision_observation() {
     let module_id = "needs.approval";
 
     let registry = Arc::new(Registry::new());
@@ -83,17 +80,12 @@ async fn test_approval_gate_emits_approval_decision_span_event() {
 
     let context = Context::<Value>::anonymous();
 
-    // Seed an active tracing span stack in context data, mirroring how the
-    // tracing middleware would populate it cross-SDK.
-    TRACING_SPANS.set(
-        &context,
-        vec![json!({
-            "name": "apcore.module.execute",
-            "events": [],
-        })],
-    );
-
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&observed);
     let mut ctx = PipelineContext::new(module_id, json!({}), context, "standard");
+    ctx.observers.add(Arc::new(move |event| {
+        captured.lock().unwrap().push(event.clone())
+    }));
     ctx.registry = Some(registry);
     ctx.approval_handler = Some(Arc::new(AutoApproveHandler));
 
@@ -103,30 +95,23 @@ async fn test_approval_gate_emits_approval_decision_span_event() {
         "auto-approved gate should continue: {result:?}"
     );
 
-    let spans = TRACING_SPANS
-        .get(&ctx.context)
-        .expect("span stack should still be present");
-    let events = spans[0]["events"]
-        .as_array()
-        .expect("span should carry an events array");
-
-    let decision = events
-        .iter()
-        .find(|e| e["name"] == json!("approval_decision"))
-        .expect("an approval_decision event must be emitted");
-
-    assert_eq!(decision["module_id"], json!(module_id));
-    assert_eq!(decision["status"], json!("approved"));
-    assert_eq!(decision["approved_by"], json!("auto"));
-    assert_eq!(decision["reason"], json!(""));
-    assert_eq!(decision["approval_id"], json!(""));
+    let events = observed.lock().unwrap();
+    let [decision] = events.as_slice() else {
+        panic!("expected one approval decision");
+    };
+    assert_eq!(decision.event_type, "approval.decision");
+    assert_eq!(decision.severity.as_deref(), Some("info"));
+    assert_eq!(decision.payload["module_id"], json!(module_id));
+    assert_eq!(decision.payload["status"], json!("approved"));
+    assert_eq!(decision.payload["approved_by"], json!("auto"));
+    assert_eq!(decision.payload["reason"], Value::Null);
+    assert_eq!(decision.payload["approval_id"], Value::Null);
 }
 
 #[tokio::test]
 async fn pending_approval_publishes_only_the_audit_identifier() {
-    use apcore::{
-        ApprovalRequest, ApprovalResult, CallbackApprovalHandler, Config, ErrorCode, Executor,
-    };
+    use apcore::audit::{AuditApprovalStatus, AuditPhase, InMemoryAuditSink};
+    use apcore::{ErrorCode, Executor, InMemoryGovernedApprovalHandler};
 
     let registry = Arc::new(Registry::new());
     let module_id = "needs.approval";
@@ -138,32 +123,27 @@ async fn pending_approval_publishes_only_the_audit_identifier() {
         )
         .unwrap();
     let ctx = Context::<Value>::anonymous();
-    TRACING_SPANS.set(&ctx, vec![json!({"events": []})]);
-    let mut executor = Executor::new(registry, Config::default());
-    executor.set_approval_handler(Box::new(CallbackApprovalHandler::new_sync(
-        |_request: &ApprovalRequest| {
-            let mut result = ApprovalResult::default();
-            result.status = "pending".to_owned();
-            result.approval_id = Some("test-resume-credential".to_owned());
-            result.audit_id = Some("review-correlation".to_owned());
-            Ok(result)
-        },
-    )));
+    let audit = Arc::new(InMemoryAuditSink::default());
+    let approval = Arc::new(InMemoryGovernedApprovalHandler::new("pending"));
+    let mut config = governed_config();
+    config.approval_handler = Some(approval.clone());
+    config.audit_sink = Some(audit.clone());
+    let executor = Executor::in_memory_governed(registry, config);
 
     let error = executor
         .call(module_id, json!({}), Some(&ctx), None)
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::ApprovalPending);
-    assert_eq!(
-        error.details["approval_id"],
-        json!("test-resume-credential")
-    );
-    let spans = TRACING_SPANS.get(&ctx).unwrap();
-    let events = spans[0]["events"].as_array().unwrap();
-    let event = events
-        .iter()
-        .find(|event| event["name"] == "approval_decision")
-        .unwrap();
-    assert_eq!(event["approval_id"], json!("review-correlation"));
+    let token = approval.last_issued_credential().unwrap();
+    let records = audit.records();
+    let [record] = records.as_slice() else {
+        panic!("expected one pending outcome record: {records:?}");
+    };
+    assert_eq!(record.phase, AuditPhase::Outcome);
+    assert_eq!(record.approval_status, AuditApprovalStatus::Pending);
+    let public_id = record.approval_correlation_id.as_ref().unwrap();
+    assert_eq!(error.details["audit_id"], json!(public_id));
+    assert!(!error.to_dict().to_string().contains(&token));
+    assert!(!serde_json::to_string(record).unwrap().contains(&token));
 }

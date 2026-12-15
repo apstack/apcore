@@ -12,11 +12,9 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from apcore._post_validation_policy import _argument_digest
-from apcore.acl import ACL, VisibilityDecision
-from apcore.builtin_steps import BuiltinACLCheck, BuiltinApprovalGate, BuiltinContextCreation, BuiltinModuleLookup
+from apcore.acl_provider import VisibilityDecision
 from apcore.context import Context, Identity
-from apcore.errors import InvalidInputError, PolicyEvaluationError
-from apcore.pipeline import _any_match, _scoped_steps
+from apcore.errors import InvalidInputError, ModuleNotFoundError, PolicyEvaluationError
 from apcore.policy import ExecutionPolicy
 from apcore.schema.annotations import governance_union
 
@@ -295,6 +293,10 @@ class _CapabilityDiscovery:
         descriptor = deepcopy(
             executor.registry._describe_registration(module_id, selected[0][0], warn_deprecation=False)
         )
+        from apcore.module import ModuleAnnotations
+
+        live_ann = getattr(selected[0][0].module, "annotations", None)
+        descriptor.annotations = governance_union(live_ann, descriptor.annotations) or ModuleAnnotations()
         current = self._visible(executor, module_id, context, version_hint)
         if current is None or not _same_registration(selected[0], current[0]):
             return None
@@ -304,37 +306,40 @@ class _CapabilityDiscovery:
     def _visible(
         executor: Executor, module_id: str, context: Context, version_hint: str | None
     ) -> tuple[_Registration, VisibilityDecision] | None:
-        strategy = executor.current_strategy
-        if (
-            context.identity is not None
-            and context.identity.scopes is not None
-            and _scoped_steps(strategy.steps, module_id) is None
-        ):
-            return None
-        context_ready = False
-        lookup = None
-        gate = None
-        for step in strategy.steps:
-            patterns = getattr(step, "match_modules", None)
-            if patterns is not None and not _any_match(patterns, module_id):
-                continue
-            if type(step) is BuiltinContextCreation:
-                context_ready = True
-            elif type(step) is BuiltinModuleLookup:
-                lookup = step
-            elif type(step) is BuiltinACLCheck:
-                gate = step
-                break
-        if not context_ready or gate is None:
-            return None
-        if lookup is None or lookup._registry is not executor.registry or lookup.toggle_state.is_disabled(module_id):
+        from apcore.authorizer import safe_check_visibility
+        from apcore.module import ModuleAnnotations
+
+        authorizer = executor._governed_config.authorizer
+        if authorizer is None:
             return None
         selected = executor.registry._discovery_registration(module_id, version_hint)
         if selected is None:
             return None
-        access = _visibility_decision(gate.acl, module_id, context)
-        if access.visible and _still_current(executor, module_id, version_hint, selected):
-            return selected, access
+        reg = selected[0]
+        resolved_ver = executor.registry._effective_version(reg.module, reg.metadata)
+        if not executor.registry.is_enabled(module_id, version_slot=resolved_ver):
+            return None
+        live_ann = governance_union(getattr(reg.module, "annotations", None), None)
+        if live_ann is not None and not live_ann.discoverable:
+            return None
+        desc = deepcopy(executor.registry._describe_registration(module_id, reg, warn_deprecation=False))
+        if desc.annotations is not None and not desc.annotations.discoverable:
+            return None
+        desc.annotations = governance_union(live_ann, desc.annotations) or ModuleAnnotations()
+        prospective = context.child(module_id)
+        if prospective.caller_id is None:
+            prospective.caller_id = context.caller_id
+        vis = safe_check_visibility(authorizer, module_id, desc, prospective)
+        if not vis.visible or vis.access_hint == "denied":
+            return None
+        if vis.access_hint == "requires_approval":
+            mapped = VisibilityDecision(True, approval_required=True, approval_conditional=False)
+        elif vis.access_hint == "allowed":
+            mapped = VisibilityDecision(True, approval_required=False, approval_conditional=False)
+        else:
+            mapped = VisibilityDecision(True, approval_required=False, approval_conditional=True)
+        if _still_current(executor, module_id, version_hint, selected):
+            return selected, mapped
         return None
 
 
@@ -350,37 +355,28 @@ def _same_registration(selected: _Registration, current: _Registration | None) -
 
 def _still_current(executor: Executor, module_id: str, version_hint: str | None, selected: _Registration) -> bool:
     current = executor.registry._discovery_registration(module_id, version_hint)
-    return _same_registration(selected, current) and not executor.toggle_state.is_disabled(module_id)
-
-
-def _visibility_decision(acl: ACL | None, module_id: str, context: Context) -> VisibilityDecision:
-    if context.identity is not None and context.identity.scopes is not None and type(acl) is not ACL:
-        return VisibilityDecision(False)
-    if acl is None:
-        return VisibilityDecision(True)
-    evaluator = getattr(acl, "evaluate_visibility", None)
-    if not callable(evaluator) or (
-        type(acl) is not ACL and getattr(type(acl), "evaluate_visibility", None) is ACL.evaluate_visibility
-    ):
-        return VisibilityDecision(False)
-    child = context.child(module_id)
-    child.identity = deepcopy(child.identity)
+    if not _same_registration(selected, current):
+        return False
+    resolved_ver = executor.registry._effective_version(selected[0].module, selected[0].metadata)
     try:
-        decision = evaluator(child.caller_id, module_id, child)
-    except Exception:
-        return VisibilityDecision(False)
-    return decision if isinstance(decision, VisibilityDecision) else VisibilityDecision(False)
+        return executor.registry.is_enabled(module_id, version_slot=resolved_ver)
+    except ModuleNotFoundError:
+        return False
+
+
 
 
 def _access_hint(executor: Executor, module_id: str, annotations: Any, access: VisibilityDecision) -> AccessHint:
-    gate = next((step for step in executor.current_strategy.steps if type(step) is BuiltinApprovalGate), None)
-    if gate is not None:
-        enforces = gate.policy.strict or gate.handler is not None or executor._policy_evaluator is not None
-        policy_requires_approval = (
-            type(gate.policy) is ExecutionPolicy and gate.policy.resolve(module_id, annotations).needs_approval
-        )
-        if enforces and (access.approval_required or policy_requires_approval):
-            return "requires_approval"
-        if type(gate.policy) is not ExecutionPolicy or enforces and access.approval_conditional:
-            return "conditional"
-    return "conditional" if executor._policy_evaluator is not None else "allowed"
+    base_hint: AccessHint = (
+        "requires_approval"
+        if access.approval_required
+        else ("conditional" if access.approval_conditional else "allowed")
+    )
+    effective_policy = executor._governed_config.policy or ExecutionPolicy()
+    needs_approval = bool(
+        (annotations is not None and annotations.requires_approval)
+        or effective_policy.resolve(module_id, annotations).needs_approval
+    )
+    if needs_approval and base_hint == "allowed":
+        return "requires_approval"
+    return base_hint

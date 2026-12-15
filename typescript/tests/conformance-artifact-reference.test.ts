@@ -1,3 +1,5 @@
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Kind, Type, TypeRegistry } from '@sinclair/typebox';
@@ -51,7 +53,7 @@ describe('artifact reference invocation', () => {
       outputSchema: objectWith('result', { 'x-media-types': ['application/octet-stream'], 'x-max-bytes': 1 }),
       execute,
     });
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await expect(executor.call('test.artifact', { arg: { ...ref, size_bytes: 3 } })).rejects.toMatchObject({ code: 'SCHEMA_VALIDATION_ERROR' });
     expect(execute).not.toHaveBeenCalled();
     await expect(executor.call('test.artifact', { arg: ref })).rejects.toMatchObject({ code: 'SCHEMA_VALIDATION_ERROR' });
@@ -139,7 +141,7 @@ describe('artifact reference invocation', () => {
         outputSchema: Type.Object({ accepted: Type.Boolean() }),
         execute,
       });
-      const executor = new Executor({ registry });
+      const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
       await expect(executor.call('test.union', oversized)).rejects.toMatchObject({ code: 'SCHEMA_VALIDATION_ERROR' });
       expect(execute).not.toHaveBeenCalled();
       await expect(executor.call('test.union', correct)).resolves.toEqual({ accepted: true });

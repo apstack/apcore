@@ -5,13 +5,10 @@
  * - ModuleAnnotations (destructive, not idempotent)
  * - ModuleExample instances
  * - Tags, version, metadata
- * - ContextLogger usage inside execute()
  */
 
 import { Type } from '@sinclair/typebox';
 import { FunctionModule, createAnnotations } from 'apcore-js';
-import { ContextLogger } from 'apcore-js/observability';
-import type { Context } from 'apcore-js';
 
 export const sendEmailModule = new FunctionModule({
   moduleId: 'email.send',
@@ -59,13 +56,7 @@ export const sendEmailModule = new FunctionModule({
       description: 'Sends a welcome email to a new user.',
     },
   ],
-  execute: (inputs, context: Context) => {
-    const logger = ContextLogger.fromContext(context, 'send_email');
-    logger.info('Sending email', {
-      to: inputs.to as string,
-      subject: inputs.subject as string,
-    });
-
+  execute: (inputs) => {
     const hash = Math.abs(
       (inputs.to as string)
         .split('')
@@ -73,7 +64,6 @@ export const sendEmailModule = new FunctionModule({
     );
     const messageId = `msg-${String(hash).padStart(5, '0')}`;
 
-    logger.info('Email sent successfully', { messageId });
     return { status: 'sent', messageId };
   },
 });

@@ -1,9 +1,10 @@
 """Full-featured example module: send an email."""
 
+import logging
+
 from pydantic import BaseModel, Field
 
 from apcore.module import ModuleAnnotations, ModuleExample
-from apcore.observability import ContextLogger
 
 
 class SendEmailInput(BaseModel):
@@ -30,7 +31,7 @@ class SendEmailModule:
     - ModuleExample instances
     - Sensitive field (api_key with x-sensitive)
     - Tags, version, metadata
-    - ContextLogger usage inside execute()
+    - host logging inside execute()
     """
 
     input_schema = SendEmailInput
@@ -63,10 +64,10 @@ class SendEmailModule:
 
     def execute(self, inputs: dict, context) -> dict:
         """Simulate sending an email."""
-        logger = ContextLogger.from_context(context, name="send_email")
+        logger = logging.getLogger("send_email")
         logger.info(
             "Sending email",
-            extra={"to": inputs["to"], "subject": inputs["subject"]},
+            extra={"trace_id": context.trace_id},
         )
 
         message_id = f"msg-{hash(inputs['to']) % 100000:05d}"

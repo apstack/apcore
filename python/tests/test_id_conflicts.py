@@ -8,7 +8,7 @@ import pytest
 from pydantic import BaseModel
 
 from apcore.errors import InvalidInputError
-from apcore.registry.conflicts import ConflictResult, detect_id_conflicts
+from apcore.registry.validation import ConflictResult, detect_id_conflicts
 from apcore.registry.registry import RESERVED_WORDS, Registry
 
 
@@ -290,56 +290,3 @@ class TestRegistryIntegrationLowercaseMap:
         assert "test.module" in reg._lowercase_map
         reg.safe_unregister("test.module")
         assert len(reg._lowercase_map) == 0
-
-
-class TestRegistryDiscoverBatchConflict:
-    def test_discover_skips_reserved_word_modules(self, tmp_path: pytest.TempPathFactory) -> None:
-        """discover() skips modules whose canonical ID contains reserved words."""
-        ext = tmp_path / "extensions"  # type: ignore[operator]
-        ext.mkdir()
-
-        # Create a module file whose canonical ID (stem) is "system" -- a reserved word
-        (ext / "system.py").write_text(
-            """from pydantic import BaseModel
-
-class TestInput(BaseModel):
-    value: str
-
-class TestOutput(BaseModel):
-    result: str
-
-class SystemModule:
-    input_schema = TestInput
-    output_schema = TestOutput
-    description = "System module"
-
-    def execute(self, inputs, context=None):
-        return {"result": inputs["value"]}
-"""
-        )
-        # Also create a normal module
-        (ext / "normal.py").write_text(
-            """from pydantic import BaseModel
-
-class TestInput(BaseModel):
-    value: str
-
-class TestOutput(BaseModel):
-    result: str
-
-class NormalModule:
-    input_schema = TestInput
-    output_schema = TestOutput
-    description = "Normal module"
-
-    def execute(self, inputs, context=None):
-        return {"result": inputs["value"]}
-"""
-        )
-
-        reg = Registry(extensions_dir=str(ext))
-        count = reg.discover()
-        # "system" should be skipped due to reserved word
-        assert not reg.has("system")
-        assert reg.has("normal")
-        assert count == 1

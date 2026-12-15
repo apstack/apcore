@@ -23,10 +23,14 @@
  *   no test standing on it.
  */
 
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { legacyExecutorSettings } from './fixtures/node-host.js';
 import { describe, it, expect, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
+import { FakeClock } from '../src/clock.js';
 import { Context } from '../src/context.js';
-import { Config } from '../src/config.js';
+import { TestConfig as Config } from './fixtures/settings-input.js';
 import { Registry } from '../src/registry/registry.js';
 import { Executor, CTX_GLOBAL_DEADLINE } from '../src/executor.js';
 import { ModuleTimeoutError } from '../src/errors.js';
@@ -54,7 +58,7 @@ function build(globalTimeoutMs?: number) {
     globalTimeoutMs === undefined
       ? null
       : new Config({ executor: { global_timeout: globalTimeoutMs } });
-  const executor = new Executor({ registry, config });
+  const executor = new Executor({ registry, settings: legacyExecutorSettings(config), authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
   return { registry, executor };
 }
 
@@ -205,8 +209,17 @@ describe('a Context off the wire recomputes the deadline (D-102)', () => {
 
 describe('global_deadline is enforced between stream chunks on the same clock', () => {
   it.each([false, true])('sets retryable=%s after emitting a chunk', async (idempotent) => {
-    const { registry, executor } = build(600_000);
-    const ctx = Context.create(null, null, null, undefined, null, nowSeconds() + 30);
+    const registry = new Registry();
+    const wallUtcMs = 1_000_000;
+    const clock = new FakeClock(0, wallUtcMs);
+    const executor = new Executor({
+      registry,
+      clock,
+      settings: { globalTimeoutMs: 600_000 },
+      authorizer: new LocalTestAuthorizer(),
+      auditSink: new LocalTestAuditSink(),
+    });
+    const ctx = Context.create(null, null, null, undefined, null, wallUtcMs / 1000 + 30);
     registry.registerInternal('executor.probe.stream_retry', {
       inputSchema: Type.Object({}),
       outputSchema: Type.Object({ n: Type.Number() }),
@@ -221,12 +234,10 @@ describe('global_deadline is enforced between stream chunks on the same clock', 
 
     const chunks = executor.stream('executor.probe.stream_retry', {}, ctx);
     expect(await chunks.next()).toMatchObject({ value: { n: 1 }, done: false });
-    const clock = vi.spyOn(Date, 'now').mockReturnValue((nowSeconds() + 60) * 1000);
-    try {
-      await expect(chunks.next()).rejects.toMatchObject({ code: 'MODULE_TIMEOUT', retryable: idempotent });
-    } finally {
-      clock.mockRestore();
-    }
+    clock.advance(30_000);
+    await expect(chunks.next()).rejects.toMatchObject({
+      code: 'MODULE_TIMEOUT', retryable: idempotent, details: { timeoutMs: 30_000 },
+    });
   });
 
   it('a passed caller deadline aborts the stream', async () => {

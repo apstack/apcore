@@ -1,23 +1,19 @@
+import { AllowAllAuthorizer as LocalTestAuthorizer, DenyAllAuthorizer } from '../../src/authorizer.js';
+import { InMemoryAuditSink, NoopAuditSink as LocalTestAuditSink } from '../../src/audit.js';
 /**
  * Comprehensive lifecycle integration tests verifying the complete execution pipeline
  * with ALL features enabled simultaneously.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Context, createIdentity } from '../../src/context.js';
 import { Executor } from '../../src/executor.js';
 import { FunctionModule } from '../../src/decorator.js';
 import { Registry } from '../../src/registry/registry.js';
-import { ACL } from '../../src/acl.js';
-import type { ACLRule } from '../../src/acl.js';
-import {
-  CallbackApprovalHandler,
-  AutoApproveHandler,
-  AlwaysDenyHandler,
-  createApprovalResult,
-} from '../../src/approval.js';
-import type { ApprovalRequest } from '../../src/approval.js';
+
+
+import { InMemoryGovernedApprovalHandler } from '../../src/approval.js';
 import { Middleware } from '../../src/middleware/base.js';
 import {
   ACLDeniedError,
@@ -99,37 +95,32 @@ describe('Full Lifecycle Integration', () => {
       },
     }));
 
-    const acl = new ACL([
-      { callers: ['*'], targets: ['*'], effect: 'allow', description: 'Allow all' },
-    ], 'deny');
-
-    let approvalCalled = false;
-    const approvalHandler = new CallbackApprovalHandler(async (_request: ApprovalRequest) => {
-      approvalCalled = true;
-      return createApprovalResult({ status: 'approved', approvedBy: 'test' });
-    });
-
+    const handler = new InMemoryGovernedApprovalHandler('approved');
+    const requestApproval = vi.spyOn(handler, 'requestApproval');
+    const auditSink = new InMemoryAuditSink();
+    const recordAudit = vi.spyOn(auditSink, 'record');
     const mw = new RecordingMiddleware();
+    const observe = vi.spyOn(mw, 'after');
 
     const executor = new Executor({
       registry,
-      acl,
-      approvalHandler: approvalHandler,
+      authorizer: new LocalTestAuthorizer(),
+      governedApprovalHandler: handler,
+      auditSink,
       middlewares: [mw],
+      normalizers: [(_moduleId, inputs) => ({ ...inputs, name: String(inputs['name']).trim() })],
     });
 
-    const result = await executor.call('admin.action', { name: 'test_op' });
-
-    // All gates fired
-    expect(approvalCalled).toBe(true);
-    expect(mw.beforeCalls).toContain('admin.action');
+    const result = await executor.call('admin.action', { name: ' test_op ' });
+    expect(requestApproval).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      arguments: { name: 'test_op' },
+    }));
+    expect(auditSink.records.map(record => record.phase)).toEqual(['intent', 'outcome']);
+    expect(requestApproval).toHaveBeenCalledBefore(recordAudit);
+    expect(recordAudit.mock.invocationCallOrder.at(-1)).toBeLessThan(observe.mock.invocationCallOrder[0]);
+    expect(mw.beforeCalls).toHaveLength(0);
     expect(mw.afterCalls).toContain('admin.action');
     expect(mw.errorCalls).toHaveLength(0);
-
-    // Correct order: before -> after (approval fires before middleware)
-    expect(mw.order).toEqual(['before:admin.action', 'after:admin.action']);
-
-    // Correct result returned
     expect(result['result']).toBe('executed:test_op');
   });
 
@@ -160,27 +151,20 @@ describe('Full Lifecycle Integration', () => {
       },
     }));
 
-    const acl = new ACL([
-      { callers: ['*'], targets: ['admin.*'], effect: 'deny', description: 'Deny admin', conditions: null } as ACLRule,
-    ], 'deny');
-
-    let approvalCalled = false;
-    const approvalHandler = new CallbackApprovalHandler(async () => {
-      approvalCalled = true;
-      return createApprovalResult({ status: 'approved' });
-    });
-
+    const handler = new InMemoryGovernedApprovalHandler('approved');
+    const requestApproval = vi.spyOn(handler, 'requestApproval');
     const mw = new RecordingMiddleware();
 
     const executor = new Executor({
       registry,
-      acl,
-      approvalHandler,
+      authorizer: new DenyAllAuthorizer(),
+      governedApprovalHandler: handler,
+      auditSink: new LocalTestAuditSink(),
       middlewares: [mw],
     });
 
     await expect(executor.call('admin.action', {})).rejects.toThrow(ACLDeniedError);
-    expect(approvalCalled).toBe(false);
+    expect(requestApproval).not.toHaveBeenCalled();
     expect(mw.beforeCalls).toHaveLength(0);
     expect(mw.afterCalls).toHaveLength(0);
   });
@@ -212,16 +196,13 @@ describe('Full Lifecycle Integration', () => {
       },
     }));
 
-    const acl = new ACL([
-      { callers: ['*'], targets: ['*'], effect: 'allow', description: 'Allow all', conditions: null } as ACLRule,
-    ], 'deny');
-
     const mw = new RecordingMiddleware();
 
     const executor = new Executor({
       registry,
-      acl,
-      approvalHandler: new AlwaysDenyHandler(),
+      authorizer: new LocalTestAuthorizer(),
+      governedApprovalHandler: new InMemoryGovernedApprovalHandler('rejected'),
+      auditSink: new LocalTestAuditSink(),
       middlewares: [mw],
     });
 
@@ -257,7 +238,7 @@ describe('Full Lifecycle Integration', () => {
       description: 'Module A calls B',
     }));
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const ctx = Context.create(createIdentity('user1'));
 
     const result = await executor.call('mod.a', {}, ctx);
@@ -299,7 +280,7 @@ describe('Full Lifecycle Integration', () => {
       description: 'Module A sets shared data',
     }));
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const ctx = Context.create(createIdentity('user1'));
 
     const result = await executor.call('mod.a', {}, ctx);
@@ -335,7 +316,7 @@ describe('Full Lifecycle Integration', () => {
     }));
 
     const mw = new RecordingMiddleware();
-    const executor = new Executor({ registry, middlewares: [mw] });
+    const executor = new Executor({ registry, middlewares: [mw], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     await expect(executor.call('mod.a', {})).rejects.toThrow('boom from B');
 
@@ -361,14 +342,11 @@ describe('Full Lifecycle Integration', () => {
       description: 'Strict schema module',
     }));
 
-    const acl = new ACL([
-      { callers: ['*'], targets: ['*'], effect: 'allow', description: 'Allow all' },
-    ], 'deny');
-
     const executor = new Executor({
       registry,
-      acl,
-      approvalHandler: new AutoApproveHandler(),
+      authorizer: new LocalTestAuthorizer(),
+      auditSink: new LocalTestAuditSink(),
+      governedApprovalHandler: new InMemoryGovernedApprovalHandler('approved'),
     });
 
     // Missing required field 'age', wrong type for 'name'
@@ -400,7 +378,7 @@ describe('Full Lifecycle Integration', () => {
       }));
     });
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     // Acquire the module to simulate in-flight execution
     registry.acquire('mod.slow');

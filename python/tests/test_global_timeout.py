@@ -6,16 +6,17 @@ import asyncio
 import gc
 import threading
 import time
-from collections.abc import Callable
-from contextvars import Context as ContextVarsContext
 from typing import Any
 
 import pytest
 
-from apcore.config import Config
+from apcore import AllowAllAuthorizer
+from apcore.audit import NoopAuditSink
+from apcore.authorizer import AccessDecision, CallbackAuthorizer
+from apcore.clock import FakeClock
 from apcore.context import Context
 from apcore.errors import ModuleTimeoutError
-from apcore.executor import Executor
+from apcore.executor import Executor, ExecutorSettings
 from apcore.registry import Registry
 
 
@@ -69,6 +70,92 @@ class FastModule:
         return {"ok": True}
 
 
+@pytest.mark.asyncio
+async def test_governed_timeout_is_independent_of_wall_clock() -> None:
+    clock = FakeClock(500, wall_utc_ms=1_000_000)
+
+    def authorize(request):
+        if request.phase == "pre_execute":
+            clock.set_wall_utc_ms(2_000_000)
+        return AccessDecision(verdict="allow")
+
+    registry = Registry()
+    registry.register("demo.deadline", FastModule())
+    executor = Executor(
+        registry,
+        governed=True,
+        authorizer=CallbackAuthorizer(authorize),
+        audit_sink=NoopAuditSink(),
+        clock=clock,
+        settings=ExecutorSettings(global_timeout_ms=100),
+    )
+
+    assert await executor.call_async("demo.deadline", {}) == {"ok": True}
+
+
+@pytest.mark.asyncio
+async def test_governed_timeout_bounds_pending_authorization() -> None:
+    clock = FakeClock(500, wall_utc_ms=1_000_000)
+    entered = asyncio.Event()
+
+    async def authorize(_request):
+        entered.set()
+        await asyncio.Future()
+
+    registry = Registry()
+    registry.register("demo.deadline", FastModule())
+    executor = Executor(
+        registry,
+        governed=True,
+        authorizer=CallbackAuthorizer(authorize),
+        audit_sink=NoopAuditSink(),
+        clock=clock,
+        settings=ExecutorSettings(global_timeout_ms=100),
+    )
+
+    pending = asyncio.create_task(executor.call_async("demo.deadline", {}))
+    await asyncio.wait_for(entered.wait(), 1)
+    clock.advance(100)
+    with pytest.raises(ModuleTimeoutError):
+        await asyncio.wait_for(pending, 1)
+
+
+@pytest.mark.asyncio
+async def test_governed_sync_module_keeps_lease_until_worker_exits() -> None:
+    clock = FakeClock(500, wall_utc_ms=1_000_000)
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release_worker = threading.Event()
+
+    class BlockingModule(FastModule):
+        def execute(self, inputs: dict[str, Any], context: Context) -> dict[str, Any]:
+            loop.call_soon_threadsafe(entered.set)
+            release_worker.wait(5)
+            return {"ok": True}
+
+    registry = Registry()
+    registry.register("demo.deadline", BlockingModule())
+    handle = registry.current_generation_handle("demo.deadline")
+    executor = Executor(
+        registry,
+        authorizer=AllowAllAuthorizer(),
+        audit_sink=NoopAuditSink(),
+        clock=clock,
+        settings=ExecutorSettings(global_timeout_ms=100),
+    )
+
+    pending = asyncio.create_task(executor.call_async("demo.deadline", {}))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        clock.advance(100)
+        with pytest.raises(ModuleTimeoutError):
+            await asyncio.wait_for(pending, 1)
+        assert registry.active_leases(handle) == 1
+    finally:
+        release_worker.set()
+    assert await registry.wait_for_drain(handle, timeout_ms=1000)
+
+
 def _make_executor(
     modules: dict[str, Any],
     default_timeout: int = 30000,
@@ -77,8 +164,8 @@ def _make_executor(
     reg = Registry()
     for module_id, module in modules.items():
         reg.register(module_id, module)
-    config = Config(data={"executor": {"default_timeout": default_timeout, "global_timeout": global_timeout}})
-    return Executor(registry=reg, config=config)
+    config = ExecutorSettings(default_timeout_ms=default_timeout, global_timeout_ms=global_timeout)
+    return Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg, settings=config)
 
 
 class TestGlobalDeadlineSetOnRootCall:
@@ -177,9 +264,8 @@ class TestGlobalTimeoutAcrossChain:
         with pytest.raises(ModuleTimeoutError):
             executor.call("chain.mod", {"sleep_seconds": 0.15})
 
-    def test_late_nested_timeout_does_not_leave_an_unretrieved_future(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_late_nested_timeout_drains_without_another_bridge_call(self) -> None:
         allow_child = threading.Event()
-        completion_queued = threading.Event()
         diagnostics: list[str] = []
 
         class DelayedChainer(ChainingModule):
@@ -190,27 +276,16 @@ class TestGlobalTimeoutAcrossChain:
         executor = _make_executor(
             {"chain.mod": DelayedChainer("fast.mod"), "fast.mod": FastModule()}, global_timeout=50
         )
+        handle = executor.registry.current_generation_handle("chain.mod")
         try:
             with pytest.raises(ModuleTimeoutError):
                 executor.call("chain.mod", {})
 
             loop = executor._sync_bridge._local.owner.loop
             loop.set_exception_handler(lambda _, context: diagnostics.append(context["message"]))
-            schedule = loop.call_soon_threadsafe
-
-            def track_completion(
-                callback: Callable[..., object], *args: object, context: ContextVarsContext | None = None
-            ) -> asyncio.Handle:
-                handle = schedule(callback, *args, context=context)
-                completion_queued.set()
-                return handle
-
-            monkeypatch.setattr(loop, "call_soon_threadsafe", track_completion)
+            assert executor.registry.active_leases(handle) == 1
             allow_child.set()
-            assert completion_queued.wait(5)
-            # Process the worker's result without running its next-turn callbacks.
-            loop.stop()
-            loop.run_forever()
+            assert asyncio.run(executor.registry.wait_for_drain(handle, timeout_ms=1000))
         finally:
             allow_child.set()
             executor.close()

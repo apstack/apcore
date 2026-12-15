@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { APCore, AutoApproveHandler, CancelToken, Config, Context, Executor, Middleware, Registry, registerSysModules } from '../../src/full.js';
+import { CallbackAuthorizer } from '../../src/authorizer.js';
+import { APCore, CancelToken, Context, Executor, Registry } from '../fixtures/node-host.js';
 
 function gate() {
   let open!: () => void;
@@ -18,14 +19,7 @@ function moduleWith(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function reloadClient(): APCore {
-  const client = new APCore({ config: new Config({ sys_modules: { enabled: true, events: { enabled: true } } }) });
-  client.executor.setApprovalHandler(new AutoApproveHandler());
-  return client;
-}
-
 describe('managed lifecycle hooks', () => {
-  const controllerId = 'system.control.reload_module';
   const moduleId = 'probe.managed_reload';
 
   it('joins a formerly forced legacy removal until its execution finalizes', async () => {
@@ -90,61 +84,7 @@ describe('managed lifecycle hooks', () => {
     }
   });
 
-  it('continues a governed managed bulk reload when the audit store throws', async () => {
-    const config = new Config({ sys_modules: { enabled: true, events: { enabled: true } } });
-    const registry = new Registry({ config });
-    const executor = new Executor({ registry, config });
-    const append = vi.fn(() => { throw new Error('Persistent audit store unavailable'); });
-    const { eventEmitter } = registerSysModules(registry, executor, config, null, { auditStore: { append, query: () => [] } });
-    executor.setApprovalHandler(new AutoApproveHandler());
-    const firstId = 'probe.bulk_first';
-    const secondId = 'probe.bulk_second';
-    const first = moduleWith();
-    const second = moduleWith();
-    await registry.register(firstId, moduleWith());
-    await registry.register(secondId, moduleWith());
-    registry.setDiscoverer({ discover: () => [{ moduleId: firstId, module: first }, { moduleId: secondId, module: second }] });
-    const observe = vi.fn();
-    eventEmitter!.subscribe({ eventPattern: 'apcore.module.reloaded', onEvent: observe });
-    await expect(executor.call(controllerId, { path_filter: 'probe.bulk_*', reason: 'Reload', lifecycle: {} }))
-      .resolves.toMatchObject({ success: true, reloaded_modules: [firstId, secondId], lifecycle_report: { status: 'completed' } });
-    expect(registry.get(firstId)).toBe(first);
-    expect(registry.get(secondId)).toBe(second);
-    expect(append).toHaveBeenCalledTimes(2);
-    await eventEmitter!.flush();
-    expect(observe).toHaveBeenCalledTimes(2);
-    await registry.shutdown();
-    await eventEmitter!.shutdown();
-  });
 
-  it('reports and audits effective versions rather than the module object defaults', async () => {
-    const client = reloadClient();
-    await client.registry.register(moduleId, moduleWith({ version: '1.0.0' }), '2.3.4');
-    client.registry.setDiscoverer({ discover: () => [{ moduleId, module: moduleWith({ version: '3.0.0' }) }] });
-    const observe = vi.fn();
-    client.events!.subscribe({ eventPattern: 'apcore.module.reloaded', onEvent: observe });
-    await expect(client.call(controllerId, { module_id: moduleId, reason: 'Reload', lifecycle: {} }))
-      .resolves.toMatchObject({ success: true, previous_version: '2.3.4', new_version: '3.0.0' });
-    await client.events!.flush();
-    expect(observe).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ previous_version: '2.3.4', new_version: '3.0.0' }) }));
-    await client.shutdown();
-  });
-
-  it('emits only sanitized lifecycle failures for a replacement onLoad error', async () => {
-    const client = reloadClient();
-    await client.register(moduleId, moduleWith());
-    const observe = vi.fn();
-    client.events!.subscribe({ eventPattern: 'apcore.registry.module_load_failed', onEvent: observe });
-    client.events!.subscribe({ eventPattern: 'apcore.registry.module_reload_failed', onEvent: observe });
-    const secret = 'private replacement details';
-    client.registry.setDiscoverer({ discover: () => [{ moduleId, module: moduleWith({ onLoad() { throw new Error(secret); } }) }] });
-    const output = await client.call(controllerId, { module_id: moduleId, reason: 'Reload', lifecycle: {} });
-    await client.events!.flush();
-    expect(output).toMatchObject({ success: false, lifecycle_report: { modules: [{ compensation: 'restored' }] } });
-    expect(observe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ eventType: 'apcore.registry.module_reload_failed' }));
-    expect(JSON.stringify([output, observe.mock.calls])).not.toContain(secret);
-    await client.shutdown();
-  });
 
   it('records an exception while retrieving the drain hook and still unloads', async () => {
     const client = new APCore();
@@ -159,78 +99,7 @@ describe('managed lifecycle hooks', () => {
     expect(onUnload).toHaveBeenCalledOnce();
   });
 
-  it('rejects an incomplete hook pair before closing admission', async () => {
-    const client = reloadClient();
-    const onDrain = vi.fn();
-    await client.register(moduleId, moduleWith({ onDrain }));
-    await expect(client.call(controllerId, { module_id: moduleId, reason: 'Reload', lifecycle: {} }))
-      .rejects.toMatchObject({ code: 'GENERAL_INVALID_INPUT' });
-    await expect(client.call(moduleId)).resolves.toEqual({});
-    expect(onDrain).not.toHaveBeenCalled();
-    await client.shutdown();
-  });
 
-  it('retains the same generation when a zero-budget reload aborts an active execution', async () => {
-    const client = reloadClient();
-    const body = gate();
-    const entered = gate();
-    const restore = gate();
-    const recovering = gate();
-    const onUnload = vi.fn();
-    const onDrainAborted = vi.fn(async () => { recovering.open(); await restore.ready; });
-    await client.register(moduleId, moduleWith({
-      async execute() { entered.open(); await body.ready; return {}; },
-      onDrain() {}, onDrainAborted, onUnload,
-    }));
-    const active = client.call(moduleId);
-    await entered.ready;
-    const reload = client.call(controllerId, { module_id: moduleId, reason: 'Reload', lifecycle: { drain_timeout_ms: 0 } });
-    try {
-      const barrier = await Promise.race([reload.then(() => 'reload', () => 'reload'), recovering.ready.then(() => 'recovering')]);
-      expect(barrier).toBe('recovering');
-      await expect(client.call(moduleId)).rejects.toMatchObject({ code: 'MODULE_NOT_FOUND' });
-      expect(onUnload).not.toHaveBeenCalled();
-      restore.open();
-      await expect(reload).resolves.toMatchObject({
-        success: false, lifecycle_report: { kind: 'reload', status: 'failed', modules: [
-          { outcome: 'retained_ready', abort_reason: 'drain_timeout', drain_timed_out: true },
-        ] },
-      });
-      expect(onDrainAborted).toHaveBeenCalledWith(expect.objectContaining({ abortReason: 'drain_timeout' }));
-    } finally {
-      body.open();
-      restore.open();
-      await Promise.allSettled([active, reload]);
-      await client.shutdown();
-    }
-  });
-
-  it('keeps an asynchronously resumed replacement invisible until publication', async () => {
-    const client = reloadClient();
-    const resume = gate();
-    const release = gate();
-    const old = moduleWith({ async onSuspend() { return { count: 3 }; } });
-    const replacement = moduleWith({ async onResume(state: unknown) {
-      expect(state).toEqual({ count: 3 });
-      resume.open();
-      await release.ready;
-    } });
-    await client.register(moduleId, old);
-    client.registry.setDiscoverer({ discover: () => [{ moduleId, module: replacement }] });
-    const reload = client.call(controllerId, { module_id: moduleId, reason: 'Reload', lifecycle: {} });
-    try {
-      const barrier = await Promise.race([reload.then(() => 'reload', () => 'reload'), resume.ready.then(() => 'resume')]);
-      expect(barrier).toBe('resume');
-      expect(client.registry.get(moduleId)).toBeNull();
-      release.open();
-      await expect(reload).resolves.toMatchObject({ success: true, lifecycle_report: { status: 'completed' } });
-      expect(client.registry.get(moduleId)).toBe(replacement);
-    } finally {
-      release.open();
-      await Promise.allSettled([reload]);
-      await client.shutdown();
-    }
-  });
 
   it('cancels only the retired generation and reports physical cleanup after force', async () => {
     const client = new APCore();
@@ -268,105 +137,30 @@ describe('managed lifecycle hooks', () => {
     }
   });
 
-  it('signals a blocked drain hook and waits for it before starting readiness recovery', async () => {
-    const client = reloadClient();
-    const signalled = gate();
-    const releaseDrain = gate();
-    const onUnload = vi.fn();
-    const onDrainAborted = vi.fn();
-    await client.register(moduleId, moduleWith({
-      async onDrain(context: { signal: AbortSignal }) {
-        context.signal.addEventListener('abort', signalled.open);
-        await releaseDrain.ready;
-      },
-      onDrainAborted,
-      onUnload,
-    }));
-    const reload = client.call(controllerId, { module_id: moduleId, reason: 'Reload', lifecycle: { drain_timeout_ms: 0 } });
-    try {
-      await Promise.race([signalled.ready, reload.then(() => { throw new Error('Reload completed before its drain hook'); })]);
-      expect(onDrainAborted).not.toHaveBeenCalled();
-      expect(onUnload).not.toHaveBeenCalled();
-      await expect(client.call(moduleId)).rejects.toMatchObject({ code: 'MODULE_NOT_FOUND' });
-      releaseDrain.open();
-      await expect(reload).resolves.toMatchObject({ success: false, lifecycle_report: { modules: [
-        { outcome: 'retained_ready', drain_timed_out: true, abort_reason: 'drain_timeout' },
-      ] } });
-      expect(onDrainAborted).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-        abortReason: 'drain_timeout', signal: expect.objectContaining({ aborted: false }),
-      }));
-      expect(onUnload).not.toHaveBeenCalled();
-    } finally {
-      releaseDrain.open();
-      await Promise.allSettled([reload]);
-      await client.shutdown();
-    }
-  });
 
-  it('emits the shared resource outcome once to each participating client', async () => {
-    const first = reloadClient();
-    const second = new APCore({ registry: first.registry, config: new Config({
-      sys_modules: { enabled: true, events: { enabled: true } },
-    }) });
-    expect(first.events).not.toBe(second.events);
-    const payloads = [first, second].map(client => {
-      const payload: unknown[] = [];
-      client.events!.subscribe({
-        eventPattern: 'apcore.client.shutdown_resources_completed',
-        async onEvent(event) { payload.push(event.data); },
-      });
-      return payload;
-    });
-    const onUnload = vi.fn();
-    await first.register(moduleId, moduleWith({ onUnload }));
-    const one = first.startShutdown();
-    const two = second.startShutdown();
-    first.startShutdown();
-    second.startShutdown();
-    const [firstReport, secondReport] = await Promise.all([one.wait(), two.wait()]);
-    expect(firstReport.operationId).toBe(secondReport.operationId);
-    expect(firstReport.eventFlush).toBe('completed');
-    expect(secondReport.eventFlush).toBe('completed');
-    const expected = { operation_id: firstReport.operationId, registry_outcome: 'completed', forced_count: 0, failure_count: 0 };
-    expect(payloads).toEqual([[expected], [expected]]);
-    expect(onUnload).toHaveBeenCalledOnce();
-  });
 
-  it('reports a failed readiness hook through normal output and keeps the generation unavailable', async () => {
-    const client = reloadClient();
-    const after = vi.fn();
-    const onError = vi.fn();
-    client.use(new class extends Middleware {
-      override after(id: string, inputs: Record<string, unknown>, output: Record<string, unknown>) {
-        if (id === controllerId) after(inputs, output);
-        return null;
-      }
-      override onError(id: string, inputs: Record<string, unknown>, error: Error) {
-        if (id === controllerId) onError(inputs, error);
-        return null;
-      }
-    }());
-    await client.register(moduleId, moduleWith({
-      onDrain() { throw new Error('Private drain details'); },
-      onDrainAborted() { throw new Error('Private recovery details'); },
-    }));
-    client.registry.setDiscoverer({ discover: () => [] });
-    const input = { module_id: moduleId, reason: 'Reload' };
-    await expect(client.call(controllerId, { ...input, lifecycle: {} })).resolves.toMatchObject({
-      success: false, lifecycle_report: { modules: [{ outcome: 'retained_unavailable', error: { phase: 'recovering' } }] },
-    });
-    expect(after).toHaveBeenCalledOnce();
-    expect(onError).not.toHaveBeenCalled();
-    client.registry.endDrain(moduleId);
-    await expect(client.call(moduleId)).rejects.toMatchObject({ code: 'MODULE_NOT_FOUND' });
 
-    await expect(client.call(controllerId, input)).rejects.toMatchObject({ code: 'RELOAD_FAILED' });
-    expect(onError).toHaveBeenCalledOnce();
-    await client.shutdown();
-  });
 });
 
 describe('module lifecycle through APCore', () => {
+  it('rejects a reserved replacement if registry shutdown starts before publication', async () => {
+    const client = new APCore();
+    const original = moduleWith();
+    await client.register('fixture.selected', original);
+    await client.register('fixture.other', moduleWith());
+    const reservation = client.registry.beginReload('fixture.selected');
+    const shutdown = client.startShutdown();
+    try {
+      expect(() => client.registry.commitReplace(reservation, moduleWith())).toThrow();
+      expect(() => client.registry.beginReload('fixture.other')).toThrow();
+      client.registry.abortReload(reservation);
+      expect(client.registry.get('fixture.selected')).toBe(original);
+      expect(client.registry.admissionsOpen(reservation.handle)).toBe(false);
+    } finally {
+      await shutdown.wait();
+    }
+  });
+
   it('completes an active call before ordinary unregister releases its resources', async () => {
     const client = new APCore();
     const entered = gate();
@@ -393,95 +187,37 @@ describe('module lifecycle through APCore', () => {
     expect(onUnload).toHaveBeenCalledOnce();
   });
 
-  it('rejects a call paused before execute even when the same module object was registered again', async () => {
-    const client = new APCore();
+  it('rejects a paused admission when the same module object is registered again', async () => {
     const entered = gate();
     const finish = gate();
     const execute = vi.fn(() => ({ called: true }));
     const module = moduleWith({ execute });
-    client.use(new class extends Middleware {
-      override async before(_id: string, inputs: Record<string, unknown>): Promise<null> {
-        if (inputs['hold'] === true) {
-          entered.open();
-          await finish.ready;
-        }
-        return null;
+    const authorizer = new CallbackAuthorizer(async request => {
+      if (request.phase === 'post_validation' && request.inputs?.['hold'] === true) {
+        entered.open();
+        await finish.ready;
       }
+      return { verdict: 'allow' };
     });
+    const client = new APCore({ authorizer });
     await client.register('probe.transient', module);
 
     const waiting = client.call('probe.transient', { hold: true });
     await entered.ready;
-    expect(client.registry.unregister('probe.transient')).toBe(true);
-    await client.register('probe.transient', module);
-    finish.open();
+    try {
+      expect(client.registry.unregister('probe.transient')).toBe(true);
+      await client.register('probe.transient', module);
+    } finally {
+      finish.open();
+    }
 
-    await expect(waiting).rejects.toMatchObject({ code: 'MODULE_NOT_FOUND' });
+    await expect(waiting).rejects.toMatchObject({
+      code: 'APPROVAL_DENIED',
+      message: expect.stringContaining('generation stale'),
+    });
     expect(execute).not.toHaveBeenCalled();
     await expect(client.call('probe.transient')).resolves.toEqual({ called: true });
   });
-
-  it.each([{ module_id: 'probe.counter' }, { path_filter: 'probe.*' }])(
-    'transfers updates from calls that complete while explicitly reloading %j',
-    async (selector) => {
-      const client = new APCore({ config: new Config({
-        sys_modules: { enabled: true, events: { enabled: true } },
-      }) });
-      client.executor.setApprovalHandler(new AutoApproveHandler());
-      const entered = gate();
-      const finish = gate();
-      const drainStarted = gate();
-      const hooks: string[] = [];
-      let oldCount = 0;
-      let newCount = 0;
-      await client.register('probe.counter', moduleWith({
-        async execute() {
-          entered.open();
-          await finish.ready;
-          oldCount += 1;
-          hooks.push('execute');
-          return { count: oldCount };
-        },
-        onSuspend() {
-          hooks.push('suspend');
-          return { count: oldCount };
-        },
-        onUnload() { hooks.push('unload'); },
-      }));
-      const unregister = client.registry.safeUnregister.bind(client.registry);
-      vi.spyOn(client.registry, 'safeUnregister').mockImplementation((...args) => {
-        const removal = unregister(...args);
-        drainStarted.open();
-        return removal;
-      });
-      client.registry.on('register', (id) => {
-        if (id === 'probe.counter') hooks.push('publish');
-      });
-      client.registry.setDiscoverer({
-        async discover() {
-          return [{ moduleId: 'probe.counter', module: moduleWith({
-            execute: () => ({ count: newCount }),
-            onLoad() { hooks.push('load'); },
-            onResume(state: { count: number }) {
-              hooks.push('resume');
-              newCount = state.count;
-            },
-          }) }];
-        },
-      });
-
-      const active = client.call('probe.counter');
-      await entered.ready;
-      const reload = client.call('system.control.reload_module', { ...selector, reason: 'Refresh module' });
-      await drainStarted.ready;
-      finish.open();
-
-      await expect(active).resolves.toEqual({ count: 1 });
-      await expect(reload).resolves.toMatchObject({ success: true });
-      await expect(client.call('probe.counter')).resolves.toEqual({ count: 1 });
-      expect(hooks).toEqual(['execute', 'suspend', 'unload', 'load', 'resume', 'publish']);
-    },
-  );
 
   it('returns false for a second safe unregister while the first awaits cleanup', async () => {
     const registry = new Registry();
@@ -532,12 +268,9 @@ describe('module lifecycle through APCore', () => {
   });
 
   it('stops accepting calls and awaits hidden module teardown at host shutdown', async () => {
-    const client = new APCore({ config: new Config({
-      sys_modules: { enabled: true, events: { enabled: true } },
-    }) });
+    const client = new APCore();
     const entered = gate();
     const finish = gate();
-    const events = client.events!;
     const unloads: string[] = [];
     await client.register('probe.hidden', moduleWith({
       annotations: { discoverable: false },
@@ -562,9 +295,7 @@ describe('module lifecycle through APCore', () => {
     await Promise.all([shutdown, secondShutdown]);
     expect(unloads).toEqual(['hidden']);
     expect(client.registry.list({ visibility: ['public', 'hidden'] })).toEqual([]);
-    expect(events.tryEmit({
-      eventType: 'probe.closed', moduleId: null, timestamp: '', severity: 'info', data: {},
-    })).toBe(false);
+    expect(client).not.toHaveProperty('events');
   });
 
   it('cleans up a registration whose onLoad was already running at host shutdown', async () => {
@@ -691,46 +422,6 @@ describe('module lifecycle through APCore', () => {
       expect(unload).toHaveBeenCalledOnce();
     } finally {
       warn.mockRestore();
-    }
-  });
-
-  it('gives all deliveries one client-owned deadline and rejects an event subscriber waiting on itself', async () => {
-    const firstDelivery = gate();
-    const lastDelivery = gate();
-    const called = gate();
-    const client = new APCore({ config: new Config({ sys_modules: { enabled: true, events: { enabled: true } } }) });
-    const peer = new APCore({ registry: client.registry });
-    const events = client.events!;
-    const event = { eventType: 'probe.deliver', moduleId: null, timestamp: '', severity: 'info', data: {} };
-    const eventType = event.eventType;
-    events.subscribe({ eventPattern: eventType, onEvent: () => firstDelivery.ready });
-    events.subscribe({ eventPattern: eventType, async onEvent() {
-      await Promise.resolve();
-      const operation = client.startShutdown({ eventFlushTimeoutMs: 20 });
-      await expect(operation.wait(1)).rejects.toMatchObject({ code: 'GENERAL_INVALID_INPUT' });
-      called.open();
-      await lastDelivery.ready;
-    } });
-    vi.useFakeTimers();
-    try {
-      expect(events.tryEmit(event)).toBe(true);
-      await called.ready;
-      const operation = client.startShutdown();
-      const peerOperation = peer.startShutdown({ eventFlushTimeoutMs: 0 });
-      await expect(peerOperation.wait()).resolves.toMatchObject({
-        eventFlush: 'not_applicable', operationId: operation.snapshot().operationId,
-      });
-      await vi.advanceTimersByTimeAsync(14);
-      firstDelivery.open();
-      await vi.advanceTimersByTimeAsync(5);
-      expect(operation.snapshot()).toMatchObject({ status: 'pending', eventFlush: 'pending' });
-      await vi.advanceTimersByTimeAsync(1);
-      await expect(operation.wait()).resolves.toMatchObject({ status: 'completed', eventFlush: 'timeout' });
-      expect(events.tryEmit(event)).toBe(false);
-    } finally {
-      firstDelivery.open();
-      lastDelivery.open();
-      vi.useRealTimers();
     }
   });
 

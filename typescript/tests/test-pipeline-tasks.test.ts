@@ -1,25 +1,22 @@
 /**
- * Tests for pipeline tasks: executor-refactor (strategy option),
- * preset-strategies, call-with-trace, and introspection.
+ * Exercises standalone strategies and the governed Executor's fixed pipeline.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { describe, it, expect, beforeEach } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Context } from '../src/context.js';
 import { Executor } from '../src/executor.js';
 import { Registry } from '../src/registry/registry.js';
 import { FunctionModule } from '../src/decorator.js';
-import { ExecutionStrategy, StrategyNotFoundError } from '../src/pipeline.js';
+import { PipelineEngine } from '../src/pipeline.js';
 import { InvalidInputError } from '../src/errors.js';
 import {
   buildStandardStrategy,
   buildInternalStrategy,
   buildTestingStrategy,
   buildPerformanceStrategy,
-  BuiltinContextCreation,
-  BuiltinModuleLookup,
-  BuiltinExecute,
-  BuiltinReturnResult,
 } from '../src/builtin-steps.js';
 import { MiddlewareManager } from '../src/middleware/manager.js';
 import type { StandardStrategyDeps } from '../src/builtin-steps.js';
@@ -43,96 +40,13 @@ function makeRegistry(): Registry {
 
 function makeDeps(registry: Registry): StandardStrategyDeps {
   return {
-    config: null,
+    settings: null,
     registry,
     acl: null,
     approvalHandler: null,
     middlewareManager: new MiddlewareManager(),
   };
 }
-
-// ---------------------------------------------------------------------------
-// Task 1: executor-refactor -- strategy option in constructor
-// ---------------------------------------------------------------------------
-
-describe('Executor strategy option', () => {
-  let registry: Registry;
-
-  beforeEach(() => {
-    registry = makeRegistry();
-  });
-
-  it('accepts null strategy and defaults to standard', async () => {
-    const executor = new Executor({ registry, strategy: null });
-    expect(executor.currentStrategy).not.toBeNull();
-    expect(executor.currentStrategy.name).toBe('standard');
-    const result = await executor.call('test.greet', { name: 'Alice' });
-    expect(result['greeting']).toBe('Hello, Alice!');
-  });
-
-  it('accepts undefined strategy (default) and uses standard', async () => {
-    const executor = new Executor({ registry });
-    expect(executor.currentStrategy).not.toBeNull();
-    expect(executor.currentStrategy.name).toBe('standard');
-    const result = await executor.call('test.greet', { name: 'Bob' });
-    expect(result['greeting']).toBe('Hello, Bob!');
-  });
-
-  it('accepts an ExecutionStrategy instance', () => {
-    const deps = makeDeps(registry);
-    const strategy = buildStandardStrategy(deps);
-    const executor = new Executor({ registry, strategy });
-    expect(executor.currentStrategy).not.toBe(strategy);
-    expect(executor.currentStrategy.stepNames()).toEqual(strategy.stepNames());
-    expect(executor.currentStrategy!.name).toBe('standard');
-  });
-
-  it('resolves strategy by builtin name string "standard"', () => {
-    const executor = new Executor({ registry, strategy: 'standard' });
-    expect(executor.currentStrategy).not.toBeNull();
-    expect(executor.currentStrategy!.name).toBe('standard');
-  });
-
-  it('resolves strategy by builtin name string "testing"', () => {
-    const executor = new Executor({ registry, strategy: 'testing' });
-    expect(executor.currentStrategy!.name).toBe('testing');
-  });
-
-  it('resolves strategy by builtin name string "internal"', () => {
-    const executor = new Executor({ registry, strategy: 'internal' });
-    expect(executor.currentStrategy!.name).toBe('internal');
-  });
-
-  it('resolves strategy by builtin name string "performance"', () => {
-    const executor = new Executor({ registry, strategy: 'performance' });
-    expect(executor.currentStrategy!.name).toBe('performance');
-  });
-
-  it('resolves strategy from static registry', () => {
-    const deps = makeDeps(registry);
-    const custom = buildStandardStrategy(deps);
-    // Give it a custom name by creating a new strategy
-    const customStrategy = new ExecutionStrategy('my-custom', [
-      new BuiltinContextCreation(null),
-      new BuiltinModuleLookup(registry),
-      new BuiltinExecute(null),
-      new BuiltinReturnResult(),
-    ]);
-    Executor.registerStrategy('my-custom', customStrategy);
-    try {
-      const executor = new Executor({ registry, strategy: 'my-custom' });
-      expect(executor.currentStrategy).toBe(customStrategy);
-    } finally {
-      // Clean up to not affect other tests -- use listStrategies to confirm
-      // (no unregister API, but static map is shared)
-    }
-  });
-
-  it('throws StrategyNotFoundError for unknown string', () => {
-    expect(() => new Executor({ registry, strategy: 'nonexistent' }))
-      .toThrow(StrategyNotFoundError);
-  });
-});
 
 // ---------------------------------------------------------------------------
 // Task 2: preset-strategies
@@ -197,165 +111,69 @@ describe('Preset strategy factories', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Task 3: call-with-trace
-// ---------------------------------------------------------------------------
-
-describe('Executor.callWithTrace', () => {
-  let registry: Registry;
-
-  beforeEach(() => {
-    registry = makeRegistry();
-  });
-
-  it('returns output and trace with the testing strategy', async () => {
-    const executor = new Executor({ registry, strategy: 'testing' });
-    const [output, trace] = await executor.callWithTrace('test.greet', { name: 'Trace' });
-    expect(output['greeting']).toBe('Hello, Trace!');
-    expect(trace.moduleId).toBe('test.greet');
-    expect(trace.strategyName).toBe('testing');
-    expect(trace.success).toBe(true);
-    expect(trace.totalDurationMs).toBeGreaterThanOrEqual(0);
-    expect(trace.steps.length).toBeGreaterThan(0);
-  });
-
-  it('returns trace with step details', async () => {
-    const executor = new Executor({ registry, strategy: 'testing' });
-    const [, trace] = await executor.callWithTrace('test.greet', {});
-    const stepNames = trace.steps.map((s) => s.name);
-    expect(stepNames).toContain('context_creation');
-    expect(stepNames).toContain('module_lookup');
-    expect(stepNames).toContain('execute');
-    expect(stepNames).toContain('return_result');
+describe('Standalone PipelineEngine', () => {
+  it.each([
+    buildStandardStrategy,
+    buildTestingStrategy,
+    buildInternalStrategy,
+    buildPerformanceStrategy,
+  ])('executes %p with full step traces', async (build) => {
+    const strategy = build(makeDeps(makeRegistry()));
+    const [output, trace] = await new PipelineEngine().run(strategy, {
+      moduleId: 'test.greet',
+      inputs: { name: 'Trace' },
+      context: Context.create(),
+    });
+    expect(output).toEqual({ greeting: 'Hello, Trace!' });
+    expect(trace).toMatchObject({ moduleId: 'test.greet', strategyName: strategy.name, success: true });
+    expect(trace.steps.map((step) => step.name)).toEqual(strategy.stepNames());
     for (const step of trace.steps) {
       expect(step.durationMs).toBeGreaterThanOrEqual(0);
       expect(step.skipped).toBe(false);
     }
   });
-
-  it('accepts strategy override via options', async () => {
-    const executor = new Executor({ registry, strategy: 'testing' });
-    const deps = makeDeps(registry);
-    const stdStrategy = buildStandardStrategy(deps);
-    const [output, trace] = await executor.callWithTrace('test.greet', { name: 'Override' }, null, { strategy: stdStrategy });
-    expect(output['greeting']).toBe('Hello, Override!');
-    expect(trace.strategyName).toBe('standard');
-    expect(trace.steps.length).toBe(11);
-  });
-
-  it('uses default standard strategy when none explicitly set', async () => {
-    const executor = new Executor({ registry });
-    // Now always has a strategy (defaults to standard)
-    const [output, trace] = await executor.callWithTrace('test.greet', {});
-    expect(output['greeting']).toBe('Hello, world!');
-    expect(trace.strategyName).toBe('standard');
-  });
-
-  it('works with null inputs', async () => {
-    const executor = new Executor({ registry, strategy: 'testing' });
-    const [output, trace] = await executor.callWithTrace('test.greet', null);
-    expect(output['greeting']).toBe('Hello, world!');
-    expect(trace.success).toBe(true);
-  });
 });
 
-// ---------------------------------------------------------------------------
-// Task 4: introspection
-// ---------------------------------------------------------------------------
+describe('Executor fixed governed pipeline', () => {
+  function makeExecutor(registry = makeRegistry()): Executor {
+    return new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
+  }
 
-describe('Executor introspection', () => {
-  let registry: Registry;
+  it.each(['standard', 'testing', 'internal', 'performance', 'unknown'])(
+    'rejects the former constructor strategy %s', (strategy) => {
+      const registry = makeRegistry();
+      const legacyOptions = { registry, strategy };
+      expect(() => new Executor(legacyOptions)).toThrow(InvalidInputError);
+    },
+  );
 
-  afterEach(() => {
-    // Clean up static registry between tests
-    // We cannot directly clear, but we can overwrite with empty values
+  it('rejects a standalone strategy even when supplied as an instance', () => {
+    const registry = makeRegistry();
+    const legacyOptions = { registry, strategy: buildStandardStrategy(makeDeps(registry)) };
+    expect(() => new Executor(legacyOptions)).toThrow(InvalidInputError);
   });
 
-  beforeEach(() => {
-    registry = makeRegistry();
+  it('rejects per-call strategy overrides', async () => {
+    const registry = makeRegistry();
+    const executor = makeExecutor(registry);
+    await expect(executor.callWithTrace('test.greet', {}, null, {
+      // @ts-expect-error JavaScript callers must also be unable to bypass the governed pipeline.
+      strategy: buildInternalStrategy(makeDeps(registry)),
+    })).rejects.toThrow(InvalidInputError);
   });
 
-  it('registerStrategy and listStrategies work together', () => {
-    const deps = makeDeps(registry);
-    const strategy = buildTestingStrategy(deps);
-    Executor.registerStrategy('test-intro', strategy);
-    const infos = Executor.listStrategies();
-    expect(infos.every(s => typeof s.name === 'string')).toBe(true);
-    expect(infos.length).toBeGreaterThan(0);
+  it.each([{}, null])('executes empty input %j and returns a governed trace', async (inputs) => {
+    const [output, trace] = await makeExecutor().callWithTrace('test.greet', inputs);
+    expect(output).toEqual({ greeting: 'Hello, world!' });
+    expect(trace).toMatchObject({ moduleId: 'test.greet', strategyName: 'governed', success: true });
+    expect(trace.totalDurationMs).toBeGreaterThanOrEqual(0);
   });
 
-  // core-executor.md "Contract: Executor.list_strategies": one entry for the
-  // executor's current strategy plus one per registered strategy. The static
-  // overload cannot satisfy it — no built-in is seeded into the static
-  // registry, so a default-constructed Executor reported [] where
-  // apcore-python reported one entry, and docs/features/execution-pipeline.md
-  // (Introspection) documents this call as returning the current strategy.
-  it('instance listStrategies() includes the executor current strategy', () => {
-    const executor = new Executor({ registry });
-    const names = executor.listStrategies().map((s) => s.name);
-    expect(names[0]).toBe('standard');
-    expect(names).toContain('standard');
-  });
-
-  it('instance listStrategies() appends registered strategies without duplicating the current one', () => {
-    const deps = makeDeps(registry);
-    Executor.registerStrategy('intro-extra', buildTestingStrategy(deps));
-    // Registering under the current strategy's own name must not produce a
-    // second entry: apcore-python dedupes by name and so does this.
-    Executor.registerStrategy('standard', buildStandardStrategy(deps));
-
-    const executor = new Executor({ registry });
-    const names = executor.listStrategies().map((s) => s.name);
-
-    expect(names[0]).toBe('standard');
-    expect(names).toContain('testing');
-    expect(names.filter((n) => n === 'standard')).toHaveLength(1);
-  });
-
-  it('describePipeline returns StrategyInfo for current strategy', () => {
-    const executor = new Executor({ registry, strategy: 'testing' });
+  it('describes the fixed governed pipeline', () => {
+    const executor = makeExecutor();
     const info = executor.describePipeline();
-    expect(info).not.toBeNull();
-    expect(info!.name).toBe('testing');
-    expect(info!.stepCount).toBe(8);
-    expect(info!.stepNames).toEqual([
-      'context_creation',
-      'module_lookup',
-      'middleware_before',
-      'input_validation',
-      'execute',
-      'output_validation',
-      'middleware_after',
-      'return_result',
-    ]);
-    expect(info!.description).toContain('context_creation');
-  });
-
-  it('describePipeline returns strategy info for default strategy', () => {
-    const executor = new Executor({ registry });
-    const info = executor.describePipeline();
-    expect(info).not.toBeNull();
-    expect(info!.name).toBe('standard');
-  });
-
-  it('describePipeline returns info for the current strategy', () => {
-    const deps = makeDeps(registry);
-    const strategy = buildInternalStrategy(deps);
-    const executor = new Executor({ registry, strategy });
-    const info = executor.describePipeline();
-    expect(info).not.toBeNull();
-    expect(info.name).toBe('internal');
-  });
-
-  it('currentStrategy getter returns the configured strategy', () => {
-    const executor = new Executor({ registry, strategy: 'standard' });
-    expect(executor.currentStrategy).not.toBeNull();
-    expect(executor.currentStrategy!.name).toBe('standard');
-  });
-
-  it('currentStrategy getter returns standard for default mode', () => {
-    const executor = new Executor({ registry });
-    expect(executor.currentStrategy).not.toBeNull();
-    expect(executor.currentStrategy.name).toBe('standard');
+    expect(info.name).toBe('governed');
+    expect(executor.listStrategies()).toEqual([info]);
+    expect(executor.currentStrategy.info()).toEqual(info);
   });
 });

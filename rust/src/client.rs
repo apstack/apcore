@@ -5,61 +5,40 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::approval::ApprovalHandler;
-use crate::bindings::typed_async_handler;
-use crate::config::Config;
+use crate::approval::GovernedApprovalHandler;
 use crate::context::Context;
+use crate::decorator::typed_async_handler;
 use crate::decorator::FunctionModule;
 use crate::errors::ModuleError;
-use crate::events::emitter::EventEmitter;
-use crate::events::subscribers::{EventSubscriber, SubscriberRegistry};
 use crate::executor::Executor;
-use crate::lifecycle::{
-    invalid_lifecycle_input, lifecycle_runtime, LifecycleOperation, ShutdownOptions,
-    UnregisterOptions,
-};
+use crate::lifecycle::{LifecycleOperation, ShutdownOptions, UnregisterOptions};
 use crate::middleware::adapters::{AfterMiddleware, BeforeMiddleware};
 use crate::middleware::base::Middleware;
 use crate::middleware::manager::MiddlewareHandle;
 use crate::module::ModuleAnnotations;
-use crate::observability::metrics::MetricsCollector;
 use crate::policy::ExecutionPolicy;
 use crate::registry::registry::{ModuleDescriptor, Registry, DEFAULT_MODULE_VERSION};
-#[cfg(feature = "sys-modules")]
-use crate::sys_modules::SysModulesStartup;
-use crate::sys_modules::{SysModuleError, SysModulesContext, ToggleState};
 
-/// Options for [`APCore::try_start`] and [`APCore::try_with_options`].
+/// Options for [`APCore::from_options`].
 #[derive(Default)]
 pub struct APCoreOptions {
     pub registry: Option<Registry>,
     pub executor: Option<Executor>,
-    pub config: Option<Config>,
-    pub metrics_collector: Option<MetricsCollector>,
-    /// Return the first system-module registration failure during startup.
-    pub fail_on_error: bool,
     /// Approval handler for the Executor built by the client.
-    pub approval_handler: Option<Box<dyn ApprovalHandler>>,
+    pub approval_handler: Option<Arc<dyn GovernedApprovalHandler>>,
     /// Execution policy for the Executor built by the client.
     pub policy: Option<ExecutionPolicy>,
 }
 
-/// Failure to initialize a client with [`APCore::try_start`].
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum APCoreStartupError {
-    #[error("ACL configuration failed to load: {source}")]
-    AclLoadFailed {
-        #[source]
-        source: ModuleError,
-    },
-    #[error("pipeline configuration failed to load: {source}")]
-    PipelineLoadFailed {
-        #[source]
-        source: ModuleError,
-    },
-    #[error(transparent)]
-    SystemModule(#[from] SysModuleError),
+/// Options for [`APCore::in_memory_governed`].
+///
+/// Constructs a pure-memory governed `APCore` client with zero filesystem
+/// discovery, zero config-file parsing, and zero system-module coupling.
+#[derive(Default)]
+pub struct GovernedClientOptions {
+    pub registry: Option<Registry>,
+    pub governed_config: crate::governed::GovernedConfig,
+    pub middlewares: Vec<Box<dyn Middleware>>,
 }
 
 /// Optional module metadata for [`APCore::typed_module`].
@@ -75,65 +54,17 @@ pub struct TypedModuleOptions {
 
 /// Main entry point for interacting with the `APCore` system.
 pub struct APCore {
-    pub config: Config,
     /// Shared so a module this client runs can reach it for a nested call
     /// through `ctx.executor()`.
     executor: Arc<Executor>,
-    /// Single shared `Arc<Registry>` used by the executor, the pipeline, and
-    /// all sys modules. Interior mutability on `Registry` removes the need
-    /// for `Arc::get_mut` or an external `Mutex`.
     registry: Arc<Registry>,
-    // The enabled system event bus shared by the client, registry callbacks,
-    // system modules, and the Executor the client builds.
-    event_emitter: Option<Arc<EventEmitter>>,
-    shutdown_operation: parking_lot::Mutex<Option<ClientShutdown>>,
-    metrics_collector: Option<MetricsCollector>,
-    sys_modules_context: Option<SysModulesContext>,
-    sys_modules_errors: Vec<SysModuleError>,
-    /// Per-instance toggle store (issue #71). Each `APCore` owns one
-    /// `Arc<ToggleState>`, injected into BOTH the pipeline `module_lookup` step
-    /// (read path, via `Executor::set_toggle_state`) and `ToggleFeatureModule`
-    /// (write path, via `register_sys_modules`). Disabling a module on one
-    /// instance MUST NOT affect another instance in the same process.
-    toggle_state: Arc<ToggleState>,
-}
-
-#[derive(Clone, Copy)]
-enum Bootstrap<'a> {
-    InMemory,
-    Configured(Option<&'a SubscriberRegistry>),
-}
-
-#[derive(Default)]
-struct SystemAssembly {
-    context: Option<SysModulesContext>,
-    errors: Vec<SysModuleError>,
-    emitter: Option<Arc<EventEmitter>>,
-}
-
-struct ClientShutdown {
-    operation: LifecycleOperation,
-    event_flush_timeout_ms: u32,
 }
 
 impl std::fmt::Debug for APCore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("APCore")
-            .field("config", &self.config)
             .field("executor", &"<Executor>")
             .field("registry", &self.registry)
-            .field("event_emitter", &self.event_emitter)
-            .field(
-                "shutdown_started",
-                &self.shutdown_operation.lock().is_some(),
-            )
-            .field("metrics_collector", &self.metrics_collector)
-            .field(
-                "sys_modules_registered",
-                &self.sys_modules_context.is_some(),
-            )
-            .field("sys_modules_errors", &self.sys_modules_errors.len())
-            .field("toggle_state", &self.toggle_state)
             .finish()
     }
 }
@@ -145,9 +76,10 @@ impl Default for APCore {
 }
 
 impl APCore {
-    /// Create a new `APCore` client with in-memory defaults.
+    /// Create an empty governed client with in-memory defaults.
     ///
-    /// Use [`Self::with_config`] or [`Self::try_start`] for configured startup.
+    /// Install an authorizer and audit sink using [`Self::in_memory_governed`]
+    /// before invoking registered modules.
     pub fn new() -> Self {
         Self::in_memory()
     }
@@ -156,373 +88,61 @@ impl APCore {
     /// File discovery and config-driven integrations are skipped during startup.
     #[must_use]
     pub fn in_memory() -> Self {
-        Self::build(APCoreOptions::default(), Bootstrap::InMemory)
+        Self::in_memory_governed(GovernedClientOptions::default())
     }
 
-    /// Create a new `APCore` client with all optional parameters.
+    /// Assemble a pure-memory governed client (0.35 Core Decoupling).
     ///
-    /// A single `Arc<Registry>` is shared between the executor, the pipeline,
-    /// and every built-in sys module — there is exactly one registry
-    /// instance per `APCore` client.
-    ///
-    /// When `sys_modules.enabled` is true in the config (default: false; system
-    /// modules are opt-in), built-in system modules are automatically
-    /// registered into the executor pipeline.
-    /// If a discovered ACL cannot be loaded, invocations fail with
-    /// `CONFIG_INVALID`. Use [`Self::try_start`] for the startup error.
-    /// This registration is now fully synchronous and runtime-agnostic because
-    /// `Registry` uses `parking_lot::RwLock` for interior mutability.
-    pub fn with_options(
-        registry: Option<Registry>,
-        executor: Option<Executor>,
-        config: Option<Config>,
-        metrics_collector: Option<MetricsCollector>,
-    ) -> Self {
-        Self::build(
-            APCoreOptions {
-                registry,
-                executor,
-                config,
-                metrics_collector,
-                ..Default::default()
-            },
-            Bootstrap::Configured(None),
-        )
-    }
-
-    /// Create a client with explicit startup and governance options.
-    ///
-    /// An approval handler and execution policy apply to a client-created
-    /// Executor. A supplied Executor keeps its own governance configuration.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first system-module registration failure when
-    /// [`APCoreOptions::fail_on_error`] is set. Recovered registration failures
-    /// are available through [`Self::sys_modules_errors`]. If ACL or pipeline
-    /// configuration cannot load, invocations fail with the configuration
-    /// error. Use [`Self::try_start`] to report it during construction.
-    pub fn try_with_options(options: APCoreOptions) -> Result<Self, SysModuleError> {
-        let fail_on_error = options.fail_on_error;
-        let mut client = Self::build(options, Bootstrap::Configured(None));
-        client.check_system_registration(fail_on_error)?;
-        Ok(client)
-    }
-
-    /// Create a client and report configuration errors before its first invocation.
-    ///
-    /// Reports invalid pipeline or ACL configuration, and honours
-    /// [`APCoreOptions::fail_on_error`] for system-module registration.
-    pub fn try_start(options: APCoreOptions) -> Result<Self, APCoreStartupError> {
-        Self::try_start_configured(options, None)
-    }
-
-    /// Start this client with its own factories for configured event subscribers.
-    /// Reports the same startup errors as [`Self::try_start`].
-    pub fn try_start_with_subscribers(
-        options: APCoreOptions,
-        subscribers: &SubscriberRegistry,
-    ) -> Result<Self, APCoreStartupError> {
-        Self::try_start_configured(options, Some(subscribers))
-    }
-
-    fn try_start_configured(
-        options: APCoreOptions,
-        subscribers: Option<&SubscriberRegistry>,
-    ) -> Result<Self, APCoreStartupError> {
-        let fail_on_error = options.fail_on_error;
-        let mut client = Self::build(options, Bootstrap::Configured(subscribers));
-        if let Some(source) = &client.executor.pipeline_load_error {
-            return Err(APCoreStartupError::PipelineLoadFailed {
-                source: source.clone(),
-            });
+    /// Performs zero filesystem discovery, zero config-file parsing, and zero
+    /// system-module registration.
+    #[must_use]
+    pub fn in_memory_governed(options: GovernedClientOptions) -> Self {
+        let GovernedClientOptions {
+            registry,
+            governed_config,
+            middlewares,
+        } = options;
+        let registry = Arc::new(registry.unwrap_or_default());
+        let executor = Executor::in_memory_governed(Arc::clone(&registry), governed_config);
+        for mw in middlewares {
+            if let Err(err) = executor.use_middleware(mw) {
+                tracing::warn!("Skipping middleware during in_memory_governed construction: {err}");
+            }
         }
-        if let Some(source) = &client.executor.acl_load_error {
-            return Err(APCoreStartupError::AclLoadFailed {
-                source: source.clone(),
-            });
-        }
-        client.check_system_registration(fail_on_error)?;
-        Ok(client)
+        Self::with_executor(executor)
     }
 
-    fn check_system_registration(&mut self, fail_on_error: bool) -> Result<(), SysModuleError> {
-        if fail_on_error {
-            return self.sys_modules_errors.pop().map_or(Ok(()), Err);
+    /// Assemble a client from an executor supplied by its host.
+    #[must_use]
+    pub fn with_executor(executor: Executor) -> Self {
+        let registry = Arc::clone(&executor.registry);
+        Self {
+            executor: executor.into_shared(),
+            registry,
         }
-        Ok(())
     }
 
-    fn build(options: APCoreOptions, bootstrap: Bootstrap<'_>) -> Self {
+    /// Assemble a client from explicit in-memory options.
+    #[must_use]
+    pub fn from_options(options: APCoreOptions) -> Self {
         let APCoreOptions {
             registry,
             executor,
-            config,
-            metrics_collector,
-            fail_on_error,
             approval_handler,
             policy,
+            ..
         } = options;
-        let (configured, subscribers) = match bootstrap {
-            Bootstrap::InMemory => (false, None),
-            Bootstrap::Configured(subscribers) => (true, subscribers),
-        };
-        let config = config.unwrap_or_else(|| {
-            if configured {
-                Config::default()
-            } else {
-                Config::in_memory()
-            }
-        });
-
-        // Resolve the shared registry: use the executor's if provided,
-        // otherwise the explicit `registry` arg, otherwise a fresh default.
-        let registry: Arc<Registry> = match executor.as_ref() {
-            Some(e) => Arc::clone(&e.registry),
-            None => Arc::new(registry.unwrap_or_default()),
-        };
-
-        // Config-driven extension roots. `extension_roots` initialises empty and
-        // was previously written only by `set_extension_roots`, so a client built
-        // from a `Config` carrying `extensions.root` handed an empty slice to the
-        // discoverer: `discover()` returned Ok(0), silently, indistinguishable
-        // from an empty directory. Python and TypeScript both resolve
-        // explicit > config > default in their Registry constructors; this is the
-        // Rust equivalent, placed here because `Registry::new()` takes no Config.
-        // Roots already set explicitly are left alone (see the method's docs).
-        if configured {
-            registry.set_extension_roots_from_config(&config);
+        if let Some(executor) = executor {
+            return Self::with_executor(executor);
         }
-
-        // Track whether the caller supplied their own Executor: if so, respect
-        // its ACL wiring as-is and skip config-driven ACL discovery below.
-        let executor_supplied = executor.is_some();
-        let mut executor = executor
-            .unwrap_or_else(|| Executor::new(Arc::clone(&registry), Arc::new(config.clone())));
-        if !executor_supplied {
-            if let Some(handler) = approval_handler {
-                executor.set_approval_handler(handler);
-            }
-            executor.set_policy(policy);
-        }
-
-        let toggle_state = executor.bind_client_toggle_state(executor_supplied);
-
-        if configured && !executor_supplied {
-            Self::apply_configured_acl(&mut executor, &config);
-            Self::apply_configured_tracing(&mut executor, &config);
-        }
-
-        let system = if configured
-            && executor.pipeline_load_error.is_none()
-            && executor.acl_load_error.is_none()
-            && Self::sys_modules_enabled(&config)
-        {
-            Self::configure_system_modules(
-                &executor,
-                &config,
-                metrics_collector.as_ref(),
-                &toggle_state,
-                subscribers,
-                fail_on_error,
-                executor_supplied,
-            )
-        } else {
-            SystemAssembly::default()
-        };
-
-        // Thread the shared event bus into the auto-created executor so the
-        // pipeline publishes governance events (apcore#77:
-        // `apcore.approval.decision` / `apcore.policy.override` /
-        // `apcore.acl.denied`) to this instance's `on()` subscribers. A
-        // caller-supplied executor keeps its own wiring (parity with ACL
-        // discovery above).
-        if !executor_supplied {
-            if let Some(ref emitter) = system.emitter {
-                executor.set_event_emitter(Some(Arc::clone(emitter)));
-            }
-        }
-
-        Self {
-            config,
-            executor: executor.into_shared(),
+        let mut governed_config = crate::governed::GovernedConfig::default();
+        governed_config.policy = policy.map(Arc::new);
+        governed_config.approval_handler = approval_handler;
+        Self::in_memory_governed(GovernedClientOptions {
             registry,
-            event_emitter: system.emitter,
-            shutdown_operation: parking_lot::Mutex::new(None),
-            metrics_collector,
-            sys_modules_context: system.context,
-            sys_modules_errors: system.errors,
-            toggle_state,
-        }
-    }
-
-    #[cfg(feature = "sys-modules")]
-    fn configure_system_modules(
-        executor: &Executor,
-        config: &Config,
-        metrics: Option<&MetricsCollector>,
-        toggle_state: &Arc<ToggleState>,
-        subscribers: Option<&SubscriberRegistry>,
-        fail_on_error: bool,
-        executor_supplied: bool,
-    ) -> SystemAssembly {
-        let mut startup = SysModulesStartup {
-            subscribers,
-            ..Default::default()
-        };
-        let context = match crate::sys_modules::register_sys_modules_for_client(
-            Arc::clone(&executor.registry),
-            executor,
-            config,
-            metrics.cloned(),
-            crate::sys_modules::SysModulesOptions {
-                toggle_state: Some(Arc::clone(toggle_state)),
-                fail_on_error,
-                ..Default::default()
-            },
-            &mut startup,
-            executor_supplied,
-        ) {
-            Ok(context) => Some(context),
-            Err(error) => {
-                if !fail_on_error {
-                    tracing::error!(%error, "System modules registration failed");
-                }
-                startup.errors.push(error);
-                None
-            }
-        };
-        let emitter = context
-            .as_ref()
-            .filter(|_| startup.events_enabled)
-            .map(|context| Arc::clone(&context.emitter));
-        SystemAssembly {
-            context,
-            errors: startup.errors,
-            emitter,
-        }
-    }
-
-    #[cfg(not(feature = "sys-modules"))]
-    fn configure_system_modules(
-        _executor: &Executor,
-        _config: &Config,
-        _metrics: Option<&MetricsCollector>,
-        _toggle_state: &Arc<ToggleState>,
-        _subscribers: Option<&SubscriberRegistry>,
-        _fail_on_error: bool,
-        _executor_supplied: bool,
-    ) -> SystemAssembly {
-        SystemAssembly {
-            errors: vec![SysModuleError::RegistrationFailed {
-                module_id: "system".to_string(),
-                source: ModuleError::new(
-                    crate::errors::ErrorCode::SysModulesDisabled,
-                    "System-module configuration requires the 'sys-modules' feature",
-                ),
-            }],
-            ..SystemAssembly::default()
-        }
-    }
-
-    #[cfg(feature = "config")]
-    fn apply_configured_acl(executor: &mut Executor, config: &Config) {
-        // Config discovery only wires ACLs backed by existing documents (D-64).
-        match crate::acl::ACL::discover(config) {
-            Ok(Some(acl)) => executor.set_acl(acl),
-            Ok(None) => {}
-            Err(e) => {
-                tracing::error!(error = %e, "ACL discovery failed; module execution is disabled");
-                executor.acl_load_error = Some(e);
-            }
-        }
-    }
-
-    #[cfg(not(feature = "config"))]
-    fn apply_configured_acl(executor: &mut Executor, config: &Config) {
-        if config
-            .get_declared("acl.root")
-            .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
-        {
-            executor.acl_load_error = Some(ModuleError::new(
-                crate::errors::ErrorCode::ConfigInvalid,
-                "ACL file configuration requires the 'config' feature",
-            ));
-        }
-    }
-
-    fn apply_configured_tracing(executor: &mut Executor, config: &Config) {
-        // Apply configured tracing only to a client-created executor (§10.1.1).
-        match crate::observability::tracing_config::build_tracing_middleware(config) {
-            Ok(Some(mw)) => {
-                if let Err(e) = executor.use_middleware(Box::new(mw)) {
-                    tracing::error!(error = %e, "Failed to install the configured tracing middleware");
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                tracing::error!(error = %e, "observability.tracing.* is invalid; no tracing middleware was installed");
-            }
-        }
-    }
-
-    /// System-module registration failures recovered during startup.
-    #[must_use]
-    pub fn sys_modules_errors(&self) -> &[SysModuleError] {
-        &self.sys_modules_errors
-    }
-
-    /// Shared handle to this instance's per-instance toggle store (issue #71).
-    ///
-    /// The returned `Arc<ToggleState>` is the SAME store consulted by the
-    /// pipeline `module_lookup` read path and mutated by the
-    /// `ToggleFeatureModule` write path for this `APCore`. Reading
-    /// `toggle_state().is_disabled(id)` reflects this instance's view, isolated
-    /// from other `APCore` instances in the same process.
-    #[must_use]
-    pub fn toggle_state(&self) -> Arc<ToggleState> {
-        Arc::clone(&self.toggle_state)
-    }
-
-    /// Return whether the `sys_modules` auto-registration is enabled
-    /// according to the given config. Defaults to `false` (opt-in) when the
-    /// key is absent, matching the spec and the Python/TS peers
-    /// (registration.py:335 / registration.ts:250). Kept consistent with
-    /// `register_sys_modules` (sync finding A-D-11).
-    fn sys_modules_enabled(config: &Config) -> bool {
-        config
-            .get("sys_modules.enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-    }
-
-    /// Create a new `APCore` client with the given configuration.
-    pub fn with_config(config: Config) -> Self {
-        Self::with_options(None, None, Some(config), None)
-    }
-
-    /// Create a new `APCore` client from a pre-built Registry and Executor.
-    ///
-    /// Builds an `Executor` from the given `registry` and a default `Config`.
-    /// To supply a custom config, use [`Self::with_options`] instead.
-    pub fn with_components(registry: Registry, config: Config) -> Self {
-        Self::with_options(Some(registry), None, Some(config), None)
-    }
-
-    /// Create a new `APCore` client from a configuration file path.
-    #[cfg(feature = "config")]
-    pub fn from_path(path: impl AsRef<std::path::Path>) -> Result<Self, ModuleError> {
-        let config = Config::load(path.as_ref())?;
-        let client = Self::with_config(config);
-        if let Some(error) = client
-            .executor
-            .pipeline_load_error
-            .as_ref()
-            .or(client.executor.acl_load_error.as_ref())
-        {
-            return Err(error.clone());
-        }
-        Ok(client)
+            governed_config,
+            ..GovernedClientOptions::default()
+        })
     }
 
     /// Register a function as a module — convenience wrapper that creates a
@@ -794,81 +414,23 @@ impl APCore {
         self.registry.register_many_async(modules).await
     }
 
-    /// Close admission and start or join Registry shutdown with this client's event flush.
+    /// Close admission and start or join Registry shutdown.
     pub fn start_shutdown(
         &self,
         options: Option<ShutdownOptions>,
     ) -> Result<LifecycleOperation, ModuleError> {
-        self.start_shutdown_with_policy(options.unwrap_or_default(), false)
-    }
-
-    fn start_shutdown_with_policy(
-        &self,
-        options: ShutdownOptions,
-        legacy_force: bool,
-    ) -> Result<LifecycleOperation, ModuleError> {
-        const DEFAULT_EVENT_FLUSH_TIMEOUT_MS: u32 = 5_000;
+        let options = options.unwrap_or_default();
         options.validate()?;
-        let mut attached = self.shutdown_operation.lock();
-        if let Some(owner) = attached.as_ref() {
-            if options
-                .event_flush_timeout_ms
-                .is_some_and(|ms| ms != owner.event_flush_timeout_ms)
-            {
-                return Err(invalid_lifecycle_input(
-                    "Conflicting client shutdown event flush policy",
-                ));
-            }
-            self.registry.start_owned_shutdown(options, legacy_force)?;
-            return Ok(owner.operation.clone());
-        }
-
-        let emitter = self
-            .event_emitter
-            .as_ref()
-            .map(|emitter| lifecycle_runtime().map(|runtime| (Arc::clone(emitter), runtime)))
-            .transpose()?;
-        let mut operation = self.registry.start_owned_shutdown(options, legacy_force)?;
-        let event_flush_timeout_ms = options
-            .event_flush_timeout_ms
-            .unwrap_or(DEFAULT_EVENT_FLUSH_TIMEOUT_MS);
-        if let Some((emitter, runtime)) = emitter {
-            operation = operation.with_event_delivery(emitter, event_flush_timeout_ms, &runtime);
-        }
-        *attached = Some(ClientShutdown {
-            operation: operation.clone(),
-            event_flush_timeout_ms,
-        });
-        Ok(operation)
+        self.registry.start_owned_shutdown(options, false)
     }
 
-    /// Permanently close the registry, drain current executions, unload modules, and stop client
-    /// event delivery. Call after the host stops admitting work and shuts down its task managers.
+    /// Permanently close the registry, drain current executions, and unload modules.
     pub async fn shutdown(&self) -> Result<(), ModuleError> {
-        self.start_shutdown_with_policy(ShutdownOptions::default(), true)?
+        self.registry
+            .start_owned_shutdown(ShutdownOptions::default(), true)?
             .wait(None)
             .await?;
         Ok(())
-    }
-
-    /// Trigger module discovery from configured extension directories.
-    ///
-    /// Returns the number of newly discovered modules, or 0 if no discoverer
-    /// is configured on the registry.
-    pub async fn discover(&self) -> Result<usize, ModuleError> {
-        Self::discovery_result(self.registry.discover_internal().await)
-    }
-
-    /// Discover from configured roots and select typed async hooks.
-    pub async fn discover_async(&self) -> Result<usize, ModuleError> {
-        Self::discovery_result(self.registry.discover_internal_async().await)
-    }
-
-    fn discovery_result(result: Result<usize, ModuleError>) -> Result<usize, ModuleError> {
-        match result {
-            Err(error) if error.code == crate::errors::ErrorCode::NoDiscovererConfigured => Ok(0),
-            result => result,
-        }
     }
 
     /// List all registered modules, optionally filtered by tags and/or prefix.
@@ -978,234 +540,10 @@ impl APCore {
         &self.executor
     }
 
-    /// Get a shared handle to the executor, e.g. for an
-    /// [`AsyncTaskManager`](crate::AsyncTaskManager).
+    /// Get a shared handle to the executor for host-managed invocations.
     #[must_use]
     pub fn executor_arc(&self) -> Arc<Executor> {
         Arc::clone(&self.executor)
-    }
-
-    /// Disable a module by routing through the executor pipeline.
-    ///
-    /// This calls `system.control.toggle_feature` through the executor,
-    /// matching the Python and TypeScript SDK behavior (events, ACL, and
-    /// middleware are applied).
-    ///
-    /// **Cross-language note:** Python and TypeScript SDKs accept a `reason`
-    /// string with a default value (e.g. `reason=""` or `reason=None`). In Rust,
-    /// `reason` is `Option<&str>` — pass `None` to use the default message, or
-    /// `Some("my reason")` to provide a custom one.
-    pub async fn disable(
-        &self,
-        module_id: &str,
-        reason: Option<&str>,
-    ) -> Result<Value, ModuleError> {
-        if self.sys_modules_context.is_none() {
-            return Err(ModuleError::new(
-                crate::errors::ErrorCode::SysModulesDisabled,
-                "disable() requires sys_modules to be enabled. \
-                 Pass a Config with sys_modules.enabled=true to APCore::new().",
-            ));
-        }
-        self.executor
-            .call(
-                "system.control.toggle_feature",
-                serde_json::json!({
-                    "module_id": module_id,
-                    "enabled": false,
-                    "reason": reason.unwrap_or("Disabled via APCore client")
-                }),
-                None,
-                None,
-            )
-            .await
-    }
-
-    /// Re-enable a previously disabled module by routing through the executor pipeline.
-    ///
-    /// This calls `system.control.toggle_feature` through the executor,
-    /// matching the Python and TypeScript SDK behavior (events, ACL, and
-    /// middleware are applied).
-    ///
-    /// **Cross-language note:** Python and TypeScript SDKs accept a `reason`
-    /// string with a default value (e.g. `reason=""` or `reason=None`). In Rust,
-    /// `reason` is `Option<&str>` — pass `None` to use the default message, or
-    /// `Some("my reason")` to provide a custom one.
-    pub async fn enable(
-        &self,
-        module_id: &str,
-        reason: Option<&str>,
-    ) -> Result<Value, ModuleError> {
-        if self.sys_modules_context.is_none() {
-            return Err(ModuleError::new(
-                crate::errors::ErrorCode::SysModulesDisabled,
-                "enable() requires sys_modules to be enabled. \
-                 Pass a Config with sys_modules.enabled=true to APCore::new().",
-            ));
-        }
-        self.executor
-            .call(
-                "system.control.toggle_feature",
-                serde_json::json!({
-                    "module_id": module_id,
-                    "enabled": true,
-                    "reason": reason.unwrap_or("Enabled via APCore client")
-                }),
-                None,
-                None,
-            )
-            .await
-    }
-
-    /// Subscribe to an event type using a closure. Returns the subscriber ID string.
-    ///
-    /// Matches the Python and TypeScript `on(event_type, callback)` API. The
-    /// closure receives each matching [`ApCoreEvent`](crate::events::emitter::ApCoreEvent)
-    /// by reference. The returned ID can be passed to [`off()`](Self::off) to
-    /// unsubscribe the specific handler, or use [`off_by_type()`](Self::off_by_type)
-    /// to remove all handlers for an event type at once.
-    ///
-    /// # Errors
-    ///
-    /// [`ErrorCode::SysModulesDisabled`](crate::errors::ErrorCode::SysModulesDisabled)
-    /// when no event bus is configured. This mirrors apcore-python and
-    /// apcore-typescript, both of which raise `SysModulesDisabledError` from
-    /// `on()` when events are not enabled, and the `APCore.on` contract in
-    /// `docs/features/apcore-client.md`. Earlier versions lazily created a
-    /// standalone local bus here instead, which made a subscription against a
-    /// misconfigured client look like it had succeeded while no framework event
-    /// would ever reach it.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// let id = client.on("apcore.*", |event| {
-    ///     println!("Got event: {}", event.event_type);
-    /// });
-    /// client.off(&id); // unsubscribe by ID
-    /// client.off_by_type("apcore.*"); // or unsubscribe all for this type
-    /// ```
-    pub fn on(
-        &mut self,
-        event_type: &str,
-        callback: impl Fn(&crate::events::emitter::ApCoreEvent) + Send + Sync + 'static,
-    ) -> Result<String, ModuleError> {
-        let subscriber = Box::new(ClosureSubscriber {
-            id: uuid::Uuid::new_v4().to_string(),
-            callback: Box::new(callback),
-        });
-        self.on_subscriber(event_type, subscriber)
-    }
-
-    /// Subscribe to an event type using a boxed [`EventSubscriber`]. Returns the subscriber ID.
-    ///
-    /// Use this when you need a custom [`EventSubscriber`] implementation. For
-    /// closure-based subscriptions (the common case), prefer [`on()`](Self::on)
-    /// which matches the Python/TypeScript API shape.
-    ///
-    /// # Errors
-    ///
-    /// [`ErrorCode::SysModulesDisabled`](crate::errors::ErrorCode::SysModulesDisabled)
-    /// when no event bus is configured — same condition as [`on()`](Self::on).
-    pub fn on_subscriber(
-        &mut self,
-        event_type: &str,
-        subscriber: Box<dyn EventSubscriber>,
-    ) -> Result<String, ModuleError> {
-        let emitter = Self::require_event_emitter(self.event_emitter.as_ref(), "on()")?;
-        let wrapped = Box::new(EventTypeSubscriber {
-            event_type: event_type.to_string(),
-            inner: subscriber,
-        });
-        let id = wrapped.subscriber_id().to_string();
-        emitter.subscribe(wrapped);
-        Ok(id)
-    }
-
-    /// Shared guard for the event-subscription surface.
-    ///
-    /// Returns the configured emitter, or `SysModulesDisabled` when there is
-    /// none. Mirrors the `sys_modules_context.is_none()` guard that
-    /// [`disable()`](Self::disable) / [`enable()`](Self::enable) already apply,
-    /// and the `self.events is None` guard in apcore-python's `on`/`off`.
-    fn require_event_emitter<'a>(
-        emitter: Option<&'a Arc<EventEmitter>>,
-        method: &str,
-    ) -> Result<&'a Arc<EventEmitter>, ModuleError> {
-        emitter.ok_or_else(|| {
-            ModuleError::new(
-                crate::errors::ErrorCode::SysModulesDisabled,
-                format!(
-                    "{method} requires events to be enabled. Pass a Config with \
-                     sys_modules.enabled=true and sys_modules.events.enabled=true to APCore."
-                ),
-            )
-        })
-    }
-
-    /// Unsubscribe a single handler by its subscriber ID.
-    ///
-    /// The ID is the string returned by [`on()`](Self::on). Returns `true` if
-    /// a matching subscriber was found and removed.
-    ///
-    /// To remove all handlers bound to a given event type, use
-    /// [`off_by_type()`](Self::off_by_type).
-    ///
-    /// # Errors
-    ///
-    /// [`ErrorCode::SysModulesDisabled`](crate::errors::ErrorCode::SysModulesDisabled)
-    /// when no event bus is configured, matching apcore-python and
-    /// apcore-typescript, which raise `SysModulesDisabledError` from `off()`.
-    /// The `bool` payload is retained (Python/TypeScript return void): "no such
-    /// subscriber" and "events are off" are different answers, and collapsing
-    /// the first into the second is what let a misconfigured client look
-    /// merely empty.
-    pub fn off(&mut self, subscriber_id: &str) -> Result<bool, ModuleError> {
-        let emitter = Self::require_event_emitter(self.event_emitter.as_ref(), "off()")?;
-        Ok(emitter.unsubscribe_by_id(subscriber_id))
-    }
-
-    /// Unsubscribe all handlers registered for `event_type`.
-    ///
-    /// Matches Python/TypeScript `off(event_type)` semantics — passing an event
-    /// type string removes every handler bound to that type in a single call.
-    /// Returns the number of handlers removed.
-    ///
-    /// # Errors
-    ///
-    /// [`ErrorCode::SysModulesDisabled`](crate::errors::ErrorCode::SysModulesDisabled)
-    /// when no event bus is configured — same guard as [`off()`](Self::off),
-    /// applied here so the whole subscription surface answers consistently
-    /// rather than leaving one entry point silently returning `0`.
-    pub fn off_by_type(&mut self, event_type: &str) -> Result<usize, ModuleError> {
-        let emitter = Self::require_event_emitter(self.event_emitter.as_ref(), "off_by_type()")?;
-        Ok(emitter.unsubscribe_by_event_type(event_type))
-    }
-
-    /// Get this client's event bus, if one exists.
-    ///
-    /// D1-011 resolved: when system modules are enabled, this returns the SAME
-    /// bus that emits `apcore.module.toggled`, `apcore.registry.module_registered`,
-    /// and the other system events — so a subscriber added via [`on()`](Self::on)
-    /// receives them, matching the Python and TypeScript SDKs which surface the
-    /// sys-modules emitter here. With sys_modules disabled it is `None` until the
-    /// first [`on()`](Self::on) call creates a standalone local bus.
-    pub fn events(&self) -> Option<&EventEmitter> {
-        self.event_emitter.as_deref()
-    }
-
-    /// Reload configuration from disk.
-    ///
-    /// Reloads the `Config` object from its source path. Module re-discovery
-    /// is not triggered; call [`APCore::discover`] explicitly after `reload`
-    /// if you need fresh module discovery.
-    ///
-    /// **Rust-only convenience** — Python and TypeScript expose config reload
-    /// only on the Config object itself, not on the client facade.
-    #[cfg(feature = "config")]
-    pub fn reload(&mut self) -> Result<(), ModuleError> {
-        self.config.reload()?;
-        Ok(())
     }
 
     /// Stream execution of a module.
@@ -1283,69 +621,5 @@ impl APCore {
     ) -> Result<&Self, crate::errors::ModuleError> {
         self.executor.use_after(middleware)?;
         Ok(self)
-    }
-}
-
-/// Internal subscriber that wraps a plain closure for [`APCore::on()`].
-struct ClosureSubscriber {
-    id: String,
-    callback: Box<dyn Fn(&crate::events::emitter::ApCoreEvent) + Send + Sync>,
-}
-
-impl std::fmt::Debug for ClosureSubscriber {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ClosureSubscriber")
-            .field("id", &self.id)
-            .field("callback", &"<closure>")
-            .finish()
-    }
-}
-
-#[async_trait::async_trait]
-impl EventSubscriber for ClosureSubscriber {
-    fn subscriber_id(&self) -> &str {
-        &self.id
-    }
-
-    fn event_pattern(&self) -> &'static str {
-        "*"
-    }
-
-    async fn on_event(
-        &self,
-        event: &crate::events::emitter::ApCoreEvent,
-    ) -> Result<(), ModuleError> {
-        (self.callback)(event);
-        Ok(())
-    }
-}
-
-/// Wrapper that binds an `event_type` pattern to an inner subscriber,
-/// overriding its `event_pattern()` so the emitter only delivers matching events.
-#[derive(Debug)]
-struct EventTypeSubscriber {
-    event_type: String,
-    inner: Box<dyn EventSubscriber>,
-}
-
-#[async_trait::async_trait]
-impl EventSubscriber for EventTypeSubscriber {
-    fn subscriber_id(&self) -> &str {
-        self.inner.subscriber_id()
-    }
-
-    fn event_pattern(&self) -> &str {
-        &self.event_type
-    }
-
-    fn event_type_filter(&self) -> Option<&str> {
-        Some(&self.event_type)
-    }
-
-    async fn on_event(
-        &self,
-        event: &crate::events::emitter::ApCoreEvent,
-    ) -> Result<(), ModuleError> {
-        self.inner.on_event(event).await
     }
 }

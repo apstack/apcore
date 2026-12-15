@@ -84,57 +84,6 @@ async fn scoped_delegation_conformance() {
             expected["subject_id"],
             "{id}"
         );
-        if let Some(effect) = expected["effect"].as_str() {
-            let audit = Arc::new(std::sync::Mutex::new(vec![]));
-            let captured = Arc::clone(&audit);
-            let acl = apcore::ACL::new(
-                serde_json::from_value(input["rules"].clone()).unwrap(),
-                input["default_effect"].as_str().unwrap_or("deny"),
-                Some(Arc::new(move |entry| {
-                    captured.lock().unwrap().push(entry.clone())
-                })),
-            );
-            let target_id = "delegation.target";
-            assert_eq!(
-                acl.check_access(None, target_id, Some(&context), None)
-                    .access,
-                effect,
-                "{id}"
-            );
-            assert_eq!(
-                acl.async_check_access(None, target_id, Some(&context), None)
-                    .await
-                    .access,
-                effect,
-                "{id}"
-            );
-            assert_eq!(
-                acl.evaluate_visibility(None, target_id, Some(&context))
-                    .is_some(),
-                effect == "allow",
-                "{id}"
-            );
-            let entries = audit.lock().unwrap();
-            assert_eq!(entries.len(), 2, "discovery must remain silent: {id}");
-            for entry in entries.iter() {
-                assert_eq!(entry.decision, effect, "{id}");
-                if identity.scopes().is_some() {
-                    assert_eq!(entry.actor_id.as_deref(), Some(identity.id()), "{id}");
-                    assert_eq!(
-                        entry.subject_id.as_deref(),
-                        Some(identity.root_subject().id()),
-                        "{id}"
-                    );
-                    assert_eq!(
-                        entry.delegation_depth,
-                        Some(identity.delegation_depth()),
-                        "{id}"
-                    );
-                } else {
-                    assert!(entry.delegation_depth.is_none(), "{id}");
-                }
-            }
-        }
     }
 }
 
@@ -157,41 +106,6 @@ fn scoped_owner_is_stable_across_scope_refresh_but_authority_changes() {
     assert_ne!(older.authority_key(), refreshed.authority_key());
     assert_eq!(None, actor.authority_key());
     assert!(subject.delegate(actor, vec![" read".into()]).is_err());
-}
-
-#[tokio::test]
-async fn scoped_identity_conditions_validate_operands_before_matching() {
-    let target = "delegation.target";
-    let identity = Identity::new("user".into(), "user".into(), vec![], HashMap::new())
-        .with_authority(Some(vec!["read".into()]), None)
-        .unwrap();
-    let context = Context::<Value>::new(identity);
-    for malformed in [
-        json!({"scopes": []}),
-        json!({"subject_types": ["user", 0]}),
-        json!({"max_delegation_depth": {"lte": 0}}),
-        json!({"max_delegation_depth": 9}),
-    ] {
-        let acl = apcore::ACL::new(
-            serde_json::from_value(json!([
-                {"callers": ["@external"], "targets": [target], "effect": "deny", "conditions": malformed},
-                {"callers": ["@external"], "targets": [target], "effect": "allow", "conditions": {"scopes": ["read"]}},
-            ]))
-            .unwrap(),
-            "deny",
-            None,
-        );
-        assert!(!acl
-            .check_access(None, target, Some(&context), None)
-            .is_allowed());
-        assert!(!acl
-            .async_check_access(None, target, Some(&context), None)
-            .await
-            .is_allowed());
-        assert!(acl
-            .evaluate_visibility(None, target, Some(&context))
-            .is_none());
-    }
 }
 
 // ---------------------------------------------------------------------------

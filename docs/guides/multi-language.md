@@ -183,7 +183,9 @@ All three SDKs read schema files at runtime with `SchemaLoader` — there is no 
 === "Python"
 
     ```python
-    from apcore import APCore, Config, Context, SchemaLoader
+    from apcore import APCore, Context
+    from apcore_kit.config import Config
+    from apcore_kit.toolkit import SchemaLoader
 
     loader = SchemaLoader(Config.from_defaults())
     schema_def = loader.load("executor.email.send_email")
@@ -206,7 +208,9 @@ All three SDKs read schema files at runtime with `SchemaLoader` — there is no 
 === "TypeScript"
 
     ```typescript
-    import { APCore, Config, FunctionModule, SchemaLoader } from 'apcore-js/full';
+    import { APCore, FunctionModule } from 'apcore-js';
+    import { Config } from 'apcore-kit/config';
+    import { SchemaLoader } from 'apcore-kit/toolkit';
 
     const loader = new SchemaLoader(Config.fromDefaults());
     const schemaDef = loader.load('executor.email.send_email');
@@ -229,7 +233,8 @@ All three SDKs read schema files at runtime with `SchemaLoader` — there is no 
 
     ```rust
     use apcore::errors::ModuleError;
-    use apcore::{APCore, Config, Context, Module, SchemaDefinition, SchemaLoader};
+    use apcore::{APCore, Context, Module, SchemaDefinition};
+    use apcore_kit::{config::Config, toolkit::SchemaLoader};
     use async_trait::async_trait;
     use serde_json::{json, Value};
 
@@ -262,7 +267,7 @@ All three SDKs read schema files at runtime with `SchemaLoader` — there is no 
         // Reads <schema.root>/executor/email/send_email.schema.yaml at startup.
         let schema = SchemaLoader::with_config(&config, None).load("executor.email.send_email")?;
 
-        let client = APCore::with_config(config);
+        let client = APCore::new();
         client.register("executor.email.send_email", Box::new(SendEmailModule { schema }))?;
         Ok(())
     }

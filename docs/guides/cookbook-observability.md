@@ -84,7 +84,7 @@ Full key reference: [PROTOCOL_SPEC §10.1.1](../spec/protocol-spec.md#1011-traci
 
 ## 2. Mark sensitive fields and wire the logger
 
-`x-sensitive: true` on a schema property redacts that field whatever its name. Tracing is installed from the config; the structured call log is `ObsLoggingMiddleware`, which you add yourself. Give it a `RedactionConfig` built from the same config so the log record follows your `obs.redaction.*` rules.
+`x-sensitive: true` on a schema property redacts that field whatever its name. The Python Kit example attaches `ObsLoggingMiddleware` to the governed App. It reads the redacted execution snapshot. Applications can attach their own tracing provider to the host.
 
 === "Python"
     ```python
@@ -92,23 +92,25 @@ Full key reference: [PROTOCOL_SPEC §10.1.1](../spec/protocol-spec.md#1011-traci
 
     from pydantic import Field
 
-    from apcore import APCore, Config
-    from apcore.observability import ContextLogger, ObsLoggingMiddleware, RedactionConfig
+    from apcore import AllowAllAuthorizer, InMemoryAuditSink
+    from apcore.decorator import module
+    from apcore_kit.app import create_app
+    from apcore_kit.config import Config
+    from apcore_kit.ops import ContextLogger, ObsLoggingMiddleware
 
     config = Config.load("apcore.yaml")
-    client = APCore(config=config)  # installs TracingMiddleware from observability.tracing.*
-    client.use(
-        ObsLoggingMiddleware(
-            logger=ContextLogger(name="user-service"),
-            redaction_config=RedactionConfig.from_config(config),
-        )
+    client = create_app(
+        config=config,
+        authorizer=AllowAllAuthorizer(),
+        audit_sink=InMemoryAuditSink(),
+        middlewares=[ObsLoggingMiddleware(ContextLogger(name="user-service"))],
     )
 
     # x-sensitive travels in the inferred schema via Field(json_schema_extra=...).
     Secret = Annotated[str, Field(json_schema_extra={"x-sensitive": True})]
 
 
-    @client.module(id="user.create", description="Create a user account")
+    @module(id="user.create", description="Create a user account", registry=client.registry)
     def create_user(email: str, password: Secret, pin: Secret, note: str = "") -> dict:
         return {"user_id": "u_42"}
 
@@ -122,10 +124,12 @@ Full key reference: [PROTOCOL_SPEC §10.1.1](../spec/protocol-spec.md#1011-traci
 === "TypeScript"
     ```typescript
     import { Type } from '@sinclair/typebox';
-    import { APCore, Config, ContextLogger, ObsLoggingMiddleware, RedactionConfig } from 'apcore-js/full';
+    import { APCore } from 'apcore-js';
+    import { Config } from 'apcore-kit/config';
+    import { ContextLogger, ObsLoggingMiddleware, RedactionConfig } from 'apcore-kit/ops';
 
     const config = Config.load('apcore.yaml');
-    const client = new APCore({ config }); // installs TracingMiddleware from observability.tracing.*
+    const client = new APCore();
     client.use(
       new ObsLoggingMiddleware({
         logger: new ContextLogger({ name: 'user-service' }),
@@ -156,20 +160,29 @@ Full key reference: [PROTOCOL_SPEC §10.1.1](../spec/protocol-spec.md#1011-traci
 
 === "Rust"
     ```rust
-    use apcore::{
-        APCore, Config, Context, ContextLogger, ModuleError, ObsLoggingMiddleware, RedactionConfig,
-    };
+    use apcore::{APCore, Context, ModuleError};
+    use apcore_kit::config::{compile_redaction_config, Config};
+    use apcore_kit::ops::{ContextLogger, ObsLoggingMiddleware};
     use serde_json::{json, Value};
-    use std::path::Path;
+    use std::{path::Path, sync::Arc};
 
     #[tokio::main]
     async fn main() -> Result<(), ModuleError> {
-        let config = Config::load(Path::new("apcore.yaml"))?;
-        // Installs TracingMiddleware from observability.tracing.*
-        let mut client = APCore::with_config(config.clone());
+        let config = Config::load_from_path(Some(Path::new("apcore.yaml")), None)?;
+        let rules = compile_redaction_config(&config)?;
+        let settings = apcore_kit::config::compile_executor_settings(&config)?;
+        let mut governed = apcore::GovernedConfig::default();
+        governed.authorizer = Some(Arc::new(apcore::StaticAllowlistAuthorizer::new([
+            (None, "user.create".to_string()),
+        ])));
+        governed.audit_sink = Some(Arc::new(apcore::NoopAuditSink));
+        let executor = apcore::Executor::in_memory_governed_with_settings(
+            apcore::Registry::new(), governed, settings,
+        );
+        let mut client = APCore::with_executor(executor);
         client.use_middleware(Box::new(
-            ObsLoggingMiddleware::new(ContextLogger::new("user-service"))
-                .with_redaction_config(RedactionConfig::from_config(&config)),
+            ObsLoggingMiddleware::new(ContextLogger::named("user-service"))
+                .with_redaction_config(rules),
         ))?;
 
         client.module(
@@ -251,7 +264,7 @@ from typing import Annotated
 from pydantic import Field
 
 from apcore import APCore
-from apcore.observability import ContextLogger, ObsLoggingMiddleware
+from apcore_kit.ops import ContextLogger, ObsLoggingMiddleware
 
 Secret = Annotated[str, Field(json_schema_extra={"x-sensitive": True})]
 

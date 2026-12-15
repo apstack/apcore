@@ -4,6 +4,9 @@ description: "Two ways to turn existing code into modules: function wrapping (Py
 
 # Decorator and YAML Bindings
 
+!!! info "0.35 Architecture Transition"
+    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, `@module` / `module()` / `FunctionModule` callable wrapping and type-inference schema generation remain in **Core**, while file-based YAML `BindingLoader` migrates to **`apcore-kit/toolkit`** (deduplicated with both scan and register entry points). See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §5.11 Function-based Module Definition / §5.12 External Schema Binding.
 
@@ -13,7 +16,7 @@ description: "Two ways to turn existing code into modules: function wrapping (Py
 Besides implementing the Module interface directly, apcore offers two ways to turn existing code into modules:
 
 - **Function wrapping** (§5.11) uses a callable as a module. Python infers schemas from type hints, TypeScript can infer schemas at build time, and Rust derives schemas from the input and output types.
-- **Binding files** (§5.12) — declare modules in a YAML file that maps a `module_id` to a `target` callable, with no change to the target's code. Every SDK ships a `BindingLoader`.
+- **Binding files** (§5.12) — declare modules in a YAML file that maps a `module_id` to a `target` callable, with no change to the target's code. The host binding loader turns these declarations into callable modules.
 
 Both paths produce `FunctionModule` instances that run through the full execution pipeline (ACL, approval, middleware, validation).
 
@@ -130,16 +133,19 @@ Two registering shortcuts take arguments only (always call them, even with no ar
 
 Both `client.module(options)` and the package-level `module(options)` return a `FunctionModule` synchronously. When the factory registers the module, await its `registration` promise to observe completion and asynchronous registration errors. A standalone module's `registration` promise is already resolved.
 
-Use the `apcore-js/compiler` transformer with a TypeScript `Program` to infer schemas before the compiler erases types. Put the callable in the `execute` property of an inline options object passed to the named `module` export. The compiler takes the input schema from the callable's first parameter and the output schema from its awaited return type. An explicit schema in the options takes precedence.
+Use `inferModuleSchemas` from `apcore-kit/toolkit` with a TypeScript `Program` to infer schemas before the compiler erases types. Put the callable in the `execute` property of an inline options object passed to the named `module` export. The compiler takes the input schema from the callable's first parameter and the output schema from its awaited return type. An explicit schema in the options takes precedence.
 
 ```typescript
-import { APCore, module } from "apcore-js";
+import { AllowAllAuthorizer, APCore, NoopAuditSink, module } from "apcore-js";
 
 function toUpper(input: { text: string }): { result: string } {
   return { result: input.text.toUpperCase() };
 }
 
-const client = new APCore();
+const client = new APCore({
+  authorizer: new AllowAllAuthorizer(),
+  auditSink: new NoopAuditSink(),
+});
 await client.register("text.upper", module({ id: "text.upper", execute: toUpper }));
 console.log(await client.call("text.upper", { text: "hi" }));
 ```
@@ -148,7 +154,7 @@ Add the transformer where your build emits the TypeScript program.
 
 ```typescript
 import ts from "typescript";
-import { inferModuleSchemas } from "apcore-js/compiler";
+import { inferModuleSchemas } from "apcore-kit/toolkit";
 
 const program = ts.createProgram(["app.mts"], {
   target: ts.ScriptTarget.ES2022,
@@ -204,7 +210,7 @@ async fn main() -> Result<(), ModuleError> {
 
 ## Binding files
 
-A binding file is YAML with a `bindings` list (schema: `schemas/binding.schema.json`):
+A binding file is YAML with a `bindings` list (schema: `https://github.com/apstack/apcore-kit/blob/main/schemas/binding.schema.json`):
 
 ```yaml
 # bindings/email.binding.yaml
@@ -267,7 +273,7 @@ Exactly one mode applies per entry; combining them raises `BINDING_SCHEMA_MODE_C
 |---|---|
 | Python | `importlib` import of the module path, then attribute lookup. `BindingLoader(trusted_package_prefixes={...})` restricts which module paths may be imported. |
 | TypeScript | Dynamic `import()` of the module specifier (a package name or path; `..` segments and `file:` URLs are rejected), then export lookup. `new BindingLoader({ trustedPackagePrefixes: [...] })` restricts specifiers. |
-| Rust | No dynamic loading: `target` is a key into a handler map you pass to `register_into_with_handlers` / `register_into_with_typed_handlers`. |
+| Rust | `target` is a key into the trusted handler map passed to `apcore_kit::toolkit::BindingLoader::register_into`. |
 
 ### Loading binding files
 
@@ -277,7 +283,7 @@ Loading is always an explicit call; no SDK scans a bindings directory at start-u
 |---|---|---|
 | Python | `BindingLoader().load_bindings(file_path, registry, config=None)` | `load_binding_dir(dir_path=None, registry=None, pattern=None, *, config=None)` |
 | TypeScript | `await loader.loadBindings(filePath, registry, config?)` | `await loader.loadBindingDir(dirPath, registry, pattern?, config?)` |
-| Rust | `loader.load_from_yaml(path)` (or `load_from_file` for JSON), then `register_into_with_handlers` / `register_into_with_typed_handlers` | `loader.load_binding_dir(dir, pattern)` / `load_binding_dir_with_config(dir, pattern, config)` |
+| Rust | `loader.register_into(path, registry, handlers, recursive, pattern)` | `BindingLoader::with_config(&config)?.register_directory(dir, registry, handlers, recursive, pattern)` |
 
 The directory and pattern resolve as **explicit argument > config > default**:
 
@@ -290,7 +296,9 @@ The pattern is matched against each file name (not recursively) with Algorithm A
 
 === "Python"
     ```python
-    from apcore import BindingLoader, Config, Registry
+    from apcore import Registry
+    from apcore_kit.config import Config
+    from apcore_kit.toolkit import BindingLoader
 
     config = Config.load("apcore.yaml")  # may set bindings.dir / bindings.pattern
     registry = Registry()
@@ -300,7 +308,9 @@ The pattern is matched against each file name (not recursively) with Algorithm A
     ```
 === "TypeScript"
     ```typescript
-    import { BindingLoader, Config, Registry } from "apcore-js/full";
+    import { Registry } from "apcore-js";
+    import { Config } from "apcore-kit/config";
+    import { BindingLoader } from "apcore-kit/toolkit";
 
     const config = Config.load("apcore.yaml"); // may set bindings.dir / bindings.pattern
     const registry = new Registry();
@@ -313,7 +323,8 @@ The pattern is matched against each file name (not recursively) with Algorithm A
     use std::collections::HashMap;
     use std::path::Path;
 
-    use apcore::{typed_handler, BindingLoader, ModuleError, Registry};
+    use apcore::{ModuleError, Registry};
+    use apcore_kit::toolkit::{typed_handler, BindingLoader};
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
 
@@ -333,8 +344,7 @@ The pattern is matched against each file name (not recursively) with Algorithm A
         //     - module_id: "text.upper"
         //       target: "text:to_upper"
         //       auto_schema: true
-        let mut loader = BindingLoader::new();
-        loader.load_from_yaml(Path::new("bindings/text.binding.yaml"))?;
+        let loader = BindingLoader::new();
 
         // `target` strings are keys into this map; typed_handler derives the
         // input/output schemas that auto_schema uses.
@@ -345,8 +355,10 @@ The pattern is matched against each file name (not recursively) with Algorithm A
         );
 
         let registry = Registry::new();
-        let count = loader.register_into_with_typed_handlers(&registry, handlers)?;
-        println!("registered {count} module(s)");
+        let modules = loader.register_into(
+            Path::new("bindings/text.binding.yaml"), &registry, &handlers, false, None,
+        )?;
+        println!("registered {} module(s)", modules.len());
         Ok(())
     }
     ```
@@ -411,7 +423,7 @@ Rust returns these as `ModuleError` with the corresponding `ErrorCode`. A `modul
 - Registry errors such as `DUPLICATE_MODULE_ID`
 
 ### Returns
-- The list of `FunctionModule`s registered (Python, TypeScript). Rust splits loading (`load_from_yaml`) from registration (`register_into_with_*`, which returns the count).
+- The list of `FunctionModule`s registered (Python, TypeScript). Rust Kit returns the registered module IDs from `register_into`.
 - A binding's `display` overlay is available under `metadata["display"]` on the registered descriptor.
 
 ### Properties

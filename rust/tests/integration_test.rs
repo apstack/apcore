@@ -9,9 +9,8 @@ use apcore::errors::ErrorCode;
 fn test_error_code_variants_exist() {
     // Verify all critical ErrorCode variants are defined.
     let codes = [
-        ErrorCode::ConfigNotFound,
-        ErrorCode::ConfigInvalid,
-        ErrorCode::ACLRuleError,
+        ErrorCode::official("CONFIG_NOT_FOUND"),
+        ErrorCode::official("CONFIG_INVALID"),
         ErrorCode::ACLDenied,
         ErrorCode::ModuleNotFound,
         ErrorCode::ModuleDisabled,
@@ -32,12 +31,12 @@ fn test_error_code_variants_exist() {
         ErrorCode::GeneralNotImplemented,
         ErrorCode::FuncMissingTypeHint,
         ErrorCode::FuncMissingReturnType,
-        ErrorCode::BindingInvalidTarget,
-        ErrorCode::BindingModuleNotFound,
-        ErrorCode::BindingCallableNotFound,
-        ErrorCode::BindingNotCallable,
-        ErrorCode::BindingSchemaMissing,
-        ErrorCode::BindingFileInvalid,
+        ErrorCode::official("BINDING_INVALID_TARGET"),
+        ErrorCode::official("BINDING_MODULE_NOT_FOUND"),
+        ErrorCode::official("BINDING_CALLABLE_NOT_FOUND"),
+        ErrorCode::official("BINDING_NOT_CALLABLE"),
+        ErrorCode::official("BINDING_SCHEMA_MISSING"),
+        ErrorCode::official("BINDING_FILE_INVALID"),
         ErrorCode::CircularDependency,
         ErrorCode::MiddlewareChainError,
         ErrorCode::ApprovalDenied,
@@ -47,7 +46,7 @@ fn test_error_code_variants_exist() {
         ErrorCode::ErrorCodeCollision,
         ErrorCode::DependencyNotFound,
     ];
-    assert_eq!(codes.len(), 37);
+    assert_eq!(codes.len(), 36);
 }
 
 #[test]
@@ -56,20 +55,6 @@ fn test_cancel_token() {
     assert!(!token.is_cancelled());
     token.cancel();
     assert!(token.is_cancelled());
-}
-
-#[test]
-fn test_apcore_from_path() {
-    let temp_dir = tempfile::tempdir().unwrap();
-    let config_path = temp_dir.path().join("apcore.yaml");
-    std::fs::write(
-        &config_path,
-        "apcore:\n  executor:\n    max_call_depth: 42\n",
-    )
-    .unwrap();
-
-    let client = apcore::client::APCore::from_path(config_path).unwrap();
-    assert_eq!(client.config.executor.max_call_depth, 42);
 }
 
 #[test]

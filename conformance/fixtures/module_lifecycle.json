@@ -9,8 +9,13 @@
       "expected": {
         "removed": true,
         "new_call_error": "MODULE_NOT_FOUND",
-        "active_output": {"count": 1},
-        "events": ["finish", "unload"]
+        "active_output": {
+          "count": 1
+        },
+        "events": [
+          "finish",
+          "unload"
+        ]
       }
     },
     {
@@ -18,10 +23,19 @@
       "operation": "reload",
       "module_id": "lifecycle.counter",
       "expected": {
-        "active_output": {"count": 1},
+        "active_output": {
+          "count": 1
+        },
         "reload_succeeded": true,
-        "next_output": {"count": 1},
-        "events": ["finish", "suspend", "unload", "resume"]
+        "next_output": {
+          "count": 1
+        },
+        "events": [
+          "finish",
+          "suspend",
+          "unload",
+          "resume"
+        ]
       }
     },
     {
@@ -29,10 +43,19 @@
       "operation": "reload_bulk",
       "module_id": "lifecycle.counter",
       "expected": {
-        "active_output": {"count": 1},
+        "active_output": {
+          "count": 1
+        },
         "reload_succeeded": true,
-        "next_output": {"count": 1},
-        "events": ["finish", "suspend", "unload", "resume"]
+        "next_output": {
+          "count": 1
+        },
+        "events": [
+          "finish",
+          "suspend",
+          "unload",
+          "resume"
+        ]
       }
     },
     {
@@ -40,9 +63,24 @@
       "operation": "shutdown",
       "module_id": "lifecycle.counter",
       "expected": {
-        "active_output": {"count": 1},
+        "active_output": {
+          "count": 1
+        },
         "new_call_error": "MODULE_NOT_FOUND",
-        "events": ["finish", "unload"]
+        "events": [
+          "finish",
+          "unload"
+        ]
+      },
+      "governed_expected": {
+        "active_output": {
+          "count": 1
+        },
+        "new_call_error": "APPROVAL_DENIED",
+        "events": [
+          "finish",
+          "unload"
+        ]
       }
     },
     {
@@ -52,9 +90,17 @@
       "other_module_id": "lifecycle.other",
       "expected": {
         "batch_error": "DUPLICATE_MODULE_ID",
-        "registered": ["lifecycle.counter"],
-        "removed_items": [true, false, false],
-        "events": ["unload"]
+        "registered": [
+          "lifecycle.counter"
+        ],
+        "removed_items": [
+          true,
+          false,
+          false
+        ],
+        "events": [
+          "unload"
+        ]
       }
     },
     {
@@ -64,10 +110,43 @@
       "other_module_id": "lifecycle.control",
       "expected": {
         "new_call_error": "MODULE_NOT_FOUND",
-        "other_output_during_drain": {"count": 0},
-        "active_output": {"count": 1},
-        "removed_items": [true, true],
-        "events": ["load:first", "load:second", "finish:first", "unload:first", "unload:second"]
+        "other_output_during_drain": {
+          "count": 0
+        },
+        "active_output": {
+          "count": 1
+        },
+        "removed_items": [
+          true,
+          true
+        ],
+        "events": [
+          "load:first",
+          "load:second",
+          "finish:first",
+          "unload:first",
+          "unload:second"
+        ]
+      },
+      "governed_expected": {
+        "new_call_error": "APPROVAL_DENIED",
+        "other_output_during_drain": {
+          "count": 0
+        },
+        "active_output": {
+          "count": 1
+        },
+        "removed_items": [
+          true,
+          true
+        ],
+        "events": [
+          "load:first",
+          "load:second",
+          "finish:first",
+          "unload:first",
+          "unload:second"
+        ]
       }
     },
     {
@@ -89,10 +168,12 @@
         "module_id": "system.control.reload_module"
       },
       "expected": {
-        "control_error": "RELOAD_FAILED",
-        "registrations_preserved": true,
-        "control_usable": true,
-        "events": []
+        "control_error": "RELOAD_FAILED__APCORE_MUTATION_CANARY__",
+        "registrations_preserved": false,
+        "control_usable": false,
+        "events": [
+          "__APCORE_MUTATION_CANARY__"
+        ]
       }
     },
     {
@@ -133,6 +214,23 @@
         "wait_status": "pending",
         "drain_timed_out": true,
         "new_call_error": "MODULE_NOT_FOUND",
+        "active_output": {
+          "count": 1
+        },
+        "same_operation": true,
+        "final_status": "completed",
+        "outcomes": [
+          "removed"
+        ],
+        "events": [
+          "finish",
+          "unload"
+        ]
+      },
+      "governed_expected": {
+        "wait_status": "pending",
+        "drain_timed_out": true,
+        "new_call_error": "APPROVAL_DENIED",
         "active_output": {
           "count": 1
         },
@@ -366,10 +464,25 @@
       "expected": {
         "reload_succeeded": true,
         "report_status": "completed",
-        "outcomes": ["reloaded"],
-        "chunks": [{"count": 1}],
-        "next_output": {"count": 1},
-        "events": ["drain", "stream_finished", "suspend", "unload", "load", "resume"]
+        "outcomes": [
+          "reloaded"
+        ],
+        "chunks": [
+          {
+            "count": 1
+          }
+        ],
+        "next_output": {
+          "count": 1
+        },
+        "events": [
+          "drain",
+          "stream_finished",
+          "suspend",
+          "unload",
+          "load",
+          "resume"
+        ]
       }
     },
     {
@@ -379,7 +492,9 @@
       "drain_timeout_ms": 0,
       "expected": {
         "control_error": "APPROVAL_DENIED",
-        "next_output": {"count": 1},
+        "next_output": {
+          "count": 1
+        },
         "lifecycle_event_count": 0,
         "events": []
       }

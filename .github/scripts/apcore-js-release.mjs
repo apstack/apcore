@@ -5,21 +5,21 @@ import { setTimeout } from 'node:timers/promises';
 
 const packageName = 'apcore-js';
 const registry = `https://registry.npmjs.org/${packageName}`;
-const stableVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const releaseVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-rc\.(0|[1-9]\d*))?$/;
 const commitSha = /^[a-f0-9]{40}$/;
 
 export function resolveRelease({ commit, manifest, onMain }) {
   if (!commitSha.test(commit)) throw new Error('Expected a full Git commit SHA');
   if (!onMain) throw new Error('Release commit must be reachable from main');
   if (manifest.name !== packageName) throw new Error(`Expected package ${packageName}`);
-  if (typeof manifest.version !== 'string' || !stableVersion.test(manifest.version)) {
-    throw new Error('Expected a stable X.Y.Z release version');
+  if (typeof manifest.version !== 'string' || !releaseVersion.test(manifest.version)) {
+    throw new Error('Expected release version X.Y.Z or X.Y.Z-rc.N');
   }
   return { commit, version: manifest.version, tag: `core/typescript/v${manifest.version}` };
 }
 
 export function releaseOutputs({ commit, version, tag, tagged }) {
-  const outputs = { commit, version, tag, skip: 'false' };
+  const outputs = { commit, version, tag, dist_tag: version.includes('-rc.') ? 'next' : 'latest', skip: 'false' };
   if (tagged === undefined) return outputs;
   return { ...outputs, skip: 'true', reason: `${tag} is already released from ${tagged}; nothing to publish` };
 }

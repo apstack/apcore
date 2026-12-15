@@ -15,7 +15,7 @@ import { describe, it, expect } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { Value } from '@sinclair/typebox/value';
-import { jsonSchemaToTypeBox } from '../src/schema/loader.js';
+import { jsonSchemaToTypeBox } from '../src/schema/loader-pure.js';
 import { toStrictSchema } from '../src/schema/strict.js';
 import { findFixturesRoot } from './spec-repo.js';
 

@@ -7,7 +7,7 @@ import dataclasses
 import json
 from typing import TYPE_CHECKING, Any
 
-from apcore.errors import ModuleNotFoundError
+from apcore.errors import InvalidInputError, ModuleNotFoundError
 from apcore.module import ModuleAnnotations, ModuleExample
 from apcore.schema.strict import _strip_extensions, to_strict_schema
 
@@ -55,9 +55,11 @@ def export_schema(
     strict: bool = False,
     compact: bool = False,
 ) -> str:
-    """Export a single module's schema as a JSON or YAML string.
+    """Export a single module's schema as a JSON string.
 
-    Raises ModuleNotFoundError if the module_id is not registered.
+    Core is JSON-only so it stays free of YAML dependencies. Raises
+    ModuleNotFoundError if the module_id is not registered, and
+    InvalidInputError for any non-JSON format.
     """
     schema_dict = get_schema(registry, module_id)
     if schema_dict is None:
@@ -90,7 +92,10 @@ def export_all_schemas(
     strict: bool = False,
     compact: bool = False,
 ) -> str:
-    """Export all module schemas as a combined JSON or YAML string."""
+    """Export all module schemas as a combined JSON string.
+
+    Core is JSON-only; YAML serialization belongs to the host/toolkit layer.
+    """
     all_schemas = get_all_schemas(registry)
 
     if strict or compact:
@@ -144,9 +149,9 @@ def _truncate_description(description: str) -> str:
 
 
 def _serialize(data: Any, format: str) -> str:
-    """Serialize data to JSON or YAML string."""
-    if format == "yaml":
-        import yaml
-
-        return yaml.dump(data, default_flow_style=False)
+    """Serialize data to JSON. YAML is a host/toolkit concern."""
+    if format != "json":
+        raise InvalidInputError(
+            f"Unsupported schema export format {format!r}; Core is JSON-only"
+        )
     return json.dumps(data, indent=2)

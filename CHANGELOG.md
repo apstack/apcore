@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.35.0-rc.0] - 2026-12-11
+
+### Added
+
+- Add the two-phase `Authorizer`, unified `AuditSink` / `AuditRecord`, typed
+  `ExecutorSettings`, deterministic clock, and pure-memory `perception/`
+  contracts across Python, TypeScript, and Rust.
+- Add the trusted official-layer error-code registration seam and the six
+  Phase 1 `0.35` conformance fixtures.
+- Export the perception fingerprint helpers from the TypeScript and Rust
+  `perception` entry points (`computeErrorFingerprint` /
+  `normalizeErrorMessage`, `compute_error_fingerprint` /
+  `normalize_message`) so all three SDKs expose the documented API.
+
+### Changed
+
+- Move the official ACL rule engine, YAML configuration, filesystem discovery,
+  runtime middleware, system modules, observability exporters, and surface
+  adapters to APCore Kit `0.3.0`. Core keeps only the PEP pipeline, PDP
+  interfaces, in-memory registry, schema validation, and minimal stubs.
+- Replace the legacy `protocol-spec.md` ACL rule-engine sections with anchor-
+  preserving forwarding links to the Kit ACL rule engine specification.
+- Align the feature and guide pages with the new boundary: examples for
+  migrated host layers now use `apcore-kit`, retired subsystems point at their
+  replacement, and no page imports a symbol Core no longer ships.
+- Keep the structural `AclProvider` bridge and `Executor.set_acl` /
+  `setAcl` / `set_acl_provider` during the `0.35.0-rc.*` compatibility window;
+  Kit surfaces now consume the Core `Authorizer` instead. The bridge is removed
+  in `0.35.0` final.
+- Extend the legacy `ApprovalHandler` bridge through `0.35.0` under a dated
+  exception; removal target is `0.36.0`. CallPact and FlowVane no longer call
+  `set_acl`, and all three SDKs provide the governed store-backed approval
+  path.
+- Make Core schema export JSON-only. `export_schema` / `exportSchema` reject
+  non-JSON formats so Core carries no PyYAML/js-yaml dependency; hosts that need
+  YAML serialize the JSON envelope in Kit or their own layer.
+
+### Removed
+
+- Remove the concrete Core ACL implementation, `ACLRuleError`,
+  `SysModuleRegistrationError`, `SysModulesDisabledError`, and their
+  framework error-code reservations.
+- Remove the migrated ACL and system-module conformance fixtures and retire
+  the legacy middleware on-error recovery fixture from Core.
+- Move the 16 host configuration, ACL, binding, metadata, and system-module
+  schemas to `apcore-kit`; Core now ships only `module-schema`,
+  `module-schema-export`, and `artifact-ref`.
+- Remove the migrated and retired conformance fixtures from Core. Core now
+  ships 63 JSON fixtures; the remaining 39 moved fixtures plus
+  `binding_yaml_canonical.yaml` live in `apcore-kit`.
+- Remove the compatibility `registry.conflicts`, `registry.dependencies`, and
+  `middleware.context_namespace` modules. Conflict checks live in
+  `registry.validation`; dependency ordering and context namespace policy are
+  host/toolkit concerns.
+
+---
+
 ## [0.34.1] - 2026-12-02
 
 ### Fixed
@@ -65,7 +122,7 @@ pending records and scoped handlers.
 
 ## [1.0.0-alpha.1] - Historical Prerelease (superseded by 0.34.0)
 
-This prerelease delivers the cross-repository governance and streaming fixes ahead of the microkernel package split. SDK installations use `1.0.0a1` for Python and `1.0.0-alpha.1` for TypeScript and Rust. The full package and configuration entry points remain available for adapter migration.
+This prerelease delivers the cross-repository governance and streaming fixes ahead of the standard-library package split. SDK installations use `1.0.0a1` for Python and `1.0.0-alpha.1` for TypeScript and Rust. The full package and configuration entry points remain available for adapter migration.
 
 ### Added
 

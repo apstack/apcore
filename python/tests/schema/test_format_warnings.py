@@ -15,9 +15,8 @@ from typing import Any
 
 import pytest
 
-from apcore.config import Config
 from apcore.schema.hardening import validate_schema_dict, warn_format_violations
-from apcore.schema.loader import SchemaLoader
+from apcore.schema.model import SchemaModelCompiler
 
 _LOGGER_NAME = "apcore.schema.hardening"
 
@@ -86,7 +85,7 @@ class TestWarnFormatViolationsOnAModel:
     """The executor validates through Pydantic, so the warning is emitted from the model."""
 
     def _model(self, tmp_path: Path, prop_schema: dict[str, Any], name: str) -> Any:
-        loader = SchemaLoader(Config({}), schemas_dir=tmp_path)
+        loader = SchemaModelCompiler()
         return loader.generate_model(
             {"type": "object", "properties": {"contact": prop_schema}, "required": ["contact"]},
             name,
@@ -125,7 +124,7 @@ class TestFormatDeclarationScan:
     """The `format` short-circuit only counts declarations in schema positions."""
 
     def _model(self, tmp_path: Path, schema: dict[str, Any], name: str) -> Any:
-        return SchemaLoader(Config({}), schemas_dir=tmp_path).generate_model(schema, name)
+        return SchemaModelCompiler().generate_model(schema, name)
 
     @pytest.mark.parametrize(
         "schema",
@@ -183,7 +182,7 @@ class TestFormatWarningOnModelOutput:
     """A module may return a Pydantic model instance rather than a dict."""
 
     def test_a_model_instance_is_walked(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-        loader = SchemaLoader(Config({}), schemas_dir=tmp_path)
+        loader = SchemaModelCompiler()
         schema = {"type": "object", "properties": {"contact": {"type": "string", "format": "email"}}}
         model = loader.generate_model({**schema, "required": ["contact"]}, "ModelOut")
         with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):

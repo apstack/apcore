@@ -153,7 +153,7 @@ Not circular (same reasoning); B appears 4 times > 3
 
 ### Configuration
 
-Both limits are Config Bus keys. The executor's `call_chain_guard` step reads them from the `Config` it was built with and falls back to the defaults above:
+Kit reads both limits from the host's Config Bus and supplies them to the governed executor:
 
 ```yaml
 # apcore.yaml
@@ -162,47 +162,50 @@ executor:
   max_module_repeat: 2
 ```
 
-The same keys can be set programmatically before the client is built:
+The equivalent programmatic Kit configuration uses the same keys:
 
 === "Python"
     ```python
-    from apcore import APCore, Config
+    from apcore_kit.app import create_app
+    from apcore_kit.config import Config
 
     config = Config.from_defaults()
     config.set("executor.max_call_depth", 16)
     config.set("executor.max_module_repeat", 2)
-
-    client = APCore(config=config)
+    app = create_app(config=config)
     ```
 === "TypeScript"
     ```typescript
-    import { APCore, Config } from "apcore-js/full";
+    import { createApp } from "apcore-kit/app";
+    import { Config } from "apcore-kit/config";
 
     const config = Config.fromDefaults();
     config.set("executor.max_call_depth", 16);
     config.set("executor.max_module_repeat", 2);
-
-    const client = new APCore({ config });
+    const app = await createApp({ config });
     ```
 === "Rust"
     ```rust
-    use apcore::{APCore, Config};
+    use std::sync::Arc;
+    use apcore_kit::app::AppBuilder;
+    use apcore_kit::config::Config;
     use serde_json::json;
 
-    fn main() {
-        let mut config = Config::from_defaults();
-        config.set("executor.max_call_depth", json!(16));
-        config.set("executor.max_module_repeat", json!(2));
+    fn main() -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = Config::default();
+        config.set("executor.max_call_depth", json!(16))?;
+        config.set("executor.max_module_repeat", json!(2))?;
 
-        let _client = APCore::with_config(config);
+        let _app = AppBuilder::new().with_config(Arc::new(config)).build()?;
+        Ok(())
     }
     ```
 
-An `Executor` constructed directly takes the same `Config` (`Executor(registry, config=config)`, `new Executor({ registry, config })`, `Executor::new(registry, config)`). Valid ranges are `1..1000` for `max_call_depth` and `1..100` for `max_module_repeat` ([protocol-spec §9.1.1](../spec/protocol-spec.md)).
+The Config Bus accepts `1..1000` for `max_call_depth` and `1..100` for `max_module_repeat` ([protocol-spec §9.1.1](../spec/protocol-spec.md)).
 
 ## Integration
 
-The Call Chain Guard is invoked automatically at **Step 2** of the [Core Execution Engine](./core-executor.md) pipeline. It reads the `call_chain` from the current `Context` and validates the target module against the configured limits.
+Governed Core validates the derived `Context.call_chain` before authorization in unary, streaming, and preflight calls.
 
 Modules that perform nested calls (calling other modules within their execution) will naturally build up the call chain through `Context.child()`, which appends the target module ID to the chain.
 

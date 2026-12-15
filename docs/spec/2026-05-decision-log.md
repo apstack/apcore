@@ -880,7 +880,7 @@ All three SDKs ship a `StorageBackend` trait/interface/protocol (4 methods: `sav
 
 apcore SDKs do **not** ship Redis, Postgres, or S3 backends — those are explicitly out-of-tree. Users implement `StorageBackend` against their preferred client library.
 
-**Status**: **resolved**. See [`docs/features/metrics-and-usage.md` § Pluggable storage backends](../features/metrics-and-usage.md#pluggable-storage-backends) and `conformance/fixtures/storage_backend.json`.
+**Status**: **resolved**. See [`docs/features/metrics-and-usage.md` § Storage](../features/metrics-and-usage.md#storage) and `conformance/fixtures/storage_backend.json`.
 
 ---
 

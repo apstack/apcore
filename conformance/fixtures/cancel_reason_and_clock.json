@@ -1,0 +1,65 @@
+{
+  "profile": "core",
+  "description": "Verify 0.35 CancelReason severity precedence, parent-to-child propagation across first transition and subsequent escalations, deadline race error-code selection, and injectable Clock with null wall_utc_ms.",
+  "driver_contract": {
+    "notes": "Drive CancelToken with CancelReason precedence (emergency_stop > host_shutdown > budget_exceeded > timeout > caller_cancelled) and a deterministic FakeClock supporting monotonic_ms(), wall_utc_ms() -> None, and sleep_until_ms(deadline_ms)."
+  },
+  "test_cases": [
+    {
+      "id": "severity_precedence_escalation_on_same_token",
+      "action": "escalate_sequence",
+      "reasons": ["caller_cancelled", "timeout", "emergency_stop", "timeout"],
+      "expected": {
+        "reasons_after_steps": ["caller_cancelled", "timeout", "emergency_stop", "emergency_stop"]
+      }
+    },
+    {
+      "id": "first_parent_transition_escalates_already_cancelled_child",
+      "action": "parent_first_transition_over_cancelled_child",
+      "child_initial_reason": "caller_cancelled",
+      "parent_reason": "emergency_stop",
+      "expected": {
+        "parent_reason": "emergency_stop",
+        "child_reason": "emergency_stop"
+      }
+    },
+    {
+      "id": "newly_derived_child_inherits_parent_reason",
+      "action": "derive_child_after_parent_cancel",
+      "parent_reason": "host_shutdown",
+      "expected": {
+        "child_cancelled": true,
+        "child_reason": "host_shutdown"
+      }
+    },
+    {
+      "id": "child_cancellation_does_not_affect_parent",
+      "action": "cancel_child_only",
+      "child_reason": "emergency_stop",
+      "expected": {
+        "parent_cancelled": false,
+        "parent_reason": null
+      }
+    },
+    {
+      "id": "deadline_race_error_code_selection",
+      "action": "deadline_race_errors",
+      "expected": {
+        "emergency_stop_error": "EXECUTION_CANCELLED",
+        "host_shutdown_error": "EXECUTION_CANCELLED",
+        "budget_exceeded_error": "CALL_BUDGET_EXCEEDED",
+        "timeout_error": "MODULE_TIMEOUT"
+      }
+    },
+    {
+      "id": "injectable_fake_clock_with_null_wall_utc",
+      "action": "fake_clock_sleep_until",
+      "start_ms": 100,
+      "deadline_ms": 150,
+      "expected": {
+        "woke_at_ms": 150,
+        "wall_utc_ms": null
+      }
+    }
+  ]
+}

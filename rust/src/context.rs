@@ -12,6 +12,7 @@ use std::sync::{Arc, Weak};
 
 use crate::call_budget::{BudgetPermit, CallBudget};
 use crate::cancel::CancelToken;
+use crate::clock::Clock;
 use crate::errors::ModuleError;
 use crate::interaction::{ElicitationHandler, ProgressReporter};
 use crate::trace_context::TraceParent;
@@ -348,7 +349,8 @@ impl Identity {
     }
 }
 
-pub(crate) fn valid_scope_literal(scope: &str) -> bool {
+/// Return whether a scope contains a literal capability identifier.
+pub fn valid_scope_literal(scope: &str) -> bool {
     !scope.is_empty() && !scope.chars().any(char::is_whitespace)
 }
 
@@ -395,12 +397,22 @@ pub struct ContextRuntime {
     pub(crate) elicitation_handler: Option<ElicitationHandler>,
     pub(crate) budget: Option<Arc<CallBudget>>,
     pub(crate) active_budget: Weak<BudgetPermit>,
+    pub(crate) governed_duration_ms: Option<f64>,
+    pub(crate) governed_deadline_ms: Option<i64>,
+    pub(crate) idempotency_key: Option<String>,
+    pub(crate) audit_capture: Option<crate::audit::AuditDiagnosticCapture>,
+    pub(crate) audit_intent_failure: Option<String>,
+    pub(crate) clock: Option<Arc<dyn Clock>>,
 }
 
 impl ContextRuntime {
     fn child(&self) -> Self {
         Self {
             active_budget: Weak::new(),
+            governed_duration_ms: None,
+            idempotency_key: None,
+            audit_capture: None,
+            audit_intent_failure: None,
             ..self.clone()
         }
     }
@@ -823,6 +835,48 @@ impl<T: Default> Context<T> {
     #[must_use]
     pub fn builder() -> ContextBuilder<T> {
         ContextBuilder::new()
+    }
+
+    /// Return the opaque per-invocation idempotency key, if set.
+    #[must_use]
+    pub fn idempotency_key(&self) -> Option<&str> {
+        self.runtime.idempotency_key.as_deref()
+    }
+
+    /// Derive a context carrying an opaque per-invocation idempotency key.
+    #[must_use]
+    pub fn with_idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.runtime.idempotency_key = Some(key.into());
+        self
+    }
+
+    /// Capture a diagnostic for the next governed invocation using this context.
+    /// Create a separate capture for each call. Application data and nested
+    /// invocations cannot replace the captured diagnostic.
+    #[must_use]
+    pub fn with_audit_diagnostic_capture(mut self) -> (Self, crate::audit::AuditDiagnosticCapture) {
+        let capture = crate::audit::AuditDiagnosticCapture::default();
+        self.runtime.audit_capture = Some(capture.clone());
+        (self, capture)
+    }
+
+    /// Elapsed business execution time, available to governed outcome observers.
+    #[must_use]
+    pub fn execution_duration_ms(&self) -> Option<f64> {
+        self.runtime.governed_duration_ms
+    }
+
+    /// Return the injectable clock bound to this context, if any.
+    #[must_use]
+    pub fn clock(&self) -> Option<Arc<dyn Clock>> {
+        self.runtime.clock.clone()
+    }
+
+    /// Derive a context carrying an injectable [`Clock`].
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.runtime.clock = Some(clock);
+        self
     }
 }
 

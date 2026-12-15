@@ -1,6 +1,5 @@
 import { CallBudgetExceededError, InvalidInputError, ModuleError } from './errors.js';
 import type { Context } from './context.js';
-import type { PipelineContext } from './pipeline.js';
 
 export interface CallBudgetOptions {
   readonly maxCalls?: number;
@@ -56,25 +55,20 @@ class BudgetPipelineError extends ModuleError {
   static override readonly DEFAULT_RETRYABLE = false;
 
   constructor() {
-    super('PIPELINE_CONFIGURATION_ERROR', 'A budgeted call requires its original context, call-chain guard, and dispatch');
+    super('PIPELINE_CONFIGURATION_ERROR', 'A budgeted call requires an active reservation before dispatch');
   }
 }
 
 interface Attempt {
-  readonly id: string;
-  readonly parent: Context;
   readonly ledger: Ledger;
   readonly estimate: bigint;
-  context?: Context;
-  state: 'initial' | 'reserved' | 'running' | 'settled' | 'released';
+  state: 'reserved' | 'running' | 'settled' | 'released';
   removeCancelListener?: () => void;
   actualRecorded?: boolean;
-  producer?: AsyncGenerator<Record<string, unknown>>;
 }
 
 const budgets = new WeakMap<Context<unknown>, CallBudget>();
 const scopes = new WeakMap<Context<unknown>, Attempt>();
-const attempts = new WeakMap<PipelineContext, Attempt>();
 
 /** @internal Set a budget on a derived context. */
 export function attachBudget(context: Context<unknown>, budget: CallBudget | null): void {
@@ -92,70 +86,11 @@ export function inheritBudget(source: Context<unknown>, target: Context<unknown>
   if (attempt) scopes.set(target, attempt);
 }
 
-/** @internal Return whether budgeting has been enabled on this context. */
-export function hasCallBudget(context: Context<unknown>): boolean {
-  return budgets.has(context);
-}
-
-/** @internal Open attempt state before running arbitrary pipeline hooks. */
-export function beginBudgetAttempt(ctx: PipelineContext): void {
-  const budget = budgets.get(ctx.context);
-  if (!budget) return;
-  const ledger = ledgers.get(budget)!;
-  attempts.set(ctx, { id: ctx.moduleId, parent: ctx.context, ledger, estimate: ledger.estimates.get(ctx.moduleId) ?? 0n, state: 'initial' });
-}
-
-/** @internal Bind the invocation child created by the stock context step. */
-export function bindBudgetContext(ctx: PipelineContext, context: Context): void {
-  const attempt = attempts.get(ctx);
-  if (!attempt) return;
-  if (ctx.context !== attempt.parent || ctx.moduleId !== attempt.id) throw new BudgetPipelineError();
-  attempt.context = context;
-}
-
-function boundAttempt(ctx: PipelineContext): Attempt | undefined {
-  const attempt = attempts.get(ctx);
-  if (attempt && (attempt.context !== ctx.context || attempt.id !== ctx.moduleId)) throw new BudgetPipelineError();
-  return attempt;
-}
-
 function releaseReservation(attempt: Attempt): void {
   if (attempt.state !== 'reserved') return;
   attempt.ledger.callsReserved--;
   attempt.state = 'released';
   attempt.removeCancelListener?.();
-}
-
-/** @internal Reserve the call at the stock call-chain guard. */
-export function reserveBudgetCall(ctx: PipelineContext): void {
-  const attempt = boundAttempt(ctx);
-  if (!attempt) return;
-  if (attempt.state !== 'initial') throw new BudgetPipelineError();
-  const { ledger } = attempt;
-  if (ledger.callsUsed + ledger.callsReserved >= ledger.maxCalls) throw new CallBudgetExceededError('calls');
-  ledger.callsReserved++;
-  attempt.state = 'reserved';
-  const signal = ctx.context.signal;
-  const release = (): void => releaseReservation(attempt);
-  signal.addEventListener('abort', release, { once: true });
-  attempt.removeCancelListener = () => signal.removeEventListener('abort', release);
-}
-
-/** @internal Spend the reserved call and its estimate together at business dispatch. */
-export function commitBudgetCall(ctx: PipelineContext): (() => void) | undefined {
-  const attempt = boundAttempt(ctx);
-  if (!attempt) return undefined;
-  if (attempt.state !== 'reserved') throw new BudgetPipelineError();
-  const { ledger } = attempt;
-  const cost = ledger.costUsed + attempt.estimate;
-  if (ledger.maxCost !== null && cost > ledger.maxCost) throw new CallBudgetExceededError('cost');
-  ledger.callsReserved--;
-  ledger.callsUsed++;
-  ledger.costUsed = cost;
-  attempt.removeCancelListener?.();
-  attempt.state = 'running';
-  scopes.set(ctx.context, attempt);
-  return () => { attempt.state = 'settled'; };
 }
 
 /** @internal Replace an active attempt's estimate with actual cost once. */
@@ -174,41 +109,61 @@ export function recordBudgetCost(context: Context<unknown>, actual: number): voi
   }
 }
 
-/** @internal Keep the registered stream producer separate from mutable step state. */
-export function recordBudgetProducer(ctx: PipelineContext, producer: AsyncGenerator<Record<string, unknown>>): void {
-  const attempt = boundAttempt(ctx);
-  if (!attempt) return;
-  if (attempt.state !== 'reserved') throw new BudgetPipelineError();
-  attempt.producer = producer;
-}
-
-/** @internal Resolve the registered producer for budgeted calls or the existing producer for other calls. */
-export function budgetStreamProducer(ctx: PipelineContext): PipelineContext['outputStream'] {
-  const attempt = attempts.get(ctx);
-  return attempt ? attempt.producer : ctx.outputStream;
-}
-
-/** @internal Fail a budgeted traversal if it bypassed stock dispatch. */
-export function assertBudgetDispatch(ctx: PipelineContext, allowProducer: boolean = false): void {
-  const attempt = boundAttempt(ctx);
-  if (attempt && attempt.state !== 'running' && attempt.state !== 'settled' && !(allowProducer && attempt.producer)) {
-    throw new BudgetPipelineError();
-  }
-}
-
-/** @internal Release a count that could not reach business dispatch. */
-export function releaseBudgetReservation(ctx: PipelineContext): void {
-  const attempt = attempts.get(ctx);
-  if (attempt) releaseReservation(attempt);
-}
-
-/** @internal Clear attempt state before a retry or after a completed traversal. */
-export function endBudgetAttempt(ctx: PipelineContext): void {
-  releaseBudgetReservation(ctx);
-  attempts.delete(ctx);
-}
-
 /** @internal Budget control failures cannot be recovered into successful outputs. */
 export function isBudgetControlError(error: unknown): boolean {
   return error instanceof CallBudgetExceededError || error instanceof BudgetPipelineError;
+}
+
+/** @internal Direct reserve/commit/release handle for Governed Assembly Mode. */
+export interface GovernedBudgetHandle {
+  commit(): () => void;
+  release(): void;
+}
+
+/** @internal Reserve a call budget slot directly on a derived governed Context. */
+export function reserveGovernedBudget(
+  context: Context<unknown>,
+  moduleId: string,
+): GovernedBudgetHandle | null {
+  const budget = budgets.get(context);
+  if (!budget) return null;
+  const ledger = ledgers.get(budget)!;
+  if (ledger.callsUsed + ledger.callsReserved >= ledger.maxCalls) {
+    throw new CallBudgetExceededError('calls');
+  }
+  ledger.callsReserved++;
+  const attempt: Attempt = {
+    ledger,
+    estimate: ledger.estimates.get(moduleId) ?? 0n,
+    state: 'reserved',
+  };
+  const signal = context.signal;
+  const release = (): void => releaseReservation(attempt);
+  const removeCancelListener = (): void => signal.removeEventListener('abort', release);
+  signal.addEventListener('abort', release, { once: true });
+  attempt.removeCancelListener = removeCancelListener;
+  if (signal.aborted) release();
+  return {
+    commit(): () => void {
+      if (attempt.state !== 'reserved') {
+        throw new BudgetPipelineError();
+      }
+      const cost = ledger.costUsed + attempt.estimate;
+      if (ledger.maxCost !== null && cost > ledger.maxCost) {
+        releaseReservation(attempt);
+        throw new CallBudgetExceededError('cost');
+      }
+      ledger.callsReserved--;
+      ledger.callsUsed++;
+      ledger.costUsed = cost;
+      removeCancelListener();
+      attempt.state = 'running';
+      scopes.set(context, attempt);
+      return () => {
+        attempt.state = 'settled';
+        scopes.delete(context);
+      };
+    },
+    release,
+  };
 }

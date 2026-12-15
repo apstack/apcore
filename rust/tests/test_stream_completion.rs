@@ -1,3 +1,5 @@
+use crate::governed_client;
+
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
@@ -5,8 +7,8 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use apcore::{
-    build_strategy_from_config, APCore, CancelToken, Config, Context, ErrorCode, Executor,
-    Middleware, Module, ModuleError, PipelineState, Registry, StepMiddleware, StreamEndReason,
+    APCore, CancelToken, Context, ErrorCode, Executor, ExecutorSettings, Middleware, Module,
+    ModuleError, Registry, StreamEndReason,
 };
 use async_stream::stream;
 use async_trait::async_trait;
@@ -15,7 +17,7 @@ use serde_json::{json, Value};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
-mod conformance_env;
+use crate::conformance_env;
 
 const MODULE_ID: &str = "test.completion";
 const TEST_TIMEOUT: Duration = Duration::from_secs(2);
@@ -45,11 +47,10 @@ impl Module for FixtureModule {
     }
 
     fn output_schema(&self) -> Value {
-        match self.input["validation"].as_str() {
-            Some("invalid" | "ignored" | "recovered" | "no_match") => {
-                json!({"type": "object", "required": ["value"], "properties": {"value": {"type": "integer"}}})
-            }
-            _ => json!({"type": "object"}),
+        if self.input["validation"] == "pass" {
+            json!({"type": "object"})
+        } else {
+            json!({"type": "object", "required": ["value"], "properties": {"value": {"type": "integer"}}})
         }
     }
 
@@ -60,7 +61,7 @@ impl Module for FixtureModule {
     async fn execute(&self, _inputs: Value, _ctx: &Context<Value>) -> Result<Value, ModuleError> {
         assert_eq!(self.input["mode"], "fallback");
         self.execution_count.fetch_add(1, Ordering::SeqCst);
-        if self.input["action"] == "timeout_with_step_error_hook" {
+        if self.input["action"] == "timeout_during_error_observation" {
             return std::future::pending().await;
         }
         Ok(self.input["chunks"][0].clone())
@@ -72,6 +73,7 @@ impl Module for FixtureModule {
         }
         self.execution_count.fetch_add(1, Ordering::SeqCst);
         let input = self.input.clone();
+        let cancel_token = ctx.cancel_token.clone().unwrap();
         let cancellation_on_drop =
             self.observed_cancel_on_drop
                 .clone()
@@ -88,7 +90,8 @@ impl Module for FixtureModule {
                 Some("fail_after_first" | "recover_after_first") => {
                     yield Err(ModuleError::new(ErrorCode::ModuleExecuteError, "producer failed"));
                 }
-                Some("timeout_after_first" | "block_after_first") => std::future::pending().await,
+                Some("timeout_after_first" | "block_after_first") => cancel_token.cancelled().await,
+                Some("panic_after_first") => panic!("private fixture panic payload"),
                 _ => {}
             }
         }))
@@ -99,6 +102,7 @@ impl Module for FixtureModule {
 struct FixtureMiddleware {
     after: String,
     recover: bool,
+    wait_on_error: bool,
     after_entered: Arc<Notify>,
 }
 
@@ -152,83 +156,43 @@ impl Middleware for FixtureMiddleware {
         _error: &ModuleError,
         _ctx: &Context<Value>,
     ) -> Result<Option<Value>, ModuleError> {
+        if self.wait_on_error {
+            return std::future::pending().await;
+        }
         Ok(self.recover.then(|| json!({"recovered": true})))
     }
 }
 
-struct RecoverValidation;
+#[derive(Debug)]
+struct RejectOutcomeAudit;
 
 #[async_trait]
-impl StepMiddleware for RecoverValidation {
-    async fn on_step_error(
-        &self,
-        name: &str,
-        _state: &PipelineState<'_>,
-        _error: &ModuleError,
-    ) -> Result<Option<Value>, ModuleError> {
-        Ok((name == "output_validation").then(|| json!({"value": 2})))
-    }
-}
-
-struct FailBeforeStep(&'static str);
-
-#[async_trait]
-impl StepMiddleware for FailBeforeStep {
-    async fn before_step(&self, name: &str, _state: &PipelineState<'_>) -> Result<(), ModuleError> {
-        if name == self.0 {
+impl apcore::AuditSink for RejectOutcomeAudit {
+    async fn record(&self, record: apcore::AuditRecord) -> Result<apcore::AuditAck, ModuleError> {
+        if record.phase == apcore::AuditPhase::Outcome {
             return Err(ModuleError::new(
-                ErrorCode::ModuleExecuteError,
-                "return hook failed",
+                ErrorCode::GeneralInternalError,
+                "test audit failure",
             ));
         }
-        Ok(())
-    }
-}
-
-struct WaitOnExecuteError;
-
-#[async_trait]
-impl StepMiddleware for WaitOnExecuteError {
-    async fn on_step_error(
-        &self,
-        name: &str,
-        _state: &PipelineState<'_>,
-        _error: &ModuleError,
-    ) -> Result<Option<Value>, ModuleError> {
-        if name == "execute" {
-            return std::future::pending().await;
-        }
-        Ok(None)
+        Ok(apcore::AuditAck::ok(record.audit_id))
     }
 }
 
 fn client_for_case(input: &Value, calls: Arc<AtomicUsize>) -> (APCore, Arc<Notify>) {
-    let mut config = Config::default();
+    let mut config = ExecutorSettings::default();
     if let Some(depth) = input.get("max_merge_depth") {
-        config.set("stream.max_merge_depth", depth.clone());
+        config.apply("stream.max_merge_depth", depth).unwrap();
     }
-    let pipeline = match input["validation"].as_str().unwrap() {
-        "removed" => json!({"remove": ["output_validation"]}),
-        "no_match" => json!({"configure": {"output_validation": {"match_modules": ["other.*"]}}}),
-        "ignored" => json!({"configure": {"output_validation": {"ignore_errors": true}}}),
-        _ => json!({}),
-    };
-    let mut strategy = build_strategy_from_config(&pipeline).unwrap();
-    if input["validation"] == "recovered" {
-        strategy.add_step_middleware(Arc::new(RecoverValidation));
+    let mut governed = governed_client::governed_config();
+    if input["action"] == "fail_outcome_audit" {
+        governed.audit_sink = Some(Arc::new(RejectOutcomeAudit));
     }
-    if input["action"] == "fail_return_result" {
-        strategy.add_step_middleware(Arc::new(FailBeforeStep("return_result")));
+    if input["action"] == "timeout_during_error_observation" {
+        config.default_timeout = 25;
     }
-    if input["action"] == "fail_before_validation" {
-        strategy.add_step_middleware(Arc::new(FailBeforeStep("output_validation")));
-    }
-    if input["action"] == "timeout_with_step_error_hook" {
-        config.set("executor.default_timeout", json!(25));
-        strategy.add_step_middleware(Arc::new(WaitOnExecuteError));
-    }
-    let executor = Executor::with_strategy(Registry::new(), config, strategy);
-    let client = APCore::with_options(None, Some(executor), None, None);
+    let executor = Executor::in_memory_governed_with_settings(Registry::new(), governed, config);
+    let client = APCore::with_executor(executor);
     client
         .register(
             MODULE_ID,
@@ -247,6 +211,7 @@ fn client_for_case(input: &Value, calls: Arc<AtomicUsize>) -> (APCore, Arc<Notif
                 input["action"].as_str(),
                 Some("recover_after_first" | "recover_fallback")
             ),
+            wait_on_error: input["action"] == "timeout_during_error_observation",
             after_entered: Arc::clone(&after_entered),
         }))
         .unwrap();
@@ -268,7 +233,10 @@ async fn stream_completion_conformance() {
 
 async fn run_fixture_case(case: &Value) {
     let input = &case["input"];
-    let expected = &case["expected"];
+    let mut expected = case["expected"].clone();
+    if let Some(overrides) = case["governed_expected"].as_object() {
+        expected.as_object_mut().unwrap().extend(overrides.clone());
+    }
     let calls = Arc::new(AtomicUsize::new(0));
     let (client, after_entered) = client_for_case(input, Arc::clone(&calls));
     let token = CancelToken::new();
@@ -334,9 +302,7 @@ async fn run_fixture_case(case: &Value) {
         "{id}"
     );
     assert_eq!(result["error_code"], expected["error_code"], "{id}");
-    if action != "recover_after_first" {
-        assert_eq!(json!(error), expected["error_code"], "{id}");
-    }
+    assert_eq!(json!(error), expected["error_code"], "{id}");
     assert_eq!(json!(received), expected["chunks"], "{id}");
     assert_eq!(
         json!(calls.load(Ordering::SeqCst)),
@@ -346,80 +312,60 @@ async fn run_fixture_case(case: &Value) {
 }
 
 #[tokio::test]
-async fn unrepresented_post_failure_keeps_legacy_chunks_and_fails_completion() {
+async fn native_producer_panic_preserves_chunks_and_settles_the_audit() {
     let input = json!({
         "mode": "native", "validation": "pass", "after": "pass",
-        "action": "fail_return_result", "chunks": [{"value": 1}]
+        "action": "panic_after_first", "chunks": [{"value": 1}]
     });
     let calls = Arc::new(AtomicUsize::new(0));
     let (client, _) = client_for_case(&input, Arc::clone(&calls));
-
     let (mut chunks, completion) = client.stream_with_completion(MODULE_ID, None, None, None);
     assert_eq!(chunks.next().await.unwrap().unwrap(), json!({"value": 1}));
+    let error = chunks.next().await.unwrap().unwrap_err();
+    assert_eq!(error.code, ErrorCode::GeneralInternalError);
+    assert_eq!(error.message, "Streaming executor panicked.");
     assert!(chunks.next().await.is_none());
     let result = completion.await;
     assert_eq!(result.reason, StreamEndReason::Failed);
-    assert_eq!(result.error_code.as_deref(), Some("MODULE_EXECUTE_ERROR"));
-    assert_eq!(result.output, Some(json!({"value": 1})));
-    assert_eq!(result.output_validation, apcore::StreamStepOutcome::Passed);
-    assert_eq!(result.middleware_after, apcore::StreamStepOutcome::Passed);
+    assert_eq!(result.audit_status, Some(apcore::AuditStatus::Recorded));
+    assert_eq!(
+        result.module_error_code.as_deref(),
+        Some("GENERAL_INTERNAL_ERROR")
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
-async fn native_post_stream_steps_observe_cancellation_and_deadline() {
+async fn rejected_outcome_audit_preserves_delivered_native_chunks_and_fails_completion() {
     let input = json!({
-        "mode": "native", "validation": "pass", "after": "wait",
-        "action": "none", "chunks": [{"value": 1}]
+        "mode": "native", "validation": "pass", "after": "pass",
+        "action": "fail_outcome_audit", "chunks": [{"value": 1}]
     });
-    let (client, _) = client_for_case(&input, Arc::new(AtomicUsize::new(0)));
-    for (code, reason) in [
-        (ErrorCode::ExecutionCancelled, StreamEndReason::Cancelled),
-        (ErrorCode::ModuleTimeout, StreamEndReason::TimedOut),
-    ] {
-        let token = CancelToken::new();
-        let mut context = Context::anonymous();
-        context.cancel_token = Some(token.clone());
-        if code == ErrorCode::ModuleTimeout {
-            context.global_deadline = Some(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs_f64()
-                    + 0.25,
-            );
-        }
-        let (mut chunks, completion) =
-            client.stream_with_completion(MODULE_ID, None, Some(&context), None);
-        assert_eq!(chunks.next().await.unwrap().unwrap(), json!({"value": 1}));
-        assert!(futures_util::poll!(chunks.next()).is_pending());
-        if code == ErrorCode::ExecutionCancelled {
-            token.cancel();
-        }
-        let error = timeout(TEST_TIMEOUT, chunks.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(error.code, code);
-        let result = completion.await;
-        assert_eq!(result.reason, reason);
-        assert_eq!(result.output, Some(json!({"value": 1})));
-        assert_eq!(result.output_validation, apcore::StreamStepOutcome::Passed);
-        assert_eq!(
-            result.middleware_after,
-            apcore::StreamStepOutcome::Skipped {
-                reason: apcore::StreamSkipReason::NotReached
-            }
-        );
-    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (client, _) = client_for_case(&input, Arc::clone(&calls));
+    let (mut chunks, completion) = client.stream_with_completion(MODULE_ID, None, None, None);
+    assert_eq!(chunks.next().await.unwrap().unwrap(), json!({"value": 1}));
+    assert_eq!(
+        chunks.next().await.unwrap().unwrap_err().wire_code(),
+        "AUDIT_POST_COMMIT_FAILED"
+    );
+    assert!(chunks.next().await.is_none());
+    let result = completion.await;
+    assert_eq!(result.reason, StreamEndReason::Failed);
+    assert_eq!(
+        result.error_code.as_deref(),
+        Some("AUDIT_POST_COMMIT_FAILED")
+    );
+    assert_eq!(result.output, Some(json!({"value": 1})));
+    assert_eq!(result.output_validation, apcore::StreamStepOutcome::Passed);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
-async fn test_fallback_execute_timeout_keeps_its_error_during_hook_cleanup() {
+async fn fallback_execute_timeout_keeps_its_error_during_observer_cleanup() {
     let input = json!({
         "mode": "fallback", "validation": "pass", "after": "pass",
-        "action": "timeout_with_step_error_hook", "chunks": []
+        "action": "timeout_during_error_observation", "chunks": []
     });
     let calls = Arc::new(AtomicUsize::new(0));
     let (client, _) = client_for_case(&input, Arc::clone(&calls));
@@ -444,38 +390,8 @@ async fn test_fallback_execute_timeout_keeps_its_error_during_hook_cleanup() {
 }
 
 #[tokio::test]
-async fn completion_snapshot_is_bound_to_the_actual_validation_entry() {
-    for (mode, after, action, chunk, output) in [
-        (
-            "native",
-            "pass",
-            "fail_before_validation",
-            json!({"value": 1}),
-            None,
-        ),
-        (
-            "fallback",
-            "fail",
-            "recover_fallback",
-            json!({"recovered": true}),
-            Some(json!({"value": 1})),
-        ),
-    ] {
-        let input = json!({
-            "mode": mode, "validation": "pass", "after": after,
-            "action": action, "chunks": [{"value": 1}]
-        });
-        let (client, _) = client_for_case(&input, Arc::new(AtomicUsize::new(0)));
-        let (mut chunks, completion) = client.stream_with_completion(MODULE_ID, None, None, None);
-        assert_eq!(chunks.next().await.unwrap().unwrap(), chunk);
-        assert!(chunks.next().await.is_none());
-        assert_eq!(completion.await.output, output, "{action}");
-    }
-}
-
-#[tokio::test]
 async fn dropping_completion_chunks_cancels_producer_without_cancelling_parent() {
-    let client = APCore::new();
+    let client = governed_client::governed_client();
     let cancel_seen = Arc::new(AtomicBool::new(false));
     let calls = Arc::new(AtomicUsize::new(0));
     client
@@ -510,6 +426,7 @@ async fn dropping_completion_chunks_cancels_producer_without_cancelling_parent()
         StreamEndReason::ConsumerClosed
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    timeout(TEST_TIMEOUT, parent.drain()).await.unwrap();
     assert!(cancel_seen.load(Ordering::SeqCst));
     assert!(!parent.is_cancelled());
 }

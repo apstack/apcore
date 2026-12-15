@@ -2,33 +2,19 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import pytest
 
-from apcore.errors import SchemaNotFoundError, SchemaParseError
-from apcore.schema import SchemaLoader, SchemaValidator
-from apcore.config import Config
+from apcore.errors import SchemaNotFoundError
+from apcore.schema import SchemaValidator
+from apcore.schema.model import SchemaModelCompiler
+from apcore.schema.ref_resolver import InMemoryRefResolver
 
 
 # === Empty and minimal schemas ===
 
 
-class TestEmptySchemas:
-    def test_empty_file_raises_parse_error(self, schema_loader: SchemaLoader) -> None:
-        """Empty schema file (0 bytes) should raise SchemaParseError."""
-        with pytest.raises(SchemaParseError):
-            schema_loader.load("empty")
-
-    def test_comment_only_file_raises(self, schemas_dir: Path) -> None:
-        """Schema with only YAML comments raises SchemaParseError."""
-        comment_file = schemas_dir / "comments_only.schema.yaml"
-        comment_file.write_text("# This is a comment\n# Another comment\n")
-        config = Config(data={"schema": {"root": str(schemas_dir)}})
-        loader = SchemaLoader(config=config, schemas_dir=schemas_dir)
-        with pytest.raises(SchemaParseError):
-            loader.load("comments_only")
 
 
 # === $ref edge cases ===
@@ -37,7 +23,6 @@ class TestEmptySchemas:
 class TestRefEdgeCases:
     def test_ref_with_sibling_description(self) -> None:
         """$ref alongside sibling keys merges correctly via RefResolver."""
-        from apcore.schema import RefResolver
 
         schema = {
             "type": "object",
@@ -55,7 +40,7 @@ class TestRefEdgeCases:
                 },
             },
         }
-        resolver = RefResolver(schemas_dir=Path("/tmp"), max_depth=32)
+        resolver = InMemoryRefResolver()
         resolved = resolver.resolve(schema)
         addr = resolved["properties"]["address"]
         assert addr["description"] == "Overridden description"
@@ -66,28 +51,6 @@ class TestRefEdgeCases:
 
 
 class TestTypeEdgeCases:
-    def test_deeply_nested_schema_loads(self, schema_loader: SchemaLoader) -> None:
-        """Deeply nested schema (>4 levels) generates model successfully."""
-        sd = schema_loader.load("nested_objects")
-        input_rs, _ = schema_loader.resolve(sd)
-        model = input_rs.model
-        # Validate a deeply nested data dict
-        instance = model.model_validate(
-            {
-                "config": {
-                    "database": {
-                        "connection": {
-                            "host": "localhost",
-                            "port": 5432,
-                            "pool": {"min_size": 1, "max_size": 10},
-                        },
-                        "name": "testdb",
-                    },
-                    "cache_ttl": 300,
-                }
-            }
-        )
-        assert instance is not None
 
     def test_nullable_type_array(self) -> None:
         """type: ["string", "null"] generates Optional[str] model field."""
@@ -98,8 +61,7 @@ class TestTypeEdgeCases:
             },
             "required": ["value"],
         }
-        config = Config(data={})
-        loader = SchemaLoader(config=config)
+        loader = SchemaModelCompiler()
         model = loader.generate_model(schema, "NullableTest")
         assert model.model_validate({"value": "hello"}) is not None
         assert model.model_validate({"value": None}) is not None
@@ -113,8 +75,7 @@ class TestTypeEdgeCases:
             },
             "required": ["status"],
         }
-        config = Config(data={})
-        loader = SchemaLoader(config=config)
+        loader = SchemaModelCompiler()
         model = loader.generate_model(schema, "EnumNullTest")
         assert model.model_validate({"status": "active"}) is not None
         assert model.model_validate({"status": None}) is not None
@@ -129,8 +90,7 @@ class TestTypeEdgeCases:
             },
             "required": ["created_at", "email"],
         }
-        config = Config(data={})
-        loader = SchemaLoader(config=config)
+        loader = SchemaModelCompiler()
         model = loader.generate_model(schema, "FormatTest")
         # Non-conforming values should still pass (format not enforced)
         instance = model.model_validate({"created_at": "not-a-date", "email": "not-an-email"})
@@ -151,8 +111,7 @@ class TestUnicode:
             },
             "required": ["nombre", "ciudad"],
         }
-        config = Config(data={})
-        loader = SchemaLoader(config=config)
+        loader = SchemaModelCompiler()
         model = loader.generate_model(schema, "UnicodeTest")
         instance = model.model_validate({"nombre": "Juan", "ciudad": "Madrid"})
         assert instance is not None
@@ -164,7 +123,6 @@ class TestUnicode:
 class TestDefinitionsEdgeCases:
     def test_missing_definitions_raises(self) -> None:
         """$ref to #/definitions/Foo with no definitions key raises SchemaNotFoundError."""
-        from apcore.schema import RefResolver
 
         schema = {
             "type": "object",
@@ -172,39 +130,10 @@ class TestDefinitionsEdgeCases:
                 "item": {"$ref": "#/definitions/Foo"},
             },
         }
-        resolver = RefResolver(schemas_dir=Path("/tmp"), max_depth=32)
+        resolver = InMemoryRefResolver()
         with pytest.raises(SchemaNotFoundError):
             resolver.resolve(schema)
 
-    def test_defs_overrides_definitions(self, schemas_dir: Path) -> None:
-        """$defs entries override definitions entries with same name."""
-        schema_file = schemas_dir / "dual_defs.schema.yaml"
-        schema_file.write_text(
-            "module_id: test.dual_defs\n"
-            "description: Dual defs test\n"
-            "definitions:\n"
-            "  SharedType:\n"
-            "    type: object\n"
-            "    properties:\n"
-            "      old_field: {type: string}\n"
-            "$defs:\n"
-            "  SharedType:\n"
-            "    type: object\n"
-            "    properties:\n"
-            "      new_field: {type: integer}\n"
-            "input_schema:\n"
-            "  type: object\n"
-            "  properties:\n"
-            "    data: {type: string}\n"
-            "output_schema:\n"
-            "  type: object\n"
-            "  properties:\n"
-            "    result: {type: string}\n"
-        )
-        config = Config(data={"schema": {"root": str(schemas_dir)}})
-        loader = SchemaLoader(config=config, schemas_dir=schemas_dir)
-        sd = loader.load("dual_defs")
-        assert "new_field" in sd.definitions["SharedType"]["properties"]
 
 
 # === Large schemas ===
@@ -221,8 +150,7 @@ class TestLargeSchemas:
             "properties": props,
             "required": list(props.keys()),
         }
-        config = Config(data={})
-        loader = SchemaLoader(config=config)
+        loader = SchemaModelCompiler()
         model = loader.generate_model(schema, "LargeModel")
         # Valid data
         data = {f"field_{i}": f"value_{i}" for i in range(100)}
@@ -240,14 +168,13 @@ class TestLargeSchemas:
 
 class TestPublicApi:
     def test_all_names_importable(self) -> None:
-        """All 14 public API names are importable from apcore.schema."""
+        """The in-memory schema API is importable from apcore.schema."""
         from apcore.schema import (
             LLMExtensions,
-            RefResolver,
+            InMemoryRefResolver,
             ResolvedSchema,
             SchemaDefinition,
             SchemaExporter,
-            SchemaLoader,
             SchemaStrategy,
             SchemaValidationErrorDetail,
             SchemaValidationResult,
@@ -262,11 +189,10 @@ class TestPublicApi:
         assert all(
             [
                 LLMExtensions,
-                RefResolver,
+                InMemoryRefResolver,
                 ResolvedSchema,
                 SchemaDefinition,
                 SchemaExporter,
-                SchemaLoader,
                 SchemaStrategy,
                 SchemaValidationErrorDetail,
                 SchemaValidationResult,

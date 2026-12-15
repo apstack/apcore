@@ -1,37 +1,14 @@
-//! Runtime feature-toggle + per-instance isolation — end-to-end demo (issue #71).
+//! Enable and disable registered capabilities through the owning Registry.
 //!
-//! apcore is a standalone product: this example governs real tool calls through
-//! the execution pipeline, with NO framework integration required. It
-//! demonstrates the `system.control.toggle_feature` capability via the `APCore`
-//! convenience methods (`client.disable` / `client.enable`):
-//!
-//! 1. registers real `executor.*` tools on an `APCore` instance,
-//! 2. calls a tool and gets a real result,
-//! 3. disables it — the next call fails with `ErrorCode::ModuleDisabled` while a
-//!    *different* tool keeps working,
-//! 4. re-enables it — the call works again, and
-//! 5. proves per-instance isolation (#71): two independent `APCore` instances
-//!    each register the same tool; disabling it on instance A blocks A's call
-//!    while instance B's identical call still succeeds. Each instance owns its
-//!    own `ToggleState` (locked cross-language by
-//!    `conformance/fixtures/toggle_state_isolation.json`).
-//!
-//! Toggle control requires `sys_modules` (and `sys_modules.events`) enabled in
-//! config, so the example constructs that `Config` itself.
-//!
-//! Each step carries its expected outcome, so this example doubles as a smoke
-//! test: it exits non-zero if any step drifts from the cross-language contract.
-//!
-//! Run (from the apcore-rust repo root):
-//!     cargo run --example feature_toggle
+//! Run with `cargo run --example feature_toggle`.
 
-use apcore::config::Config;
 use apcore::context::Context;
 use apcore::errors::{ErrorCode, ModuleError};
 use apcore::module::Module;
-use apcore::APCore;
+use apcore::{APCore, AllowAllAuthorizer, GovernedClientOptions, GovernedConfig, NoopAuditSink};
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 /// A trivial tool module that returns a canned result — stands in for a real
 /// `executor.*` capability so the demo exercises actual execution.
@@ -56,17 +33,16 @@ impl Module for Tool {
     }
 }
 
-/// Config with sys_modules + events enabled — required for toggle control.
-fn sys_config() -> Config {
-    let mut config = Config::default();
-    config.set("sys_modules.enabled", json!(true));
-    config.set("sys_modules.events.enabled", json!(true));
-    config
-}
-
-/// Build a client with two real CRM tools registered.
+/// Build an in-memory client and register two tools.
 fn build_client() -> APCore {
-    let client = APCore::with_config(sys_config());
+    let mut governed_config = GovernedConfig::default();
+    governed_config.authorizer = Some(Arc::new(AllowAllAuthorizer));
+    governed_config.audit_sink = Some(Arc::new(NoopAuditSink));
+    let client = APCore::in_memory_governed(GovernedClientOptions {
+        registry: None,
+        governed_config,
+        middlewares: Vec::new(),
+    });
     client
         .register(
             "executor.crm.read",
@@ -137,7 +113,7 @@ impl Checker {
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     println!("Runtime feature-toggle + per-instance isolation — end-to-end demo (issue #71)");
-    println!("Real tool calls through APCore; disable/enable via system.control.toggle_feature");
+    println!("Real tool calls through APCore with Registry-owned enabled state");
     println!("{}", "=".repeat(92));
     println!("  {:<7}{:<46}{:<10}DETAIL", "RESULT", "STEP", "OUTCOME");
     println!("{}", "-".repeat(92));
@@ -151,8 +127,8 @@ async fn main() -> std::process::ExitCode {
     chk.check("1. read works before toggle", &r, true);
 
     client
-        .disable("executor.crm.read", Some("incident-1234"))
-        .await
+        .registry()
+        .disable("executor.crm.read")
         .expect("disable executor.crm.read");
     let r = call_tool(&client, "executor.crm.read").await;
     chk.check("2. read disabled -> blocked", &r, false);
@@ -162,8 +138,8 @@ async fn main() -> std::process::ExitCode {
     chk.check("3. different tool still works", &r, true);
 
     client
-        .enable("executor.crm.read", Some("incident resolved"))
-        .await
+        .registry()
+        .enable("executor.crm.read")
         .expect("enable executor.crm.read");
     let r = call_tool(&client, "executor.crm.read").await;
     chk.check("4. read re-enabled -> works", &r, true);
@@ -172,8 +148,8 @@ async fn main() -> std::process::ExitCode {
     let client_a = build_client();
     let client_b = build_client();
     client_a
-        .disable("executor.crm.read", Some("A-only maintenance"))
-        .await
+        .registry()
+        .disable("executor.crm.read")
         .expect("disable on instance A");
 
     let r = call_tool(&client_a, "executor.crm.read").await;

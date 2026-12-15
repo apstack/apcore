@@ -89,9 +89,7 @@ struct Registration {
 /// The cross-language contract (`Contract: APCore.remove`) removes by IDENTITY:
 /// apcore-python and apcore-typescript take the middleware object and compare
 /// with `is` / `===`. Rust cannot take the object back — `use_middleware`
-/// consumes the `Box` — so the handle is the identity the caller keeps. Mirrors
-/// [`SubscriberHandle`](crate::events::SubscriberHandle), which exists for the
-/// same reason on the event bus.
+/// consumes the `Box` — so the handle is the identity the caller keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MiddlewareHandle(u64);
 
@@ -126,10 +124,7 @@ impl MiddlewareManager {
 
     /// Add an already-shared middleware handle to the pipeline.
     ///
-    /// Identical to [`Self::add`] except the caller keeps a reference. Used by
-    /// [`ExtensionManager::apply`](crate::extensions::ExtensionManager::apply),
-    /// which retains its registrations so a second `apply` wires the same set
-    /// again (D-78).
+    /// The caller retains a reference to the middleware.
     ///
     /// # Errors
     ///
@@ -356,9 +351,7 @@ impl MiddlewareManager {
     }
 
     /// Return the first middleware in the chain whose `name()` matches, as a
-    /// shared handle. Used by the extension-application path to locate an
-    /// existing `TracingMiddleware` and reconfigure its exporter in place
-    /// rather than appending a duplicate (sync finding A-D-18).
+    /// shared handle.
     pub fn find_by_name(&self, name: &str) -> Option<Arc<dyn Middleware>> {
         let mws = self.middlewares.lock();
         mws.iter().find(|m| m.name() == name).map(Arc::clone)

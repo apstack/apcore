@@ -8,21 +8,11 @@
 import { describe, it, expect } from 'vitest';
 import {
   ACLDeniedError,
-  ACLRuleError,
   ApprovalDeniedError,
   ApprovalPendingError,
   ApprovalTimeoutError,
-  BindingCallableNotFoundError,
-  BindingFileInvalidError,
-  BindingInvalidTargetError,
-  BindingModuleNotFoundError,
-  BindingNotCallableError,
-  BindingSchemaInferenceFailedError,
-  BindingSchemaMissingError,
-  BindingSchemaModeConflictError,
   CallDepthExceededError,
   CallFrequencyExceededError,
-  CircuitBreakerOpenError,
   CircularCallError,
   CircularDependencyError,
   ConfigBindError,
@@ -55,11 +45,9 @@ import {
   SchemaNotFoundError,
   SchemaParseError,
   SchemaValidationError,
-  SysModuleRegistrationError,
-  TaskLimitExceededError,
   VersionConstraintError,
 } from '../src/errors.js';
-import { ConfigurationError } from '../src/pipeline-config.js';
+import { ConfigurationError } from '../src/pipeline.js';
 import {
   PipelineAbortError,
   PipelineDependencyError,
@@ -96,10 +84,7 @@ describe('ErrorOptions forwarding — exercises the truthy branch on every subcl
   });
   it('ConfigError forwards options', () => {
     expectAllFieldsForwarded(new ConfigError('m', fullOpts));
-  });
-  it('ACLRuleError forwards options', () => {
-    expectAllFieldsForwarded(new ACLRuleError('m', fullOpts));
-  });
+  });;
   it('ACLDeniedError forwards options', () => {
     expectAllFieldsForwarded(new ACLDeniedError('caller', 'target', fullOpts));
   });
@@ -137,43 +122,13 @@ describe('ErrorOptions forwarding — exercises the truthy branch on every subcl
   });
   it('InvalidInputError forwards options', () => {
     expectAllFieldsForwarded(new InvalidInputError('m', fullOpts));
-  });
-  it('BindingInvalidTargetError forwards options', () => {
-    expectAllFieldsForwarded(new BindingInvalidTargetError('t', fullOpts));
-  });
-  it('BindingModuleNotFoundError forwards options', () => {
-    expectAllFieldsForwarded(new BindingModuleNotFoundError('p', fullOpts));
-  });
-  it('BindingCallableNotFoundError forwards options', () => {
-    expectAllFieldsForwarded(new BindingCallableNotFoundError('c', 'p', fullOpts));
-  });
-  it('BindingNotCallableError forwards options', () => {
-    expectAllFieldsForwarded(new BindingNotCallableError('t', fullOpts));
-  });
-  it('BindingSchemaInferenceFailedError forwards options', () => {
-    expectAllFieldsForwarded(
-      new BindingSchemaInferenceFailedError('t', 'm', 'f', undefined, fullOpts),
-    );
-  });
-  it('BindingSchemaMissingError forwards options', () => {
-    expectAllFieldsForwarded(
-      new BindingSchemaMissingError('t', 'm', 'f', undefined, fullOpts),
-    );
-  });
-  it('BindingSchemaModeConflictError forwards options', () => {
-    expectAllFieldsForwarded(
-      new BindingSchemaModeConflictError('m', ['a', 'b'], 'f', fullOpts),
-    );
-  });
+  });;;;;;;;
   it('FuncMissingTypeHintError forwards options', () => {
     expectAllFieldsForwarded(new FuncMissingTypeHintError('fn', 'p', fullOpts));
   });
   it('FuncMissingReturnTypeError forwards options', () => {
     expectAllFieldsForwarded(new FuncMissingReturnTypeError('fn', fullOpts));
-  });
-  it('BindingFileInvalidError forwards options', () => {
-    expectAllFieldsForwarded(new BindingFileInvalidError('p', 'r', fullOpts));
-  });
+  });;
   it('CircularDependencyError forwards options', () => {
     expectAllFieldsForwarded(new CircularDependencyError(['a', 'b'], fullOpts));
   });
@@ -226,10 +181,7 @@ describe('ErrorOptions forwarding — exercises the truthy branch on every subcl
   });
   it('ErrorFormatterDuplicateError forwards options', () => {
     expectAllFieldsForwarded(new ErrorFormatterDuplicateError('a', fullOpts));
-  });
-  it('TaskLimitExceededError forwards options', () => {
-    expectAllFieldsForwarded(new TaskLimitExceededError(10, fullOpts));
-  });
+  });;
   it('VersionConstraintError forwards options', () => {
     expectAllFieldsForwarded(new VersionConstraintError('>=', 'reason', fullOpts));
   });
@@ -240,26 +192,13 @@ describe('ErrorOptions forwarding — exercises the truthy branch on every subcl
   });
   it('InvalidSegmentError forwards options', () => {
     expectAllFieldsForwarded(new InvalidSegmentError('p', 'cls', 'seg', fullOpts));
-  });
-  it('CircuitBreakerOpenError forwards options', () => {
-    expectAllFieldsForwarded(new CircuitBreakerOpenError('m', 'caller', fullOpts));
-  });
+  });;
   it('IdTooLongError forwards options', () => {
     expectAllFieldsForwarded(new IdTooLongError('p', 'm', fullOpts));
   });
   it('ModuleReloadConflictError forwards options', () => {
     expectAllFieldsForwarded(new ModuleReloadConflictError(fullOpts));
-  });
-  it('SysModuleRegistrationError forwards options.cause when no positional cause is given', () => {
-    const err = new SysModuleRegistrationError('m', undefined, fullOpts);
-    // SysModuleRegistrationError prefers a positional cause but falls back to options.cause.
-    expect(err.cause).toBe(fullOpts.cause);
-    expect(err.traceId).toBe(fullOpts.traceId);
-    expect(err.retryable).toBe(fullOpts.retryable);
-    expect(err.aiGuidance).toBe(fullOpts.aiGuidance);
-    expect(err.userFixable).toBe(fullOpts.userFixable);
-    expect(err.suggestion).toBe(fullOpts.suggestion);
-  });
+  });;
 
   it('ModuleError.toJSON() includes every optional field when populated', () => {
     const err = new ModuleError(

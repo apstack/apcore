@@ -17,7 +17,7 @@ wire codes. Behind that, `pipeline_step_middleware.json` declared `wrapped_in` a
 no driver read it — removing the `MiddlewareChainError` wrapping from two SDKs left
 every test passing.
 
-    python3 conformance/check_expected_keys_read.py [--sdk-root DIR] [--strict]
+    python3 conformance/check_expected_keys_read.py [--sdk-root DIR] [--kit-root DIR] [--strict]
                                                     [--baseline] [--write-baseline]
 
 Only TOP-LEVEL keys of `expected` are checked. Those are assertion names. Keys
@@ -35,15 +35,33 @@ import argparse
 import json
 import re
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 if __package__:
+    from .check_driver_coverage import (
+        KIT_DRIVERS,
+        RETIRED_DRIVERS,
+        fixture_inventory,
+        fixture_reference,
+        loads_fixtures,
+        paired_driver,
+        rewritten_fixture_target,
+    )
     from .sdk_layout import sdk_dir
 else:
+    from check_driver_coverage import (
+        KIT_DRIVERS,
+        RETIRED_DRIVERS,
+        fixture_inventory,
+        fixture_reference,
+        loads_fixtures,
+        paired_driver,
+        rewritten_fixture_target,
+    )
     from sdk_layout import sdk_dir
 
 REPO = Path(__file__).resolve().parent.parent
-FIXTURES = REPO / "conformance" / "fixtures"
 BASELINE = REPO / "conformance" / "expected_keys_baseline.json"
 ALLOWLIST = REPO / "conformance" / "expected_keys_allowlist.json"
 
@@ -51,6 +69,18 @@ SDKS = {
     "python": ("apcore-python", ".py"),
     "typescript": ("apcore-typescript", ".ts"),
     "rust": ("apcore-rust", ".rs"),
+}
+
+# Mixed fixtures retain their Core assertions. These named companion cases
+# carry only expectations that belong to Kit's concrete host policy layer.
+KIT_COMPANIONS = {
+    "identity_delegation": (
+        "conformance/config/identity_delegation_acl.json", {"effect"}, {
+            "python": "python/tests/config/test_acl_evaluation_scoping.py",
+            "typescript": "typescript/tests/config/acl-decision-conformance.test.ts",
+            "rust": "rust/tests/config/acl_evaluation.rs",
+        }
+    ),
 }
 
 
@@ -150,6 +180,74 @@ def top_level_expected_keys(fixture: dict) -> set[str]:
     return keys
 
 
+def companion_expectations(archive: dict, fixture: dict, keys: set[str]) -> dict:
+    """Require a companion to preserve every selected case's input and expected value."""
+    selected = {}
+    for case in archive["test_cases"]:
+        expected = {key: value for key, value in case["expected"].items() if key in keys}
+        if expected:
+            selected[case["id"]] = {"id": case["id"], "input": case["input"], "expected": expected}
+    supplied = {case["id"]: case for case in fixture["test_cases"]}
+    if not selected or supplied != selected or len(supplied) != len(fixture["test_cases"]):
+        raise ValueError("Kit companion does not match the archived case inputs and declared expectations")
+    return fixture
+
+
+def expectation_groups(
+    path: Path, sdk_root: Path, kit_root: Path | None,
+) -> Iterator[tuple[str, set[str], dict[str, str]]]:
+    """Yield fixture names, expectation keys, and drivers that load that exact fixture."""
+    if rewritten_fixture_target(path):
+        # The successor is already in the inventory with its governed assertions.
+        return
+    archive = json.loads(path.read_text(encoding="utf-8"))
+    core_text = drivers_for(sdk_root, path.stem)
+    core_keys = top_level_expected_keys(archive)
+    if kit_root is None:
+        yield path.name, core_keys, core_text
+        return
+
+    core_sdks = set(SDKS)
+    paired: dict[str, dict[str, str]] = {}
+    for sdk in SDKS:
+        identity = path.stem, sdk
+        if identity in RETIRED_DRIVERS:
+            core_sdks.remove(sdk)
+        if owner := KIT_DRIVERS.get(identity):
+            driver = paired_driver(path, kit_root, owner)
+            sources = [driver, *(kit_root / name for name in owner.extra_tests)]
+            paired.setdefault(owner.fixture, {})[sdk] = "\n".join(
+                source.read_text(encoding="utf-8") for source in sources
+            )
+            core_sdks.remove(sdk)
+
+    if companion := KIT_COMPANIONS.get(path.stem):
+        relative, keys, drivers = companion
+        fixture = kit_root / relative
+        document = companion_expectations(archive, json.loads(fixture.read_text(encoding="utf-8")), keys)
+        sources = {}
+        for sdk, name in drivers.items():
+            source = kit_root / name
+            text = source.read_text(encoding="utf-8")
+            if not fixture_reference(fixture.stem).search(text) or not loads_fixtures(text, source.suffix):
+                raise ValueError(f"{source}: does not load {fixture.name}")
+            sources[sdk] = text
+        core_keys -= keys
+        yield f"kit/{relative}", top_level_expected_keys(document), sources
+
+    retained_sources = {sdk: text for sdk, text in core_text.items() if sdk in core_sdks}
+    for relative, sources in paired.items():
+        fixture = json.loads((kit_root / relative).read_text(encoding="utf-8"))
+        if core_sdks and fixture == archive:
+            # While SDKs migrate independently they can drive identical fixture copies.
+            # An expected key is covered if any SDK reads it from that same contract.
+            retained_sources.update(sources)
+        else:
+            yield f"kit/{relative}", top_level_expected_keys(fixture), sources
+    if core_sdks:
+        yield path.name, core_keys, retained_sources
+
+
 def load_allowlist() -> dict[str, set[str]]:
     if not ALLOWLIST.is_file():
         return {}
@@ -160,6 +258,8 @@ def load_allowlist() -> dict[str, set[str]]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--sdk-root", type=Path, default=REPO)
+    ap.add_argument("--kit-root", type=Path, help="paired Kit checkout for migrated fixture expectations")
+    ap.add_argument("--archive-root", type=Path, help="baseline fixture directory for files moved out of Core")
     ap.add_argument("--strict", action="store_true", help="exit 1 on any unread key")
     ap.add_argument("--baseline", action="store_true",
                     help="exit 1 only on keys not in expected_keys_baseline.json")
@@ -176,28 +276,35 @@ def main() -> int:
     unread: dict[str, list[str]] = {}
     stale_allow: list[str] = []
     total_keys = 0
+    total_fixtures = 0
 
-    for path in sorted(FIXTURES.glob("*.json")):
-        stem = path.name
-        fixture = json.loads(path.read_text())
-        # Scoped per fixture: only the files that load THIS one may vouch for
-        # its keys.
-        text = drivers_for(args.sdk_root, path.stem)
-        keys = top_level_expected_keys(fixture)
-        wholesale = asserts_wholesale(text)
-        total_keys += len(keys)
-        allowed = allow.get(stem, set())
-        missing = [] if wholesale else sorted(k for k in keys if not is_read(k, text))
-        for k in sorted(allowed & set(keys)):
-            if wholesale or is_read(k, text):
-                stale_allow.append(f"{stem}: {k}")
-        flagged = [k for k in missing if k not in allowed]
-        if flagged:
-            unread[stem] = flagged
+    try:
+        fixtures = fixture_inventory(args.archive_root)
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+    for path in fixtures:
+        try:
+            for stem, keys, text in expectation_groups(path, args.sdk_root, args.kit_root):
+                wholesale = asserts_wholesale(text)
+                total_keys += len(keys)
+                total_fixtures += 1
+                allowed = allow.get(stem, set())
+                missing = [] if wholesale else sorted(k for k in keys if not is_read(k, text))
+                for k in sorted(allowed & keys):
+                    if wholesale or is_read(k, text):
+                        stale_allow.append(f"{stem}: {k}")
+                flagged = [k for k in missing if k not in allowed]
+                if flagged:
+                    unread[stem] = flagged
+        except (OSError, UnicodeError, ValueError, KeyError, TypeError) as exc:
+            print(f"{path.name}: {exc}", file=sys.stderr)
+            return 1
 
     flagged_total = sum(len(v) for v in unread.values())
     print(f"{total_keys} top-level `expected` keys across "
-          f"{len(list(FIXTURES.glob('*.json')))} fixtures — "
+          f"{total_fixtures} fixtures — "
           f"{flagged_total} read by no driver, in {len(unread)} fixtures")
 
     if args.write_baseline:

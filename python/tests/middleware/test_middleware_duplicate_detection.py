@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from apcore.context import Context
-from apcore.middleware import Middleware, MiddlewareManager, RetryMiddleware
+from apcore.middleware import Middleware, MiddlewareManager
 
 
 class _NoopMiddleware(Middleware):
@@ -27,40 +27,40 @@ class _NoopMiddleware(Middleware):
 def test_first_registration_no_warning(caplog: pytest.LogCaptureFixture) -> None:
     mgr = MiddlewareManager()
     with caplog.at_level(logging.WARNING):
-        mgr.use(RetryMiddleware())
+        mgr.use(_NoopMiddleware())
     assert not any(r.levelno == logging.WARNING for r in caplog.records)
 
 
 def test_duplicate_emits_warning(caplog: pytest.LogCaptureFixture) -> None:
     mgr = MiddlewareManager()
-    mgr.use(RetryMiddleware())
+    mgr.use(_NoopMiddleware())
     with caplog.at_level(logging.WARNING):
-        mgr.use(RetryMiddleware())
+        mgr.use(_NoopMiddleware())
     warns = [r.message for r in caplog.records if r.levelno == logging.WARNING]
-    assert any("RetryMiddleware" in m for m in warns)
+    assert any("_NoopMiddleware" in m for m in warns)
 
 
 def test_allow_duplicate_suppresses_warning(caplog: pytest.LogCaptureFixture) -> None:
     mgr = MiddlewareManager()
-    mgr.use(RetryMiddleware())
+    mgr.use(_NoopMiddleware())
     with caplog.at_level(logging.WARNING):
-        mgr.use(RetryMiddleware(), allow_duplicate=True)
+        mgr.use(_NoopMiddleware(), allow_duplicate=True)
     assert not any(r.levelno == logging.WARNING for r in caplog.records)
 
 
 def test_distinct_identity_keys_no_warning(caplog: pytest.LogCaptureFixture) -> None:
     mgr = MiddlewareManager()
-    mgr.use(RetryMiddleware(), identity_key="ext.myapp.retry.http")
+    mgr.use(_NoopMiddleware(), identity_key="ext.myapp.retry.http")
     with caplog.at_level(logging.WARNING):
-        mgr.use(RetryMiddleware(), identity_key="ext.myapp.retry.db")
+        mgr.use(_NoopMiddleware(), identity_key="ext.myapp.retry.db")
     assert not any(r.levelno == logging.WARNING for r in caplog.records)
 
 
 def test_same_identity_key_warns(caplog: pytest.LogCaptureFixture) -> None:
     mgr = MiddlewareManager()
-    mgr.use(RetryMiddleware(), identity_key="ext.myapp.retry")
+    mgr.use(_NoopMiddleware(), identity_key="ext.myapp.retry")
     with caplog.at_level(logging.WARNING):
-        mgr.use(RetryMiddleware(), identity_key="ext.myapp.retry")
+        mgr.use(_NoopMiddleware(), identity_key="ext.myapp.retry")
     warns = [r.message for r in caplog.records if r.levelno == logging.WARNING]
     assert any("ext.myapp.retry" in m for m in warns)
 

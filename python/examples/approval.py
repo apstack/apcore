@@ -2,7 +2,7 @@
 
 apcore is a standalone product: this example runs real tool calls through the
 execution pipeline, with NO framework integration required. It is the natural
-companion to `examples/acl_agent_governance.py` — ACL governs *who* may call a
+companion to the ACL example in `apcore-kit/python/examples/app` — ACL governs *who* may call a
 tool; Approval is the *human-in-the-loop gate* for the sensitive ones. The gate
 fires at Executor Step 5, after ACL passes and before middleware runs. See the
 spec repo's `docs/features/approval-system.md`.

@@ -1,23 +1,48 @@
-import { describe, it, expect } from 'vitest';
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../../src/audit.js';
+import { describe, it, expect, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Executor } from '../../src/executor.js';
+import { DenyAllAuthorizer } from '../../src/authorizer.js';
 import { FunctionModule } from '../../src/decorator.js';
 import { Registry } from '../../src/registry/registry.js';
 import { Middleware } from '../../src/middleware/base.js';
 import { Context, createIdentity } from '../../src/context.js';
-import { InMemoryExporter, TracingMiddleware } from '../../src/observability/tracing.js';
-import { MetricsCollector, MetricsMiddleware } from '../../src/observability/metrics.js';
 import {
   ModuleNotFoundError,
+  ModuleError,
   SchemaValidationError,
   ACLDeniedError,
 } from '../../src/errors.js';
-import { ACL } from '../../src/acl.js';
+
 
 describe('Error Propagation', () => {
+  it('adds invocation context to governed module errors', async () => {
+    const registry = new Registry();
+    const moduleId = 'shop.orders';
+    await registry.register(moduleId, new FunctionModule({
+      execute: () => { throw new ModuleError('GENERAL_INVALID_INPUT', 'Out of stock'); },
+      moduleId,
+      inputSchema: Type.Object({}),
+      outputSchema: Type.Object({}),
+      description: 'Report an order error',
+    }));
+    const executor = new Executor({
+      registry,
+      authorizer: new LocalTestAuthorizer(),
+      auditSink: new LocalTestAuditSink(),
+    });
+    const context = Context.create();
+    await expect(executor.call(moduleId, {}, context)).rejects.toMatchObject({
+      code: 'GENERAL_INVALID_INPUT',
+      traceId: context.traceId,
+      details: { module_id: moduleId, call_chain: [moduleId] },
+    });
+  });
+
   it('ModuleNotFoundError for non-existent module', async () => {
     const registry = new Registry();
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     await expect(executor.call('non.existent')).rejects.toThrow(ModuleNotFoundError);
 
@@ -39,7 +64,7 @@ describe('Error Propagation', () => {
       description: 'Input validation test',
     }));
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     await expect(
       executor.call('validate.input', { name: 123 }),
@@ -67,14 +92,14 @@ describe('Error Propagation', () => {
       description: 'Output validation test',
     }));
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     await expect(
       executor.call('validate.output', {}),
     ).rejects.toThrow(SchemaValidationError);
   });
 
-  it('ACLDeniedError with tracing captures error span', async () => {
+  it('propagates ACLDeniedError before middleware', async () => {
     const registry = new Registry();
     registry.register('protected', new FunctionModule({
       execute: () => ({ data: 'secret' }),
@@ -84,27 +109,20 @@ describe('Error Propagation', () => {
       description: 'Protected module',
     }));
 
-    const acl = new ACL([
-      { callers: ['@external'], targets: ['protected'], effect: 'deny', description: 'block externals' },
-    ], 'allow');
-
-    const exporter = new InMemoryExporter();
+    const middleware = new Middleware();
+    const onError = vi.spyOn(middleware, 'onError');
     const executor = new Executor({
       registry,
-      middlewares: [new TracingMiddleware(exporter)],
-      acl,
+      authorizer: new DenyAllAuthorizer(),
+      auditSink: new LocalTestAuditSink(),
+      middlewares: [middleware],
     });
 
-    // ACL check happens BEFORE middleware before(), so tracing won't capture it
-    // The span is created in before() but ACL check is at step 4 (after middleware before)
-    // Actually looking at executor.call: step 4 is ACL, step 6 is middleware before
-    // Wait - step 6 is middleware before, but step 4 (ACL) happens before middleware
-    // So tracing middleware won't have a span for ACL errors
-    // Let's just verify the error is thrown
     await expect(executor.call('protected')).rejects.toThrow(ACLDeniedError);
+    expect(onError).not.toHaveBeenCalled();
   });
 
-  it('middleware onError recovery returns fallback output', async () => {
+  it('middleware observes the module error while the call retains the error outcome', async () => {
     const registry = new Registry();
     registry.register('failing', new FunctionModule({
       execute: () => { throw new Error('Module failed'); },
@@ -125,12 +143,14 @@ describe('Error Propagation', () => {
       }
     }
 
-    const executor = new Executor({ registry, middlewares: [new RecoveryMiddleware()] });
-    const result = await executor.call('failing', {});
-    expect(result).toEqual({ recovered: true });
+    const observer = new RecoveryMiddleware();
+    const onError = vi.spyOn(observer, 'onError');
+    const executor = new Executor({ registry, middlewares: [observer], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
+    await expect(executor.call('failing', {})).rejects.toThrow('Module failed');
+    expect(onError).toHaveBeenCalledExactlyOnceWith('failing', {}, expect.any(ModuleError), expect.any(Context));
   });
 
-  it('middleware onError cascade: reverse order, first recovery wins', async () => {
+  it('observes the same module error in reverse middleware order', async () => {
     const registry = new Registry();
     registry.register('failing', new FunctionModule({
       execute: () => { throw new Error('Module failed'); },
@@ -166,67 +186,9 @@ describe('Error Propagation', () => {
       }
     }
 
-    const executor = new Executor({ registry, middlewares: [new MW1(), new MW2()] });
-    const result = await executor.call('failing', {});
-
-    // onError is called in reverse order: MW2 first, then MW1
-    // First non-null return wins (MW2)
-    expect(callOrder[0]).toBe('mw2');
-    expect(result).toEqual({ recoveredBy: 'mw2' });
-  });
-
-  it('MetricsMiddleware records error metrics', async () => {
-    const registry = new Registry();
-    registry.register('error.mod', new FunctionModule({
-      execute: () => { throw new Error('Test error'); },
-      moduleId: 'error.mod',
-      inputSchema: Type.Object({}),
-      outputSchema: Type.Object({}),
-      description: 'Error module',
-    }));
-
-    const metrics = new MetricsCollector();
-    const executor = new Executor({ registry, middlewares: [new MetricsMiddleware(metrics)] });
-
-    await expect(executor.call('error.mod', {})).rejects.toThrow('Test error');
-
-    const snap = metrics.snapshot();
-    const counters = snap['counters'] as Record<string, number>;
-    expect(counters['apcore_module_calls_total|module_id=error.mod,status=error']).toBe(1);
-    // Pipeline wraps raw Error as ModuleExecuteError via propagateError
-    expect(counters['apcore_module_errors_total|error_code=MODULE_EXECUTE_ERROR,module_id=error.mod']).toBe(1);
-  });
-
-  it('full observability stack captures error metrics and tracing', async () => {
-    const registry = new Registry();
-    registry.register('obs.error', new FunctionModule({
-      execute: () => { throw new Error('Observable error'); },
-      moduleId: 'obs.error',
-      inputSchema: Type.Object({}),
-      outputSchema: Type.Object({}),
-      description: 'Observable error module',
-    }));
-
-    const metrics = new MetricsCollector();
-    const exporter = new InMemoryExporter();
-    const executor = new Executor({
-      registry,
-      middlewares: [new MetricsMiddleware(metrics), new TracingMiddleware(exporter)],
-    });
-
-    await expect(executor.call('obs.error', {})).rejects.toThrow('Observable error');
-
-    // Check metrics
-    const snap = metrics.snapshot();
-    const counters = snap['counters'] as Record<string, number>;
-    expect(counters['apcore_module_calls_total|module_id=obs.error,status=error']).toBe(1);
-
-    // Check tracing
-    const spans = exporter.getSpans();
-    expect(spans).toHaveLength(1);
-    expect(spans[0].status).toBe('error');
-    // Pipeline wraps raw Error as ModuleExecuteError
-    expect(spans[0].attributes['error_code']).toBe('MODULE_EXECUTE_ERROR');
+    const executor = new Executor({ registry, middlewares: [new MW1(), new MW2()], authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
+    await expect(executor.call('failing', {})).rejects.toThrow('Module failed');
+    expect(callOrder).toEqual(['mw2', 'mw1']);
   });
 
   it('SchemaValidationError includes field path, code, and message', async () => {
@@ -242,7 +204,7 @@ describe('Error Propagation', () => {
       description: 'Multi-field validation',
     }));
 
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 
     try {
       await executor.call('multi.validate', { name: 123, age: 'not_a_number' });

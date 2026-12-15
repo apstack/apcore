@@ -1,4 +1,3 @@
-import { AutoApproveHandler } from '../src/approval.js';
 /**
  * Spec-traced contract tests for the APCore unified client (TypeScript SDK).
  *
@@ -20,18 +19,19 @@ import { AutoApproveHandler } from '../src/approval.js';
 
 import { describe, it, expect } from 'vitest';
 import { Type } from '@sinclair/typebox';
-import { APCore } from '../src/full.js';
-import { Config } from '../src/config.js';
+import { APCore } from './fixtures/node-host.js';
+import { APCore as GovernedAPCore } from '../src/client.js';
+import { NoopAuditSink } from '../src/audit.js';
+import { AllowAllAuthorizer } from '../src/authorizer.js';
+import { TestConfig as Config } from './fixtures/settings-input.js';
 import { FunctionModule } from '../src/decorator.js';
 import {
   InvalidInputError,
   ModuleNotFoundError,
   SchemaValidationError,
-  SysModulesDisabledError,
   DuplicateModuleIdError,
   ConfigNotFoundError,
 } from '../src/errors.js';
-import type { ApCoreEvent, EventSubscriber } from '../src/events/emitter.js';
 import { Middleware } from '../src/middleware/index.js';
 import type { Context } from '../src/context.js';
 
@@ -41,13 +41,6 @@ import type { Context } from '../src/context.js';
 
 const AddInputSchema = Type.Object({ a: Type.Number(), b: Type.Number() });
 const AddOutputSchema = Type.Object({ sum: Type.Number() });
-
-/** Config with sys_modules + events enabled (production-like client). */
-function sysConfig(): Config {
-  return new Config({
-    sys_modules: { enabled: true, events: { enabled: true } },
-  });
-}
 
 /** Zero-config client with a single deterministic add module registered. */
 function clientWithModule(moduleId = 'math.add'): APCore {
@@ -72,16 +65,6 @@ class NoopMiddleware extends Middleware {
   override before(): null {
     return null;
   }
-}
-
-function makeEvent(eventType: string): ApCoreEvent {
-  return {
-    eventType,
-    moduleId: null,
-    timestamp: '2026-01-01T00:00:00Z',
-    severity: 'info',
-    data: {},
-  };
 }
 
 // ===========================================================================
@@ -245,127 +228,6 @@ describe('ApCoreClient.stop', () => {
 });
 
 // ===========================================================================
-// Contract: APCoreClient.on
-// ===========================================================================
-
-describe('APCoreClient.on', () => {
-  it('apcore_client.on.input.event_type.non_empty: empty subscription never fires for real event', () => {
-    const client = new APCore({ config: sysConfig() });
-    const received: ApCoreEvent[] = [];
-    client.on('', (e) => {
-      received.push(e);
-    });
-    expect(client.events).not.toBeNull();
-    client.events!.emit(makeEvent('apcore.registry.module_registered'));
-    expect(received).toEqual([]);
-  });
-
-  it('apcore_client.on.error.SYS_MODULES_DISABLED: on() without events raises typed error', () => {
-    const client = new APCore();
-    let caught: unknown;
-    try {
-      client.on('apcore.health.error_threshold_exceeded', () => undefined);
-    } catch (e) {
-      caught = e;
-    }
-    expect(caught).toBeInstanceOf(SysModulesDisabledError);
-    expect((caught as SysModulesDisabledError).code).toBe('SYS_MODULES_DISABLED');
-    expect((caught as Error).message).toContain('Events are not enabled');
-  });
-
-  it('apcore_client.on.property.thread_safe: >=8 concurrent subscriptions all fire', async () => {
-    const client = new APCore({ config: sysConfig() });
-    const counters = new Array(10).fill(0);
-    await Promise.all(
-      Array.from({ length: 10 }, (_, i) =>
-        Promise.resolve().then(() => {
-          client.on('evt.shared', () => {
-            counters[i] += 1;
-          });
-        }),
-      ),
-    );
-    expect(client.events).not.toBeNull();
-    client.events!.emit(makeEvent('evt.shared'));
-    await client.events!.flush();
-    expect(counters).toEqual(new Array(10).fill(1));
-  });
-
-  it('apcore_client.on.property.idempotent_false: same handler twice fires twice', async () => {
-    const client = new APCore({ config: sysConfig() });
-    const calls: number[] = [];
-    const handler = (): void => {
-      calls.push(1);
-    };
-    client.on('evt.dup', handler);
-    client.on('evt.dup', handler);
-    expect(client.events).not.toBeNull();
-    client.events!.emit(makeEvent('evt.dup'));
-    await client.events!.flush();
-    expect(calls.length).toBe(2);
-  });
-
-  it('apcore_client.on.returns.subscriber: returns a usable subscriber object', () => {
-    const client = new APCore({ config: sysConfig() });
-    const sub = client.on('evt.x', () => undefined);
-    // TS subscriber is a plain EventSubscriber object (no _CallbackSubscriber
-    // class, no `event_type` field). Assert it is a usable handle for off().
-    expect(sub).toBeDefined();
-    expect(typeof sub.onEvent).toBe('function');
-  });
-});
-
-// ===========================================================================
-// Contract: APCoreClient.off
-// ===========================================================================
-
-describe('APCoreClient.off', () => {
-  it('apcore_client.off.error.SYS_MODULES_DISABLED: off() without events raises typed error', () => {
-    const client = new APCore();
-    let caught: unknown;
-    try {
-      client.off({ onEvent: () => undefined });
-    } catch (e) {
-      caught = e;
-    }
-    expect(caught).toBeInstanceOf(SysModulesDisabledError);
-    expect((caught as SysModulesDisabledError).code).toBe('SYS_MODULES_DISABLED');
-  });
-
-  it('apcore_client.off.property.idempotent_true: double off() is a no-op', async () => {
-    const client = new APCore({ config: sysConfig() });
-    const calls: number[] = [];
-    const sub = client.on('evt.off', () => {
-      calls.push(1);
-    });
-    client.off(sub);
-    client.off(sub); // second off() must not throw
-    expect(client.events).not.toBeNull();
-    client.events!.emit(makeEvent('evt.off'));
-    await client.events!.flush();
-    expect(calls).toEqual([]);
-  });
-
-  it('apcore_client.off.property.thread_safe: >=8 concurrent unsubscribes all removed', async () => {
-    const client = new APCore({ config: sysConfig() });
-    const calls = new Array(10).fill(0);
-    const subs: EventSubscriber[] = [];
-    for (let i = 0; i < 10; i++) {
-      subs.push(
-        client.on('evt.toff', () => {
-          calls[i] += 1;
-        }),
-      );
-    }
-    await Promise.all(subs.map((s) => Promise.resolve().then(() => client.off(s))));
-    expect(client.events).not.toBeNull();
-    client.events!.emit(makeEvent('evt.toff'));
-    await client.events!.flush();
-    expect(calls).toEqual(new Array(10).fill(0));
-  });
-});
-
-// ===========================================================================
 // Contract: APCoreClient.stream
 // ===========================================================================
 
@@ -510,137 +372,19 @@ describe('APCoreClient.validate', () => {
 });
 
 // ===========================================================================
-// Contract: APCoreClient.disable
-// ===========================================================================
-
-describe('APCoreClient.disable', () => {
-  it('apcore_client.disable.error.SYS_MODULES_DISABLED: disable() without sys_modules raises typed error', async () => {
-    const client = new APCore();
-    await client.disable('some.module').then(
-      () => {
-        throw new Error('expected rejection');
-      },
-      (e) => {
-        expect(e).toBeInstanceOf(SysModulesDisabledError);
-        expect((e as SysModulesDisabledError).code).toBe('SYS_MODULES_DISABLED');
-        expect((e as Error).message).toContain('sys_modules');
-      },
-    );
-  });
-
-  it('apcore_client.disable.input.reason.default: returns disabled result with default reason', async () => {
-    const client = new APCore({ config: sysConfig() });
-    client.executor.setApprovalHandler(new AutoApproveHandler());
-    client.module({
-      id: 'risky.module',
-      inputSchema: Type.Object({}),
-      outputSchema: Type.Object({}),
-      description: 'A risky module',
-      execute: () => ({}),
-    });
-    const result = await client.disable('risky.module');
-    expect(typeof result).toBe('object');
-    expect(result['module_id']).toBe('risky.module');
-    expect(result['enabled']).toBe(false);
-  });
-
-  it('apcore_client.disable.property.idempotent_true: disabling twice stays disabled', async () => {
-    const client = new APCore({ config: sysConfig() });
-    client.executor.setApprovalHandler(new AutoApproveHandler());
-    client.module({
-      id: 'risky.dup',
-      inputSchema: Type.Object({}),
-      outputSchema: Type.Object({}),
-      description: 'risky',
-      execute: () => ({}),
-    });
-    const first = await client.disable('risky.dup');
-    const second = await client.disable('risky.dup');
-    expect(first['enabled']).toBe(false);
-    expect(second['enabled']).toBe(false);
-  });
-});
-
-// ===========================================================================
-// Contract: APCoreClient.enable
-// ===========================================================================
-
-describe('APCoreClient.enable', () => {
-  it('apcore_client.enable.error.SYS_MODULES_DISABLED: enable() without sys_modules raises typed error', async () => {
-    const client = new APCore();
-    await client.enable('some.module').then(
-      () => {
-        throw new Error('expected rejection');
-      },
-      (e) => {
-        expect(e).toBeInstanceOf(SysModulesDisabledError);
-        expect((e as SysModulesDisabledError).code).toBe('SYS_MODULES_DISABLED');
-        expect((e as Error).message).toContain('sys_modules');
-      },
-    );
-  });
-
-  it('apcore_client.enable.input.reason.default: returns enabled result with default reason', async () => {
-    const client = new APCore({ config: sysConfig() });
-    client.executor.setApprovalHandler(new AutoApproveHandler());
-    client.module({
-      id: 'risky.enable',
-      inputSchema: Type.Object({}),
-      outputSchema: Type.Object({}),
-      description: 'risky',
-      execute: () => ({}),
-    });
-    await client.disable('risky.enable');
-    const result = await client.enable('risky.enable');
-    expect(typeof result).toBe('object');
-    expect(result['module_id']).toBe('risky.enable');
-    expect(result['enabled']).toBe(true);
-  });
-
-  it('apcore_client.enable.property.idempotent_true: enabling twice stays enabled', async () => {
-    const client = new APCore({ config: sysConfig() });
-    client.executor.setApprovalHandler(new AutoApproveHandler());
-    client.module({
-      id: 'risky.reenable',
-      inputSchema: Type.Object({}),
-      outputSchema: Type.Object({}),
-      description: 'risky',
-      execute: () => ({}),
-    });
-    const first = await client.enable('risky.reenable');
-    const second = await client.enable('risky.reenable');
-    expect(first['enabled']).toBe(true);
-    expect(second['enabled']).toBe(true);
-  });
-});
-
-// ===========================================================================
 // Contract: APCore.__init__  (TS constructor)
 // ===========================================================================
 
 describe('APCore.__init__', () => {
-  it('apcore_client.__init__.input.zero_config: zero-config creates registry+executor, no events', () => {
+  it('constructs synchronously without registering host controls', () => {
     const client = new APCore();
+    expect(client).toBeInstanceOf(APCore);
     expect(client.registry).not.toBeNull();
     expect(client.executor).not.toBeNull();
-    expect(client.events).toBeNull();
-  });
-
-  it('apcore_client.__init__.error.no_raise: construction never raises for sys_modules disabled', () => {
-    const client = new APCore({ config: new Config({ sys_modules: { enabled: false } }) });
-    expect(client).toBeInstanceOf(APCore);
-    expect(client.events).toBeNull();
-  });
-
-  it('apcore_client.__init__.property.async_false: construction is synchronous', () => {
-    const client = new APCore();
-    expect(client).toBeInstanceOf(APCore);
-  });
-
-  it('apcore_client.__init__.property.pure_false: sys_modules config has side effects', () => {
-    const client = new APCore({ config: sysConfig() });
-    expect(client.events).not.toBeNull();
-    expect(client.listModules().some((mid) => mid.startsWith('system.'))).toBe(true);
+    expect(client.listModules()).toEqual([]);
+    for (const api of ['on', 'off', 'events', 'enable', 'disable', 'sysModulesErrors']) {
+      expect(client).not.toHaveProperty(api);
+    }
   });
 });
 
@@ -961,19 +705,24 @@ describe('APCore.use', () => {
 });
 
 // ===========================================================================
-// Contract: APCore.use_before
+// Contract: APCore governed input normalization
 // ===========================================================================
 
-describe('APCore.use_before', () => {
-  it('apcore_client.use_before.returns.self: useBefore() returns the client', () => {
-    const client = new APCore();
-    const returned = client.useBefore(() => null);
-    expect(returned).toBe(client);
+describe('APCore governed input normalization', () => {
+  it('retires the mutable useBefore registration method', () => {
+    expect(new GovernedAPCore()).not.toHaveProperty('useBefore');
   });
 
-  it('apcore_client.use_before.side_effect.1.before_execute: before-callback runs before execute', async () => {
-    const client = new APCore();
+  it('runs the configured normalizer before execute', async () => {
     const order: string[] = [];
+    const client = GovernedAPCore.inMemory({
+      authorizer: new AllowAllAuthorizer(),
+      auditSink: new NoopAuditSink(),
+      normalizers: [(_moduleId, inputs) => {
+        order.push('normalize');
+        return inputs;
+      }],
+    });
     client.module({
       id: 'ord.mod',
       inputSchema: Type.Object({}),
@@ -984,32 +733,26 @@ describe('APCore.use_before', () => {
         return {};
       },
     });
-    client.useBefore(() => {
-      order.push('before');
-      return null;
-    });
     await client.call('ord.mod', {});
-    expect(order).toEqual(['before', 'execute']);
+    expect(order).toEqual(['normalize', 'execute']);
   });
 
-  it('apcore_client.use_before.property.idempotent_false: same callback twice fires twice', async () => {
-    const client = new APCore();
-    const fired: number[] = [];
+  it('applies each configured normalizer, in order, even when reused', async () => {
+    const surround = (_moduleId: string, inputs: Record<string, unknown>) =>
+      ({ text: `[${inputs['text']}]` });
+    const client = GovernedAPCore.inMemory({
+      authorizer: new AllowAllAuthorizer(),
+      auditSink: new NoopAuditSink(),
+      normalizers: [surround, surround],
+    });
     client.module({
       id: 'ord.dup',
-      inputSchema: Type.Object({}),
-      outputSchema: Type.Object({}),
+      inputSchema: Type.Object({ text: Type.String() }),
+      outputSchema: Type.Object({ text: Type.String() }),
       description: 'ordered',
-      execute: () => ({}),
+      execute: (inputs) => inputs,
     });
-    const cb = (): null => {
-      fired.push(1);
-      return null;
-    };
-    client.useBefore(cb);
-    client.useBefore(cb);
-    await client.call('ord.dup', {});
-    expect(fired.length).toBe(2);
+    await expect(client.call('ord.dup', { text: 'x' })).resolves.toEqual({ text: '[[x]]' });
   });
 });
 

@@ -7,7 +7,7 @@ import {
   parseDependencies,
   mergeModuleMetadata,
   loadIdMap,
-} from '../../src/registry/metadata.js';
+} from '../fixtures/legacy-metadata.js';
 import { ConfigError, ConfigNotFoundError } from '../../src/errors.js';
 import { createAnnotations } from '../../src/module.js';
 import { Registry } from '../../src/registry/registry.js';

@@ -91,6 +91,11 @@ def iter_files(paths: list[str]):
             yield target
         elif target.is_dir():
             for path in sorted(target.rglob("*")):
+                # `docs/llms-full.txt` is generated from the docs tree; checking the
+                # aggregate would re-report every allowlisted source sentence under
+                # a path no one can edit. The source files are checked directly.
+                if path.name == "llms-full.txt":
+                    continue
                 if path.is_file() and path.suffix in SUFFIXES:
                     yield path
 

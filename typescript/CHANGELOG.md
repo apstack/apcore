@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- Move the `apcore-js/compiler` and `apcore-js/discovery` entry points to `apcore-kit/toolkit`. Core drops its TypeScript compiler peer dependency.
+- Remove the `apcore-js/observability` implementation. Use `apcore-js/perception` for bounded in-memory history and alerts, and `apcore-kit/ops` for metrics, Prometheus text, and usage exports.
+- Remove `apcore-js/events` and the event delivery runtime from the Core distribution. Use `apcore-kit/runtime` for in-memory subscriptions, retry, and dead-letter delivery.
+- Remove the Executor's event sink option and setter. Use `Executor.addObserver` or Kit's `attachEventEmitter` to receive governance and stream observations.
+- Remove `apcore-js/config`. Use `apcore-kit/config` for YAML, namespace registration, and environment dispatch.
+- Remove `apcore-js/full` and the YAML peer. The npm build starts from the portable exports. Use Kit's `app`, `config`, and `toolkit` subpaths for Node host assembly.
+
 ## [0.34.1] - 2026-12-02
 
 ### Fixed

@@ -1,21 +1,17 @@
-//! `Executor::governance_state()` — configured vs. actually wired.
-//!
-//! PROTOCOL_SPEC 6.6.5. The accessor exists because `acl.is_some()` is not the
-//! answer to "what is gating this registry": the gates are pipeline steps, and
-//! the `internal` / `testing` / `minimal` presets remove them. apcore-rust
-//! already exposed `acl`, `approval_handler` and `policy` as public fields —
-//! raw state with no defined semantics, which is precisely what an adapter
-//! would read to reach the wrong conclusion.
+//! Governed executor posture, provider reporting, and registration liveness.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use apcore::config::Config;
+use apcore::approval::{
+    ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult, ApprovalVerification,
+    GovernedApprovalHandler,
+};
 use apcore::context::Context;
 use apcore::module::{Module, ModuleAnnotations};
 use apcore::pipeline::{ExecutionStrategy, PipelineContext, Step, StepResult};
 use apcore::registry::registry::{ModuleDescriptor, Registry};
-use apcore::{ExecutionPolicy, Executor, ACL};
+use apcore::{DenyAllAuthorizer, ExecutionPolicy, Executor, GovernedConfig};
 use serde_json::json;
 
 fn registry_with(control: &[(&str, bool)], read: bool) -> Arc<Registry> {
@@ -76,11 +72,7 @@ fn register(registry: &Arc<Registry>, id: &str, requires_approval: bool) {
 }
 
 fn executor(registry: Arc<Registry>) -> Executor {
-    Executor::new(registry, Arc::new(Config::default()))
-}
-
-fn deny_all() -> ACL {
-    ACL::new(vec![], "deny", None)
+    Executor::new_default(registry)
 }
 
 #[test]
@@ -103,46 +95,31 @@ fn read_modules_only_is_not_a_control_surface() {
 }
 
 #[test]
-fn control_modules_with_no_gates() {
-    let mut ex = executor(registry_with(
-        &[("system.control.reload_module", true)],
-        true,
-    ));
-    ex.set_policy(Some(ExecutionPolicy::default().with_strict(false)));
-    let state = ex.governance_state();
+fn configured_non_strict_policy_still_wires_both_gates() {
+    let registry = registry_with(&[("system.control.reload_module", true)], true);
+    let mut config = GovernedConfig::default();
+    config.policy = Some(Arc::new(ExecutionPolicy::default().with_strict(false)));
+    let state = Executor::in_memory_governed(registry, config).governance_state();
     assert!(state.control_modules_registered);
-    assert!(state.unprotected_control_surface);
+    assert!(state.builtin_acl_gate_wired);
+    assert!(state.builtin_approval_gate_wired);
+    assert!(state.policy_strict);
+    assert!(!state.unprotected_control_surface);
 }
 
 #[test]
-fn acl_configured_and_wired_on_the_standard_strategy() {
-    let mut ex = executor(registry_with(
-        &[("system.control.reload_module", true)],
-        true,
-    ));
-    ex.set_acl(deny_all());
-    let state = ex.governance_state();
+fn authorizer_configured_and_wired() {
+    let registry = registry_with(&[("system.control.reload_module", true)], true);
+    let mut config = GovernedConfig::default();
+    config.authorizer = Some(Arc::new(DenyAllAuthorizer::default()));
+    let state = Executor::in_memory_governed(registry, config).governance_state();
     assert!(state.acl_configured);
     assert!(state.builtin_acl_gate_wired);
     assert!(!state.unprotected_control_surface);
 }
 
-#[test]
-fn acl_configured_but_the_internal_strategy_has_no_acl_step() {
-    // The case the accessor exists for. `acl.is_some()` reports this as
-    // protected; it is not.
-    let registry = registry_with(&[("system.control.reload_module", true)], true);
-    let mut ex = Executor::with_strategy_name(registry, Arc::new(Config::default()), "internal")
-        .expect("internal preset must exist");
-    ex.set_acl(deny_all());
-    let state = ex.governance_state();
-    assert!(state.acl_configured);
-    assert!(!state.builtin_acl_gate_wired);
-    assert!(state.unprotected_control_surface);
-}
-
-#[test]
-fn a_custom_step_named_acl_check_is_not_the_builtin_gate() {
+#[tokio::test]
+async fn a_custom_step_named_acl_check_cannot_replace_the_governed_gate() {
     // PROTOCOL_SPEC 6.6.5.2. A name test would set the flag here, and a false
     // `builtin_acl_gate_wired` is the one direction that must never happen: it
     // reports a gate that is not there. `Step::builtin_gate` defaults to
@@ -173,16 +150,21 @@ fn a_custom_step_named_acl_check_is_not_the_builtin_gate() {
     let registry = registry_with(&[("system.control.reload_module", true)], true);
     let strategy = ExecutionStrategy::new("lookalike", vec![Box::new(LookalikeAclCheck)])
         .expect("strategy should build");
-    let mut ex = Executor::with_strategy(registry, Arc::new(Config::default()), strategy);
-    ex.set_acl(deny_all());
-
+    let ex = executor(registry);
+    let denial = ex
+        .call_with_trace(
+            "system.control.reload_module",
+            json!({}),
+            None,
+            None,
+            Some(&strategy),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(denial.code, apcore::ErrorCode::PipelineConfigurationError);
     let state = ex.governance_state();
-    assert!(state.acl_configured);
-    assert!(
-        !state.builtin_acl_gate_wired,
-        "a step merely NAMED acl_check must not count as the gate"
-    );
-    assert!(state.unprotected_control_surface);
+    assert!(state.builtin_acl_gate_wired);
+    assert!(!state.acl_configured);
 }
 
 #[test]
@@ -192,8 +174,9 @@ fn a_handler_does_not_gate_an_unannotated_control_module() {
     // requires_approval, so a wired gate plus a handler gates nothing. The
     // v1.15.0 formula answered `false` here.
     let registry = registry_with(&[("system.control.custom_thing", false)], true);
-    let mut ex = executor(registry);
-    ex.set_approval_handler(Box::new(NeverCalledHandler));
+    let mut config = GovernedConfig::default();
+    config.approval_handler = Some(Arc::new(NeverCalledHandler));
+    let ex = Executor::in_memory_governed(registry, config);
 
     let state = ex.governance_state();
     assert!(state.approval_handler_configured);
@@ -205,8 +188,7 @@ fn a_handler_does_not_gate_an_unannotated_control_module() {
 #[test]
 fn strict_policy_does_not_gate_an_unannotated_control_module() {
     let registry = registry_with(&[("system.control.custom_thing", false)], true);
-    let mut ex = executor(registry);
-    ex.set_policy(Some(ExecutionPolicy::new(vec![]).with_strict(true)));
+    let ex = executor(registry);
 
     let state = ex.governance_state();
     assert!(state.policy_strict);
@@ -217,8 +199,9 @@ fn strict_policy_does_not_gate_an_unannotated_control_module() {
 #[test]
 fn all_annotated_with_a_handler_is_gated() {
     let registry = registry_with(&[("system.control.reload_module", true)], true);
-    let mut ex = executor(registry);
-    ex.set_approval_handler(Box::new(NeverCalledHandler));
+    let mut config = GovernedConfig::default();
+    config.approval_handler = Some(Arc::new(NeverCalledHandler));
+    let ex = Executor::in_memory_governed(registry, config);
 
     let state = ex.governance_state();
     assert!(state.all_control_modules_require_approval);
@@ -234,8 +217,9 @@ fn one_unannotated_control_module_is_a_hole_in_the_surface() {
         ],
         true,
     );
-    let mut ex = executor(registry);
-    ex.set_approval_handler(Box::new(NeverCalledHandler));
+    let mut config = GovernedConfig::default();
+    config.approval_handler = Some(Arc::new(NeverCalledHandler));
+    let ex = Executor::in_memory_governed(registry, config);
 
     let state = ex.governance_state();
     assert!(!state.all_control_modules_require_approval);
@@ -254,15 +238,14 @@ fn the_accessor_is_a_pure_read() {
 
 #[test]
 fn the_accessor_is_live_not_cached() {
-    let mut ex = executor(registry_with(
-        &[("system.control.reload_module", true)],
-        true,
-    ));
+    let registry = registry_with(&[("system.control.reload_module", true)], true);
+    let ex = executor(registry.clone());
     let before = ex.governance_state();
-    ex.set_acl(deny_all());
+    register(&registry, "system.control.example", false);
     let after = ex.governance_state();
-    assert!(!before.acl_configured);
-    assert!(after.acl_configured);
+
+    assert!(before.all_control_modules_require_approval);
+    assert!(!after.all_control_modules_require_approval);
 }
 
 /// Panics if invoked. `governance_state()` is a pure read (6.6.5.3): it reports
@@ -271,18 +254,28 @@ fn the_accessor_is_live_not_cached() {
 struct NeverCalledHandler;
 
 #[async_trait::async_trait]
-impl apcore::approval::ApprovalHandler for NeverCalledHandler {
+impl GovernedApprovalHandler for NeverCalledHandler {
     async fn request_approval(
         &self,
-        _request: &apcore::approval::ApprovalRequest,
-    ) -> Result<apcore::approval::ApprovalResult, apcore::errors::ModuleError> {
+        _request: &ApprovalRequest,
+    ) -> Result<ApprovalResult, apcore::ModuleError> {
         panic!("governance_state must not invoke the handler");
     }
 
-    async fn check_approval(
+    async fn verify_approval(
         &self,
-        _approval_id: &str,
-    ) -> Result<apcore::approval::ApprovalResult, apcore::errors::ModuleError> {
-        panic!("governance_state must not invoke the handler");
+        _: &str,
+        _: &ApprovalBinding,
+        _: i64,
+    ) -> Result<ApprovalVerification, apcore::ModuleError> {
+        panic!("governance_state must not invoke the handler")
+    }
+    async fn consume_approval(
+        &self,
+        _: &str,
+        _: &ApprovalBinding,
+        _: i64,
+    ) -> Result<ApprovalConsumeResult, apcore::ModuleError> {
+        panic!("governance_state must not invoke the handler")
     }
 }

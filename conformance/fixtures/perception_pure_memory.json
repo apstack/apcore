@@ -1,0 +1,180 @@
+{
+  "profile": "core",
+  "description": "Verify 0.35 pure-memory perception/ trio: bounded ErrorHistory eviction and fingerprint deduplication, zero-I/O UsageCollector windowed statistics, and ThresholdAlertMiddleware hysteresis callbacks without MetricsCollector, StorageBackend, or EventEmitter.",
+  "driver_contract": {
+    "notes": "Instantiate ErrorHistory, UsageCollector, and ThresholdAlertMiddleware directly from Core's perception module with zero external storage/exporter/metrics/event dependencies."
+  },
+  "test_cases": [
+    {
+      "id": "error_history_bounded_eviction_oldest_first",
+      "action": "error_history_evict",
+      "max_entries": 2,
+      "events": ["E1", "E2", "E3"],
+      "expected": {
+        "count": 2,
+        "evicted_oldest": true
+      }
+    },
+    {
+      "id": "error_history_fingerprint_dedup",
+      "action": "error_history_dedup",
+      "error_code": "ERR_CODE",
+      "module_id": "demo.mod",
+      "messages": [
+        "failed for id 550e8400-e29b-41d4-a716-446655440000",
+        "failed for id 123e4567-e89b-12d3-a456-426614174000"
+      ],
+      "expected": {
+        "unique_entries": 1,
+        "top_count": 2,
+        "fingerprint": "ad2e73334bca1297d6cd18f68f2435a34e7cd39ddd89a93e34d0a6945fbfcf34"
+      }
+    },
+    {
+      "id": "usage_collector_windowed_stats_pure_memory",
+      "action": "usage_stats",
+      "outcomes": ["ok", "ok", "error"],
+      "expected": {
+        "total_calls": 3,
+        "error_count": 1,
+        "error_rate_ge_0_3": true
+      }
+    },
+    {
+      "id": "threshold_alert_fires_on_error_rate_breach_via_callback",
+      "action": "alert_breach",
+      "error_rate_threshold": 0.5,
+      "min_calls": 2,
+      "outcomes": ["error", "error"],
+      "expected": {
+        "alerts_fired": 1,
+        "alert_metric": "error_rate"
+      }
+    },
+    {
+      "id": "threshold_alert_hysteresis_suppresses_repeated_alerts",
+      "action": "alert_hysteresis",
+      "error_rate_threshold": 0.5,
+      "clear_threshold": 0.25,
+      "min_calls": 2,
+      "outcomes": ["error", "error", "error", "error"],
+      "expected": {
+        "alerts_fired": 1
+      }
+    },
+    {
+      "id": "threshold_alert_recovers_and_refires",
+      "action": "alert_recover_and_refire",
+      "error_rate_threshold": 0.5,
+      "clear_threshold": 0.25,
+      "min_calls": 2,
+      "expected": {
+        "alerts_fired": 2
+      }
+    },
+    {
+      "id": "error_history_evicts_oldest_first",
+      "description": "When ErrorHistory is at max_total_entries capacity, recording a new error evicts the entry with the oldest last_seen_at timestamp.",
+      "input": {
+        "max_total_entries": 3,
+        "existing_entries": [
+          {
+            "module_id": "executor.a",
+            "code": "ERR_A",
+            "last_seen_at": "2026-01-01T10:00:00Z"
+          },
+          {
+            "module_id": "executor.b",
+            "code": "ERR_B",
+            "last_seen_at": "2026-01-01T11:00:00Z"
+          },
+          {
+            "module_id": "executor.c",
+            "code": "ERR_C",
+            "last_seen_at": "2026-01-01T12:00:00Z"
+          }
+        ],
+        "new_entry": {
+          "module_id": "executor.d",
+          "code": "ERR_D",
+          "last_seen_at": "2026-01-01T13:00:00Z"
+        }
+      },
+      "expected": {
+        "evicted_entry_code": "ERR_A",
+        "remaining_entry_codes": [
+          "ERR_B",
+          "ERR_C",
+          "ERR_D"
+        ],
+        "total_entries": 3
+      },
+      "action": "error_history_replay"
+    },
+    {
+      "id": "error_fingerprint_dedup_same_error",
+      "description": "Recording the same error (same code, module_id, and message) twice results in count=2, not two separate entries.",
+      "input": {
+        "records": [
+          {
+            "module_id": "executor.db.query",
+            "code": "DB_TIMEOUT",
+            "message": "connection timed out"
+          },
+          {
+            "module_id": "executor.db.query",
+            "code": "DB_TIMEOUT",
+            "message": "connection timed out"
+          }
+        ]
+      },
+      "expected": {
+        "total_entries": 1,
+        "entry_count": 2
+      },
+      "action": "error_history_replay"
+    },
+    {
+      "id": "error_fingerprint_normalization",
+      "description": "A message containing a UUID is normalized to <UUID> before fingerprint hashing, so two messages differing only by UUID produce the same fingerprint.",
+      "input": {
+        "module_id": "executor.auth",
+        "code": "TOKEN_INVALID",
+        "messages": [
+          "token a1b2c3d4-e5f6-7890-abcd-ef1234567890 is invalid",
+          "token 00000000-0000-0000-0000-000000000001 is invalid"
+        ]
+      },
+      "expected": {
+        "normalized_messages": [
+          "token <uuid> is invalid",
+          "token <uuid> is invalid"
+        ],
+        "fingerprints_equal": true
+      },
+      "action": "error_history_replay"
+    },
+    {
+      "id": "fingerprint_different_errors_no_collision",
+      "description": "Two errors with different error codes produce different fingerprints (no hash collision).",
+      "input": {
+        "entries": [
+          {
+            "module_id": "executor.db.query",
+            "code": "DB_TIMEOUT",
+            "message": "connection timed out"
+          },
+          {
+            "module_id": "executor.db.query",
+            "code": "DB_CONN_REFUSED",
+            "message": "connection timed out"
+          }
+        ]
+      },
+      "expected": {
+        "fingerprints_equal": false
+      },
+      "action": "error_history_replay"
+    }
+  ]
+}

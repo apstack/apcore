@@ -2,6 +2,8 @@
  * Middleware handling for successful outputs and invalid empty results.
  */
 
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../../src/audit.js';
 import { describe, it, expect } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Registry } from '../../src/registry/registry.js';
@@ -65,7 +67,7 @@ const VALUE_MODULE = {
 
 function build() {
   const registry = new Registry();
-  const executor = new Executor({ registry });
+  const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
   registry.registerInternal('executor.demo.void', VOID_MODULE);
   registry.registerInternal('executor.demo.value', VALUE_MODULE);
   return { registry, executor };
@@ -80,18 +82,18 @@ describe('middleware receives only valid execution outcomes', () => {
     await expect(executor.call('executor.demo.void', {}))
       .rejects.toMatchObject({ code: 'MODULE_EXECUTE_ERROR' });
 
-    expect(mw.beforeCalls).toEqual(['executor.demo.void']);
+    expect(mw.beforeCalls).toEqual([]);
     expect(mw.afterCalls).toHaveLength(0);
     expect(mw.errors).toHaveLength(1);
     expect(mw.errors[0]).toMatchObject({ code: 'MODULE_EXECUTE_ERROR' });
   });
 
-  it('an after() that returns a mapping can replace a valid result', async () => {
+  it('keeps the validated result when an after observer returns a mapping', async () => {
     const { executor } = build();
     executor.use(new Replacer());
 
     const result = await executor.call('executor.demo.value', {});
-    expect(result).toEqual({ replaced: true });
+    expect(result).toEqual({ ok: true });
   });
 
   it('a module that does return a value is unaffected', async () => {

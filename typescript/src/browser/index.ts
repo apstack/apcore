@@ -5,10 +5,11 @@
 
 // ---- Client / runtime core -----------------------------------------------
 export { APCore } from '../client.js';
-export type { APCoreOptions, APCorePlugin, BoundModule, DefineModuleOptions, ModuleOptions } from '../client.js';
+export type { APCoreOptions, BoundModule, DefineModuleOptions, ModuleOptions } from '../client.js';
 export type { StandardSchemaInput, StandardSchemaIssue, StandardSchemaOutput, StandardSchemaV1 } from '../schema/standard.js';
 export { StandardValidationError } from '../schema/standard.js';
-export type { DrainAbortedContext, DrainAbortReason, DrainContext, LifecycleError, LifecycleEventFlush, LifecycleModuleReport, LifecycleOperation, LifecycleReport, LifecycleStatus, ShutdownOptions, UnregisterOptions, WatchOptions } from '../lifecycle.js';
+export type { DrainAbortedContext, DrainAbortReason, DrainContext, LifecycleError, LifecycleEventFlush, LifecycleModuleReport, LifecycleOperation, LifecycleReport, LifecycleStatus, ShutdownOptions, UnregisterOptions } from '../lifecycle.js';
+export { LifecycleCallbacks, type LifecycleCallbackScope } from '../lifecycle.js';
 
 export { Executor, REDACTED_VALUE } from '../executor.js';
 export type {
@@ -25,7 +26,7 @@ export {
   EPHEMERAL_NAMESPACE_PREFIX,
   isEphemeralModuleId,
 } from '../registry/registry.js';
-export type { Discoverer, ModuleValidator } from '../registry/registry.js';
+export type { ModuleValidator } from '../registry/registry.js';
 
 // ---- Context / identity / cancel -----------------------------------------
 export { CancelToken, ExecutionCancelledError } from '../cancel.js';
@@ -34,12 +35,8 @@ export { CallBudget } from '../call-budget.js';
 export type { CallBudgetOptions, CallBudgetSnapshot } from '../call-budget.js';
 export { ContextKey } from '../context-key.js';
 export {
-  TRACING_SPANS,
-  TRACING_SAMPLED,
   METRICS_STARTS,
-  LOGGING_START,
   REDACTED_OUTPUT,
-  RETRY_COUNT_BASE,
 } from '../context-keys.js';
 export type { IdentityOptions, ContextFactory, ElicitationHandler, ElicitationResult, ProgressReporter } from '../context.js';
 export { TraceContext } from '../trace-context.js';
@@ -80,20 +77,8 @@ export {
 } from '../approval.js';
 export type { ApprovalRequest, ApprovalResult, ApprovalHandler } from '../approval.js';
 
-// ---- ACL (in-memory; ACL.load is Node-only and throws in browser) --------
-export { ACL } from '../acl.js';
-export type {
-  AccessCheckOptions,
-  AccessDecision,
-  ACLApproval,
-  ACLRule,
-  AuditEntry,
-  AuditLogger,
-  ConditionOutcome,
-  GovernanceProjection,
-  RuleValidationFinding,
-  VisibilityDecision,
-} from '../acl.js';
+// Access-provider interface for hosts running a legacy local strategy.
+export type { AccessCheckOptions, AccessDecision, AclProvider, GovernanceProjection, VisibilityDecision } from '../acl-provider.js';
 
 // ---- Errors --------------------------------------------------------------
 export {
@@ -101,7 +86,6 @@ export {
   CallBudgetExceededError,
   ConfigNotFoundError,
   ConfigError,
-  ACLRuleError,
   ACLDeniedError,
   ApprovalError,
   ApprovalDeniedError,
@@ -121,15 +105,6 @@ export {
   CircularCallError,
   CallFrequencyExceededError,
   InvalidInputError,
-  BindingInvalidTargetError,
-  BindingModuleNotFoundError,
-  BindingCallableNotFoundError,
-  BindingNotCallableError,
-  BindingSchemaMissingError,
-  BindingSchemaInferenceFailedError,
-  BindingSchemaModeConflictError,
-  BindingStrictSchemaIncompatibleError,
-  BindingFileInvalidError,
   FuncMissingTypeHintError,
   FuncMissingReturnTypeError,
   CircularDependencyError,
@@ -146,15 +121,11 @@ export {
   ConfigMountError,
   ConfigBindError,
   ErrorFormatterDuplicateError,
-  TaskLimitExceededError,
   VersionConstraintError,
   ModuleIdConflictError,
   InvalidSegmentError,
   IdTooLongError,
-  CircuitBreakerOpenError,
   ModuleReloadConflictError,
-  SysModuleRegistrationError,
-  SysModulesDisabledError,
   InvalidParentIdError,
   ContextBindingError,
   ErrorCodes,
@@ -170,6 +141,7 @@ export { propagateError } from '../utils/error-propagation.js';
 export {
   jsonSchemaToTypeBox,
   contentHashAsync,
+  sortedKeysStringify,
 } from '../schema/loader-pure.js';
 export { InputRequiredError, prepareInputResume } from '../durable-input.js';
 export type { InputResume } from '../durable-input.js';
@@ -186,11 +158,6 @@ export type {
   SchemaValidationResult,
 } from '../schema/types.js';
 export { toStrictSchema } from '../schema/strict.js';
-export {
-  assertOpenAiStrictCompatible,
-  detectOpenAiStrictIncompatibilities,
-} from '../schema/openai-strict.js';
-export type { AssertOpenAiStrictOptions } from '../schema/openai-strict.js';
 
 // ---- Utility helpers (pure) ----------------------------------------------
 export { matchPattern, calculateSpecificity } from '../utils/pattern.js';
@@ -203,11 +170,9 @@ export {
 } from '../utils/call-chain.js';
 
 // ---- Registry helpers (pure) ---------------------------------------------
-export { detectIdConflicts } from '../registry/conflicts.js';
-export type { ConflictResult, ConflictType, ConflictSeverity } from '../registry/conflicts.js';
-export type { ModuleDescriptor, DiscoveredModule, DependencyInfo, OutputDeclaration } from '../registry/types.js';
-export { classNameToSegment, discoverMultiClass } from '../registry/multi-class.js';
-export type { ClassDescriptor, MultiClassEntry } from '../registry/multi-class.js';
+export { detectIdConflicts } from '../registry/validation.js';
+export type { ConflictResult, ConflictType, ConflictSeverity } from '../registry/validation.js';
+export type { ModuleDescriptor, DependencyInfo, OutputDeclaration } from '../registry/types.js';
 
 // ---- Error-code registry / version negotiation (pure) --------------------
 export {
@@ -215,7 +180,7 @@ export {
   ErrorCodeCollisionError,
   FRAMEWORK_ERROR_CODE_PREFIXES,
 } from '../error-code-registry.js';
-export { negotiateVersion, VersionIncompatibleError } from '../version.js';
+export { negotiateDocumentVersion, negotiateVersion, VersionIncompatibleError } from '../version.js';
 
 // ---- Middleware (in-memory primitives) -----------------------------------
 export {
@@ -225,22 +190,9 @@ export {
   MiddlewareChainError,
   BeforeMiddleware,
   AfterMiddleware,
-  LoggingMiddleware,
-  RetryMiddleware,
-  RetryHintMiddleware,
-  ErrorHistoryMiddleware,
-  PlatformNotifyMiddleware,
-  CircuitBreakerMiddleware,
-  CircuitBreakerState,
-  CTX_CIRCUIT_STATE,
-  validateContextKey,
   isAsyncHandler,
 } from '../middleware/index.js';
 export type {
-  RetryConfig,
-  CircuitBreakerOptions,
-  ContextKeyWriter,
-  ContextKeyValidation,
 } from '../middleware/index.js';
 
 // ---- Pipeline ------------------------------------------------------------
@@ -256,11 +208,17 @@ export {
   PipelineStepError,
   PipelineStepNotFoundError,
   PipelineDependencyError,
+  ConfigurationError,
+  GOVERNANCE_GATE,
+  gateWeakeningError,
+  gateWeakeningFields,
+  governanceGateOf,
 } from '../pipeline.js';
 export type {
   Step,
   StepResult,
   PipelineContext,
+  GovernanceGateMarker,
   PipelineState,
   StepTrace,
   PipelineTrace,
@@ -289,14 +247,107 @@ export {
 } from '../builtin-steps.js';
 export type { StandardStrategyDeps } from '../builtin-steps.js';
 
-// ---- Pipeline configuration ----------------------------------------------
+// ---- 0.35 Core Contracts -------------------------------------------------
+export { SystemClock, FakeClock } from '../clock.js';
+export type { Clock } from '../clock.js';
 export {
-  registerStepType,
-  unregisterStepType,
-  registeredStepTypes,
-  buildStrategyFromConfig,
-  ConfigurationError,
-} from '../pipeline-config.js';
+  AllowAllAuthorizer,
+  DenyAllAuthorizer,
+  CallbackAuthorizer,
+  StaticAllowlistAuthorizer,
+  safeCheckVisibility,
+} from '../authorizer.js';
+export type {
+  AuthorizationPhase,
+  DecisionVerdict,
+  VisibilityHint,
+  AuthorizationRequest,
+  AccessDecision as AuthorizationDecision,
+  VisibilityDecision as AuthorizerVisibilityDecision,
+  Authorizer,
+} from '../authorizer.js';
+export {
+  InMemoryAuditSink,
+  NoopAuditSink,
+  auditRecoveryToDetails,
+} from '../audit.js';
+export type {
+  AuditPhase,
+  AuditOutcome,
+  ExecutionState,
+  AuditStatus,
+  ModuleOutcome,
+  AuditFailurePolicy,
+  AuditApprovalStatus,
+  AuditRecord,
+  AuditAck,
+  AuditRecoveryPayload,
+  AuditSink,
+} from '../audit.js';
+export {
+  approvalBindingsEqual,
+  InMemoryGovernedApprovalHandler,
+} from '../approval.js';
+export type {
+  ApprovalBinding,
+  ApprovalVerification,
+  ApprovalConsumeResult,
+  GovernedApprovalHandler,
+} from '../approval.js';
+export {
+  CANCEL_REASON_PRECEDENCE,
+  deadlineRaceErrorCode,
+} from '../cancel.js';
+export type { CancelReason } from '../cancel.js';
+export { AuditReservationError, AuditPostCommitError } from '../errors.js';
+export type {
+  GenerationHandle,
+  SlotReloadReservation,
+  GenerationLease,
+} from '../registry/registry.js';
+export { canonicalArgsDigest } from '../governed.js';
+export type {
+  GovernedConfig,
+  InputNormalizer,
+  InvocationSnapshot,
+} from '../governed.js';
+export {
+  ErrorHistory,
+  ErrorHistoryPerceptionMiddleware,
+  UsageCollector,
+  UsageMiddleware,
+  ThresholdAlertMiddleware,
+} from '../perception/index.js';
+export type {
+  ErrorHistoryEntry,
+  ModuleUsageStats,
+  AlertEvent,
+  AlertThreshold,
+} from '../perception/index.js';
+export {
+  OFFICIAL_LAYER_IDS,
+  OFFICIAL_LAYER_RESERVED_CODES,
+  OfficialLayerAuthority,
+} from '../error-code-registry.js';
+export type {
+  OfficialLayerId,
+  OfficialLayerToken,
+} from '../error-code-registry.js';
+export {
+  ObserverRegistry,
+  createObservationEvent,
+} from '../observer.js';
+export type {
+  ObservationEvent,
+  Observer,
+} from '../observer.js';
+export { InMemoryRefResolver } from '../schema/in-memory-ref-resolver.js';
+export type { APCoreInMemoryOptions } from '../client.js';
 
 // ---- VERSION -------------------------------------------------------------
 export { VERSION } from '../generated/version.js';
+
+export { delegationDepthOf, hasScopeCeiling, isScopeLiteral, isTrustedIdentity, MAX_DELEGATION_DEPTH, rootSubjectOf } from '../identity.js';
+export { governanceUnion } from '../schema/annotations.js';
+
+export { ExecutorSettings } from '../executor-settings.js';

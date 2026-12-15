@@ -6,13 +6,15 @@ from typing import Any
 
 import pytest
 
-from apcore import APCore, CancelToken, Context, ElicitationResult
+from apcore import APCore, APCoreOptions, CancelToken, Context, ElicitationResult
+from apcore.audit import InMemoryAuditSink
+from apcore.authorizer import AllowAllAuthorizer
 from apcore.cancel import ExecutionCancelledError
 from apcore.errors import InvalidInputError, ModuleTimeoutError
 
 
 async def test_callbacks_are_inherited_and_excluded_from_wire_context() -> None:
-    client = APCore()
+    client = APCore(options=APCoreOptions(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink()))
     base: Context[Any] = Context.create()
     observed = []
     schema = {"type": "object"}

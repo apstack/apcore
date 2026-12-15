@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import inspect
+import threading
+import uuid
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -20,7 +22,11 @@ __all__ = [
     "ApprovalRequest",
     "ApprovalResult",
     "ApprovalHandler",
-    "ScopedApprovalHandler",
+    "ApprovalBinding",
+    "ApprovalVerification",
+    "ApprovalConsumeResult",
+    "GovernedApprovalHandler",
+    "InMemoryGovernedApprovalHandler",
     "AlwaysDenyHandler",
     "AutoApproveHandler",
     "CallbackApprovalHandler",
@@ -71,6 +77,7 @@ class ApprovalRequest:
     module_version: str | None = None
     canonical_args_digest: str | None = field(default=None, repr=False)
     authority_key: str | None = field(default=None, repr=False)
+    binding: ApprovalBinding | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -111,21 +118,6 @@ class ApprovalHandler(Protocol):
 
         Default implementations SHOULD return rejected.
         """
-        ...
-
-
-@runtime_checkable
-class ScopedApprovalHandler(ApprovalHandler, Protocol):
-    """An approval handler that supports resuming a specific invocation.
-
-    Set ``supports_final_scope = True`` when issuance and resumption verify
-    the version and canonical argument digest as well as the existing scope.
-    Set ``supports_authority_scope = True`` when issuance and resumption
-    also bind the authority key before consuming the approval.
-    """
-
-    async def check_approval_for_call(self, approval_id: str, request: ApprovalRequest) -> ApprovalResult:
-        """Validate the current call's identity, target and arguments, then consume the approval."""
         ...
 
 
@@ -211,3 +203,233 @@ class CallbackApprovalHandler:
     async def check_approval(self, approval_id: str) -> ApprovalResult:
         """Default Phase B check: return rejected."""
         return ApprovalResult(status="rejected", reason="Phase B not supported by callback handler")
+
+
+@dataclass(frozen=True)
+class ApprovalBinding:
+    """Complete 9-field approval binding tuple (0.35 Core Contracts §2.5.B)."""
+
+    registry_namespace: str
+    resolved_module_id: str
+    module_version: str
+    version_slot: str
+    registration_generation: int
+    caller_id: str | None
+    identity_projection: str | None
+    canonical_args_digest: str
+    digest_encoding_version: str = "apcore-canon-v1"
+
+
+@dataclass(frozen=True)
+class ApprovalVerification:
+    """Result of Step 7 strictly read-only credential verification."""
+
+    valid: bool
+    status: Literal["approved", "pending", "rejected", "expired", "consumed", "mismatch"]
+    reason: str | None = None
+    approval_correlation_id: str | None = None
+    expires_at_ms: int | None = None
+
+
+@dataclass(frozen=True)
+class ApprovalConsumeResult:
+    """Result of Step 8 atomic single-use credential consumption."""
+
+    consumed: bool
+    status: Literal["consumed", "rejected", "expired", "already_consumed", "mismatch"]
+    reason: str | None = None
+    approval_correlation_id: str | None = None
+
+
+@runtime_checkable
+class GovernedApprovalHandler(Protocol):
+    """Governed two-phase approval handler separating Step 7 verify from Step 8 consume."""
+
+    async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
+        """Request approval for a module invocation."""
+        ...
+
+    async def verify_approval(
+        self,
+        credential: str,
+        binding: ApprovalBinding,
+        now_ms: int,
+    ) -> ApprovalVerification:
+        """Step 7 read-only check: MUST NOT consume the grant."""
+        ...
+
+    async def consume_approval(
+        self,
+        credential: str,
+        binding: ApprovalBinding,
+        now_ms: int,
+    ) -> ApprovalConsumeResult:
+        """Step 8 atomic single-use compare-and-consume."""
+        ...
+
+
+@dataclass
+class _GrantRecord:
+    credential: str
+    binding: ApprovalBinding
+    correlation_id: str
+    status: Literal["pending", "approved", "rejected", "expired", "consumed"]
+    expires_at_ms: int | None
+
+
+class InMemoryGovernedApprovalHandler:
+    """Thread-safe pure-memory reference GovernedApprovalHandler with atomic single-use consumption."""
+
+    def __init__(self, *, default_decision: Literal["approved", "rejected", "pending"] = "approved") -> None:
+        self._default_decision = default_decision
+        self._lock = threading.Lock()
+        self._grants: dict[str, _GrantRecord] = {}
+        self._last_issued_credential: str | None = None
+
+    @property
+    def last_issued_credential(self) -> str | None:
+        """Return the most recently issued pending resume credential (out-of-band channel)."""
+        with self._lock:
+            return self._last_issued_credential
+
+    def issue_grant(
+        self,
+        credential: str,
+        binding: ApprovalBinding,
+        *,
+        status: Literal["pending", "approved", "rejected"] = "approved",
+        expires_at_ms: int | None = None,
+        correlation_id: str | None = None,
+    ) -> str:
+        """Issue or seed an approval grant bound to *binding* and return its correlation ID."""
+        corr = correlation_id or f"corr-{uuid.uuid4().hex[:12]}"
+        with self._lock:
+            self._grants[credential] = _GrantRecord(
+                credential=credential,
+                binding=binding,
+                correlation_id=corr,
+                status=status,
+                expires_at_ms=expires_at_ms,
+            )
+            self._last_issued_credential = credential
+        return corr
+
+    def is_consumed(self, credential: str) -> bool:
+        with self._lock:
+            rec = self._grants.get(credential)
+            return rec is not None and rec.status == "consumed"
+
+    async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
+        corr = f"corr-{uuid.uuid4().hex[:12]}"
+        if self._default_decision == "approved":
+            return ApprovalResult(status="approved", approved_by="in_memory", audit_id=corr)
+        if self._default_decision == "pending":
+            cred = f"cred-{uuid.uuid4().hex}"
+            if request.binding is not None:
+                self.issue_grant(cred, request.binding, status="pending", correlation_id=corr)
+            else:
+                with self._lock:
+                    self._last_issued_credential = cred
+            # Never place the redeemable bearer credential into public approval_id or audit_id.
+            return ApprovalResult(status="pending", approval_id=None, audit_id=corr)
+        return ApprovalResult(status="rejected", reason="Rejected by InMemoryGovernedApprovalHandler", audit_id=corr)
+
+    async def verify_approval(
+        self,
+        credential: str,
+        binding: ApprovalBinding,
+        now_ms: int,
+    ) -> ApprovalVerification:
+        with self._lock:
+            rec = self._grants.get(credential)
+            if rec is None:
+                return ApprovalVerification(valid=False, status="rejected", reason="Unknown credential")
+            if rec.binding != binding:
+                return ApprovalVerification(
+                    valid=False,
+                    status="mismatch",
+                    reason="Approval binding mismatch",
+                    approval_correlation_id=rec.correlation_id,
+                )
+            if rec.status == "consumed":
+                return ApprovalVerification(
+                    valid=False,
+                    status="consumed",
+                    reason="Approval grant already consumed",
+                    approval_correlation_id=rec.correlation_id,
+                )
+            if rec.status == "rejected":
+                return ApprovalVerification(
+                    valid=False,
+                    status="rejected",
+                    reason="Approval grant rejected",
+                    approval_correlation_id=rec.correlation_id,
+                )
+            if rec.status == "pending":
+                return ApprovalVerification(
+                    valid=False,
+                    status="pending",
+                    reason="Approval still pending",
+                    approval_correlation_id=rec.correlation_id,
+                )
+            if rec.expires_at_ms is not None and now_ms >= rec.expires_at_ms:
+                rec.status = "expired"
+                return ApprovalVerification(
+                    valid=False,
+                    status="expired",
+                    reason="Approval grant expired",
+                    approval_correlation_id=rec.correlation_id,
+                    expires_at_ms=rec.expires_at_ms,
+                )
+            return ApprovalVerification(
+                valid=True,
+                status="approved",
+                approval_correlation_id=rec.correlation_id,
+                expires_at_ms=rec.expires_at_ms,
+            )
+
+    async def consume_approval(
+        self,
+        credential: str,
+        binding: ApprovalBinding,
+        now_ms: int,
+    ) -> ApprovalConsumeResult:
+        with self._lock:
+            rec = self._grants.get(credential)
+            if rec is None:
+                return ApprovalConsumeResult(consumed=False, status="rejected", reason="Unknown credential")
+            if rec.binding != binding:
+                return ApprovalConsumeResult(
+                    consumed=False,
+                    status="mismatch",
+                    reason="Approval binding mismatch",
+                    approval_correlation_id=rec.correlation_id,
+                )
+            if rec.status == "consumed":
+                return ApprovalConsumeResult(
+                    consumed=False,
+                    status="already_consumed",
+                    reason="Approval grant already consumed",
+                    approval_correlation_id=rec.correlation_id,
+                )
+            if rec.status != "approved":
+                return ApprovalConsumeResult(
+                    consumed=False,
+                    status="rejected",
+                    reason=f"Grant not approved (status={rec.status})",
+                    approval_correlation_id=rec.correlation_id,
+                )
+            if rec.expires_at_ms is not None and now_ms >= rec.expires_at_ms:
+                rec.status = "expired"
+                return ApprovalConsumeResult(
+                    consumed=False,
+                    status="expired",
+                    reason="Approval grant expired before atomic commit",
+                    approval_correlation_id=rec.correlation_id,
+                )
+            rec.status = "consumed"
+            return ApprovalConsumeResult(
+                consumed=True,
+                status="consumed",
+                approval_correlation_id=rec.correlation_id,
+            )

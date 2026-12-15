@@ -1,23 +1,21 @@
 import assert from 'node:assert/strict';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { APCore, Executor, Registry } from 'apcore-js';
-import { ExecutionRouter, MCPServerFactory } from 'apcore-mcp';
+import { APCore, CallbackAuthorizer, InMemoryAuditSink } from 'apcore-js';
+import { ExecutionRouter, MCPServerFactory } from 'apcore-kit/mcp';
 import OpenAI from 'openai';
 import type { ResponseFunctionToolCall } from 'openai/resources/responses/responses';
 import { z } from 'zod/v4';
 import { dispatchLookup, lookupTool } from './openai-tool.js';
 
-const registry = new Registry();
-const executor = new Executor({
-  registry,
-  policyEvaluator: {
-    async evaluate({ arguments: args }) {
-      return { decision: args['noteId'] === 'private' ? 'deny' : 'allow' };
-    },
-  },
+const core = new APCore({
+  authorizer: new CallbackAuthorizer(({ phase, inputs }) => {
+    if (phase === 'pre_execute') return { verdict: 'allow_conditional' };
+    return { verdict: inputs?.['noteId'] === 'public' ? 'allow' : 'deny' };
+  }),
+  auditSink: new InMemoryAuditSink(),
 });
-const core = new APCore({ registry, executor });
+const { registry, executor } = core;
 try {
   let invocations = 0;
   const lookup = await core.define({
@@ -66,7 +64,7 @@ try {
   const output = await dispatchLookup(lookup, call);
   const done = await openai.responses.create({ model: 'offline-test', previous_response_id: response.id, input: [output] });
   assert.equal(done.id, 'resp_done');
-  await assert.rejects(dispatchLookup(lookup, { ...call, arguments: '{"noteId":" private "}' }), { code: 'POLICY_DENIED' });
+  await assert.rejects(dispatchLookup(lookup, { ...call, arguments: '{"noteId":" private "}' }), { code: 'ACL_DENIED' });
   await assert.rejects(dispatchLookup(lookup, { ...call, arguments: '{"noteId":" "}' }), { code: 'SCHEMA_VALIDATION_ERROR' });
   await assert.rejects(dispatchLookup(lookup, { ...call, name: 'unknown' }), /Unknown tool/);
   await assert.rejects(dispatchLookup(lookup, { ...call, status: 'incomplete' }), /incomplete/);

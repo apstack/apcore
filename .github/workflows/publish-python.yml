@@ -167,5 +167,9 @@ jobs:
             fi
             exit 0
           fi
-          gh release create "$RELEASE_TAG" --verify-tag \
+          release_flags=()
+          if [[ "$RELEASE_VERSION" == *rc* ]]; then
+            release_flags+=(--prerelease --latest=false)
+          fi
+          gh release create "$RELEASE_TAG" --verify-tag "${release_flags[@]}" \
             --title "apcore (Python) v$RELEASE_VERSION" --generate-notes

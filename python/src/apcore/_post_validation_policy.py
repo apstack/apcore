@@ -10,16 +10,20 @@ import re
 import struct
 import time
 from copy import copy, deepcopy
-from typing import TYPE_CHECKING, Any, Annotated, get_args, get_origin
+from datetime import datetime, timezone
+from enum import Enum
+from types import UnionType
+from typing import TYPE_CHECKING, Annotated, Any, Union, get_args, get_origin
 from uuid import UUID, SafeUUID
 
 from pydantic import AliasPath, BaseModel, RootModel
 from pydantic.fields import FieldInfo
+from pydantic_core import TzInfo
 
-from apcore.errors import PolicyEvaluationError
-from apcore.cancel import _AwaitDeadlineExpired, _await_with_cancellation
+from apcore.cancel import _await_with_cancellation, _AwaitDeadlineExpired
 from apcore.context import _APPROVAL_TOKEN_KEY
 from apcore.decorator import FunctionModule
+from apcore.errors import PolicyEvaluationError
 from apcore.policy import PolicyEvaluationRequest, PolicyEvaluator, PolicyVerdict
 from apcore.utils.module_output import _validation_property_name
 
@@ -86,10 +90,32 @@ def _project_function_model(value: BaseModel) -> Any:
     return projected
 
 
+def _native_annotation(annotation: Any) -> Any:
+    if get_origin(annotation) is Annotated:
+        return _native_annotation(get_args(annotation)[0])
+    if get_origin(annotation) in (Union, UnionType):
+        members = get_args(annotation)
+        if len(members) == 2 and type(None) in members:
+            return _native_annotation(next(member for member in members if member is not type(None)))
+    return annotation
+
+
 def _project_function_value(value: Any, annotation: Any) -> Any:
     """Project native values only at paths where the declaration fixes their type."""
-    if get_origin(annotation) is Annotated:
-        annotation = get_args(annotation)[0]
+    if value is None:
+        return None
+    annotation = _native_annotation(annotation)
+    if type(value) is datetime:
+        if annotation is not datetime or value.fold or (
+            value.tzinfo is not None and type(value.tzinfo) not in (timezone, TzInfo)
+        ):
+            raise PolicyEvaluationError()
+        return value.isoformat()
+    if isinstance(value, Enum):
+        wire_value = vars(value).get("_value_")
+        if type(value) is not annotation or type(wire_value) not in (str, int, bool, float):
+            raise PolicyEvaluationError()
+        return wire_value
     if annotation is UUID or type(value) is UUID:
         if annotation is not UUID or type(value) is not UUID or value.is_safe is not SafeUUID.unknown:
             raise PolicyEvaluationError()

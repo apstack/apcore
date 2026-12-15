@@ -17,9 +17,6 @@ export interface UnregisterOptions {
   operationTimeoutMs?: number;
 }
 
-/** Options for retiring a changed source before notifying the host. */
-export type WatchOptions = Omit<UnregisterOptions, 'operationTimeoutMs'>;
-
 export type LifecycleStatus = 'pending' | 'completed' | 'failed';
 export type LifecycleEventFlush = 'not_applicable' | 'pending' | 'completed' | 'timeout';
 export type DrainAbortReason = 'drain_timeout' | 'drain_error';

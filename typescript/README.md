@@ -12,7 +12,7 @@
 
 > **Define once. Govern every call.**
 >
-> An embeddable microframework for application capabilities that agents and code can call.
+> An embeddable, cross-language standard library for application capabilities that agents and code can call.
 
 **MCP tells an agent what it *can* call. apcore decides whether *this* call — with these arguments, by this identity — should run at all, and leaves evidence that it did.**
 
@@ -20,7 +20,7 @@ Think of `apcore-js` as a shared safety and validation checkpoint between caller
 
 - **SaaS & support copilots** — Validate inputs/outputs with TypeBox or Standard Schema and block `destructive` / `requiresApproval` actions until approved.
 - **Existing TypeScript backends → MCP / CLI / A2A** — Register existing functions or use zero-code YAML bindings so HTTP, MCP, CLI, and direct code share identical ACL, approval, and trace rules.
-- **Portable core + Node full assembly** — Run the default in-memory runtime anywhere (including browsers and edge runtimes), or import `apcore-js/full` on Node for YAML config, directory discovery, and `system.*` modules.
+- **Portable Core + Kit host assembly** — Run the default in-memory runtime in Node, browsers, and edge runtimes. Use `apcore-kit` for YAML configuration, directory discovery, and `system.*` modules.
 
 ```bash
 npm install apcore-js @sinclair/typebox
@@ -28,9 +28,10 @@ npm install apcore-js @sinclair/typebox
 
 ```typescript
 import { Type } from '@sinclair/typebox';
-import { APCore, createAnnotations } from 'apcore-js';
+import { APCore, AllowAllAuthorizer, NoopAuditSink, createAnnotations } from 'apcore-js';
 
-const client = new APCore();
+// Use an explicit local authorizer and audit sink for this example.
+const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
 
 const refund = client.module({
   id: 'billing.refund',
@@ -42,7 +43,7 @@ const refund = client.module({
 });
 
 await refund.registration;
-// Fails closed with ApprovalDeniedError until an ApprovalHandler is attached:
+// Fails closed with ApprovalDeniedError until a governed approval handler is configured.
 await client.call('billing.refund', { order_id: 'ord-1', amount_cents: 2500 });
 ```
 
@@ -50,8 +51,8 @@ await client.call('billing.refund', { order_id: 'ord-1', amount_cents: 2500 });
 
 - **Enforced contracts** — TypeBox / JSON Schema Draft 2020-12 runtime validation, `client.module()`, directory auto-discovery, and zero-code YAML bindings.
 - **Runtime governance** — Behavioral annotations (`readonly`, `destructive`, `requiresApproval`, `idempotent`, `cacheable`, `paginated`), default-deny pattern ACLs, fail-closed sync/async approval gates, and call-depth / cycle guards.
-- **Middleware & observability** — Onion-model middleware (including `CircuitBreakerMiddleware`), W3C Trace Context spans (`TracingMiddleware`), Prometheus metrics rendering (`renderPrometheusMetrics`), `RedactionConfig`, `EventEmitter`, and `system.*` control modules.
-- **Async tasks & Config Bus** — Background `AsyncTaskManager` with injectable `TaskStore`, streaming, and namespaced `Config` with env overrides.
+- **Middleware & observability** — Onion-model middleware and W3C Trace Context. Kit provides event delivery, Prometheus metrics, and `system.*` controls.
+- **Streaming and host services** — Core supports in-memory streaming. Kit supplies background tasks and namespaced configuration with environment overrides.
 
 See the [TypeScript changelog](./CHANGELOG.md) for release history.
 
@@ -76,29 +77,28 @@ npm install apcore-js
 ## Runtime profiles
 
 - `apcore-js/core` exposes the portable runtime with an in-memory registry and explicit plugin assembly.
-- `apcore-js/full` assembles Node filesystem discovery, configuration-driven ACLs, lifecycle callback tracking, and the configured system modules.
-- `apcore-js/observability` exports `renderPrometheusMetrics` and its portable collectors, middleware, and storage.
+- `apcore-kit/ops` exports the metrics collectors, contextual logger, and Prometheus text renderer.
 
-The package root and the core subpath expose the same portable runtime. Import the full profile when your application needs Node capabilities.
+The package root and `apcore-js/core` expose the same portable runtime. Use `apcore-kit/config` for configuration and `apcore-kit/toolkit` for filesystem discovery and compile-time schema inference.
 
 ```typescript
-import { APCore } from "apcore-js/full";
-import { Config } from "apcore-js/config";
+import { createApp } from "apcore-kit/app";
+import { Config } from "apcore-kit/config";
+import { createDiscoveryRegistry } from "apcore-kit/toolkit";
 
-const app = new APCore({ config: Config.load() });
-await app.discover();
+const config = Config.discover();
+const registry = await createDiscoveryRegistry(undefined, { config });
+const app = await createApp({ config, registry });
 ```
 
-The `config`, `discovery`, `sys-modules`, and `events` subpaths expose the individual Node extensions. Pass `createSysModulesPlugin({ subscriberFactories })` in a client's `plugins` array to supply its own config-driven event subscriber factories.
-
-The portable lifecycle tracks synchronous callback scopes. Node applications can use the full profile or pass `createNodeLifecyclePlugin()` from `apcore-js/full` to retain callback ownership across an `await`.
+The portable lifecycle tracks synchronous callback scopes. Kit creates Node registries that retain callback ownership across an `await`.
 
 ## Browser support
 
-The root takes the same portable path in Node and browser builds. It exposes
-in-memory registration and invocation, programmatic ACLs, approval, and schema
-validation. Use the Node subpaths for configuration files, filesystem discovery,
-optional event subscribers, and system modules.
+The root takes the same portable path in Node and browser builds. It supports
+in-memory registration and invocation, pluggable authorization, approval, and
+schema validation. Use Kit for configuration files, filesystem discovery, and
+system modules.
 
 ## Canonicalizing a bare name
 
@@ -162,41 +162,21 @@ const preflight = await client.validate('math.add', { a: 10, b: 5 });
 // => { valid: true, checks: [...], requiresApproval: false, errors: [] }
 ```
 
-### Enabling sys_modules for control/events APIs
+### Observe and change Registry state
 
-`APCore.disable`, `APCore.enable`, `APCore.on`, and `APCore.off` are gated on the
-optional system-modules subsystem. They require a `Config` instance with
-`sys_modules.enabled: true` to be passed into the `APCore` constructor —
-otherwise the calls throw with a clear "sys_modules must be enabled" message.
+A host can enable or disable a registered module directly through its Registry.
+Each transition advances the slot generation and notifies local observers.
 
 ```typescript
-import { APCore } from 'apcore-js/full';
-import { Config } from 'apcore-js/config';
-
-// Inline config (equivalent to writing the same YAML and calling Config.load):
-const config = new Config({
-  sys_modules: {
-    enabled: true,
-    // Optional sub-systems:
-    events: { enabled: true },     // required for on/off (event emitter)
-    control: { enabled: true },    // required for disable/enable (toggle)
-  },
+client.registry.addObserver((event) => {
+  console.log(event.eventType, event.moduleId, event.payload.generation);
 });
-
-const client = new APCore({ config });
-
-// Now safe to call:
-await client.disable('math.add');
-await client.enable('math.add');
-// Enabling/disabling a module fires the canonical apcore.module.toggled event;
-// read event.data.enabled to see the new state (see examples/events.ts).
-client.on('apcore.module.toggled', (event) => {
-  console.log('Toggled:', event.data.module_id, 'enabled:', event.data.enabled);
-});
+client.registry.disable('math.add');
+client.registry.enable('math.add');
 ```
 
-If you do not need these control/events APIs, omit the `Config` entirely (as in
-the basic Quick Start above).
+Use `apcore-kit/ops` to expose governed system control modules and
+`apcore-kit/runtime` for the host event bus.
 
 ### Advanced: Manual Registry + Executor
 
@@ -224,30 +204,28 @@ const result = await executor.call('example.greet', { name: 'World' });
 
 | Class | Description |
 |-------|-------------|
-| `APCore` | High-level client — register modules, call, stream, validate, listModules, describe, on/off, disable/enable. Note: `disable`, `enable`, `on`, and `off` require `sys_modules.enabled: true` in the `Config` passed to `APCore` (see [Quick Start: Enabling sys_modules](#enabling-sys_modules-for-controlevents-apis)). |
-| `Registry` | Module storage — discover, register, get, list, watch |
+| `APCore` | High-level client for registering, calling, streaming, validating, listing, and describing modules |
+| `Registry` | Module registration, lookup, listing, and lifecycle |
 | `Executor` | Execution engine — call with middleware pipeline, ACL, approval |
 | `Context` | Request context — trace ID, identity, call chain, cancel token |
-| `Config` | Configuration — load from YAML, namespace bus, get/set/bind values |
-| `ACL` | Access control — rule-based caller/target authorization |
+| `Config` from `apcore-kit/config` | YAML and environment configuration with namespace registration |
+| `ACL` from `apcore-kit/config` | Caller and target rules that plug into Core through `ACLAuthorizer` |
 | `ExecutionPolicy` / `PolicyRule` | Execution-time governance overrides (#76) — force/exempt approval by ID pattern, `gateDestructive`, `strict` fail-closed |
 | `Middleware` | Pipeline hooks — before/after/onError interception |
-| `CircuitBreakerMiddleware` | Per-(module, caller) circuit breaker — CLOSED/OPEN/HALF_OPEN with configurable threshold and cooldown |
-| `TracingMiddleware` | Span tracing — `apcore.module.execute` spans kept as a stack in `_apcore.mw.tracing.spans` with `parent_span_id` links; self-contained, no runtime `@opentelemetry/*` dependency |
-| `EventEmitter` | Event system — subscribe, emit, flush |
-| `CircuitBreakerWrapper` | Subscriber-level circuit breaker — protects `EventEmitter` subscribers from cascading failures |
-| `AsyncTaskManager` | Background task execution — injectable store, retry with backoff, opt-in reaper |
-| `renderPrometheusMetrics` | Renders Prometheus text from metrics and optional usage data |
-| `InMemoryAuditStore` | Control module audit log — records actor, action, before/after change for every control call |
+| `CircuitBreakerMiddleware` from `apcore-kit/runtime` | Per-module and caller circuit breaker with a configurable threshold and recovery window |
+| `Observer` | In-memory registry and executor notifications. Use `EventEmitter` from `apcore-kit/runtime` for event delivery. |
+| `AsyncTaskManager` from `apcore-kit/runtime` | Background tasks with asynchronous storage, retry with backoff, and opt-in retention cleanup |
+| `renderPrometheusMetrics` from `apcore-kit/ops` | Prometheus text output from metrics and optional usage data |
+| `InMemoryAuditStore` from `apcore-kit/ops` | Audit log for control calls with actor, action, and before/after values |
 
 ## Configuration
 
 ### Config Bus
 
-`Config` acts as an ecosystem-level Config Bus. Any package can register a namespace with optional JSON Schema validation, environment variable prefix, and defaults.
+`apcore-kit/config` loads YAML and environment overrides. Host packages can register namespaces with a prefix and defaults.
 
 ```typescript
-import { Config } from 'apcore-js/config';
+import { Config } from 'apcore-kit/config';
 
 // Register a namespace (class-level, shared across all Config instances).
 // registerNamespace takes a single options object; `name` is a field on it.
@@ -255,38 +233,15 @@ Config.registerNamespace({
   name: 'myPlugin',
   envPrefix: 'MY_PLUGIN',
   defaults: { timeout: 5000, retries: 3 },
-  schema: {
-    type: 'object',
-    properties: {
-      timeout: { type: 'number' },
-      retries: { type: 'number' },
-    },
-  },
 });
 
 const config = Config.load('apcore.yaml');
 
 // Dot-path access with namespace resolution
-const timeout = config.get('myPlugin.timeout');   // 5000 (or env override)
+const timeout = config.get<number>('myPlugin.timeout');
 
 // Full namespace subtree
 const pluginConfig = config.namespace('myPlugin');
-
-// Typed access — pass a class constructor; its constructor receives the namespace dict
-class MyPluginConfig {
-  timeout: number;
-  retries: number;
-  constructor(data: Record<string, unknown>) {
-    this.timeout = (data['timeout'] as number) ?? 5000;
-    this.retries = (data['retries'] as number) ?? 3;
-  }
-}
-const typed = config.bind('myPlugin', MyPluginConfig);
-
-// Mount an external config source (e.g. an existing config file)
-config.mount('myPlugin', { fromFile: './my-plugin.yaml' });
-// Or from an in-memory object:
-config.mount('myPlugin', { fromDict: { timeout: 10000 } });
 
 // Introspect registered namespaces
 // => Array<{ name: string; envPrefix: string | null; hasSchema: boolean }>
@@ -399,23 +354,17 @@ ignored:
 `registerSysModules()` auto-registers the built-in `system.*` modules that let AI agents query, monitor, and control the apcore runtime. Enable them via `sys_modules.enabled: true` in config, and pass the optional hardening options for production use:
 
 ```typescript
-import { InMemoryAuditStore } from 'apcore-js/full';
-import { registerSysModules } from 'apcore-js/sys-modules';
+import { InMemoryAuditStore, registerSysModules } from 'apcore-kit/ops';
 
 const auditStore = new InMemoryAuditStore();
 
-registerSysModules(registry, executor, config, null, {
-  failOnError: true,              // throw on any registration failure (default: false)
-  overridesPath: '/etc/apcore/overrides.yaml',  // persist runtime changes across restarts
-  auditStore,                     // record every control-module action with actor + change
-});
+await registerSysModules(registry, { config, auditStore, failOnError: true });
 
 // Available system modules:
 // system.health.summary / system.health.module     — health status + error rates
 // system.manifest.module / system.manifest.full    — module introspection
 // system.usage.summary / system.usage.module       — call counts + latency trends
 // system.control.update_config                     — hot-patch config values
-// system.control.reload_module                     — hot-reload from disk; supports path_filter glob
 // system.control.toggle_feature                    — disable/enable modules at runtime
 
 // Query the audit log after control calls:
@@ -423,18 +372,17 @@ const entries = auditStore.query({ moduleId: 'system.control.update_config' });
 // entries[0] = { timestamp, action, targetModuleId, actorId, actorType, traceId, change }
 ```
 
-**Prometheus usage metrics** — use the portable renderer for text output or `createPrometheusServer` from `apcore-kit` for HTTP metrics and health endpoints.
+**Prometheus usage metrics** — use the Kit renderer for text output or `createPrometheusServer` from `apcore-kit/toolkit` for HTTP metrics and health endpoints.
 
 ```typescript
-import { MetricsCollector, renderPrometheusMetrics } from 'apcore-js/observability';
-import { registerSysModules } from 'apcore-js/sys-modules';
+import { MetricsCollector, UsageCollector, renderPrometheusMetrics } from 'apcore-kit/ops';
 
 const collector = new MetricsCollector();
-const { usageCollector } = registerSysModules(registry, executor, config, collector);
+const usageCollector = new UsageCollector();
 const prometheusText = renderPrometheusMetrics(collector, usageCollector);
 ```
 
-Use `createSysModulesPlugin({ subscriberFactories })` from `apcore-js/sys-modules` to supply subscriber factories to an individual client. A2A subscribers use `createA2AEventSubscriber` from `apcore-kit/a2a`.
+An app can subscribe directly to its Kit event emitter. A2A subscribers use `createA2AEventSubscriber` from `apcore-kit/a2a`.
 
 ### Bindings
 
@@ -457,7 +405,7 @@ bindings:
 
 ```typescript
 import { Executor, Registry } from 'apcore-js';
-import { BindingLoader } from 'apcore-js/full';
+import { BindingLoader } from 'apcore-kit/toolkit';
 
 const registry = new Registry();
 const loader = new BindingLoader();
@@ -479,7 +427,7 @@ mutually exclusive modes: inline `input_schema` / `output_schema`, an external
 fallback. Pass `new BindingLoader({ trustedPackagePrefixes: [...] })` to refuse
 importing any target outside an allowlist.
 
-See [`examples/bindings/format-date/`](./examples/bindings/format-date/) for a
+See [the Kit format-date example](https://github.com/apstack/apcore-kit/tree/main/typescript/examples/bindings/format-date) for a
 runnable end-to-end binding.
 
 ### Execution policy
@@ -689,15 +637,13 @@ export const getUserModule = new FunctionModule({
 
 ---
 
-### `send-email` — Full-featured: annotations, examples, metadata, ContextLogger
+### `send-email` — Annotations, examples, and metadata
 
-Demonstrates destructive annotations, `ModuleExample` for AI-perceivable documentation, metadata, and `ContextLogger` usage.
+This module uses destructive annotations, `ModuleExample` for AI-perceivable documentation, and a schema marker for secret input redaction.
 
 ```typescript
 import { Type } from '@sinclair/typebox';
 import { FunctionModule, createAnnotations } from 'apcore-js';
-import { ContextLogger } from 'apcore-js/observability';
-import type { Context } from 'apcore-js';
 
 export const sendEmailModule = new FunctionModule({
   moduleId: 'email.send',
@@ -733,14 +679,11 @@ export const sendEmailModule = new FunctionModule({
       description: 'Sends a welcome email to a new user.',
     },
   ],
-  execute: (inputs, context: Context) => {
-    const logger = ContextLogger.fromContext(context, 'send_email');
-    logger.info('Sending email', { to: inputs.to as string, subject: inputs.subject as string });
+  execute: (inputs) => {
     const hash = Math.abs(
       (inputs.to as string).split('').reduce((a, c) => a + c.charCodeAt(0), 0) % 100000,
     );
     const messageId = `msg-${String(hash).padStart(5, '0')}`;
-    logger.info('Email sent successfully', { messageId });
     return { status: 'sent', messageId };
   },
 });
@@ -822,7 +765,7 @@ module execution and finalizers, including child scopes. Call `drain()` from the
 owner, never from a module tracked by the same token. A module that ignores
 cancellation can keep graceful drain pending.
 
-`AsyncTaskManager.shutdown()` joins its workers even when their records are already
+The Kit runtime's `AsyncTaskManager.shutdown()` joins its workers even when their records are already
 cancelled or reclaimed, retains concurrency capacity until physical execution
 finishes, and joins an in-flight reaper sweep. Store errors are reported after
 owned work settles. This cleanup capability is additive; ordinary cancellation and

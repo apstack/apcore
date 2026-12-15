@@ -1,61 +1,40 @@
-"""PROTOCOL_SPEC §10.6.1 "Where the rules apply" — the configured redaction
-rules must reach the executor's capture point, not only log emission
-(aiperceivable/apcore#120).
-
-Every case here builds a real ``Config``, constructs a real client, executes a
-real module, and reads ``context.redacted_inputs`` / ``redacted_output``. That
-shape is the point of the file, and it is stated in the issue as the acceptance
-condition, because **every** pre-existing redaction test drove either the
-config object or the logger — and that is exactly why a MUST written in
-``docs/features/observability.md`` went unimplemented in all three SDKs for the
-entire life of the keys.
-
-The capture point is the surface that matters more. It fills what the audit
-trail carries: governance events, error histories, and any middleware reading
-``context.redacted_inputs``. Before this, an operator who added a
-``regex_patterns`` entry for a bearer token got it redacted in the log line they
-were watching and stored in the record they were not.
-"""
+"""Exercise redaction at the governed intent, outcome and observer boundaries."""
 
 from __future__ import annotations
 
+import re
+from dataclasses import replace
 from typing import Any
 
 import pytest
 from pydantic import BaseModel
 
-from apcore import APCore
-from apcore.approval import AutoApproveHandler
-from apcore.config import Config
+from apcore import APCore, APCoreOptions
+from apcore.audit import InMemoryAuditSink
+from apcore.authorizer import AllowAllAuthorizer
 from apcore.context import Context
+from apcore.executor import ExecutorSettings
 from apcore.middleware.base import Middleware
+from apcore.utils.redaction import AuditRedactionSettings
 
 
 class _Capture(Middleware):
-    """Reads `redacted_inputs` / `redacted_output` the way a real consumer does.
+    """Read redacted context fields from the post-audit observer."""
 
-    Deliberately NOT by holding on to the `Context` handed to `call`: the
-    pipeline derives a CHILD context (`base_ctx.child(module_id)`) and the
-    capture point writes to that, so the caller's object stays `None` and an
-    assertion against it would test the wrong object. Middleware is where
-    `ObsLoggingMiddleware` itself reads these fields, so it is the surface the
-    contract is actually about.
-    """
-
-    def __init__(self) -> None:
+    def __init__(self, audit: InMemoryAuditSink) -> None:
+        self.audit = audit
         self.early_inputs: dict[str, Any] | None = None
         self.inputs: dict[str, Any] | None = None
         self.output: dict[str, Any] | None = None
 
-    def before(self, module_id: str, inputs: dict[str, Any], context: Any) -> None:
-        self.early_inputs = context.redacted_inputs
-        self.inputs = context.redacted_inputs
-        return None
-
-    def after(self, module_id: str, inputs: dict[str, Any], output: dict[str, Any], context: Any) -> None:
+    def after(self, module_id: str, inputs: dict[str, Any], output: dict[str, Any], context: Context) -> None:
+        intent, outcome = self.audit.records
+        assert (intent.phase, outcome.phase) == ("intent", "outcome")
+        assert context.redacted_inputs == outcome.redacted_inputs == inputs
+        assert context.redacted_output == outcome.redacted_output == output
+        self.early_inputs = intent.redacted_inputs
         self.inputs = context.redacted_inputs
         self.output = context.redacted_output
-        return None
 
 
 SECRET = "sk-abcdef123456"
@@ -82,38 +61,33 @@ class _Echo:
 
 
 def _client(redaction: dict[str, Any] | None) -> tuple[APCore, _Capture]:
-    cfg: dict[str, Any] = {"version": "1.0", "project": {"name": "capture-point"}}
+    settings = AuditRedactionSettings()
     if redaction is not None:
-        cfg["obs"] = {"redaction": redaction}
-    client = APCore(config=Config(cfg))
-    client.register("executor.test.echo", _Echo())
-    seen = _Capture()
-    client.use(seen)
-    return client, seen
+        settings = replace(
+            settings,
+            sensitive_keys=tuple(redaction.get("sensitive_keys", settings.sensitive_keys)),
+            compiled_regex_patterns=tuple(re.compile(pattern, re.IGNORECASE) for pattern in redaction.get("regex_patterns", [])),
+            replacement=redaction.get("replacement", settings.replacement),
+        )
+    audit = InMemoryAuditSink()
+    capture = _Capture(audit)
+    client = APCore(options=APCoreOptions(
+        authorizer=AllowAllAuthorizer(),
+        audit_sink=audit,
+        settings=ExecutorSettings(audit_redaction=settings if redaction is not None else None),
+        middlewares=(capture,),
+    ))
+    return client, capture
 
 
 def _run(client: APCore, seen: _Capture) -> _Capture:
+    client.register("executor.test.echo", _Echo())
     client.call("executor.test.echo", {"note": SECRET, "label": "public", "amount": 42})
     assert seen.inputs is not None, "the capture point must have run at all"
     return seen
 
 
 class TestConfiguredRulesReachTheCapturePoint:
-    def test_update_config_value_is_masked_before_execution(self) -> None:
-        config = Config({"sys_modules": {"enabled": True, "events": {"enabled": True}}})
-        client = APCore(config=config)
-        try:
-            client.executor.set_approval_handler(AutoApproveHandler())
-            seen = _Capture()
-            client.use(seen)
-            client.call("system.control.update_config", {"key": "fixture.label", "value": "sample", "reason": "test"})
-        finally:
-            client.close()
-
-        assert seen.early_inputs is not None
-        assert seen.early_inputs["value"] == "***REDACTED***"
-        assert config.get("fixture.label") == "sample"
-
     @pytest.mark.parametrize("configured", [False, True])
     def test_redaction_rules_apply_without_a_module_schema(self, configured: bool) -> None:
         class Echo:
@@ -124,12 +98,9 @@ class TestConfiguredRulesReachTheCapturePoint:
                 return inputs
 
         redaction = {"sensitive_keys": ["private_label"], "regex_patterns": ["mask-me"]}
-        config = Config({"obs": {"redaction": redaction}}) if configured else None
-        client = APCore(config=config)
+        client, seen = _client(redaction if configured else None)
         try:
             client.register("example.schemaless", Echo())
-            seen = _Capture()
-            client.use(seen)
             raw = {"private_label": "label", "value": "mask-me", "_secret_marker": "sample", "public": "plain"}
             assert client.call("example.schemaless", raw) == raw
         finally:
@@ -192,10 +163,7 @@ class TestTheDefaultsStillApply:
 
     @pytest.mark.parametrize("redaction", [None, {}])
     def test_with_no_redaction_configured_the_default_list_applies(self, redaction: dict[str, Any] | None) -> None:
-        cfg: dict[str, Any] = {"version": "1.0", "project": {"name": "capture-point"}}
-        if redaction is not None:
-            cfg["obs"] = {"redaction": redaction}
-        client = APCore(config=Config(cfg))
+        client, seen = _client(redaction)
 
         class _SecretIn(BaseModel):
             password: str
@@ -213,8 +181,6 @@ class TestTheDefaultsStillApply:
                 return {"ok": True}
 
         client.register("executor.test.secret", _M())
-        seen = _Capture()
-        client.use(seen)
         client.call("executor.test.secret", {"password": "hunter2", "keep": "v"})
 
         assert seen.inputs is not None

@@ -18,7 +18,7 @@ import { mkdirSync, writeFileSync, symlinkSync, rmSync, realpathSync } from 'nod
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { scanExtensions } from '../../src/registry/scanner.js';
+import { scanExtensions } from '../fixtures/legacy-scanner.js';
 
 describe('symlink confinement (D-94)', () => {
   let tmp: string;

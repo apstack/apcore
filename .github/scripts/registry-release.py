@@ -13,6 +13,10 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
+VERSION_NUMBER = r"(?:0|[1-9][0-9]*)"
+RELEASE_BASE = rf"{VERSION_NUMBER}\.{VERSION_NUMBER}\.{VERSION_NUMBER}"
+
+
 def git(*args):
     return subprocess.check_output(["git", *args], text=True).strip()
 
@@ -35,8 +39,11 @@ def plan():
     path, section = ("python/pyproject.toml", "project") if language == "python" else ("rust/Cargo.toml", "package")
     manifest = tomllib.loads(git("show", f"{commit}:{path}"))[section]
     name, version = manifest["name"], manifest["version"]
-    if name != os.environ["RELEASE_PACKAGE"] or not re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", version):
-        raise ValueError(f"Unexpected package or stable version: {name} {version}")
+    rc_prefix = "rc" if language == "python" else r"-rc\."
+    if name != os.environ["RELEASE_PACKAGE"] or not re.fullmatch(
+        rf"{RELEASE_BASE}(?:{rc_prefix}{VERSION_NUMBER})?", version
+    ):
+        raise ValueError(f"Unexpected package or release version: {name} {version}")
     tag = f"{os.environ['TAG_PREFIX']}/v{version}"
     ref = f"refs/tags/{tag}"
     tagged = git("rev-parse", f"{ref}^{{commit}}") if git("tag", "--list", tag) else None

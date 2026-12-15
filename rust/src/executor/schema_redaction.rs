@@ -170,10 +170,51 @@ impl<'a> SchemaTraversal<'a> {
             }
             match value {
                 Value::Object(object) => {
+                    let mut matched_keys: HashSet<String> = HashSet::new();
                     if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
                         for (name, field_schema) in properties {
                             if let Some(field) = object.get_mut(name) {
+                                matched_keys.insert(name.clone());
                                 self.visit_child(field, field_schema, Segment::Key(name));
+                            }
+                        }
+                    }
+                    if let Some(pattern_props) =
+                        schema.get("patternProperties").and_then(Value::as_object)
+                    {
+                        for (pat, field_schema) in pattern_props {
+                            // Always use jsonschema's exact ECMA-262 engine so patternProperties
+                            // matching is 100% identical to SchemaValidator (including \s, lookaheads, etc.).
+                            if let Ok(pat_validator) = jsonschema::options()
+                                .build(&serde_json::json!({ "type": "string", "pattern": pat }))
+                            {
+                                let matching_names: Vec<String> = object
+                                    .keys()
+                                    .filter(|k| {
+                                        pat_validator.is_valid(&Value::String((*k).clone()))
+                                    })
+                                    .cloned()
+                                    .collect();
+                                for name in matching_names {
+                                    matched_keys.insert(name.clone());
+                                    if let Some(field) = object.get_mut(&name) {
+                                        self.visit_child(field, field_schema, Segment::Key(&name));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(additional_schema) =
+                        schema.get("additionalProperties").filter(|v| v.is_object())
+                    {
+                        let extra_names: Vec<String> = object
+                            .keys()
+                            .filter(|k| !matched_keys.contains(*k))
+                            .cloned()
+                            .collect();
+                        for name in extra_names {
+                            if let Some(field) = object.get_mut(&name) {
+                                self.visit_child(field, additional_schema, Segment::Key(&name));
                             }
                         }
                     }

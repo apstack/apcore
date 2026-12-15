@@ -7,15 +7,17 @@ import logging
 import threading
 import time
 import weakref
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Iterable
 from concurrent.futures import Future
-from typing import Any
+from contextvars import copy_context
+from typing import Any, TypeVar
 
 from apcore.errors import ErrorCodes, ModuleError, ModuleTimeoutError
 
 _NESTED_WORKERS = 4
 _worker_thread = threading.local()
 _logger = logging.getLogger("apcore.executor")
+_R = TypeVar("_R")
 
 
 class _ThreadLoop:
@@ -23,6 +25,7 @@ class _ThreadLoop:
         self.loop = asyncio.new_event_loop()
         self.active = False
         self.retired = False
+        self.invocations: set[asyncio.Future[Any]] = set()
         self.close = weakref.finalize(self, self.loop.close)
 
 
@@ -42,7 +45,7 @@ class _SyncBridge:
                 if not owner.active:
                     owner.close()
 
-    def run(self, coro: Coroutine[Any, Any, Any], module_id: str, wait: float | None) -> Any:
+    def run(self, coro: Coroutine[Any, Any, _R], module_id: str, wait: float | None) -> _R:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -62,13 +65,59 @@ class _SyncBridge:
             coro.close()
             raise
 
+        previous_invocations = getattr(_worker_thread, "invocations", None)
+        _worker_thread.invocations = owner.invocations
         try:
-            return owner.loop.run_until_complete(coro)
+            task = owner.loop.create_task(coro)
+            try:
+                return owner.loop.run_until_complete(task)
+            except KeyboardInterrupt as interrupt:
+                if task.done():
+                    raise
+                # Let the invocation settle its outcome audit before the CLI exits.
+                task.cancel()
+                try:
+                    owner.loop.run_until_complete(task)
+                except asyncio.CancelledError:
+                    raise interrupt from None
+                raise
         finally:
+            _worker_thread.invocations = previous_invocations
+            with self._lock:
+                draining = any(not invocation.done() for invocation in owner.invocations)
+                owner.active = draining
+                if draining:
+                    owner.retired = True
+                elif owner.retired:
+                    owner.close()
+            if draining:
+                # A timed-out synchronous caller returns while the retired
+                # loop still owns the module and its generation lease.
+                threading.Thread(target=self._retire_loop, args=(owner,), name="apcore-sync-cleanup", daemon=True).start()
+
+    def _retire_loop(self, owner: _ThreadLoop) -> None:
+        _worker_thread.invocations = owner.invocations
+        try:
+            self._drain_loop(owner.loop, owner.invocations)
+        finally:
+            del _worker_thread.invocations
             with self._lock:
                 owner.active = False
-                if owner.retired:
-                    owner.close()
+                owner.close()
+
+    @staticmethod
+    def _drain_loop(loop: asyncio.AbstractEventLoop, invocations: set[asyncio.Future[Any]]) -> None:
+        async def settle(tasks: Iterable[asyncio.Future[Any]]) -> None:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        while invocations:
+            loop.run_until_complete(settle(set(invocations)))
+        pending = asyncio.all_tasks(loop)
+        for task in pending:
+            if not task.cancelling():
+                task.cancel()
+        if pending:
+            loop.run_until_complete(settle(set(pending)))
 
     @staticmethod
     def retain_invocation(task: asyncio.Future[Any] | None) -> None:
@@ -79,7 +128,8 @@ class _SyncBridge:
                 invocations.add(task)
                 task.add_done_callback(invocations.discard)
 
-    def _run_on_worker(self, coro: Coroutine[Any, Any, Any], module_id: str, wait: float | None) -> Any:
+    def _run_on_worker(self, coro: Coroutine[Any, Any, _R], module_id: str, wait: float | None) -> _R:
+        caller_context = copy_context()
         deadline = None if wait is None else time.monotonic() + wait
         reentrant = getattr(_worker_thread, "active", False)
         # A worker waiting for another slot could deadlock the bridge. It can
@@ -96,7 +146,7 @@ class _SyncBridge:
             assert wait is not None
             raise _bridge_timeout(module_id, wait)
 
-        result: Future[Any] = Future()
+        result: Future[_R] = Future()
         expired = threading.Event()
         worker: tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]] | None = None
 
@@ -111,7 +161,7 @@ class _SyncBridge:
                     return
                 loop = asyncio.new_event_loop()
                 try:
-                    task = loop.create_task(coro)
+                    task = loop.create_task(coro, context=caller_context)
                     worker = loop, task
                     if expired.is_set():
                         task.cancel()
@@ -124,14 +174,7 @@ class _SyncBridge:
                     try:
                         # Late dispatches may still need tasks they spawned.
                         # Let the invocation drain before cancelling leftovers.
-                        while invocations:
-                            loop.run_until_complete(asyncio.gather(*invocations, return_exceptions=True))
-                        pending = asyncio.all_tasks(loop)
-                        for remaining_task in pending:
-                            if not remaining_task.cancelling():
-                                remaining_task.cancel()
-                        if pending:
-                            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                        self._drain_loop(loop, invocations)
                     finally:
                         loop.close()
             except BaseException as exc:

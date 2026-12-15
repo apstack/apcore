@@ -1,7 +1,7 @@
 // TDD tests for expanded DEFAULT_SENSITIVE_KEYS canonical superset.
 // Issue #43 §5 — match Python's _DEFAULT_SENSITIVE_KEYS list.
 
-use apcore::observability::redaction::DEFAULT_SENSITIVE_KEYS;
+use apcore::utils::redaction::DEFAULT_SENSITIVE_KEYS;
 
 #[test]
 fn default_sensitive_keys_has_canonical_superset_length() {

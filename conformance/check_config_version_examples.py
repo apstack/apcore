@@ -56,8 +56,8 @@ ACL_MARKERS = ("default_effect:", "rules:")
 FENCE_RE = re.compile(r"^```(?P<lang>[a-zA-Z0-9_-]*)\n(?P<body>.*?)^```", re.MULTILINE | re.DOTALL)
 
 
-def sanctioned_versions() -> set[str]:
-    schema = json.loads(SCHEMA.read_text())
+def sanctioned_versions(schema_path: Path = SCHEMA) -> set[str]:
+    schema = json.loads(schema_path.read_text())
     node = schema.get("properties", {}).get("version", {})
     examples = set(node.get("examples") or [])
     if not examples:
@@ -107,9 +107,11 @@ def scan(path: Path, allowed: set[str]) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--sdk-root", type=Path, default=REPO)
+    parser.add_argument("--kit-root", type=Path, help="use Kit's host configuration schema")
     args = parser.parse_args()
 
-    allowed = sanctioned_versions()
+    schema_path = args.kit_root / "schemas/apcore-config.schema.json" if args.kit_root else SCHEMA
+    allowed = sanctioned_versions(schema_path)
     files: list[Path] = []
     for pattern in DOC_GLOBS:
         files.extend(sorted(REPO.glob(pattern)))

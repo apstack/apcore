@@ -125,12 +125,12 @@ mod tests {
     #[test]
     fn test_propagate_existing_module_error() {
         let ctx: Context<()> = Context::anonymous();
-        let original = ModuleError::new(ErrorCode::ConfigNotFound, "config missing");
+        let original = ModuleError::new(ErrorCode::official("CONFIG_NOT_FOUND"), "config missing");
         let boxed: Box<dyn std::error::Error> = Box::new(original);
 
         let result = propagate_error(boxed, "executor.config.load", &ctx);
 
-        assert_eq!(result.code, ErrorCode::ConfigNotFound);
+        assert_eq!(result.code, ErrorCode::official("CONFIG_NOT_FOUND"));
         assert_eq!(result.message, "config missing");
         assert_eq!(result.trace_id, Some(ctx.trace_id.clone()));
         assert_eq!(

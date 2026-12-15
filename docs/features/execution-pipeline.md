@@ -4,6 +4,9 @@ description: "The configurable execution pipeline: the Step protocol, the 11 bui
 
 # Execution Pipeline
 
+!!! info "0.35 Architecture Transition"
+    Core `0.35.0` runs **Governed Assembly** only. `Executor` holds a fixed governed pipeline and no longer accepts a config, strategy, or strategy-name argument. Custom strategies remain available as standalone `ExecutionStrategy` values run by `PipelineEngine`; declarative `pipeline:` compilation and step-type registration live in **`apcore-kit/config`**. See [0.35 Core Contracts](../spec/0.35-core-contracts.md).
+
 <!-- preamble-tier-doc -->
 > **Type:** Feature reference. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md#516-pipeline-control-flow-requirements) §5.16 Pipeline Control Flow Requirements, §12.8 `validate()`, §7.4 approval gate, §6.6.3.2 and §6.6.5 governance state. Declarative configuration: [protocol-spec §5.16.1](../spec/protocol-spec.md#5161-declarative-pipeline-configuration-pipeline).
 
@@ -255,13 +258,12 @@ testing whether an ACL object exists
 
 === "Rust"
     ```rust
-    use apcore::errors::ModuleError;
-    use apcore::{Config, Executor, Registry};
+    use apcore::{Executor, ModuleError, Registry};
 
     fn main() -> Result<(), ModuleError> {
-        let executor = Executor::with_strategy_name(Registry::new(), Config::default(), "internal")?;
-        println!("{}", executor.describe_pipeline());
-        // 9-step pipeline: context_creation → call_chain_guard → module_lookup → middleware_before → ...
+        let executor = Executor::new_default(Registry::new());
+        println!("{:?}", executor.describe_pipeline().step_names);
+        // ["context_creation", "call_chain_guard", "module_lookup", "middleware_before", ...]
         println!("{}", executor.governance_state().builtin_acl_gate_wired); // false
         Ok(())
     }
@@ -271,10 +273,10 @@ testing whether an ACL object exists
 
 | | Python | TypeScript | Rust |
 |---|---|---|---|
-| At construction | `Executor(registry, strategy=<ExecutionStrategy \| name>)` | `new Executor({ registry, strategy })` | `Executor::with_strategy(registry, config, strategy)`, `Executor::with_strategy_name(registry, config, name)` |
-| Current strategy | `executor.current_strategy` | `executor.currentStrategy` | `executor.strategy()` |
-| Per call | `call_with_trace(..., strategy=<strategy \| name>)`, `call_async_with_trace` | `callWithTrace(id, inputs, ctx, { strategy })` | `call_with_trace(id, inputs, ctx, version_hint, Some(&strategy))` |
-| Register a name | `Executor.register_strategy(name, strategy)` | `Executor.registerStrategy(name, strategy)` | `register_strategy(info)`, `executor::register_strategy_by_name(name, &strategy)` — introspection only |
+| At construction | `Executor(registry, settings=..., authorizer=..., audit_sink=...)` | `new Executor({ registry, settings, authorizer, auditSink })` | `Executor::new_default(registry)` or `Executor::with_settings(registry, settings)` |
+| Current strategy | `executor.describe_pipeline()` | `executor.currentStrategy` | `executor.strategy()` |
+| Per call | `call_with_trace(module_id, inputs, context)` | `callWithTrace(id, inputs, ctx)` | `call_with_trace(id, inputs, ctx, version_hint, None)` |
+| Custom strategy | Build an `ExecutionStrategy` and run it with `PipelineEngine` | Build an `ExecutionStrategy` and run it with `PipelineEngine` | Build an `ExecutionStrategy` and run it with `PipelineEngine` |
 
 `call()` itself takes no strategy argument in any SDK. With no explicit strategy, the executor
 builds `standard`, or the strategy the loaded configuration's `pipeline:` section describes; an
@@ -388,35 +390,10 @@ A step that aborts `billing.*` calls whose caller has no `tenant` attribute. It 
 
 === "Rust"
     ```rust
-    use std::collections::HashMap;
-    use std::sync::Arc;
-
-    use apcore::context::{Context, Identity};
+    use apcore::build_standard_strategy;
     use apcore::errors::ModuleError;
-    use apcore::module::Module;
     use apcore::pipeline::{PipelineContext, Step, StepResult};
-    use apcore::registry::registry::Registry;
-    use apcore::{build_standard_strategy, Config, Executor};
     use async_trait::async_trait;
-    use serde_json::{json, Value};
-
-    struct Invoice;
-
-    #[async_trait]
-    impl Module for Invoice {
-        fn input_schema(&self) -> Value {
-            json!({"type": "object", "properties": {"amount": {"type": "integer"}}, "required": ["amount"]})
-        }
-        fn output_schema(&self) -> Value {
-            json!({"type": "object", "properties": {"amount": {"type": "integer"}}})
-        }
-        fn description(&self) -> &str {
-            "Create an invoice"
-        }
-        async fn execute(&self, inputs: Value, _ctx: &Context<Value>) -> Result<Value, ModuleError> {
-            Ok(json!({"amount": inputs["amount"]}))
-        }
-    }
 
     /// Abort billing.* calls whose caller carries no tenant attribute.
     struct TenantGuard {
@@ -460,32 +437,17 @@ A step that aborts `billing.*` calls whose caller has no `tenant` attribute. It 
         }
     }
 
-    #[tokio::main]
-    async fn main() -> Result<(), ModuleError> {
-        let registry = Arc::new(Registry::new());
-        registry.register_module("billing.invoice", Box::new(Invoice))?;
-
-        // Rust built-in steps read the registry, ACL, approval handler and
-        // middleware from the PipelineContext the executor fills in, so a
-        // strategy built here is fully wired by the Executor that runs it.
+    fn main() -> Result<(), ModuleError> {
         let mut strategy = build_standard_strategy();
         strategy.insert_after(
             "acl_check",
             Box::new(TenantGuard { match_modules: vec!["billing.*".into()] }),
         )?;
-        let executor = Executor::with_strategy(registry, Config::default(), strategy);
-
-        let attrs = HashMap::from([("tenant".to_string(), json!("acme"))]);
-        let ctx = Context::new(Identity::new("u1".into(), "user".into(), vec![], attrs));
-        let (result, trace) = executor
-            .call_with_trace("billing.invoice", json!({"amount": 5}), Some(&ctx), None, None)
-            .await?;
-        println!("{result}"); // {"amount":5}
-        let ran: Vec<&str> = trace.steps.iter().filter(|s| !s.skipped).map(|s| s.name.as_str()).collect();
-        println!("{} {ran:?}", trace.strategy_name);
+        println!("{:?}", strategy.step_names());
+        // Governed Executors use the fixed pipeline; run a modified strategy
+        // yourself through PipelineEngine when the host owns the loop.
         Ok(())
-    }
-    ```
+    }    ```
 
 When a custom step returns `abort`, the caller receives an error with code `PIPELINE_ABORT`
 whose message carries the explanation. Aborts from the built-in steps are translated to their
@@ -519,9 +481,10 @@ concurrent mutation.
 
 ## Configuring the pipeline from apcore.yaml
 
-When the loaded configuration carries a `pipeline:` section and no explicit strategy was given,
-the executor builds its strategy from it (§5.16 requirement 6). The section is
-`schemas/apcore-config.schema.json` `$defs/PipelineConfig`, with three keys, applied in this
+When the loaded configuration carries a `pipeline:` section, the host compiles it into an
+`ExecutionStrategy` (§5.16 requirement 6); Core's governed `Executor` does not read the section
+itself. The section is
+`https://github.com/apstack/apcore-kit/blob/main/schemas/apcore-config.schema.json` `$defs/PipelineConfig`, with three keys, applied in this
 order:
 
 ```yaml
@@ -563,7 +526,8 @@ A `type` names a factory registered in code before the executor is built. `handl
 
 === "Python"
     ```python
-    from apcore import APCore, BaseStep, Config, PipelineContext, StepResult, register_step_type
+    from apcore import BaseStep, PipelineContext, StepResult
+    from apcore_kit.config import Config, PipelineCompileOptions, compile_pipeline_config, register_step_type
 
 
     class RateLimitStep(BaseStep):
@@ -575,17 +539,19 @@ A `type` names a factory registered in code before the executor is built. `handl
             return StepResult(action="continue")
 
 
-    # Register before the Executor is built: the pipeline section is applied then.
-    register_step_type("rate_limit", RateLimitStep)  # a BaseStep class, or a callable(config) -> step
+    register_step_type("rate_limit", lambda settings: RateLimitStep(**settings))
 
-    client = APCore(config=Config.load("apcore.yaml"))
-    print(client.executor.describe_pipeline())
-    # 11-step pipeline: context_creation → call_chain_guard → module_lookup → acl_check → rate_limit → ...
+    config = Config.load("apcore.yaml")
+    # Inspect a compatibility strategy. Governed App startup protects the fixed pipeline.
+    compiled = compile_pipeline_config(
+        config.get("pipeline"), PipelineCompileOptions(governed=False), project_config=config,
+    )
+    print([step.name for step in compiled.strategy.steps])
     ```
 
 === "TypeScript"
     ```typescript
-    import { APCore, Config, registerStepType } from 'apcore-js/full';
+    import { compilePipelineConfig, Config, registerStepType } from 'apcore-kit/config';
     import type { PipelineContext, Step, StepResult } from 'apcore-js';
 
     class RateLimitStep implements Step {
@@ -607,18 +573,22 @@ A `type` names a factory registered in code before the executor is built. `handl
     // Register before the Executor is built: the pipeline section is applied then.
     registerStepType('rate_limit', (config) => new RateLimitStep(Number(config.max_per_minute ?? 60)));
 
-    const client = new APCore({ config: Config.load('apcore.yaml') });
-    console.log(client.executor.describePipeline().stepNames.join(' → '));
+    const config = Config.load('apcore.yaml');
+    const { strategy } = compilePipelineConfig(config.get('pipeline') as never, { governed: false });
+    console.log(strategy.stepNames().join(' → '));
     // context_creation → call_chain_guard → module_lookup → acl_check → rate_limit → ...
     ```
 
 === "Rust"
     ```rust
     use std::path::Path;
+    use std::sync::Arc;
 
     use apcore::errors::ModuleError;
     use apcore::pipeline::{PipelineContext, Step, StepResult};
-    use apcore::{register_step_type, APCore, Config};
+    use apcore_kit::config::{
+        compile_host_pipeline_config, register_step_type, Config, PipelineCompileOptions,
+    };
     use async_trait::async_trait;
 
     struct RateLimitStep {
@@ -646,18 +616,23 @@ A `type` names a factory registered in code before the executor is built. `handl
     }
 
     fn main() -> Result<(), ModuleError> {
-        // Register before the Executor is built: the pipeline section is applied then.
+        // Register before the pipeline section is compiled.
         register_step_type(
             "rate_limit",
-            Box::new(|config| {
+            Arc::new(|config: &serde_json::Value| {
                 let max_per_minute = config["max_per_minute"].as_u64().unwrap_or(60);
                 Ok(Box::new(RateLimitStep { max_per_minute }) as Box<dyn Step>)
             }),
         )?;
 
-        let client = APCore::with_config(Config::load(Path::new("apcore.yaml"))?);
-        println!("{}", client.executor().describe_pipeline());
-        // 11-step pipeline: context_creation → call_chain_guard → module_lookup → acl_check → rate_limit → ...
+        let config = Config::load_from_path(Some(Path::new("apcore.yaml")), None)?;
+        let compiled = compile_host_pipeline_config(
+            &config,
+            config.get("pipeline"),
+            PipelineCompileOptions::default(),
+        )?;
+        println!("{}", compiled.strategy.step_names().join(" → "));
+        // context_creation → call_chain_guard → module_lookup → acl_check → rate_limit → ...
         Ok(())
     }
     ```
@@ -680,16 +655,11 @@ For portable configuration, use one factory field and one anchor. To insert a st
 already constructed, call the strategy's `insert_before` / `insert_after` methods directly. See
 [protocol-spec §5.16.1](../spec/protocol-spec.md#5161-declarative-pipeline-configuration-pipeline).
 
-In TypeScript, await `buildStrategyFromConfig()` before constructing the `Executor` with the
-result as its `strategy`. To use that executor with `APCore`, pass it as the `executor` option.
-Configure the ACL, approval handler, and tracing explicitly when assembling a prebuilt executor.
-
-When the section fails to build, Python and TypeScript raise from the `Executor` constructor. The
-Rust constructors that apply the section (`Executor::new`, `Executor::with_options`) are
-infallible: they log the error and run the **standard** pipeline,
-so a declared custom step does not run. For fail-fast behaviour in Rust, build the strategy with
-`apcore::pipeline_config::build_strategy_from_config_with_limits(&section, Some(&config))` and pass
-it to `Executor::with_strategy`.
+Compile the section with `apcore-kit/config` (`compile_pipeline_config` /
+`compilePipelineConfig` / `compile_host_pipeline_config`) and run the resulting
+`ExecutionStrategy` with `PipelineEngine`. In Governed Assembly, `Executor` keeps its fixed
+pipeline and rejects a strategy override; the host applies declarative pipeline configuration
+outside the governed executor. See [0.35 Core Contracts](../spec/0.35-core-contracts.md).
 
 ## The engine loop
 
@@ -793,7 +763,7 @@ TypeScript sets `runUntil` on the `PipelineContext`, and Rust calls
     use apcore::module::Module;
     use apcore::pipeline::{PipelineContext, PipelineEngine, PipelineState};
     use apcore::registry::registry::Registry;
-    use apcore::{build_standard_strategy, Config};
+    use apcore::build_standard_strategy;
     use async_trait::async_trait;
     use serde_json::{json, Value};
 
@@ -824,7 +794,7 @@ TypeScript sets `runUntil` on the `PipelineContext`, and Rust calls
         // Outside an Executor, supply the resources the built-in steps read.
         let mut ctx = PipelineContext::new("math.add", json!({"a": 1, "b": 2}), Context::anonymous(), strategy.name());
         ctx.registry = Some(registry);
-        ctx.config = Some(Arc::new(Config::default()));
+        ctx.settings = Some(Arc::new(apcore::ExecutorSettings::default()));
 
         // Evaluated after each step completes; true stops the pipeline there.
         let (output, trace) = PipelineEngine::run_until(&strategy, &mut ctx, |state: &PipelineState| {

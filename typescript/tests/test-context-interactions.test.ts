@@ -1,7 +1,8 @@
+import { AllowAllAuthorizer } from '../src/authorizer.js';
+import { InMemoryAuditSink } from '../src/audit.js';
 import { Type } from '@sinclair/typebox';
 import { describe, expect, it, vi } from 'vitest';
 import { APCore, CallBudget, CancelToken, Context } from '../src/index.js';
-import { AsyncTaskManager } from '../src/async-task.js';
 
 describe('Context interaction callbacks', () => {
   it('derives independent capabilities and excludes them from the wire context', async () => {
@@ -48,7 +49,7 @@ describe('Context interaction callbacks', () => {
   });
 
   it('carries callbacks through unary and stream execution contexts', async () => {
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const progress = vi.fn(async () => {});
     const elicit = vi.fn(async () => ({ action: 'decline' as const }));
     const ctx = Context.create().withProgressReporter(progress).withElicitationHandler(elicit);
@@ -93,30 +94,4 @@ describe('Context interaction callbacks', () => {
     expect(expiredProvider).not.toHaveBeenCalled();
   });
 
-  it('preserves interactions and budget on the background task cancellation context', async () => {
-    const client = new APCore();
-    const manager = new AsyncTaskManager({ executor: client.executor });
-    const id = 'interaction.background';
-    await client.register(id, {
-      description: 'Call back from a background task', inputSchema: Type.Object({}), outputSchema: Type.Object({}),
-      async execute(_input: unknown, context: Context) {
-        await context.reportProgress(1);
-        context.recordCost(2);
-        return { response: await context.elicit('Continue?') };
-      },
-    });
-    const progress = vi.fn();
-    const budget = new CallBudget({ maxCalls: 1, maxCost: 2 });
-    const context = Context.create().withProgressReporter(progress).withElicitationHandler(() => ({ action: 'cancel' }))
-      .withBudget(budget);
-    try {
-      const task = await manager.submit(id, {}, { context });
-      await vi.waitFor(async () => expect((await manager.getStatus(task))?.status).toBe('completed'));
-      await expect(manager.getResult(task)).resolves.toEqual({ response: { action: 'cancel' } });
-      expect(progress).toHaveBeenCalledOnce();
-      expect(budget.snapshot()).toEqual({ callsUsed: 1, callsReserved: 0, costUsed: 2 });
-    } finally {
-      await manager.shutdown();
-    }
-  });
 });

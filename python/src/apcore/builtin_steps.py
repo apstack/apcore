@@ -18,13 +18,13 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from copy import copy, deepcopy
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, cast
 
 import pydantic
 
 from apcore._post_validation_policy import _evaluate_policy, _PolicyInvocation, _safe_rule_id
-from apcore.acl import ACL
-from apcore.approval import ApprovalRequest, ApprovalResult, ScopedApprovalHandler
+from apcore.approval import ApprovalRequest, ApprovalResult
+from apcore.observer import ObservationEvent, Observer
 from apcore.call_budget import _CallReservation
 from apcore.cancel import CancelToken, ExecutionCancelledError
 from apcore.context import Context, GovernanceProjection, _identity_audit_fields
@@ -46,8 +46,8 @@ from apcore.errors import (
     SchemaValidationError,
     StreamingInterfaceError,
 )
+from apcore.executor_settings import ExecutorSettings, _DEFAULT_GLOBAL_TIMEOUT_MS, _DEFAULT_TIMEOUT_MS
 from apcore.module import ModuleAnnotations
-from apcore.observability.context_logger import RedactionConfig
 from apcore.pipeline import (
     BaseStep,
     ConfigurationError,
@@ -66,12 +66,9 @@ from apcore.schema.annotations import governance_union
 from apcore.schema.hardening import warn_format_violations
 from apcore.schema.types import _validation_failure_message
 from apcore.schema.validator import _validate_strict_model
-from apcore.config import Config
-from apcore.utils.call_chain import guard_call_chain
+from apcore.utils.call_chain import DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_MODULE_REPEAT, guard_call_chain
 from apcore.utils.module_output import normalize_module_output
-
-if TYPE_CHECKING:
-    from apcore.sys_modules.control import ToggleState
+from apcore.utils.redaction import AuditRedactionSettings, redact_sensitive
 
 __all__ = [
     "BuiltinContextCreation",
@@ -93,6 +90,7 @@ __all__ = [
 ]
 
 _logger = logging.getLogger(__name__)
+
 
 
 def _validate_module_payload(
@@ -286,7 +284,7 @@ class BuiltinContextCreation(BaseStep):
     def __init__(
         self,
         *,
-        config: Any | None = None,
+        global_timeout_ms: int = _DEFAULT_GLOBAL_TIMEOUT_MS,
         executor: Any | None = None,
     ) -> None:
         super().__init__(
@@ -297,13 +295,8 @@ class BuiltinContextCreation(BaseStep):
             pure=True,
             provides=("context",),
         )
-        self._config = config
         self._executor = executor
-        if config is not None:
-            val = config.get("executor.global_timeout")
-            self._global_timeout: int = val if val is not None else Config.get_default("executor.global_timeout")
-        else:
-            self._global_timeout = Config.get_default("executor.global_timeout")
+        self._global_timeout = global_timeout_ms
 
     @property
     def global_timeout_ms(self) -> int:
@@ -375,7 +368,12 @@ class BuiltinContextCreation(BaseStep):
 class BuiltinCallChainGuard(BaseStep):
     """Call chain guard: depth, repeat limits, cancel token."""
 
-    def __init__(self, *, config: Any | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        max_call_depth: int = DEFAULT_MAX_CALL_DEPTH,
+        max_module_repeat: int = DEFAULT_MAX_MODULE_REPEAT,
+    ) -> None:
         super().__init__(
             name="call_chain_guard",
             description="Validate call chain depth and repeat limits",
@@ -384,15 +382,8 @@ class BuiltinCallChainGuard(BaseStep):
             pure=True,
             requires=("context",),
         )
-        self._config = config
-        if config is not None:
-            val = config.get("executor.max_call_depth")
-            self._max_call_depth: int = val if val is not None else Config.get_default("executor.max_call_depth")
-            val = config.get("executor.max_module_repeat")
-            self._max_module_repeat: int = val if val is not None else Config.get_default("executor.max_module_repeat")
-        else:
-            self._max_call_depth = Config.get_default("executor.max_call_depth")
-            self._max_module_repeat = Config.get_default("executor.max_module_repeat")
+        self._max_call_depth = max_call_depth
+        self._max_module_repeat = max_module_repeat
 
     async def execute(self, ctx: PipelineContext) -> StepResult:
         # D-21 / A-D-EXEC-002: short-circuit before any expensive validation
@@ -425,34 +416,8 @@ class BuiltinCallChainGuard(BaseStep):
 # ---------------------------------------------------------------------------
 
 
-def _resolve_redaction(config: Any | None) -> RedactionConfig:
-    """The `obs.redaction.*` rules the capture point applies.
-
-    PROTOCOL_SPEC §10.6.1 "Where the rules apply": the union of `x-sensitive`,
-    `sensitive_keys` and `regex_patterns` MUST hold at log emission **and** at
-    the executor's input/output capture point, with the SAME rules at each.
-    Until this existed the capture point applied `x-sensitive` and the default
-    key list only, so a configured `regex_patterns` entry redacted a bearer
-    token in the log line an operator was watching and stored it in the audit
-    record they were not (aiperceivable/apcore#120).
-
-    Requirement 3: with no configuration the DEFAULTS apply, which is what
-    `redact_sensitive(data, schema)` already did — so a caller who configures
-    nothing sees no change.
-
-    Resolved once per strategy, not per execution: §10.6.1 requirement 5 puts
-    compilation at the configuration read, and `RedactionConfig` compiles
-    `regex_patterns` in its constructor.
-    """
-    if config is None:
-        return RedactionConfig.default()
-    return RedactionConfig.from_config(config)
-
-
-def _redact_payload(data: dict[str, Any] | None, schema_model: Any, rules: RedactionConfig | None) -> dict[str, Any]:
-    from apcore.utils.redaction import redact_sensitive
-
-    rules = rules or _resolve_redaction(None)
+def _redact_payload(data: dict[str, Any] | None, schema_model: Any, rules: AuditRedactionSettings | None) -> dict[str, Any]:
+    rules = rules or AuditRedactionSettings()
     return redact_sensitive(
         data or {},
         _input_schema_json(schema_model),
@@ -478,19 +443,12 @@ def _input_schema_json(schema_model: Any) -> dict[str, Any]:
 
 
 class BuiltinModuleLookup(BaseStep):
-    """Resolve module from registry by ID with optional version hint.
-
-    After a successful registry lookup, checks the toggle state and raises
-    ``ModuleDisabledError`` if the module has been disabled via
-    ``ToggleFeatureModule`` / ``ToggleState.disable()``.  This mirrors the
-    MODULE_DISABLED (HTTP 403) behaviour in the TypeScript and Rust SDKs.
-    """
+    """Resolve an enabled Registry registration with an optional version hint."""
 
     def __init__(
         self,
         *,
         registry: Any,
-        toggle_state: Any | None = None,
         redaction: Any | None = None,
     ) -> None:
         super().__init__(
@@ -503,22 +461,6 @@ class BuiltinModuleLookup(BaseStep):
         )
         self._registry = registry
         self._redaction = redaction
-        # Use the injected toggle_state when provided (e.g. for testing);
-        # fall back to the package-level default singleton.
-        if toggle_state is not None:
-            self._toggle_state = toggle_state
-        else:
-            from apcore.sys_modules.control import _default_toggle_state
-
-            self._toggle_state = _default_toggle_state
-
-    @property
-    def toggle_state(self) -> ToggleState:
-        """State this step consults before executing a module."""
-        return self._toggle_state
-
-    def _set_toggle_state(self, toggle_state: ToggleState) -> None:
-        self._toggle_state = toggle_state
 
     async def execute(self, ctx: PipelineContext) -> StepResult:
         version_hint = getattr(ctx, "version_hint", None)
@@ -531,7 +473,9 @@ class BuiltinModuleLookup(BaseStep):
                     if ctx._stream_observation is not None
                     else getattr(ctx.context, "cancel_token", None)
                 )
-                lease = self._registry._acquire_registration(ctx.module_id, version_hint, token)
+                lease = self._registry._acquire_registration(
+                    ctx.module_id, version_hint, token, require_enabled=True
+                )
                 registration = lease.__enter__()
 
                 def release_lease() -> None:
@@ -546,6 +490,10 @@ class BuiltinModuleLookup(BaseStep):
                 ctx.execution_scope.callback(release_lease)
             else:
                 registration = resolve(self._registry, ctx.module_id, version_hint)
+                if registration is not None:
+                    slot = self._registry._effective_version(registration.module, registration.metadata)
+                    if not self._registry.is_enabled(ctx.module_id, version_slot=slot):
+                        raise ModuleDisabledError(module_id=ctx.module_id)
             module = registration.module if registration is not None else None
             declared_annotations = registration.metadata.get("annotations") if registration is not None else None
             if ctx._policy_enabled and registration is not None:
@@ -561,12 +509,6 @@ class BuiltinModuleLookup(BaseStep):
             )
         if module is None:
             raise ModuleNotFoundError(module_id=ctx.module_id)
-
-        # Spec §"Toggle" — disabled modules must not be executed.
-        # Check AFTER registry lookup so we still return ModuleNotFoundError
-        # for unregistered IDs (not ModuleDisabledError).
-        if self._toggle_state.is_disabled(ctx.module_id):
-            raise ModuleDisabledError(module_id=ctx.module_id)
 
         ctx.module = module
         if ctx._policy_enabled:
@@ -623,7 +565,7 @@ class BuiltinModuleLookup(BaseStep):
 class BuiltinACLCheck(_GovernanceGateFields):
     """Access control list enforcement."""
 
-    def __init__(self, *, acl: Any | None = None, event_emitter: Any | None = None) -> None:
+    def __init__(self, *, acl: Any | None = None) -> None:
         super().__init__(
             name="acl_check",
             description="Enforce access control policies",
@@ -634,15 +576,10 @@ class BuiltinACLCheck(_GovernanceGateFields):
             provides=("acl_decision",),
         )
         self._acl = acl
-        self._event_emitter = event_emitter
+        self._observer: Observer | None = None
 
-    def set_acl(self, acl: Any | None) -> None:
-        """Replace the ACL provider used by this step at runtime."""
-        self._acl = acl
-
-    def set_event_emitter(self, event_emitter: Any | None) -> None:
-        """Set the event emitter for ACL denials."""
-        self._event_emitter = event_emitter
+    def set_observer(self, observer: Observer) -> None:
+        self._observer = observer
 
     @property
     def acl(self) -> Any | None:
@@ -651,7 +588,7 @@ class BuiltinACLCheck(_GovernanceGateFields):
 
     async def execute(self, ctx: PipelineContext) -> StepResult:
         identity = getattr(ctx.context, "identity", None)
-        if getattr(identity, "scopes", None) is not None and type(self._acl) is not ACL:
+        if getattr(identity, "scopes", None) is not None:
             caller_id = ctx.context.caller_id
             self._emit_denied(caller_id, ctx.module_id, ctx.context, ctx.dry_run)
             raise ACLDeniedError(caller_id=caller_id, target_id=ctx.module_id)
@@ -728,19 +665,14 @@ class BuiltinACLCheck(_GovernanceGateFields):
 
     def _emit_denied(self, caller_id: str, module_id: str, ctx: Context, dry_run: bool) -> None:
         """Emit ``apcore.acl.denied`` on the event bus (apcore#77) when live."""
-        if self._event_emitter is None or dry_run:
+        if self._observer is None or dry_run:
             return
-        from datetime import datetime, timezone
-
-        from apcore.events.emitter import ApCoreEvent
-
-        self._event_emitter.emit(
-            ApCoreEvent(
-                event_type="apcore.acl.denied",
+        self._observer(
+            ObservationEvent(
+                event_type="acl.denied",
                 module_id=module_id,
-                timestamp=datetime.now(timezone.utc).isoformat(),
                 severity="warn",
-                data={
+                payload={
                     "module_id": module_id,
                     "caller_id": caller_id,
                     "reason": "ACL denied",
@@ -754,12 +686,6 @@ class BuiltinACLCheck(_GovernanceGateFields):
 # ---------------------------------------------------------------------------
 # Step 5: Approval Gate
 # ---------------------------------------------------------------------------
-
-
-def _supports_authority_scope(handler: Any, authority_key: str | None) -> bool:
-    return authority_key is None or (
-        isinstance(handler, ScopedApprovalHandler) and getattr(handler, "supports_authority_scope", False) is True
-    )
 
 
 class BuiltinApprovalGate(_GovernanceGateFields):
@@ -781,7 +707,6 @@ class BuiltinApprovalGate(_GovernanceGateFields):
         *,
         handler: Any | None = None,
         policy: ExecutionPolicy | None = None,
-        event_emitter: Any | None = None,
     ) -> None:
         super().__init__(
             name="approval_gate",
@@ -793,7 +718,7 @@ class BuiltinApprovalGate(_GovernanceGateFields):
         )
         self._handler = handler
         self._policy = policy if policy is not None else ExecutionPolicy()
-        self._event_emitter = event_emitter
+        self._observer: Observer | None = None
         self._warned: set[str] = set()
 
     def set_handler(self, handler: Any | None) -> None:
@@ -804,9 +729,8 @@ class BuiltinApprovalGate(_GovernanceGateFields):
         """Replace the execution policy or restore its defaults with None."""
         self._policy = policy if policy is not None else ExecutionPolicy()
 
-    def set_event_emitter(self, event_emitter: Any | None) -> None:
-        """Set the event emitter for approval decisions and policy overrides."""
-        self._event_emitter = event_emitter
+    def set_observer(self, observer: Observer) -> None:
+        self._observer = observer
 
     @property
     def handler(self) -> Any | None:
@@ -899,9 +823,8 @@ class BuiltinApprovalGate(_GovernanceGateFields):
             ctx._policy_annotations = self._effective_annotations(governance, decision, required)
             return StepResult(action="continue")
 
-        identity = getattr(ctx.context, "identity", None)
-        if approval_token is not None and not required and getattr(identity, "scopes", None) is not None:
-            result = ApprovalResult(status="rejected", reason="No approval applies to the current scoped invocation")
+        if approval_token is not None:
+            result = ApprovalResult(status="rejected", reason="Approval resumption requires Governed Assembly")
             return self._finish_approval(ctx, result, approval_token)
 
         if not required:
@@ -918,15 +841,9 @@ class BuiltinApprovalGate(_GovernanceGateFields):
             return StepResult(action="continue")
 
         request = self._request(ctx, self._effective_annotations(governance, decision, required), ctx.inputs)
-        supports_scope = _supports_authority_scope(self._handler, request.authority_key)
-        if approval_token is None:
-            result = await self._handler.request_approval(request)
-        elif supports_scope and isinstance(self._handler, ScopedApprovalHandler):
-            result = await self._handler.check_approval_for_call(approval_token, request)
-        else:
-            result = ApprovalResult(status="rejected", reason="The approval handler does not support scoped resumption")
-        if result.status == "pending" and not supports_scope:
-            result = ApprovalResult(status="rejected", reason="The approval handler does not bind scoped authority")
+        result = await self._handler.request_approval(request)
+        if result.status == "pending":
+            result = ApprovalResult(status="rejected", reason="Pending approval requires Governed Assembly")
         return self._finish_approval(ctx, result, approval_token)
 
     @staticmethod
@@ -964,13 +881,8 @@ class BuiltinApprovalGate(_GovernanceGateFields):
         if not annotations.requires_approval and approval_token is None:
             return
         handler = self._handler
-        supports_final_scope = (
-            isinstance(handler, ScopedApprovalHandler)
-            and getattr(handler, "supports_final_scope", False) is True
-            and _supports_authority_scope(handler, invocation.authority_key)
-        )
-        if handler is None or (approval_token is not None and not supports_final_scope):
-            result = ApprovalResult("rejected", reason="Final approval requires a compatible handler")
+        if handler is None or approval_token is not None:
+            result = ApprovalResult("rejected", reason="Approval resumption requires Governed Assembly")
             self._finish_approval(ctx, result, approval_token)
             return
 
@@ -978,50 +890,22 @@ class BuiltinApprovalGate(_GovernanceGateFields):
             ctx, dataclasses.replace(annotations, requires_approval=True), invocation.checked_arguments(ctx), invocation
         )
         try:
-            if approval_token is not None:
-                result = await handler.check_approval_for_call(approval_token, request)
-            else:
-                result = await handler.request_approval(request)
+            result = await handler.request_approval(request)
         except ExecutionCancelledError:
             raise
         except Exception:
             result = ApprovalResult("rejected")
-        if not isinstance(result, ApprovalResult):
-            result = ApprovalResult("rejected")
-        status = self._final_status(result)
-        if status == "pending" and not supports_final_scope:
-            result = ApprovalResult("rejected", reason="Final approval requires a compatible handler")
-        elif not self._safe_pending(result, status, invocation.digest):
-            # Approval providers can see sensitive arguments. Keep their
-            # arbitrary diagnostics out of the invocation trace and audit.
+        if isinstance(result, ApprovalResult) and result.status in ("approved", "rejected", "timeout"):
+            # Provider diagnostics can carry sensitive inputs.
             result = ApprovalResult(
-                status=status,
-                approval_id=result.approval_id if status == "pending" else None,
+                status=result.status,
                 audit_id=result.audit_id
                 if isinstance(result.audit_id, str) and result.audit_id != invocation.digest
                 else None,
             )
+        else:
+            result = ApprovalResult("rejected")
         self._finish_approval(ctx, result, approval_token)
-
-    @staticmethod
-    def _final_status(result: ApprovalResult) -> Literal["approved", "rejected", "timeout", "pending"]:
-        if result.status in ("approved", "rejected", "timeout"):
-            return result.status
-        if result.status == "pending" and isinstance(result.approval_id, str) and result.approval_id:
-            return "pending"
-        return "rejected"
-
-    @staticmethod
-    def _safe_pending(result: ApprovalResult, status: str, digest: str | None) -> bool:
-        # Transports can correlate the pending result by identity. Preserve it
-        # only when the handler has already stripped untrusted diagnostics.
-        return (
-            status == "pending"
-            and result.reason is None
-            and result.approved_by is None
-            and result.metadata is None
-            and (result.audit_id is None or isinstance(result.audit_id, str) and result.audit_id != digest)
-        )
 
     def _finish_approval(self, ctx: PipelineContext, result: ApprovalResult, approval_token: str | None) -> StepResult:
         self._emit_audit(result, ctx.module_id, ctx.context, approval_token)
@@ -1078,18 +962,13 @@ class BuiltinApprovalGate(_GovernanceGateFields):
                     "reason": (rule.reason if rule else None) or "",
                 }
             )
-        if self._event_emitter is not None:
-            from datetime import datetime, timezone
-
-            from apcore.events.emitter import ApCoreEvent
-
-            self._event_emitter.emit(
-                ApCoreEvent(
-                    event_type="apcore.policy.override",
+        if self._observer is not None:
+            self._observer(
+                ObservationEvent(
+                    event_type="policy.override",
                     module_id=decision.module_id,
-                    timestamp=datetime.now(timezone.utc).isoformat(),
                     severity="info",
-                    data={
+                    payload={
                         "module_id": decision.module_id,
                         "pattern": rule.pattern if rule else "",
                         "requires_approval": decision.requires_approval,
@@ -1133,18 +1012,13 @@ class BuiltinApprovalGate(_GovernanceGateFields):
                     **_identity_audit_fields(ctx),
                 }
             )
-        if self._event_emitter is not None:
-            from datetime import datetime, timezone
-
-            from apcore.events.emitter import ApCoreEvent
-
-            self._event_emitter.emit(
-                ApCoreEvent(
-                    event_type="apcore.approval.decision",
+        if self._observer is not None:
+            self._observer(
+                ObservationEvent(
+                    event_type="approval.decision",
                     module_id=module_id,
-                    timestamp=datetime.now(timezone.utc).isoformat(),
                     severity="info" if result.status in ("approved", "pending") else "warn",
-                    data={
+                    payload={
                         "module_id": module_id,
                         "status": result.status,
                         "approved_by": result.approved_by,
@@ -1502,18 +1376,13 @@ class _BuiltinPostValidationPolicy(BaseStep):
         span = _current_trace_span(ctx.context, include_parent=True)
         if span is not None:
             span.events.append({"name": "apcore.policy.decision", **data})
-        if self._approval._event_emitter is not None:
-            from datetime import datetime, timezone
-
-            from apcore.events.emitter import ApCoreEvent
-
-            self._approval._event_emitter.emit(
-                ApCoreEvent(
-                    event_type="apcore.policy.decision",
+        if self._approval._observer is not None:
+            self._approval._observer(
+                ObservationEvent(
+                    event_type="policy.decision",
                     module_id=ctx.module_id,
-                    timestamp=datetime.now(timezone.utc).isoformat(),
                     severity="warn" if decision == "deny" else "info",
-                    data=data,
+                    payload=data,
                 )
             )
 
@@ -1526,7 +1395,7 @@ class _BuiltinPostValidationPolicy(BaseStep):
 class BuiltinExecute(BaseStep):
     """Execute the module with timeout enforcement."""
 
-    def __init__(self, *, config: Any | None = None) -> None:
+    def __init__(self, *, default_timeout_ms: int = _DEFAULT_TIMEOUT_MS) -> None:
         super().__init__(
             name="execute",
             description="Execute module with timeout",
@@ -1536,7 +1405,7 @@ class BuiltinExecute(BaseStep):
             requires=("module",),
             provides=("output",),
         )
-        self._config = config
+        self._default_timeout = default_timeout_ms
 
     @staticmethod
     def _end_for_timeout(ctx: PipelineContext, timeout_ms: int) -> ModuleTimeoutError:
@@ -1575,10 +1444,7 @@ class BuiltinExecute(BaseStep):
         if cancel_token is not None and cancel_token.is_cancelled:
             raise ExecutionCancelledError()
 
-        configured_timeout = self._config.get("executor.default_timeout") if self._config is not None else None
-        default_timeout = (
-            Config.get_default("executor.default_timeout") if configured_timeout is None else configured_timeout
-        )
+        default_timeout = self._default_timeout
         # Check global deadline
         # D-99: `global_deadline` is epoch seconds, so it is compared against
         # `time.time()` — never a monotonic reading.
@@ -1638,13 +1504,6 @@ class BuiltinExecute(BaseStep):
 
         try:
             execute = module.execute
-            managed_reload = False
-            if ctx.module_id == "system.control.reload_module" and "lifecycle" in inputs:
-                from apcore.sys_modules.control import ReloadModule
-
-                if isinstance(module, ReloadModule):
-                    execute = module._execute_managed
-                    managed_reload = True
             is_async = inspect.iscoroutinefunction(execute)
             if is_async:
                 coro = (
@@ -1662,12 +1521,7 @@ class BuiltinExecute(BaseStep):
             # waiting and no request remains to observe the result.
             task.add_done_callback(_discard_late_execution)
             if timeout_s is not None:
-                try:
-                    completed, _ = await asyncio.wait({task}, timeout=timeout_s)
-                except asyncio.CancelledError:
-                    if managed_reload:
-                        task.cancel()
-                    raise
+                completed, _ = await asyncio.wait({task}, timeout=timeout_s)
                 if not completed:
                     # Cancellation is cooperative: do not wait for cleanup or
                     # forcibly cancel the module's coroutine. Consume a late
@@ -1930,34 +1784,26 @@ def _bind_post_validation_policy(strategy: ExecutionStrategy, evaluator: PolicyE
 def build_standard_strategy(
     *,
     registry: Any,
-    config: Any | None = None,
+    settings: ExecutorSettings | None = None,
     acl: Any | None = None,
     approval_handler: Any | None = None,
     policy: ExecutionPolicy | None = None,
-    event_emitter: Any | None = None,
     middlewares: list[Any] | None = None,
     middleware_manager: Any | None = None,
     executor: Any | None = None,
-    toggle_state: Any | None = None,
 ) -> ExecutionStrategy:
     """Build the standard 11-step execution strategy.
 
     Args:
         registry: Module registry for looking up modules by ID.
-        config: Optional configuration for timeout/depth settings.
+        settings: Optional in-memory limits and redaction.
         acl: Optional ACL for access control enforcement.
         approval_handler: Optional approval handler for the approval gate.
         policy: Optional ExecutionPolicy with governance overrides for the
             approval gate (apcore#76 RFC pilot).
-        event_emitter: Optional EventEmitter. When provided, the approval gate
-            publishes apcore.approval.decision / apcore.policy.override
-            governance events (apcore#77).
         middlewares: Optional list of middleware instances.
         middleware_manager: Optional MiddlewareManager for production parity.
         executor: Optional executor reference for context creation and approval.
-        toggle_state: Optional per-instance ToggleState for the module-lookup
-            read path (#71). When None, BuiltinModuleLookup falls back to the
-            process-global ``_default_toggle_state`` for back-compat.
 
     Returns:
         An ExecutionStrategy containing the 11 built-in steps.
@@ -1966,21 +1812,24 @@ def build_standard_strategy(
     # every execution — and the SAME object reaches all three capture points, so
     # the two `redacted_inputs` writers and the `redacted_output` writer cannot
     # drift apart the way the two log-emission passes did.
-    redaction = _resolve_redaction(config)
+    settings = settings or ExecutorSettings()
+    redaction = settings.audit_redaction or AuditRedactionSettings()
     return ExecutionStrategy(
         "standard",
         [
-            BuiltinContextCreation(config=config, executor=executor),
-            BuiltinCallChainGuard(config=config),
-            BuiltinModuleLookup(registry=registry, toggle_state=toggle_state, redaction=redaction),
-            BuiltinACLCheck(acl=acl, event_emitter=event_emitter),
-            BuiltinApprovalGate(handler=approval_handler, policy=policy, event_emitter=event_emitter),
+            BuiltinContextCreation(global_timeout_ms=settings.global_timeout_ms, executor=executor),
+            BuiltinCallChainGuard(
+                max_call_depth=settings.max_call_depth, max_module_repeat=settings.max_module_repeat
+            ),
+            BuiltinModuleLookup(registry=registry, redaction=redaction),
+            BuiltinACLCheck(acl=acl),
+            BuiltinApprovalGate(handler=approval_handler, policy=policy),
             BuiltinMiddlewareBefore(
                 middlewares=middlewares or [],
                 middleware_manager=middleware_manager,
             ),
             BuiltinInputValidation(redaction=redaction),
-            BuiltinExecute(config=config),
+            BuiltinExecute(default_timeout_ms=settings.default_timeout_ms),
             BuiltinOutputValidation(redaction=redaction),
             BuiltinMiddlewareAfter(
                 middlewares=middlewares or [],

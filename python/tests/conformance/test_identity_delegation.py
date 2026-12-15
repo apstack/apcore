@@ -6,7 +6,6 @@ from typing import Any
 
 import pytest
 
-from apcore.acl import ACL, ACLRule
 from apcore.context import Context
 from apcore.errors import InvalidInputError
 
@@ -28,11 +27,3 @@ async def test_identity_delegation(case: dict[str, Any]) -> None:
     assert context.identity is not None
     assert context.identity.delegation_depth == expected["depth"]
     assert context.identity.root_subject.id == expected["subject_id"]
-    if "effect" in expected:
-        acl = ACL(
-            [ACLRule(**rule) for rule in inputs["rules"]],
-            default_effect=inputs.get("default_effect", "deny"),
-        )
-        assert acl.check_access(None, "delegation.target", context).access == expected["effect"]
-        assert (await acl.async_check_access(None, "delegation.target", context)).access == expected["effect"]
-        assert acl.evaluate_visibility(None, "delegation.target", context).visible is (expected["effect"] == "allow")

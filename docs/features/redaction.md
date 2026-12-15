@@ -94,7 +94,7 @@ Each entry is interpreted by its own spelling:
 
 ### Default `sensitive_keys`
 
-When `obs.redaction.sensitive_keys` is absent or `null`, every SDK uses this list (D-54, pinned by `conformance/fixtures/sensitive_keys_default.json` and `schemas/apcore-config.schema.json`):
+When `obs.redaction.sensitive_keys` is absent or `null`, every SDK uses this list (D-54, pinned by `conformance/fixtures/sensitive_keys_default.json` and `https://github.com/apstack/apcore-kit/blob/main/schemas/apcore-config.schema.json`):
 
 ```text
 _secret_*  password  passwd  secret  token  api_key  apikey  apiKey
@@ -156,35 +156,40 @@ Things to know:
 
 === "Python"
     ```python
-    from apcore import APCore, Config
-    from apcore.observability import ObsLoggingMiddleware, RedactionConfig
+    from apcore_kit.app import create_app
+    from apcore_kit.config import Config
+    from apcore_kit.ops import ContextLogger, ObsLoggingMiddleware, RedactionConfig
 
-    config = Config.load("apcore.yaml")  # the file shown above
-    client = APCore(config=config)  # the executor's capture point uses obs.redaction.*
-
-    # Log with exactly the same rules:
-    client.use(ObsLoggingMiddleware(redaction_config=RedactionConfig.from_config(config)))
-
-    # Built in code instead:
-    custom = RedactionConfig(sensitive_keys=["password", "internal_token"], regex_patterns=[r"^Bearer\s+\S+$"])
-    defaults = RedactionConfig.default()
-    assert len(defaults.sensitive_keys) == 16
+    config = Config.load("apcore.yaml")
+    log_rules = RedactionConfig.from_raw(
+        sensitive_keys=config.get("obs.redaction.sensitive_keys"),
+        regex_patterns=config.get("obs.redaction.regex_patterns"),
+        replacement=config.get("obs.redaction.replacement", "***REDACTED***"),
+    )
+    app = create_app(
+        config=config,
+        middlewares=[ObsLoggingMiddleware(ContextLogger(redaction=log_rules))],
+    )
     ```
 
 === "TypeScript"
     ```typescript
-    import { APCore, Config, ObsLoggingMiddleware, RedactionConfig } from "apcore-js/full";
+    import { createApp } from "apcore-kit/app";
+    import { Config } from "apcore-kit/config";
+    import { ObsLoggingMiddleware, RedactionConfig } from "apcore-kit/ops";
 
     const config = Config.load("apcore.yaml"); // the file shown above
-    const client = new APCore({ config }); // the executor's capture point uses obs.redaction.*
 
     // Log with exactly the same rules:
-    client.use(new ObsLoggingMiddleware({ redactionConfig: RedactionConfig.fromConfig(config) }));
+    const app = await createApp({
+      config,
+      middlewares: [new ObsLoggingMiddleware({ redactionConfig: RedactionConfig.fromConfig(config) })],
+    });
 
     // Built in code instead:
     const custom = new RedactionConfig({
-      fieldPatterns: ["password", "internal_token"],
-      valuePatterns: ["^Bearer\\s+\\S+$"],
+      sensitiveKeys: ["password", "internal_token"],
+      regexPatterns: ["^Bearer\\s+\\S+$"],
     });
     const redacted = custom.redact({ password: "hunter2", note: "Bearer abc", trace_id: "t1" });
     // { password: "***REDACTED***", note: "***REDACTED***", trace_id: "t1" }
@@ -192,22 +197,12 @@ Things to know:
 
 === "Rust"
     ```rust
-    use std::path::Path;
-
-    use apcore::config::Config;
-    use apcore::observability::{ContextLogger, ObsLoggingMiddleware, RedactionConfig};
-    use apcore::APCore;
+    use apcore::RedactionConfig;
     use serde_json::json;
 
     fn main() -> Result<(), Box<dyn std::error::Error>> {
-        let config = Config::load(Path::new("apcore.yaml"))?; // the file shown above
-        let rules = RedactionConfig::from_config(&config);
-        let client = APCore::with_config(config); // the executor's capture point uses obs.redaction.*
-
-        // Log with exactly the same rules:
-        client.use_middleware(Box::new(
-            ObsLoggingMiddleware::new(ContextLogger::new("apcore.obs_logging")).with_redaction_config(rules),
-        ))?;
+        // Kit's ObsLoggingMiddleware applies the same rules through
+        // `apcore_kit::config::compile_redaction_config(&config)`.
 
         // Built in code instead:
         let custom = RedactionConfig::builder()

@@ -11,11 +11,13 @@
 //! Canonical behavior mirrors apcore-python / apcore-typescript, where
 //! on_error recovery happens only at the executor level.
 
+use crate::governed_client;
+
 use apcore::context::{Context, Identity};
 use apcore::errors::{ErrorCode, ModuleError};
 use apcore::module::{Module, ModuleAnnotations};
 use apcore::registry::registry::{ModuleDescriptor, Registry};
-use apcore::{Executor, Middleware, OnErrorOutcome, RetrySignal};
+use apcore::{Middleware, OnErrorOutcome, RetrySignal};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -121,16 +123,16 @@ impl Middleware for AfterFailsCountingOnError {
 }
 
 #[tokio::test]
-async fn on_error_fires_exactly_once_on_after_failure() {
+async fn after_observer_failure_does_not_trigger_error_observers() {
     let on_error_calls = Arc::new(AtomicUsize::new(0));
     let registry = Arc::new(Registry::new());
     registry
         .register("test.ok", Box::new(OkModule), dummy_descriptor("test.ok"))
         .unwrap();
 
-    let executor = Executor::new(
+    let executor = governed_client::governed_executor_with_settings(
         Arc::clone(&registry),
-        Arc::new(apcore::Config::from_defaults()),
+        apcore::executor::ExecutorSettings::default(),
     );
     executor
         .use_middleware(Box::new(AfterFailsCountingOnError {
@@ -141,15 +143,8 @@ async fn on_error_fires_exactly_once_on_after_failure() {
     let ctx = Context::<Value>::new(dummy_identity());
     let result = executor.call("test.ok", json!({}), Some(&ctx), None).await;
 
-    assert!(
-        result.is_err(),
-        "after()-failure with no recovery must error"
-    );
-    assert_eq!(
-        on_error_calls.load(Ordering::SeqCst),
-        1,
-        "on_error must fire exactly once per after()-failure (was twice before A-D-010 fix)"
-    );
+    assert_eq!(result.unwrap(), json!({"ok": true}));
+    assert_eq!(on_error_calls.load(Ordering::SeqCst), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -225,7 +220,7 @@ impl Middleware for RetryOnceFromBefore {
 }
 
 #[tokio::test]
-async fn retry_signal_from_before_failure_retries_exactly_once() {
+async fn governed_entry_skips_before_and_does_not_retry() {
     let before_calls = Arc::new(AtomicUsize::new(0));
     let on_error_calls = Arc::new(AtomicUsize::new(0));
     let registry = Arc::new(Registry::new());
@@ -233,9 +228,9 @@ async fn retry_signal_from_before_failure_retries_exactly_once() {
         .register("test.ok", Box::new(OkModule), dummy_descriptor("test.ok"))
         .unwrap();
 
-    let executor = Executor::new(
+    let executor = governed_client::governed_executor_with_settings(
         Arc::clone(&registry),
-        Arc::new(apcore::Config::from_defaults()),
+        apcore::executor::ExecutorSettings::default(),
     );
     executor
         .use_middleware(Box::new(RetryOnceFromBefore {
@@ -248,20 +243,9 @@ async fn retry_signal_from_before_failure_retries_exactly_once() {
     let result = executor
         .call("test.ok", json!({}), Some(&ctx), None)
         .await
-        .expect("retry from before()-failure must succeed");
+        .unwrap();
 
     assert_eq!(result["ok"], json!(true));
-    // before() ran twice: the failing first attempt + the successful retry.
-    assert_eq!(
-        before_calls.load(Ordering::SeqCst),
-        2,
-        "before() must run exactly twice (one retry)"
-    );
-    // on_error_outcome (the retry decision) fired exactly once — the retry was
-    // honored, not dropped, and did not double-fire.
-    assert_eq!(
-        on_error_calls.load(Ordering::SeqCst),
-        1,
-        "RetrySignal from before()-failure must be honored exactly once (A-D-012)"
-    );
+    assert_eq!(before_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(on_error_calls.load(Ordering::SeqCst), 0);
 }

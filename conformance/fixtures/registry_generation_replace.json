@@ -1,0 +1,76 @@
+{
+  "profile": "core",
+  "description": "Verify 0.35 Core Registry slot-qualified GenerationHandle, atomic conditional commit_replace, reload ownership exclusivity, disable/enable generation increments, and in-flight lease pinning.",
+  "driver_contract": {
+    "module_id": "demo.gen_module",
+    "notes": "Drive each case through Registry's public slot-qualified GenerationHandle APIs (begin_reload, close_admissions, active_leases, wait_for_drain, cancel_generation, commit_replace, abort_reload, enable, disable)."
+  },
+  "test_cases": [
+    {
+      "id": "same_version_replace_increments_generation",
+      "action": "same_version_replace",
+      "version": "1.0.0",
+      "expected": {
+        "new_generation": 2,
+        "active_version": "1.0.0"
+      }
+    },
+    {
+      "id": "concurrent_reload_reservation_conflicts",
+      "action": "concurrent_begin_reload",
+      "version": "1.0.0",
+      "expected": {
+        "error_code": "MODULE_RELOAD_CONFLICT"
+      }
+    },
+    {
+      "id": "multi_version_slots_have_isolated_generations",
+      "action": "multi_slot_replace",
+      "slot_a": "1.0.0",
+      "slot_b": "2.0.0",
+      "expected": {
+        "slot_a_generation": 2,
+        "slot_b_generation": 1,
+        "slot_b_leases": 1
+      }
+    },
+    {
+      "id": "disable_and_reenable_increment_generation",
+      "action": "disable_then_enable",
+      "version": "1.0.0",
+      "expected": {
+        "disabled_generation": 2,
+        "reenabled_generation": 3,
+        "stale_grant_error": "APPROVAL_DENIED"
+      }
+    },
+    {
+      "id": "replace_preserves_disabled_state",
+      "action": "replace_while_disabled",
+      "version": "1.0.0",
+      "expected": {
+        "enabled_after_replace": false,
+        "new_generation": 3
+      }
+    },
+    {
+      "id": "in_flight_lease_pins_old_generation_across_replace",
+      "action": "in_flight_replace",
+      "version": "1.0.0",
+      "expected": {
+        "old_gen_leases_during_call": 1,
+        "new_call_generation": 2,
+        "old_gen_leases_after_release": 0
+      }
+    },
+    {
+      "id": "abort_reload_restores_admissions_and_generation",
+      "action": "abort_reload",
+      "version": "1.0.0",
+      "expected": {
+        "admissions_open_after_abort": true,
+        "generation_after_abort": 1
+      }
+    }
+  ]
+}

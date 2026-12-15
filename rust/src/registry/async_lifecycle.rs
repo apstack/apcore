@@ -1,6 +1,5 @@
 //! Async hook dispatch and registration with the Registry's publication rules.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -16,8 +15,8 @@ use crate::lifecycle::{
 use crate::module::Module;
 
 use super::{
-    DiscoveredModule, Discoverer, ModuleDescriptor, ModuleReferences, RegistrationOptions,
-    Registry, RemovalCompletion, RemovedRegistration,
+    ModuleDescriptor, ModuleReferences, RegistrationOptions, Registry, RemovalCompletion,
+    RemovedRegistration,
 };
 
 #[derive(Clone)]
@@ -171,7 +170,7 @@ impl Registry {
         // to the owner, even when the API caller drops its wait future.
         let scope = self.hook_scope();
         let callbacks = Arc::clone(&self.callbacks);
-        let emitter = Arc::clone(&self.event_emitter);
+        let observers = self.core_observers.clone();
         runtime.spawn(async move {
             let _completion = completion;
             let state = if suspend { scope.suspend(&removed.primary).await } else { None };
@@ -180,62 +179,12 @@ impl Registry {
             }
             let primary = Arc::clone(&removed.primary);
             scope.run_callbacks(move || {
-                Self::notify_removal_callbacks(&callbacks, &emitter, &name, primary.as_ref());
+                Self::notify_removal_callbacks(&callbacks, &observers, &name, primary.as_ref());
             }).await;
             (removed, state)
         }).await.map_err(|_| {
             ModuleError::new(ErrorCode::GeneralInternalError, "Detached module cleanup did not complete")
         })
-    }
-
-    /// Discover modules and allow programs using typed async hooks to load.
-    pub async fn discover_async(
-        self: &Arc<Self>,
-        discoverer: &dyn Discoverer,
-    ) -> Result<usize, ModuleError> {
-        if self.core.read().closed {
-            return Err(Self::closed_error());
-        }
-        let roots = self.extension_roots.read().clone();
-        let candidates = discoverer.discover(&roots).await?;
-        self.register_discovered_owned(candidates, HashMap::new())
-            .await
-    }
-
-    /// Discover from the configured source and select typed async hooks.
-    pub async fn discover_internal_async(self: &Arc<Self>) -> Result<usize, ModuleError> {
-        self.discover_with_resume(&HashMap::new()).await
-    }
-
-    pub(super) async fn register_discovered_owned(
-        self: &Arc<Self>,
-        discovered: Vec<DiscoveredModule>,
-        states: HashMap<String, Value>,
-    ) -> Result<usize, ModuleError> {
-        let ids = discovered.iter().map(|entry| entry.name.clone()).collect();
-        if !discovered
-            .iter()
-            .any(|entry| entry.module.as_async_lifecycle().is_some())
-        {
-            return Ok(self
-                .register_discovered_batch(discovered, &ids, &states, false)
-                .await);
-        }
-        let registry = Arc::clone(self);
-        let runtime = crate::lifecycle::lifecycle_runtime()?;
-        runtime
-            .spawn(async move {
-                registry
-                    .register_discovered_batch(discovered, &ids, &states, true)
-                    .await
-            })
-            .await
-            .map_err(|_| {
-                ModuleError::new(
-                    ErrorCode::ModuleLoadError,
-                    "Discovery owner did not complete",
-                )
-            })
     }
 
     /// Register a module using its typed async hooks when exposed.
@@ -289,42 +238,6 @@ impl Registry {
         Ok(())
     }
 
-    pub(super) async fn load_discovered_with_hooks(
-        &self,
-        candidate: DiscoveredModule,
-        state: Option<Value>,
-        progress: HookProgress<'_>,
-    ) -> Result<(), ModuleError> {
-        if !Self::descriptor_schema_shape_is_valid(&candidate.descriptor) {
-            return Err(ModuleError::new(
-                ErrorCode::ModuleLoadError,
-                "Discovered schemas must be objects",
-            ));
-        }
-        if candidate.name != candidate.descriptor.module_id
-            || super::is_ephemeral_module_id(&candidate.name)
-        {
-            return Err(ModuleError::new(
-                ErrorCode::ModuleLoadError,
-                "Invalid discovered module ID",
-            ));
-        }
-        Self::check_discovered_dependencies(&self.core.read(), &candidate)?;
-        self.load_with_hooks(
-            candidate.module,
-            candidate.descriptor,
-            Some(candidate.source),
-            RegistrationOptions {
-                allow_reserved: false,
-                run_validator: true,
-                context: None,
-                resume: state,
-            },
-            progress,
-        )
-        .await
-    }
-
     pub(super) async fn load_with_hooks(
         &self,
         module: Arc<dyn Module>,
@@ -360,7 +273,7 @@ impl Registry {
             stage(progress, LifecyclePhase::Loading, None);
             drop(reservation);
             if progress.is_none() {
-                self.notify_discovered_load_failed(&name, &error);
+                self.emit_module_load_failed(&name, &error);
             }
             return Err(error);
         }
@@ -393,8 +306,7 @@ impl Registry {
         }
         stage(progress, LifecyclePhase::Loading, None);
         drop(reservation);
-        self.notify_callbacks("register", &name, module.as_ref());
-        self.emit_ephemeral_event("apcore.registry.module_registered", &name, options.context);
+        self.notify_registration(&name, module.as_ref(), options.context);
         Ok(())
     }
 
@@ -416,13 +328,6 @@ impl Registry {
             return Err(ModuleError::duplicate_module_id(name));
         }
         if let Some(source) = source {
-            let discovery = DiscoveredModule {
-                name: name.to_owned(),
-                source: source.clone(),
-                descriptor: descriptor.clone(),
-                module: Arc::clone(module),
-            };
-            Self::check_discovered_dependencies(&core, &discovery)?;
             core.sources.insert(name.to_owned(), source);
         }
         core.schema_cache.insert(
@@ -433,7 +338,9 @@ impl Registry {
         );
         core.lowercase_map
             .insert(name.to_lowercase(), name.to_owned());
+        let published_version = descriptor.version.clone();
         core.publish_active_module(name, Arc::clone(module), descriptor);
+        self.bump_slot_generation(name, &published_version);
         if let Some(runtime) = async_runtime {
             core.ref_counts.insert(
                 name.to_owned(),

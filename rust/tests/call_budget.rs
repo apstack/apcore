@@ -1,13 +1,16 @@
 #![allow(clippy::result_large_err)]
 
+use crate::governed_client;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use apcore::{
-    build_minimal_strategy, APCore, APCoreOptions, ApprovalHandler, ApprovalRequest,
-    ApprovalResult, CallBudget, CancelToken, ChunkStream, Config, Context, ErrorCode, Executor,
-    Module, ModuleAnnotations, ModuleError, Registry, RetryConfig, RetryMiddleware,
+    build_minimal_strategy, APCore, AllowAllAuthorizer, ApprovalBinding, ApprovalConsumeResult,
+    ApprovalRequest, ApprovalResult, ApprovalVerification, CallBudget, CancelToken, ChunkStream,
+    Context, ErrorCode, Executor, GovernedApprovalHandler, GovernedConfig, Module,
+    ModuleAnnotations, ModuleError, NoopAuditSink, Registry,
 };
 use async_trait::async_trait;
 use futures_util::{stream, StreamExt};
@@ -113,7 +116,8 @@ async fn call_budget_matches_the_shared_conformance_fixture() {
             .unwrap(),
         );
         let context = Context::<Value>::anonymous().with_budget(Some(Arc::clone(&budget)));
-        let executor = Executor::new(Registry::new(), Config::in_memory());
+        let client = governed_client::governed_client();
+        let executor = client.executor();
         executor
             .registry()
             .register_module(
@@ -141,7 +145,7 @@ async fn call_budget_matches_the_shared_conformance_fixture() {
 
 #[tokio::test]
 async fn preflight_ignores_call_and_cost_limits() {
-    let client = APCore::new();
+    let client = governed_client::governed_client();
     register(&client, false, false);
 
     for (max_calls, max_cost) in [(Some(0), None), (None, Some(0))] {
@@ -159,7 +163,7 @@ async fn preflight_ignores_call_and_cost_limits() {
 
 #[tokio::test]
 async fn charges_only_started_calls_and_replaces_the_estimate_with_actual() {
-    let client = APCore::new();
+    let client = governed_client::governed_client();
     register(&client, false, false);
     let budget = budget(Some(4), Some(5));
     let context = Context::<Value>::anonymous().with_budget(Some(Arc::clone(&budget)));
@@ -224,7 +228,7 @@ struct Pending {
 }
 
 #[async_trait]
-impl ApprovalHandler for Pending {
+impl GovernedApprovalHandler for Pending {
     async fn request_approval(&self, _: &ApprovalRequest) -> Result<ApprovalResult, ModuleError> {
         self.requested.notify_one();
         self.release.notified().await;
@@ -234,21 +238,36 @@ impl ApprovalHandler for Pending {
         Ok(result)
     }
 
-    async fn check_approval(&self, _: &str) -> Result<ApprovalResult, ModuleError> {
-        Ok(ApprovalResult::approved("budget-reviewer"))
+    async fn verify_approval(
+        &self,
+        _: &str,
+        _: &ApprovalBinding,
+        _: i64,
+    ) -> Result<ApprovalVerification, ModuleError> {
+        panic!("the budget fixture does not resume credentials")
+    }
+
+    async fn consume_approval(
+        &self,
+        _: &str,
+        _: &ApprovalBinding,
+        _: i64,
+    ) -> Result<ApprovalConsumeResult, ModuleError> {
+        panic!("the budget fixture does not consume credentials")
     }
 }
 
 #[tokio::test]
 async fn pending_and_cancelled_calls_release_a_concurrent_reservation() {
     let pending = Pending::default();
-    let client = Arc::new(
-        APCore::try_start(APCoreOptions {
-            approval_handler: Some(Box::new(pending.clone())),
-            ..APCoreOptions::default()
-        })
-        .unwrap(),
-    );
+    let mut governance = GovernedConfig::default();
+    governance.authorizer = Some(Arc::new(AllowAllAuthorizer));
+    governance.audit_sink = Some(Arc::new(NoopAuditSink));
+    governance.approval_handler = Some(Arc::new(pending.clone()));
+    let client = Arc::new(APCore::with_executor(Executor::in_memory_governed(
+        Registry::new(),
+        governance,
+    )));
     register(&client, true, false);
     let budget = budget(Some(1), None);
     let context = Context::<Value>::anonymous().with_budget(Some(Arc::clone(&budget)));
@@ -291,17 +310,19 @@ async fn pending_and_cancelled_calls_release_a_concurrent_reservation() {
 
 #[tokio::test]
 async fn retries_spend_once_per_started_attempt_and_streams_charge_once() {
-    let client = APCore::new();
+    let client = governed_client::governed_client();
     register(&client, false, false);
-    let mut retry = RetryConfig::default();
-    retry.max_retries = 1;
-    retry.base_delay_ms = 0;
-    retry.jitter = false;
-    client
-        .use_middleware(Box::new(RetryMiddleware::new(retry)))
-        .unwrap();
     let retry_budget = budget(None, None);
     let context = Context::<Value>::anonymous().with_budget(Some(Arc::clone(&retry_budget)));
+    let first = client
+        .call(
+            "test.cost",
+            json!({"retry_once": true}),
+            Some(&context),
+            None,
+        )
+        .await;
+    assert!(first.is_err());
     let output = client
         .call(
             "test.cost",
@@ -322,7 +343,7 @@ async fn retries_spend_once_per_started_attempt_and_streams_charge_once() {
     assert_eq!(retry_budget.snapshot().calls_used, 3);
     assert_eq!(retry_budget.snapshot().cost_used, 10);
 
-    let streaming = APCore::new();
+    let streaming = governed_client::governed_client();
     register(&streaming, false, true);
     let streaming_budget = budget(Some(1), Some(10));
     let context = context.with_budget(Some(Arc::clone(&streaming_budget)));
@@ -345,7 +366,7 @@ async fn retries_spend_once_per_started_attempt_and_streams_charge_once() {
 
 #[tokio::test]
 async fn redundant_cost_reporting_cannot_replace_a_charge_and_wide_totals_remain_portable() {
-    let client = APCore::new();
+    let client = governed_client::governed_client();
     register(&client, false, false);
     let base = Context::<Value>::anonymous();
     assert!(base.record_cost(u64::MAX).is_ok());
@@ -371,57 +392,25 @@ async fn redundant_cost_reporting_cannot_replace_a_charge_and_wide_totals_remain
 }
 
 #[tokio::test]
-async fn custom_strategy_without_a_stock_call_chain_guard_cannot_spend_budget() {
-    let config = Config::in_memory();
-    let executor =
-        Executor::with_strategy(Registry::new(), config.clone(), build_minimal_strategy());
-    let client = APCore::with_options(None, Some(executor), Some(config), None);
+async fn a_governed_trace_rejects_custom_strategies_without_spending_budget() {
+    let client = governed_client::governed_client();
     register(&client, false, false);
     let budget = budget(Some(1), None);
     let ctx = Context::<Value>::anonymous().with_budget(Some(Arc::clone(&budget)));
+    let strategy = build_minimal_strategy();
 
     let denied = client
-        .call("test.cost", json!({}), Some(&ctx), None)
+        .executor()
+        .call_with_trace("test.cost", json!({}), Some(&ctx), None, Some(&strategy))
         .await
         .unwrap_err();
     assert_eq!(denied.code, ErrorCode::PipelineConfigurationError);
     assert_eq!(budget.snapshot().calls_used, 0);
     assert_eq!(budget.snapshot().calls_reserved, 0);
     let approved = client
-        .call("test.cost", json!({}), None, None)
+        .call("test.cost", json!({}), Some(&ctx), None)
         .await
         .unwrap();
     assert_eq!(approved["started"], 1);
-}
-
-#[tokio::test]
-async fn atlas_audit_exhausted_background_budget_is_terminal_without_retry() {
-    use apcore::{AsyncRetryConfig, AsyncTaskManager, TaskStatus};
-    use std::time::Duration;
-
-    let client = APCore::new();
-    register(&client, false, false);
-    let manager = AsyncTaskManager::new(client.executor_arc(), 1, 10);
-    let context = Context::<Value>::anonymous().with_budget(Some(budget(Some(0), None)));
-    let mut retry = AsyncRetryConfig::default();
-    retry.max_retries = 1;
-    retry.retry_delay_ms = 5;
-    let task = manager
-        .submit_with_retry("test.cost", json!({}), Some(context), Some(retry))
-        .await
-        .unwrap();
-    let info = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let info = manager.get_status_async(&task).await.unwrap().unwrap();
-            if info.status == TaskStatus::Failed {
-                break info;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(info.retry_count, 0);
-    assert!(info.error.unwrap().starts_with("[CallBudgetExceeded]"));
-    manager.shutdown().await.unwrap();
+    assert_eq!(budget.snapshot().calls_used, 1);
 }

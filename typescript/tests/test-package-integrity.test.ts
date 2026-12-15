@@ -37,9 +37,17 @@ describe('package.json publishing config', () => {
     }
   });
 
-  it('has prepublishOnly script that runs build', () => {
-    expect(pkg.scripts.prepublishOnly).toBeDefined();
-    expect(pkg.scripts.prepublishOnly).toContain('build');
+  it('builds before creating a tarball, including locally packed candidates', () => {
+    expect(pkg.scripts.prepack).toBeDefined();
+    expect(pkg.scripts.prepack).toContain('build');
+  });
+
+  it('leaves the compiler and filesystem discovery entries to Kit', () => {
+    for (const entry of ['compiler', 'discovery']) {
+      expect(Object.hasOwn(pkg.exports, `./${entry}`)).toBe(false);
+      expect(existsSync(resolve(ROOT, 'dist', `${entry}.js`))).toBe(false);
+      expect(existsSync(resolve(ROOT, 'dist', `${entry}.d.ts`))).toBe(false);
+    }
   });
 });
 
@@ -65,40 +73,60 @@ describe('dist entry points exist', () => {
     expect(Object.keys(root)).toEqual(Object.keys(core));
     expect(root.APCore).toBe(core.APCore);
     expect(root.Registry).toBe(core.Registry);
-    expect(root.ACL).toBe(core.ACL);
-  }, IMPORT_TIMEOUT_MS);
-
-  it('ships declarations and runtime targets for the explicit profiles', async () => {
-    const coreEntry = pkg.exports['./core'];
-    const fullEntry = pkg.exports['./full'];
-    for (const [subpath, condition] of [
-      ['./core', 'default'], ['./full', 'node'], ['./config', 'node'],
-      ['./discovery', 'node'], ['./sys-modules', 'node'], ['./events', 'node'],
-    ]) {
-      const entry = pkg.exports[subpath];
-      expect(existsSync(resolve(ROOT, entry.types)), subpath).toBe(true);
-      expect(existsSync(resolve(ROOT, entry[condition])), subpath).toBe(true);
+    expect(root.AllowAllAuthorizer).toBe(core.AllowAllAuthorizer);
+    expect(root).not.toHaveProperty('ACL');
+    expect(root).not.toHaveProperty('detectOpenAiStrictIncompatibilities');
+    expect(root).not.toHaveProperty('assertOpenAiStrictCompatible');
+    expect(root).not.toHaveProperty('buildStrategyFromConfig');
+    expect(root).not.toHaveProperty('registerStepType');
+    expect(root.Registry.prototype).not.toHaveProperty('watch');
+    expect(root.Registry.prototype).not.toHaveProperty('unwatch');
+    expect(root.Registry.prototype).not.toHaveProperty('discover');
+    expect(root.Registry.prototype).not.toHaveProperty('discoverMultiClass');
+    expect(root).not.toHaveProperty('resolveDependencies');
+    for (const name of ['CircuitBreakerMiddleware', 'CircuitBreakerState', 'CTX_CIRCUIT_STATE',
+      'RetryMiddleware', 'RetryHintMiddleware', 'LoggingMiddleware', 'RETRY_COUNT_BASE']) {
+      expect(root).not.toHaveProperty(name);
     }
-    const core = await import(resolve(ROOT, coreEntry.default));
-    const full = await import(resolve(ROOT, fullEntry.node));
-    expect(core.Context).toBe(full.Context);
-    expect(core.Executor).toBe(full.Executor);
-    expect(full.StandardValidationError).toBeTypeOf('function');
-    expect(core.StandardValidationError).toBe(full.StandardValidationError);
-    expect(core).not.toHaveProperty('Config');
-    expect(full.Config).toBeTypeOf('function');
-    expect(full).not.toHaveProperty('PrometheusExporter');
-    expect(full).not.toHaveProperty('A2ASubscriber');
-    expect(full).not.toHaveProperty('registerSubscriberType');
   }, IMPORT_TIMEOUT_MS);
 
-  it('exports the portable observability declarations and runtime', async () => {
-    const entry = pkg.exports['./observability'];
-    expect(existsSync(resolve(ROOT, entry.types))).toBe(true);
-    const observability = await import(resolve(ROOT, entry.default));
-    expect(observability.renderPrometheusMetrics({ exportPrometheus: () => 'sample 1\n' }))
-      .toBe('sample 1\n');
-    expect(observability).not.toHaveProperty('PrometheusExporter');
+  it('ships exactly the portable Core exports and their declarations', () => {
+    expect(Object.keys(pkg.exports).sort()).toEqual(['.', './context-keys', './core', './perception']);
+    expect(pkg.peerDependencies).toBeUndefined();
+    for (const [subpath, entry] of Object.entries(pkg.exports) as [string, { types: string; default: string }][]) {
+      expect(existsSync(resolve(ROOT, entry.types)), subpath).toBe(true);
+      expect(existsSync(resolve(ROOT, entry.default)), subpath).toBe(true);
+    }
+    for (const file of ['full.js', 'node-api.js', 'lifecycle-node.js', 'config.js', 'config-defaults.js', 'config-key-surface.js', 'bindings.js', 'pipeline-config.js', 'registry/node-filesystem.js', 'registry/scanner.js', 'registry/entry-point.js',
+      'registry/dependencies.js', 'registry/multi-class.js', 'registry/metadata.js', 'utils/filesystem-path.js',
+      'schema/loader.js', 'schema/ref-resolver.js', 'schema/openai-strict.js', 'observability/error-history.js',
+      'middleware/platform-notify.js', 'observability/tracing.js', 'observability/tracing-config.js',
+      'observability/batch-span-processor.js', 'middleware/circuit-breaker.js', 'middleware/logging.js', 'middleware/retry.js',
+      'async-task.js', 'async-task.d.ts', 'observability/context-logger.js', 'observability/context-logger.d.ts']) {
+      expect(existsSync(resolve(ROOT, 'dist', file)), file).toBe(false);
+    }
+  });
+
+  it('leaves the dedicated Config entry to Kit', () => {
+    expect(Object.hasOwn(pkg.exports, './config')).toBe(false);
+    expect(existsSync(resolve(ROOT, 'dist/config-entry.js'))).toBe(false);
+  });
+
+  it('exposes observation without a bundled event sink', async () => {
+    expect(Object.hasOwn(pkg.exports, './events')).toBe(false);
+    expect(existsSync(resolve(ROOT, 'dist/events'))).toBe(false);
+    expect(existsSync(resolve(ROOT, 'dist/legacy-event-sink.js'))).toBe(false);
+    const core = await import(DIST_ENTRY);
+    for (const name of ['EventEmitter', 'WebhookSubscriber', 'CircuitBreakerWrapper']) {
+      expect(core).not.toHaveProperty(name);
+    }
+  }, IMPORT_TIMEOUT_MS);
+
+  it('leaves Prometheus exposition to Kit', async () => {
+    expect(Object.hasOwn(pkg.exports, './observability')).toBe(false);
+    expect(existsSync(resolve(ROOT, 'dist/observability'))).toBe(false);
+    const core = await import(DIST_ENTRY);
+    expect(core).not.toHaveProperty('renderPrometheusMetrics');
   }, IMPORT_TIMEOUT_MS);
 
   it('top-level "browser" field points at the browser build', () => {
@@ -120,7 +148,8 @@ describe('dist exports are loadable', () => {
     expect(mod.Executor).toBeDefined();
     expect(mod.Context).toBeDefined();
     expect(mod).not.toHaveProperty('Config');
-    expect(mod.ACL).toBeDefined();
+    expect(mod.AllowAllAuthorizer).toBeTypeOf('function');
+    expect(mod).not.toHaveProperty('ACL');
     expect(mod.CancelToken).toBeDefined();
     expect(mod.MiddlewareManager).toBeDefined();
     expect(mod).not.toHaveProperty('ExtensionManager');
@@ -131,6 +160,8 @@ describe('dist exports are loadable', () => {
     expect(mod).not.toHaveProperty('TracingMiddleware');
     expect(mod).not.toHaveProperty('MetricsCollector');
     expect(mod).not.toHaveProperty('ContextLogger');
+    expect(mod).not.toHaveProperty('ObsLoggingMiddleware');
+    expect(mod.Context.prototype).not.toHaveProperty('logger');
     expect(mod.TraceContext).toBeDefined();
     // Error classes
     expect(mod.ModuleError).toBeDefined();

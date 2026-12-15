@@ -1,12 +1,14 @@
 //! Core ArtifactRef conformance, invocation and trusted store reads.
 
+use crate::governed_client;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use apcore::executor::validate_against_schema;
 use apcore::{
-    read_artifact, ArtifactContent, ArtifactRef, ArtifactStore, Config, Context, ErrorCode,
-    Executor, Identity, Module, ModuleError, Registry, SchemaValidator,
+    read_artifact, ArtifactContent, ArtifactRef, ArtifactStore, Context, ErrorCode,
+    ExecutorSettings, Identity, Module, ModuleError, Registry, SchemaValidator,
     DEFAULT_ARTIFACT_READ_LIMIT, MAX_ARTIFACT_BYTES,
 };
 use async_trait::async_trait;
@@ -134,7 +136,8 @@ async fn pipeline_validates_input_and_output_and_exports_original_declarations()
         registry.export_schema("test.artifact", false).unwrap()["output_schema"],
         artifact_schema()
     );
-    let executor = Executor::new(registry, Config::default());
+    let executor =
+        governed_client::governed_executor_with_settings(registry, ExecutorSettings::default());
 
     let bad_input =
         json!({"payload": {"id":"input-secret", "media_type":"text/plain", "size_bytes":5}});

@@ -15,14 +15,41 @@ import { drainExecutions, linkExecutionParent, trackExecution } from './executio
 import { ModuleError, ModuleTimeoutError } from './errors.js';
 import type { Context } from './context.js';
 
+export type CancelReason =
+  | 'caller_cancelled'
+  | 'timeout'
+  | 'budget_exceeded'
+  | 'host_shutdown'
+  | 'emergency_stop';
+
+export const CANCEL_REASON_PRECEDENCE: Readonly<Record<CancelReason, number>> = Object.freeze({
+  emergency_stop: 5,
+  host_shutdown: 4,
+  budget_exceeded: 3,
+  timeout: 2,
+  caller_cancelled: 1,
+});
+
+export function deadlineRaceErrorCode(reason: CancelReason | null | undefined): string {
+  if (reason === 'budget_exceeded') {
+    return 'CALL_BUDGET_EXCEEDED';
+  }
+  if (reason === 'timeout') {
+    return 'MODULE_TIMEOUT';
+  }
+  return 'EXECUTION_CANCELLED';
+}
+
 export class ExecutionCancelledError extends ModuleError {
   // Retryable with a fresh CancelToken (protocol-spec §8.6, D-135): the
   // cancelled token is spent, not the operation.
   static override readonly DEFAULT_RETRYABLE: boolean | null = true;
+  readonly reason: CancelReason | null;
 
-  constructor(message: string = "Execution was cancelled") {
-    super("EXECUTION_CANCELLED", message);
+  constructor(message: string = "Execution was cancelled", reason: CancelReason | null = null) {
+    super("EXECUTION_CANCELLED", message, reason ? { cancel_reason: reason } : undefined);
     this.name = "ExecutionCancelledError";
+    this.reason = reason;
   }
 }
 
@@ -35,6 +62,8 @@ export class CancelToken {
    * swapping the controller — which is exactly the defect fixed below.
    */
   private _cancelled: boolean = false;
+  private _reason: CancelReason | null = null;
+  private readonly _children = new Set<CancelToken>();
 
   /**
    * ONE controller for the token's lifetime. It is never replaced, so a
@@ -49,6 +78,13 @@ export class CancelToken {
   /** Derive a cancellation scope, including runtimes without AbortSignal.any. */
   constructor(private readonly _parent: CancelToken | null = null) {
     linkExecutionParent(this, _parent);
+    if (_parent !== null) {
+      _parent._children.add(this);
+      if (_parent._cancelled) {
+        this._cancelled = true;
+        this._reason = _parent._reason;
+      }
+    }
     if (_parent !== null && typeof AbortSignal.any === 'function') {
       this._signal = AbortSignal.any([this._controller.signal, _parent.signal]);
     } else {
@@ -66,6 +102,9 @@ export class CancelToken {
   dispose(): void {
     this._disposeParentLink?.();
     this._disposeParentLink = null;
+    if (this._parent !== null) {
+      this._parent._children.delete(this);
+    }
   }
 
   /** One-shot guard for the reset-after-cancel notice below. */
@@ -83,7 +122,7 @@ export class CancelToken {
     return this._signal;
   }
 
-  /** @internal The invocation owner can still cancel recovery after this attempt timed out. */
+  /** The parent's signal, which can still cancel recovery after this token's own deadline expires. */
   get parentSignal(): AbortSignal | undefined {
     return this._parent?.signal;
   }
@@ -92,12 +131,37 @@ export class CancelToken {
     return this._cancelled || (this._parent?.isCancelled ?? false);
   }
 
-  cancel(): void {
+  get reason(): CancelReason | null {
+    const parentReason = this._parent?.reason ?? null;
+    if (this._reason === null) return parentReason;
+    if (parentReason === null) return this._reason;
+    return CANCEL_REASON_PRECEDENCE[parentReason] > CANCEL_REASON_PRECEDENCE[this._reason]
+      ? parentReason
+      : this._reason;
+  }
+
+  derive(): CancelToken {
+    return new CancelToken(this);
+  }
+
+  private _applyReason(reason: CancelReason): void {
     this._cancelled = true;
+    if (
+      this._reason === null ||
+      CANCEL_REASON_PRECEDENCE[reason] > CANCEL_REASON_PRECEDENCE[this._reason]
+    ) {
+      this._reason = reason;
+    }
     if (!this._controller.signal.aborted) {
       this._controller.abort();
     }
-    this.dispose();
+    for (const child of [...this._children]) {
+      child._applyReason(this._reason);
+    }
+  }
+
+  cancel(reason: CancelReason = 'caller_cancelled'): void {
+    this._applyReason(reason);
   }
 
   /**
@@ -112,7 +176,7 @@ export class CancelToken {
 
   check(): void {
     if (this.isCancelled) {
-      throw new ExecutionCancelledError();
+      throw new ExecutionCancelledError('Execution was cancelled', this.reason);
     }
   }
 
@@ -153,6 +217,7 @@ export class CancelToken {
    */
   reset(): void {
     this._cancelled = false;
+    this._reason = null;
     if (this._controller.signal.aborted && !this._resetAfterCancelWarned) {
       this._resetAfterCancelWarned = true;
       console.warn(
@@ -209,15 +274,19 @@ export async function awaitExecution<T>(
 /** @internal Wait within a context's cancellation scope and global deadline. */
 export async function awaitContextOperation<T>(
   start: () => Promise<T>,
-  context: Pick<Context, 'cancelToken' | 'globalDeadline' | 'signal'>,
+  context: Context<unknown>,
   moduleId: string,
   retryable: boolean,
 ): Promise<T> {
   const token = context.cancelToken;
+  const clock = context.clock;
+  const governedDeadline = context._getGovernedDeadlineMs();
   const deadline = context.globalDeadline;
   const checkInterruption = (): number => {
     if (context.signal.aborted) throw new ExecutionCancelledError();
-    const remainingMs = deadline === null ? 0 : deadline * 1000 - Date.now();
+    const remainingMs = governedDeadline !== null && clock !== null
+      ? governedDeadline - clock.monotonicMs()
+      : deadline === null ? 0 : deadline * 1000 - Date.now();
     if (deadline !== null && remainingMs <= 0) {
       token?.cancel();
       throw new ModuleTimeoutError(moduleId, 0, { retryable });
@@ -226,6 +295,22 @@ export async function awaitContextOperation<T>(
   };
 
   const timeoutMs = checkInterruption();
+  if (governedDeadline !== null && clock !== null) {
+    const timer = new AbortController();
+    try {
+      const result = await Promise.race([
+        awaitExecution(start(), token, moduleId, 0, retryable),
+        clock.sleepUntilMs(governedDeadline, timer.signal).then(() => {
+          token?.cancel('timeout');
+          throw new ModuleTimeoutError(moduleId, timeoutMs, { retryable });
+        }),
+      ]);
+      checkInterruption();
+      return result;
+    } finally {
+      timer.abort();
+    }
+  }
   const result = await awaitExecution(start(), token, moduleId, timeoutMs, retryable);
   checkInterruption();
   return result;

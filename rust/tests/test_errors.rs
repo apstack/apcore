@@ -29,19 +29,18 @@ fn test_error_code_deserialization() {
 /// `CIRCUIT_BREAKER_OPEN` to align with apcore-python and apcore-typescript.
 #[test]
 fn test_circuit_breaker_open_serde_rename_aligns_cross_language() {
-    let json = serde_json::to_value(ErrorCode::CircuitBreakerOpen).unwrap();
+    let json = serde_json::to_value(ErrorCode::official("CIRCUIT_BREAKER_OPEN")).unwrap();
     assert_eq!(json, serde_json::json!("CIRCUIT_BREAKER_OPEN"));
     let parsed: ErrorCode = serde_json::from_str("\"CIRCUIT_BREAKER_OPEN\"").unwrap();
-    assert_eq!(parsed, ErrorCode::CircuitBreakerOpen);
+    assert_eq!(parsed, ErrorCode::official("CIRCUIT_BREAKER_OPEN"));
 }
 
 #[test]
 fn test_all_error_codes_defined() {
-    // Verify the full set matches the protocol spec (37 codes).
+    // Verify the bridge sample of typed Core error codes.
     let codes = [
-        ErrorCode::ConfigNotFound,
-        ErrorCode::ConfigInvalid,
-        ErrorCode::ACLRuleError,
+        ErrorCode::official("CONFIG_NOT_FOUND"),
+        ErrorCode::official("CONFIG_INVALID"),
         ErrorCode::ACLDenied,
         ErrorCode::ModuleNotFound,
         ErrorCode::ModuleDisabled,
@@ -62,12 +61,12 @@ fn test_all_error_codes_defined() {
         ErrorCode::GeneralNotImplemented,
         ErrorCode::FuncMissingTypeHint,
         ErrorCode::FuncMissingReturnType,
-        ErrorCode::BindingInvalidTarget,
-        ErrorCode::BindingModuleNotFound,
-        ErrorCode::BindingCallableNotFound,
-        ErrorCode::BindingNotCallable,
-        ErrorCode::BindingSchemaMissing,
-        ErrorCode::BindingFileInvalid,
+        ErrorCode::official("BINDING_INVALID_TARGET"),
+        ErrorCode::official("BINDING_MODULE_NOT_FOUND"),
+        ErrorCode::official("BINDING_CALLABLE_NOT_FOUND"),
+        ErrorCode::official("BINDING_NOT_CALLABLE"),
+        ErrorCode::official("BINDING_SCHEMA_MISSING"),
+        ErrorCode::official("BINDING_FILE_INVALID"),
         ErrorCode::CircularDependency,
         ErrorCode::MiddlewareChainError,
         ErrorCode::ApprovalDenied,
@@ -77,7 +76,11 @@ fn test_all_error_codes_defined() {
         ErrorCode::ErrorCodeCollision,
         ErrorCode::DependencyNotFound,
     ];
-    assert_eq!(codes.len(), 37, "Protocol defines exactly 37 error codes");
+    assert_eq!(
+        codes.len(),
+        36,
+        "Bridge sample includes 36 Core enum variants"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -147,9 +150,8 @@ fn test_retryable_for_code_transcribes_the_spec_8_6_table() {
 
     // §8.6 "No" — retrying reproduces the same failure.
     for code in [
-        ErrorCode::ConfigNotFound,
-        ErrorCode::ConfigInvalid,
-        ErrorCode::ACLRuleError,
+        ErrorCode::official("CONFIG_NOT_FOUND"),
+        ErrorCode::official("CONFIG_INVALID"),
         ErrorCode::ACLDenied,
         ErrorCode::ApprovalDenied,
         ErrorCode::ApprovalPending,
@@ -169,12 +171,12 @@ fn test_retryable_for_code_transcribes_the_spec_8_6_table() {
         ErrorCode::GeneralInvalidInput,
         ErrorCode::FuncMissingTypeHint,
         ErrorCode::FuncMissingReturnType,
-        ErrorCode::BindingInvalidTarget,
-        ErrorCode::BindingModuleNotFound,
-        ErrorCode::BindingCallableNotFound,
-        ErrorCode::BindingNotCallable,
-        ErrorCode::BindingSchemaMissing,
-        ErrorCode::BindingFileInvalid,
+        ErrorCode::official("BINDING_INVALID_TARGET"),
+        ErrorCode::official("BINDING_MODULE_NOT_FOUND"),
+        ErrorCode::official("BINDING_CALLABLE_NOT_FOUND"),
+        ErrorCode::official("BINDING_NOT_CALLABLE"),
+        ErrorCode::official("BINDING_SCHEMA_MISSING"),
+        ErrorCode::official("BINDING_FILE_INVALID"),
         ErrorCode::CircularDependency,
         ErrorCode::MiddlewareChainError,
         ErrorCode::VersionIncompatible,
@@ -203,16 +205,14 @@ fn test_retryable_for_code_transcribes_the_spec_8_6_table() {
 #[test]
 fn test_every_config_error_code_is_non_retryable() {
     let mut checked = 0_usize;
-    for &code in ErrorCode::ALL {
-        if !code.wire_str().starts_with("CONFIG_") {
-            continue;
-        }
+    for &code in
+        apcore::errors::official_layer_reserved_codes("config").expect("config official codes")
+    {
         checked += 1;
         assert_eq!(
-            retryable_for_code(code),
+            retryable_for_code(ErrorCode::official(code)),
             Some(false),
-            "{} is a config error: §9.12.4 requires retryable = false",
-            code.wire_str()
+            "{code} is a config error: §9.12.4 requires retryable = false"
         );
     }
     assert!(
@@ -502,26 +502,13 @@ fn test_all_codes_retains_framework_after_module_register() {
 /// D-135: `CIRCUIT_BREAKER_OPEN` is retryable from its code, not only through
 /// the middleware's builder — the circuit re-probes after its recovery window.
 #[test]
-fn test_circuit_breaker_open_is_retryable_by_code_and_builder() {
+fn test_circuit_breaker_open_is_retryable_by_code() {
     assert_eq!(
-        retryable_for_code(ErrorCode::CircuitBreakerOpen),
+        retryable_for_code(ErrorCode::official("CIRCUIT_BREAKER_OPEN")),
         Some(true)
     );
     assert_eq!(
-        ModuleError::new(ErrorCode::CircuitBreakerOpen, "open").retryable,
+        ModuleError::new(ErrorCode::official("CIRCUIT_BREAKER_OPEN"), "open").retryable,
         Some(true)
     );
-
-    let err = ModuleError::circuit_breaker_open("billing.charge", "api.gateway");
-    assert_eq!(err.code, ErrorCode::CircuitBreakerOpen);
-    assert_eq!(
-        err.retryable,
-        Some(true),
-        "the circuit re-probes after the recovery window, so the call may succeed later"
-    );
-    assert_eq!(
-        err.details["module_id"],
-        serde_json::json!("billing.charge")
-    );
-    assert_eq!(err.details["caller_id"], serde_json::json!("api.gateway"));
 }

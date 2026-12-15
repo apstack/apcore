@@ -1,4 +1,3 @@
-import { AutoApproveHandler } from '../src/approval.js';
 /**
  * CLI-1 / CLI-3 — the client's Registry must be the executor's, and must be
  * built from the Config.
@@ -16,14 +15,16 @@ import { AutoApproveHandler } from '../src/approval.js';
  * `client.discover()` scanned a hardcoded `./extensions`.
  */
 
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, it, expect, afterAll } from 'vitest';
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Type } from '@sinclair/typebox';
-import { APCore } from '../src/full.js';
-import { Config } from '../src/config.js';
-import { Registry } from '../src/full.js';
+import { APCore } from './fixtures/node-host.js';
+import { TestConfig as Config } from './fixtures/settings-input.js';
+import { Registry } from './fixtures/node-host.js';
 import { Executor } from '../src/executor.js';
 
 const DUMMY = {
@@ -36,13 +37,13 @@ const DUMMY = {
 describe('APCore adopts a supplied Executor’s Registry (CLI-1)', () => {
   it('client.registry IS the executor’s registry', () => {
     const executorRegistry = new Registry();
-    const executor = new Executor({ registry: executorRegistry });
+    const executor = new Executor({ registry: executorRegistry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const client = new APCore({ executor });
     expect(client.registry).toBe(executorRegistry);
   });
 
   it('a module registered through the client can be called through the client', async () => {
-    const executor = new Executor({ registry: new Registry() });
+    const executor = new Executor({ registry: new Registry(), authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const client = new APCore({ executor });
 
     client.register('executor.demo.ping', DUMMY);
@@ -54,24 +55,23 @@ describe('APCore adopts a supplied Executor’s Registry (CLI-1)', () => {
 
   it('an explicit registry option is ignored when an executor is also given', () => {
     const executorRegistry = new Registry();
-    const executor = new Executor({ registry: executorRegistry });
+    const executor = new Executor({ registry: executorRegistry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const ignored = new Registry();
     const client = new APCore({ executor, registry: ignored });
     expect(client.registry).toBe(executorRegistry);
     expect(client.registry).not.toBe(ignored);
   });
 
-  it('client.disable() reaches the sys module when an executor was supplied', async () => {
+  it('applies the supplied Registry enabled state to the same Executor', async () => {
     const registry = new Registry();
-    const executor = new Executor({ registry, approvalHandler: new AutoApproveHandler() });
-    const config = new Config({
-      sys_modules: { enabled: true, events: { enabled: true }, control: { enabled: true } },
-    });
-    const client = new APCore({ executor, config });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
+    const client = new APCore({ executor });
 
-    client.register('executor.demo.ping', DUMMY);
-    const out = await client.disable('executor.demo.ping', 'CLI-1 regression');
-    expect(out['success']).toBe(true);
+    await client.register('executor.demo.ping', DUMMY);
+    client.registry.disable('executor.demo.ping');
+    await expect(client.call('executor.demo.ping', {})).rejects.toMatchObject({ code: 'MODULE_DISABLED' });
+    client.registry.enable('executor.demo.ping');
+    await expect(client.call('executor.demo.ping', {})).resolves.toEqual({ ok: true });
   });
 });
 

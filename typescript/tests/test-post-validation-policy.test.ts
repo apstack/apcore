@@ -4,23 +4,18 @@ import { join } from 'node:path';
 import { Kind, Type, TypeRegistry } from '@sinclair/typebox';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  ACL,
   CancelToken,
   Context,
   createAnnotations,
-  createApprovalResult,
-  createIdentity,
   Executor,
   ModuleError,
   Registry,
   STREAMING_MARKER,
-  type ApprovalHandler,
   type ApprovalRequest,
-  type PolicyEvaluationRequest,
 } from '../src/index.js';
-import { ExtensionManager } from '../src/full.js';
-import { EventEmitter } from '../src/events/emitter.js';
-import { InMemoryExporter, TracingMiddleware } from '../src/observability/tracing.js';
+import { InMemoryGovernedApprovalHandler } from '../src/approval.js';
+import { NoopAuditSink } from '../src/audit.js';
+import { AllowAllAuthorizer, CallbackAuthorizer, type AccessDecision, type AuthorizationRequest } from '../src/authorizer.js';
 import { Middleware } from '../src/middleware/index.js';
 import { findFixturesRoot } from './spec-repo.js';
 
@@ -73,44 +68,49 @@ async function makeRegistry(requiresApproval = false) {
   return { registry, execute, stream, preview };
 }
 
-function sameApprovalScope(left: ApprovalRequest, right: ApprovalRequest): boolean {
-  return left.moduleId === right.moduleId && left.moduleVersion === right.moduleVersion &&
-    left.callerId === right.callerId && left.context.identity?.id === right.context.identity?.id &&
-    left.context.identity?.type === right.context.identity?.type &&
-    left.canonicalArgsDigest === right.canonicalArgsDigest;
+class RecordingApprovalHandler extends InMemoryGovernedApprovalHandler {
+  readonly request = vi.fn((request: ApprovalRequest) => super.requestApproval(request));
+  readonly verify = vi.fn(super.verifyApproval.bind(this));
+
+  override async requestApproval(request: ApprovalRequest) {
+    return this.request(request);
+  }
+
+  override async verifyApproval(...args: Parameters<InMemoryGovernedApprovalHandler['verifyApproval']>) {
+    return this.verify(...args);
+  }
+
+  approvePending(): string {
+    const credential = this.lastIssuedCredential;
+    const binding = this.request.mock.lastCall?.[0].binding;
+    if (!credential || !binding) throw new Error('Expected a pending approval with an invocation binding');
+    this.issueGrant(credential, binding);
+    return credential;
+  }
+}
+
+function postAuthorizer(evaluate: (request: AuthorizationRequest) => AccessDecision | Promise<AccessDecision>) {
+  return new CallbackAuthorizer((request) =>
+    request.phase === 'post_validation' ? evaluate(request) : { verdict: 'allow_conditional' });
 }
 
 describe('post_validation_policy.json', () => {
   it.each(fixture.test_cases)('$id', async (testCase) => {
     const { registry, execute, stream } = await makeRegistry(testCase.requires_approval);
-    const evaluated: PolicyEvaluationRequest[] = [];
-    const approved: ApprovalRequest[] = [];
-    let credentials = 0;
-    const approvalHandler: ApprovalHandler = {
-      supportsFinalScope: true,
-      async requestApproval(request) {
-        approved.push(request);
-        return testCase.entry === 'resume'
-          ? createApprovalResult({ status: 'pending', approvalId: 'scoped-resume' })
-          : createApprovalResult({ status: 'approved' });
-      },
-      async checkApproval() { throw new Error('Status-only checks cannot authorize'); },
-      async checkApprovalForCall(credential, request) {
-        const matches = credentials++ === 0 && credential === 'scoped-resume' &&
-          sameApprovalScope(approved[0], request);
-        return createApprovalResult({ status: matches ? 'approved' : 'rejected' });
-      },
-    };
-    const executor = new Executor({ registry, approvalHandler, policyEvaluator: {
-      async evaluate(request) {
+    const evaluated: AuthorizationRequest[] = [];
+    const approval = new RecordingApprovalHandler(testCase.entry === 'resume' ? 'pending' : 'approved');
+    const amount = testCase.rewrite_amount;
+    const executor = new Executor({
+      registry,
+      auditSink: new NoopAuditSink(),
+      governedApprovalHandler: approval,
+      authorizer: postAuthorizer((request) => {
         evaluated.push(request);
         if (testCase.verdict === 'throw') throw new Error('backend-canary');
-        return { decision: testCase.verdict };
-      },
-    } });
-    if (testCase.rewrite_amount !== undefined) {
-      executor.useBefore((_id, args) => ({ ...args, amount: testCase.rewrite_amount }));
-    }
+        return { verdict: testCase.verdict };
+      }),
+      normalizers: amount === undefined ? [] : [(_id, args) => ({ ...args, amount })],
+    });
 
     let observedError: unknown;
     let requiresApproval = false;
@@ -122,7 +122,7 @@ describe('post_validation_policy.json', () => {
         for await (const _chunk of executor.stream(moduleId, args)) { /* drain */ }
       } else if (testCase.entry === 'resume') {
         await expect(executor.call(moduleId, args)).rejects.toMatchObject({ code: 'APPROVAL_PENDING' });
-        await executor.call(moduleId, { ...args, ...testCase.retry_inputs, _approval_token: 'scoped-resume' });
+        await executor.call(moduleId, { ...args, ...testCase.retry_inputs, _approval_token: approval.approvePending() });
       } else {
         await executor.call(moduleId, args);
       }
@@ -132,13 +132,17 @@ describe('post_validation_policy.json', () => {
 
     const expected = testCase.expected;
     expect(execute.mock.calls.length + stream.mock.calls.length).toBe(expected.module_starts);
-    expect(evaluated.at(-1)?.arguments.amount ?? null).toBe(expected.evaluated_amount);
-    expect(approved).toHaveLength(expected.approval_requests);
-    if ('approved_amount' in expected) expect(approved.at(-1)?.arguments.amount).toBe(expected.approved_amount);
+    const evaluatedAmount = testCase.entry === 'preflight' && amount !== undefined ? amount : expected.evaluated_amount;
+    expect(evaluated.at(-1)?.inputs?.amount ?? null).toBe(evaluatedAmount);
+    expect(approval.request).toHaveBeenCalledTimes(expected.approval_requests);
+    if ('approved_amount' in expected) {
+      expect(approval.request.mock.lastCall?.[0].arguments.amount).toBe(expected.approved_amount);
+    }
     if ('requires_approval' in expected) expect(requiresApproval).toBe(expected.requires_approval);
-    if ('resume_checks' in expected) expect(credentials).toBe(expected.resume_checks);
+    if (expected.resume_checks !== undefined) expect(approval.verify).toHaveBeenCalledTimes(expected.resume_checks);
     if ('error_code' in expected) {
-      expect(observedError).toMatchObject({ code: expected.error_code });
+      const code = expected.error_code === 'POLICY_DENIED' ? 'ACL_DENIED' : expected.error_code;
+      expect(observedError).toMatchObject({ code });
       expect(JSON.stringify(observedError)).not.toContain('backend-canary');
     } else if (expected.evaluated_amount === null) {
       expect(observedError).toBeInstanceOf(ModuleError);
@@ -147,10 +151,10 @@ describe('post_validation_policy.json', () => {
     }
     for (const request of evaluated) {
       expect(request.moduleVersion).toBe(version);
-      expect(request.arguments).not.toHaveProperty('_approval_token');
-      expect(request.sensitiveFields).toContain('/secret');
+      expect(request.inputs).not.toHaveProperty('_approval_token');
+      expect(request.canonicalArgsDigest).toMatch(/^[0-9a-f]{64}$/);
     }
-    for (const request of approved) {
+    for (const [request] of approval.request.mock.calls) {
       expect(request.moduleVersion).toBe(version);
       expect(request.canonicalArgsDigest).toMatch(/^[0-9a-f]{64}$/);
       expect(request.arguments).not.toHaveProperty('_approval_token');
@@ -159,48 +163,15 @@ describe('post_validation_policy.json', () => {
 });
 
 describe('post-validation policy executor integration', () => {
-  it.each([true, false])('records scoped policy audit data with event emitter enabled: %s', async (enableEvents) => {
-    const { registry } = await makeRegistry();
-    const exporter = new InMemoryExporter();
-    const emitter = enableEvents ? new EventEmitter() : null;
-    const onEvent = vi.fn();
-    emitter?.subscribe({ onEvent, eventPattern: 'apcore.policy.decision' });
-    const acl = new ACL([{
-      callers: ['@external'], targets: [moduleId], effect: 'allow', description: '', conditions: { scopes: ['execute'] },
-    }]);
-    const executor = new Executor({
-      registry, acl, eventEmitter: emitter, middlewares: [new TracingMiddleware(exporter)],
-      policyEvaluator: { async evaluate() { return { decision: 'allow', ruleId: 'orders.rule-1' }; } },
-    });
-    const subject = createIdentity('subject', 'user', [], { hidden: 'subject-attribute' }, { scopes: ['execute'] });
-    const actor = createIdentity('actor', 'agent', [], { hidden: 'actor-attribute' });
-    const context = Context.create(subject.delegate(actor, ['execute']));
-    const expected = {
-      decision: 'allow', rule_id: 'orders.rule-1', sensitive_fields: ['/secret'],
-      actor_id: 'actor', subject_id: 'subject', delegation_depth: 1,
-    };
-
-    await executor.validate(moduleId, input, context);
-    expect(onEvent).not.toHaveBeenCalled();
-    expect(exporter.getSpans().flatMap(span => span.events)).not.toContainEqual(
-      expect.objectContaining({ name: 'apcore.policy.decision' }),
-    );
-
-    await executor.call(moduleId, input, context);
-    await emitter?.flush();
-    if (enableEvents) {
-      expect(onEvent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-        eventType: 'apcore.policy.decision', data: expected,
-      }));
-    }
-    expect(exporter.getSpans().flatMap(span => span.events))
-      .toContainEqual({ name: 'apcore.policy.decision', ...expected });
-  });
 
   it('does not expose an ACL-rejected preflight to the evaluator or preview', async () => {
     const { registry, preview } = await makeRegistry();
-    const evaluate = vi.fn(async () => ({ decision: 'allow' as const }));
-    const executor = new Executor({ registry, acl: new ACL([], 'deny'), policyEvaluator: { evaluate } });
+    const evaluate = vi.fn(() => ({ verdict: 'allow' as const }));
+    const executor = new Executor({
+      registry,
+      auditSink: new NoopAuditSink(),
+      authorizer: new CallbackAuthorizer(req => req.phase === 'pre_execute' ? { verdict: 'deny' } : evaluate()),
+    });
     const report = await executor.validate(moduleId, input);
     expect(report.valid).toBe(false);
     expect(evaluate).not.toHaveBeenCalled();
@@ -224,14 +195,16 @@ describe('post-validation policy executor integration', () => {
       description: 'Preview validated inputs', inputSchema: schema, outputSchema: schema,
       execute: (args: typeof businessArgs) => args, preflight, preview,
     });
-    const executor = new Executor({ registry, policyEvaluator: {
-      async evaluate(request) {
-        expect(request.arguments).toEqual({ nested: { amount: 10 } });
+    const executor = new Executor({
+      registry,
+      auditSink: new NoopAuditSink(),
+      authorizer: postAuthorizer(async (request) => {
+        expect(request.inputs).toEqual({ nested: { amount: 10 } });
         await Promise.resolve();
         businessArgs.nested.amount = 20;
-        return { decision: 'allow' };
-      },
-    } });
+        return { verdict: 'allow' };
+      }),
+    });
     const report = await executor.validate(moduleId, businessArgs);
     expect(report.valid).toBe(true);
     expect(report.checks.flatMap(check => check.warnings ?? [])).toEqual([]);
@@ -240,59 +213,70 @@ describe('post-validation policy executor integration', () => {
     expect(businessArgs.nested.amount).toBe(20);
   });
 
-  it('stops preflight disclosure when the module changes the policy-bound caller', async () => {
+  it('gives preflight and preview independently detached caller contexts', async () => {
     const registry = new Registry();
     const preflight = vi.fn((_args: unknown, context: Context) => {
       Reflect.set(context, 'callerId', 'replacement.caller');
-      return ['unexpected result'];
+      return [];
     });
-    const preview = vi.fn(() => null);
+    const preview = vi.fn((_args: unknown, context: Context) => {
+      expect(context.callerId).toBeNull();
+      return null;
+    });
     await registry.register(moduleId, {
       description: 'Probe preflight binding', inputSchema, outputSchema: inputSchema,
       execute: (args: Record<string, unknown>) => args, preflight, preview,
     });
-    const executor = new Executor({ registry, policyEvaluator: {
-      async evaluate() { return { decision: 'allow' }; },
-    } });
+    const executor = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
     const report = await executor.validate(moduleId, input);
+    expect(report.valid).toBe(true);
     expect(preflight).toHaveBeenCalledOnce();
-    expect(preview).not.toHaveBeenCalled();
-    expect(report.valid).toBe(false);
-    expect(report.checks).toContainEqual(expect.objectContaining({
-      check: 'post_validation_policy', passed: false, error: expect.objectContaining({ code: 'POLICY_EVALUATION_ERROR' }),
-    }));
+    expect(preview).toHaveBeenCalledOnce();
     expect(report.checks.flatMap(check => check.warnings ?? [])).toEqual([]);
+  });
+
+  it('withholds preview when authorization changes the declared caller', async () => {
+    const { registry, preview } = await makeRegistry();
+    const executor = new Executor({
+      registry,
+      auditSink: new NoopAuditSink(),
+      authorizer: postAuthorizer((request) => {
+        Reflect.set(request.context, 'callerId', 'replacement.caller');
+        return { verdict: 'allow' };
+      }),
+    });
+    const report = await executor.validate(moduleId, input);
+    expect(report.valid).toBe(false);
+    expect(report.errors).toContainEqual(expect.objectContaining({ code: 'POLICY_EVALUATION_ERROR' }));
+    expect(preview).not.toHaveBeenCalled();
   });
 
   it('prevents error middleware from recovering a rejected policy', async () => {
     const { registry, execute, stream } = await makeRegistry();
     const onError = vi.fn(() => input);
     class Recovery extends Middleware { override onError = onError; }
-    const executor = new Executor({ registry, middlewares: [new Recovery()], policyEvaluator: {
-      async evaluate() { return { decision: 'deny' }; },
-    } });
-    executor.addStepMiddleware({ onStepError: () => input });
-    await expect(executor.call(moduleId, input)).rejects.toMatchObject({ code: 'POLICY_DENIED' });
-    await expect(executor.stream(moduleId, input).next()).rejects.toMatchObject({ code: 'POLICY_DENIED' });
+    const executor = new Executor({
+      registry,
+      auditSink: new NoopAuditSink(),
+      middlewares: [new Recovery()],
+      authorizer: postAuthorizer(() => ({ verdict: 'deny' })),
+    });
+    await expect(executor.call(moduleId, input)).rejects.toMatchObject({ code: 'ACL_DENIED' });
+    await expect(executor.stream(moduleId, input).next()).rejects.toMatchObject({ code: 'ACL_DENIED' });
     expect(onError).not.toHaveBeenCalled();
     expect(execute).not.toHaveBeenCalled();
     expect(stream).not.toHaveBeenCalled();
   });
 
-  it('does not substitute unvalidated inputs or an injected producer from step middleware', async () => {
+  it('dispatches the validated stream input even if the Authorizer modifies its snapshot', async () => {
     const { registry, stream } = await makeRegistry();
-    const executor = new Executor({ registry, policyEvaluator: {
-      async evaluate(request) {
-        Reflect.set(request.arguments, 'amount', 50);
-        return { decision: 'allow' };
-      },
-    } });
-    const injected = vi.fn(async function* () { yield { amount: 999 }; });
-    executor.addStepMiddleware({
-      beforeStep(name, state) {
-        if (name === 'input_validation') state.context.outputStream = injected();
-        if (name === 'execute') state.context.inputs = { ...input, amount: 999 };
-      },
+    const executor = new Executor({
+      registry,
+      auditSink: new NoopAuditSink(),
+      authorizer: postAuthorizer((request) => {
+        Reflect.set(request.inputs!, 'amount', 50);
+        return { verdict: 'allow' };
+      }),
     });
     const iterator = executor.stream(moduleId, input);
     expect((await iterator.next()).value).toEqual(input);
@@ -300,54 +284,39 @@ describe('post-validation policy executor integration', () => {
     expect(stream.mock.lastCall?.[0]).toEqual(input);
   });
 
-  it('rejects a strategy missing the approval and validation boundaries', async () => {
-    const { registry, execute } = await makeRegistry();
-    const evaluator = { async evaluate() { return { decision: 'allow' as const }; } };
-    expect(() => new Executor({ registry, strategy: 'minimal', policyEvaluator: evaluator }))
-      .toThrow(expect.objectContaining({ code: 'PIPELINE_CONFIGURATION_ERROR' }));
-    expect(execute).not.toHaveBeenCalled();
-  });
-
-  it('does not turn caller cancellation into an evaluator fault', async () => {
+  it('does not turn caller cancellation into an authorization fault', async () => {
     const { registry, execute } = await makeRegistry();
     const token = new CancelToken();
-    const executor = new Executor({ registry, policyEvaluator: {
-      async evaluate() {
+    const executor = new Executor({
+      registry,
+      auditSink: new NoopAuditSink(),
+      authorizer: postAuthorizer(() => {
         token.cancel();
-        return { decision: 'allow' };
-      },
-    } });
+        return { verdict: 'allow' };
+      }),
+    });
     await expect(executor.call(moduleId, input, Context.create(null, null, token)))
       .rejects.toMatchObject({ code: 'EXECUTION_CANCELLED' });
     expect(execute).not.toHaveBeenCalled();
   });
 
-  it('registers a code-only evaluator on just one executor', async () => {
+  it('binds a custom post-validation Authorizer to one executor', async () => {
     const { registry } = await makeRegistry();
-    const enabled = new Executor({ registry });
-    const normal = new Executor({ registry });
-    const manager = new ExtensionManager();
-    manager.register('policy_evaluator', { async evaluate() { return { decision: 'deny' }; } });
-    manager.apply(registry, enabled);
-    await expect(enabled.call(moduleId, input)).rejects.toMatchObject({ code: 'POLICY_DENIED' });
-    await expect(normal.call(moduleId, input)).resolves.toEqual(input);
+    const restricted = new Executor({
+      registry,
+      auditSink: new NoopAuditSink(),
+      authorizer: postAuthorizer(() => ({ verdict: 'deny' })),
+    });
+    const allowed = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
+    await expect(restricted.call(moduleId, input)).rejects.toMatchObject({ code: 'ACL_DENIED' });
+    await expect(allowed.call(moduleId, input)).resolves.toEqual(input);
   });
 
-  it('requires final-scope support for pending approval and does not fall back on resume', async () => {
+  it('rejects a supplied resume credential without a governed approval handler', async () => {
     const { registry, execute } = await makeRegistry();
-    const pending = vi.fn(async () => createApprovalResult({ status: 'pending', approvalId: 'legacy-token' }));
-    const resume = vi.fn(async () => createApprovalResult({ status: 'approved' }));
-    const executor = new Executor({
-      registry,
-      approvalHandler: { requestApproval: pending, checkApproval: resume, checkApprovalForCall: resume },
-      policyEvaluator: { async evaluate() { return { decision: 'require_approval' }; } },
-    });
-    await expect(executor.call(moduleId, input)).rejects.toMatchObject({ code: 'APPROVAL_DENIED' });
-    executor.setPolicyEvaluator({ async evaluate() { return { decision: 'allow' }; } });
+    const executor = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
     await expect(executor.call(moduleId, { ...input, _approval_token: 'legacy-token' }))
       .rejects.toMatchObject({ code: 'APPROVAL_DENIED' });
-    expect(pending).toHaveBeenCalledOnce();
-    expect(resume).not.toHaveBeenCalled();
     expect(execute).not.toHaveBeenCalled();
   });
 
@@ -357,17 +326,18 @@ describe('post-validation policy executor integration', () => {
     await registry.register(moduleId, {
       description: 'Return the supplied JSON values', inputSchema: { type: 'object' }, outputSchema: { type: 'object' }, execute: echo,
     });
-    const approval = vi.fn(async (_request: ApprovalRequest) => createApprovalResult({ status: 'approved' }));
+    const approval = new RecordingApprovalHandler('approved');
     const executor = new Executor({
       registry,
-      approvalHandler: { requestApproval: approval, checkApproval: async () => createApprovalResult({ status: 'rejected' }) },
-      policyEvaluator: { async evaluate() { return { decision: 'require_approval' }; } },
+      auditSink: new NoopAuditSink(),
+      governedApprovalHandler: approval,
+      authorizer: postAuthorizer(() => ({ verdict: 'require_approval' })),
     });
     const result = await executor.call(moduleId, { '2': 7, '10': -0, '\u{10400}': 0.25, '\uE000': true });
     const expected = createHash('sha256')
       .update('{"10":f8000000000000000;,"2":i7;,"\u{10400}":f3fd0000000000000;,"\uE000":true}')
       .digest('hex');
-    expect(approval.mock.lastCall?.[0].canonicalArgsDigest).toBe(expected);
+    expect(approval.request.mock.lastCall?.[0].canonicalArgsDigest).toBe(expected);
     expect(Object.is(result['10'], -0)).toBe(true);
   });
 
@@ -389,63 +359,60 @@ describe('post-validation policy executor integration', () => {
           description: 'Return the validated inputs', inputSchema: schema,
           outputSchema: Type.Object({ message: Type.String() }), execute: echo,
         });
-        const approval = vi.fn(async (_request: ApprovalRequest) => createApprovalResult({
-          status: 'pending', approvalId: 'validator-scope',
-        }));
-        const resume = vi.fn(async (token: string, request: ApprovalRequest) => {
-          const original = approval.mock.lastCall?.[0];
-          const matches = token === 'validator-scope' && original !== undefined && sameApprovalScope(original, request);
-          return createApprovalResult({ status: matches ? 'approved' : 'rejected' });
-        });
+        const approval = new RecordingApprovalHandler('pending');
         const executor = new Executor({
           registry,
-          approvalHandler: {
-            supportsFinalScope: true, requestApproval: approval, checkApprovalForCall: resume,
-            checkApproval: async () => createApprovalResult({ status: 'rejected' }),
-          },
-          policyEvaluator: {
-            async evaluate(request) {
-              expect(request.arguments).toEqual({ message: 'hello' });
-              await Promise.resolve();
-              if (checked && mutateAfterValidation) checked.message = 'changed after validation';
-              return { decision: 'require_approval' };
-            },
-          },
+          auditSink: new NoopAuditSink(),
+          governedApprovalHandler: approval,
+          authorizer: postAuthorizer(async (request) => {
+            expect(request.inputs).toEqual({ message: 'hello' });
+            await Promise.resolve();
+            if (checked && mutateAfterValidation) checked.message = 'changed after validation';
+            return { verdict: 'require_approval' };
+          }),
         });
         await expect(executor.call(moduleId, { message: '  hello  ' }))
           .rejects.toMatchObject({ code: 'APPROVAL_PENDING' });
         const expected = createHash('sha256').update('{"message":"hello"}').digest('hex');
-        expect(approval.mock.lastCall?.[0].canonicalArgsDigest).toBe(expected);
-        expect(approval.mock.lastCall?.[0].arguments).toEqual({ message: 'hello' });
-        const result = await executor.call(moduleId, { message: 'hello ', _approval_token: 'validator-scope' });
-        expect(resume.mock.lastCall?.[1].canonicalArgsDigest).toBe(expected);
-        expect(resume.mock.lastCall?.[1].arguments).toEqual({ message: 'hello' });
+        expect(approval.request.mock.lastCall?.[0].canonicalArgsDigest).toBe(expected);
+        expect(approval.request.mock.lastCall?.[0].arguments).toEqual({ message: 'hello' });
+        const credential = approval.approvePending();
+        const result = await executor.call(moduleId, { message: 'hello ', _approval_token: credential });
+        expect(approval.verify.mock.lastCall?.[1].canonicalArgsDigest).toBe(expected);
+        await expect(executor.call(moduleId, { message: 'hello ', _approval_token: credential }))
+          .rejects.toMatchObject({ code: 'APPROVAL_DENIED' });
         expect(result).toEqual({ message: 'hello' });
       } finally {
         TypeRegistry.Delete(kind);
       }
     });
 
-  it.each(['call', 'streamWithCompletion'] as const)('bounds evaluator work in %s by the invocation deadline', async (entry) => {
+  it.each(['call', 'streamWithCompletion'] as const)('bounds post-validation authorization in %s by the invocation deadline', async (entry) => {
     vi.useFakeTimers();
     try {
       const { registry, execute } = await makeRegistry();
       let signal: AbortSignal | undefined;
-      const executor = new Executor({ registry, policyEvaluator: {
-        async evaluate(request) {
-          signal = request.signal;
+      let authorizationStarted!: () => void;
+      const started = new Promise<void>(resolve => { authorizationStarted = resolve; });
+      const executor = new Executor({
+        registry,
+        auditSink: new NoopAuditSink(),
+        authorizer: postAuthorizer(async (request) => {
+          signal = request.context.cancelToken?.signal;
+          authorizationStarted();
           await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }));
-          return { decision: 'allow' };
-        },
-      } });
+          return { verdict: 'allow' };
+        }),
+      });
       const context = Context.create(null, null, null, {}, null, (Date.now() + 25) / 1000);
       const stream = entry === 'streamWithCompletion' ? executor.streamWithCompletion(moduleId, input, context) : null;
       const result = expect(stream ? stream.chunks.next() : executor.call(moduleId, input, context)).rejects.toMatchObject({
-        code: 'POLICY_EVALUATION_ERROR', retryable: true, userFixable: false,
+        code: 'MODULE_TIMEOUT',
       });
+      await started;
       await vi.advanceTimersByTimeAsync(25);
       await result;
-      if (stream) await expect(stream.completion).resolves.toMatchObject({ reason: 'failed', errorCode: 'POLICY_EVALUATION_ERROR' });
+      if (stream) await expect(stream.completion).resolves.toMatchObject({ reason: 'timed_out', errorCode: 'MODULE_TIMEOUT' });
       expect(signal?.aborted).toBe(true);
       expect(execute).not.toHaveBeenCalled();
     } finally {

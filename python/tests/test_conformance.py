@@ -27,18 +27,9 @@ from conformance.canonical_fixtures import (
     spec_repo_env,
 )
 
-from apcore.acl import ACL, ACLRule
-from apcore.config import (
-    Config,
-    _GLOBAL_ENV_MAP,
-    _GLOBAL_ENV_MAP_CLAIMED,
-    _GLOBAL_NS_REGISTRY,
-    _GLOBAL_NS_REGISTRY_LOCK,
-)
+from apcore import AllowAllAuthorizer, NoopAuditSink
 from apcore.context import Context, Identity
 from apcore.errors import (
-    ModuleLoadError,
-    VersionConstraintError,
     CallDepthExceededError,
     CallFrequencyExceededError,
     CircularCallError,
@@ -47,11 +38,11 @@ from apcore.errors import (
     InvalidInputError,
     ModuleError,
 )
-from apcore.schema.loader import SchemaLoader
+from apcore.schema.model import SchemaModelCompiler
 from apcore.schema.validator import SchemaValidator
 from apcore.utils.call_chain import guard_call_chain
 from apcore.utils.normalize import normalize_to_canonical_id
-from apcore.utils.pattern import calculate_specificity, match_glob, match_pattern
+from apcore.utils.pattern import match_glob, match_pattern
 from apcore.version import VersionIncompatibleError, negotiate_version
 
 # ---------------------------------------------------------------------------
@@ -174,26 +165,6 @@ def _assert_wire_code(exc: BaseException, wire_code: str, fixture: str, case_id:
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture(autouse=True)
-def _cleanup_globals() -> Any:
-    with _GLOBAL_NS_REGISTRY_LOCK:
-        namespaces = _GLOBAL_NS_REGISTRY.copy()
-        env_map = _GLOBAL_ENV_MAP.copy()
-        env_claims = _GLOBAL_ENV_MAP_CLAIMED.copy()
-        _GLOBAL_NS_REGISTRY.clear()
-        _GLOBAL_ENV_MAP.clear()
-        _GLOBAL_ENV_MAP_CLAIMED.clear()
-    try:
-        yield
-    finally:
-        with _GLOBAL_NS_REGISTRY_LOCK:
-            _GLOBAL_NS_REGISTRY.clear()
-            _GLOBAL_NS_REGISTRY.update(namespaces)
-            _GLOBAL_ENV_MAP.clear()
-            _GLOBAL_ENV_MAP.update(env_map)
-            _GLOBAL_ENV_MAP_CLAIMED.clear()
-            _GLOBAL_ENV_MAP_CLAIMED.update(env_claims)
-
 
 # ---------------------------------------------------------------------------
 # 1. Pattern Matching (A09)
@@ -284,25 +255,6 @@ def test_error_recovery_fixture_matches_source() -> None:
         if c["expected"]["user_fixable"] is not None
     }
     assert fixture_map == _USER_FIXABLE_BY_CODE
-
-
-# ---------------------------------------------------------------------------
-# 2. Specificity Scoring (A10)
-# ---------------------------------------------------------------------------
-
-_specificity_data = _load("specificity")
-
-
-@pytest.mark.parametrize(
-    "case",
-    _specificity_data["test_cases"],
-    ids=[c["id"] for c in _specificity_data["test_cases"]],
-)
-def test_specificity(case: dict[str, Any]) -> None:
-    score = calculate_specificity(case["pattern"])
-    assert (
-        score == case["expected_score"]
-    ), f"calculate_specificity({case['pattern']!r}) returned {score}, expected {case['expected_score']}"
 
 
 # ---------------------------------------------------------------------------
@@ -558,146 +510,6 @@ def test_error_codes(case: dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. ACL Evaluation (§6)
-# ---------------------------------------------------------------------------
-
-_acl_data = _load("acl_evaluation")
-
-
-def _build_acl_context(case: dict[str, Any]) -> Context:
-    """Build a Context from fixture test case data."""
-    identity_data = case.get("caller_identity")
-    call_depth = case.get("call_depth", 0)
-
-    if identity_data:
-        identity = Identity(
-            id=case.get("caller_id") or "unknown",
-            type=identity_data.get("type", "user"),
-            roles=tuple(identity_data.get("roles", [])),
-        )
-        ctx = Context.create(identity=identity)
-    else:
-        ctx = Context.create()
-
-    # Simulate call depth by populating call_chain
-    if call_depth > 0:
-        ctx.call_chain.extend([f"_depth_{i}" for i in range(call_depth)])
-
-    return ctx
-
-
-# `empty_callers_matches_none` / `empty_targets_matches_none` used to live here
-# and asserted the reading spec v1.31.0 removed — `callers: []` / `targets: []`
-# "never matches any caller". PROTOCOL_SPEC §6.2.1 (apcore#112) closes a pattern
-# array's arity at every entry point, so the rule can no longer be BUILT, and
-# the two cases were deleted from `acl_evaluation.json` (21 -> 19 cases) in the
-# pass that landed `acl_pattern_arity.json`. That fixture covers the shape at
-# both layers — the closure at every door and the mutation backstop — so the
-# transitional branch that asserted this SDK's rejection of them is gone with
-# them; see `tests/conformance/test_acl_pattern_arity.py`.
-
-
-@pytest.mark.parametrize(
-    "case",
-    _acl_data["test_cases"],
-    ids=[c["id"] for c in _acl_data["test_cases"]],
-)
-def test_acl_evaluation(case: dict[str, Any]) -> None:
-    rules = [
-        ACLRule(
-            callers=r["callers"],
-            targets=r["targets"],
-            effect=r["effect"],
-            conditions=r.get("conditions"),
-        )
-        for r in case["rules"]
-    ]
-    acl = ACL(rules=rules, default_effect=case["default_effect"])
-
-    # Build context if conditions, identity, or call_depth are present
-    needs_context = (
-        case.get("caller_identity") is not None
-        or case.get("call_depth", 0) > 0
-        or any(r.get("conditions") for r in case["rules"])
-    )
-    ctx = _build_acl_context(case) if needs_context else None
-
-    result = acl.check(
-        caller_id=case["caller_id"],
-        target_id=case["target_id"],
-        context=ctx,
-    )
-    assert result == case["expected"], (
-        f"ACL check(caller_id={case['caller_id']!r}, target_id={case['target_id']!r}) "
-        f"returned {result}, expected {case['expected']}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# 8. Config Env Mapping (A12-NS)
-# ---------------------------------------------------------------------------
-
-_config_env_data = _load("config_env")
-
-
-@pytest.mark.parametrize(
-    "case",
-    _config_env_data["test_cases"],
-    ids=[c["id"] for c in _config_env_data["test_cases"]],
-)
-def test_config_env(case: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
-    from apcore.config import _apply_env_overrides, _apply_namespace_env_overrides
-
-    # Register namespaces from fixture, applying test-case env_style override
-    env_style = case.get("env_style", "auto")
-    namespaces: list[str] = []
-    for ns in _config_env_data["namespaces"]:
-        if ns["name"] == "global" and "env_map" in ns:
-            Config.env_map(ns["env_map"])
-        else:
-            Config.register_namespace(
-                ns["name"],
-                env_prefix=ns["env_prefix"],
-                env_map=ns.get("env_map"),
-                max_depth=ns.get("max_depth", 5),
-                env_style=env_style,
-            )
-            namespaces.append(ns["name"])
-
-    # Set the env var
-    monkeypatch.setenv(case["env_var"], case["env_value"])
-
-    with _GLOBAL_NS_REGISTRY_LOCK:
-        regs = list(_GLOBAL_NS_REGISTRY.values())
-
-    # Build initial data in namespace mode
-    initial_data: dict[str, Any] = {"apcore": {}}
-    for ns_name in namespaces:
-        initial_data["apcore"][ns_name] = {}
-
-    # Apply overrides
-    updated_data = _apply_namespace_env_overrides(initial_data, regs)
-    updated_data = _apply_env_overrides(updated_data)
-
-    config = Config(data=updated_data, env_style=case.get("env_style", "auto"))
-    config._mode = "namespace"
-
-    if case["expected_path"] is None:
-        val = config.get(case["env_var"])
-        assert val is None
-    else:
-        result = config.get(case["expected_path"])
-        expected = case["expected_value"]
-        # Python Config coerces env values (e.g. "true" → True, "30000" → 30000).
-        # Compare stringified values case-insensitively to account for this.
-        if result is not None:
-            result = str(result).lower()
-        if expected is not None:
-            expected = str(expected).lower()
-        assert result == expected, f"config.get({case['expected_path']!r}) = {result!r}, expected {expected!r}"
-
-
-# ---------------------------------------------------------------------------
 # 9. Context Serialization (§5.7)
 # ---------------------------------------------------------------------------
 
@@ -819,15 +631,14 @@ _SCHEMA_XFAIL_IDS: set[str] = set()
 
 
 @pytest.fixture(scope="module")
-def _schema_tools() -> tuple[SchemaLoader, SchemaValidator]:
-    """Shared SchemaLoader and SchemaValidator for schema validation tests."""
-    config = Config(data={})
+def _schema_tools() -> tuple[SchemaModelCompiler, SchemaValidator]:
+    """Shared model compiler and validator for schema validation tests."""
     # `coerce_types=True` explicitly: this fixture's `expected_valid_coerce` half
     # documents the opt-in library-level coercing mode, which is NOT what the
     # module-invocation boundary does (TYPE_MAPPING §17.3 — that path never
     # coerces and is covered by schema_keyword_parity.json). Naming the mode here
     # keeps the assertion independent of the constructor default.
-    return SchemaLoader(config), SchemaValidator(coerce_types=True)
+    return SchemaModelCompiler(), SchemaValidator(coerce_types=True)
 
 
 @pytest.mark.parametrize(
@@ -837,7 +648,7 @@ def _schema_tools() -> tuple[SchemaLoader, SchemaValidator]:
 )
 def test_schema_validation(
     case: dict[str, Any],
-    _schema_tools: tuple[SchemaLoader, SchemaValidator],
+    _schema_tools: tuple[SchemaModelCompiler, SchemaValidator],
 ) -> None:
     if case["id"] in _SCHEMA_XFAIL_IDS:
         pytest.xfail(f"Known gap: {case['id']}")
@@ -902,24 +713,6 @@ def test_schema_validation(
 
 
 # ---------------------------------------------------------------------------
-# 11. Config Defaults
-# ---------------------------------------------------------------------------
-
-_config_defaults_data = _load("config_defaults")
-
-
-@pytest.mark.parametrize(
-    "case",
-    _config_defaults_data["test_cases"],
-    ids=[c["id"] for c in _config_defaults_data["test_cases"]],
-)
-def test_config_defaults(case: dict[str, Any]) -> None:
-    config = Config.from_defaults()
-    result = config.get(case["key"])
-    assert result == case["expected"], f"Default for {case['key']}: got {result}, expected {case['expected']}"
-
-
-# ---------------------------------------------------------------------------
 # 12. Stream Aggregation (deep merge)
 # ---------------------------------------------------------------------------
 
@@ -943,86 +736,6 @@ def test_stream_aggregation(case: dict[str, Any]) -> None:
     for chunk in chunks:
         _deep_merge(accumulated, chunk)
     assert accumulated == case["expected"]
-
-
-# ---------------------------------------------------------------------------
-# 13. Defaults Schema Completeness
-# ---------------------------------------------------------------------------
-
-
-def test_defaults_schema_completeness() -> None:
-    """Verify that all defaults defined in defaults.schema.json
-    are present and match the SDK's Config defaults."""
-    schema = _load_schema("defaults")
-
-    config = Config.from_defaults()
-
-    def extract_defaults(props: dict[str, Any], prefix: str = "") -> list[tuple[str, Any]]:
-        """Recursively extract (dot-path, default) pairs from schema properties."""
-        results: list[tuple[str, Any]] = []
-        for key, prop in props.items():
-            dot_path = f"{prefix}{key}" if not prefix else f"{prefix}.{key}"
-            if "default" in prop:
-                results.append((dot_path, prop["default"]))
-            if prop.get("type") == "object" and "properties" in prop:
-                results.extend(extract_defaults(prop["properties"], dot_path))
-        return results
-
-    defaults = extract_defaults(schema.get("properties", {}))
-    assert len(defaults) > 0, "Schema should define at least one default"
-
-    for dot_path, expected in defaults:
-        actual = config.get(dot_path)
-        assert actual == expected, f"Config default for '{dot_path}': got {actual!r}, schema says {expected!r}"
-
-
-# ---------------------------------------------------------------------------
-# 14. Sys Module Output Schema Validation
-# ---------------------------------------------------------------------------
-
-
-def test_sys_module_output_schemas_match_spec() -> None:
-    """Verify that each sys module's output_schema matches the spec repo's schema file."""
-    from apcore.sys_modules.control import (
-        ReloadModuleModule,
-        ToggleFeatureModule,
-        UpdateConfigModule,
-    )
-    from apcore.sys_modules.health import HealthModuleModule, HealthSummaryModule
-    from apcore.sys_modules.manifest import ManifestFullModule, ManifestModuleModule
-
-    mapping: list[tuple[str, type]] = [
-        ("sys-control-update-config", UpdateConfigModule),
-        ("sys-control-reload-module", ReloadModuleModule),
-        ("sys-control-toggle-feature", ToggleFeatureModule),
-        ("sys-health-summary", HealthSummaryModule),
-        ("sys-health-module", HealthModuleModule),
-        ("sys-manifest-module", ManifestModuleModule),
-        ("sys-manifest-full", ManifestFullModule),
-    ]
-
-    for schema_name, module_cls in mapping:
-        spec_schema = _load_schema(schema_name)
-        # Get the module's output_schema (class attribute)
-        module_schema = getattr(module_cls, "output_schema", None)
-        if module_schema is None:
-            pytest.fail(f"{module_cls.__name__} has no output_schema")
-
-        # Verify required keys match
-        spec_required = set(spec_schema.get("required", []))
-        module_required = set(module_schema.get("required", []))
-        assert (
-            spec_required == module_required
-        ), f"{schema_name}: required mismatch — spec={spec_required}, module={module_required}"
-
-        # Verify property keys match
-        spec_props = set(spec_schema.get("properties", {}).keys())
-        if schema_name == "sys-control-reload-module":
-            spec_props.remove("config_reloaded")  # Rust configuration reload extension.
-        module_props = set(module_schema.get("properties", {}).keys())
-        assert (
-            spec_props == module_props
-        ), f"{schema_name}: properties mismatch — spec={spec_props}, module={module_props}"
 
 
 # ---------------------------------------------------------------------------
@@ -1251,7 +964,7 @@ def test_annotations_extra_round_trip(case: dict[str, Any]) -> None:
 
 import asyncio  # noqa: E402
 
-from apcore.approval import ApprovalResult, AutoApproveHandler  # noqa: E402
+from apcore.approval import ApprovalResult, InMemoryGovernedApprovalHandler  # noqa: E402
 from apcore.builtin_steps import BuiltinApprovalGate  # noqa: E402
 from apcore.errors import ApprovalDeniedError, ApprovalPendingError, ApprovalTimeoutError  # noqa: E402
 from apcore.pipeline import PipelineContext  # noqa: E402
@@ -1283,21 +996,12 @@ class _FixtureApprovalHandler:
             metadata=result_data.get("metadata"),
         )
         self.called = False
-        self.resume_arguments: dict[str, Any] | None = None
 
     async def request_approval(self, request: Any) -> ApprovalResult:
         self.called = True
         return self._result
 
     async def check_approval(self, approval_id: str) -> ApprovalResult:
-        self.called = True
-        return self._result
-
-
-class _ScopedFixtureApprovalHandler(_FixtureApprovalHandler):
-    async def check_approval_for_call(self, approval_id: str, request: Any) -> ApprovalResult:
-        assert request.module_id == "test.module"
-        self.resume_arguments = request.arguments
         self.called = True
         return self._result
 
@@ -1349,8 +1053,7 @@ def test_approval_gate(case: dict[str, Any]) -> None:
     handler: _FixtureApprovalHandler | None = None
     resume = case.get("resume", {})
     if case["approval_handler_configured"] and case["approval_result"] is not None:
-        handler_type = _ScopedFixtureApprovalHandler if resume.get("scoped_handler") else _FixtureApprovalHandler
-        handler = handler_type(case["approval_result"])
+        handler = _FixtureApprovalHandler(case["approval_result"])
 
     policy_data = case.get("execution_policy")
     policy = ExecutionPolicy.from_dict(policy_data) if policy_data is not None else None
@@ -1367,6 +1070,41 @@ def test_approval_gate(case: dict[str, Any]) -> None:
     )
 
     expected = case["expected"]
+
+    if expected.get("error_code") == "APPROVAL_PENDING" or resume.get("scoped_handler"):
+        from apcore.executor import Executor
+        from apcore.registry import Registry
+
+        class Issuer(InMemoryGovernedApprovalHandler):
+            async def request_approval(self, request):
+                assert handler is not None
+                supplied = await handler.request_approval(request)
+                if resume:
+                    assert request.arguments == expected["resume_arguments"]
+                    assert request.binding is not None
+                    correlation = self.issue_grant(resume["credential"], request.binding)
+                    return ApprovalResult("pending", audit_id=correlation)
+                return supplied
+
+        issuer = Issuer()
+        registry = Registry()
+        registry.register("test.module", module)
+        with Executor(
+            registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), governed_approval_handler=issuer
+        ) as executor:
+            with pytest.raises(ApprovalPendingError) as pending:
+                executor.call("test.module", resume.get("arguments", {}))
+            if resume:
+                assert executor.call("test.module", pipe_ctx.inputs) == {}
+                assert issuer.is_consumed(resume["credential"])
+            else:
+                assert pending.value.code == expected["error_code"]
+                assert pending.value.approval_id is None
+                assert expected["approval_id"] not in repr(pending.value.to_dict())
+                assert pending.value.result.status == expected["result"]["status"]
+                assert pending.value.result.metadata is None
+        assert handler is not None and handler.called is expected["gate_invoked"]
+        return
 
     async def _run() -> None:
         case_id = case["id"]
@@ -1399,367 +1137,8 @@ def test_approval_gate(case: dict[str, Any]) -> None:
         assert (
             gate_invoked == expected["gate_invoked"]
         ), f"gate_invoked: expected {expected['gate_invoked']}, got {gate_invoked}"
-        if "resume_arguments" in expected:
-            assert handler is not None
-            assert handler.resume_arguments == expected["resume_arguments"]
 
     asyncio.run(_run())
-
-
-# ---------------------------------------------------------------------------
-# 18. Binding Errors (protocol-spec §5.12.8)
-# ---------------------------------------------------------------------------
-
-_binding_errors_data = _load("binding_errors")
-
-from apcore.errors import (  # noqa: E402
-    BindingFileInvalidError,
-    BindingInvalidTargetError,
-    BindingModuleNotFoundError,
-    BindingSchemaInferenceFailedError,
-    BindingSchemaModeConflictError,
-)
-
-
-@pytest.mark.parametrize(
-    "case",
-    _binding_errors_data["test_cases"],
-    ids=[c["id"] for c in _binding_errors_data["test_cases"]],
-)
-def test_binding_errors(case: dict[str, Any]) -> None:
-    error_code = case["error_code"]
-    inp = case["input"]
-
-    if error_code == "BINDING_FILE_INVALID":
-        err = BindingFileInvalidError(
-            file_path=inp["file_path"],
-            reason=inp["reason"],
-        )
-        if "expected_message" in case:
-            assert (
-                err.message == case["expected_message"]
-            ), f"[{case['id']}] message: got {err.message!r}, expected {case['expected_message']!r}"
-
-    elif error_code == "BINDING_SCHEMA_MODE_CONFLICT":
-        err = BindingSchemaModeConflictError(
-            module_id=inp["module_id"],
-            modes_listed=inp["modes_listed"],
-            file_path=inp["file_path"],
-        )
-        if "expected_message" in case:
-            assert (
-                err.message == case["expected_message"]
-            ), f"[{case['id']}] message: got {err.message!r}, expected {case['expected_message']!r}"
-
-    elif error_code == "BINDING_SCHEMA_INFERENCE_FAILED":
-        err = BindingSchemaInferenceFailedError(
-            target=inp["target"],
-            module_id=inp["module_id"],
-            file_path=inp["file_path"],
-        )
-        if "expected_message_contains" in case:
-            for substring in case["expected_message_contains"]:
-                assert substring in err.message, f"[{case['id']}] expected {substring!r} in message {err.message!r}"
-
-    elif error_code == "PIPELINE_HANDLER_NOT_SUPPORTED":
-        # This error is Rust-specific; Python SDK does not raise it.
-        pytest.skip("PIPELINE_HANDLER_NOT_SUPPORTED is a Rust-only error code")
-
-    elif error_code == "BINDING_INVALID_TARGET":
-        err = BindingInvalidTargetError(target=inp["target"])
-        if "expected_message_contains" in case:
-            for substring in case["expected_message_contains"]:
-                assert substring in err.message, f"[{case['id']}] expected {substring!r} in message {err.message!r}"
-
-    elif error_code == "BINDING_MODULE_NOT_FOUND":
-        err = BindingModuleNotFoundError(module_path=inp["module_path"])
-        if "expected_message_contains" in case:
-            for substring in case["expected_message_contains"]:
-                assert substring in err.message, f"[{case['id']}] expected {substring!r} in message {err.message!r}"
-
-    else:
-        # A skip here is the same silent-branch defect as apcore#92: a fixture
-        # code this driver does not know would be reported as "skipped", which
-        # reads as deliberate, while nothing at all is checked. The one genuinely
-        # per-SDK code (PIPELINE_HANDLER_NOT_SUPPORTED, Rust-only) is skipped
-        # explicitly above; anything else is a driver that needs teaching.
-        pytest.fail(
-            f"[binding_errors :: {case['id']}] declares error code {error_code!r}, which "
-            f"this driver does not know. Teach the driver, do not skip it."
-        )
-
-
-# ---------------------------------------------------------------------------
-# 19. Binding YAML Canonical (protocol-spec §5.12)
-# ---------------------------------------------------------------------------
-
-
-def test_binding_yaml_canonical() -> None:
-    """Verify the canonical binding YAML fixture parses correctly."""
-    import yaml
-
-    yaml_path = FIXTURES_ROOT / "binding_yaml_canonical.yaml"
-    if not yaml_path.exists():
-        pytest.skip(f"Fixture binding_yaml_canonical.yaml not found at {yaml_path}")
-
-    with open(yaml_path) as f:
-        data = yaml.safe_load(f)
-
-    bindings = data.get("bindings", [])
-    assert len(bindings) == 3, f"Expected 3 binding entries, got {len(bindings)}"
-
-    ids = [b["module_id"] for b in bindings]
-    assert "conformance.auto_permissive" in ids
-    assert "conformance.explicit_schema" in ids
-    assert "conformance.auto_strict" in ids
-
-    # Entry 1: auto_schema permissive
-    entry1 = next(b for b in bindings if b["module_id"] == "conformance.auto_permissive")
-    assert entry1["target"] == "conformance_mod:auto_permissive_fn"
-    assert entry1.get("auto_schema") is True
-    assert entry1.get("version") == "1.0.0"
-
-    # Entry 2: explicit input/output schemas
-    entry2 = next(b for b in bindings if b["module_id"] == "conformance.explicit_schema")
-    assert "input_schema" in entry2
-    assert "output_schema" in entry2
-    assert entry2.get("version") == "2.0.0"
-
-    # Entry 3: auto_schema strict
-    entry3 = next(b for b in bindings if b["module_id"] == "conformance.auto_strict")
-    assert entry3.get("auto_schema") == "strict"
-
-
-# ---------------------------------------------------------------------------
-# 20. Dependency Version Constraints (spec §5.3, §5.15.2)
-# ---------------------------------------------------------------------------
-
-from apcore.errors import DependencyVersionMismatchError  # noqa: E402
-from apcore.registry.dependencies import resolve_dependencies  # noqa: E402
-from apcore.registry.types import DependencyInfo  # noqa: E402
-
-_dep_version_data = _load("dependency_version_constraints")
-
-#: Fixture WIRE CODE -> the exception class this SDK raises for it.
-#:
-#: The driver used to dispatch on the expected VALUE with no ``else``:
-#: ``if error_code == "DEPENDENCY_VERSION_MISMATCH": ...``. Every *_violated*
-#: case — the entire negative half of this fixture — therefore skipped its
-#: assertion block whenever the declared value was anything else, so an
-#: implementation that always reported "constraint satisfied" passed every case
-#: the fixture actually ran.
-_DEPENDENCY_ERROR_MAP: dict[str, type[Exception]] = {
-    "DEPENDENCY_VERSION_MISMATCH": DependencyVersionMismatchError,
-    # D-85: a malformed constraint is a DIFFERENT failure from a version
-    # mismatch, and the fixture distinguishes them by wire code.
-    "VERSION_CONSTRAINT_INVALID": VersionConstraintError,
-    # D-79: a stall with no cycle is a LOAD error, not a circular dependency.
-    "MODULE_LOAD_ERROR": ModuleLoadError,
-}
-
-
-@pytest.mark.parametrize(
-    "case",
-    _dep_version_data["test_cases"],
-    ids=[c["id"] for c in _dep_version_data["test_cases"]],
-)
-def test_dependency_version_constraints(case: dict[str, Any]) -> None:
-    # Build inputs for resolve_dependencies
-    modules_input: list[tuple[str, list[DependencyInfo]]] = []
-    module_versions: dict[str, str] = {}
-
-    for mod in case["modules"]:
-        mod_id = mod["module_id"]
-        module_versions[mod_id] = mod["version"]
-        deps = [
-            DependencyInfo(
-                module_id=dep["module_id"],
-                version=dep.get("version"),
-                optional=dep.get("optional", False),
-            )
-            for dep in mod.get("dependencies", [])
-        ]
-        modules_input.append((mod_id, deps))
-
-    expected = case["expected"]
-
-    if expected["outcome"] == "ok":
-        load_order = resolve_dependencies(modules_input, module_versions=module_versions)
-        if "load_order" in expected:
-            assert (
-                load_order == expected["load_order"]
-            ), f"load_order: got {load_order!r}, expected {expected['load_order']!r}"
-        # `skipped_edges` names the [dependent, dependency] edges the resolver
-        # must DROP (an optional dependency whose version constraint is not
-        # satisfied). resolve_dependencies() returns only the load order, so the
-        # edge's absence is observed through that order: a kept edge forces the
-        # dependency ahead of its dependent, while a dropped one leaves both at
-        # in-degree zero and the deterministic sorted queue emits them in id
-        # order. "dependency does not precede dependent" is therefore the
-        # observable form of "this edge was skipped".
-        for dependent, dependency in expected.get("skipped_edges", []):
-            both_loaded = dependent in load_order and dependency in load_order
-            edge_dropped = both_loaded and load_order.index(dependency) > load_order.index(dependent)
-            assert edge_dropped, f"{expected['skipped_edges']!r} not dropped; load_order={load_order!r}"
-    elif expected["outcome"] == "error":
-        error_code = expected["error_code"]
-        exc_class = _exc_class_for("dependency_version_constraints", case["id"], error_code, _DEPENDENCY_ERROR_MAP)
-        with pytest.raises(exc_class) as exc_info:
-            resolve_dependencies(
-                modules_input,
-                # D-79 needs a dependency that is a KNOWN id and absent from the
-                # batch — the only way to stall Kahn's algorithm without a cycle.
-                # Cases that do not declare  keep the default.
-                set(case["known_ids"]) if "known_ids" in case else None,
-                module_versions=module_versions,
-            )
-        err = exc_info.value
-        _assert_wire_code(err, error_code, "dependency_version_constraints", case["id"])
-        # Every field the fixture declares is compared against the error the SDK
-        # actually raised — `required` and `actual` in particular, because they
-        # are what distinguishes "the checker rejected the right pair" from "the
-        # checker rejected something".
-        # Which detail fields matter depends on WHAT was wrong. A version
-        # mismatch is about a pair (required vs actual); a malformed constraint
-        # is about the constraint alone, and has no meaningful "actual" to
-        # compare against — asserting the mismatch fields there would force the
-        # SDKs to fabricate them. Driven off the fixture so a case declaring a
-        # field always has it checked and a case omitting one never invents it.
-        for field in [f for f in ("module_id", "dependency_id", "required", "actual", "constraint") if f in expected]:
-            assert err.details.get(field) == expected[field], (
-                f"[dependency_version_constraints :: {case['id']}] error {field}: "
-                f"{err.details.get(field)!r} != {expected[field]!r}"
-            )
-    else:
-        pytest.fail(
-            f"[dependency_version_constraints :: {case['id']}] unknown outcome "
-            f"{expected['outcome']!r}. Teach the driver, do not skip it."
-        )
-
-
-# ---------------------------------------------------------------------------
-# 21. Middleware On-Error Recovery (A11)
-# ---------------------------------------------------------------------------
-
-from apcore.middleware.base import Middleware  # noqa: E402
-from apcore.middleware.manager import MiddlewareManager  # noqa: E402
-
-_middleware_data = _load("middleware_on_error_recovery")
-
-
-class _FixtureAfterMiddleware(Middleware):
-    """Middleware that records invocations and returns a fixed value from after()."""
-
-    def __init__(self, mw_id: str, returns: dict[str, Any] | None) -> None:
-        super().__init__()
-        self._id = mw_id
-        self._returns = returns
-        self.invoked = False
-
-    def after(
-        self,
-        module_id: str,
-        inputs: dict[str, Any],
-        output: dict[str, Any],
-        context: Any,
-    ) -> dict[str, Any] | None:
-        self.invoked = True
-        return self._returns
-
-    def on_error(
-        self,
-        module_id: str,
-        inputs: dict[str, Any],
-        error: Exception,
-        context: Any,
-    ) -> dict[str, Any] | None:
-        self.invoked = True
-        return self._returns
-
-
-@pytest.mark.parametrize(
-    "case",
-    _middleware_data["test_cases"],
-    ids=[c["id"] for c in _middleware_data["test_cases"]],
-)
-def test_middleware_on_error_recovery(case: dict[str, Any]) -> None:
-    manager = MiddlewareManager()
-    middleware_instances: dict[str, _FixtureAfterMiddleware] = {}
-
-    for mw_spec in case["after_middleware"]:
-        mw = _FixtureAfterMiddleware(
-            mw_id=mw_spec["id"],
-            returns=mw_spec.get("returns"),
-        )
-        middleware_instances[mw_spec["id"]] = mw
-        manager.add(mw)
-
-    expected = case["expected"]
-    module_raises_error = case["module_raises_error"]
-    inputs: dict[str, Any] = {}
-    ctx = Context.create()
-
-    if module_raises_error:
-        error = ModuleError(code="TEST_ERROR", message="test error")
-        # All middlewares are "executed" for on_error purposes
-        executed = manager.snapshot()
-        recovery = manager.execute_on_error(
-            module_id="test.module",
-            inputs=inputs,
-            error=error,
-            context=ctx,
-            executed_middlewares=executed,
-        )
-    else:
-        # Successful execution path — call execute_after
-        module_output = case.get("module_output", {})
-        final_output = manager.execute_after(
-            module_id="test.module",
-            inputs=inputs,
-            output=module_output,
-            context=ctx,
-        )
-        recovery = None
-
-    # Verify at least the first expected middleware was invoked.
-    # Note: execute_on_error() stops at the first recovery dict (early-return),
-    # so not all declared middlewares may be reached. We verify the outcome
-    # and only check "at least one" was invoked when multiple are declared.
-    invoked_ids = [mw_id for mw_id in expected["after_middleware_invoked"] if middleware_instances[mw_id].invoked]
-    assert (
-        len(invoked_ids) > 0
-    ), f"Expected at least one middleware to be invoked, none were: {expected['after_middleware_invoked']}"
-
-    # Verify outcome
-    if expected["outcome"] == "error":
-        if module_raises_error:
-            assert recovery is None or not isinstance(recovery, dict), f"Expected no recovery dict, got {recovery!r}"
-    elif expected["outcome"] == "success":
-        if module_raises_error:
-            assert isinstance(recovery, dict), f"Expected recovery dict, got {recovery!r}"
-            # The SDK's on_error() runs middlewares in reverse registration order
-            # and short-circuits at the first dict (early-return), so the "winner"
-            # may differ from the fixture's declared "first" if the declared order
-            # matches forward rather than reverse priority. We verify a recovery
-            # dict was produced; the exact value depends on execution order.
-            expected_results = [mw.get("returns") for mw in case["after_middleware"] if mw.get("returns") is not None]
-            assert (
-                recovery in expected_results
-            ), f"Recovery dict {recovery!r} not among expected results {expected_results!r}"
-        else:
-            # For success path (no error), the fixture asserts on_error() is NOT
-            # invoked. We verify this by checking no on_error recovery was triggered
-            # (since we called execute_after, not execute_on_error, on the success path).
-            # execute_after can legitimately modify output — that's by design.
-            # The key invariant is that on_error handlers are not invoked on success.
-            assert final_output is not None, "execute_after must return a non-None output"
-    else:
-        # Value dispatch with no else is the apcore#92 shape: an outcome this
-        # driver does not recognise would skip every assertion above and pass.
-        pytest.fail(
-            f"[middleware_on_error_recovery :: {case['id']}] unknown outcome "
-            f"{expected['outcome']!r}. Teach the driver, do not skip it."
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -1768,40 +1147,9 @@ def test_middleware_on_error_recovery(case: dict[str, Any]) -> None:
 
 
 def test_core_schema_structure() -> None:
-    """Verify required fields in the 5 core schemas from the spec repo."""
-    # acl-config.schema.json
-    s = _load_schema("acl-config")
-    assert "rules" in s["required"]
-    assert "rules" in s["properties"]
-    assert "default_effect" in s["properties"]
-    assert "audit" in s["properties"]
-
-    # apcore-config.schema.json — exactly the two keys with no canonical
-    # default (PROTOCOL_SPEC §9.1). `extensions`, `schema` and `acl` all carry
-    # defaults in defaults.schema.json, so requiring them would reject a
-    # document the framework resolves fine; they must stay OUT of `required`.
-    s = _load_schema("apcore-config")
-    assert sorted(s["required"]) == [
-        "project",
-        "version",
-    ], f"apcore-config: required must be exactly [version, project], got {s['required']!r}"
-    defaults_props = set(_load_schema("defaults")["properties"])
-    for key in s["required"]:
-        assert key not in defaults_props, f"apcore-config: required key {key!r} has a canonical default"
-
-    # binding.schema.json
-    s = _load_schema("binding")
-    assert "bindings" in s["required"]
-    entry = s["$defs"]["BindingEntry"]
-    assert "module_id" in entry["required"]
-    assert "target" in entry["required"]
-
-    # module-meta.schema.json
-    s = _load_schema("module-meta")
-    for key in ["description", "dependencies", "annotations", "version"]:
-        assert key in s["properties"], f"module-meta: missing property {key!r}"
-
-    # module-schema.schema.json
+    """Verify the in-memory Core module document schema stays canonical."""
+    # module-schema.schema.json stays in Core; host configuration, ACL,
+    # binding, and system-module schemas live in apcore-kit.
     s = _load_schema("module-schema")
     for key in ["module_id", "description", "input_schema", "output_schema"]:
         assert key in s["required"], f"module-schema: missing required key {key!r}"
@@ -1811,8 +1159,7 @@ def test_core_schema_structure() -> None:
 # 23. Sensitive Keys Default (D-54 — canonical RedactionConfig.default list)
 # ---------------------------------------------------------------------------
 
-from apcore.observability.context_logger import RedactionConfig  # noqa: E402
-from apcore.utils.redaction import redact_sensitive  # noqa: E402
+from apcore.utils.redaction import DEFAULT_SENSITIVE_KEYS, redact_sensitive  # noqa: E402
 
 _sensitive_keys_data = _load("sensitive_keys_default")
 
@@ -1843,16 +1190,16 @@ def test_sensitive_keys_default(case: dict[str, Any]) -> None:
     if construction == "default":
         # Sub-case 1: assert canonical default list.
         if "sensitive_keys" in expected:
-            rc = RedactionConfig.default()
-            assert rc.sensitive_keys == expected["sensitive_keys"], (
+            keys = list(DEFAULT_SENSITIVE_KEYS)
+            assert keys == expected["sensitive_keys"], (
                 f"[{case['id']}] RedactionConfig.default().sensitive_keys mismatch\n"
-                f"  got:      {rc.sensitive_keys!r}\n"
+                f"  got:      {keys!r}\n"
                 f"  expected: {expected['sensitive_keys']!r}"
             )
             if "length" in expected:
                 assert (
-                    len(rc.sensitive_keys) == expected["length"]
-                ), f"[{case['id']}] sensitive_keys length: got {len(rc.sensitive_keys)}, expected {expected['length']}"
+                    len(keys) == expected["length"]
+                ), f"[{case['id']}] sensitive_keys length: got {len(keys)}, expected {expected['length']}"
             return
 
         # Sub-case 2: redact with default list and compare.
@@ -1879,8 +1226,7 @@ def test_sensitive_keys_default(case: dict[str, Any]) -> None:
 # 24. Error Fingerprinting (Issue #43 §4 — dedup with normalization)
 # ---------------------------------------------------------------------------
 
-from apcore.errors import ModuleError as _ModuleError  # noqa: E402
-from apcore.observability.error_history import ErrorHistory  # noqa: E402
+from apcore.perception import ErrorHistory  # noqa: E402
 
 _error_fp_data = _load("error_fingerprinting")
 
@@ -1892,7 +1238,7 @@ def _push_error(
     message: str,
     top_frame: str | None = None,
 ) -> None:
-    """Push a synthetic ModuleError into ``history``.
+    """Record a synthetic error in ``history``.
 
     The canonical fingerprint is ``code:module_id:normalized_message`` and
     does NOT include any call-site / top-frame component. A fixture's
@@ -1900,15 +1246,9 @@ def _push_error(
     differs the message; we stamp it onto the message so fixture cases that
     intend distinct call sites remain distinct entries.
     """
-    err = _ModuleError(code=error_code, message=message)
     if top_frame is not None:
-        # Stamp the call-site hint into the message so that fixture cases
-        # marking distinct call sites stay distinct after normalization.
-        err = _ModuleError(
-            code=error_code,
-            message=f"{message} [@{top_frame}]",
-        )
-    history.record(caller_id, err)
+        message = f"{message} [@{top_frame}]"
+    history.record(error_code, caller_id, message)
 
 
 @pytest.mark.parametrize(
@@ -1936,12 +1276,12 @@ def test_error_fingerprinting(case: dict[str, Any]) -> None:
             top_frame=err_data.get("top_frame"),
         )
 
-    all_entries = history.get_all()
+    all_entries = history.entries()
     fingerprints = {e.fingerprint for e in all_entries}
 
     assert len(all_entries) == expected["entry_count"], (
         f"[{case['id']}] entry_count: got {len(all_entries)}, "
-        f"expected {expected['entry_count']}; entries={[(e.code, e.message, e.count) for e in all_entries]!r}"
+        f"expected {expected['entry_count']}; entries={[(e.error_code, e.message, e.count) for e in all_entries]!r}"
     )
     assert (
         len(fingerprints) == expected["fingerprints_distinct"]
@@ -1955,183 +1295,6 @@ def test_error_fingerprinting(case: dict[str, Any]) -> None:
         assert (
             top.count == expected["first_entry_count"]
         ), f"[{case['id']}] first_entry_count: got {top.count}, expected {expected['first_entry_count']}"
-
-    if "timestamp_pattern" in expected:
-        # D-120. Asserted on the record the PRODUCER writes, not on a health
-        # summary: a reader that reformats on the way out leaves the stored
-        # record and every other consumer on the old form, which is how one SDK
-        # ended up with two forms inside itself.
-        import re as _re
-
-        pattern = _re.compile(expected["timestamp_pattern"])
-        for entry in all_entries:
-            for field in expected["timestamp_fields"]:
-                value = getattr(entry, field)
-                assert pattern.match(
-                    value
-                ), f"[{case['id']}] {field}: {value!r} does not match {expected['timestamp_pattern']}"
-
-
-# ---------------------------------------------------------------------------
-# 25. Contextual Audit (Issue #45.2 — caller_id/identity in audit events)
-# ---------------------------------------------------------------------------
-
-from apcore.events.emitter import EventEmitter as _EventEmitter  # noqa: E402
-from apcore.sys_modules.control import (  # noqa: E402
-    ReloadModule,
-    ToggleFeatureModule,
-    UpdateConfigModule,
-)
-
-_contextual_audit_data = _load("contextual_audit")
-
-
-class _CapturingSubscriber:
-    """Async event subscriber that records every received ApCoreEvent."""
-
-    def __init__(self) -> None:
-        self.events: list[Any] = []
-
-    async def on_event(self, event: Any) -> None:
-        self.events.append(event)
-
-
-def _build_audit_context(case_ctx: dict[str, Any]) -> Context | None:
-    """Build a Context from the fixture's ``context`` block.
-
-    The fixture passes free-form identity dicts (e.g. ``display_name``,
-    ``bearer_token``).  Identity is a ``frozen`` dataclass with only
-    ``id``/``type``/``roles``/``attrs`` fields, so any extra keys flow
-    through ``attrs``.
-    """
-    caller_id = case_ctx.get("caller_id")
-    identity_data = case_ctx.get("identity")
-    identity_obj: Identity | None = None
-    if identity_data is not None:
-        canonical_keys = {"id", "type", "roles"}
-        attrs = {k: v for k, v in identity_data.items() if k not in canonical_keys}
-        identity_obj = Identity(
-            id=str(identity_data.get("id", "")),
-            type=str(identity_data.get("type", "user")),
-            roles=tuple(identity_data.get("roles", ()) or ()),
-            attrs=attrs,
-        )
-    # Build a Context manually so caller_id can be ``""`` or ``None``
-    # (Context.create always assigns a fresh trace_id but doesn't
-    # surface caller_id).
-    ctx: Context = Context(
-        trace_id="0" * 31 + "1",
-        caller_id=caller_id,
-        call_chain=[],
-        executor=None,
-        identity=identity_obj,
-    )
-    return ctx
-
-
-def _subset_match(actual: dict[str, Any], expected: dict[str, Any]) -> tuple[bool, str]:
-    """Return ``(ok, reason)`` — every key in ``expected`` is present and equal in ``actual``.
-
-    Nested dicts are checked recursively; lists and primitives use ``==``.
-    """
-    for key, exp_val in expected.items():
-        if key not in actual:
-            return False, f"missing key {key!r} (have {sorted(actual.keys())!r})"
-        act_val = actual[key]
-        if isinstance(exp_val, dict) and isinstance(act_val, dict):
-            ok, reason = _subset_match(act_val, exp_val)
-            if not ok:
-                return False, f"at {key!r}: {reason}"
-        else:
-            if act_val != exp_val:
-                return False, (f"at {key!r}: got {act_val!r}, expected {exp_val!r}")
-    return True, ""
-
-
-@pytest.mark.parametrize(
-    "case",
-    _contextual_audit_data["test_cases"],
-    ids=[c["id"] for c in _contextual_audit_data["test_cases"]],
-)
-def test_contextual_audit(case: dict[str, Any]) -> None:
-    """Verify system.control.* modules attach caller_id + identity to audit events."""
-    module_id = case["module_id"]
-    expected = case["expected"]
-    ctx = _build_audit_context(case["context"])
-
-    # Drive the SDK directly through each control module's ``_emit_event``
-    # / ``_emit_module_reloaded`` so we exercise the real event-payload
-    # construction without depending on a populated Registry, on-disk
-    # overrides, or live module-reload mechanics.  This is the cleanest
-    # spec-driven harness: the contract under test is "audit event
-    # payload contains caller_id + identity", not the full execute path.
-    emitter = _EventEmitter()
-    sub = _CapturingSubscriber()
-    emitter.subscribe(sub)
-
-    try:
-        if module_id == "system.control.update_config":
-            mod = UpdateConfigModule(
-                config=Config.from_defaults(),
-                event_emitter=emitter,
-            )
-            mod.execute(case["input"], ctx)
-        elif module_id == "system.control.toggle_feature":
-            # Drive the emit-only branch directly so we don't need a
-            # Registry populated with ``risky.module``.
-            mod_t = ToggleFeatureModule(
-                registry=None,  # type: ignore[arg-type]
-                event_emitter=emitter,
-            )
-            mod_t._emit_event(  # noqa: SLF001 — testing payload shape
-                module_id=case["input"]["module_id"],
-                enabled=case["input"]["enabled"],
-                context=ctx,
-            )
-        elif module_id == "system.control.reload_module":
-            mod_r = ReloadModule(
-                registry=None,  # type: ignore[arg-type]
-                event_emitter=emitter,
-            )
-            mod_r._emit_module_reloaded(  # noqa: SLF001 — testing payload shape
-                module_id=case["input"]["module_id"],
-                previous_version="1.0.0",
-                new_version="1.0.1",
-                context=ctx,
-            )
-        else:
-            pytest.fail(f"[{case['id']}] unknown module_id {module_id!r}")
-
-        emitter.flush()
-    finally:
-        emitter.shutdown()
-
-    matching = [e for e in sub.events if e.event_type == expected["event_type"]]
-    assert matching, (
-        f"[{case['id']}] no event of type {expected['event_type']!r} captured; "
-        f"got {[e.event_type for e in sub.events]!r}"
-    )
-    event = matching[0]
-    data = dict(event.data)
-
-    # Subset match — fixture's ``data_contains`` is intentionally a
-    # subset (extra keys like timestamp / event-level module_id are
-    # producer-defined).
-    ok, reason = _subset_match(data, expected["data_contains"])
-    assert ok, f"[{case['id']}] data_contains mismatch: {reason}; got={data!r}"
-
-    for forbidden in expected.get("data_must_not_contain_keys", []):
-        assert forbidden not in data, f"[{case['id']}] data must not contain key {forbidden!r}; got={data!r}"
-
-    # D-118 needs key ABSENCE inside the identity snapshot, which
-    # `data_contains` cannot express: it is a SUBSET match, so an extra
-    # `roles: []` passes it, and asserting `roles: []` is exactly what the
-    # diverging SDK emits.
-    for forbidden in expected.get("identity_must_not_contain_keys", []):
-        identity = data.get("identity") or {}
-        assert (
-            forbidden not in identity
-        ), f"[{case['id']}] identity snapshot must not contain key {forbidden!r}; got={identity!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -2165,7 +1328,7 @@ class _EchoModule(_CtxCreateModule):
 def _build_executor_with_echo(module_id: str = "test.echo") -> _CtxCreateExecutor:
     reg = _CtxCreateRegistry()
     reg.register(module_id, _EchoModule())
-    return _CtxCreateExecutor(registry=reg)
+    return _CtxCreateExecutor(registry=reg, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
 
 
 def _assert_trace_id(trace_id: str, pattern: str) -> None:
@@ -2435,244 +1598,3 @@ def test_context_create_unified_signature(case: dict[str, Any]) -> None:
 
     else:
         pytest.fail(f"Unknown context_create fixture case id: {case_id!r}")
-
-
-# ---------------------------------------------------------------------------
-# 25. ACL Agent Scoping (issue #72)
-# ---------------------------------------------------------------------------
-#
-# Mirrors ``test_acl_evaluation`` machinery but drives off a SHARED
-# ``default_effect`` + ``rules`` ruleset that applies to every case (the
-# canonical AI-agent tool-governance scenario). Each case is a
-# (caller_id, caller_identity, call_depth, target_id) -> bool decision.
-# Locks first-match-wins (§6) with {roles, max_call_depth} conditions and the
-# @external special caller across all SDKs.
-
-_acl_agent_data = _load("acl_agent_scoping")
-
-
-@pytest.mark.parametrize(
-    "case",
-    _acl_agent_data["test_cases"],
-    ids=[c["id"] for c in _acl_agent_data["test_cases"]],
-)
-def test_acl_agent_scoping(case: dict[str, Any]) -> None:
-    # Build ONE ACL from the fixture-level default_effect + rules and reuse it
-    # for every case (the governance ruleset is shared, not per-case).
-    rules = [
-        ACLRule(
-            callers=r["callers"],
-            targets=r["targets"],
-            effect=r["effect"],
-            conditions=r.get("conditions"),
-        )
-        for r in _acl_agent_data["rules"]
-    ]
-    acl = ACL(rules=rules, default_effect=_acl_agent_data["default_effect"])
-
-    # Reuse the exact context-construction shape from test_acl_evaluation:
-    # identity (type + roles) and a call_chain of length call_depth. A context
-    # is always supplied here because the governance rules carry conditions.
-    ctx = _build_acl_context(case)
-
-    result = acl.check(
-        caller_id=case["caller_id"],
-        target_id=case["target_id"],
-        context=ctx,
-    )
-    assert result == case["expected"], (
-        f"[{case['id']}] ACL agent-scoping check("
-        f"caller_id={case['caller_id']!r}, target_id={case['target_id']!r}, "
-        f"identity={case.get('caller_identity')!r}, call_depth={case.get('call_depth', 0)}) "
-        f"returned {result}, expected {case['expected']}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# 26. Per-instance ToggleState Isolation (issue #71)
-# ---------------------------------------------------------------------------
-#
-# Constructs one real APCore per instance name in the SAME process, drives the
-# per-instance toggle WRITE path (APCore.disable/enable, which calls
-# system.control.toggle_feature through that instance), and asserts the
-# disabled-set as observed through that instance's READ path (its own
-# ToggleState — the same object the pipeline's BuiltinModuleLookup reads).
-# Key contract: disabling a module on instance A MUST NOT disable it on B.
-
-from apcore.client import APCore  # noqa: E402
-
-_toggle_isolation_data = _load("toggle_state_isolation")
-
-
-def _make_toggle_instance(module_ids: list[str]) -> APCore:
-    """Build a sys-modules-enabled APCore with the given module_ids registered.
-
-    Each referenced module is registered as a trivial no-op so the toggle
-    write path (which requires the target module to exist) succeeds.
-    """
-    # Fresh Config per instance so each APCore owns an independent ToggleState.
-    config = Config(data={"sys_modules": {"enabled": True, "events": {"enabled": True}}})
-    client = APCore(config=config)
-    client.executor.set_approval_handler(AutoApproveHandler())
-    _register_noop_modules(client, module_ids)
-    return client
-
-
-def _register_noop_modules(client: APCore, module_ids: list[str]) -> None:
-    """(Re-)register each module_id as a trivial no-op module on the client.
-
-    Idempotent: a module that is already present is unregistered first, so the
-    ``reload`` action (which calls this again) genuinely re-creates the module
-    instance in the registry. The per-instance ToggleState lives on the APCore
-    (outside the registry), so it survives this re-registration.
-    """
-
-    class _NoopModule:
-        description = "conformance no-op module"
-        input_schema = None
-        output_schema = None
-
-        def execute(self, inputs: dict[str, Any], context: Any) -> dict[str, Any]:
-            return {}
-
-    for mid in module_ids:
-        if client.registry.has(mid):
-            client.registry.unregister(mid)
-        client.register(mid, _NoopModule())
-
-
-@pytest.mark.parametrize(
-    "case",
-    _toggle_isolation_data["test_cases"],
-    ids=[c["id"] for c in _toggle_isolation_data["test_cases"]],
-)
-def test_toggle_state_isolation(case: dict[str, Any]) -> None:
-    # All module_ids referenced anywhere in this case (operations + expected).
-    referenced: set[str] = set()
-    for op in case["operations"]:
-        if op.get("module_id"):
-            referenced.add(op["module_id"])
-    for ids in case["expected_disabled"].values():
-        referenced.update(ids)
-    module_ids = sorted(referenced)
-
-    # One real APCore per named instance, in the same process.
-    instances: dict[str, APCore] = {name: _make_toggle_instance(module_ids) for name in case["instances"]}
-
-    try:
-        for op in case["operations"]:
-            client = instances[op["instance"]]
-            action = op["action"]
-            if action == "disable":
-                client.disable(op["module_id"], reason="conformance disable")
-            elif action == "enable":
-                client.enable(op["module_id"], reason="conformance enable")
-            elif action == "reload":
-                # Re-register modules on this instance WITHOUT recreating it, so
-                # the per-instance ToggleState (owned by the APCore, outside the
-                # registry) is preserved across the reload.
-                _register_noop_modules(client, module_ids)
-            else:
-                pytest.fail(f"[{case['id']}] unknown toggle action {action!r}")
-
-        # Assert each instance's disabled-set via its OWN read path (the
-        # per-instance ToggleState the pipeline lookup uses), NOT the global.
-        for name, expected_ids in case["expected_disabled"].items():
-            client = instances[name]
-            observed = {mid for mid in module_ids if client.toggle_state.is_disabled(mid)}
-            expected_set = set(expected_ids)
-            assert observed == expected_set, (
-                f"[{case['id']}] instance {name!r} disabled-set mismatch: "
-                f"observed {sorted(observed)}, expected {sorted(expected_set)}"
-            )
-    finally:
-        for client in instances.values():
-            client.close()
-
-
-# ---------------------------------------------------------------------------
-# extension_point_lookup.json — D-108
-# ---------------------------------------------------------------------------
-
-from apcore.extensions import ExtensionManager as _ExtensionManager  # noqa: E402
-
-_extension_point_lookup_data = _load("extension_point_lookup")
-
-
-class _LookupMiddleware(Middleware):
-    """A distinct object per construction — `unregister` compares by identity."""
-
-
-def _make_extension(point_name: str) -> Any:
-    """Build one SDK-native extension satisfying `point_name`'s declared type."""
-    if point_name == "middleware":
-        return _LookupMiddleware()
-    if point_name == "acl":
-        return ACL(rules=[], default_effect="deny")
-    pytest.fail(f"extension_point_lookup: no factory for point {point_name!r}")
-
-
-@pytest.mark.parametrize(
-    "case",
-    _extension_point_lookup_data["test_cases"],
-    ids=[c["id"] for c in _extension_point_lookup_data["test_cases"]],
-)
-def test_extension_point_lookup(case: dict[str, Any]) -> None:
-    cid = case["id"]
-    mgr = _ExtensionManager()
-    registered: list[Any] = []
-    for point_name in case["setup"]:
-        ext = _make_extension(point_name)
-        mgr.register(point_name, ext)
-        registered.append(ext)
-
-    point_name = case["point_name"]
-    operation = case["operation"]
-    expected = case["expected"]
-
-    def invoke() -> Any:
-        if operation == "get":
-            return mgr.get(point_name)
-        if operation == "get_all":
-            return mgr.get_all(point_name)
-        if operation == "unregister":
-            if case["unregister_target"] == "setup":
-                target = registered[0]
-            else:
-                # A stranger of the SAME type, never registered. Built from the
-                # point the case names when that point is known, so the call is
-                # a genuine identity miss rather than a type mismatch.
-                target = _make_extension(point_name if point_name in {"middleware", "acl"} else "middleware")
-            return mgr.unregister(point_name, target)
-        pytest.fail(f"[{cid}] unknown operation {operation!r}")
-
-    error_code = expected["error_code"]
-    if error_code is not None:
-        with pytest.raises(ModuleError) as exc_info:
-            result = invoke()
-            pytest.fail(
-                f"[{cid}] {operation}({point_name!r}) must reject an unregistered "
-                f"extension point with {error_code}, but answered {result!r}"
-            )
-        assert (
-            exc_info.value.code == error_code
-        ), f"[{cid}] {operation}({point_name!r}) raised code {exc_info.value.code!r}, expected {error_code!r}"
-        return
-
-    # No error expected: the call must answer, and answer this.
-    result = invoke()
-    if "value" in expected:
-        present = result is not None
-        assert present == (
-            expected["value"] == "present"
-        ), f"[{cid}] get({point_name!r}) returned {result!r}, expected {expected['value']}"
-    elif "count" in expected:
-        assert (
-            len(result) == expected["count"]
-        ), f"[{cid}] get_all({point_name!r}) returned {len(result)} extensions, expected {expected['count']}"
-    elif "removed" in expected:
-        assert (
-            result is expected["removed"]
-        ), f"[{cid}] unregister({point_name!r}) returned {result!r}, expected {expected['removed']!r}"
-    else:
-        pytest.fail(f"[{cid}] expected block names no assertion: {expected!r}")

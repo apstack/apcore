@@ -2,15 +2,13 @@
  *  Execution pipeline types for configurable step-based module invocation.
  */
 
-import type { GovernanceProjection } from './acl-handlers.js';
+import type { GovernanceProjection } from './acl-provider.js';
 import type { Context } from './context.js';
-import { isDeclarationAdmissionError } from './declaration-invocation.js';
 import { isBudgetControlError } from './call-budget.js';
 import { ModuleError, ModuleTimeoutError } from './errors.js';
 import type { ErrorOptions } from './errors.js';
 import { MiddlewareChainError } from './middleware/manager.js';
 import { matchPattern } from './utils/pattern.js';
-import { policyInvocationOf } from './policy-evaluation.js';
 import { StandardValidationError } from './schema/standard.js';
 import { isScopedAdmissionError } from './scoped-invocation.js';
 
@@ -341,6 +339,8 @@ export interface GovernanceState {
    * upstream gateway is invisible here by construction.
    */
   unprotectedControlSurface: boolean;
+  /** True when running in 0.35 Governed Assembly Mode; false for legacy pipeline mode. */
+  governedAssembly: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -361,9 +361,7 @@ export interface GovernanceState {
  * it is public API, and matches apcore-python's `ConfigurationError`
  * (src/apcore/pipeline.py) and apcore-rust's `PipelineError::Configuration`.
  *
- * Defined here rather than in `pipeline-config.ts` (which re-exports it) so
- * that {@link ExecutionStrategy} can raise it for a weakened gate without an
- * import cycle through the built-in steps.
+ * {@link ExecutionStrategy} also raises it for a weakened programmatic gate.
  */
 export class ConfigurationError extends ModuleError {
   static override readonly DEFAULT_RETRYABLE: boolean | null = false;
@@ -1069,8 +1067,7 @@ export class PipelineEngine {
   ): AsyncGenerator<void, PipelineOutcome, void> {
     const pipelineStart = performance.now();
     const steps = strategy.steps;
-    const policyInvocation = policyInvocationOf(ctx);
-    const isDryRun = () => policyInvocation?.preflight ?? ctx.dryRun === true;
+    const isDryRun = () => ctx.dryRun === true;
     const trace: PipelineTrace = {
       moduleId: ctx.moduleId,
       strategyName: strategy.name,
@@ -1085,7 +1082,7 @@ export class PipelineEngine {
     let paused = false;
     const completedStep = (stepName: string): boolean => {
       stepOutputs[stepName] = ctx.output != null ? { ...ctx.output } : null;
-      if (policyInvocation || !ctx.runUntil?.({ stepName, outputs: stepOutputs, context: ctx })) return false;
+      if (!ctx.runUntil?.({ stepName, outputs: stepOutputs, context: ctx })) return false;
       trace.totalDurationMs = performance.now() - pipelineStart;
       trace.success = true;
       return true;
@@ -1263,9 +1260,7 @@ export class PipelineEngine {
 
         // 3 b onStepError hooks: reverse registration order (onion model),
         //     first non-null recovery wins and short-circuits the rest (§2.2).
-        const isGovernanceGate = governanceGateOf(step) !== null || isScopedAdmissionError(ctx, cause) ||
-          isDeclarationAdmissionError(ctx, cause) || isBudgetControlError(cause) ||
-          (policyInvocation !== undefined && !policyInvocation.dispatched);
+        const isGovernanceGate = governanceGateOf(step) !== null || isScopedAdmissionError(cause) || isBudgetControlError(cause);
         const observedCancellation = observeStep !== undefined &&
           cause instanceof ModuleError && cause.code === 'EXECUTION_CANCELLED';
         let recovery: unknown;
@@ -1386,7 +1381,6 @@ export class PipelineEngine {
           trace,
         );
       } else if (result.action === 'skip_to') {
-        if (policyInvocation) throw new ConfigurationError('A policy-enabled pipeline cannot skip steps.');
         const target = result.skipTo ?? '';
         // The strategy may be edited by the host while an invocation is paused.
         const targetIdx = steps === strategy.steps

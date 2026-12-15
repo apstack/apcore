@@ -13,14 +13,16 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Generic, Literal, Mapping, Protocol, TypeVar, runtime_checkable
 
 from apcore.call_budget import CallBudget, _CallReservation
-from apcore.cancel import CancelToken, _AwaitDeadlineExpired, _await_with_cancellation
-from apcore.context_keys import TRACING_SAMPLED, _current_trace_span, _middleware_data
+from apcore.cancel import CancelToken, _await_with_cancellation, _AwaitDeadlineExpired
+from apcore.context_keys import TRACING_SAMPLED, _current_trace_span, invocation_middleware_data
 from apcore.errors import InvalidInputError, ModuleTimeoutError
 from apcore.trace_context import _valid_inbound_parent_id
 
 if TYPE_CHECKING:
     from contextlib import AsyncExitStack
 
+    from apcore.audit import AuditRecoveryPayload, ExecutionState
+    from apcore.clock import Clock
     from apcore.trace_context import TraceParent
 
 
@@ -363,6 +365,13 @@ ElicitationHandler = Callable[[str, dict[str, Any] | None], Awaitable[Elicitatio
 
 
 @dataclass
+class _AuditDiagnosticCapture:
+    claimed: bool = False
+    payload: AuditRecoveryPayload | None = None
+    settled_execution_state: ExecutionState | None = None
+
+
+@dataclass
 class Context(Generic[T]):
     """Module execution context."""
 
@@ -377,6 +386,8 @@ class Context(Generic[T]):
     services: T = None  # type: ignore[assignment]
     cancel_token: CancelToken | None = None
     global_deadline: float | None = field(default=None, repr=False)
+    idempotency_key: str | None = None
+    clock: Clock | None = field(default=None, repr=False)
     # PROTOCOL_SPEC §6.1.8. Set by pipeline Step 3 (module lookup) and read by
     # the ACL check at Step 4; None outside a pipeline run, which makes the
     # `arguments` condition unevaluable rather than vacuously true (§6.1.1).
@@ -384,6 +395,8 @@ class Context(Generic[T]):
     governance_projection: GovernanceProjection | None = field(default=None, repr=False)
     _execution_scope: AsyncExitStack | None = field(default=None, init=False, repr=False, compare=False)
     _invocation_data: dict[str, Any] | None = field(default=None, init=False, repr=False, compare=False)
+    _governed_duration_ms: int | None = field(default=None, init=False, repr=False, compare=False)
+    _governed_deadline_ms: int | None = field(default=None, init=False, repr=False, compare=False)
     _local_parent_span: Any = field(default=None, init=False, repr=False, compare=False)
     _parent_sampled: bool | None = field(default=None, init=False, repr=False, compare=False)
     _inbound_trace_parent: TraceParent | None = field(default=None, init=False, repr=False, compare=False)
@@ -391,6 +404,14 @@ class Context(Generic[T]):
     _elicitation_handler: ElicitationHandler | None = field(default=None, init=False, repr=False, compare=False)
     _call_budget: CallBudget | None = field(default=None, init=False, repr=False, compare=False)
     _budget_reservation: _CallReservation | None = field(default=None, init=False, repr=False, compare=False)
+    _pending_audit_capture: _AuditDiagnosticCapture | None = field(default=None, init=False, repr=False, compare=False)
+    _active_audit_capture: _AuditDiagnosticCapture | None = field(default=None, init=False, repr=False, compare=False)
+    _audit_diagnostic: AuditRecoveryPayload | None = field(default=None, init=False, repr=False, compare=False)
+
+    @property
+    def execution_duration_ms(self) -> int | None:
+        """Elapsed business execution time, available to governed outcome observers."""
+        return self._governed_duration_ms
 
     @classmethod
     def create(
@@ -401,6 +422,9 @@ class Context(Generic[T]):
         data: dict[str, Any] | None = None,
         services: T = None,  # type: ignore[assignment]
         global_deadline: float | None = None,
+        *,
+        idempotency_key: str | None = None,
+        clock: Clock | None = None,
     ) -> Context[T]:
         """Create a new top-level Context with a generated trace_id.
 
@@ -459,6 +483,8 @@ class Context(Generic[T]):
             services=services,  # type: ignore[arg-type]
             cancel_token=cancel_token,
             global_deadline=global_deadline,
+            idempotency_key=idempotency_key,
+            clock=clock,
         )
         if (
             trace_parent is not None
@@ -492,6 +518,36 @@ class Context(Generic[T]):
         context._call_budget = budget
         context._budget_reservation = None
         return context
+
+    def on_execution_exit(self, callback: Callable[[], None]) -> None:
+        """Run a cleanup callback when the active execution scope exits."""
+        if self._execution_scope is not None:
+            self._execution_scope.callback(callback)
+
+    def with_audit_diagnostic_capture(self) -> Context[T]:
+        """Return a context that captures the next governed invocation's audit diagnostic."""
+        context = self._with_local_binding()
+        context._pending_audit_capture = _AuditDiagnosticCapture()
+        context._active_audit_capture = None
+        context._audit_diagnostic = None
+        return context
+
+    @property
+    def audit_diagnostic(self) -> AuditRecoveryPayload | None:
+        """Return the diagnostic recorded for this capture, if any."""
+        return self._pending_audit_capture.payload if self._pending_audit_capture is not None else None
+
+    @property
+    def settled_execution_state(self) -> ExecutionState | None:
+        """Return the captured execution state after outcome audit handling."""
+        capture = self._pending_audit_capture
+        return capture.settled_execution_state if capture is not None else None
+
+    def _claim_audit_capture(self, invocation: Context[T]) -> None:
+        capture = self._pending_audit_capture
+        if capture is not None and not capture.claimed:
+            capture.claimed = True
+            invocation._active_audit_capture = capture
 
     def record_cost(self, actual: int) -> None:
         """Replace this attempt's estimated cost with its one actual cost report."""
@@ -530,9 +586,16 @@ class Context(Generic[T]):
         return result
 
     async def _wait_for_interaction(self, callback: Callable[[], Awaitable[R]]) -> R:
-        remaining = self.global_deadline - time.time() if self.global_deadline is not None else None
+        deadline_ms = self._governed_deadline_ms
+        remaining = (
+            self.global_deadline - time.time()
+            if deadline_ms is None and self.global_deadline is not None
+            else None
+        )
         try:
-            return await _await_with_cancellation(callback, self.cancel_token, remaining)
+            return await _await_with_cancellation(
+                callback, self.cancel_token, remaining, clock=self.clock, deadline_ms=deadline_ms,
+            )
         except _AwaitDeadlineExpired:
             module_id = self.call_chain[-1] if self.call_chain else ""
             raise ModuleTimeoutError(module_id, int(max(0, remaining or 0) * 1000)) from None
@@ -611,12 +674,12 @@ class Context(Generic[T]):
             cancel_token=None,
         )
 
-    def child(self, target_module_id: str) -> Context[T]:
+    def child(self, target_module_id: str, *, idempotency_key: str | None = None) -> Context[T]:
         """Create a child Context for calling a target module.
 
         The caller's ``data`` dictionary stays shared. A child carries its
         parent's current span explicitly, while each invocation owns its
-        middleware timing and span data.
+        middleware timing, span data, and per-invocation idempotency key.
         """
         child = Context(
             trace_id=self.trace_id,
@@ -628,10 +691,13 @@ class Context(Generic[T]):
             services=self.services,
             cancel_token=self.cancel_token,
             global_deadline=self.global_deadline,
+            idempotency_key=idempotency_key,
+            clock=self.clock,
         )
         child._invocation_data = {}
+        child._governed_deadline_ms = self._governed_deadline_ms
         child._local_parent_span = _current_trace_span(self, include_parent=True)
-        child._parent_sampled = _middleware_data(self).get(TRACING_SAMPLED.name, self._parent_sampled)
+        child._parent_sampled = invocation_middleware_data(self).get(TRACING_SAMPLED.name, self._parent_sampled)
         child._inbound_trace_parent = self._inbound_trace_parent
         child._progress_reporter = self._progress_reporter
         child._elicitation_handler = self._elicitation_handler

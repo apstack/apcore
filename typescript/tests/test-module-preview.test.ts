@@ -8,6 +8,8 @@
  * Cross-references issue aiperceivable/apcore-typescript#27.
  */
 
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, it, expect } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
@@ -28,7 +30,7 @@ const outputSchema = Type.Object({ ok: Type.Boolean() });
 function buildExecutor(moduleId: string, mod: Module): Executor {
   const registry = new Registry();
   registry.register(moduleId, mod);
-  return new Executor({ registry });
+  return new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 }
 
 describe('Module.preview() / PreflightResult.predictedChanges', () => {

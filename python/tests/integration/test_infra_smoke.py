@@ -27,9 +27,11 @@ class TestIntegrationFixtures:
     def test_executor_created(self, int_executor):
         assert isinstance(int_executor, Executor)
 
-    def test_acl_executor_created(self, int_acl_executor):
-        assert isinstance(int_acl_executor, Executor)
-        assert int_acl_executor._acl is not None
+    def test_governed_executor_created(self, int_authorized_executor: Executor) -> None:
+        state = int_authorized_executor.governance_state()
+        assert state.governed_assembly
+        assert state.acl_configured
+        assert state.builtin_acl_gate_wired
 
     def test_context_created(self, int_context):
         assert isinstance(int_context, Context)

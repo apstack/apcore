@@ -1,10 +1,17 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use apcore::{
-    APCore, ApprovalHandler, ApprovalRequest, ApprovalResult, Config, Executor, ModuleError,
-    ModulePack, PolicyEffect, PolicyEvaluationRequest, PolicyEvaluator, PolicyVerdict, Registry,
+use apcore::approval::{
+    ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult, ApprovalVerification,
+    GovernedApprovalHandler, InMemoryGovernedApprovalHandler,
 };
-use apcore_mcp::{async_serve, AsyncServeConfig};
+use apcore::audit::{AuditPhase, InMemoryAuditSink};
+use apcore::authorizer::{
+    AccessDecision, AuthorizationPhase, CallbackAuthorizer, DecisionVerdict, VisibilityDecision,
+    VisibilityHint,
+};
+use apcore::{APCore, GovernedClientOptions, ModuleError, ModulePack};
+use apcore_kit::mcp::{async_serve, AsyncServeConfig, Authenticator, Identity};
 use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
 use axum::http::Request;
@@ -29,45 +36,70 @@ async fn lookup(note: Note) -> Result<Note, ModuleError> {
 
 const NOTES: ModulePack = ModulePack::new(&[lookup::DECLARATION]);
 
-#[derive(Debug, Default)]
-struct Review(Mutex<Vec<Value>>);
-
-#[async_trait]
-impl PolicyEvaluator for Review {
-    async fn evaluate(
-        &self,
-        request: &PolicyEvaluationRequest,
-    ) -> Result<PolicyVerdict, ModuleError> {
-        let decision = if request.arguments["note_id"] == "private" {
-            PolicyEffect::Deny
-        } else {
-            PolicyEffect::RequireApproval
-        };
-        Ok(PolicyVerdict {
-            decision,
-            rule_id: None,
-        })
-    }
+#[derive(Debug)]
+struct Review {
+    arguments: Mutex<Vec<Value>>,
+    handler: InMemoryGovernedApprovalHandler,
 }
 
 #[async_trait]
-impl ApprovalHandler for Review {
+impl GovernedApprovalHandler for Review {
     async fn request_approval(
         &self,
         request: &ApprovalRequest,
     ) -> Result<ApprovalResult, ModuleError> {
-        self.0.lock().unwrap().push(request.arguments.clone());
-        Ok(ApprovalResult::approved("example-reviewer"))
+        self.arguments
+            .lock()
+            .unwrap()
+            .push(request.arguments.clone());
+        self.handler.request_approval(request).await
     }
 
-    async fn check_approval(&self, _: &str) -> Result<ApprovalResult, ModuleError> {
-        unreachable!("this example returns approval immediately")
+    async fn verify_approval(
+        &self,
+        credential: &str,
+        binding: &ApprovalBinding,
+        now_ms: i64,
+    ) -> Result<ApprovalVerification, ModuleError> {
+        self.handler
+            .verify_approval(credential, binding, now_ms)
+            .await
+    }
+
+    async fn consume_approval(
+        &self,
+        credential: &str,
+        binding: &ApprovalBinding,
+        now_ms: i64,
+    ) -> Result<ApprovalConsumeResult, ModuleError> {
+        self.handler
+            .consume_approval(credential, binding, now_ms)
+            .await
+    }
+}
+
+struct FixtureAuthenticator;
+
+#[async_trait]
+impl Authenticator for FixtureAuthenticator {
+    async fn authenticate(&self, headers: &HashMap<String, String>) -> Option<Identity> {
+        (headers.get("authorization").map(String::as_str) == Some("Bearer golden-path-fixture"))
+            .then(|| {
+                Identity::new(
+                    "golden-path".into(),
+                    "human".into(),
+                    vec![],
+                    Default::default(),
+                )
+            })
     }
 }
 
 async fn request(app: &Router, method: &str, params: Value) -> Value {
     let request = Request::post("/mcp")
         .header("content-type", "application/json")
+        .header("mcp-protocol-version", "2025-06-18")
+        .header("authorization", "Bearer golden-path-fixture")
         .body(Body::from(
             json!({
                 "jsonrpc": "2.0", "id": 1, "method": method, "params": params
@@ -82,12 +114,33 @@ async fn request(app: &Router, method: &str, params: Value) -> Value {
 
 #[tokio::test]
 async fn typed_pack_and_mcp_use_the_same_governed_executor() {
-    let config = Config::in_memory();
-    let review = Arc::new(Review::default());
-    let mut executor = Executor::new(Registry::new(), config.clone());
-    executor.set_policy_evaluator(Some(review.clone())).unwrap();
-    executor.set_approval_handler_shared(review.clone());
-    let core = APCore::with_options(None, Some(executor), Some(config), None);
+    let review = Arc::new(Review {
+        arguments: Mutex::new(Vec::new()),
+        handler: InMemoryGovernedApprovalHandler::new("approved"),
+    });
+    let audit = Arc::new(InMemoryAuditSink::default());
+    let mut options = GovernedClientOptions::default();
+    options.governed_config.authorizer = Some(Arc::new(
+        CallbackAuthorizer::new(|request| {
+            let verdict = if request.phase == AuthorizationPhase::PreExecute {
+                DecisionVerdict::AllowConditional
+            } else if request
+                .inputs
+                .as_ref()
+                .and_then(|inputs| inputs["note_id"].as_str())
+                == Some("public")
+            {
+                DecisionVerdict::RequireApproval
+            } else {
+                DecisionVerdict::Deny
+            };
+            async move { Ok(AccessDecision::new(verdict)) }
+        })
+        .with_visibility(|_, _, _| Ok(VisibilityDecision::new(true, VisibilityHint::Conditional))),
+    ));
+    options.governed_config.approval_handler = Some(review.clone());
+    options.governed_config.audit_sink = Some(audit.clone());
+    let core = APCore::in_memory_governed(options);
     NOTES.register(&core).unwrap();
 
     let available = Note {
@@ -112,12 +165,24 @@ async fn typed_pack_and_mcp_use_the_same_governed_executor() {
     let app = async_serve(
         core.executor_arc(),
         AsyncServeConfig {
-            require_auth: Some(false),
+            authenticator: Some(Arc::new(FixtureAuthenticator)),
+            require_auth: Some(true),
             ..Default::default()
         },
     )
     .await
     .unwrap();
+    let initialized = request(
+        &app,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "golden-path", "version": "1"},
+        }),
+    )
+    .await;
+    assert!(initialized.get("result").is_some(), "{initialized}");
     let listed = request(&app, "tools/list", json!({})).await;
     let tools = listed["result"]["tools"].as_array().unwrap();
     let tool = tools
@@ -147,5 +212,23 @@ async fn typed_pack_and_mcp_use_the_same_governed_executor() {
         .await;
         assert_eq!(denied["result"]["isError"], true, "{denied}");
     }
-    assert_eq!(*review.0.lock().unwrap(), vec![expected.clone(), expected]);
+    assert_eq!(
+        *review.arguments.lock().unwrap(),
+        vec![expected.clone(), expected]
+    );
+    let records = audit.records();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| record.phase == AuditPhase::Intent)
+            .count(),
+        2
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| record.error_code.as_deref() == Some("ACL_DENIED"))
+            .count(),
+        2
+    );
 }

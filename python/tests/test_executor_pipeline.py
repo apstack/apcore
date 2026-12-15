@@ -1,4 +1,4 @@
-"""Tests for executor pipeline integration: strategy resolution, call_with_trace, introspection."""
+"""Tests for the governed Executor trace and standalone pipeline strategies."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from apcore import AllowAllAuthorizer, NoopAuditSink
 from apcore.builtin_steps import (
     build_internal_strategy,
     build_performance_strategy,
@@ -13,7 +14,7 @@ from apcore.builtin_steps import (
     build_testing_strategy,
 )
 from apcore.context import Context
-from apcore.errors import InvalidInputError
+from apcore.errors import InvalidInputError, ModuleNotFoundError
 from apcore.executor import Executor
 from apcore.pipeline import (
     BaseStep,
@@ -21,10 +22,9 @@ from apcore.pipeline import (
     PipelineContext,
     PipelineTrace,
     StepResult,
-    StrategyNotFoundError,
+    PipelineEngine,
 )
 from apcore.registry import Registry
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -54,72 +54,20 @@ def _make_registry() -> Registry:
 # ---------------------------------------------------------------------------
 
 
-class TestExecutorStrategyParam:
-    """Executor __init__ strategy parameter tests."""
+class TestGovernedAssembly:
+    @pytest.mark.parametrize("strategy", ["standard", "internal", "testing", "performance", "nonexistent"])
+    def test_strategy_presets_cannot_replace_governance(self, strategy: str) -> None:
+        with pytest.raises(TypeError, match="strategy"):
+            Executor(registry=_make_registry(), strategy=strategy)
 
-    def test_no_strategy_defaults_to_standard(self) -> None:
-        """Executor() with no strategy works as before (standard strategy)."""
-        reg = _make_registry()
-        ex = Executor(registry=reg)
-        assert ex.current_strategy.name == "standard"
-        assert len(ex.current_strategy.steps) == 11
+    def test_custom_strategy_cannot_replace_governance(self) -> None:
+        strategy = build_standard_strategy(registry=_make_registry())
+        with pytest.raises(TypeError, match="strategy"):
+            Executor(registry=_make_registry(), strategy=strategy)
 
-    def test_strategy_string_internal(self) -> None:
-        """Executor(strategy='internal') resolves to fewer steps."""
-        reg = _make_registry()
-        ex = Executor(registry=reg, strategy="internal")
-        assert ex.current_strategy.name == "internal"
-        step_names = ex.current_strategy.step_names()
-        assert "acl_check" not in step_names
-        assert "approval_gate" not in step_names
-        assert len(step_names) == 9
-
-    def test_strategy_string_testing(self) -> None:
-        """Executor(strategy='testing') resolves to testing preset."""
-        reg = _make_registry()
-        ex = Executor(registry=reg, strategy="testing")
-        assert ex.current_strategy.name == "testing"
-        step_names = ex.current_strategy.step_names()
-        assert "acl_check" not in step_names
-        assert "approval_gate" not in step_names
-        assert "call_chain_guard" not in step_names
-        assert len(step_names) == 8
-
-    def test_strategy_string_performance(self) -> None:
-        """Executor(strategy='performance') resolves to performance preset."""
-        reg = _make_registry()
-        ex = Executor(registry=reg, strategy="performance")
-        assert ex.current_strategy.name == "performance"
-        step_names = ex.current_strategy.step_names()
-        assert "middleware_before" not in step_names
-        assert "middleware_after" not in step_names
-        assert len(step_names) == 9
-
-    def test_strategy_instance(self) -> None:
-        """Executor(strategy=ExecutionStrategy(...)) uses the given instance."""
-        reg = _make_registry()
-
-        class NoopStep(BaseStep):
-            async def execute(self, ctx: PipelineContext) -> StepResult:
-                return StepResult(action="continue")
-
-        custom = ExecutionStrategy("custom", [NoopStep("only", "Only step")])
-        ex = Executor(registry=reg, strategy=custom)
-        assert ex.current_strategy.name == "custom"
-        assert ex.current_strategy.step_names() == ["only"]
-
-    def test_strategy_unknown_name_raises(self) -> None:
-        """Executor(strategy='nonexistent') raises StrategyNotFoundError."""
-        reg = _make_registry()
-        with pytest.raises(StrategyNotFoundError):
-            Executor(registry=reg, strategy="nonexistent")
-
-    def test_existing_call_still_works(self) -> None:
-        """Executor.call() still works without strategy param (backward compat)."""
-        reg = _make_registry()
-        ex = Executor(registry=reg)
-        result = ex.call("test.echo", {})
-        assert result == {"echo": "hello"}
+    def test_local_call_uses_explicit_providers(self) -> None:
+        executor = Executor(_make_registry(), authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
+        assert executor.call("test.echo", {}) == {"echo": "hello"}
 
 
 # ---------------------------------------------------------------------------
@@ -178,7 +126,7 @@ class TestCallWithTrace:
 
     @pytest.mark.asyncio
     async def test_call_async_with_trace_rejects_invalid_module_id(self) -> None:
-        executor = Executor(registry=Registry(), strategy="testing")
+        executor = Executor(registry=Registry())
 
         with pytest.raises(InvalidInputError) as exc_info:
             await executor.call_async_with_trace("Invalid Module", {})
@@ -188,41 +136,38 @@ class TestCallWithTrace:
     def test_call_with_trace_returns_tuple(self) -> None:
         """call_with_trace returns (result, trace)."""
         reg = _make_registry()
-        ex = Executor(registry=reg, strategy="testing")
+        ex = Executor(registry=reg, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
 
         result, trace = ex.call_with_trace("test.echo", {"msg": "hi"})
         assert isinstance(result, dict)
         assert isinstance(trace, PipelineTrace)
         assert trace.module_id == "test.echo"
         assert trace.success is True
-        assert trace.strategy_name == "testing"
+        assert trace.strategy_name == "governed"
         assert len(trace.steps) > 0
 
     @pytest.mark.asyncio
     async def test_call_async_with_trace_returns_tuple(self) -> None:
         """call_async_with_trace returns (result, trace)."""
         reg = _make_registry()
-        ex = Executor(registry=reg, strategy="testing")
+        ex = Executor(registry=reg, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
 
         result, trace = await ex.call_async_with_trace("test.echo", {"msg": "hi"})
         assert isinstance(result, dict)
         assert isinstance(trace, PipelineTrace)
         assert trace.success is True
 
-    def test_call_with_trace_strategy_override(self) -> None:
-        """call_with_trace with strategy= overrides default."""
-        reg = _make_registry()
-        ex = Executor(registry=reg, strategy="standard")
-
-        _, trace = ex.call_with_trace("test.echo", {}, strategy="testing")
-        assert trace.strategy_name == "testing"
+    def test_call_with_trace_rejects_strategy_override(self) -> None:
+        executor = Executor(_make_registry())
+        with pytest.raises(TypeError, match="strategy"):
+            executor.call_with_trace("test.echo", {}, strategy="testing")
 
     def test_call_with_trace_accepts_version_hint(self) -> None:
         """Sync finding A-D-005 (D-19): call_with_trace accepts and forwards
         version_hint, like call(), so the trace variant shares call()'s
         version-negotiation semantics."""
         reg = _make_registry()
-        ex = Executor(registry=reg, strategy="testing")
+        ex = Executor(registry=reg, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
 
         result, trace = ex.call_with_trace("test.echo", {"msg": "hi"}, version_hint="1.0.0")
         assert isinstance(result, dict)
@@ -232,7 +177,7 @@ class TestCallWithTrace:
     async def test_call_async_with_trace_accepts_version_hint(self) -> None:
         """Async variant also accepts version_hint (A-D-005 / D-19)."""
         reg = _make_registry()
-        ex = Executor(registry=reg, strategy="testing")
+        ex = Executor(registry=reg, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
 
         result, trace = await ex.call_async_with_trace("test.echo", {"msg": "hi"}, version_hint="1.0.0")
         assert isinstance(result, dict)
@@ -245,70 +190,29 @@ class TestCallWithTrace:
 
 
 class TestIntrospection:
-    """Tests for list_strategies, current_strategy, describe_pipeline, register_strategy."""
+    def test_describe_pipeline_lists_each_governed_stage(self) -> None:
+        description = Executor(_make_registry()).describe_pipeline()
+        assert description.name == "governed"
+        assert description.step_count == 11
+        assert description.step_names == [
+            "context_creation",
+            "module_lookup",
+            "pre_execute_authorization",
+            "input_normalization",
+            "input_validation",
+            "post_validation_authorization",
+            "approval_verification",
+            "dispatch_admission",
+            "execute",
+            "output_validation",
+            "audit_outcome",
+        ]
+        assert str(description).startswith("11-step pipeline:")
+        assert "→" in str(description)
 
-    def test_current_strategy_property(self) -> None:
-        """current_strategy returns the strategy set at init."""
-        reg = _make_registry()
-        ex = Executor(registry=reg, strategy="internal")
-        assert ex.current_strategy.name == "internal"
-
-    def test_describe_pipeline_readable(self) -> None:
-        """describe_pipeline returns a StrategyInfo with readable string representation."""
-        reg = _make_registry()
-        ex = Executor(registry=reg, strategy="testing")
-        desc = ex.describe_pipeline()
-        assert desc.step_count == 8
-        assert "execute" in desc.step_names
-        desc_str = str(desc)
-        assert desc_str.startswith("8-step pipeline:")
-        assert "\u2192" in desc_str
-
-    def test_list_strategies_includes_current(self) -> None:
-        """list_strategies includes the current strategy."""
-        reg = _make_registry()
-        ex = Executor(registry=reg)
-        strategies = ex.list_strategies()
-        names = [s.name for s in strategies]
-        assert "standard" in names
-
-    def test_register_strategy_makes_available(self) -> None:
-        """register_strategy makes a strategy available by name."""
-
-        class NoopStep(BaseStep):
-            async def execute(self, ctx: PipelineContext) -> StepResult:
-                return StepResult(action="continue")
-
-        custom = ExecutionStrategy("my_custom", [NoopStep("a", "Step A")])
-
-        try:
-            Executor.register_strategy("my_custom", custom)
-            reg = _make_registry()
-            ex = Executor(registry=reg, strategy="my_custom")
-            assert ex.current_strategy.name == "my_custom"
-        finally:
-            # Clean up class-level state
-            Executor._registered_strategies.pop("my_custom", None)
-
-    def test_list_strategies_includes_registered(self) -> None:
-        """list_strategies includes registered strategies."""
-
-        class NoopStep(BaseStep):
-            async def execute(self, ctx: PipelineContext) -> StepResult:
-                return StepResult(action="continue")
-
-        custom = ExecutionStrategy("extra", [NoopStep("b", "Step B")])
-
-        try:
-            Executor.register_strategy("extra", custom)
-            reg = _make_registry()
-            ex = Executor(registry=reg)
-            strategies = ex.list_strategies()
-            names = [s.name for s in strategies]
-            assert "standard" in names
-            assert "extra" in names
-        finally:
-            Executor._registered_strategies.pop("extra", None)
+    def test_list_strategies_returns_only_governed_assembly(self) -> None:
+        executor = Executor(_make_registry())
+        assert executor.list_strategies() == [executor.describe_pipeline()]
 
 
 # ---------------------------------------------------------------------------
@@ -355,8 +259,6 @@ class TestSkipToTraceOrdering:
         )
 
         ctx = PipelineContext(module_id="x.y", inputs={}, context=None)
-        from apcore.pipeline import PipelineEngine
-
         engine = PipelineEngine()
         _, trace = await engine.run(strategy, ctx)
 
@@ -381,17 +283,6 @@ class TestSkipToTraceOrdering:
 # ---------------------------------------------------------------------------
 
 
-class _RaisingStep(BaseStep):
-    """Step that raises a typed error, so the engine wraps it in PipelineStepError."""
-
-    def __init__(self, exc: Exception) -> None:
-        super().__init__(name="raiser", description="raises", removable=True, replaceable=True)
-        self._exc = exc
-
-    async def execute(self, ctx: PipelineContext) -> StepResult:
-        raise self._exc
-
-
 class _RecordingOnError:
     """Middleware that records the error it saw and optionally recovers."""
 
@@ -410,95 +301,49 @@ class _RecordingOnError:
         return {"recovered": True} if self._recover else None
 
 
-def _strategy_that_raises(exc: Exception, middleware: Any) -> ExecutionStrategy:
-    """A minimal strategy: run middleware_before, then blow up in a step."""
-    from apcore.builtin_steps import BuiltinMiddlewareBefore
-
-    return ExecutionStrategy(
-        name="raising",
-        steps=[BuiltinMiddlewareBefore(middlewares=[middleware]), _RaisingStep(exc)],
-    )
-
-
 class TestCallWithTraceErrorSemantics:
-    """D-19: "the trace variant MUST share identical error-recovery semantics
-    with the underlying call()" (``docs/features/core-executor.md`` §Trace Variants).
-
-    ``call_async`` unwraps ``PipelineStepError`` to its typed cause before
-    handing it to the recovery chain; ``call_async_with_trace`` passed the raw
-    wrapper, so the same failure surfaced as ``MODULE_NOT_FOUND`` through
-    ``call()`` and ``PIPELINE_STEP_ERROR`` through ``call_with_trace()`` — both
-    to on_error middleware and to the caller. apcore-typescript
-    (``executor.ts``) and apcore-rust (``executor.rs``) both unwrap first.
-    """
-
     @staticmethod
-    def _executor(exc: Exception, middleware: Any) -> Executor:
-        ex = Executor(registry=_make_registry(), strategy=_strategy_that_raises(exc, middleware))
-        ex.use(middleware)
-        return ex
+    def _executor(middleware: _RecordingOnError) -> Executor:
+        class RaisingModule(EchoModule):
+            def execute(self, inputs: dict[str, Any], context: Context) -> dict[str, Any]:
+                raise ModuleNotFoundError(module_id="missing.mod")
+
+        registry = Registry()
+        registry.register("test.echo", RaisingModule())
+        return Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()).use(middleware)
 
     @pytest.mark.asyncio
-    async def test_caller_sees_the_typed_cause_not_the_step_wrapper(self) -> None:
-        from apcore.errors import ModuleNotFoundError
-
-        mw = _RecordingOnError()
-        ex = self._executor(ModuleNotFoundError(module_id="missing.mod"), mw)
-
-        with pytest.raises(Exception) as exc_info:
-            await ex.call_async_with_trace("test.echo", {})
-        assert exc_info.value.code == "MODULE_NOT_FOUND"  # type: ignore[attr-defined]
+    async def test_caller_sees_the_typed_cause(self) -> None:
+        executor = self._executor(_RecordingOnError())
+        with pytest.raises(ModuleNotFoundError):
+            await executor.call_async_with_trace("test.echo", {})
 
     @pytest.mark.asyncio
-    async def test_on_error_middleware_sees_the_typed_cause(self) -> None:
-        from apcore.errors import ModuleNotFoundError
-
-        mw = _RecordingOnError()
-        ex = self._executor(ModuleNotFoundError(module_id="missing.mod"), mw)
-
-        with pytest.raises(Exception):
-            await ex.call_async_with_trace("test.echo", {})
-        assert mw.seen, "on_error middleware must run for a step-raised error"
-        assert mw.seen[0].code == "MODULE_NOT_FOUND"  # type: ignore[attr-defined]
+    async def test_on_error_observer_sees_the_typed_cause(self) -> None:
+        middleware = _RecordingOnError()
+        executor = self._executor(middleware)
+        with pytest.raises(ModuleNotFoundError) as result:
+            await executor.call_async_with_trace("test.echo", {})
+        assert middleware.seen == [result.value]
 
     @pytest.mark.asyncio
     async def test_error_code_matches_the_plain_call_variant(self) -> None:
-        from apcore.errors import ModuleNotFoundError
-
-        trace_mw = _RecordingOnError()
-        plain_mw = _RecordingOnError()
-        trace_ex = self._executor(ModuleNotFoundError(module_id="missing.mod"), trace_mw)
-        plain_ex = self._executor(ModuleNotFoundError(module_id="missing.mod"), plain_mw)
-
-        with pytest.raises(Exception) as trace_exc:
-            await trace_ex.call_async_with_trace("test.echo", {})
-        with pytest.raises(Exception) as plain_exc:
-            await plain_ex.call_async("test.echo", {})
-        assert trace_exc.value.code == plain_exc.value.code  # type: ignore[attr-defined]
-        assert [e.code for e in trace_mw.seen] == [e.code for e in plain_mw.seen]  # type: ignore[attr-defined]
+        trace_middleware = _RecordingOnError()
+        plain_middleware = _RecordingOnError()
+        trace_executor = self._executor(trace_middleware)
+        plain_executor = self._executor(plain_middleware)
+        with pytest.raises(ModuleNotFoundError) as traced:
+            await trace_executor.call_async_with_trace("test.echo", {})
+        with pytest.raises(ModuleNotFoundError) as plain:
+            await plain_executor.call_async("test.echo", {})
+        assert traced.value.code == plain.value.code
+        assert trace_middleware.seen == [traced.value]
+        assert plain_middleware.seen == [plain.value]
 
     @pytest.mark.asyncio
-    async def test_recovery_returns_the_trace_captured_during_the_failing_run(self) -> None:
-        """D-19: the trace is the record of what happened, not an empty stub.
-
-        apcore-typescript returns ``pipelineCtx.trace``; apcore-rust clones
-        ``pipeline_ctx.trace``. Python fabricated a fresh ``PipelineTrace``,
-        so a caller recovering through on_error got a trace with zero steps and
-        no way to see how far the pipeline had got.
-        """
-        from apcore.errors import ModuleNotFoundError
-
-        mw = _RecordingOnError(recover=True)
-        ex = self._executor(ModuleNotFoundError(module_id="missing.mod"), mw)
-
-        result, trace = await ex.call_async_with_trace("test.echo", {})
-        assert result == {"recovered": True}
-        assert isinstance(trace, PipelineTrace)
-        assert trace.module_id == "test.echo"
-        assert trace.strategy_name == "raising"
-        # The middleware_before step ran and the raising step failed — both are
-        # in the trace the engine built.
-        assert [s.name for s in trace.steps] == ["middleware_before", "raiser"]
-        assert trace.success is False
-        assert trace.steps[-1].result.action == "abort"
-        assert trace.total_duration_ms > 0
+    async def test_observer_cannot_replace_the_error_with_a_result(self) -> None:
+        middleware = _RecordingOnError(recover=True)
+        executor = self._executor(middleware)
+        with pytest.raises(ModuleNotFoundError) as result:
+            await executor.call_async_with_trace("test.echo", {})
+        assert middleware.seen == [result.value]

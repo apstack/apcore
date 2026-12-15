@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { detectIdConflicts } from '../../src/registry/conflicts.js';
+import { detectIdConflicts } from '../../src/registry/validation.js';
 
 describe('detectIdConflicts', () => {
   const reserved = new Set(['system', 'internal', 'core']);

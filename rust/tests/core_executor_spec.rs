@@ -18,6 +18,8 @@
 //   - Distributed cancellation
 //   - global_deadline distributed semantics
 
+use crate::governed_client;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -25,10 +27,10 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use apcore::cancel::CancelToken;
-use apcore::config::{Config, ExecutorConfig};
 use apcore::context::{Context, Identity};
 use apcore::errors::{ErrorCode, ModuleError};
 use apcore::executor::Executor;
+use apcore::executor::ExecutorSettings;
 use apcore::module::Module;
 use apcore::pipeline::{ExecutionStrategy, PipelineContext, Step, StepResult};
 use apcore::registry::registry::Registry;
@@ -69,11 +71,14 @@ fn make_registry(module_id: &str) -> Registry {
 }
 
 fn make_executor(module_id: &str) -> Executor {
-    Executor::new(make_registry(module_id), Config::default())
+    governed_client::governed_executor_with_settings(
+        make_registry(module_id),
+        ExecutorSettings::default(),
+    )
 }
 
-fn make_executor_with_config(module_id: &str, config: Config) -> Executor {
-    Executor::new(make_registry(module_id), config)
+fn make_executor_with_config(module_id: &str, config: ExecutorSettings) -> Executor {
+    governed_client::governed_executor_with_settings(make_registry(module_id), config)
 }
 
 /// A fresh top-level `Context<Value>` (services = `Value::Null`).
@@ -204,12 +209,9 @@ async fn call_error_module_not_found() {
 #[tokio::test]
 async fn call_error_call_depth_exceeded() {
     // When call_chain length exceeds max_call_depth, raise CALL_DEPTH_EXCEEDED.
-    // ExecutorConfig is #[non_exhaustive]; build from default then set the field.
-    let mut executor_cfg = ExecutorConfig::default();
-    executor_cfg.max_call_depth = 2;
-    let config = Config {
-        executor: executor_cfg,
-        ..Config::default()
+    let config = ExecutorSettings {
+        max_call_depth: 2,
+        ..ExecutorSettings::default()
     };
     let ex = make_executor_with_config("test.echo", config);
     let mut ctx = fresh_context();
@@ -639,32 +641,6 @@ fn global_deadline_side_effect_1_no_serialize() {
 // ===========================================================================
 // D-74 / D-75 — boundary values at the entry doors
 // ===========================================================================
-
-// clause: config.get.input.key.empty_is_not_an_error
-#[test]
-fn config_get_empty_key_is_not_an_error() {
-    // D-74. The `Config.get` Inputs row said an empty key "is rejected with
-    // ValueError/ConfigInvalidError". The same block's Errors row said "No
-    // errors raised under normal operation", and no SDK had ever rejected it —
-    // this one's `get` has no error channel at all, so the clause described
-    // behaviour that could not exist here. A conformance case written from it
-    // would have failed on all three.
-    //
-    // "Like any other absent key" is the decision's own wording, so the two
-    // paths are asserted to AGREE rather than each being checked alone: an
-    // implementation short-circuiting on the empty key would still return
-    // `None` and pass a lone `is_none()` assertion.
-    let mut config = Config::default();
-    config.set("a.b", json!(1));
-
-    assert_eq!(config.get(""), None);
-    assert_eq!(config.get(""), config.get("no.such.key"));
-    assert_eq!(config.get_declared(""), config.get_declared("no.such.key"));
-
-    // Control: a present key is unaffected. Without it, an implementation
-    // returning `None` for EVERY key satisfies the assertions above.
-    assert_eq!(config.get("a.b"), Some(json!(1)));
-}
 
 // clause: core_executor.call.input.module_id.over_length
 #[tokio::test]

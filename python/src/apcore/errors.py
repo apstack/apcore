@@ -8,27 +8,25 @@ user_fixable, suggestion) to enable Self-Healing agents.
 
 from __future__ import annotations
 
+import copy
 import threading
+import weakref
+from collections.abc import Mapping
 from datetime import datetime, timezone
+from types import MappingProxyType
 from typing import Any, Literal, TypeGuard
 
 __all__ = [
     "ModuleError",
     "StreamingInterfaceError",
-    "ConfigNotFoundError",
-    "ConfigError",
-    "ConfigNamespaceDuplicateError",
-    "ConfigNamespaceReservedError",
-    "ConfigEnvPrefixConflictError",
-    "ConfigMountError",
-    "ConfigBindError",
     "ErrorFormatterDuplicateError",
-    "ACLRuleError",
     "ACLDeniedError",
     "ApprovalError",
     "ApprovalDeniedError",
     "ApprovalTimeoutError",
     "ApprovalPendingError",
+    "AuditReservationError",
+    "AuditPostCommitError",
     "PolicyDeniedError",
     "PolicyEvaluationError",
     "ModuleNotFoundError",
@@ -49,37 +47,26 @@ __all__ = [
     "ContextBindingError",
     "FuncMissingTypeHintError",
     "FuncMissingReturnTypeError",
-    "BindingInvalidTargetError",
-    "BindingModuleNotFoundError",
-    "BindingCallableNotFoundError",
-    "BindingNotCallableError",
-    "BindingSchemaMissingError",
-    "BindingSchemaInferenceFailedError",
-    "BindingSchemaModeConflictError",
-    "BindingStrictSchemaIncompatibleError",
-    "BindingFileInvalidError",
     "CircularDependencyError",
     "ModuleLoadError",
     "ModuleExecuteError",
     "ReloadFailedError",
     "ModuleReloadConflictError",
-    "SysModuleRegistrationError",
-    "SysModulesDisabledError",
     "DependencyNotFoundError",
     "DependencyVersionMismatchError",
-    "TaskLimitExceededError",
-    "TaskStoreError",
     "VersionConstraintError",
     "InternalError",
     "ModuleIdConflictError",
     "InvalidSegmentError",
     "IdTooLongError",
-    "CircuitBreakerOpenError",
-    "CircuitOpenError",
     "ErrorCodes",
     "ErrorCodeCollisionError",
     "ErrorCodeRegistry",
     "FRAMEWORK_ERROR_CODE_PREFIXES",
+    "OFFICIAL_LAYER_IDS",
+    "OFFICIAL_LAYER_RESERVED_CODES",
+    "OfficialLayerAuthority",
+    "OfficialLayerToken",
 ]
 
 _UNSET: Any = object()
@@ -173,103 +160,6 @@ class ModuleError(Exception):
         return d
 
 
-class ConfigNotFoundError(ModuleError):
-    """Raised when a configuration file cannot be found."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, config_path: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="CONFIG_NOT_FOUND",
-            message=f"Configuration file not found: {config_path}",
-            details={"config_path": config_path},
-            **kwargs,
-        )
-
-
-class ConfigError(ModuleError):
-    """Raised when configuration is invalid."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, message: str, **kwargs: Any) -> None:
-        super().__init__(code="CONFIG_INVALID", message=message, **kwargs)
-
-
-class ConfigNamespaceDuplicateError(ModuleError):
-    """Raised when a namespace name is already registered."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, name: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="CONFIG_NAMESPACE_DUPLICATE",
-            message=f"Namespace already registered: {name!r}",
-            details={"name": name},
-            **kwargs,
-        )
-
-
-class ConfigNamespaceReservedError(ModuleError):
-    """Raised when a namespace name is reserved by the framework."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, name: str, message: str | None = None, **kwargs: Any) -> None:
-        super().__init__(
-            code="CONFIG_NAMESPACE_RESERVED",
-            message=message or f"Namespace name is reserved: {name!r}",
-            details={"name": name},
-            **kwargs,
-        )
-
-
-class ConfigEnvPrefixConflictError(ModuleError):
-    """Raised when a namespace env_prefix conflicts with an existing one."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, env_prefix: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="CONFIG_ENV_PREFIX_CONFLICT",
-            message=f"Environment prefix conflicts with existing registration: {env_prefix!r}",
-            details={"env_prefix": env_prefix},
-            **kwargs,
-        )
-
-
-class ConfigEnvMapConflictError(ModuleError):
-    """Raised when an env_map key is already claimed by another mapping."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, env_var: str, owner: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="CONFIG_ENV_MAP_CONFLICT",
-            message=f"Environment variable {env_var!r} is already mapped by {owner!r}",
-            details={"env_var": env_var, "owner": owner},
-            **kwargs,
-        )
-
-
-class ConfigMountError(ModuleError):
-    """Raised when a namespace mount operation is invalid."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, message: str, **kwargs: Any) -> None:
-        super().__init__(code="CONFIG_MOUNT_ERROR", message=message, **kwargs)
-
-
-class ConfigBindError(ModuleError):
-    """Raised when binding a namespace to a model class fails."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, message: str, **kwargs: Any) -> None:
-        super().__init__(code="CONFIG_BIND_ERROR", message=message, **kwargs)
-
-
 class ErrorFormatterDuplicateError(ModuleError):
     """Raised when an error formatter is registered for an already-registered adapter."""
 
@@ -282,15 +172,6 @@ class ErrorFormatterDuplicateError(ModuleError):
             details={"adapter_name": adapter_name},
             **kwargs,
         )
-
-
-class ACLRuleError(ModuleError):
-    """Raised when an ACL rule is invalid."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, message: str, **kwargs: Any) -> None:
-        super().__init__(code="ACL_RULE_ERROR", message=message, **kwargs)
 
 
 class ACLDeniedError(ModuleError):
@@ -339,10 +220,10 @@ class PolicyDeniedError(ModuleError):
 class PolicyEvaluationError(ModuleError):
     """The configured policy could not safely evaluate the invocation."""
 
-    def __init__(self) -> None:
+    def __init__(self, message: str | None = None) -> None:
         super().__init__(
             code="POLICY_EVALUATION_ERROR",
-            message="Policy evaluation failed",
+            message=message or "Policy evaluation failed",
             retryable=True,
             user_fixable=False,
         )
@@ -522,58 +403,6 @@ class ModuleTimeoutError(ModuleError):
     def timeout_ms(self) -> int:
         """The timeout value in milliseconds."""
         return self.details["timeout_ms"]
-
-
-class CircuitBreakerOpenError(ModuleError):
-    """Raised when CircuitBreakerMiddleware rejects a call because the circuit is open.
-
-    Canonical name and code per cross-language spec (sync A-001):
-    Python/TypeScript/Rust converge on ``CircuitBreakerOpenError`` /
-    ``CIRCUIT_BREAKER_OPEN``. The legacy :class:`CircuitOpenError` is
-    retained as a backwards-compatible subclass alias.
-    """
-
-    _default_retryable: bool | None = True
-
-    def __init__(self, module_id: str, caller_id: str | None = None, **kwargs: Any) -> None:
-        kwargs.setdefault(
-            "ai_guidance",
-            f"Module '{module_id}' is temporarily unavailable (circuit open). "
-            "The circuit will enter HALF_OPEN after the recovery window elapses. "
-            "Retry the request after a short delay.",
-        )
-        # Allow subclasses (e.g. CircuitOpenError legacy alias) to override
-        # the wire code via kwargs without breaking signature compatibility.
-        code = kwargs.pop("code", "CIRCUIT_BREAKER_OPEN")
-        super().__init__(
-            code=code,
-            message=f"Circuit open for module '{module_id}' — call rejected",
-            details={"module_id": module_id, "caller_id": caller_id},
-            **kwargs,
-        )
-
-    @property
-    def module_id(self) -> str:
-        """The module whose circuit is open."""
-        return self.details["module_id"]
-
-    @property
-    def caller_id(self) -> str | None:
-        """The caller whose (module_id, caller_id) circuit is open, if known."""
-        return self.details.get("caller_id")
-
-
-class CircuitOpenError(CircuitBreakerOpenError):
-    """Deprecated alias for :class:`CircuitBreakerOpenError` (sync A-001).
-
-    Kept as a subclass so existing ``except CircuitOpenError`` blocks continue
-    to work. New code SHOULD raise and catch :class:`CircuitBreakerOpenError`
-    directly. Will be removed in a future major release.
-
-    Note: instances of this legacy class still emit the canonical
-    ``CIRCUIT_BREAKER_OPEN`` error code on the wire — only the Python class
-    name is retained for backwards compatibility.
-    """
 
 
 class SchemaValidationError(ModuleError):
@@ -897,206 +726,6 @@ class FuncMissingReturnTypeError(ModuleError):
         )
 
 
-class BindingInvalidTargetError(ModuleError):
-    """Raised when a binding target string does not contain a ':' separator."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, *, target: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="BINDING_INVALID_TARGET",
-            message=f"Invalid binding target '{target}'. Expected format: 'module.path:callable_name'.",
-            details={"target": target},
-            **kwargs,
-        )
-
-
-class BindingModuleNotFoundError(ModuleError):
-    """Raised when a binding target module cannot be imported."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, *, module_path: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="BINDING_MODULE_NOT_FOUND",
-            message=f"Cannot import module '{module_path}'.",
-            details={"module_path": module_path},
-            **kwargs,
-        )
-
-
-class BindingCallableNotFoundError(ModuleError):
-    """Raised when a callable cannot be found in the target module."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, *, callable_name: str, module_path: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="BINDING_CALLABLE_NOT_FOUND",
-            message=f"Cannot find callable '{callable_name}' in module '{module_path}'.",
-            details={"callable_name": callable_name, "module_path": module_path},
-            **kwargs,
-        )
-
-
-class BindingNotCallableError(ModuleError):
-    """Raised when a resolved binding target is not callable."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, *, target: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="BINDING_NOT_CALLABLE",
-            message=f"Resolved target '{target}' is not callable.",
-            details={"target": target},
-            **kwargs,
-        )
-
-
-class BindingSchemaInferenceFailedError(ModuleError):
-    """Raised when auto-schema mode (explicit or implicit) cannot infer a schema from the target.
-
-    See protocol-spec §5.12.2 and §5.12.5.
-    """
-
-    _default_retryable: bool | None = False
-
-    def __init__(
-        self,
-        *,
-        target: str,
-        module_id: str | None = None,
-        file_path: str | None = None,
-        line: int | None = None,
-        remediation: str | None = None,
-        **kwargs: Any,
-    ) -> None:
-        loc = ""
-        if file_path is not None:
-            loc = f"{file_path}"
-            if line is not None:
-                loc += f":{line}"
-            loc += ": "
-        mod_part = f"binding '{module_id}' " if module_id else ""
-        rem = (
-            remediation
-            or "target function lacks complete type hints. Add type annotations to all parameters and the return type, or specify input_schema/output_schema explicitly."
-        )
-        super().__init__(
-            code="BINDING_SCHEMA_INFERENCE_FAILED",
-            message=(
-                f"{loc}{mod_part}auto schema inference failed for target '{target}'. {rem} See protocol-spec §5.12.5"
-            ),
-            details={
-                "target": target,
-                "module_id": module_id,
-                "file_path": file_path,
-                "line": line,
-            },
-            **kwargs,
-        )
-
-
-# Deprecated alias kept for backward compatibility in 0.19.x; canonical name is
-# BindingSchemaInferenceFailedError per protocol-spec §5.12.8.
-BindingSchemaMissingError = BindingSchemaInferenceFailedError
-
-
-class BindingSchemaModeConflictError(ModuleError):
-    """Raised when a binding entry specifies multiple schema modes simultaneously.
-
-    See protocol-spec §5.12.2.
-    """
-
-    _default_retryable: bool | None = False
-
-    def __init__(
-        self,
-        *,
-        module_id: str,
-        modes_listed: list[str],
-        file_path: str | None = None,
-        line: int | None = None,
-        **kwargs: Any,
-    ) -> None:
-        loc = ""
-        if file_path is not None:
-            loc = f"{file_path}"
-            if line is not None:
-                loc += f":{line}"
-            loc += ": "
-        modes_str = ", ".join(modes_listed)
-        super().__init__(
-            code="BINDING_SCHEMA_MODE_CONFLICT",
-            message=(
-                f"{loc}binding '{module_id}' specifies multiple schema modes ({modes_str}). "
-                "Choose one. See protocol-spec §5.12.2"
-            ),
-            details={
-                "module_id": module_id,
-                "modes_listed": modes_listed,
-                "file_path": file_path,
-                "line": line,
-            },
-            **kwargs,
-        )
-
-
-class BindingStrictSchemaIncompatibleError(ModuleError):
-    """Raised when auto_schema: strict is requested but inferred schema contains incompatible features.
-
-    See protocol-spec §5.12.5.
-    """
-
-    _default_retryable: bool | None = False
-
-    def __init__(
-        self,
-        *,
-        module_id: str,
-        features_listed: list[str],
-        file_path: str | None = None,
-        line: int | None = None,
-        **kwargs: Any,
-    ) -> None:
-        loc = ""
-        if file_path is not None:
-            loc = f"{file_path}"
-            if line is not None:
-                loc += f":{line}"
-            loc += ": "
-        features_str = ", ".join(features_listed)
-        super().__init__(
-            code="BINDING_STRICT_SCHEMA_INCOMPATIBLE",
-            message=(
-                f"{loc}binding '{module_id}' uses auto_schema: strict but inferred schema "
-                f"contains incompatible features: {features_str}. "
-                "See protocol-spec §5.12.5"
-            ),
-            details={
-                "module_id": module_id,
-                "features_listed": features_listed,
-                "file_path": file_path,
-                "line": line,
-            },
-            **kwargs,
-        )
-
-
-class BindingFileInvalidError(ModuleError):
-    """Raised when a binding file has parse errors, missing required fields, or is empty."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, *, file_path: str, reason: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="BINDING_FILE_INVALID",
-            message=f"Invalid binding file '{file_path}': {reason}",
-            details={"file_path": file_path, "reason": reason},
-            **kwargs,
-        )
-
-
 class CircularDependencyError(ModuleError):
     """Raised when circular dependencies are detected among modules."""
 
@@ -1204,106 +833,14 @@ class ReloadFailedError(ModuleError):
 
 
 class ModuleReloadConflictError(ModuleError):
-    """Raised when both module_id and path_filter are provided to reload_module."""
+    """Raised when reload ownership or selector arguments conflict."""
 
     _default_retryable: bool | None = False
 
-    def __init__(self, **kwargs: Any) -> None:
+    def __init__(self, message: str | None = None, **kwargs: Any) -> None:
         super().__init__(
             code="MODULE_RELOAD_CONFLICT",
-            message="'module_id' and 'path_filter' are mutually exclusive",
-            **kwargs,
-        )
-
-
-class SysModuleRegistrationError(ModuleError):
-    """Raised when a system module fails to register and fail_on_error=True."""
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, module_id: str, reason: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="SYS_MODULE_REGISTRATION_FAILED",
-            message=f"System module '{module_id}' failed to register: {reason}",
-            details={"module_id": module_id, "reason": reason},
-            **kwargs,
-        )
-
-
-class SysModulesDisabledError(ModuleError):
-    """Raised when an APCore client method requires sys_modules to be enabled.
-
-    Cross-language equivalent of Rust's ``ErrorCode::SysModulesDisabled``.
-    Replaces bare ``RuntimeError`` in ``APCore.on``/``off``/``disable``/``enable``
-    so callers can dispatch on ``error.code == "SYS_MODULES_DISABLED"`` instead
-    of catching the generic ``Exception`` base.
-    """
-
-    _default_retryable: bool | None = False
-
-    def __init__(self, message: str, **kwargs: Any) -> None:
-        super().__init__(
-            code="SYS_MODULES_DISABLED",
-            message=message,
-            **kwargs,
-        )
-
-
-class TaskLimitExceededError(ModuleError):
-    """Raised when ``AsyncTaskManager.submit`` is called at the task-slot limit.
-
-    Callers that caught the prior ``RuntimeError("Task limit reached ...")``
-    should either catch ``TaskLimitExceededError`` specifically or catch the
-    ``ModuleError`` base. The typed form makes the failure dispatchable via
-    ``error.code == ErrorCodes.TASK_LIMIT_EXCEEDED`` across language SDKs.
-    """
-
-    _default_retryable: bool | None = True
-
-    def __init__(self, max_tasks: int, **kwargs: Any) -> None:
-        super().__init__(
-            code="TASK_LIMIT_EXCEEDED",
-            message=f"Task limit reached ({max_tasks})",
-            details={"max_tasks": max_tasks},
-            **kwargs,
-        )
-
-
-class TaskStoreError(ModuleError):
-    """Raised when a ``TaskStore`` backend is unreachable or refuses an operation.
-
-    Spec v1.50.0, D-92. ``async-tasks.md`` declares
-    ``TaskStoreError(code=TASK_STORE_UNAVAILABLE)`` on eight surfaces — every
-    ``TaskStore`` method and every ``AsyncTaskManager`` method that touches the
-    store — and no SDK defined it, so no caller could ever catch it. A declared
-    error type that no implementation can raise is the "declared surface
-    reaches no mechanism" shape PROTOCOL_SPEC §9.1.3 forbids for configuration
-    keys, here applied to an error contract.
-
-    The bundled :class:`~apcore.async_task.InMemoryTaskStore` cannot fail and
-    therefore never raises this; that is exactly why the type is **exported**
-    rather than merely raised internally. The hosts who need it are the ones
-    writing the network-backed stores the contract was written for: they raise
-    it, and ``AsyncTaskManager`` propagates it (D-81) rather than mapping a
-    store outage onto "task not found" / an empty list / a ``cancel`` that
-    returns ``True`` for a save that never landed.
-    """
-
-    _default_retryable: bool | None = True
-
-    def __init__(self, operation: str = "", reason: str = "", **kwargs: Any) -> None:
-        detail = f"TaskStore operation '{operation}' failed" if operation else "TaskStore is unavailable"
-        if reason:
-            detail = f"{detail}: {reason}"
-        details: dict[str, Any] = {}
-        if operation:
-            details["operation"] = operation
-        if reason:
-            details["reason"] = reason
-        super().__init__(
-            code="TASK_STORE_UNAVAILABLE",
-            message=detail,
-            details=details or None,
+            message=message or "'module_id' and 'path_filter' are mutually exclusive",
             **kwargs,
         )
 
@@ -1466,16 +1003,7 @@ class ErrorCodes:
             handle_not_found()
     """
 
-    CONFIG_NOT_FOUND = "CONFIG_NOT_FOUND"
-    CONFIG_INVALID = "CONFIG_INVALID"
-    CONFIG_NAMESPACE_DUPLICATE = "CONFIG_NAMESPACE_DUPLICATE"
-    CONFIG_NAMESPACE_RESERVED = "CONFIG_NAMESPACE_RESERVED"
-    CONFIG_ENV_PREFIX_CONFLICT = "CONFIG_ENV_PREFIX_CONFLICT"
-    CONFIG_MOUNT_ERROR = "CONFIG_MOUNT_ERROR"
-    CONFIG_BIND_ERROR = "CONFIG_BIND_ERROR"
-    CONFIG_ENV_MAP_CONFLICT = "CONFIG_ENV_MAP_CONFLICT"
     ERROR_FORMATTER_DUPLICATE = "ERROR_FORMATTER_DUPLICATE"
-    ACL_RULE_ERROR = "ACL_RULE_ERROR"
     ACL_DENIED = "ACL_DENIED"
     MODULE_NOT_FOUND = "MODULE_NOT_FOUND"
     MODULE_DISABLED = "MODULE_DISABLED"
@@ -1505,19 +1033,9 @@ class ErrorCodes:
     DUPLICATE_MODULE_ID = "DUPLICATE_MODULE_ID"
     FUNC_MISSING_TYPE_HINT = "FUNC_MISSING_TYPE_HINT"
     FUNC_MISSING_RETURN_TYPE = "FUNC_MISSING_RETURN_TYPE"
-    BINDING_INVALID_TARGET = "BINDING_INVALID_TARGET"
-    BINDING_MODULE_NOT_FOUND = "BINDING_MODULE_NOT_FOUND"
-    BINDING_CALLABLE_NOT_FOUND = "BINDING_CALLABLE_NOT_FOUND"
-    BINDING_NOT_CALLABLE = "BINDING_NOT_CALLABLE"
-    BINDING_SCHEMA_MISSING = "BINDING_SCHEMA_MISSING"
-    BINDING_SCHEMA_INFERENCE_FAILED = "BINDING_SCHEMA_INFERENCE_FAILED"
-    BINDING_SCHEMA_MODE_CONFLICT = "BINDING_SCHEMA_MODE_CONFLICT"
-    BINDING_STRICT_SCHEMA_INCOMPATIBLE = "BINDING_STRICT_SCHEMA_INCOMPATIBLE"
-    BINDING_FILE_INVALID = "BINDING_FILE_INVALID"
     CIRCULAR_DEPENDENCY = "CIRCULAR_DEPENDENCY"
     MIDDLEWARE_CHAIN_ERROR = "MIDDLEWARE_CHAIN_ERROR"
     CIRCUIT_OPEN = "CIRCUIT_OPEN"  # Deprecated: use CIRCUIT_BREAKER_OPEN (sync A-001)
-    CIRCUIT_BREAKER_OPEN = "CIRCUIT_BREAKER_OPEN"
     APPROVAL_DENIED = "APPROVAL_DENIED"
     APPROVAL_TIMEOUT = "APPROVAL_TIMEOUT"
     APPROVAL_PENDING = "APPROVAL_PENDING"
@@ -1529,9 +1047,6 @@ class ErrorCodes:
     DEPENDENCY_NOT_FOUND = "DEPENDENCY_NOT_FOUND"
     DEPENDENCY_VERSION_MISMATCH = "DEPENDENCY_VERSION_MISMATCH"
     VERSION_CONSTRAINT_INVALID = "VERSION_CONSTRAINT_INVALID"
-    TASK_LIMIT_EXCEEDED = "TASK_LIMIT_EXCEEDED"
-    TASK_STORE_UNAVAILABLE = "TASK_STORE_UNAVAILABLE"
-    REAPER_ALREADY_RUNNING = "REAPER_ALREADY_RUNNING"
     PIPELINE_STEP_ERROR = "PIPELINE_STEP_ERROR"
     PIPELINE_STEP_NOT_FOUND = "PIPELINE_STEP_NOT_FOUND"
     # The pipeline/step/strategy codes below are raised from `apcore.pipeline`,
@@ -1555,14 +1070,14 @@ class ErrorCodes:
     INVALID_SEGMENT = "INVALID_SEGMENT"
     ID_TOO_LONG = "ID_TOO_LONG"
     MODULE_RELOAD_CONFLICT = "MODULE_RELOAD_CONFLICT"
-    SYS_MODULE_REGISTRATION_FAILED = "SYS_MODULE_REGISTRATION_FAILED"
-    SYS_MODULES_DISABLED = "SYS_MODULES_DISABLED"
     STREAMING_INTERFACE_MISMATCH = "STREAMING_INTERFACE_MISMATCH"
     CONTEXT_BINDING_ERROR = "CONTEXT_BINDING_ERROR"
     # W3C Trace Context (decision D-51): a `parent_id` override passed to
     # `TraceContext.inject()` that is not `^[0-9a-f]{16}$`. Cross-language:
     # TypeScript `code = 'INVALID_PARENT_ID'`, Rust `ErrorCode::InvalidParentId`.
     INVALID_PARENT_ID = "INVALID_PARENT_ID"
+    AUDIT_RESERVATION_FAILED = "AUDIT_RESERVATION_FAILED"
+    AUDIT_POST_COMMIT_FAILED = "AUDIT_POST_COMMIT_FAILED"
 
     # Note: this class is intentionally NOT instantiated. All callers access the
     # constants as class attributes (`ErrorCodes.MODULE_NOT_FOUND`). A previous
@@ -1615,26 +1130,256 @@ def _collect_framework_codes() -> frozenset[str]:
 
 _FRAMEWORK_CODES: frozenset[str] = _collect_framework_codes()
 
+#: Official ecosystem layers authorized to register pre-reserved error codes via
+#: ``ErrorCodeRegistry.register_official_layer(...)`` (0.35 Migration Ledger §5.1).
+OFFICIAL_LAYER_IDS: frozenset[str] = frozenset(
+    {"config", "runtime", "ops", "toolkit", "packs", "mcp", "a2a", "cli"}
+)
+
+def _build_official_layer_reserved_codes() -> Mapping[str, frozenset[str]]:
+    return MappingProxyType(
+        {
+            "config": frozenset(
+                {
+                    "CONFIG_NOT_FOUND",
+                    "CONFIG_INVALID",
+                    "CONFIG_KEY_RESTRICTED",
+                    "CONFIG_NAMESPACE_DUPLICATE",
+                    "CONFIG_NAMESPACE_RESERVED",
+                    "CONFIG_ENV_PREFIX_CONFLICT",
+                    "CONFIG_MOUNT_ERROR",
+                    "CONFIG_BIND_ERROR",
+                    "CONFIG_ENV_MAP_CONFLICT",
+                    "ACL_RULE_ERROR",
+                }
+            ),
+            "runtime": frozenset(
+                {
+                    "CIRCUIT_OPEN",
+                    "CIRCUIT_BREAKER_OPEN",
+                    "TASK_LIMIT_EXCEEDED",
+                    "TASK_STORE_UNAVAILABLE",
+                    "REAPER_ALREADY_RUNNING",
+                }
+            ),
+            "ops": frozenset(
+                {
+                    "SYS_MODULE_REGISTRATION_FAILED",
+                    "SYS_MODULES_DISABLED",
+                }
+            ),
+            "toolkit": frozenset(
+                {
+                    "BINDING_INVALID_TARGET",
+                    "BINDING_MODULE_NOT_FOUND",
+                    "BINDING_CALLABLE_NOT_FOUND",
+                    "BINDING_NOT_CALLABLE",
+                    "BINDING_SCHEMA_MISSING",
+                    "BINDING_SCHEMA_INFERENCE_FAILED",
+                    "BINDING_SCHEMA_MODE_CONFLICT",
+                    "BINDING_STRICT_SCHEMA_INCOMPATIBLE",
+                    "BINDING_FILE_INVALID",
+                }
+            ),
+            "packs": frozenset(
+                {
+                    "PACK_ARCHIVE_LIMIT_EXCEEDED",
+                    "PACK_CONSENT_REQUIRED",
+                    "PACK_CONTENT_INVALID",
+                    "PACK_DECRYPTION_FAILED",
+                    "PACK_DECRYPTION_REQUIRED",
+                    "PACK_DIGEST_MISMATCH",
+                    "PACK_DOWNLOAD_FAILED",
+                    "PACK_INCOMPATIBLE_HOST",
+                    "PACK_INDEX_CORRUPTED",
+                    "PACK_INVALID_MANIFEST",
+                    "PACK_KEY_REVOKED",
+                    "PACK_KEY_UNKNOWN",
+                    "PACK_LOCK_LOST",
+                    "PACK_LOCK_TIMEOUT",
+                    "PACK_MANIFEST_EXPIRED",
+                    "PACK_NAMESPACE_DENIED",
+                    "PACK_NOT_FOUND",
+                    "PACK_REVOKED",
+                    "PACK_ROLLBACK_DETECTED",
+                    "PACK_SEQUENCE_CONFLICT",
+                    "PACK_SIGNATURE_INVALID",
+                    "PACK_SOURCE_CONFLICT",
+                    "PACK_STALE_CANDIDATE",
+                    "PACK_UNSAFE_PATH",
+                }
+            ),
+            "mcp": frozenset(),
+            "a2a": frozenset(),
+            "cli": frozenset(),
+        }
+    )
+
+
+#: Immutable static reservation table mapping each official layer to its exact
+#: pre-authorized error codes. Public ``ErrorCodeRegistry.register()`` rejects
+#: every code in this table even before optional layers load.
+OFFICIAL_LAYER_RESERVED_CODES: Mapping[str, frozenset[str]] = _build_official_layer_reserved_codes()
+
+_OFFICIAL_RESERVED_ALL: frozenset[str] = frozenset().union(*OFFICIAL_LAYER_RESERVED_CODES.values())
+_TOKEN_SEAL = object()
+_AUTHORITY_SEAL = object()
+# Private capability tables keyed by object identity — immune to subclass method overrides
+# or attribute copying.
+_ISSUED_TOKENS: weakref.WeakKeyDictionary[OfficialLayerToken, tuple[object, str]] = weakref.WeakKeyDictionary()
+_AUTHORITY_SECRETS: weakref.WeakKeyDictionary[OfficialLayerAuthority, object] = weakref.WeakKeyDictionary()
+_REGISTRY_SECRETS: weakref.WeakKeyDictionary[ErrorCodeRegistry, object] = weakref.WeakKeyDictionary()
+
+
+class OfficialLayerToken:
+    """Host/bootstrap-authorized capability token bound to one ``ErrorCodeRegistry`` instance.
+
+    Cannot be forged from raw strings, subclassed to spoof checks, or minted globally;
+    must be issued by the registry's ``OfficialLayerAuthority`` obtained from
+    ``ErrorCodeRegistry.with_authority()``.
+    """
+
+    __slots__ = ("_layer_id", "__weakref__")
+
+    def __init__(self, layer_id: str, _authority_secret: object = None, _seal: object = None) -> None:
+        if _seal is not _TOKEN_SEAL or _authority_secret is None:
+            raise PermissionError(
+                "OfficialLayerToken can only be minted by a host OfficialLayerAuthority "
+                "returned from ErrorCodeRegistry.with_authority()"
+            )
+        self._layer_id = layer_id
+
+    @property
+    def layer_id(self) -> str:
+        return self._layer_id
+
+
+class OfficialLayerAuthority:
+    """Host/bootstrap-only capability minter paired 1:1 with an ``ErrorCodeRegistry``.
+
+    Only the host assembly holding this authority can mint ``OfficialLayerToken``
+    values accepted by that specific ``ErrorCodeRegistry`` instance. Never expose
+    this object to untrusted application module code.
+    """
+
+    __slots__ = ("__weakref__",)
+
+    def __init__(self, _authority_secret: object = None, _seal: object = None) -> None:
+        if _seal is not _AUTHORITY_SEAL or _authority_secret is None:
+            raise PermissionError("OfficialLayerAuthority must be obtained via ErrorCodeRegistry.with_authority()")
+        _AUTHORITY_SECRETS[self] = _authority_secret
+
+    def issue(self, layer_id: str) -> OfficialLayerToken:
+        """Mint a capability token for *layer_id* bound exclusively to this registry."""
+        if layer_id not in OFFICIAL_LAYER_IDS:
+            raise ValueError(f"Unknown official layer_id: {layer_id!r}")
+        secret = _AUTHORITY_SECRETS.get(self)
+        if secret is None:
+            raise PermissionError("Invalid OfficialLayerAuthority")
+        token = OfficialLayerToken(layer_id, _authority_secret=secret, _seal=_TOKEN_SEAL)
+        _ISSUED_TOKENS[token] = (secret, layer_id)
+        return token
+
 
 class ErrorCodeRegistry:
     """Registry for custom module error codes with collision detection (Algorithm A17).
 
     Detects conflicts between module custom error codes and framework reserved
-    codes, as well as between modules.
+    codes, as well as between modules, and provides the host/bootstrap-authorized
+    ``register_official_layer()`` seam for official ecosystem layers.
 
     Thread-safe: all public methods are internally synchronized.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        _REGISTRY_SECRETS[self] = object()
         self._module_codes: dict[str, frozenset[str]] = {}
+        self._official_layer_codes: dict[str, set[str]] = {}
+        self._official_recovery_metadata: dict[str, dict[str, Any]] = {}
         self._all_codes: set[str] = set(_FRAMEWORK_CODES)
+
+    @classmethod
+    def with_authority(cls) -> tuple[ErrorCodeRegistry, OfficialLayerAuthority]:
+        """Construct an ``ErrorCodeRegistry`` paired with its host-only ``OfficialLayerAuthority``."""
+        registry = cls()
+        authority = OfficialLayerAuthority(_authority_secret=_REGISTRY_SECRETS[registry], _seal=_AUTHORITY_SEAL)
+        return registry, authority
 
     @property
     def all_codes(self) -> frozenset[str]:
-        """Return all registered error codes (framework + module)."""
+        """Return all registered error codes (framework + official layers + module)."""
         with self._lock:
             return frozenset(self._all_codes)
+
+    def recovery_metadata(self, code: str) -> dict[str, Any] | None:
+        """Return a detached copy of recovery metadata registered for an official-layer error code."""
+        with self._lock:
+            meta = self._official_recovery_metadata.get(code)
+            return copy.deepcopy(meta) if meta is not None else None
+
+    def register_official_layer(
+        self,
+        token: OfficialLayerToken,
+        layer_id: str,
+        codes: set[str] | frozenset[str],
+        recovery_metadata: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        """Register pre-reserved error codes owned by an official ecosystem layer.
+
+        Validates that *token* is a genuine ``OfficialLayerToken`` minted by this
+        registry's host ``OfficialLayerAuthority`` for *layer_id*, every code is
+        pre-authorized in Core's immutable static reservation table for that exact
+        *layer_id*, and re-registration with structurally identical metadata is
+        idempotent while conflicting metadata or cross-layer duplicates fail with
+        ``ErrorCodeCollisionError``.
+        """
+        registry_secret = _REGISTRY_SECRETS.get(self)
+        issued = _ISSUED_TOKENS.get(token) if type(token) is OfficialLayerToken else None
+        if registry_secret is None or issued is None or issued != (registry_secret, layer_id):
+            raise ErrorCodeCollisionError(
+                code=next(iter(codes), layer_id),
+                module_id=f"official:{layer_id}",
+                conflict_source="unauthorized official layer token",
+            )
+        if layer_id not in OFFICIAL_LAYER_IDS:
+            raise ErrorCodeCollisionError(
+                code=next(iter(codes), layer_id),
+                module_id=f"official:{layer_id}",
+                conflict_source="unknown official layer",
+            )
+        allowed = OFFICIAL_LAYER_RESERVED_CODES[layer_id]
+        meta_map = recovery_metadata or {}
+
+        with self._lock:
+            for code in codes:
+                if code not in allowed:
+                    raise ErrorCodeCollisionError(
+                        code=code,
+                        module_id=f"official:{layer_id}",
+                        conflict_source=f"not reserved for official layer '{layer_id}'",
+                    )
+                for other_layer, other_codes in self._official_layer_codes.items():
+                    if other_layer != layer_id and code in other_codes:
+                        raise ErrorCodeCollisionError(
+                            code=code,
+                            module_id=f"official:{layer_id}",
+                            conflict_source=f"official:{other_layer}",
+                        )
+                incoming = meta_map.get(code, {})
+                if code in self._official_recovery_metadata:
+                    if self._official_recovery_metadata[code] != incoming:
+                        raise ErrorCodeCollisionError(
+                            code=code,
+                            module_id=f"official:{layer_id}",
+                            conflict_source=f"conflicting recovery metadata in official:{layer_id}",
+                        )
+
+            layer_set = self._official_layer_codes.setdefault(layer_id, set())
+            layer_set.update(codes)
+            self._all_codes.update(codes)
+            for code in codes:
+                self._official_recovery_metadata[code] = copy.deepcopy(meta_map.get(code, {}))
 
     def register(self, module_id: str, codes: set[str]) -> None:
         """Register custom error codes for a module.
@@ -1644,16 +1389,17 @@ class ErrorCodeRegistry:
             codes: Set of error code strings to register.
 
         Raises:
-            ErrorCodeCollisionError: If any code collides with a framework
-                code or a code already registered by another module.
+            ErrorCodeCollisionError: If any code collides with a framework or
+                official-layer reserved code, a reserved prefix, or a code
+                already registered by another module.
         """
         if not codes:
             return
 
         with self._lock:
             for code in codes:
-                # Check collision with framework reserved codes
-                if code in _FRAMEWORK_CODES:
+                # Check collision with framework or official-layer reserved codes
+                if code in _FRAMEWORK_CODES or code in _OFFICIAL_RESERVED_ALL:
                     raise ErrorCodeCollisionError(
                         code=code,
                         module_id=module_id,
@@ -1738,5 +1484,61 @@ class ErrorCodeCollisionError(ModuleError):
                 "module_id": module_id,
                 "conflict_source": conflict_source,
             },
+            **kwargs,
+        )
+
+
+class AuditReservationError(ModuleError):
+    """Raised when mandatory fail-closed pre-dispatch audit reservation fails."""
+
+    _default_retryable: bool | None = False
+
+    def __init__(
+        self,
+        message: str = "Pre-dispatch audit reservation failed",
+        *,
+        details: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "execution_state": "not_executed",
+            "executed": False,
+            "audit_status": "reservation_failed",
+        }
+        if details:
+            payload.update(details)
+        kwargs.setdefault("user_fixable", False)
+        super().__init__(
+            code="AUDIT_RESERVATION_FAILED",
+            message=message,
+            details=payload,
+            retryable=False,
+            **kwargs,
+        )
+
+
+class AuditPostCommitError(ModuleError):
+    """Raised when fail-closed post-dispatch outcome audit fails after Step 9 entry."""
+
+    _default_retryable: bool | None = False
+
+    def __init__(
+        self,
+        message: str = "Post-dispatch audit outcome recording failed",
+        *,
+        details: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        payload: dict[str, Any] = dict(details or {})
+        payload.setdefault("audit_status", "post_commit_failed")
+        payload["retryable"] = False
+        # Effective top-level retryable MUST always be False on post-commit audit failure.
+        kwargs.pop("retryable", None)
+        kwargs.setdefault("user_fixable", False)
+        super().__init__(
+            code="AUDIT_POST_COMMIT_FAILED",
+            message=message,
+            details=payload,
+            retryable=False,
             **kwargs,
         )

@@ -6,7 +6,7 @@ description: "Proposed RFC for a top-level include: key that composes apcore.yam
 
 ## Status
 
-**Proposed — awaiting maintainer decision.** Tracked by [#75](https://github.com/aiperceivable/apcore/issues/75) and decision **D-65** in the [2026-05 decision log](./2026-05-decision-log.md). No SDK implements `include:`, and `schemas/apcore-config.schema.json` does not declare it. This document is the contract to ratify before any code lands.
+**Proposed — awaiting maintainer decision.** Tracked by [#75](https://github.com/aiperceivable/apcore/issues/75) and decision **D-65** in the [2026-05 decision log](./2026-05-decision-log.md). No SDK implements `include:`, and `https://github.com/apstack/apcore-kit/blob/main/schemas/apcore-config.schema.json` does not declare it. This document is the contract to ratify before any code lands.
 
 ## Motivation
 

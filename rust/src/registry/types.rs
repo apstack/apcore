@@ -2,21 +2,6 @@
 // Spec reference: DiscoveredFile, DepInfo
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-
-/// Intermediate representation of a discovered module file.
-///
-/// Aligned with `apcore-python.DiscoveredModule` and
-/// `apcore-typescript.DiscoveredModule`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DiscoveredFile {
-    pub file_path: PathBuf,
-    pub canonical_id: String,
-    #[serde(default)]
-    pub meta_path: Option<PathBuf>,
-    #[serde(default)]
-    pub namespace: Option<String>,
-}
 
 /// Parsed dependency information from module metadata.
 ///
@@ -35,7 +20,6 @@ pub struct DepInfo {
 mod tests {
     use super::*;
     use crate::registry::ModuleDescriptor;
-    use std::path::PathBuf;
 
     // -------------------------------------------------------------------------
     // ModuleDescriptor
@@ -96,38 +80,6 @@ mod tests {
         assert!(desc.examples.is_empty());
         assert!(desc.metadata.is_empty());
         assert!(desc.sunset_date.is_none());
-    }
-
-    // -------------------------------------------------------------------------
-    // DiscoveredFile
-    // -------------------------------------------------------------------------
-
-    #[test]
-    fn discovered_file_serializes_and_deserializes() {
-        let df = DiscoveredFile {
-            file_path: PathBuf::from("/modules/math/add.rs"),
-            canonical_id: "math.add".to_string(),
-            meta_path: Some(PathBuf::from("/modules/math/add_meta.yaml")),
-            namespace: Some("math".to_string()),
-        };
-
-        let json = serde_json::to_string(&df).expect("should serialize");
-        let restored: DiscoveredFile = serde_json::from_str(&json).expect("should deserialize");
-
-        assert_eq!(restored.canonical_id, "math.add");
-        assert_eq!(restored.namespace.as_deref(), Some("math"));
-        assert!(restored.meta_path.is_some());
-    }
-
-    #[test]
-    fn discovered_file_optional_fields_default_correctly() {
-        let json_str = r#"{
-            "file_path": "/modules/add.rs",
-            "canonical_id": "add"
-        }"#;
-        let df: DiscoveredFile = serde_json::from_str(json_str).expect("should deserialize");
-        assert!(df.meta_path.is_none());
-        assert!(df.namespace.is_none());
     }
 
     // -------------------------------------------------------------------------

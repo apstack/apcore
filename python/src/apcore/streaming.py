@@ -45,6 +45,16 @@ class StreamCompletion:
     output_validation: StreamStepOutcome
     middleware_after: StreamStepOutcome
     error_code: str | None
+    execution_state: str | None = None
+    executed: bool | None = None
+    audit_status: str | None = None
+    audit_id: str | None = None
+    attempt_id: str | None = None
+    trace_id: str | None = None
+    idempotency_key: str | None = None
+    module_outcome: str | None = None
+    module_error_code: str | None = None
+    retryable: bool | None = None
 
 
 def _stream_error_code(error: BaseException) -> str:
@@ -78,6 +88,24 @@ class _StreamObservation:
         self.timeout_error: ModuleTimeoutError | None = None
         self.post_started = False
         self._captured = False
+        self.audit_metadata: dict[str, Any] = {}
+        self._governed_steps: dict[str, StreamStepOutcome] = {}
+        self.deferred_cleanup: asyncio.Task[None] | None = None
+
+    def record_audit_metadata(self, metadata: dict[str, Any]) -> None:
+        self.audit_metadata = dict(metadata)
+
+    def record_governed_output(self, output: dict[str, Any], *, valid: bool) -> None:
+        if self.captures_completion:
+            self.output = deepcopy(output)
+        self._governed_steps["output_validation"] = (
+            StreamStepOutcome("passed") if valid else StreamStepOutcome("failed", disposition="unhandled")
+        )
+
+    def record_governed_observers(self, *, failed: bool) -> None:
+        self._governed_steps["middleware_after"] = (
+            StreamStepOutcome("failed", disposition="ignored") if failed else StreamStepOutcome("passed")
+        )
 
     def start_post_processing(self) -> None:
         self.post_started = True
@@ -125,6 +153,8 @@ class _StreamObservation:
             self.record_execution_error(error)
 
     def outcome(self, name: str) -> StreamStepOutcome:
+        if name in self._governed_steps:
+            return self._governed_steps[name]
         if name not in self.steps:
             return StreamStepOutcome("skipped", reason="not_configured")
         ctx = self.context
@@ -160,8 +190,10 @@ class StreamExecution:
         *,
         timeout_error: Callable[[PipelineContext | None], ModuleError],
         captures_completion: bool = True,
+        await_cleanup_on_close: bool = False,
     ) -> None:
         self._source = source
+        self._await_cleanup_on_close = await_cleanup_on_close
         self._observation = _StreamObservation(steps, self._monitor_context, self._interrupt, captures_completion)
         self._timeout_error = timeout_error
         self._ready = asyncio.Event()
@@ -171,6 +203,7 @@ class StreamExecution:
         self._producer: asyncio.Task[None] | None = None
         self._terminal_error: Exception | None = None
         self._close_error: Exception | None = None
+        self._closing = False
         self._deadline: float | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._watched_token: CancelToken | None = None
@@ -213,13 +246,22 @@ class StreamExecution:
         return self._result
 
     async def aclose(self) -> None:
-        """Close even before the first pull, without waiting for cleanup."""
+        """Close even before the first pull; in governed mode wait for outcome audit settlement first."""
+        if self._await_cleanup_on_close and self._producer is not None:
+            self._closing = True
+            self._observation.cancel()
+            self._producer.cancel()
+            await asyncio.gather(self._producer, return_exceptions=True)
+            self._finish(closed=True)
+            return
         if self._finish(closed=True) and self._producer is not None:
             self._producer.cancel()
 
     async def _wait_for_cleanup(self) -> None:
         if self._producer is not None:
             await asyncio.gather(self._producer, return_exceptions=True)
+        if self._observation.deferred_cleanup is not None:
+            await asyncio.shield(self._observation.deferred_cleanup)
         if self._close_error is not None:
             raise self._close_error
 
@@ -256,6 +298,7 @@ class StreamExecution:
 
     async def _drive(self) -> None:
         # One task keeps invocation and cleanup in the same async context.
+        caught_error: BaseException | None = None
         try:
             async with AsyncExitStack() as scope, aclosing(self._source(self._observation, scope)) as source:
                 while self._result is None:
@@ -263,17 +306,27 @@ class StreamExecution:
                     try:
                         chunk = await anext(source)
                     except StopAsyncIteration:
-                        if self._observation.captures_completion:
+                        if self._observation.captures_completion and not self._await_cleanup_on_close:
                             self._finish()
                         break
                     except (Exception, asyncio.CancelledError) as error:
+                        if self._await_cleanup_on_close:
+                            caught_error = error
+                            break
                         self._finish(error=error)
                     else:
                         if not response.done():
                             response.set_result(chunk)
-            self._finish()
+            if self._closing:
+                self._finish(closed=True)
+            elif caught_error is not None:
+                self._finish(error=caught_error)
+            else:
+                self._finish()
         except (Exception, asyncio.CancelledError) as error:
-            if not self._finish(error=error) and not isinstance(error, asyncio.CancelledError):
+            if self._closing:
+                self._finish(closed=True)
+            elif not self._finish(error=error) and not isinstance(error, asyncio.CancelledError):
                 if (
                     not self._observation.captures_completion
                     and self._result is not None
@@ -306,6 +359,7 @@ class StreamExecution:
             self._observation.outcome("output_validation"),
             self._observation.outcome("middleware_after"),
             code,
+            **self._observation.audit_metadata,
         )
         if self._timer is not None:
             self._timer.cancel()

@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use apcore::context::Context;
 use apcore::errors::{ErrorCode, ModuleError};
@@ -540,24 +540,6 @@ impl Step for SlowStep {
     }
 }
 
-struct EchoModule;
-
-#[async_trait]
-impl apcore::module::Module for EchoModule {
-    fn input_schema(&self) -> Value {
-        serde_json::json!({"type": "object"})
-    }
-    fn output_schema(&self) -> Value {
-        serde_json::json!({"type": "object"})
-    }
-    fn description(&self) -> &str {
-        "Step timeout fixture module"
-    }
-    async fn execute(&self, inputs: Value, _ctx: &Context<Value>) -> Result<Value, ModuleError> {
-        Ok(inputs)
-    }
-}
-
 async fn assert_timeout_case(id: &str) {
     let fixture = load_fixture("pipeline_hardening");
     let case = fixture_case(&fixture, id);
@@ -570,22 +552,24 @@ async fn assert_timeout_case(id: &str) {
         timeout_ms: input["timeout_ms"].as_u64().unwrap(),
         completed: completed.clone(),
     };
-    let registry = apcore::Registry::new();
-    registry
-        .register_module("fixture.module", Box::new(EchoModule))
-        .unwrap();
-    let mut strategy = apcore::builtin_steps::build_standard_strategy();
-    strategy
-        .insert_after(custom["after"].as_str().unwrap(), Box::new(step))
-        .unwrap();
-    let executor = apcore::Executor::with_strategy(registry, apcore::Config::default(), strategy);
-    let result = executor
-        .call("fixture.module", serde_json::json!({}), None, None)
-        .await;
+    let strategy = ExecutionStrategy::new("fixture", vec![Box::new(step)]).unwrap();
+    let mut context = PipelineContext::new(
+        "fixture.module",
+        serde_json::json!({}),
+        Context::anonymous(),
+        strategy.name(),
+    );
+    context.output = Some(serde_json::json!({}));
+    let result = apcore::PipelineEngine::run(&strategy, &mut context).await;
     let expected = &case["expected"];
     if let Some(code) = expected.get("call_error_code") {
         let error = result.expect_err("step exceeding its deadline must fail the call");
-        assert_eq!(serde_json::json!(error.code.wire_str()), *code, "case {id}");
+        assert_eq!(error.code, ErrorCode::PipelineStepError, "case {id}");
+        assert_eq!(
+            json!(error.unwrap_pipeline_step_error().unwrap().wire_code()),
+            *code,
+            "case {id}"
+        );
         assert_eq!(completed.load(Ordering::SeqCst), 0, "case {id}");
     } else if let Some(succeeds) = expected.get("call_succeeds") {
         assert_eq!(
@@ -593,7 +577,7 @@ async fn assert_timeout_case(id: &str) {
             *succeeds,
             "case {id}: {result:?}"
         );
-        assert_eq!(result.unwrap(), serde_json::json!({}), "case {id}");
+        assert_eq!(result.unwrap().0, Some(serde_json::json!({})), "case {id}");
         assert_eq!(completed.load(Ordering::SeqCst), 1, "case {id}");
     } else {
         panic!("case {id}: unhandled timeout expectation");

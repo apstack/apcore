@@ -33,9 +33,9 @@ import { describe, it, expect, vi } from 'vitest';
 import {
   EventEmitter,
   WebhookSubscriber,
-} from '../src/events/index.js';
-import { CircuitBreakerWrapper, CircuitState } from '../src/events/circuit-breaker.js';
-import type { ApCoreEvent, EventSubscriber } from '../src/events/index.js';
+} from './legacy-events/index.js';
+import { CircuitBreakerWrapper, CircuitState } from './legacy-events/circuit-breaker.js';
+import type { ApCoreEvent, EventSubscriber } from './legacy-events/index.js';
 
 // ---------------------------------------------------------------------------
 // Helpers

@@ -14,9 +14,10 @@ from typing import Any
 
 import pytest
 
+from apcore import AllowAllAuthorizer, NoopAuditSink
 from apcore.cancel import CancelToken, ExecutionCancelledError
 from apcore.context import Context
-from apcore.errors import ApprovalDeniedError, ModuleExecuteError
+from apcore.errors import ApprovalDeniedError
 from apcore.executor import Executor
 from apcore.middleware import Middleware
 from apcore.registry import Registry
@@ -67,7 +68,7 @@ class TestCancelTokenAtCallChainGuard:
         module = _NoopModule()
         reg = Registry()
         reg.register("test.noop", module)
-        executor = Executor(registry=reg)
+        executor = Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg)
 
         token = CancelToken()
         token.cancel()
@@ -97,29 +98,26 @@ class _PlainModule:
         return {"ok": True}
 
 
-class TestMiddlewareChainErrorUnwrap:
+class TestGovernedTypedError:
     @pytest.mark.asyncio
-    async def test_typed_cause_propagates_unwrapped(self) -> None:
-        reg = Registry()
-        reg.register("test.plain", _PlainModule())
-        executor = Executor(registry=reg)
-        executor.use(_RaisingApprovalMiddleware())
+    async def test_typed_module_error_reaches_caller_and_observer_unchanged(self) -> None:
+        from apcore.approval import ApprovalResult
 
-        # The caller MUST receive ApprovalDeniedError unchanged, NOT a
-        # generic ModuleExecuteError that swallows the typed cause.
-        with pytest.raises(ApprovalDeniedError):
+        expected = ApprovalDeniedError(ApprovalResult(status="rejected"), module_id="test.plain")
+        observed = []
+
+        class TypedFailure(_PlainModule):
+            async def execute(self, inputs: dict[str, Any], context: Context) -> dict[str, Any]:
+                raise expected
+
+        class Observer(Middleware):
+            def on_error(self, module_id, inputs, error, context):
+                observed.append(error)
+
+        registry = Registry()
+        registry.register("test.plain", TypedFailure())
+        executor = Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink()).use(Observer())
+        with pytest.raises(ApprovalDeniedError) as caught:
             await executor.call_async("test.plain", {})
-
-    @pytest.mark.asyncio
-    async def test_unwrap_does_not_collapse_to_module_execute_error(self) -> None:
-        reg = Registry()
-        reg.register("test.plain", _PlainModule())
-        executor = Executor(registry=reg)
-        executor.use(_RaisingApprovalMiddleware())
-
-        try:
-            await executor.call_async("test.plain", {})
-        except ModuleExecuteError as exc:
-            pytest.fail(f"Caller received generic ModuleExecuteError instead of typed cause: {exc!r}")
-        except ApprovalDeniedError:
-            pass  # expected
+        assert caught.value is expected
+        assert observed == [expected]

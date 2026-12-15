@@ -1,7 +1,7 @@
 {
   "name": "apcore-js",
-  "version": "0.34.1",
-  "description": "Build once, invoke by code or AI — with schema, ACL, approval, and audit enforced at every call",
+  "version": "0.35.0-rc.0",
+  "description": "Cross-language capability governance standard library with a pure-memory reference runtime",
   "type": "module",
   "main": "./dist/index.js",
   "browser": "./dist/index.js",
@@ -15,37 +15,13 @@
       "types": "./dist/core.d.ts",
       "default": "./dist/core.js"
     },
-    "./full": {
-      "types": "./dist/full.d.ts",
-      "node": "./dist/full.js"
-    },
     "./context-keys": {
       "types": "./dist/context-keys.d.ts",
       "default": "./dist/context-keys.js"
     },
-    "./config": {
-      "types": "./dist/config-entry.d.ts",
-      "node": "./dist/config-entry.js"
-    },
-    "./discovery": {
-      "types": "./dist/discovery.d.ts",
-      "node": "./dist/discovery.js"
-    },
-    "./sys-modules": {
-      "types": "./dist/sys-modules/entry.d.ts",
-      "node": "./dist/sys-modules/entry.js"
-    },
-    "./events": {
-      "types": "./dist/events/entry.d.ts",
-      "node": "./dist/events/entry.js"
-    },
-    "./observability": {
-      "types": "./dist/observability/portable.d.ts",
-      "default": "./dist/observability/portable.js"
-    },
-    "./compiler": {
-      "types": "./dist/compiler.d.ts",
-      "node": "./dist/compiler.js"
+    "./perception": {
+      "types": "./dist/perception/index.d.ts",
+      "default": "./dist/perception/index.js"
     }
   },
   "sideEffects": false,
@@ -56,7 +32,7 @@
   "scripts": {
     "generate:version": "node scripts/generate-version.js",
     "prepare": "node scripts/generate-version.js",
-    "build": "node scripts/generate-version.js && tsc -p tsconfig.build.json",
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && node scripts/generate-version.js && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit && pnpm run typecheck:examples",
     "typecheck:examples": "tsc -p tsconfig.examples.json",
     "test": "vitest run",
@@ -65,7 +41,7 @@
     "lint": "biome lint src tests",
     "lint:fix": "biome lint --write src tests",
     "format": "biome format --write src tests",
-    "prepublishOnly": "pnpm run build"
+    "prepack": "pnpm run build"
   },
   "engines": {
     "node": ">=20.0.0"
@@ -97,16 +73,7 @@
   "license": "Apache-2.0",
   "dependencies": {
     "@sinclair/typebox": "^0.34.0",
-    "js-yaml": "^4.3.2",
     "uuid": "^11.1.1"
-  },
-  "peerDependencies": {
-    "typescript": "^5.5.0"
-  },
-  "peerDependenciesMeta": {
-    "typescript": {
-      "optional": true
-    }
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",
@@ -114,6 +81,7 @@
     "@types/node": "^20.0.0",
     "@vitest/coverage-v8": "^5.1.0",
     "apdev-js": "0.2.6",
+    "js-yaml": "^4.3.2",
     "typescript": "^5.5.0",
     "vitest": "^5.1.0"
   }

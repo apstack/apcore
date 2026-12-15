@@ -25,10 +25,13 @@
  *     returned instance, not on the passed-in one.
  */
 
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { legacyExecutorSettings } from './fixtures/node-host.js';
 import { describe, it, expect } from 'vitest';
 import { Executor } from '../src/executor.js';
 import { Context, Identity } from '../src/context.js';
-import { Config } from '../src/config.js';
+import { TestConfig as Config } from './fixtures/settings-input.js';
 import { CancelToken } from '../src/cancel.js';
 import {
   CallDepthExceededError,
@@ -68,7 +71,7 @@ async function makeRegistry(moduleId = 'test.echo'): Promise<Registry> {
 }
 
 async function makeExecutor(moduleId = 'test.echo', config: Config | null = null): Promise<Executor> {
-  return new Executor({ registry: await makeRegistry(moduleId), config });
+  return new Executor({ registry: await makeRegistry(moduleId), settings: legacyExecutorSettings(config), authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
 }
 
 // ---------------------------------------------------------------------------
@@ -305,7 +308,7 @@ describe('Contract: Executor binding to Context', () => {
 
   it('core_executor.binding.error.CONTEXT_BINDING_ERROR: cross-executor conflict raises ContextBindingError', async () => {
     const exA = await makeExecutor();
-    const exB = new Executor({ registry: await makeRegistry() });
+    const exB = new Executor({ registry: await makeRegistry(), authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const ctx = Context.create();
     const boundA = ctx._withExecutor(exA);
     expect(boundA.executor).toBe(exA);

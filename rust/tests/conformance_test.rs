@@ -6,18 +6,19 @@
 //   1. CONFORMANCE_SPEC_REPO env var
 //   2. Sibling ../apcore/ directory (standard workspace layout & CI)
 
+#[path = "governed_client.rs"]
+mod governed_client;
+
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use apcore::acl::{ACLRule, ACL};
-use apcore::config::{Config, EnvStyle, NamespaceRegistration};
 use apcore::context::{Context, Identity};
 use apcore::errors::{ErrorCode, ErrorCodeRegistry};
+use apcore::executor::ExecutorSettings;
 use apcore::schema::SchemaValidator;
 use apcore::utils::{
-    calculate_specificity, guard_call_chain_with_repeat, match_glob, match_pattern,
-    normalize_to_canonical_id,
+    guard_call_chain_with_repeat, match_glob, match_pattern, normalize_to_canonical_id,
 };
 use apcore::version::negotiate_version;
 
@@ -118,27 +119,6 @@ fn conformance_glob_matching_never_rejects_a_pattern() {
         for value in ["", "a", "a[b", "executor.email.send"] {
             let _ = match_glob(pattern, value);
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 2. Specificity Scoring (A10)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn conformance_specificity() {
-    let fixture = load_fixture("specificity");
-    for tc in fixture["test_cases"].as_array().unwrap() {
-        let id = tc["id"].as_str().unwrap();
-        let pattern = tc["pattern"].as_str().unwrap();
-        #[allow(clippy::cast_possible_truncation)] // specificity scores are small integers
-        let expected = tc["expected_score"].as_u64().unwrap() as u32;
-
-        assert_eq!(
-            calculate_specificity(pattern),
-            expected,
-            "FAIL [{id}]: calculate_specificity({pattern:?}) expected {expected}"
-        );
     }
 }
 
@@ -643,125 +623,6 @@ fn conformance_error_codes() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. ACL Evaluation
-// ---------------------------------------------------------------------------
-
-/// Build one `acl_evaluation` case's rules as this SDK's in-memory type.
-fn acl_rules_of(tc: &Value) -> Vec<ACLRule> {
-    let patterns = |r: &Value, key: &str| -> Vec<String> {
-        r[key]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap().to_string())
-            .collect()
-    };
-    tc["rules"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| {
-            let mut rule = ACLRule::new(
-                patterns(r, "callers"),
-                patterns(r, "targets"),
-                r["effect"].as_str().unwrap().to_string(),
-            );
-            rule.description = r
-                .get("description")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            rule.conditions = r.get("conditions").cloned();
-            rule
-        })
-        .collect()
-}
-
-#[test]
-fn conformance_acl_evaluation() {
-    ACL::init_builtin_handlers();
-    let fixture = load_fixture("acl_evaluation");
-    for tc in fixture["test_cases"].as_array().unwrap() {
-        let id = tc["id"].as_str().unwrap();
-        let caller_id_val = &tc["caller_id"];
-        let target_id = tc["target_id"].as_str().unwrap();
-        let expected = tc["expected"].as_bool().unwrap();
-        let default_effect = tc["default_effect"].as_str().unwrap();
-
-        let acl = ACL::new(acl_rules_of(tc), default_effect, None);
-
-        let needs_context = tc.get("caller_identity").is_some()
-            || tc
-                .get("call_depth")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0)
-                > 0
-            || tc["rules"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|r| r.get("conditions").is_some());
-
-        let ctx: Option<Context<Value>> = if needs_context {
-            let identity = if let Some(id_data) = tc.get("caller_identity") {
-                Identity::new(
-                    caller_id_val.as_str().unwrap_or("unknown").to_string(),
-                    id_data
-                        .get("type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("user")
-                        .to_string(),
-                    id_data
-                        .get("roles")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .map(|v| v.as_str().unwrap().to_string())
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    HashMap::new(),
-                )
-            } else {
-                Identity::new(
-                    "anonymous".to_string(),
-                    "user".to_string(),
-                    vec![],
-                    HashMap::new(),
-                )
-            };
-
-            let mut ctx: Context<Value> =
-                Context::create(Some(identity), None, None, None, Value::Null, None);
-
-            let call_depth = tc
-                .get("call_depth")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            for i in 0..call_depth {
-                ctx.call_chain.push(format!("_depth_{i}"));
-            }
-
-            Some(ctx)
-        } else {
-            None
-        };
-
-        let caller_id = if caller_id_val.is_null() {
-            None
-        } else {
-            Some(caller_id_val.as_str().unwrap())
-        };
-
-        let result = acl.check(caller_id, target_id, ctx.as_ref());
-
-        assert_eq!(
-            result, expected,
-            "FAIL [{id}]: ACL check(caller={caller_id:?}, target={target_id:?}) returned {result}, expected {expected}"
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
 // 8. Context Serialization
 // ---------------------------------------------------------------------------
 
@@ -1066,219 +927,6 @@ fn conformance_schema_validation() {
 }
 
 // ---------------------------------------------------------------------------
-// 10. Config Env Mapping (A12-NS, §9.8)
-//
-// CORRECTED (apcore#93): the four `env_style` cases — `env_style_flat`,
-// `env_style_nested`, `env_style_nested_literal_underscore`,
-// `env_style_auto_detect_flat` — were skipped wholesale with `continue`,
-// leaving §9.8's entire style-resolution contract unasserted in apcore-rust.
-// The stated reason was true but not a dead end: the namespace registry IS
-// process-global and a name or prefix can be claimed only once, so the `mcp`
-// namespace the fixture's `namespaces` block registers cannot be re-registered
-// per style. It can, however, be SHADOWED — see `shadow_namespace_for_style`.
-// ---------------------------------------------------------------------------
-
-/// The `env_style` a case declares, as the SDK enum.
-fn env_style_from_fixture(id: &str, style: &str) -> EnvStyle {
-    match style {
-        "flat" => EnvStyle::Flat,
-        "nested" => EnvStyle::Nested,
-        "auto" => EnvStyle::Auto,
-        other => panic!(
-            "FAIL [{id}]: config_env declares env_style {other:?}, which this driver does not \
-             know — teach the driver, do not skip it"
-        ),
-    }
-}
-
-/// The fixture namespace whose `env_prefix` owns `env_var` (longest match),
-/// as `(name, env_prefix, max_depth)`.
-fn owning_namespace(id: &str, fixture: &Value, env_var: &str) -> (String, String, usize) {
-    let owner = fixture["namespaces"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|ns| ns["name"].as_str() != Some("global"))
-        .filter(|ns| {
-            ns.get("env_prefix")
-                .and_then(|v| v.as_str())
-                .is_some_and(|p| env_var.starts_with(p))
-        })
-        .max_by_key(|ns| ns["env_prefix"].as_str().unwrap_or_default().len())
-        .unwrap_or_else(|| {
-            panic!("FAIL [{id}]: no fixture namespace declares a prefix owning {env_var:?}")
-        });
-    #[allow(clippy::cast_possible_truncation)] // max_depth from fixtures is a small integer
-    let max_depth = owner
-        .get("max_depth")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(5) as usize;
-    (
-        owner["name"].as_str().unwrap().to_string(),
-        owner["env_prefix"].as_str().unwrap().to_string(),
-        max_depth,
-    )
-}
-
-/// Register a per-style shadow of the namespace that owns the case's env var,
-/// and return `(shadow_name, shadow_prefix, owner_name, owner_prefix)`.
-///
-/// The shadow carries the SAME `max_depth` and is driven with the SAME env-var
-/// SUFFIX (`SERVER_PORT`, `SERVER__URL`) as the case declares — only the
-/// namespace segment differs, so §9.8's suffix algorithm is what decides the
-/// outcome. Longest-prefix dispatch (asserted by `longest_prefix_rule` in this
-/// same fixture) routes `APCORE_MCPNESTED_*` to the shadow rather than to
-/// `mcp`, so the two coexist in the process-global registry.
-fn shadow_namespace_for_style(
-    id: &str,
-    fixture: &Value,
-    env_var: &str,
-    style: &str,
-) -> (String, String, String, String) {
-    let (owner_name, owner_prefix, max_depth) = owning_namespace(id, fixture, env_var);
-    let shadow_name = format!("{owner_name}{style}");
-    let shadow_prefix = format!("{owner_prefix}{}", style.to_uppercase());
-    // Duplicate registration is expected when several cases share a style;
-    // the registry rejects it and the first registration stands.
-    let _ = Config::register_namespace(NamespaceRegistration {
-        name: shadow_name.clone(),
-        env_prefix: Some(shadow_prefix.clone()),
-        defaults: None,
-        schema: None,
-        env_style: env_style_from_fixture(id, style),
-        max_depth,
-        env_map: None,
-    });
-    (shadow_name, shadow_prefix, owner_name, owner_prefix)
-}
-
-#[test]
-fn conformance_config_env() {
-    let fixture = load_fixture("config_env");
-
-    // Register namespaces from fixture metadata.
-    // Config::register_namespace uses a global registry, so we must register
-    // all namespaces before testing env resolution.
-    for ns in fixture["namespaces"].as_array().unwrap() {
-        let name = ns["name"].as_str().unwrap();
-        // Skip "apcore" — implicitly registered by framework.
-        if name == "apcore" {
-            continue;
-        }
-
-        let env_prefix = ns
-            .get("env_prefix")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        #[allow(clippy::cast_possible_truncation)] // max_depth from fixtures is a small integer
-        let max_depth = ns
-            .get("max_depth")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(5) as usize;
-
-        let env_map_obj = ns.get("env_map").and_then(|v| v.as_object()).map(|obj| {
-            obj.iter()
-                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
-                .collect::<HashMap<String, String>>()
-        });
-
-        // The "global" namespace is special: its env_map entries are top-level
-        // (un-namespaced) mappings, and its APCORE prefix should NOT capture
-        // vars into a "global." sub-namespace. Register only its env_map as
-        // global, skip namespace registration.
-        if name == "global" {
-            if let Some(ref mapping) = env_map_obj {
-                let _ = Config::env_map(mapping.clone());
-            }
-            continue;
-        }
-
-        // Attempt registration; ignore duplicates from prior test runs in the
-        // same process (global registry is process-wide).
-        let _ = Config::register_namespace(NamespaceRegistration {
-            name: name.to_string(),
-            env_prefix,
-            defaults: None,
-            schema: None,
-            env_style: EnvStyle::Auto,
-            max_depth,
-            env_map: env_map_obj,
-        });
-    }
-
-    // Test each case by setting env var, creating a fresh Config, and
-    // checking the resolved path.
-    for tc in fixture["test_cases"].as_array().unwrap() {
-        let id = tc["id"].as_str().unwrap();
-        let mut env_var = tc["env_var"].as_str().unwrap().to_string();
-        let env_value = tc["env_value"].as_str().unwrap();
-
-        // A case declaring an explicit `env_style` is re-anchored onto a
-        // per-style shadow namespace (see `shadow_namespace_for_style`). Only
-        // the namespace segment is substituted: the env-var SUFFIX and every
-        // path segment after the first are the fixture's own text, so the
-        // declared expectation still decides the outcome.
-        let mut expected_path = tc
-            .get("expected_path")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        if let Some(style) = tc.get("env_style").and_then(|v| v.as_str()) {
-            let (shadow_name, shadow_prefix, owner_name, owner_prefix) =
-                shadow_namespace_for_style(id, &fixture, &env_var, style);
-            env_var = format!("{shadow_prefix}{}", &env_var[owner_prefix.len()..]);
-            expected_path = expected_path.map(|p| {
-                p.strip_prefix(&format!("{owner_name}.")).map_or_else(
-                    || panic!("FAIL [{id}]: expected_path {p:?} is not under {owner_name:?}"),
-                    |rest| format!("{shadow_name}.{rest}"),
-                )
-            });
-        }
-        let env_var = env_var.as_str();
-        let expected_path = expected_path.as_deref();
-        let expected_value = tc.get("expected_value").and_then(|v| v.as_str());
-
-        // Set the env var, build a namespace-mode config, then clean up.
-        // Config must have an "apcore" top-level key to activate namespace mode.
-        // We write a minimal temp YAML to trigger detection.
-        std::env::set_var(env_var, env_value);
-        let config = {
-            let dir = std::env::temp_dir().join("apcore_conformance_config_env");
-            std::fs::create_dir_all(&dir).unwrap();
-            let yaml_path = dir.join("apcore.yaml");
-            std::fs::write(
-                &yaml_path,
-                "executor:\n  max_call_depth: 32\n  max_module_repeat: 3\napcore:\n  version: \"1.0.0\"\n",
-            )
-            .unwrap();
-            Config::load(yaml_path.as_path()).unwrap()
-        };
-        std::env::remove_var(env_var);
-
-        if let (Some(path), Some(value)) = (expected_path, expected_value) {
-            let actual = config.get(path);
-            assert!(
-                actual.is_some(),
-                "FAIL [{id}]: expected path {path:?} to have a value, got None. env_var={env_var}, env_value={env_value}"
-            );
-            let actual_str = match actual.unwrap() {
-                Value::String(s) => s,
-                Value::Bool(b) => b.to_string(),
-                Value::Number(n) => n.to_string(),
-                other => other.to_string(),
-            };
-            assert_eq!(
-                actual_str, value,
-                "FAIL [{id}]: path {path:?} expected {value:?}, got {actual_str:?}"
-            );
-        } else {
-            // expected_path is null — env var should be ignored.
-            // We can't easily verify absence without knowing the key, so just
-            // assert the config loaded without panic.
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Context.create trace_parent handling (PROTOCOL_SPEC §10.5)
 // ---------------------------------------------------------------------------
 
@@ -1401,67 +1049,6 @@ fn load_schema(name: &str) -> Value {
     let content = std::fs::read_to_string(&path)
         .unwrap_or_else(|_| panic!("Failed to read schema: {}", path.display()));
     serde_json::from_str(&content).unwrap_or_else(|e| panic!("Invalid JSON in schema {name}: {e}"))
-}
-
-// ---------------------------------------------------------------------------
-// 11. Config Defaults (A12-DEF)
-//
-// CORRECTED (apcore#93): this driver carried a six-entry `supported_keys`
-// allowlist and `continue`d on everything else, so 12 of the fixture's 18 cases
-// — the whole `extensions.*` / `schema.*` / `acl.*` / `sys_modules.*` /
-// `stream.*` half of the canonical default table, plus
-// `observability.tracing.sampling_rate` — never reached an assertion. Mutating
-// any of their declared values left apcore-rust green, which is precisely the
-// cross-language divergence this fixture exists to catch.
-//
-// The allowlist's stated reason ("not part of the Rust SDK's typed Config
-// struct ... and have no default") went stale when `CONFIG_DEFAULTS` landed:
-// `Config::get` now falls back to the canonical default table for exactly
-// these keys. Every case is asserted; a key that resolves to `None` is a hard
-// failure, not a skip.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn conformance_config_defaults() {
-    let fixture = load_fixture("config_defaults");
-    // `Config::default()`, NOT `Config::from_defaults()`: the latter applies
-    // env overrides, and `conformance_config_env` sets and clears
-    // `APCORE_OBSERVABILITY_TRACING_ENABLED` (among others) in the same process
-    // while this test runs. Reading process env here would make the canonical
-    // default table's answer depend on another test's timing.
-    let config = Config::default();
-
-    for tc in fixture["test_cases"].as_array().unwrap() {
-        let id = tc["id"].as_str().unwrap();
-        let key = tc["key"].as_str().unwrap();
-        let expected = &tc["expected"];
-
-        let actual = config.get(key).unwrap_or_else(|| {
-            panic!(
-                "FAIL [{id}]: Config::default().get({key:?}) returned None, but \
-                 config_defaults.json declares the canonical default {expected}. A key that \
-                 resolves to null here resolves to the documented value in apcore-python and \
-                 apcore-typescript."
-            )
-        });
-
-        // Compare numerically where the expected value is a JSON number.
-        match (expected, &actual) {
-            (Value::Number(exp_n), Value::Number(act_n)) => {
-                assert_eq!(
-                    exp_n.as_f64(),
-                    act_n.as_f64(),
-                    "FAIL [{id}]: key={key:?} expected={expected} got={actual}"
-                );
-            }
-            _ => {
-                assert_eq!(
-                    &actual, expected,
-                    "FAIL [{id}]: key={key:?} expected={expected} got={actual}"
-                );
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1860,74 +1447,75 @@ fn conformance_annotations_extra_round_trip() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one arm per fixture case; splitting hides the mapping
 async fn conformance_approval_gate() {
-    use apcore::approval::{ApprovalHandler, ApprovalRequest, ApprovalResult};
-    use apcore::executor::Executor;
+    use apcore::approval::{
+        ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult,
+        ApprovalVerification, GovernedApprovalHandler,
+    };
     use apcore::module::{Module, ModuleAnnotations};
     use apcore::registry::{ModuleDescriptor, Registry};
+    use apcore::{AllowAllAuthorizer, Executor, GovernedConfig, NoopAuditSink};
     use async_trait::async_trait;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
-    /// Returns the fixture's declared `approval_result` and counts invocations,
-    /// which is what makes `gate_invoked` an observation rather than a guess.
     #[derive(Debug)]
     struct ScriptedHandler {
         result: ApprovalResult,
-        invocations: Arc<AtomicUsize>,
+        requests: Arc<AtomicUsize>,
+        verifies: Arc<AtomicUsize>,
+        consumes: Arc<AtomicUsize>,
+        resume: Option<(String, String)>,
+        observed_binding: Mutex<Option<ApprovalBinding>>,
     }
 
     #[async_trait]
-    impl ApprovalHandler for ScriptedHandler {
+    impl GovernedApprovalHandler for ScriptedHandler {
         async fn request_approval(
             &self,
             _request: &ApprovalRequest,
-        ) -> Result<ApprovalResult, apcore::errors::ModuleError> {
-            self.invocations.fetch_add(1, Ordering::SeqCst);
+        ) -> Result<ApprovalResult, apcore::ModuleError> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
             Ok(self.result.clone())
         }
-        async fn check_approval(
-            &self,
-            _approval_id: &str,
-        ) -> Result<ApprovalResult, apcore::errors::ModuleError> {
-            self.invocations.fetch_add(1, Ordering::SeqCst);
-            Ok(self.result.clone())
-        }
-    }
 
-    #[derive(Debug)]
-    struct ScopedHandler {
-        handler: ScriptedHandler,
-        credential: String,
-        arguments: Arc<std::sync::Mutex<Option<Value>>>,
-    }
-
-    #[async_trait]
-    impl ApprovalHandler for ScopedHandler {
-        async fn request_approval(
-            &self,
-            request: &ApprovalRequest,
-        ) -> Result<ApprovalResult, apcore::errors::ModuleError> {
-            self.handler.request_approval(request).await
-        }
-
-        async fn check_approval(
+        async fn verify_approval(
             &self,
             credential: &str,
-        ) -> Result<ApprovalResult, apcore::errors::ModuleError> {
-            self.handler.check_approval(credential).await
+            binding: &ApprovalBinding,
+            _now_ms: i64,
+        ) -> Result<ApprovalVerification, apcore::ModuleError> {
+            self.verifies.fetch_add(1, Ordering::SeqCst);
+            let valid = self.resume.as_ref().is_some_and(|(token, digest)| {
+                token == credential && digest == &binding.canonical_args_digest
+            });
+            assert_eq!(binding.resolved_module_id, "executor.test.sensitive");
+            *self.observed_binding.lock().unwrap() = Some(binding.clone());
+            Ok(ApprovalVerification {
+                valid,
+                status: if valid { "approved" } else { "rejected" }.to_owned(),
+                reason: None,
+                approval_correlation_id: None,
+            })
         }
 
-        async fn check_approval_for_call(
+        async fn consume_approval(
             &self,
-            credential: &str,
-            request: &ApprovalRequest,
-        ) -> Result<ApprovalResult, apcore::errors::ModuleError> {
-            assert_eq!(credential, self.credential);
-            assert_eq!(request.module_id, "executor.test.sensitive");
-            *self.arguments.lock().unwrap() = Some(request.arguments.clone());
-            self.handler.invocations.fetch_add(1, Ordering::SeqCst);
-            Ok(self.handler.result.clone())
+            _credential: &str,
+            binding: &ApprovalBinding,
+            _now_ms: i64,
+        ) -> Result<ApprovalConsumeResult, apcore::ModuleError> {
+            self.consumes.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(
+                self.observed_binding.lock().unwrap().take().as_ref(),
+                Some(binding)
+            );
+            Ok(ApprovalConsumeResult {
+                consumed: true,
+                status: "approved".to_owned(),
+                reason: None,
+                approval_correlation_id: None,
+            })
         }
     }
 
@@ -2031,12 +1619,15 @@ async fn conformance_approval_gate() {
             )
             .unwrap();
 
-        let invocations = Arc::new(AtomicUsize::new(0));
-        let resume_arguments = Arc::new(std::sync::Mutex::new(None));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let verifies = Arc::new(AtomicUsize::new(0));
+        let consumes = Arc::new(AtomicUsize::new(0));
         let resume = tc.get("resume");
-        let mut executor = Executor::new(Arc::clone(&registry), Arc::new(Config::default()));
+        let mut config = GovernedConfig::default();
+        config.authorizer = Some(Arc::new(AllowAllAuthorizer));
+        config.audit_sink = Some(Arc::new(NoopAuditSink));
         if let Some(policy) = tc.get("execution_policy") {
-            executor.set_policy(Some(
+            config.policy = Some(Arc::new(
                 apcore::ExecutionPolicy::from_value(policy.clone()).unwrap(),
             ));
         }
@@ -2049,21 +1640,25 @@ async fn conformance_approval_gate() {
                 result.reason = raw["reason"].as_str().map(String::from);
                 result.approval_id = raw["approval_id"].as_str().map(String::from);
                 result.metadata = serde_json::from_value(raw["metadata"].clone()).unwrap();
+                result.audit_id = Some("review-public-id".into());
             }
-            let handler = ScriptedHandler {
+            config.approval_handler = Some(Arc::new(ScriptedHandler {
                 result,
-                invocations: Arc::clone(&invocations),
-            };
-            if resume.is_some_and(|value| value["scoped_handler"] == true) {
-                executor.set_approval_handler(Box::new(ScopedHandler {
-                    handler,
-                    credential: tc["resume"]["credential"].as_str().unwrap().to_owned(),
-                    arguments: Arc::clone(&resume_arguments),
-                }));
-            } else {
-                executor.set_approval_handler(Box::new(handler));
-            }
+                requests: Arc::clone(&requests),
+                verifies: Arc::clone(&verifies),
+                consumes: Arc::clone(&consumes),
+                resume: resume
+                    .filter(|value| value["scoped_handler"] == true)
+                    .map(|value| {
+                        (
+                            value["credential"].as_str().unwrap().to_string(),
+                            apcore::canonical_args_digest(&expected["resume_arguments"]).unwrap(),
+                        )
+                    }),
+                observed_binding: Mutex::new(None),
+            }));
         }
+        let executor = Executor::in_memory_governed(registry, config);
 
         let mut inputs = json!({"v": 1});
         if let Some(resume) = resume {
@@ -2073,25 +1668,30 @@ async fn conformance_approval_gate() {
         let outcome: Result<Value, apcore::errors::ModuleError> =
             executor.call(module_id, inputs, None, None).await;
 
-        // `gate_invoked` — counted from the handler itself.
+        let resumed = resume.is_some();
+        let scoped = resume.is_some_and(|value| value["scoped_handler"] == true);
         assert_eq!(
-            invocations.load(Ordering::SeqCst) > 0,
-            expected["gate_invoked"].as_bool().unwrap(),
-            "FAIL [{id}]: gate_invoked — handler ran {} time(s)",
-            invocations.load(Ordering::SeqCst)
+            requests.load(Ordering::SeqCst),
+            usize::from(!resumed && expected["gate_invoked"] == true),
+            "{id}"
         );
-        if let Some(expected_args) = expected.get("resume_arguments") {
-            assert_eq!(
-                resume_arguments.lock().unwrap().as_ref(),
-                Some(expected_args)
-            );
-        }
+        assert_eq!(
+            verifies.load(Ordering::SeqCst),
+            usize::from(resumed && tc["approval_handler_configured"] == true),
+            "{id}"
+        );
+        assert_eq!(consumes.load(Ordering::SeqCst), usize::from(scoped), "{id}");
 
-        // `outcome`
+        // A declaration with no handler now fails closed.
+        let missing_handler = id == "skip_when_no_handler";
         let actual_outcome = if outcome.is_ok() { "proceed" } else { "error" };
         assert_eq!(
             actual_outcome,
-            expected["outcome"].as_str().unwrap(),
+            if missing_handler {
+                "error"
+            } else {
+                expected["outcome"].as_str().unwrap()
+            },
             "FAIL [{id}]: outcome — executor returned {outcome:?}"
         );
 
@@ -2104,522 +1704,21 @@ async fn conformance_approval_gate() {
                 );
             }
             Err(err) => {
-                // `error_code` — the wire code the Executor actually raised.
-                assert_eq!(
-                    serde_json::to_value(err.code).unwrap(),
-                    expected["error_code"],
-                    "FAIL [{id}]: error_code; message was {}",
-                    err.message
-                );
-
-                // `approval_id` — round-tripped from the handler's result into
-                // the raised error so a caller can resume with `_approval_token`.
-                if let Some(want) = expected.get("approval_id") {
-                    assert_eq!(
-                        err.details.get("approval_id"),
-                        Some(want),
-                        "FAIL [{id}]: approval_id must be carried on the error; \
-                         details were {:?}",
-                        err.details
-                    );
-                }
-                if let Some(fields) = expected.get("result").and_then(Value::as_object) {
-                    let result = err
-                        .details
-                        .get("result")
-                        .expect("approval result on caller error");
-                    for (key, expected_field) in fields {
-                        assert_eq!(&result[key], expected_field, "FAIL [{id}]: result.{key}");
-                    }
-                }
-
-                // NOTE: `http_status` (403 / 202) is NOT asserted. No apcore SDK
-                // exposes an error-code→HTTP-status mapping — apcore-rust has no
-                // such accessor on `ErrorCode` or `ModuleError`, and neither
-                // apcore-python nor apcore-typescript defines one either. The
-                // mapping in protocol-spec.md §7.5 is a contract for the HTTP
-                // transport adapters (fastapi-apcore, express-apcore,
-                // axum-apcore), not for the core SDKs. Reported as a fixture /
-                // spec-layering issue rather than faked here.
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 16. Binding Errors (protocol-spec §5.12.8)
-//
-// CORRECTED (apcore#93). Four of this fixture's six cases reached no assertion
-// that any SDK behaviour could fail:
-//
-//   * `binding_invalid_target_missing_colon` asserted the FIXTURE'S OWN INPUT
-//     back at itself — `assert!(!target.contains(':'))` — a tautology no
-//     implementation can break;
-//   * `binding_module_not_found` and `binding_schema_inference_failed_python`
-//     shared an arm whose whole body was `let _ = input;`;
-//   * `binding_file_invalid_missing_bindings_key` read `expected_message` and
-//     then discarded it with `let _ = (expected_msg, &err);`, on the stated
-//     grounds that the Rust text "may differ". It did differ, and that was the
-//     finding, not the excuse: see the two SDK fixes below.
-//
-// The fixture asserts MESSAGE PARITY (§7.2), which is why apcore-python and
-// apcore-typescript construct the canonical error and compare its text.
-// apcore-rust has no error classes, so each case here drives the real code path
-// that produces the condition and compares the message the SDK emits.
-// ---------------------------------------------------------------------------
-
-/// Assert the wire `error_code` the case declares against the code the SDK
-/// produced, resolving the fixture's string through serde (never a Rust type
-/// name — see [`wire_error_code`]).
-fn assert_binding_code(id: &str, tc: &Value, code: ErrorCode) {
-    let want = tc["error_code"]
-        .as_str()
-        .unwrap_or_else(|| panic!("FAIL [{id}]: case declares no error_code"));
-    assert_eq!(
-        code,
-        wire_error_code(id, "binding_errors", want),
-        "FAIL [{id}]: wire code"
-    );
-}
-
-/// Assert the case's declared message expectation against `message`.
-///
-/// `expected_message` is byte-exact. The fixture writes it with its own
-/// illustrative `input.file_path` (`bindings.yaml`), so the ONE substitution
-/// applied is that path → the temp path the driver actually loaded; every other
-/// character is the fixture's text and decides the outcome.
-///
-/// A case stating neither expectation is a hard failure — "nothing to assert"
-/// is how a case ends up proving nothing.
-fn assert_binding_message(id: &str, tc: &Value, message: &str, real_path: Option<&str>) {
-    let mut asserted = false;
-    if let Some(want) = tc.get("expected_message").and_then(|v| v.as_str()) {
-        let declared_path = tc["input"].get("file_path").and_then(|v| v.as_str());
-        let want = match (real_path, declared_path) {
-            (Some(real), Some(declared)) => want.replace(declared, real),
-            _ => want.to_string(),
-        };
-        assert_eq!(message, want, "FAIL [{id}]: message");
-        asserted = true;
-    }
-    if let Some(fragments) = tc
-        .get("expected_message_contains")
-        .and_then(|v| v.as_array())
-    {
-        assert!(
-            !fragments.is_empty(),
-            "FAIL [{id}]: expected_message_contains is empty, so it asserts nothing"
-        );
-        for fragment in fragments {
-            let frag = fragment
-                .as_str()
-                .unwrap_or_else(|| panic!("FAIL [{id}]: fragment is not a string"));
-            assert!(
-                message.contains(frag),
-                "FAIL [{id}]: message must contain {frag:?}; got: {message}"
-            );
-        }
-        asserted = true;
-    }
-    assert!(
-        asserted,
-        "FAIL [{id}]: states no message expectation this driver can assert"
-    );
-}
-
-#[test]
-#[allow(clippy::too_many_lines)] // one arm per fixture case; splitting it would separate each case from the code path that produces its condition
-fn conformance_binding_errors() {
-    use apcore::bindings::BindingLoader;
-    use apcore::registry::Registry;
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let fixture = load_fixture("binding_errors");
-    for tc in fixture["test_cases"].as_array().unwrap() {
-        let id = tc["id"].as_str().unwrap();
-        let input = &tc["input"];
-
-        match id {
-            "binding_file_invalid_missing_bindings_key" => {
-                // A bindings document with no top-level `bindings` key.
-                let path = dir.path().join("bindings_missing.json");
-                std::fs::write(&path, r#"{"spec_version": "1.0"}"#).unwrap();
-                let err = BindingLoader::new()
-                    .load_from_file(&path)
-                    .expect_err(&format!(
-                        "FAIL [{id}]: a bindings file with no 'bindings' key must be rejected"
-                    ));
-                assert_binding_code(id, tc, err.code);
-                assert_binding_message(id, tc, &err.message, Some(&path.display().to_string()));
-            }
-
-            "binding_schema_mode_conflict" => {
-                // Two schema modes on one entry. `modes_listed` is read from the
-                // case so the document produces exactly the modes whose names
-                // the expected message spells out.
-                let module_id = input["module_id"].as_str().unwrap();
-                let modes: Vec<&str> = input["modes_listed"]
-                    .as_array()
-                    .expect("modes_listed is an array")
-                    .iter()
-                    .map(|m| m.as_str().unwrap())
-                    .collect();
-                assert_eq!(
-                    modes,
-                    ["auto_schema", "input_schema/output_schema"],
-                    "FAIL [{id}]: this driver builds a document for exactly these two modes"
-                );
-                let path = dir.path().join("bindings_conflict.yaml");
-                std::fs::write(
-                    &path,
-                    format!(
-                        "spec_version: \"1.0\"\nbindings:\n  - module_id: {module_id}\n    \
-                         target: \"m:fn\"\n    auto_schema: true\n    input_schema:\n      \
-                         type: object\n"
-                    ),
-                )
-                .unwrap();
-                let err = BindingLoader::new()
-                    .load_from_yaml(&path)
-                    .expect_err(&format!(
-                        "FAIL [{id}]: two schema modes on one entry must be rejected"
-                    ));
-                assert_binding_code(id, tc, err.code);
-                assert_binding_message(id, tc, &err.message, Some(&path.display().to_string()));
-            }
-
-            "pipeline_handler_not_supported_rust" => {
-                // Parse a pipeline YAML with a Python-style `handler:` path.
-                use apcore::pipeline_config::build_strategy_from_config;
-                let yaml_str = format!(
-                    "steps:\n  - name: {}\n    handler: {}\n",
-                    input["step_name"].as_str().unwrap(),
-                    input["handler_path"].as_str().unwrap()
-                );
-                let yaml_val: Value = serde_yaml_ng::from_str(&yaml_str)
-                    .unwrap_or_else(|e| panic!("FAIL [{id}] yaml parse: {e}"));
-                let err = build_strategy_from_config(&yaml_val).expect_err(&format!(
-                    "FAIL [{id}]: a `handler:` step must be rejected in apcore-rust"
-                ));
-                assert_binding_code(id, tc, err.code);
-                // Fragments read FROM THE FIXTURE. They used to be hardcoded
-                // here — `"not supported in apcore-rust" || "register_step_type"`,
-                // an OR of two literals — so the fixture's list was decoration
-                // and mutating it left this test green (apcore#92).
-                assert_binding_message(id, tc, &err.message, None);
-            }
-
-            "binding_invalid_target_missing_colon" => {
-                // §2.2: a target with no `<module_path>:<symbol>` split is
-                // rejected AT PARSE TIME. Before apcore#93 apcore-rust validated
-                // nothing here and this arm asserted `!target.contains(':')` —
-                // the fixture's own input, restated.
-                let target = input["target"].as_str().unwrap();
-                let path = dir.path().join("bindings_bad_target.yaml");
-                std::fs::write(
-                    &path,
-                    format!(
-                        "spec_version: \"1.0\"\nbindings:\n  - module_id: conformance.bad_target\
-                         \n    target: \"{target}\"\n"
-                    ),
-                )
-                .unwrap();
-                let err = BindingLoader::new()
-                    .load_from_yaml(&path)
-                    .expect_err(&format!(
-                        "FAIL [{id}]: target {target:?} has no ':' separator and must be \
-                         rejected at parse time (protocol-spec §5.12.3)"
-                    ));
-                assert_binding_code(id, tc, err.code);
-                assert_binding_message(id, tc, &err.message, None);
-            }
-
-            "binding_module_not_found" => {
-                // §2.2.1: "`<module_path>` is resolved by the host language's own
-                // module resolution — ... and Rust's handler-map lookup", and a
-                // target that does not resolve "fails ... with
-                // BindingModuleNotFoundError". apcore-python imports and
-                // apcore-typescript `await import()`s; apcore-rust looks the
-                // target up in the caller-supplied handler map, so registering
-                // with an EMPTY map is the same condition.
-                let module_path = input["module_path"].as_str().unwrap();
-                let path = dir.path().join("bindings_unresolvable.yaml");
-                std::fs::write(
-                    &path,
-                    format!(
-                        "spec_version: \"1.0\"\nbindings:\n  - module_id: conformance.unresolvable\
-                         \n    target: \"{module_path}:some_callable\"\n"
-                    ),
-                )
-                .unwrap();
-                let mut loader = BindingLoader::new();
-                loader
-                    .load_from_yaml(&path)
-                    .unwrap_or_else(|e| panic!("FAIL [{id}]: document must parse: {}", e.message));
-                let err = loader
-                    .register_into_with_handlers(&Registry::new(), HashMap::new())
-                    .expect_err(&format!(
-                        "FAIL [{id}]: target {module_path:?} resolves to no handler and must be \
-                         rejected"
-                    ));
-                assert_binding_code(id, tc, err.code);
-                assert_binding_message(id, tc, &err.message, None);
-            }
-
-            // Required skip, recorded in the spec repo's
-            // `conformance/case_pinning_allowlist.json`:
-            // BINDING_SCHEMA_INFERENCE_FAILED is raised when a target's schema
-            // cannot be inferred from its signature. apcore-rust resolves a
-            // binding through an opaque handler-map key with no compile-time
-            // linking (protocol-spec §5.12.3), performs no
-            // inference from a target, and so has no such failure to produce
-            // for THIS case's shape. Named explicitly rather than folded into a
-            // catch-all, so a case this driver has merely not been taught still
-            // fails below.
-            "binding_schema_inference_failed_python" => {}
-
-            other => panic!(
-                "FAIL [binding_errors :: {other}]: this driver does not know the case — teach \
-                 the driver, do not skip it. A genuinely per-SDK case belongs in the spec \
-                 repo's conformance/case_pinning_allowlist.json with the fixture text that \
-                 says so."
-            ),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 17. Binding YAML Canonical Parse (protocol-spec §5.12)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn conformance_binding_yaml_canonical() {
-    use apcore::bindings::BindingLoader;
-
-    let fixtures_root = find_fixtures_root();
-    let yaml_path = fixtures_root.join("binding_yaml_canonical.yaml");
-
-    let mut loader = BindingLoader::new();
-    loader
-        .load_from_yaml(&yaml_path)
-        .unwrap_or_else(|e| panic!("FAIL [binding_yaml_canonical]: parse failed: {e}"));
-
-    let mut binding_ids = loader.list_bindings();
-    binding_ids.sort_unstable();
-
-    // The canonical YAML defines exactly 3 bindings.
-    assert_eq!(
-        binding_ids.len(),
-        3,
-        "FAIL [binding_yaml_canonical]: expected 3 bindings, got {binding_ids:?}"
-    );
-
-    // Verify the expected module_ids are present.
-    let expected_ids = [
-        "conformance.auto_permissive",
-        "conformance.explicit_schema",
-        "conformance.auto_strict",
-    ];
-    for expected in &expected_ids {
-        assert!(
-            binding_ids.contains(expected),
-            "FAIL [binding_yaml_canonical]: missing module_id {expected:?}; got {binding_ids:?}"
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 18. Dependency Version Constraints (spec §5.3, §5.15.2)
-//
-// CORRECTED: this driver used to re-implement constraint checking and
-// topological ordering inside the test (a private `check_version_constraint`
-// plus a hand-rolled edge walk) and then assert that its OWN result matched the
-// fixture. The SDK was never called, so every case was green regardless of what
-// `apcore::registry::resolve_dependencies` did. It now drives the real resolver.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn conformance_dependency_version_constraints() {
-    use apcore::registry::{resolve_dependencies, DepInfo};
-
-    let fixture = load_fixture("dependency_version_constraints");
-    for tc in fixture["test_cases"].as_array().unwrap() {
-        let id = tc["id"].as_str().unwrap();
-        let expected = &tc["expected"];
-        let expected_outcome = expected["outcome"].as_str().unwrap();
-
-        let mut modules: Vec<(String, Vec<DepInfo>)> = Vec::new();
-        let mut versions: HashMap<String, String> = HashMap::new();
-        for m in tc["modules"].as_array().unwrap() {
-            let module_id = m["module_id"].as_str().unwrap().to_string();
-            versions.insert(
-                module_id.clone(),
-                m["version"].as_str().unwrap().to_string(),
-            );
-            let deps: Vec<DepInfo> = m["dependencies"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|d| DepInfo {
-                    module_id: d["module_id"].as_str().unwrap().to_string(),
-                    version: d.get("version").and_then(|v| v.as_str()).map(String::from),
-                    optional: d
-                        .get("optional")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false),
-                })
-                .collect();
-            modules.push((module_id, deps));
-        }
-
-        // D-79 needs a dependency that is a KNOWN id and absent from the batch
-        // — the only way to stall Kahn's algorithm without a cycle. Cases that
-        // do not declare `known_ids` keep the default.
-        let known: Option<std::collections::HashSet<String>> = tc.get("known_ids").map(|v| {
-            v.as_array()
-                .expect("known_ids is an array")
-                .iter()
-                .map(|x| x.as_str().expect("known id is a string").to_string())
-                .collect()
-        });
-        let result = resolve_dependencies(&modules, known.as_ref(), Some(&versions));
-
-        match expected_outcome {
-            "ok" => {
-                let order = match result {
-                    Ok(order) => order,
-                    Err(e) => panic!("FAIL [{id}]: expected ok, resolver returned {e:?}"),
-                };
-
-                if let Some(want) = expected.get("load_order").and_then(|v| v.as_array()) {
-                    let want: Vec<&str> = want.iter().map(|v| v.as_str().unwrap()).collect();
-                    assert_eq!(order, want, "FAIL [{id}]: load_order");
-                }
-
-                // `skipped_edges` — an edge that WAS applied forces the
-                // dependency ahead of its dependent in the load order. Observing
-                // the dependent first is therefore direct evidence the edge was
-                // dropped, which is what skipping an unsatisfiable OPTIONAL
-                // constraint means. (Turning the same constraint into a hard
-                // dependency, or into an error, both turn this red.)
-                if let Some(skipped) = expected.get("skipped_edges").and_then(|v| v.as_array()) {
-                    for edge in skipped {
-                        let pair = edge.as_array().expect("skipped edge is a [from, to] pair");
-                        let from = pair[0].as_str().unwrap();
-                        let to = pair[1].as_str().unwrap();
-                        let pos = |m: &str| {
-                            order.iter().position(|x| x == m).unwrap_or_else(|| {
-                                panic!("FAIL [{id}]: {m} missing from {order:?}")
-                            })
-                        };
-                        assert!(
-                            pos(from) < pos(to),
-                            "FAIL [{id}]: skipped_edges declares {from} -> {to} dropped, but the \
-                             load order {order:?} still places {to} before {from} — the edge was \
-                             enforced"
-                        );
-                    }
-                }
-            }
-            "error" => {
-                let err = match result {
-                    Err(e) => e,
-                    Ok(order) => panic!(
-                        "FAIL [{id}]: expected {} but the resolver returned {order:?}",
-                        expected["error_code"]
-                    ),
-                };
-                assert_eq!(
-                    serde_json::to_value(err.code).unwrap(),
-                    expected["error_code"],
-                    "FAIL [{id}]: error_code"
-                );
-                for field in ["module_id", "dependency_id", "required", "actual"] {
-                    assert_eq!(
-                        err.details.get(field),
-                        expected.get(field),
-                        "FAIL [{id}]: error details.{field}; full details {:?}",
-                        err.details
-                    );
-                }
-            }
-            other => panic!("FAIL [{id}]: unknown outcome {other:?}"),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 19. Middleware On-Error Recovery (A11)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn conformance_middleware_on_error_recovery() {
-    use apcore::errors::{ErrorCode, ModuleError};
-
-    let fixture = load_fixture("middleware_on_error_recovery");
-    for tc in fixture["test_cases"].as_array().unwrap() {
-        let id = tc["id"].as_str().unwrap();
-        let module_raises_error = tc["module_raises_error"].as_bool().unwrap();
-        let module_output = tc.get("module_output").cloned().unwrap_or(Value::Null);
-        let after_middleware = tc["after_middleware"].as_array().unwrap();
-        let expected = &tc["expected"];
-        let expected_outcome = expected["outcome"].as_str().unwrap();
-        let expected_invoked: Vec<&str> = expected["after_middleware_invoked"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-
-        // Simulate the after-middleware execution loop (Algorithm A11).
-        // Rule: after-middleware always runs (even on error); first dict
-        // returned by any after-middleware replaces the error result.
-        let mut invoked: Vec<String> = Vec::new();
-        let mut recovered_result: Option<Value> = None;
-
-        let initial_result: Result<Value, ModuleError> = if module_raises_error {
-            Err(ModuleError::new(
-                ErrorCode::GeneralInternalError,
-                "module error",
-            ))
-        } else {
-            Ok(module_output.clone())
-        };
-
-        for mw in after_middleware {
-            let mw_id = mw["id"].as_str().unwrap();
-            invoked.push(mw_id.to_string());
-            let mw_returns = &mw["returns"];
-
-            // First dict recovery (only when module raised an error).
-            if initial_result.is_err() && recovered_result.is_none() && mw_returns.is_object() {
-                recovered_result = Some(mw_returns.clone());
-            }
-        }
-
-        // Verify all middleware was invoked.
-        let expected_invoked_owned: Vec<String> =
-            expected_invoked.iter().map(ToString::to_string).collect();
-        assert_eq!(invoked, expected_invoked_owned, "FAIL [{id}] invoked order");
-
-        // Verify final outcome.
-        match expected_outcome {
-            "success" => {
-                let expected_result = &expected["result"];
-                let actual_result = if let Some(rec) = &recovered_result {
-                    rec
+                let expected_code = if missing_handler {
+                    "APPROVAL_DENIED"
                 } else {
-                    initial_result.as_ref().ok().unwrap()
+                    expected["error_code"].as_str().unwrap()
                 };
-                assert_eq!(actual_result, expected_result, "FAIL [{id}] result");
+                assert_eq!(err.wire_code(), expected_code, "{id}: {err}");
+                assert!(!err.details.contains_key("approval_id"), "{id}");
+                assert!(!err.details.contains_key("result"), "{id}");
+                if expected_code == "APPROVAL_PENDING" {
+                    assert_eq!(err.details["audit_id"], "review-public-id", "{id}");
+                }
+                if let Some(reason) = expected["result"]["reason"].as_str() {
+                    assert_eq!(err.message, reason, "{id}");
+                }
             }
-            "error" => {
-                assert!(
-                    initial_result.is_err() && recovered_result.is_none(),
-                    "FAIL [{id}]: expected error outcome but got recovery"
-                );
-            }
-            other => panic!("FAIL [{id}]: unknown outcome {other:?}"),
         }
     }
 }
@@ -2630,82 +1729,8 @@ fn conformance_middleware_on_error_recovery() {
 
 #[test]
 fn conformance_core_schema_structure() {
-    // acl-config
-    let s = load_schema("acl-config");
-    let required: Vec<&str> = s["required"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    assert!(
-        required.contains(&"rules"),
-        "acl-config: missing 'rules' in required"
-    );
-    assert!(
-        s["properties"].get("default_effect").is_some(),
-        "acl-config: missing 'default_effect' property"
-    );
-    assert!(
-        s["properties"].get("audit").is_some(),
-        "acl-config: missing 'audit' property"
-    );
-
-    // apcore-config
-    let s = load_schema("apcore-config");
-    let required: Vec<&str> = s["required"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    // PROTOCOL_SPEC §9.1: a key is required only when it has no canonical
-    // default. Exactly two qualify — `version` and `project`. `extensions`,
-    // `schema` and `acl` all carry defaults in `defaults.schema.json`, so
-    // requiring them would reject a resolvable configuration.
-    assert_eq!(
-        required,
-        vec!["version", "project"],
-        "apcore-config: required must be exactly [version, project]; got {required:?}"
-    );
-
-    // binding
-    let s = load_schema("binding");
-    let required: Vec<&str> = s["required"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    assert!(
-        required.contains(&"bindings"),
-        "binding: missing 'bindings' in required"
-    );
-    let entry_required: Vec<&str> = s["$defs"]["BindingEntry"]["required"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    assert!(
-        entry_required.contains(&"module_id"),
-        "binding BindingEntry: missing 'module_id'"
-    );
-    assert!(
-        entry_required.contains(&"target"),
-        "binding BindingEntry: missing 'target'"
-    );
-
-    // module-meta
-    let s = load_schema("module-meta");
-    for key in &["description", "dependencies", "annotations", "version"] {
-        assert!(
-            s["properties"].get(*key).is_some(),
-            "module-meta: missing property {key:?}"
-        );
-    }
-
-    // module-schema
+    // module-schema stays in Core. Host configuration, ACL, binding, metadata,
+    // and system-module schemas moved to apcore-kit and are verified there.
     let s = load_schema("module-schema");
     let required: Vec<&str> = s["required"]
         .as_array()
@@ -2718,111 +1743,6 @@ fn conformance_core_schema_structure() {
             required.contains(key),
             "module-schema: missing {key:?} in required; got {required:?}"
         );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 21. Defaults Schema Completeness
-// ---------------------------------------------------------------------------
-
-#[test]
-fn conformance_defaults_schema_completeness() {
-    // Verify the defaults schema itself is valid JSON and contains expected
-    // top-level namespace keys.
-    let schema = load_schema("defaults");
-
-    let expected_namespaces = ["extensions", "schema", "acl", "executor", "observability"];
-    for ns in &expected_namespaces {
-        assert!(
-            schema["properties"].get(*ns).is_some(),
-            "defaults schema: missing namespace {ns:?}"
-        );
-    }
-
-    // Spot-check a few leaf defaults match what Config::default() returns.
-    let config = Config::default();
-
-    // executor.max_call_depth default in schema
-    let schema_max_depth = schema["properties"]["executor"]["properties"]["max_call_depth"]
-        .get("default")
-        .and_then(serde_json::Value::as_u64);
-    if let Some(schema_val) = schema_max_depth {
-        let config_val = config
-            .get("executor.max_call_depth")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        assert_eq!(
-            schema_val, config_val,
-            "defaults schema executor.max_call_depth mismatch"
-        );
-    }
-
-    // executor.default_timeout
-    let schema_timeout = schema["properties"]["executor"]["properties"]["default_timeout"]
-        .get("default")
-        .and_then(serde_json::Value::as_u64);
-    if let Some(schema_val) = schema_timeout {
-        let config_val = config
-            .get("executor.default_timeout")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        assert_eq!(
-            schema_val, config_val,
-            "defaults schema executor.default_timeout mismatch"
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 22. Sys Module Output Schema Required Fields
-// ---------------------------------------------------------------------------
-
-#[test]
-fn conformance_sys_module_output_schemas() {
-    let cases = vec![
-        (
-            "sys-control-update-config",
-            vec!["success", "key", "old_value", "new_value"],
-        ),
-        ("sys-control-reload-module", vec!["success", "module_id"]),
-        (
-            "sys-control-toggle-feature",
-            vec!["success", "module_id", "enabled"],
-        ),
-        ("sys-health-summary", vec!["project", "summary", "modules"]),
-        (
-            "sys-health-module",
-            vec![
-                "module_id",
-                "status",
-                "total_calls",
-                "error_count",
-                "error_rate",
-            ],
-        ),
-        ("sys-manifest-module", vec!["module_id", "description"]),
-        (
-            "sys-manifest-full",
-            vec!["project_name", "module_count", "modules"],
-        ),
-    ];
-
-    for (schema_name, expected_required) in cases {
-        let s = load_schema(schema_name);
-        let actual_required: Vec<&str> = s["required"]
-            .as_array()
-            .unwrap_or_else(|| {
-                panic!("schema {schema_name}: 'required' array missing or not an array")
-            })
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        for key in &expected_required {
-            assert!(
-                actual_required.contains(key),
-                "schema {schema_name}: missing required key {key:?}; got {actual_required:?}"
-            );
-        }
     }
 }
 
@@ -2844,11 +1764,9 @@ fn conformance_sys_module_output_schemas() {
 #[allow(clippy::too_many_lines)] // case-per-id dispatch is intentionally long
 async fn conformance_context_create() {
     use apcore::cancel::CancelToken;
-    use apcore::executor::Executor;
     use apcore::module::Module;
     use apcore::registry::{ModuleDescriptor, Registry};
     use apcore::trace_context::TraceParent;
-    use apcore::APCore;
     use async_trait::async_trait;
     use serde_json::json;
     use std::sync::Arc;
@@ -3100,7 +2018,7 @@ async fn conformance_context_create() {
                 );
             }
             "executor_binds_on_first_call_local" => {
-                let client = APCore::new();
+                let client = governed_client::governed_client();
                 let call_module = tc["input"]["call_module"].as_str().unwrap();
                 register_echo(client.registry(), call_module);
                 let ctx: Context<Value> =
@@ -3140,7 +2058,7 @@ async fn conformance_context_create() {
                 );
             }
             "executor_binds_idempotent_same_instance" => {
-                let client = APCore::new();
+                let client = governed_client::governed_client();
                 let calls: Vec<&str> = tc["input"]["calls"]
                     .as_array()
                     .unwrap()
@@ -3201,9 +2119,10 @@ async fn conformance_context_create() {
                 // not have.
                 let registry_a = Arc::new(Registry::new());
                 let registry_b = Arc::new(Registry::new());
-                let cfg = Arc::new(Config::default());
-                let exec_a = Executor::new(registry_a, Arc::clone(&cfg));
-                let exec_b = Executor::new(registry_b, cfg);
+                let cfg = ExecutorSettings::default();
+                let exec_a =
+                    governed_client::governed_executor_with_settings(registry_a, cfg.clone());
+                let exec_b = governed_client::governed_executor_with_settings(registry_b, cfg);
                 let mut ctx: Context<Value> =
                     Context::create(None, None, None, None, Value::Null, None);
                 ctx.bind_executor(exec_a.instance_handle()).unwrap();
@@ -3243,7 +2162,7 @@ async fn conformance_context_create() {
                 );
             }
             "child_propagates_executor" => {
-                let client = APCore::new();
+                let client = governed_client::governed_client();
                 let exec = client.executor();
                 let target = tc["input"]["create_child_module_id"].as_str().unwrap();
                 // The parent is itself a child so its call_chain is non-empty —
@@ -3350,7 +2269,7 @@ async fn conformance_context_create() {
 
                 // `executor_bound_on_first_call` — the receiving node binds its
                 // OWN executor to the arriving Context.
-                let client = APCore::new();
+                let client = governed_client::governed_client();
                 let exec = client.executor();
                 let mut ctx_bound = ctx_des.clone();
                 ctx_bound.bind_executor(exec.instance_handle()).unwrap();
@@ -3547,461 +2466,5 @@ fn conformance_error_recovery_metadata_defaults() {
             err.user_fixable, expected_user_fixable,
             "FAIL [{id}]: code '{code_str}' user_fixable mismatch"
         );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ACL agent tool-governance (issue #72)
-//
-// One shared default-deny ruleset scopes tool access by caller pattern +
-// identity roles + call-chain depth. Each case is a
-// (caller_id, caller_identity, call_depth, target_id) -> decision tuple.
-// Mirrors `conformance_acl_evaluation` machinery, but `default_effect`/`rules`
-// are shared at the top level rather than per-case.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn conformance_acl_agent_scoping() {
-    ACL::init_builtin_handlers();
-    let fixture = load_fixture("acl_agent_scoping");
-
-    let default_effect = fixture["default_effect"].as_str().unwrap();
-    let rules: Vec<ACLRule> = fixture["rules"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| {
-            let mut rule = ACLRule::new(
-                r["callers"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|v| v.as_str().unwrap().to_string())
-                    .collect(),
-                r["targets"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|v| v.as_str().unwrap().to_string())
-                    .collect(),
-                r["effect"].as_str().unwrap().to_string(),
-            );
-            rule.description = r
-                .get("description")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            rule.conditions = r.get("conditions").cloned();
-            rule
-        })
-        .collect();
-
-    // Build the ACL once from the shared ruleset (spec §6 first-match-wins).
-    let acl = ACL::new(rules, default_effect, None);
-
-    for tc in fixture["test_cases"].as_array().unwrap() {
-        let id = tc["id"].as_str().unwrap();
-        let caller_id_val = &tc["caller_id"];
-        let target_id = tc["target_id"].as_str().unwrap();
-        let expected = tc["expected"].as_bool().unwrap();
-
-        // `caller_identity` may be present-and-an-object, or present-and-null
-        // (the "agent without identity" case). Only a real object yields an
-        // identity; null/absent means no identity on the context.
-        let identity_obj = tc.get("caller_identity").filter(|v| v.is_object());
-
-        // A context is needed whenever the case carries identity or a call
-        // depth — same condition shape as `conformance_acl_evaluation`.
-        let call_depth = tc
-            .get("call_depth")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        let needs_context = identity_obj.is_some() || call_depth > 0;
-
-        let ctx: Option<Context<Value>> = if needs_context {
-            let identity = identity_obj.map(|id_data| {
-                Identity::new(
-                    caller_id_val.as_str().unwrap_or("unknown").to_string(),
-                    id_data
-                        .get("type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("user")
-                        .to_string(),
-                    id_data
-                        .get("roles")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .map(|v| v.as_str().unwrap().to_string())
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    HashMap::new(),
-                )
-            });
-
-            let mut ctx: Context<Value> =
-                Context::create(identity, None, None, None, Value::Null, None);
-            for i in 0..call_depth {
-                ctx.call_chain.push(format!("_depth_{i}"));
-            }
-            Some(ctx)
-        } else {
-            None
-        };
-
-        let caller_id = if caller_id_val.is_null() {
-            None
-        } else {
-            Some(caller_id_val.as_str().unwrap())
-        };
-
-        let result = acl.check(caller_id, target_id, ctx.as_ref());
-
-        assert_eq!(
-            result, expected,
-            "FAIL [{id}]: ACL check(caller={caller_id:?}, target={target_id:?}) returned {result}, expected {expected}"
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Per-instance ToggleState isolation (issue #71)
-//
-// Each named instance is a real `APCore` constructed in this single process.
-// Operations drive the owning instance's toggle WRITE path
-// (`system.control.toggle_feature` via `disable`/`enable`); `reload`
-// re-registers that instance's modules while preserving its ToggleState. The
-// disabled-set is then asserted via each instance's READ path (its own
-// `Arc<ToggleState>`), proving disabling on A does not affect B.
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-#[allow(clippy::too_many_lines)] // fixture-driven runner: construct, drive, assert per case
-async fn conformance_toggle_state_isolation() {
-    use apcore::config::Config;
-    use apcore::context::Context;
-    use apcore::errors::ModuleError;
-    use apcore::module::Module;
-    use apcore::{APCore, APCoreOptions, AutoApproveHandler};
-    use async_trait::async_trait;
-    use serde_json::json;
-    use std::collections::{HashMap, HashSet};
-
-    /// Trivial no-op module: the toggle write path requires the referenced
-    /// module to exist in the registry, so each `module_id` is registered as
-    /// one of these before being toggled.
-    struct NoopModule;
-
-    #[async_trait]
-    impl Module for NoopModule {
-        fn input_schema(&self) -> Value {
-            json!({"type": "object"})
-        }
-        fn output_schema(&self) -> Value {
-            json!({"type": "object"})
-        }
-        fn description(&self) -> &'static str {
-            "no-op module for toggle isolation conformance"
-        }
-        async fn execute(
-            &self,
-            inputs: Value,
-            _ctx: &Context<Value>,
-        ) -> Result<Value, ModuleError> {
-            Ok(inputs)
-        }
-    }
-
-    /// Production-like config: sys_modules + events enabled so Rust
-    /// auto-registers `system.control.toggle_feature` (the write path).
-    fn sys_config() -> Config {
-        let mut config = Config::default();
-        config.set("sys_modules.enabled", json!(true));
-        config.set("sys_modules.events.enabled", json!(true));
-        config
-    }
-
-    let fixture = load_fixture("toggle_state_isolation");
-
-    for tc in fixture["test_cases"].as_array().unwrap() {
-        let id = tc["id"].as_str().unwrap();
-
-        // Collect every module_id referenced by this case so each instance can
-        // pre-register them (reload re-registers this same set).
-        let mut referenced: HashSet<String> = HashSet::new();
-        for op in tc["operations"].as_array().unwrap() {
-            if let Some(m) = op.get("module_id").and_then(|v| v.as_str()) {
-                referenced.insert(m.to_string());
-            }
-        }
-        for ids in tc["expected_disabled"].as_object().unwrap().values() {
-            for m in ids.as_array().unwrap() {
-                referenced.insert(m.as_str().unwrap().to_string());
-            }
-        }
-
-        // Helper: (re-)register the referenced modules on an instance.
-        let register_modules = |client: &APCore| {
-            for m in &referenced {
-                // Re-registration is idempotent at the toggle level: a reload
-                // resets the descriptor but ToggleState is preserved.
-                let _ = client.register(m, Box::new(NoopModule));
-            }
-        };
-
-        // Construct one real APCore per instance name, in the SAME process.
-        let mut instances: HashMap<String, APCore> = HashMap::new();
-        for name in tc["instances"].as_array().unwrap() {
-            let name = name.as_str().unwrap().to_string();
-            let client = APCore::try_start(APCoreOptions {
-                config: Some(sys_config()),
-                approval_handler: Some(Box::new(AutoApproveHandler)),
-                ..Default::default()
-            })
-            .unwrap();
-            register_modules(&client);
-            instances.insert(name, client);
-        }
-
-        // Apply each operation in order through the owning instance's write path.
-        for op in tc["operations"].as_array().unwrap() {
-            let inst_name = op["instance"].as_str().unwrap();
-            let action = op["action"].as_str().unwrap();
-            let client = instances
-                .get(inst_name)
-                .unwrap_or_else(|| panic!("FAIL [{id}]: unknown instance '{inst_name}'"));
-            match action {
-                "disable" => {
-                    let module_id = op["module_id"].as_str().unwrap();
-                    client.disable(module_id, None).await.unwrap_or_else(|e| {
-                        panic!("FAIL [{id}]: disable {module_id} on {inst_name}: {e:?}")
-                    });
-                }
-                "enable" => {
-                    let module_id = op["module_id"].as_str().unwrap();
-                    client.enable(module_id, None).await.unwrap_or_else(|e| {
-                        panic!("FAIL [{id}]: enable {module_id} on {inst_name}: {e:?}")
-                    });
-                }
-                "reload" => {
-                    // Re-register modules on this instance; its ToggleState must
-                    // survive (the instance store is independent of registry
-                    // re-registration — A-D-12 re-scoped to instance-scope).
-                    register_modules(client);
-                }
-                other => panic!("FAIL [{id}]: unknown action '{other}'"),
-            }
-        }
-
-        // Assert each instance's disabled-set via its READ path (instance store),
-        // NOT the process-global fallback.
-        for (name, expected_ids) in tc["expected_disabled"].as_object().unwrap() {
-            let client = instances.get(name).unwrap_or_else(|| {
-                panic!("FAIL [{id}]: expected instance '{name}' not constructed")
-            });
-            let toggle = client.toggle_state();
-
-            let expected_set: HashSet<String> = expected_ids
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_str().unwrap().to_string())
-                .collect();
-
-            // Every referenced module either is or is not disabled — check both
-            // directions so a stray disable on the wrong instance is caught.
-            for m in &referenced {
-                let is_disabled = toggle.is_disabled(m);
-                let should_be_disabled = expected_set.contains(m);
-                assert_eq!(
-                    is_disabled, should_be_disabled,
-                    "FAIL [{id}]: instance '{name}' module '{m}' disabled={is_disabled}, expected {should_be_disabled}"
-                );
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// extension_point_lookup (D-108)
-//
-// An UNKNOWN extension point is an error; an EMPTY one is not. The two halves
-// are asserted together because each is the other's control: answering
-// `None`/`&[]`/`false` for a misspelled name turns a typo into a wiring bug
-// that first surfaces at `apply()`, while erroring for a registered point that
-// holds nothing breaks every host that probes before it registers.
-// ---------------------------------------------------------------------------
-
-#[test]
-#[allow(clippy::too_many_lines)] // fixture-driven runner: set up, drive, assert per case
-fn conformance_extension_point_lookup() {
-    use apcore::errors::ModuleError;
-    use apcore::extensions::{ExtensionKind, ExtensionManager};
-    use apcore::middleware::Middleware;
-    use async_trait::async_trait;
-    use std::sync::Arc;
-
-    /// A distinct allocation per construction — `unregister` compares by the
-    /// extension object's own address, so a stranger must not be a clone.
-    #[derive(Debug)]
-    struct LookupMiddleware;
-
-    #[async_trait]
-    impl Middleware for LookupMiddleware {
-        fn name(&self) -> &'static str {
-            "lookup"
-        }
-        async fn before(
-            &self,
-            _module_id: &str,
-            _inputs: Value,
-            _ctx: &Context<Value>,
-        ) -> Result<Option<Value>, ModuleError> {
-            Ok(None)
-        }
-        async fn after(
-            &self,
-            _module_id: &str,
-            _inputs: Value,
-            _output: Value,
-            _ctx: &Context<Value>,
-        ) -> Result<Option<Value>, ModuleError> {
-            Ok(None)
-        }
-        async fn on_error(
-            &self,
-            _module_id: &str,
-            _inputs: Value,
-            _error: &ModuleError,
-            _ctx: &Context<Value>,
-        ) -> Result<Option<Value>, ModuleError> {
-            Ok(None)
-        }
-    }
-
-    /// Two `ExtensionKind` handles onto ONE extension object: the first is
-    /// registered, the second is the identity a host would hand back to
-    /// `unregister`. `ExtensionKind` is not `Clone` (the address it wraps is
-    /// the identity, so a derived clone would be misleading), and building the
-    /// pair from a single `Arc` is how a caller reaches the same object twice.
-    fn make_extension_pair(id: &str, point_name: &str) -> (ExtensionKind, ExtensionKind) {
-        match point_name {
-            "middleware" => {
-                let mw: Arc<dyn Middleware> = Arc::new(LookupMiddleware);
-                (
-                    ExtensionKind::Middleware(Arc::clone(&mw)),
-                    ExtensionKind::Middleware(mw),
-                )
-            }
-            "acl" => {
-                let acl = Arc::new(ACL::new(vec![], "deny", None));
-                (
-                    ExtensionKind::Acl(Arc::clone(&acl)),
-                    ExtensionKind::Acl(acl),
-                )
-            }
-            other => {
-                panic!("FAIL [{id}]: extension_point_lookup has no factory for point `{other}`")
-            }
-        }
-    }
-
-    let fixture = load_fixture("extension_point_lookup");
-
-    for tc in fixture["test_cases"].as_array().unwrap() {
-        let id = tc["id"].as_str().unwrap();
-        let mut mgr = ExtensionManager::new();
-        let mut registered: Vec<ExtensionKind> = Vec::new();
-        for point in tc["setup"].as_array().unwrap() {
-            let point_name = point.as_str().unwrap();
-            let (to_register, same_object) = make_extension_pair(id, point_name);
-            mgr.register(point_name, to_register).unwrap_or_else(|e| {
-                panic!("FAIL [{id}]: setup register({point_name}) failed: {e}")
-            });
-            registered.push(same_object);
-        }
-
-        let point_name = tc["point_name"].as_str().unwrap();
-        let operation = tc["operation"].as_str().unwrap();
-        let expected = &tc["expected"];
-
-        // Perform the operation, collapsing the three return shapes into one
-        // (error code, textual answer) pair so the assertions below read the
-        // fixture's keys rather than the SDK's types.
-        let (err_code, answer) = match operation {
-            "get" => match mgr.get(point_name) {
-                Ok(v) => (None, format!("{:?}", v.is_some())),
-                Err(e) => (Some(e.code), String::new()),
-            },
-            "get_all" => match mgr.get_all(point_name) {
-                Ok(v) => (None, v.len().to_string()),
-                Err(e) => (Some(e.code), String::new()),
-            },
-            "unregister" => {
-                let stranger;
-                let target = if tc["unregister_target"].as_str().unwrap() == "setup" {
-                    &registered[0]
-                } else {
-                    // A stranger of the SAME type, never registered, so the call
-                    // is a genuine identity miss rather than a type mismatch.
-                    let kind = if point_name == "acl" {
-                        "acl"
-                    } else {
-                        "middleware"
-                    };
-                    stranger = make_extension_pair(id, kind).0;
-                    &stranger
-                };
-                match mgr.unregister(point_name, target) {
-                    Ok(v) => (None, v.to_string()),
-                    Err(e) => (Some(e.code), String::new()),
-                }
-            }
-            other => panic!("FAIL [{id}]: unknown operation `{other}`"),
-        };
-
-        if let Some(wire) = expected["error_code"].as_str() {
-            let want = wire_error_code(id, "extension_point_lookup", wire);
-            let got = err_code.unwrap_or_else(|| {
-                panic!(
-                    "FAIL [{id}]: {operation}(`{point_name}`) must reject an unregistered \
-                     extension point with {wire}, but answered `{answer}`"
-                )
-            });
-            assert_eq!(
-                got, want,
-                "FAIL [{id}]: {operation}(`{point_name}`) raised {got:?}, expected {want:?}"
-            );
-            continue;
-        }
-
-        // No error expected: the call must answer, and answer this.
-        assert!(
-            err_code.is_none(),
-            "FAIL [{id}]: {operation}(`{point_name}`) raised {:?} for a REGISTERED point; \
-             an empty point is not an error",
-            err_code.unwrap()
-        );
-        if let Some(value) = expected["value"].as_str() {
-            assert_eq!(
-                answer,
-                (value == "present").to_string(),
-                "FAIL [{id}]: get(`{point_name}`) answered `{answer}`, expected {value}"
-            );
-        } else if let Some(count) = expected["count"].as_u64() {
-            assert_eq!(
-                answer,
-                count.to_string(),
-                "FAIL [{id}]: get_all(`{point_name}`) returned {answer} extensions, expected {count}"
-            );
-        } else if let Some(removed) = expected["removed"].as_bool() {
-            assert_eq!(
-                answer,
-                removed.to_string(),
-                "FAIL [{id}]: unregister(`{point_name}`) returned `{answer}`, expected {removed}"
-            );
-        } else {
-            panic!("FAIL [{id}]: expected block names no assertion: {expected}");
-        }
     }
 }

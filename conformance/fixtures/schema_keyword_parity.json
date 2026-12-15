@@ -3676,6 +3676,179 @@
       },
       "expected_valid": true,
       "exercise_module_boundary": true
+    },
+    {
+      "id": "dynamic_ref_accepts_string",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "$defs": {
+          "label": {
+            "$dynamicAnchor": "label",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "label": {
+            "$dynamicRef": "#label"
+          }
+        },
+        "required": [
+          "label"
+        ]
+      },
+      "input": {
+        "label": "blue"
+      },
+      "expected_valid": true,
+      "exercise_module_boundary": true
+    },
+    {
+      "id": "dynamic_ref_rejects_number",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "$defs": {
+          "label": {
+            "$dynamicAnchor": "label",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "label": {
+            "$dynamicRef": "#label"
+          }
+        },
+        "required": [
+          "label"
+        ]
+      },
+      "input": {
+        "label": 7
+      },
+      "expected_valid": false,
+      "exercise_module_boundary": true
+    },
+    {
+      "id": "dynamic_ref_accepts_nested_tree",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://schemas.apcore.test/strict-tree",
+        "$dynamicAnchor": "node",
+        "$defs": {
+          "tree": {
+            "$id": "tree",
+            "$dynamicAnchor": "node",
+            "type": "object",
+            "properties": {
+              "child": {
+                "$dynamicRef": "#node"
+              }
+            }
+          }
+        },
+        "$ref": "tree",
+        "required": [
+          "label"
+        ],
+        "properties": {
+          "label": {
+            "type": "string"
+          }
+        }
+      },
+      "input": {
+        "label": "root",
+        "child": {
+          "label": "leaf"
+        }
+      },
+      "expected_valid": true,
+      "exercise_module_boundary": true
+    },
+    {
+      "id": "dynamic_ref_rebinds_to_outer_resource",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://schemas.apcore.test/strict-tree",
+        "$dynamicAnchor": "node",
+        "$defs": {
+          "tree": {
+            "$id": "tree",
+            "$dynamicAnchor": "node",
+            "type": "object",
+            "properties": {
+              "child": {
+                "$dynamicRef": "#node"
+              }
+            }
+          }
+        },
+        "$ref": "tree",
+        "required": [
+          "label"
+        ],
+        "properties": {
+          "label": {
+            "type": "string"
+          }
+        }
+      },
+      "input": {
+        "label": "root",
+        "child": {}
+      },
+      "expected_valid": false,
+      "exercise_module_boundary": true
+    },
+    {
+      "id": "dynamic_ref_marks_properties_evaluated",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "$defs": {
+          "record": {
+            "$dynamicAnchor": "record",
+            "properties": {
+              "label": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "$dynamicRef": "#record",
+        "unevaluatedProperties": false
+      },
+      "input": {
+        "label": "blue"
+      },
+      "expected_valid": true,
+      "exercise_module_boundary": true
+    },
+    {
+      "id": "dynamic_ref_does_not_mark_extra_properties_evaluated",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "$defs": {
+          "record": {
+            "$dynamicAnchor": "record",
+            "properties": {
+              "label": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "$dynamicRef": "#record",
+        "unevaluatedProperties": false
+      },
+      "input": {
+        "label": "blue",
+        "extra": true
+      },
+      "expected_valid": false,
+      "exercise_module_boundary": true
     }
   ]
 }

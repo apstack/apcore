@@ -1,12 +1,16 @@
 //! Opt-in durable input contract at preparation and actual Core policy entry.
 
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use apcore::authorizer::VisibilityDecision;
+use apcore::registry::registry::ModuleDescriptor;
 use apcore::{
-    prepare_input_resume, ApprovalHandler, ApprovalRequest, ApprovalResult, Config, Context,
-    ErrorCode, Executor, Identity, InputRequiredError, InputResume, Module, ModuleError,
-    PolicyEffect, PolicyEvaluationRequest, PolicyEvaluator, PolicyVerdict, Registry, ACL,
+    prepare_input_resume, ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult,
+    ApprovalVerification, AuthorizationDecision, AuthorizationPhase, AuthorizationRequest,
+    Authorizer, Context, DecisionVerdict, ErrorCode, Executor, GovernedApprovalHandler,
+    GovernedConfig, Identity, InMemoryGovernedApprovalHandler, InputRequiredError, InputResume,
+    Module, ModuleError, NoopAuditSink, PolicyEvaluationRequest, Registry, VisibilityHint,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -131,7 +135,7 @@ fn identity(scopes: &[&str]) -> Identity {
         "alice".into(),
         "user".into(),
         vec!["dispatcher".into()],
-        Default::default(),
+        std::collections::HashMap::new(),
     )
     .with_authority(
         Some(scopes.iter().map(|s| (*s).to_owned()).collect()),
@@ -199,90 +203,120 @@ impl Module for ProtectedModule {
     }
 }
 
+#[derive(Debug)]
 struct Guard {
     resume: InputResume,
     now: AtomicI64,
 }
 
+impl Guard {
+    fn permitted(context: &Context<Value>) -> bool {
+        context
+            .identity
+            .as_ref()
+            .and_then(Identity::scopes)
+            .is_some_and(|scopes| scopes.iter().any(|scope| scope == "dispatch"))
+    }
+}
+
 #[async_trait]
-impl PolicyEvaluator for Guard {
-    async fn evaluate(
+impl Authorizer for Guard {
+    async fn authorize(
         &self,
-        request: &PolicyEvaluationRequest,
-    ) -> Result<PolicyVerdict, ModuleError> {
-        let decision = if self
-            .resume
-            .matches(request, self.now.load(Ordering::Relaxed))
-        {
-            PolicyEffect::RequireApproval
-        } else {
-            PolicyEffect::Deny
+        request: &AuthorizationRequest,
+    ) -> Result<AuthorizationDecision, ModuleError> {
+        if !Self::permitted(&request.context) {
+            return Ok(AuthorizationDecision::deny("dispatch scope required"));
+        }
+        if request.phase != AuthorizationPhase::PostValidation {
+            return Ok(AuthorizationDecision::new(
+                DecisionVerdict::AllowConditional,
+            ));
+        }
+        let policy_request = PolicyEvaluationRequest {
+            module_id: request.module_id.clone(),
+            module_version: Some(request.module_version.clone()),
+            caller_id: request.caller_id.clone(),
+            identity: request.context.identity.clone(),
+            arguments: request.inputs.clone().expect("validated arguments"),
+            sensitive_fields: Vec::new(),
         };
-        Ok(PolicyVerdict {
-            decision,
-            rule_id: None,
+        Ok(
+            if self
+                .resume
+                .matches(&policy_request, self.now.load(Ordering::Relaxed))
+            {
+                AuthorizationDecision::new(DecisionVerdict::RequireApproval)
+            } else {
+                AuthorizationDecision::deny("resume arguments or expiry no longer match")
+            },
+        )
+    }
+
+    fn check_visibility(
+        &self,
+        _: &str,
+        _: &ModuleDescriptor,
+        context: &Context<Value>,
+    ) -> Result<VisibilityDecision, ModuleError> {
+        Ok(if Self::permitted(context) {
+            VisibilityDecision::new(true, VisibilityHint::Conditional)
+        } else {
+            VisibilityDecision::denied("dispatch scope required")
         })
     }
 }
 
-fn approval_scope(request: &ApprovalRequest) -> Value {
-    json!([
-        request.authority_key(),
-        request.module_id,
-        request.module_version,
-        request.caller_id,
-        request.canonical_args_digest,
-    ])
-}
-
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Approver {
-    pending: Mutex<Option<Value>>,
+    grants: InMemoryGovernedApprovalHandler,
+    requests: AtomicUsize,
     checks: AtomicUsize,
 }
 
 #[async_trait]
-impl ApprovalHandler for Approver {
-    fn supports_final_scope(&self) -> bool {
-        true
-    }
-
-    fn supports_authority_scope(&self) -> bool {
-        true
-    }
-
+impl GovernedApprovalHandler for Approver {
     async fn request_approval(
         &self,
         request: &ApprovalRequest,
     ) -> Result<ApprovalResult, ModuleError> {
-        *self.pending.lock().unwrap() = Some(approval_scope(request));
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.grants.issue_grant(
+            CREDENTIAL,
+            request.binding.clone().expect("governed approval binding"),
+            "approved",
+            None,
+            Some(REQUEST_ID.into()),
+        );
         let mut result = ApprovalResult::default();
         result.status = "pending".into();
         result.approval_id = Some(CREDENTIAL.into());
+        result.audit_id = Some(REQUEST_ID.into());
         Ok(result)
     }
 
-    async fn check_approval(&self, _: &str) -> Result<ApprovalResult, ModuleError> {
-        panic!("unscoped approval status must not authorize execution")
-    }
-
-    async fn check_approval_for_call(
+    async fn verify_approval(
         &self,
         token: &str,
-        request: &ApprovalRequest,
-    ) -> Result<ApprovalResult, ModuleError> {
+        binding: &ApprovalBinding,
+        now_ms: i64,
+    ) -> Result<ApprovalVerification, ModuleError> {
         self.checks.fetch_add(1, Ordering::Relaxed);
-        let mut pending = self.pending.lock().unwrap();
-        if token != CREDENTIAL || pending.as_ref() != Some(&approval_scope(request)) {
-            return Ok(ApprovalResult::rejected("scope did not match"));
-        }
-        pending.take();
-        Ok(ApprovalResult::approved("reviewer"))
+        self.grants.verify_approval(token, binding, now_ms).await
+    }
+
+    async fn consume_approval(
+        &self,
+        token: &str,
+        binding: &ApprovalBinding,
+        now_ms: i64,
+    ) -> Result<ApprovalConsumeResult, ModuleError> {
+        self.grants.consume_approval(token, binding, now_ms).await
     }
 }
 
 #[tokio::test]
-async fn real_pipeline_rechecks_current_acl_validation_policy_and_scoped_approval() {
+async fn governed_pipeline_rechecks_current_authority_resume_and_scoped_approval() {
     let actor = identity(&["dispatch"]);
     let context = Context::new(actor.clone());
     let record = persisted_record();
@@ -292,30 +326,27 @@ async fn real_pipeline_rechecks_current_acl_validation_policy_and_scoped_approva
         resume,
         now: AtomicI64::new(1000),
     });
-    let approver = Arc::new(Approver::default());
+    let approver = Arc::new(Approver {
+        grants: InMemoryGovernedApprovalHandler::new("pending"),
+        requests: AtomicUsize::new(0),
+        checks: AtomicUsize::new(0),
+    });
     let registry = Registry::new();
     registry
         .register_module(MODULE_ID, Box::new(ProtectedModule(AtomicUsize::new(0))))
         .unwrap();
-    let mut executor = Executor::new(registry, Config::default());
-    executor.set_acl(ACL::new(
-        serde_json::from_value(json!([{
-            "effect": "allow", "callers": ["@external"], "targets": [MODULE_ID],
-            "conditions": {"scopes": ["dispatch"]}
-        }]))
-        .unwrap(),
-        "deny",
-        None,
-    ));
-    executor.set_policy_evaluator(Some(guard.clone())).unwrap();
-    executor.set_approval_handler_shared(approver.clone());
+    let mut governed = GovernedConfig::default();
+    governed.authorizer = Some(guard.clone());
+    governed.audit_sink = Some(Arc::new(NoopAuditSink));
+    governed.approval_handler = Some(approver.clone());
+    let executor = Executor::in_memory_governed(registry, governed);
 
     let preflight = executor
         .validate(MODULE_ID, &inputs, Some(&context))
         .await
         .unwrap();
     assert!(preflight.requires_approval, "{preflight:?}");
-    assert!(approver.pending.lock().unwrap().is_none());
+    assert_eq!(approver.requests.load(Ordering::Relaxed), 0);
     let mut invalid = inputs.clone();
     invalid["answer"] = json!(7);
     let error = executor
@@ -338,15 +369,16 @@ async fn real_pipeline_rechecks_current_acl_validation_policy_and_scoped_approva
         .await
         .unwrap_err();
     assert_eq!(pending.code, ErrorCode::ApprovalPending);
-    assert_eq!(pending.details["approval_id"], CREDENTIAL);
+    assert_eq!(pending.details["audit_id"], REQUEST_ID);
+    assert!(!pending.to_dict().to_string().contains(CREDENTIAL));
     let mut changed = inputs.clone();
     changed["answer"] = json!("south");
-    changed["_approval_token"] = pending.details["approval_id"].clone();
+    changed["_approval_token"] = json!(CREDENTIAL);
     let denied = executor
         .call(MODULE_ID, changed, Some(&context), None)
         .await
         .unwrap_err();
-    assert_eq!(denied.code, ErrorCode::PolicyDenied);
+    assert_eq!(denied.code, ErrorCode::ACLDenied);
     assert_eq!(approver.checks.load(Ordering::Relaxed), 0);
 
     let mut mismatched_token = inputs.clone();
@@ -356,16 +388,16 @@ async fn real_pipeline_rechecks_current_acl_validation_policy_and_scoped_approva
         .await
         .unwrap_err();
     assert_eq!(denied.code, ErrorCode::ApprovalDenied);
-    let mut approved = inputs.clone();
-    approved["_approval_token"] = pending.details["approval_id"].clone();
+    let mut approved_inputs = inputs.clone();
+    approved_inputs["_approval_token"] = json!(CREDENTIAL);
     let output = executor
-        .call(MODULE_ID, approved.clone(), Some(&context), None)
+        .call(MODULE_ID, approved_inputs.clone(), Some(&context), None)
         .await
         .unwrap();
     assert_eq!(output, json!({"calls": 1, "received": inputs}));
     assert_eq!(approver.checks.load(Ordering::Relaxed), 2);
     let denied = executor
-        .call(MODULE_ID, approved, Some(&context), None)
+        .call(MODULE_ID, approved_inputs, Some(&context), None)
         .await
         .unwrap_err();
     assert_eq!(denied.code, ErrorCode::ApprovalDenied);
@@ -377,5 +409,5 @@ async fn real_pipeline_rechecks_current_acl_validation_policy_and_scoped_approva
         .call(MODULE_ID, inputs, Some(&context), None)
         .await
         .unwrap_err();
-    assert_eq!(expired.code, ErrorCode::PolicyDenied);
+    assert_eq!(expired.code, ErrorCode::ACLDenied);
 }

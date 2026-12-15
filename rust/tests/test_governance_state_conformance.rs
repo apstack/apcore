@@ -1,24 +1,18 @@
-//! Cross-language conformance driver for `governance_state.json`
-//! (PROTOCOL_SPEC 6.6.5 — configured vs. actually wired).
-//!
-//! Fixture source: apcore/conformance/fixtures/governance_state.json (canonical).
-//!
-//! Drives the real `Executor::governance_state()` on a real Registry and a real
-//! strategy. All nine booleans are asserted as the SDK returned them — the
-//! derived flag included, per
-//! `driver_contract.derived_flag_is_asserted_not_recomputed`: a driver that
-//! recomputes it from the other eight is green against an implementation that
-//! never computes it at all.
+//! Assert the shared governed state and startup report through the public executor.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use apcore::config::Config;
+use apcore::approval::{
+    ApprovalBinding, ApprovalConsumeResult, ApprovalVerification, GovernedApprovalHandler,
+};
 use apcore::context::Context;
 use apcore::module::{Module, ModuleAnnotations};
-use apcore::pipeline::{ExecutionStrategy, PipelineContext, Step, StepResult};
 use apcore::registry::registry::{ModuleDescriptor, Registry};
-use apcore::{ExecutionPolicy, Executor, GovernanceState, ACL};
+use apcore::{
+    AllowAllAuthorizer, DenyAllAuthorizer, ExecutionPolicy, Executor, GovernanceState,
+    GovernedConfig, NoopAuditSink,
+};
 use serde_json::{json, Value};
 
 use crate::conformance_env::find_fixtures_root;
@@ -35,47 +29,32 @@ fn load_fixture(name: &str) -> Value {
 struct NeverCalledHandler;
 
 #[async_trait::async_trait]
-impl apcore::approval::ApprovalHandler for NeverCalledHandler {
+impl GovernedApprovalHandler for NeverCalledHandler {
     async fn request_approval(
         &self,
         _request: &apcore::approval::ApprovalRequest,
     ) -> Result<apcore::approval::ApprovalResult, apcore::errors::ModuleError> {
         panic!("governance_state() must not invoke the approval handler");
     }
-    async fn check_approval(
+    async fn verify_approval(
         &self,
-        _approval_id: &str,
-    ) -> Result<apcore::approval::ApprovalResult, apcore::errors::ModuleError> {
-        panic!("governance_state() must not invoke the approval handler");
+        _: &str,
+        _: &ApprovalBinding,
+        _: i64,
+    ) -> Result<ApprovalVerification, apcore::ModuleError> {
+        panic!("governance_state() must not verify an approval");
+    }
+    async fn consume_approval(
+        &self,
+        _: &str,
+        _: &ApprovalBinding,
+        _: i64,
+    ) -> Result<ApprovalConsumeResult, apcore::ModuleError> {
+        panic!("governance_state() must not consume an approval");
     }
 }
 
-/// A step whose NAME is `acl_check` and whose capability marker is `None`.
-struct LookalikeAclCheck;
-
-#[async_trait::async_trait]
-impl Step for LookalikeAclCheck {
-    fn name(&self) -> &str {
-        "acl_check"
-    }
-    fn description(&self) -> &str {
-        "looks like the ACL gate, consults no ACL"
-    }
-    fn removable(&self) -> bool {
-        true
-    }
-    fn replaceable(&self) -> bool {
-        true
-    }
-    async fn execute(
-        &self,
-        _ctx: &mut PipelineContext,
-    ) -> Result<StepResult, apcore::errors::ModuleError> {
-        Ok(StepResult::continue_step())
-    }
-}
-
-fn register(registry: &Arc<Registry>, id: &str, requires_approval: bool) {
+fn register(registry: &Registry, id: &str, requires_approval: bool) {
     struct Dummy;
     #[async_trait::async_trait]
     impl Module for Dummy {
@@ -93,7 +72,7 @@ fn register(registry: &Arc<Registry>, id: &str, requires_approval: bool) {
             _inputs: Value,
             _ctx: &Context<Value>,
         ) -> Result<Value, apcore::errors::ModuleError> {
-            Ok(json!({}))
+            panic!("governance_state() must not execute the module");
         }
     }
 
@@ -139,33 +118,17 @@ fn build(setup: &Value) -> Executor {
         register(&registry, "system.health.summary", false);
     }
 
-    let config = Arc::new(Config::default());
-    let strategy = setup["strategy"].as_str().expect("strategy");
-    let mut executor = match strategy {
-        "standard" => Executor::new(registry, config),
-        "lookalike_acl_check" => {
-            let s =
-                ExecutionStrategy::new("lookalike_acl_check", vec![Box::new(LookalikeAclCheck)])
-                    .expect("strategy should build");
-            Executor::with_strategy(registry, config, s)
-        }
-        other => Executor::with_strategy_name(registry, config, other)
-            .unwrap_or_else(|_| panic!("preset {other} must exist")),
-    };
-
-    if setup["acl_attached"].as_bool().unwrap_or(false) {
-        executor.set_acl(ACL::new(vec![], "deny", None));
+    let mut config = GovernedConfig::default();
+    if setup["authorizer_attached"].as_bool().unwrap_or(false) {
+        config.authorizer = Some(Arc::new(DenyAllAuthorizer::default()));
     }
     if setup["approval_handler_attached"]
         .as_bool()
         .unwrap_or(false)
     {
-        executor.set_approval_handler(Box::new(NeverCalledHandler));
+        config.approval_handler = Some(Arc::new(NeverCalledHandler));
     }
-    if let Some(strict) = setup["policy_strict"].as_bool() {
-        executor.set_policy(Some(ExecutionPolicy::new(vec![]).with_strict(strict)));
-    }
-    executor
+    Executor::in_memory_governed(registry, config)
 }
 
 fn field(state: &GovernanceState, name: &str) -> bool {
@@ -177,6 +140,7 @@ fn field(state: &GovernanceState, name: &str) -> bool {
         "approval_handler_configured" => state.approval_handler_configured,
         "builtin_approval_gate_wired" => state.builtin_approval_gate_wired,
         "policy_strict" => state.policy_strict,
+        "governed_assembly" => state.governed_assembly,
         "all_control_modules_require_approval" => state.all_control_modules_require_approval,
         "unprotected_control_surface" => state.unprotected_control_surface,
         other => panic!("fixture declares unknown field {other:?}"),
@@ -192,27 +156,34 @@ fn conformance_governance_state() {
     for case in cases {
         let id = case["id"].as_str().expect("id");
         let note = case["note"].as_str().unwrap_or("");
-        let state = build(&case["setup"]).governance_state();
-
+        let executor = build(&case["setup"]);
+        let state = executor.governance_state();
         for (name, expected) in case["expected"].as_object().expect("expected") {
-            let want = expected.as_bool().expect("expected values are booleans");
             assert_eq!(
-                field(&state, name),
-                want,
-                "{id}: {name} is {}, fixture expects {want}\n  {note}",
-                field(&state, name)
+                json!(field(&state, name)),
+                *expected,
+                "{id}: {name} — {note}"
             );
         }
+        assert_eq!(
+            executor.governance_state(),
+            state,
+            "{id}: reading state is pure"
+        );
     }
 }
 
-#[test]
-fn conformance_approval_startup_report() {
-    struct Dummy(bool);
+#[tokio::test]
+async fn conformance_approval_startup_report() {
+    struct Target {
+        id: String,
+        requires_approval: bool,
+        dispatched: Arc<Mutex<Vec<String>>>,
+    }
     #[async_trait::async_trait]
-    impl Module for Dummy {
+    impl Module for Target {
         fn description(&self) -> &'static str {
-            "conformance approval module"
+            "Conformance approval module"
         }
         fn input_schema(&self) -> Value {
             json!({"type": "object"})
@@ -221,79 +192,92 @@ fn conformance_approval_startup_report() {
             json!({"type": "object"})
         }
         fn annotations(&self) -> ModuleAnnotations {
-            let mut annotations = ModuleAnnotations::default();
-            annotations.requires_approval = self.0;
-            annotations
+            ModuleAnnotations {
+                requires_approval: self.requires_approval,
+                ..ModuleAnnotations::default()
+            }
         }
         async fn execute(
             &self,
             _inputs: Value,
             _ctx: &Context<Value>,
-        ) -> Result<Value, apcore::errors::ModuleError> {
-            panic!("approval startup report must not execute the module");
+        ) -> Result<Value, apcore::ModuleError> {
+            self.dispatched.lock().unwrap().push(self.id.clone());
+            Ok(json!({}))
         }
     }
 
     let fixture = load_fixture("approval_startup_report");
-    let registry = Arc::new(Registry::new());
-    for entry in fixture["modules"].as_array().unwrap() {
-        let id = entry["module_id"].as_str().unwrap();
-        let descriptor: ModuleDescriptor = serde_json::from_value(json!({
-            "module_id": id,
-            "description": "conformance approval module",
-            "input_schema": {"type": "object"},
-            "output_schema": {"type": "object"},
-            "annotations": {
-                "requires_approval": entry["declared_approval"],
-                "discoverable": entry["discoverable"]
-            }
-        }))
-        .unwrap();
-        registry
-            .register_internal(
-                id,
-                Box::new(Dummy(entry["live_approval"].as_bool().unwrap())),
-                descriptor,
-            )
-            .unwrap();
-    }
-
     for case in fixture["test_cases"].as_array().unwrap() {
-        let mut executor = Executor::with_strategy_name(
-            Arc::clone(&registry),
-            Arc::new(Config::default()),
-            case["strategy"].as_str().unwrap(),
-        )
-        .unwrap();
-        if case["handler_attached"].as_bool().unwrap() {
-            executor.set_approval_handler(Box::new(NeverCalledHandler));
+        let id = case["id"].as_str().unwrap();
+        let expected = &case["expected"];
+        let registry = Arc::new(Registry::new());
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        for entry in fixture["modules"].as_array().unwrap() {
+            let module_id = entry["module_id"].as_str().unwrap();
+            let descriptor: ModuleDescriptor = serde_json::from_value(json!({
+                "module_id": module_id,
+                "description": "Conformance approval module",
+                "input_schema": {"type": "object"},
+                "output_schema": {"type": "object"},
+                "annotations": {
+                    "requires_approval": entry["declared_approval"],
+                    "discoverable": entry["discoverable"]
+                }
+            }))
+            .unwrap();
+            registry
+                .register_internal(
+                    module_id,
+                    Box::new(Target {
+                        id: module_id.to_string(),
+                        requires_approval: entry["live_approval"].as_bool().unwrap(),
+                        dispatched: Arc::clone(&dispatched),
+                    }),
+                    descriptor,
+                )
+                .unwrap();
         }
-        executor.set_policy(Some(
+        let mut config = GovernedConfig::default();
+        config.authorizer = Some(Arc::new(AllowAllAuthorizer));
+        config.audit_sink = Some(Arc::new(NoopAuditSink));
+        config.policy = Some(Arc::new(
             ExecutionPolicy::from_value(case["policy"].clone()).unwrap(),
         ));
+        let executor = Executor::in_memory_governed(registry, config);
 
         assert_eq!(
             json!(executor.ungated_approval_modules()),
-            case["expected"]["ungated_modules"],
-            "{}",
-            case["id"]
+            expected["ungated_modules"],
+            "{id}"
+        );
+        for (module_id, required) in expected["approval_required"].as_object().unwrap() {
+            let report = executor
+                .validate(module_id, &json!({}), None)
+                .await
+                .unwrap();
+            assert!(report.valid, "{id}: {module_id} preflight is valid");
+            assert_eq!(
+                json!(report.requires_approval),
+                *required,
+                "{id}: {module_id}"
+            );
+        }
+        for (module_id, want) in expected["calls"].as_object().unwrap() {
+            let outcome = executor.call(module_id, json!({}), None, None).await;
+            if want == "ok" {
+                assert_eq!(outcome.unwrap(), json!({}), "{id}: {module_id}");
+            } else {
+                let error = outcome.expect_err("the module requires approval");
+                assert_eq!(json!(error.code.wire_str()), *want, "{id}: {module_id}");
+            }
+        }
+        assert_eq!(
+            json!(*dispatched.lock().unwrap()),
+            expected["dispatched_modules"],
+            "{id}"
         );
     }
-}
-
-#[test]
-fn driver_contract_purity() {
-    // Two reads are equal and the handler is never invoked (it panics if it is).
-    let setup = json!({
-        "control_modules": [{"module_id": "system.control.reload_module", "requires_approval": true}],
-        "read_modules": true,
-        "strategy": "standard",
-        "acl_attached": false,
-        "approval_handler_attached": true,
-        "policy_strict": false
-    });
-    let executor = build(&setup);
-    assert_eq!(executor.governance_state(), executor.governance_state());
 }
 
 #[test]
@@ -302,16 +286,15 @@ fn driver_contract_liveness() {
     let setup = json!({
         "control_modules": [{"module_id": "system.control.reload_module", "requires_approval": true}],
         "read_modules": true,
-        "strategy": "standard",
-        "acl_attached": false,
-        "approval_handler_attached": false,
-        "policy_strict": false
+        "authorizer_attached": false,
+        "approval_handler_attached": false
     });
-    let mut executor = build(&setup);
+    let executor = build(&setup);
     let before = executor.governance_state();
-    executor.set_acl(ACL::new(vec![], "deny", None));
+    register(executor.registry(), "system.control.extra", false);
     let after = executor.governance_state();
 
-    assert!(!before.acl_configured);
-    assert!(after.acl_configured);
+    assert!(before.all_control_modules_require_approval);
+    assert!(!after.all_control_modules_require_approval);
+    assert!(after.unprotected_control_surface);
 }

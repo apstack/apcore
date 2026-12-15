@@ -30,6 +30,9 @@
 // no case could tell the two sources apart. These tests make them disagree
 // deliberately, in both directions.
 
+use crate::governed_client;
+use governed_client::{governed_config, governed_executor};
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -38,7 +41,6 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use apcore::approval::{ApprovalHandler, ApprovalRequest, ApprovalResult};
-use apcore::config::Config;
 use apcore::context::Context;
 use apcore::errors::ModuleError;
 use apcore::executor::Executor;
@@ -105,9 +107,35 @@ impl ApprovalHandler for CountingHandler {
     }
 }
 
-/// A descriptor that carries NO governance annotations at all — the shape
-/// produced by any registration path that does not copy the module's
-/// declaration into the descriptor.
+#[async_trait]
+impl apcore::GovernedApprovalHandler for CountingHandler {
+    async fn request_approval(
+        &self,
+        request: &ApprovalRequest,
+    ) -> Result<ApprovalResult, ModuleError> {
+        ApprovalHandler::request_approval(self, request).await
+    }
+
+    async fn verify_approval(
+        &self,
+        _: &str,
+        _: &apcore::ApprovalBinding,
+        _: i64,
+    ) -> Result<apcore::ApprovalVerification, ModuleError> {
+        panic!("resume is not part of this fixture");
+    }
+
+    async fn consume_approval(
+        &self,
+        _: &str,
+        _: &apcore::ApprovalBinding,
+        _: i64,
+    ) -> Result<apcore::ApprovalConsumeResult, ModuleError> {
+        panic!("resume is not part of this fixture");
+    }
+}
+
+/// A descriptor carrying no governance annotations.
 fn descriptor_without_annotations(module_id: &str) -> ModuleDescriptor {
     ModuleDescriptor {
         module_id: module_id.to_string(),
@@ -269,12 +297,13 @@ async fn executor_gates_on_live_module_annotations_when_descriptor_omits_them() 
     let invocations = Arc::new(AtomicUsize::new(0));
     let captured_destructive = Arc::new(AtomicUsize::new(0));
 
-    let mut executor = Executor::new(Arc::clone(&registry), Arc::new(Config::default()));
-    executor.set_approval_handler(Box::new(CountingHandler {
+    let mut config = governed_config();
+    config.approval_handler = Some(Arc::new(CountingHandler {
         invocations: Arc::clone(&invocations),
         captured_destructive: Arc::clone(&captured_destructive),
     }));
 
+    let executor = Executor::in_memory_governed(registry, config);
     let outcome = executor.call(module_id, json!({"v": 1}), None, None).await;
     assert!(
         outcome.is_ok(),
@@ -421,7 +450,7 @@ async fn preflight_reports_a_descriptor_only_approval_requirement() {
         )
         .expect("register module");
 
-    let executor = Executor::new(registry, Arc::new(Config::default()));
+    let executor = governed_executor(registry);
     let report = executor
         .validate(module_id, &json!({}), None)
         .await
@@ -451,7 +480,7 @@ async fn preflight_still_reports_no_approval_when_neither_source_declares_one() 
         )
         .expect("register module");
 
-    let executor = Executor::new(registry, Arc::new(Config::default()));
+    let executor = governed_executor(registry);
     let report = executor
         .validate(module_id, &json!({}), None)
         .await
@@ -483,7 +512,7 @@ fn governance_state_reads_the_union_for_control_modules() {
         )
         .expect("register control module");
 
-    let executor = Executor::new(registry, Arc::new(Config::default()));
+    let executor = governed_executor(registry);
 
     assert!(
         executor
@@ -509,78 +538,3 @@ fn governance_state_reads_the_union_for_control_modules() {
 // The peers have the same defect through their own second source (a
 // `*_meta.yaml` / `metadata=` declaration merged into the descriptor with
 // YAML > code precedence), and are fixed in the same pass.
-
-#[tokio::test]
-async fn the_manifest_advertises_the_governance_the_gate_enforces() {
-    use apcore::sys_modules::ManifestModule;
-
-    let module_id = "executor.test.manifest_governance";
-
-    let registry = Arc::new(Registry::new());
-    registry
-        .register(
-            module_id,
-            Box::new(DeclaresApprovalModule),
-            descriptor_without_annotations(module_id),
-        )
-        .expect("register module");
-
-    let manifest = ManifestModule::new(
-        Arc::clone(&registry),
-        Arc::new(tokio::sync::Mutex::new(Config::default())),
-    );
-    let out = manifest
-        .execute(
-            json!({ "module_id": module_id }),
-            &Context::<Value>::anonymous(),
-        )
-        .await
-        .expect("manifest.module");
-
-    assert_eq!(
-        out["annotations"]["requires_approval"].as_bool(),
-        Some(true),
-        "the gate fires on this module (its instance declares the requirement); \
-         a manifest advertising requires_approval=false for it is a false claim \
-         an agent will act on: {out}"
-    );
-    assert_eq!(
-        out["annotations"]["destructive"].as_bool(),
-        Some(true),
-        "and the risk marking travels with it: {out}"
-    );
-}
-
-/// The control: the manifest must not invent governance either.
-#[tokio::test]
-async fn the_manifest_reports_no_governance_when_neither_source_declares_any() {
-    use apcore::sys_modules::ManifestModule;
-
-    let module_id = "executor.test.manifest_no_governance";
-
-    let registry = Arc::new(Registry::new());
-    registry
-        .register(
-            module_id,
-            Box::new(DeclaresNothingModule),
-            descriptor_without_annotations(module_id),
-        )
-        .expect("register module");
-
-    let out = ManifestModule::new(
-        Arc::clone(&registry),
-        Arc::new(tokio::sync::Mutex::new(Config::default())),
-    )
-    .execute(
-        json!({ "module_id": module_id }),
-        &Context::<Value>::anonymous(),
-    )
-    .await
-    .expect("manifest.module");
-
-    assert_eq!(
-        out["annotations"]["requires_approval"].as_bool(),
-        Some(false)
-    );
-    assert_eq!(out["annotations"]["destructive"].as_bool(), Some(false));
-}

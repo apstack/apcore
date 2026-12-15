@@ -1,3 +1,6 @@
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { testAccessProvider } from './access-provider.js';
 /**
  * Unit tests for APCore client class.
  */
@@ -7,19 +10,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
-import { ACL } from '../src/acl.js';
+
 import { AutoApproveHandler } from '../src/approval.js';
-import { APCore } from '../src/full.js';
-import { Config } from '../src/config.js';
+import { APCore } from './fixtures/node-host.js';
+import { TestConfig as Config } from './fixtures/settings-input.js';
 import { FunctionModule } from '../src/decorator.js';
 import { Executor } from '../src/executor.js';
-import { ACLDeniedError, InvalidInputError, ModuleNotFoundError, SysModuleRegistrationError, SysModulesDisabledError } from '../src/errors.js';
-import { EventEmitter, type ApCoreEvent } from '../src/events/emitter.js';
+import { ACLDeniedError, InvalidInputError, ModuleNotFoundError } from '../src/errors.js';
+import { EventEmitter, type ApCoreEvent } from './legacy-events/emitter.js';
 import { Middleware } from '../src/middleware/index.js';
 import { ExecutionPolicy, PolicyRule } from '../src/policy.js';
-import { Registry } from '../src/full.js';
+import { Registry } from './fixtures/node-host.js';
 import type { Context } from '../src/context.js';
-import type { PipelineState, StepMiddleware } from '../src/pipeline.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -67,46 +69,6 @@ class TrackingMiddleware extends Middleware {
 // ---------------------------------------------------------------------------
 
 describe('APCore construction', () => {
-  it.each([false, true])('reports registration failures with failOnError=%s', (failOnError) => {
-    const config = new Config({ sys_modules: { enabled: true } });
-    const registry = new Registry();
-    const registerInternal = registry.registerInternal.bind(registry);
-    vi.spyOn(registry, 'registerInternal').mockImplementation((moduleId, module) => {
-      if (moduleId === 'system.health.summary') throw new Error('test registration failure');
-      registerInternal(moduleId, module);
-    });
-
-    if (failOnError) {
-      expect(() => new APCore({ registry, config, failOnError })).toThrow(SysModuleRegistrationError);
-    } else {
-      const client = new APCore({ registry, config });
-      expect(client.sysModulesErrors).toHaveLength(1);
-      expect(client.sysModulesErrors[0]).toBeInstanceOf(SysModuleRegistrationError);
-      expect(client.sysModulesErrors[0]).toMatchObject({
-        code: 'SYS_MODULE_REGISTRATION_FAILED',
-        details: { moduleId: 'system.health.summary' },
-      });
-    }
-    expect(registry.has('system.health.module')).toBe(!failOnError);
-  });
-
-  it('shuts down event delivery when strict startup fails after creating the emitter', () => {
-    const config = new Config({ sys_modules: { enabled: true, events: { enabled: true } } });
-    const registry = new Registry();
-    const registerInternal = registry.registerInternal.bind(registry);
-    vi.spyOn(registry, 'registerInternal').mockImplementation((moduleId, module) => {
-      if (moduleId === 'system.control.update_config') throw new Error('control registration failed');
-      return registerInternal(moduleId, module);
-    });
-    const shutdown = vi.spyOn(EventEmitter.prototype, 'shutdown');
-    try {
-      expect(() => new APCore({ registry, config, failOnError: true })).toThrow(SysModuleRegistrationError);
-      expect(shutdown).toHaveBeenCalledOnce();
-    } finally {
-      shutdown.mockRestore();
-    }
-  });
-
   it('creates default Registry and Executor', () => {
     const client = new APCore();
     expect(client.registry).toBeInstanceOf(Registry);
@@ -122,7 +84,7 @@ describe('APCore construction', () => {
 
   it('accepts a custom Executor', () => {
     const registry = new Registry();
-    const executor = new Executor({ registry });
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     const client = new APCore({ registry, executor });
     expect(client.executor).toBe(executor);
   });
@@ -133,25 +95,6 @@ describe('APCore construction', () => {
     expect(client.config).toBe(config);
   });
 
-  it('loads config from file path via Config.load()', () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apcore-test-'));
-    const configPath = path.join(tempDir, 'apcore.yaml');
-    // `version` and `project.name` are the only two keys a config file must
-    // declare (§9.1) — Config.load validates by default.
-    fs.writeFileSync(
-      configPath,
-      'version: "1.0.0"\nproject:\n  name: client-test\nextensions:\n  root: /custom/path\n',
-    );
-
-    try {
-      const config = Config.load(configPath);
-      const client = new APCore({ config });
-      expect(client.config).toBeDefined();
-      expect(client.config?.get('extensions.root')).toBe('/custom/path');
-    } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -326,14 +269,14 @@ describe('APCore.use()', () => {
     expect(result).toBe(client);
   });
 
-  it('fires middleware during call', async () => {
+  it('fires the outcome observer during call', async () => {
     const client = new APCore();
     const mw = new TrackingMiddleware();
     client.use(mw);
     registerAdd(client);
 
     await client.call('math.add', { a: 1, b: 2 });
-    expect(mw.beforeCalled).toBe(true);
+    expect(mw.beforeCalled).toBe(false);
     expect(mw.afterCalled).toBe(true);
   });
 });
@@ -493,38 +436,37 @@ describe('APCore.describe()', () => {
 // useBefore / useAfter / remove tests
 // ---------------------------------------------------------------------------
 
-describe('APCore.useBefore()', () => {
-  it('returns self for chaining', () => {
-    const client = new APCore();
-    const result = client.useBefore(() => null);
-    expect(result).toBe(client);
-  });
-
-  it('fires before callback during call', async () => {
-    const client = new APCore();
-    registerAdd(client);
-
-    let called = false;
-    client.useBefore((_moduleId, _inputs, _ctx) => {
-      called = true;
-      return null;
+describe('APCore normalizers', () => {
+  it('applies supplied normalizers before execution', async () => {
+    const { APCore: CoreClient } = await import('../src/client.js');
+    const client = new CoreClient({
+      authorizer: new LocalTestAuthorizer(),
+      auditSink: new LocalTestAuditSink(),
+      normalizers: [(_moduleId, inputs) => ({ ...inputs, b: Number(inputs.b) + 4 })],
     });
-
-    await client.call('math.add', { a: 1, b: 2 });
-    expect(called).toBe(true);
+    client.module({
+      id: 'math.add',
+      inputSchema: AddInputSchema,
+      outputSchema: AddOutputSchema,
+      description: 'Add two numbers',
+      execute: ({ a, b }) => ({ result: Number(a) + Number(b) }),
+    });
+    await expect(client.call('math.add', { a: 1, b: 2 })).resolves.toEqual({ result: 7 });
   });
+});
 
+describe('APCore outcome callback registration', () => {
   it('registering a second callback does not trigger the duplicate-middleware warning', async () => {
     const client = new APCore();
     registerAdd(client);
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const seen: string[] = [];
     try {
-      client.useBefore(() => {
+      client.useAfter(() => {
         seen.push('first');
         return null;
       });
-      client.useBefore(() => {
+      client.useAfter(() => {
         seen.push('second');
         return null;
       });
@@ -540,7 +482,7 @@ describe('APCore.useBefore()', () => {
     }
 
     await client.call('math.add', { a: 1, b: 2 });
-    expect(seen).toEqual(['first', 'second']);
+    expect(seen).toEqual(['second', 'first']);
   });
 
   it('registering the SAME callback twice still warns', () => {
@@ -548,8 +490,8 @@ describe('APCore.useBefore()', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       const cb = () => null;
-      client.useBefore(cb);
-      client.useBefore(cb);
+      client.useAfter(cb);
+      client.useAfter(cb);
       const duplicateWarnings = warnSpy.mock.calls.filter((c) =>
         String(c[0]).includes('Duplicate middleware registration'),
       );
@@ -561,7 +503,7 @@ describe('APCore.useBefore()', () => {
 
   it('a registered callback wrapper can still be removed', () => {
     const client = new APCore();
-    client.useBefore(() => null);
+    client.useAfter(() => null);
     const wrapper = client.executor.middlewares[0];
     expect(client.remove(wrapper)).toBe(true);
     expect(client.executor.middlewares).toHaveLength(0);
@@ -635,222 +577,16 @@ describe('APCore.callAsync()', () => {
 // Events on/off tests
 // ---------------------------------------------------------------------------
 
-describe('APCore.on() / off()', () => {
-  it('receives governance events from the executor built by the client', async () => {
-    const config = new Config({ sys_modules: { enabled: true, events: { enabled: true } } });
-    const policy = new ExecutionPolicy([new PolicyRule('math.add', { requiresApproval: true })]);
-    const client = new APCore({ config, policy });
-    client.executor.setApprovalHandler(new AutoApproveHandler());
-    registerAdd(client);
-
-    const received: ApCoreEvent[] = [];
-    for (const eventType of ['apcore.policy.override', 'apcore.approval.decision', 'apcore.acl.denied']) {
-      client.on(eventType, (event) => { received.push(event); });
-    }
-
-    await expect(client.call('math.add', { a: 1, b: 2 })).resolves.toEqual({ result: 3 });
-    client.executor.setAcl(new ACL([]));
-    await expect(client.call('math.add', { a: 1, b: 2 })).rejects.toBeInstanceOf(ACLDeniedError);
-
-    await client.events?.flush();
-    expect(received.map((event) => [event.eventType, event.moduleId])).toEqual([
-      ['apcore.policy.override', 'math.add'],
-      ['apcore.approval.decision', 'math.add'],
-      ['apcore.acl.denied', 'math.add'],
-    ]);
-  });
-
-  it('preserves the emitter of a caller-supplied executor', async () => {
-    const config = new Config({ sys_modules: { enabled: true, events: { enabled: true } } });
-    const eventEmitter = new EventEmitter();
-    const executor = new Executor({ registry: new Registry(), acl: new ACL([]), eventEmitter });
-    const client = new APCore({ config, executor });
-    registerAdd(client);
-
-    const executorEvents: string[] = [];
-    eventEmitter.subscribe({ onEvent(event) { executorEvents.push(event.eventType); } });
-    const clientEvents: ApCoreEvent[] = [];
-    client.on('apcore.acl.denied', (event) => { clientEvents.push(event); });
-
-    await expect(client.call('math.add', { a: 1, b: 2 })).rejects.toBeInstanceOf(ACLDeniedError);
-    await eventEmitter.flush();
-    await client.events?.flush();
-    expect(executorEvents).toEqual(['apcore.acl.denied']);
-    expect(clientEvents).toEqual([]);
-  });
-
-  it('exposes no event bus when events are disabled', () => {
-    const config = new Config({ sys_modules: { enabled: true, events: { enabled: false } } });
-    const client = new APCore({ config });
-    expect(client.events).toBeNull();
-    expect(() => client.on('apcore.acl.denied', () => {})).toThrow(SysModulesDisabledError);
-  });
-
-  it.each([false, true])('uses the persisted event setting %s in namespace mode', (enabled) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'apcore-events-'));
-    try {
-      fs.writeFileSync(path.join(dir, 'overrides.yaml'), `sys_modules.events.enabled: ${enabled}\n`);
-      const source = path.join(dir, 'apcore.yaml');
-      fs.writeFileSync(source,
-        'apcore:\n  version: "1.0.0"\n  project: {name: client-test}\n' +
-        'sys_modules:\n  enabled: true\n' +
-        `  events: {enabled: ${!enabled}}\n` +
-        '  control: {overrides_path: ./overrides.yaml}\n',
-      );
-      const client = new APCore({ config: Config.load(source) });
-      expect(client.events !== null).toBe(enabled);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it('throws when events are not enabled', () => {
-    const client = new APCore();
-    expect(() => client.on('test', () => {})).toThrow('Events are not enabled');
-  });
-
-  it('throws off() when events are not enabled', () => {
-    const client = new APCore();
-    expect(() => client.off({ onEvent: () => {} })).toThrow('Events are not enabled');
-  });
-
-  it('subscribes and receives events when enabled', async () => {
-    const config = new Config({
-      sys_modules: { enabled: true, events: { enabled: true } },
-    });
-    const client = new APCore({ config });
-    registerAdd(client);
-
-    const received: string[] = [];
-    client.on('apcore.registry.module_registered', (event) => {
-      received.push(event.moduleId!);
-    });
-
-    // Register another module to trigger event
-    client.module({
-      id: 'math.sub',
-      inputSchema: AddInputSchema,
-      outputSchema: AddOutputSchema,
-      execute: (inputs) => ({ result: (inputs.a as number) - (inputs.b as number) }),
-    });
-
-    expect(received).toContain('math.sub');
-  });
-
-  it('unsubscribes via off()', () => {
-    const config = new Config({
-      sys_modules: { enabled: true, events: { enabled: true } },
-    });
-    const client = new APCore({ config });
-
-    let count = 0;
-    const sub = client.on('apcore.registry.module_registered', () => { count++; });
-    client.off(sub);
-
-    // Register a module - subscriber should not be called
-    client.module({
-      id: 'math.add',
-      inputSchema: AddInputSchema,
-      outputSchema: AddOutputSchema,
-      execute: (inputs) => ({ result: (inputs.a as number) + (inputs.b as number) }),
-    });
-    expect(count).toBe(0);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Enable/disable tests
-// ---------------------------------------------------------------------------
-
-describe('APCore.enable() / disable()', () => {
-  it('updates the state used by the supplied executor when disabling a module', async () => {
-    const config = new Config({ sys_modules: { enabled: true, events: { enabled: true } } });
-    const executor = new Executor({ registry: new Registry(), config, approvalHandler: new AutoApproveHandler() });
-    const client = new APCore({ config, executor });
-    registerAdd(client);
-
-    await client.disable('math.add', 'test');
-
-    await expect(client.call('math.add', { a: 1, b: 2 })).rejects.toMatchObject({ code: 'MODULE_DISABLED' });
-  });
-
-  it('throws when sys_modules with events not enabled', async () => {
-    const client = new APCore();
-    await expect(client.disable('mod.a')).rejects.toThrow('sys_modules');
-    await expect(client.enable('mod.a')).rejects.toThrow('sys_modules');
-  });
-
-  it('disables and enables a module', async () => {
-    const config = new Config({
-      sys_modules: { enabled: true, events: { enabled: true } },
-    });
-    const client = new APCore({ config });
-    client.executor.setApprovalHandler(new AutoApproveHandler());
-    registerAdd(client);
-
-    const disableResult = await client.disable('math.add', 'testing');
-    expect(disableResult['success']).toBe(true);
-    expect(disableResult['enabled']).toBe(false);
-
-    const enableResult = await client.enable('math.add', 'testing');
-    expect(enableResult['success']).toBe(true);
-    expect(enableResult['enabled']).toBe(true);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Export tests
-// ---------------------------------------------------------------------------
-
 describe('APCore exports', () => {
   it('is exported from index', async () => {
-    const mod = await import('../src/full.js');
+    const mod = await import('./fixtures/node-host.js');
     expect(mod.APCore).toBeDefined();
     expect(typeof mod.APCore).toBe('function');
   });
 });
 
-// ---------------------------------------------------------------------------
-// Step middleware (protocol-spec §5.16 requirement 5)
-// ---------------------------------------------------------------------------
-
-describe('APCore.addStepMiddleware()', () => {
-  class RecordingStepMiddleware implements StepMiddleware {
-    readonly before: string[] = [];
-    readonly after: string[] = [];
-
-    beforeStep(stepName: string, _state: PipelineState): void {
-      this.before.push(stepName);
-    }
-
-    afterStep(stepName: string, _state: PipelineState, _result: unknown): void {
-      this.after.push(stepName);
-    }
-  }
-
-  it('returns self for chaining', () => {
-    const client = new APCore();
-    expect(client.addStepMiddleware(new RecordingStepMiddleware())).toBe(client);
-  });
-
-  it('runs around every pipeline step of a call', async () => {
-    const client = new APCore();
-    registerAdd(client);
-    const mw = new RecordingStepMiddleware();
-    client.addStepMiddleware(mw);
-
-    await client.call('math.add', { a: 1, b: 2 });
-
-    const steps = client.executor.currentStrategy.stepNames();
-    expect(mw.before).toEqual(steps);
-    expect(mw.after).toEqual(steps);
-  });
-
-  it('is exposed on the Executor as well', async () => {
-    const registry = new Registry();
-    const executor = new Executor({ registry });
-    const mw = new RecordingStepMiddleware();
-    expect(executor.addStepMiddleware(mw)).toBe(executor);
-    expect(executor.stepMiddlewares).toEqual([mw]);
-  });
+it('does not expose configurable pipeline steps on governed entry points', () => {
+  const client = new APCore();
+  expect('addStepMiddleware' in client).toBe(false);
+  expect('addStepMiddleware' in client.executor).toBe(false);
 });

@@ -2,7 +2,6 @@
  * Schema query and export functions for the registry system.
  */
 
-import yaml from 'js-yaml';
 import { InvalidInputError, ModuleNotFoundError } from '../errors.js';
 import { deepCopy } from '../utils/index.js';
 import { SchemaExporter } from '../schema/exporter.js';
@@ -120,8 +119,10 @@ function truncateDescription(description: string): string {
 }
 
 function serialize(data: unknown, format: string): string {
-  if (format === 'yaml') {
-    return yaml.dump(data, { flowLevel: -1 });
+  if (format !== 'json') {
+    throw new InvalidInputError(
+      `Unsupported schema export format '${format}'; Core is JSON-only`,
+    );
   }
   return JSON.stringify(data, null, 2);
 }

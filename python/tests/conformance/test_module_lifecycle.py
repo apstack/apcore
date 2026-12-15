@@ -3,35 +3,48 @@
 from __future__ import annotations
 
 import asyncio
-import json
-from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import pytest
-from jsonschema import Draft202012Validator
 from pydantic import BaseModel
 
 from apcore import (
     APCore,
-    ApprovalRequest,
-    ApprovalResult,
-    AutoApproveHandler,
-    CallbackApprovalHandler,
+    APCoreOptions,
     CancelToken,
-    Config,
     Context,
-    ModuleAnnotations,
     Registry,
     ShutdownOptions,
     UnregisterOptions,
 )
-from apcore.errors import ModuleError, ModuleLoadError, ModuleNotFoundError
-from apcore.events.emitter import ApCoreEvent
+from apcore.audit import InMemoryAuditSink
+from apcore.authorizer import AllowAllAuthorizer
+from apcore.errors import ApprovalDeniedError, ModuleError, ModuleNotFoundError
 
-from .canonical_fixtures import load_fixture, schemas_dir
+from .canonical_fixtures import load_fixture
 
-CASES = load_fixture("module_lifecycle.json")["test_cases"]
+# Control-plane reload and shutdown event delivery are executed in Kit.
+_CORE_OPERATIONS = {
+    "unregister",
+    "shutdown",
+    "batch",
+    "batch_drain",
+    "managed_shutdown_waiter",
+    "managed_shutdown_shared",
+    "managed_batch_budget",
+    "managed_batch_stale_generation",
+    "managed_force_scope",
+}
+CASES = [case for case in load_fixture("module_lifecycle.json")["test_cases"] if case["operation"] in _CORE_OPERATIONS]
+
+
+def _client(registry: Registry | None = None) -> APCore:
+    return APCore(options=APCoreOptions(
+        registry=registry,
+        authorizer=AllowAllAuthorizer(),
+        audit_sink=InMemoryAuditSink(),
+    ))
 
 
 class _Input(BaseModel):
@@ -94,6 +107,9 @@ async def _await_admission_closed(client: APCore, module_id: str) -> str:
                 await client.call_async(module_id, {})
             except ModuleNotFoundError as error:
                 return error.code
+            except ApprovalDeniedError as error:
+                assert error.details["execution_state"] == "not_executed"
+                return error.code
             await asyncio.sleep(0.001)
 
 
@@ -155,19 +171,7 @@ async def _exercise(client: APCore, counter: Counter, module_id: str, operation:
             await asyncio.wait_for(lifecycle, timeout=2)
             await client.shutdown()
             return {"active_output": active_output, "new_call_error": error}
-        assert operation in {"reload", "reload_bulk"}
-        selector = {"module_id": module_id} if operation == "reload" else {"path_filter": module_id}
-        lifecycle = asyncio.create_task(
-            client.call_async("system.control.reload_module", {**selector, "reason": "conformance"})
-        )
-        await _await_admission_closed(client, module_id)
-        active_output = await _finish(active, counter)
-        result = await asyncio.wait_for(lifecycle, timeout=2)
-        return {
-            "active_output": active_output,
-            "reload_succeeded": result["success"],
-            "next_output": await client.call_async(module_id, {}),
-        }
+        pytest.fail(f"Unknown Core lifecycle operation: {operation}")
     finally:
         counter.release.set()
         pending = [task for task in (active, lifecycle) if task is not None]
@@ -179,47 +183,16 @@ async def _finish(active: asyncio.Task[dict[str, Any]], counter: Counter) -> dic
     return await asyncio.wait_for(active, timeout=2)
 
 
-async def _exercise_control_guard(case: dict[str, Any], log: Path) -> dict[str, Any]:
-    client = APCore(config=Config({"sys_modules": {"enabled": True, "events": {"enabled": True}}}))
-    client.executor.set_approval_handler(AutoApproveHandler())
-    probe = Counter()
-    probe.event_log = log
-    client.register("aaa.counter", probe)
-    client.registry.on("unregister", lambda module_id, module: probe.record(f"unregister:{module_id}"))
-    registered = client.list_modules()
-    module_id = case["module_id"]
-    if case["operation"] == "toggle_self":
-        inputs = {"module_id": module_id, "enabled": False}
-        followup = {**inputs, "enabled": True}
-    else:
-        inputs = case["selector"]
-        followup = {"path_filter": "missing.module"}
-    try:
-        with pytest.raises(ModuleError) as failure:
-            await client.call_async(module_id, {**inputs, "reason": "conformance"})
-        preserved = client.list_modules() == registered
-        result = await client.call_async(module_id, {**followup, "reason": "conformance"})
-        return {
-            "control_error": failure.value.code,
-            "registrations_preserved": preserved,
-            "control_usable": result["success"],
-            "events": log.read_text(encoding="utf-8").splitlines() if log.exists() else [],
-        }
-    finally:
-        await client.shutdown()
-
-
 async def _managed_shutdown(case: dict[str, Any], log: Path) -> dict[str, Any]:
-    from apcore import ShutdownOptions
 
-    client = APCore()
+    client = _client()
     counter = Counter()
     counter.event_log = log
     module_id = case["module_id"]
     client.register(module_id, counter)
     options = ShutdownOptions(drain_timeout_ms=case["drain_timeout_ms"])
     if case["operation"] == "managed_shutdown_shared":
-        peer = APCore(registry=client.registry)
+        peer = _client(client.registry)
         operation = client.start_shutdown(options=options)
         joined = peer.start_shutdown()
         with pytest.raises(ModuleError) as conflict:
@@ -261,7 +234,7 @@ async def _managed_shutdown(case: dict[str, Any], log: Path) -> dict[str, Any]:
 async def _managed_batch(case: dict[str, Any], log: Path) -> dict[str, Any]:
     from apcore import UnregisterOptions
 
-    client = APCore()
+    client = _client()
     first, second = Counter("first"), Counter("second")
     first.event_log = second.event_log = log
     module_id, other_id = case["module_id"], case["other_module_id"]
@@ -308,176 +281,8 @@ async def _managed_batch(case: dict[str, Any], log: Path) -> dict[str, Any]:
         await asyncio.gather(active, return_exceptions=True)
 
 
-async def _phase_b_reload(case: dict[str, Any], log: Path) -> dict[str, Any]:
-    client = APCore(config=Config({"sys_modules": {"enabled": True, "events": {"enabled": True}}}))
-    client.executor.set_approval_handler(AutoApproveHandler())
-    target = case["module_id"]
-    mode = case["operation"]
-    recover_entered, recover_release = asyncio.Event(), asyncio.Event()
-    load_entered, load_release = asyncio.Event(), asyncio.Event()
-
-    class OldModule(Counter):
-        async def on_drain(self, context: Any) -> None:
-            self.record("drain")
-            if mode in {"managed_reload_drain", "managed_reload_stream"}:
-                self.release.set()
-            elif mode == "managed_reload_hook_failure":
-                raise RuntimeError("drain failed")
-
-        async def on_drain_aborted(self, context: Any) -> None:
-            self.record("drain_aborted")
-            recover_entered.set()
-            if mode == "managed_reload_abort":
-                await recover_release.wait()
-
-    class Replacement(Counter):
-        async def on_load(self) -> None:
-            self.record("load")
-            if mode == "managed_reload_replacement_failure":
-                load_entered.set()
-                await load_release.wait()
-                raise ModuleLoadError(target, "replacement refused initialization")
-
-    class StreamingModule(OldModule):
-        annotations = ModuleAnnotations(streaming=True)
-
-        async def stream(self, inputs: dict[str, Any], context: Context) -> AsyncIterator[dict[str, int]]:
-            self.entered.set()
-            await self.release.wait()
-            assert not self.closed, "the stream lost its resources before finishing"
-            self.count += 1
-            yield {"count": self.count}
-            self.record("stream_finished")
-
-    old = StreamingModule() if mode == "managed_reload_stream" else OldModule()
-    replacement = Replacement()
-    old.event_log = replacement.event_log = log
-
-    class Discover:
-        def discover(self, roots: list[str]) -> list[dict[str, Any]]:
-            return [{"module_id": target, "module": replacement}]
-
-    client.registry.set_discoverer(Discover())
-    active = None
-    consuming = None
-    reloading = None
-
-    async def consume() -> list[dict[str, Any]]:
-        return [chunk async for chunk in client.stream(target, {})]
-
-    try:
-        if mode != "managed_reload_no_match":
-            await client.register_async(target, old)
-        if mode in {"managed_reload_drain", "managed_reload_abort"}:
-            active = asyncio.create_task(client.call_async(target, {"hold": True}))
-            await asyncio.wait_for(old.entered.wait(), 2)
-        elif mode == "managed_reload_stream":
-            consuming = asyncio.create_task(consume())
-            await asyncio.wait_for(old.entered.wait(), 2)
-        selection = {"path_filter": case["path_filter"]} if "path_filter" in case else {"module_id": target}
-        lifecycle = {"drain_timeout_ms": case["drain_timeout_ms"]} if "drain_timeout_ms" in case else {}
-        reloading = asyncio.create_task(
-            client.call_async(
-                "system.control.reload_module", {**selection, "reason": "conformance", "lifecycle": lifecycle}
-            )
-        )
-        actual: dict[str, Any] = {}
-        if mode in {"managed_reload_abort", "managed_reload_replacement_failure"}:
-            entered = recover_entered if mode == "managed_reload_abort" else load_entered
-            await asyncio.wait_for(entered.wait(), 2)
-            actual["new_call_error"] = await _await_admission_closed(client, target)
-            recover_release.set()
-            load_release.set()
-        result = await asyncio.wait_for(reloading, 2)
-        schema = json.loads((schemas_dir() / "sys-control-reload-module.schema.json").read_text(encoding="utf-8"))
-        Draft202012Validator(schema).validate(result)
-        report = result["lifecycle_report"]
-        actual.update(
-            reload_succeeded=result["success"],
-            report_status=report["status"],
-            outcomes=[row["outcome"] for row in report["modules"]],
-        )
-        if mode == "managed_reload_no_match":
-            return {
-                **actual,
-                "report_kind": report["kind"],
-                "event_flush": report["event_flush"],
-                "operation_id_present": bool(report["operation_id"]),
-                "reloaded_modules": result["reloaded_modules"],
-            }
-        if active is not None:
-            actual["active_output"] = await _finish(active, old)
-        if consuming is not None:
-            actual["chunks"] = await asyncio.wait_for(consuming, 2)
-        actual["next_output"] = await client.call_async(target, {})
-        row = report["modules"][0]
-        if mode in {"managed_reload_abort", "managed_reload_hook_failure"}:
-            actual["abort_reason"] = row["abort_reason"]
-        if mode == "managed_reload_replacement_failure":
-            actual["compensation"] = row["compensation"]
-            actual["primary_error"] = row["error"]["code"]
-        if mode != "managed_reload_replacement_failure":
-            actual["events"] = log.read_text(encoding="utf-8").splitlines()
-        return actual
-    finally:
-        recover_release.set()
-        load_release.set()
-        old.release.set()
-        await asyncio.gather(
-            *(task for task in (active, consuming, reloading) if task is not None), return_exceptions=True
-        )
-        await client.shutdown()
-
-
-async def _phase_b_reload_denied(case: dict[str, Any], log: Path) -> dict[str, Any]:
-    client = APCore(config=Config({"sys_modules": {"enabled": True, "events": {"enabled": True}}}))
-    target = case["module_id"]
-    events: list[ApCoreEvent] = []
-
-    async def deny(request: ApprovalRequest) -> ApprovalResult:
-        return ApprovalResult(status="rejected", reason="conformance")
-
-    class StatefulModule(Counter):
-        def on_drain(self, context: Any) -> None:
-            self.record("drain")
-
-        def on_drain_aborted(self, context: Any) -> None:
-            self.record("drain_aborted")
-
-    module = StatefulModule()
-    module.event_log = log
-    module.count = 1
-    log.write_text("", encoding="utf-8")
-    client.register(target, module)
-    client.executor.set_approval_handler(CallbackApprovalHandler(deny))
-    for suffix in ("module_drain_started", "module_drain_timed_out", "module_drain_recovered", "module_reload_failed"):
-        client.on(f"apcore.registry.{suffix}", events.append)
-    try:
-        with pytest.raises(ModuleError) as failure:
-            await client.call_async(
-                "system.control.reload_module",
-                {
-                    "module_id": target,
-                    "reason": "conformance",
-                    "lifecycle": {"drain_timeout_ms": case["drain_timeout_ms"]},
-                },
-            )
-        next_output = await client.call_async(target, {})
-        assert client.registry.get(target) is module
-        assert client.events is not None
-        await asyncio.to_thread(client.events.flush)
-        return {
-            "control_error": failure.value.code,
-            "next_output": next_output,
-            "lifecycle_event_count": len(events),
-            "events": log.read_text(encoding="utf-8").splitlines(),
-        }
-    finally:
-        await client.shutdown()
-
-
 async def _phase_b_force(case: dict[str, Any], log: Path) -> dict[str, Any]:
-    client = APCore()
+    client = _client()
     target_id = case["module_id"]
     sibling_id = case["other_module_id"]
     parent = CancelToken()
@@ -524,75 +329,27 @@ async def _phase_b_force(case: dict[str, Any], log: Path) -> dict[str, Any]:
         await client.shutdown()
 
 
-async def _phase_b_shutdown_event(case: dict[str, Any], log: Path) -> dict[str, Any]:
-    client = APCore(config=Config({"sys_modules": {"enabled": True, "events": {"enabled": True}}}))
-    counter = Counter()
-    counter.event_log = log
-    events: list[ApCoreEvent] = []
-    client.on("apcore.client.shutdown_resources_completed", events.append)
-    client.register(case["module_id"], counter)
-    operation = client.start_shutdown(options=ShutdownOptions())
-    final = await asyncio.wait_for(operation.wait(), 2)
-    assert (await client.start_shutdown().wait()) == final
-    return {
-        "final_status": final.status,
-        "event_flush": final.event_flush,
-        "event_count": len(events),
-        "event_matches_operation": bool(events) and events[0].data["operation_id"] == final.operation_id,
-        "events": log.read_text(encoding="utf-8").splitlines(),
-    }
-
-
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case["id"])
 async def test_module_lifecycle(case: dict[str, Any], tmp_path: Path) -> None:
     module_id = case["module_id"]
     operation = case["operation"]
     log = tmp_path / "events.log"
-    if operation == "managed_reload_denied":
-        assert await _phase_b_reload_denied(case, log) == case["expected"]
-        return
-    if operation.startswith("managed_reload_"):
-        assert await _phase_b_reload(case, log) == case["expected"]
-        return
     if operation == "managed_force_scope":
         assert await _phase_b_force(case, log) == case["expected"]
-        return
-    if operation == "managed_shutdown_event":
-        assert await _phase_b_shutdown_event(case, log) == case["expected"]
-        return
-    if operation in {"toggle_self", "reload_self"}:
-        assert await _exercise_control_guard(case, log) == case["expected"]
         return
     if operation in {"managed_shutdown_waiter", "managed_shutdown_shared"}:
         actual = await _managed_shutdown(case, log)
     elif operation in {"managed_batch_budget", "managed_batch_stale_generation"}:
         actual = await _managed_batch(case, log)
     elif operation == "batch":
-        actual = await _batch(APCore(), module_id, case["other_module_id"], log)
+        actual = await _batch(_client(), module_id, case["other_module_id"], log)
     elif operation == "batch_drain":
-        actual = await _batch_drain(APCore(), module_id, case["other_module_id"], log)
-    elif operation in {"reload", "reload_bulk"}:
-        source = tmp_path.joinpath(*module_id.split(".")).with_suffix(".py")
-        source.parent.mkdir(parents=True)
-        source.write_text(
-            f"from pathlib import Path\nfrom {__name__} import Counter as BaseCounter\n"
-            f"class Counter(BaseCounter):\n    event_log = Path({str(log)!r})\n",
-            encoding="utf-8",
-        )
-        client = APCore(
-            registry=Registry(extensions_dir=tmp_path),
-            config=Config({"sys_modules": {"enabled": True, "events": {"enabled": True}}}),
-        )
-        client.executor.set_approval_handler(AutoApproveHandler())
-        try:
-            assert client.discover() == 1
-            actual = await _exercise(client, client.registry.get(module_id), module_id, operation)
-        finally:
-            client.close()
+        actual = await _batch_drain(_client(), module_id, case["other_module_id"], log)
     else:
         counter = Counter()
         counter.event_log = log
-        client = APCore()
+        client = _client()
         client.register(module_id, counter)
         actual = await _exercise(client, counter, module_id, operation)
-    assert {**actual, "events": log.read_text(encoding="utf-8").splitlines()} == case["expected"]
+    expected = case.get("governed_expected", case["expected"])
+    assert {**actual, "events": log.read_text(encoding="utf-8").splitlines()} == expected

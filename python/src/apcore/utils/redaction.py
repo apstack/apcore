@@ -6,6 +6,7 @@ import copy
 import logging
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any, Union
 
 from referencing import Registry, Resource
@@ -36,30 +37,51 @@ DEFAULT_MAX_REGEX_SCAN_LENGTH = 65_536
 # regex must still survive, which is exactly where correlation matters most.
 # Canonical home: this leaf module, so the executor capture path
 # (``redact_sensitive``) and the log-emission path
-# (``apcore.observability.context_logger``) share one definition instead of
+# (Kit structured logging) share one definition instead of
 # guarding at one call site and not the other. Mirrors apcore-rust
 # ``NEVER_REDACT_FIELDS`` (src/observability/redaction.rs:18) and
 # apcore-typescript ``PROTECTED_LOG_FIELDS``.
 PROTECTED_LOG_FIELDS: frozenset[str] = frozenset({"trace_id", "span_id", "caller_id", "module_id", "target_id"})
 
 
-def _default_sensitive_keys() -> list[str]:
-    """Return the spec-default ``obs.redaction.sensitive_keys`` list.
+DEFAULT_SENSITIVE_KEYS = (
+    "_secret_*",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "apiKey",
+    "access_key",
+    "private_key",
+    "authorization",
+    "auth",
+    "credential",
+    "cookie",
+    "session",
+    "bearer",
+)
 
-    Imported lazily so this module does not pull in the full Config bus
-    on import.  See :mod:`apcore.config` (Issue #43 §5) for the canonical
-    list and the matching ``obs.redaction`` namespace registration.
-    """
-    from apcore.config import _DEFAULT_OBS_REDACTION_SENSITIVE_KEYS
 
-    return list(_DEFAULT_OBS_REDACTION_SENSITIVE_KEYS)
+@dataclass(frozen=True)
+class AuditRedactionSettings:
+    """Core input and output redaction rules used for governed audit records."""
+
+    sensitive_keys: tuple[str, ...] = DEFAULT_SENSITIVE_KEYS
+    compiled_regex_patterns: tuple[re.Pattern[str], ...] = ()
+    replacement: str = REDACTED_VALUE
+    max_regex_scan_length: int = DEFAULT_MAX_REGEX_SCAN_LENGTH
+
+    def __post_init__(self) -> None:
+        validate_regex_scan_length(self.max_regex_scan_length)
 
 
 def redact_sensitive(
     data: dict[str, Any],
     schema_dict: dict[str, Any],
     *,
-    sensitive_keys: list[str] | None = None,
+    sensitive_keys: Sequence[str] | None = None,
     regex_patterns: Sequence[ValuePattern] | None = None,
     replacement: str | None = None,
     max_regex_scan_length: int = DEFAULT_MAX_REGEX_SCAN_LENGTH,
@@ -99,8 +121,8 @@ def redact_sensitive(
     Returns:
         A new dict with sensitive values replaced. Original data is not modified.
     """
-    _validate_regex_scan_length(max_regex_scan_length)
-    keys = sensitive_keys if sensitive_keys is not None else _default_sensitive_keys()
+    validate_regex_scan_length(max_regex_scan_length)
+    keys = sensitive_keys if sensitive_keys is not None else DEFAULT_SENSITIVE_KEYS
     # Compiled ONCE here rather than at every node of the walk below
     # (PROTOCOL_SPEC 10.6.1 requirement 5), which is also what keeps the
     # requirement-4 diagnostic to one line per call instead of one per field.
@@ -221,16 +243,50 @@ class _SchemaRedactor:
 
     def _redact_object(self, data: dict[str, Any], views: list[tuple[dict[str, Any], Any]], path: str = "") -> None:
         for schema, resolver in views:
+            matched: set[str] = set()
             properties = schema.get("properties")
-            if not isinstance(properties, dict):
-                continue
-            for name, field_schema in properties.items():
-                if name in data and isinstance(field_schema, dict):
+            if isinstance(properties, dict):
+                for name, field_schema in properties.items():
+                    if name in data:
+                        matched.add(name)
+                        if isinstance(field_schema, dict):
+                            child = resolver.in_subresource(self._resource(field_schema))
+                            child_path = (
+                                f"{path}/{name.replace('~', '~0').replace('/', '~1')}"
+                                if self._paths is not None
+                                else ""
+                            )
+                            data[name] = self._redact_value(data[name], field_schema, child, child_path)
+            pattern_props = schema.get("patternProperties")
+            if isinstance(pattern_props, dict):
+                for pat, field_schema in pattern_props.items():
+                    if not isinstance(pat, str) or not isinstance(field_schema, dict):
+                        continue
+                    try:
+                        compiled = re.compile(pat)
+                    except re.error:
+                        continue
                     child = resolver.in_subresource(self._resource(field_schema))
-                    child_path = (
-                        f"{path}/{name.replace('~', '~0').replace('/', '~1')}" if self._paths is not None else ""
-                    )
-                    data[name] = self._redact_value(data[name], field_schema, child, child_path)
+                    for name in list(data.keys()):
+                        if compiled.search(name):
+                            matched.add(name)
+                            child_path = (
+                                f"{path}/{name.replace('~', '~0').replace('/', '~1')}"
+                                if self._paths is not None
+                                else ""
+                            )
+                            data[name] = self._redact_value(data[name], field_schema, child, child_path)
+            add_props = schema.get("additionalProperties")
+            if isinstance(add_props, dict):
+                child = resolver.in_subresource(self._resource(add_props))
+                for name in list(data.keys()):
+                    if name not in matched:
+                        child_path = (
+                            f"{path}/{name.replace('~', '~0').replace('/', '~1')}"
+                            if self._paths is not None
+                            else ""
+                        )
+                        data[name] = self._redact_value(data[name], add_props, child, child_path)
 
     def redact_fields(self, data: dict[str, Any], schema: dict[str, Any]) -> None:
         self._redact_object(data, self._views(schema, self._resolver))
@@ -267,7 +323,7 @@ def _compact_for_match(s: str) -> str:
     return s.lower().replace("-", "").replace("_", "").replace(" ", "")
 
 
-def _key_matches(key: str, sensitive_keys: list[str]) -> bool:
+def matches_sensitive_key(key: str, sensitive_keys: Sequence[str]) -> bool:
     """Return True if *key* matches any entry in ``sensitive_keys``.
 
     Each pattern is interpreted as either:
@@ -282,11 +338,10 @@ def _key_matches(key: str, sensitive_keys: list[str]) -> bool:
 
     Canonical home for the §10.6.1 key rule, which MUST hold identically on
     **both** mandated surfaces — the executor's input/output capture point
-    (:func:`redact_sensitive`) and log emission
-    (:mod:`apcore.observability.context_logger`, which imports this).  The two
+    (:func:`redact_sensitive`) and Kit log emission. The two
     surfaces used to carry separate copies; the sibling value matcher did too,
     and the copies drifted into giving one SDK two answers for one value
-    (see :func:`_value_matches`).
+    (see :func:`matches_sensitive_value`).
     """
     if not sensitive_keys:
         return False
@@ -317,12 +372,12 @@ def _key_matches(key: str, sensitive_keys: list[str]) -> bool:
     return False
 
 
-def _validate_regex_scan_length(value: Any) -> None:
+def validate_regex_scan_length(value: Any) -> None:
     if type(value) is not int or not 0 <= value <= (1 << 53) - 1:
         raise ValueError("max_regex_scan_length must be a non-negative safe integer (UTF-8 bytes)")
 
 
-def _regex_scan_too_long(value: str, limit: int) -> bool:
+def regex_scan_too_long(value: str, limit: int) -> bool:
     if len(value) > limit:
         return True
     try:
@@ -331,7 +386,7 @@ def _regex_scan_too_long(value: str, limit: int) -> bool:
         return True
 
 
-def _value_matches(
+def matches_sensitive_value(
     value: Any, value_regexes: Sequence[re.Pattern[str]], max_regex_scan_length: int = DEFAULT_MAX_REGEX_SCAN_LENGTH
 ) -> bool:
     """Case-insensitive regex search over *value*, when *value* is a string.
@@ -350,7 +405,7 @@ def _value_matches(
     """
     if not isinstance(value, str) or not value_regexes:
         return False
-    if _regex_scan_too_long(value, max_regex_scan_length):
+    if regex_scan_too_long(value, max_regex_scan_length):
         return True
     for pat in value_regexes:
         if pat.search(value) is not None:
@@ -380,7 +435,7 @@ def compile_value_regexes(
     multi-tenant case, the two where an operator most needs telling.
 
     Already-compiled patterns pass through, so a caller holding a
-    :class:`~apcore.observability.context_logger.RedactionConfig` hands its
+    Kit logging rule set hands its
     compiled list straight in and nothing is recompiled per record.
 
     Returns ``(compiled, invalid)`` where ``invalid`` pairs each rejected
@@ -411,7 +466,7 @@ def compile_value_regexes(
 
 def _redact_by_keys_and_regex(
     data: dict[str, Any],
-    sensitive_keys: list[str],
+    sensitive_keys: Sequence[str],
     value_regexes: Sequence[re.Pattern[str]],
     token: str,
     max_regex_scan_length: int,
@@ -436,10 +491,10 @@ def _redact_by_keys_and_regex(
         # are still descended into ... only the protected field's own scalar
         # value is immune").
         protected = key in PROTECTED_LOG_FIELDS
-        if not protected and _key_matches(key, sensitive_keys):
+        if not protected and matches_sensitive_key(key, sensitive_keys):
             data[key] = token
             continue
-        if not protected and _value_matches(value, value_regexes, max_regex_scan_length):
+        if not protected and matches_sensitive_value(value, value_regexes, max_regex_scan_length):
             data[key] = token
             continue
         if isinstance(value, dict):
@@ -450,7 +505,7 @@ def _redact_by_keys_and_regex(
 
 def _redact_in_list(
     items: list[Any],
-    sensitive_keys: list[str],
+    sensitive_keys: Sequence[str],
     value_regexes: Sequence[re.Pattern[str]],
     token: str,
     max_regex_scan_length: int,
@@ -463,5 +518,5 @@ def _redact_in_list(
             _redact_by_keys_and_regex(item, sensitive_keys, value_regexes, token, max_regex_scan_length)
         elif isinstance(item, list):
             _redact_in_list(item, sensitive_keys, value_regexes, token, max_regex_scan_length)
-        elif _value_matches(item, value_regexes, max_regex_scan_length):
+        elif matches_sensitive_value(item, value_regexes, max_regex_scan_length):
             items[index] = token

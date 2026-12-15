@@ -4,10 +4,9 @@
 // The file is an ESM module using top-level await; ts-node is not a dependency
 // of this repo.
 //
-// Demonstrates all five v0.22.0 surfaces in a single runnable script.
-// Sections that need external infrastructure (real A2A endpoint, durable DLQ)
-// are marked with TODO and a stub implementation that runs locally.
+// Demonstrates four Core APIs in a single runnable script.
 
+import { AllowAllAuthorizer, NoopAuditSink } from 'apcore-js';
 import { Type } from '@sinclair/typebox';
 import {
   APCore,
@@ -21,8 +20,6 @@ import {
   STREAMING_MARKER,
   type StreamingModule,
 } from 'apcore-js';
-import { Config, RESERVED_NAMESPACES } from 'apcore-js/config';
-import { EventEmitter, type ApCoreEvent, type EventSubscriber } from 'apcore-js/events';
 
 // ---------------------------------------------------------------------------
 // 1. ContextKey<T> typed context state (#63)
@@ -98,45 +95,9 @@ mgr.add(new TimingMw(), { identityKey: 'metrics-timing' });
 console.log('Third TimingMw registered under custom identityKey.');
 
 // ---------------------------------------------------------------------------
-// 4. EventSubscriber retry + DLQ (#61)
+// 4. Registry async deferred-publish (#65)
 // ---------------------------------------------------------------------------
-console.log('\n--- 4. EventSubscriber retry + DLQ (#61) ---');
-// TODO: in production wire a durable DLQ sink (S3, Postgres, Kafka topic).
-const dlq: Array<{ event: ApCoreEvent; error: string; attempts: number }> = [];
-
-class FlakySubscriber implements EventSubscriber {
-  readonly subscriberId = 'flaky-demo';
-  readonly retry = { maxAttempts: 3, initialBackoffMs: 10, maxBackoffMs: 100 };
-  private _calls = 0;
-
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  async onEvent(_event: ApCoreEvent): Promise<void> {
-    this._calls++;
-    throw new Error(`Synthetic failure (attempt ${this._calls})`);
-  }
-
-  onFailure(event: ApCoreEvent, error: Error, attemptCount: number): void {
-    dlq.push({ event, error: error.message, attempts: attemptCount });
-  }
-}
-
-const emitter = new EventEmitter();
-emitter.subscribe(new FlakySubscriber());
-emitter.emit({
-  eventType: 'demo.heartbeat',
-  moduleId: 'demo',
-  timestamp: new Date().toISOString(),
-  severity: 'info',
-  data: { tick: 1 },
-});
-// Wait for retry/backoff to complete.
-await new Promise((r) => setTimeout(r, 500));
-console.log('DLQ entries:', dlq.length, '— last:', dlq[0]?.error, `(attempts=${dlq[0]?.attempts})`);
-
-// ---------------------------------------------------------------------------
-// 5. Registry async deferred-publish (#65)
-// ---------------------------------------------------------------------------
-console.log('\n--- 5. Registry async deferred-publish (#65) ---');
+console.log('\n--- 4. Registry async deferred-publish (#65) ---');
 const reg = new Registry();
 class SlowLoader extends FunctionModule {
   constructor() {
@@ -159,23 +120,8 @@ console.log('Before await: has(demo.slow) =', reg.has('demo.slow')); // false �
 await loadPromise;
 console.log('After  await: has(demo.slow) =', reg.has('demo.slow')); // true
 
-// ---------------------------------------------------------------------------
-// 6. Reserved-namespace query (#60)
-// ---------------------------------------------------------------------------
-console.log('\n--- 6. Reserved-namespace query (#60) ---');
-console.log('RESERVED_NAMESPACES (top-level export):', Array.from(RESERVED_NAMESPACES));
-console.log('Config.reservedNamespaces (static getter):', Array.from(Config.reservedNamespaces));
-const candidate = 'myPlugin';
-if (Config.reservedNamespaces.has(candidate)) {
-  console.log(`'${candidate}' is reserved — cannot register.`);
-} else {
-  console.log(
-    `'${candidate}' is free — safe to call Config.registerNamespace({ name: '${candidate}', ... }).`,
-  );
-}
-
 // Touch APCore to demonstrate end-to-end client wiring is unchanged.
-const _client = new APCore();
+const _client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
 void _client; // suppress unused
 
 console.log('\nv0.22.0 tour complete.');

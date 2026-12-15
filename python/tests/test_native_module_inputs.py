@@ -4,12 +4,26 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
+from enum import Enum
 from typing import Annotated, Any
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field
 
-from apcore import APCore, Context, ModuleAnnotations, SchemaValidationError
+from apcore import (
+    AllowAllAuthorizer,
+    APCore,
+    APCoreOptions,
+    Context,
+    InMemoryAuditSink,
+    ModuleAnnotations,
+    SchemaValidationError,
+)
+from apcore.authorizer import AccessDecision, CallbackAuthorizer
+
+
+def _client() -> APCore:
+    return APCore(options=APCoreOptions(authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink()))
 
 
 class Node(BaseModel):
@@ -67,7 +81,7 @@ def _probe_inputs(count: float | int = 4.0) -> dict[str, Any]:
 
 
 def test_class_module_preserves_wire_values_after_integral_float_validation() -> None:
-    client = APCore()
+    client = _client()
     module = ProbeModule()
     client.register("probe.wire_values", module)
     inputs = _probe_inputs()
@@ -83,7 +97,7 @@ def test_class_module_preserves_wire_values_after_integral_float_validation() ->
 
 @pytest.mark.asyncio
 async def test_class_module_can_opt_into_native_values_for_calls_and_streams() -> None:
-    client = APCore()
+    client = _client()
     module = NativeProbeModule()
     client.register("probe.native_values", module)
     inputs = _probe_inputs()
@@ -105,9 +119,45 @@ async def test_class_module_can_opt_into_native_values_for_calls_and_streams() -
     assert type(inputs["count"]) is float
 
 
+@pytest.mark.asyncio
+async def test_native_optional_datetime_and_enum_have_canonical_policy_values() -> None:
+    class Status(Enum):
+        ACTIVE = "active"
+
+    class NativeInput(BaseModel):
+        when: datetime | None
+        statuses: list[Status] | None
+
+    class NativeModule(NativeProbeModule):
+        input_schema = NativeInput
+
+    snapshots = []
+
+    def authorize(request):
+        if request.phase == "post_validation":
+            snapshots.append((request.inputs, request.canonical_args_digest))
+        return AccessDecision(verdict="allow")
+
+    client = APCore(
+        options=APCoreOptions(authorizer=CallbackAuthorizer(authorize), audit_sink=InMemoryAuditSink())
+    )
+    module = NativeModule()
+    client.register("probe.optional_native", module)
+    inputs = {"when": "2024-01-01T00:00:00Z", "statuses": ["active"]}
+
+    await client.call_async("probe.optional_native", inputs)
+    assert [chunk async for chunk in client.stream("probe.optional_native", inputs)] == [{"count": 4.0}]
+    assert module.received == {
+        "when": datetime(2024, 1, 1, tzinfo=timezone.utc),
+        "statuses": [Status.ACTIVE],
+    }
+    assert len(snapshots) == 2 and snapshots[0] == snapshots[1]
+    assert snapshots[0][0] == {"when": "2024-01-01T00:00:00+00:00", "statuses": ["active"]}
+
+
 @pytest.mark.parametrize("count", ["4", True, 4.5])
 def test_native_integer_rejects_other_json_types(count: Any) -> None:
-    client = APCore()
+    client = _client()
     module = ProbeModule()
     client.register("probe.strict_integer", module)
     inputs = _probe_inputs(count)
@@ -120,7 +170,7 @@ def test_native_integer_rejects_other_json_types(count: Any) -> None:
 
 
 def test_native_integer_applies_bounds_after_normalization() -> None:
-    client = APCore()
+    client = _client()
     client.register("probe.integer_bounds", ProbeModule())
     inputs = _probe_inputs()
     inputs["tree"]["count"] = -4.0
@@ -134,7 +184,7 @@ def test_native_integer_applies_bounds_after_normalization() -> None:
 
 
 def test_function_module_keeps_existing_smart_union_numeric_choice() -> None:
-    client = APCore()
+    client = _client()
 
     @client.module(id="probe.numeric_union")
     def report_type(count: int | float) -> str:
@@ -155,10 +205,20 @@ def test_class_module_honors_an_overridden_validation_entry_point() -> None:
     class CustomInputModule(NativeProbeModule):
         input_schema = CustomInput
 
-    client = APCore()
+    post_validation = []
+
+    def authorize(request):
+        if request.phase == "post_validation":
+            post_validation.append(request.inputs)
+        return AccessDecision(verdict="allow")
+
+    client = APCore(
+        options=APCoreOptions(authorizer=CallbackAuthorizer(authorize), audit_sink=InMemoryAuditSink())
+    )
     module = CustomInputModule()
     client.register("probe.custom_input", module)
 
     client.call("probe.custom_input", {"count": 4})
 
     assert module.received == {"count": 7}
+    assert post_validation == [module.received]

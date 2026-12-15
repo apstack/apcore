@@ -1,16 +1,14 @@
-"""Registry types: ModuleDescriptor, DiscoveredModule, DependencyInfo."""
+"""Registry types: ModuleDescriptor, DependencyInfo."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from apcore.module import ModuleAnnotations, ModuleExample
 
 __all__ = [
     "ModuleDescriptor",
-    "DiscoveredModule",
     "DependencyInfo",
 ]
 
@@ -48,16 +46,6 @@ class ModuleDescriptor:
     ``Vec<DependencyInfo>``; this SDK surfaced only the unparsed list nested
     under ``metadata`` (sync finding A-D-004).
     """
-
-
-@dataclass
-class DiscoveredModule:
-    """Intermediate representation of a discovered module file."""
-
-    file_path: Path
-    canonical_id: str
-    meta_path: Path | None = None
-    namespace: str | None = None
 
 
 @dataclass

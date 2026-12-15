@@ -21,11 +21,13 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from contextlib import aclosing
 from typing import Any, AsyncIterator
 
 import pytest
 from pydantic import BaseModel
 
+from apcore import REDACTED_VALUE, AllowAllAuthorizer, NoopAuditSink
 from apcore.context import Context
 from apcore.errors import (
     InvalidInputError,
@@ -114,7 +116,7 @@ def _make_executor(
     reg = Registry()
     if module is not None:
         reg.register(module_id, module)
-    return Executor(registry=reg, middlewares=middlewares)
+    return Executor(authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=reg, middlewares=middlewares)
 
 
 async def _collect(stream: AsyncIterator[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -410,11 +412,17 @@ class TestStreamSideEffects:
             module_id="merge",
             middlewares=[CaptureAfter()],
         )
-        await _collect(ex.stream("merge", {}))
+        async with aclosing(ex.stream_with_completion("merge", {})) as execution:
+            await _collect(execution.chunks)
+            completion = await execution.completion()
         # Spec example: content right-wins; metadata deep-merges.
-        assert captured == {
+        assert completion.output == {
             "content": " world",
             "metadata": {"tokens": 1, "model": "gpt-4"},
+        }
+        assert captured == {
+            "content": " world",
+            "metadata": {"tokens": REDACTED_VALUE, "model": "gpt-4"},
         }
 
     async def test_stream_side_effect_fallback_single_chunk_for_non_streaming(
@@ -436,8 +444,8 @@ class TestStreamSideEffects:
         """streaming.stream.side_effect.after_middleware_post_accumulation
 
         Phase 3: output validation + after-middleware MUST run on the
-        accumulated output AFTER all chunks are emitted — before runs first,
-        after runs last, and after receives the merged output.
+        accumulated output after all chunks are emitted. The after observer
+        receives a redacted copy of the merged output.
         """
         order: list[str] = []
         captured: dict[str, Any] = {}
@@ -466,9 +474,8 @@ class TestStreamSideEffects:
         )
         chunks = await _collect(ex.stream("merge", {}))
         assert len(chunks) == 2
-        assert order == ["before", "after"]
-        # After-middleware saw the fully accumulated output.
-        assert captured["metadata"] == {"tokens": 1, "model": "gpt-4"}
+        assert order == ["after"]
+        assert captured["metadata"] == {"tokens": REDACTED_VALUE, "model": "gpt-4"}
 
     async def test_stream_side_effect_deep_merge_depth_capped(self) -> None:
         """streaming.stream.side_effect.deep_merge_depth_capped

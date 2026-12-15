@@ -1,5 +1,5 @@
 ---
-description: "apcore is an embeddable microframework for application capabilities that agents and code can call."
+description: "apcore is an embeddable, cross-language standard library for application capabilities that agents and code can call."
 ---
 
 <div class="apcore-hero" markdown>
@@ -11,7 +11,7 @@ description: "apcore is an embeddable microframework for application capabilitie
 **Define once. Govern every call.**
 {: .apcore-hero__tagline }
 
-An embeddable microframework for application capabilities that agents and code can call. **MCP tells an agent what it *can* call. apcore decides whether *this* call — with these arguments, by this identity — should run at all, and leaves evidence that it did.**
+An embeddable, cross-language standard library for application capabilities that agents and code can call. **MCP tells an agent what it *can* call. apcore decides whether *this* call — with these arguments, by this identity — should run at all, and leaves evidence that it did.**
 {: .apcore-hero__lead }
 
 [Get Started](getting-started.md){ .md-button .md-button--primary }
@@ -201,12 +201,12 @@ Use a protocol SDK directly when a single protocol surface is all you need. Use 
 
 | Component | Package | Stable | In development |
 |---|---|---|---|
-| Protocol specification | — | [`1.66.0`](https://github.com/apstack/apcore/blob/v0.33.0/docs/spec/protocol-spec.md) | [`2.0.0` draft revision 5](spec/protocol-spec.md) |
-| Python SDK | `apcore` | `0.34.0` | `0.34.1` |
-| TypeScript SDK | `apcore-js` | `0.34.0` | `0.34.1` |
-| Rust SDK | `apcore` | `0.34.0` | `0.34.1` |
+| Protocol specification | — | [`1.66.0`](https://github.com/apstack/apcore/blob/v0.33.0/docs/spec/protocol-spec.md) | [`2.0.0` draft revision 6](spec/protocol-spec.md) |
+| Python SDK | `apcore` | `0.34.0` | `0.35.0rc0` candidate |
+| TypeScript SDK | `apcore-js` | `0.34.0` | `0.35.0-rc.0` candidate |
+| Rust SDK | `apcore` | `0.34.0` | `0.35.0-rc.0` candidate |
 
-The Core SDKs in the `0.34.x` line implement the protocol `2.0.0` draft. [APCore Kit](https://apcore-kit.apstack.org/) (`apcore-kit` in all three languages) ships the Toolkit and the MCP, A2A, and CLI adapters, re-exports the same Core as `core`, and is versioned independently; it declares the core range it supports (`>=0.34.1,<0.35`) in its package metadata.
+The Core SDKs in the `0.35.0-rc` line implement the protocol `2.0.0` draft and are the standard-library + reference-runtime candidate. [APCore Kit](https://apcore-kit.apstack.org/) (`apcore-kit` in all three languages) ships the host layers and the MCP, A2A, and CLI adapters, re-exports the same Core as `core`, and is versioned independently; the paired candidate declares the core range `>=0.35.0-rc.0,<0.36`.
 
 ---
 

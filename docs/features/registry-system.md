@@ -4,6 +4,9 @@ description: "Module Registry: filesystem discovery (scan, ID map, metadata, ent
 
 # Module Registry and Discovery System
 
+!!! info "0.35 Architecture Transition"
+    This page documents current `0.34.x` behavior. In `apcore 0.35.0`, in-memory `Registry` (with generation leases, `enable()`/`disable()`, and atomic `replace()`) remains in **Core** ([0.35 Core Contracts §4](../spec/0.35-core-contracts.md#4-registry-generation-in-flight-leases-and-atomic-replace)); filesystem discovery/scanner/metadata migrate to **`apcore-kit/toolkit`**; managed `hot_reload_drain` migrates to **`apcore-kit/runtime`**; and OS file watchers (`watcher`) and directory-reflection auto-loaders are **retired**. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+
 <!-- preamble-tier-doc -->
 > **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §12.2 (Registry component).
 
@@ -38,7 +41,7 @@ The Registry is where modules live. It discovers modules from extension director
 7. **Conflict check** — check for conflicts with already-registered modules. A clashing module is skipped with a warning. Python and TypeScript also check for duplicate IDs among candidates before dependency ordering. The first valid candidate in scan order keeps its own entry point and companion metadata. TypeScript checks for conflicts with existing registrations at the same stage.
 8. **Register** — check that required dependencies finished loading and satisfy their version constraints. Run `on_load`, publish the module, and emit the `register` event. A failed required dependency skips the dependent. A failed optional dependency produces a warning and loading continues.
 
-Discovery loads no schema files and resolves no package-level plugins — modules come only from the extension roots (and from a custom discoverer, see [Extension System](./extension-system.md#custom-discoverer)).
+Discovery loads no schema files and resolves no package-level plugins — Core registers modules explicitly. Filesystem discovery and custom scanners live in [Kit Toolkit](https://apcore-kit.apstack.org/spec/toolkit-discovery/); `ExtensionManager` is retired (see [Extension System](./extension-system.md)).
 
 | SDK | Entry point | Returns |
 |---|---|---|
@@ -296,7 +299,7 @@ The scanner locates `<stem>_meta.yaml` beside the module's canonical file, using
     use std::sync::Arc;
 
     use apcore::registry::Registry;
-    use apcore::{Config, Context, Executor, Module, ModuleError};
+    use apcore::{Context, Executor, Module, ModuleError};
     use async_trait::async_trait;
     use serde_json::{json, Value};
 
@@ -335,7 +338,7 @@ The scanner locates `<stem>_meta.yaml` beside the module's canonical file, using
         let descriptor = registry.get_definition("math.add")?;   // Option<ModuleDescriptor>
         registry.off(handle);
 
-        let executor = Executor::from_registry(Arc::new(registry), Config::from_defaults());
+        let executor = Executor::new_default(Arc::new(registry));
         let out = executor.call("math.add", json!({ "a": 1, "b": 2 }), None, None).await?;
         println!("{out} {module_ids:?} {filtered:?} {found} {}", descriptor.is_some());
         Ok(())
@@ -355,107 +358,30 @@ The scanner locates `<stem>_meta.yaml` beside the module's canonical file, using
 | Dependency cycle | `CIRCULAR_DEPENDENCY` | raised |
 | `ephemeral.*` file on disk | `INVALID_MODULE_ID` | raised |
 
-## Hot reload (development mode)
+<a id="hot-reload-development-mode"></a>
 
-`watch()` watches the extension roots for file changes; `unwatch()` stops it. It is for development — production registries should not watch. What happens on a change is language-defined (D11-005):
+## Explicit module replacement
 
-- **Python** (`watch()` needs the `watchdog` package): re-imports the changed file with its companion metadata, using the scanner's symlink rules. It waits up to the safe-unregister timeout for in-flight calls before suspending and unloading the old instance. It runs `on_load()` and applies the captured state before publishing the replacement. If loading fails, it restores the old registration. Deleting the source uses the same drain timeout.
-- **TypeScript**: waits for active calls through safe unregistration, then emits `file_changed` with `{ filePath }`. To re-import the changed source, pass that path in `registry.discover({ reloadFiles: [filePath] })`.
-- **Rust**: a registry held in `Arc` watches its extension roots recursively and groups file events until 300 ms have passed without another event. The configured discoverer supplies candidates for new registrations and replacements. A change to a source file or its `<stem>_meta.yaml` sidecar can replace the current instance. A deleted source is unregistered when the discoverer no longer returns its module. Rust instantiates modules through the discoverer or its factory, so editing a Rust source file still requires a rebuild to change the compiled implementation.
+Core retires automatic filesystem watching in 0.35. Hosts observe their own
+deployment events and decide when to load a candidate. The Registry supplies
+slot-qualified generations, admission controls, and conditional replacement.
 
-On Rust replacement, the registry closes call admission and waits up to five seconds for in-flight calls before running the old instance's `on_suspend()` and `on_unload()`. Before publication, the replacement runs `on_load()` and receives `on_resume(state)` if the suspend hook returned `Some(state)`. If the replacement cannot register, the registry attempts to register the previous instance again. A failed restoring load leaves the module unavailable. Removing a deleted source also uses the five-second drain timeout.
+For Python, use `apcore_kit.runtime.ManagedReloader` with a host-supplied
+candidate loader. The loader receives the canonical module ID and version
+slot. This example replaces an already registered module.
 
-Python and Rust invoke state migration hooks when a watched module is replaced. TypeScript watch clients can use `file_changed` to arrange replacement themselves. For an explicit reload through the runtime, see [`system.control.reload_module`](./system-modules.md#contract-systemcontrolreload_module).
+```python
+from apcore_kit.runtime import ManagedReloader
 
-Python accepts `watch(lifecycle=ReloadOptions(...))` and Rust accepts `watch_with_lifecycle(options)` for managed replacement of a watched source, including drain and recovery hooks. Select `abort_reload` to preserve the old generation when the drain deadline expires, or `continue_waiting` to keep admission closed until the drain completes. In both SDKs, deleting a source uses the ordinary safe-unregister policy. TypeScript accepts `watch({ drainTimeoutMs, onDrainTimeout, cancelGraceMs })` for managed retirement. It emits `file_changed` after retirement and the application remains responsible for importing and publishing the replacement.
+reloader = ManagedReloader(registry, load_candidate)
+result = await reloader.reload("billing.refund")
+```
 
-=== "Python"
-    ```python
-    from apcore import Registry
-
-    registry = Registry(extensions_dir="./extensions")
-    registry.discover()
-    registry.on("register", lambda module_id, module: print(f"Module registered: {module_id}"))
-    registry.on("unregister", lambda module_id, module: print(f"Module removed: {module_id}"))
-
-    registry.watch()
-    try:
-        input("Edit an extension file, then press Enter to stop watching.\n")
-    finally:
-        registry.unwatch()
-    ```
-
-=== "TypeScript"
-    ```typescript
-    import { createInterface } from 'node:readline/promises';
-    import { Registry } from 'apcore-js';
-
-    const registry = new Registry({ extensionsDir: './extensions' });
-    await registry.discover();
-    registry.on('file_changed', (moduleId, { filePath }) => {
-      console.log(`Module ${moduleId} changed at ${filePath}`);
-    });
-
-    await registry.watch();
-    const terminal = createInterface({ input: process.stdin, output: process.stdout });
-    try {
-      await terminal.question('Edit an extension file, then press Enter to stop watching.\n');
-    } finally {
-      registry.unwatch();
-      terminal.close();
-    }
-    ```
-
-=== "Rust"
-    Create `extensions/hello.rs` with a comment before running the watcher. The file selects the compiled `Hello` module by name. Edit the file and observe the registration event for the replacement.
-
-    ```rust
-    use std::sync::Arc;
-
-    use apcore::{Context, DefaultDiscoverer, Module, ModuleError, ModuleFactory, Registry};
-    use async_trait::async_trait;
-    use serde_json::{json, Value};
-
-    struct Hello;
-
-    #[async_trait]
-    impl Module for Hello {
-        fn description(&self) -> &str {
-            "Return a greeting"
-        }
-
-        fn input_schema(&self) -> Value {
-            json!({"type": "object"})
-        }
-
-        fn output_schema(&self) -> Value {
-            json!({"type": "object", "properties": {"message": {"type": "string"}}})
-        }
-
-        async fn execute(&self, _inputs: Value, _context: &Context<Value>) -> Result<Value, ModuleError> {
-            Ok(json!({"message": "Hello"}))
-        }
-    }
-
-    #[tokio::main]
-    async fn main() -> Result<(), Box<dyn std::error::Error>> {
-        let registry = Arc::new(Registry::new());
-        registry.set_extension_roots(vec!["./extensions".to_owned()]);
-        let factory: ModuleFactory = Arc::new(|_, entry_point| {
-            Ok((entry_point == "Hello").then(|| Arc::new(Hello) as Arc<dyn Module>))
-        });
-        registry.set_discoverer(Box::new(DefaultDiscoverer::new().with_factory(factory)));
-        registry.on("register", Box::new(|module_id, _| println!("Module registered: {module_id}")))?;
-        registry.discover_internal().await?;
-
-        registry.watch().await?;
-        println!("Edit the extension file, then press Enter to stop watching.");
-        let input = tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new())).await;
-        registry.unwatch();
-        input??;
-        Ok(())
-    }
-    ```
+Managed replacement drains existing leases before retirement. Hosts can choose
+whether to abort or cancel and drain when a deadline expires. The candidate
+loader owns any file access. See the
+[Registry generation and replacement contract](../spec/0.35-core-contracts.md#4-registry-generation-in-flight-leases-and-atomic-replace)
+for admission, cancellation, and publication rules.
 
 ## Registration ordering invariants
 
@@ -515,7 +441,7 @@ The invariant is implemented by publishing late rather than by holding the globa
     | `registry/multi_class.py` | [Multi-module discovery](./multi-module-discovery.md) |
     | `registry/types.py` | `ModuleDescriptor` and related types |
 
-    Runtime dependencies: `pyyaml` (metadata and ID-map files); `watchdog` (optional, for `watch()`).
+    Filesystem metadata and ID-map loaders use `pyyaml`.
 
 ## Testing strategy
 

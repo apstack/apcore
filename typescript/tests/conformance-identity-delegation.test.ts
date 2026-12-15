@@ -1,14 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { ACL, Context, type ACLRule } from '../src/index.js';
+import { Context } from '../src/index.js';
 import { findFixturesRoot } from './spec-repo.js';
 
 interface DelegationCase {
   readonly id: string;
   readonly input: {
     readonly identity: Record<string, unknown>;
-    readonly rules?: Omit<ACLRule, 'description'>[];
     readonly default_effect?: 'allow' | 'deny';
   };
   readonly expected: {
@@ -33,11 +32,6 @@ describe('identity_delegation.json', () => {
     const context = restore();
     expect(context.identity?.delegationDepth).toBe(expected.depth);
     expect(context.identity?.rootSubject.id).toBe(expected.subject_id);
-    if (input.rules !== undefined) {
-      const acl = new ACL(input.rules.map(rule => ({ description: '', ...rule })), input.default_effect);
-      expect(acl.checkAccess(null, 'delegation.target', context).access).toBe(expected.effect);
-      expect((await acl.asyncCheckAccess(null, 'delegation.target', context)).access).toBe(expected.effect);
-      expect(acl.evaluateVisibility(null, 'delegation.target', context).visible).toBe(expected.effect === 'allow');
-    }
+
   });
 });

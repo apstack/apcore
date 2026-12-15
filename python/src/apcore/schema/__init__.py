@@ -4,7 +4,7 @@ Re-exports all public classes, functions, and types from schema submodules.
 
 Example usage::
 
-    from apcore.schema import SchemaLoader, SchemaValidator, SchemaExporter
+    from apcore.schema import SchemaValidator, SchemaExporter
     from apcore.schema import to_strict_schema, merge_annotations
 """
 
@@ -17,12 +17,8 @@ from apcore.schema.annotations import (
     merge_metadata,
 )
 from apcore.schema.exporter import SchemaExporter
-from apcore.schema.loader import SchemaLoader
-from apcore.schema.openai_strict import (
-    assert_openai_strict_compatible,
-    detect_openai_strict_incompatibilities,
-)
-from apcore.schema.ref_resolver import RefResolver
+from apcore.schema.model import SchemaModelCompiler
+from apcore.schema.ref_resolver import InMemoryRefResolver
 from apcore.schema.strict import to_strict_schema
 from apcore.schema.types import (
     LLMExtensions,
@@ -41,13 +37,11 @@ __all__ = [
     "SchemaValidationResult",
     "SchemaValidationErrorDetail",
     "LLMExtensions",
-    "RefResolver",
-    "SchemaLoader",
+    "InMemoryRefResolver",
     "SchemaValidator",
     "SchemaExporter",
+    "SchemaModelCompiler",
     "to_strict_schema",
-    "assert_openai_strict_compatible",
-    "detect_openai_strict_incompatibilities",
     "governance_union",
     "merge_annotations",
     "merge_examples",

@@ -1,0 +1,52 @@
+{
+  "profile": "core",
+  "description": "Core middleware handler detection and duplicate registration behavior before and after removal.",
+  "test_cases": [
+    {
+      "id": "async_detection_coroutine_function",
+      "description": "inspect.iscoroutinefunction() must return true for an async def function and false for a plain def function.",
+      "input": {
+        "language": "python",
+        "handler_type": "coroutine_function",
+        "detection_method": "inspect.iscoroutinefunction"
+      },
+      "expected": {
+        "is_async": true,
+        "incorrect_method_result": {
+          "method": "isawaitable",
+          "result_on_uncalled_function": false,
+          "note": "isawaitable() always returns false for uncalled functions; must not be used for async detection"
+        }
+      }
+    },
+    {
+      "id": "remove_clears_the_duplicate_identity_entry",
+      "description": "D-114: `use(m)` / `remove(m)` / `use(m)` emits NO duplicate-identity warning on the second `use`. The registry records the FIRST registration so a duplicate can be traced back to it; a stale entry corrupts that record in both directions \u2014 it names a registration that no longer exists, and it hides a genuine duplicate behind a warning the operator has learned to ignore.",
+      "input": {
+        "sequence": [
+          "use",
+          "remove",
+          "use"
+        ],
+        "middleware_name": "audit"
+      },
+      "expected": {
+        "duplicate_warnings": 0
+      }
+    },
+    {
+      "id": "use_twice_still_warns_about_the_duplicate",
+      "description": "The control for the case above. Without it an SDK that simply stopped warning passes, and the decision is about CLEARING the entry on removal, not about dropping the warning.",
+      "input": {
+        "sequence": [
+          "use",
+          "use"
+        ],
+        "middleware_name": "audit"
+      },
+      "expected": {
+        "duplicate_warnings": 1
+      }
+    }
+  ]
+}

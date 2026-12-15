@@ -1,5 +1,5 @@
 /**
- * JSON Schema 2020-12 applicator keywords that TypeBox has no node for.
+ * JSON Schema 2020-12 assertions and applicators that need a TypeBox custom kind.
  *
  * TypeBox covers the §6 validation vocabulary and the §10.2 combinators, but
  * nothing in its type algebra expresses `prefixItems`, `patternProperties`,
@@ -10,7 +10,7 @@
  * rejected the same input — the worst possible divergence for a cross-language
  * contract.
  *
- * The evaluator here closes that gap. It asserts only the applicator keywords;
+ * The evaluator also handles Unicode string constraints and own-property checks;
  * every sub-schema it needs to test is handed back to the caller's converter
  * through {@link SubSchemaCheck}, so nested `type` / §6 / combinator keywords
  * keep going through TypeBox and there is exactly one validation engine.
@@ -20,10 +20,11 @@
 
 /** Validate *value* against a raw JSON Schema object, via the caller's converter. */
 export type SubSchemaCheck = (sub: Record<string, unknown>, value: unknown) => boolean;
-type ResolveReference = (
-  reference: string,
-  fromSchema: Record<string, unknown>,
-) => Record<string, unknown> | boolean | undefined;
+type Schema = Record<string, unknown>;
+interface ReferenceScope {
+  resolve(reference: string, fromSchema: Schema, dynamic: boolean): Schema | boolean | undefined;
+  within<T>(schema: Schema, evaluate: () => T): T;
+}
 
 /**
  * Presence of any of these makes a schema need the applicator evaluator.
@@ -40,6 +41,7 @@ export const APPLICATOR_KEYWORDS: readonly string[] = [
   'propertyNames',
   'dependentRequired',
   'dependentSchemas',
+  'dependencies',
   'if',
   'unevaluatedItems',
   'unevaluatedProperties',
@@ -66,10 +68,17 @@ export function hasApplicatorKeyword(schema: Record<string, unknown>): boolean {
   const type = schema['type'];
   return (
     APPLICATOR_KEYWORDS.some((keyword) => keyword in schema) || containsNeedsEvaluator(schema) ||
+    ['minLength', 'maxLength', 'pattern'].some((keyword) => keyword in schema) ||
+    needsOwnProperties(schema) ||
     (typeof schema['multipleOf'] === 'number' && (type === undefined || type === 'integer' || type === 'number')) ||
     (Array.isArray(schema.required) && schema.required.some((key) =>
       !isPlainObject(properties) || !Object.hasOwn(properties, key) || Object.hasOwn(Object.prototype, key)))
   );
+}
+
+export function needsOwnProperties(schema: Schema): boolean {
+  const properties = schema['properties'];
+  return isPlainObject(properties) && Object.keys(properties).some((key) => Object.hasOwn(Object.prototype, key));
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -77,17 +86,27 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Compile a `patternProperties` key. JSON Schema 2020-12 §6.5.5 specifies
- * ECMA-262 regular expressions matched anywhere in the string, which is exactly
- * `new RegExp(pattern).test(key)`. An uncompilable pattern yields `null` and the
- * entry is skipped rather than throwing out of a validation call.
+ * Compile a Unicode ECMA-262 pattern and reuse it for the lifetime of the schema.
+ * A failed compilation leaves a sentinel for the owning assertion.
  */
-function compilePattern(pattern: string): RegExp | null {
-  try {
-    return new RegExp(pattern);
-  } catch {
-    return null;
+const compiledPatterns = new WeakMap<Schema, Map<string, RegExp | null>>();
+
+function compilePattern(schema: Schema, pattern: string): RegExp | null {
+  let patterns = compiledPatterns.get(schema);
+  if (!patterns) {
+    patterns = new Map();
+    compiledPatterns.set(schema, patterns);
   }
+  const cached = patterns.get(pattern);
+  if (cached !== undefined) return cached;
+  let compiled: RegExp | null;
+  try {
+    compiled = new RegExp(pattern, 'u');
+  } catch {
+    compiled = null;
+  }
+  patterns.set(pattern, compiled);
+  return compiled;
 }
 
 /**
@@ -113,21 +132,46 @@ export function applicatorFailure(
   schema: Record<string, unknown>,
   value: unknown,
   check: SubSchemaCheck,
-  resolveReference: ResolveReference,
+  references: ReferenceScope,
 ): string | null {
   if (!checkOwnRequired(schema, value)) return 'required';
+  const stringFailure = checkString(schema, value);
+  if (stringFailure !== null) return stringFailure;
   if (!checkContains(schema, value, check)) return 'maxContains';
   if (!checkMultipleOf(schema['multipleOf'], value)) return 'multipleOf';
-  return (
+  if (!(
     checkPrefixItems(schema, value, check) &&
+    checkOwnProperties(schema, value, check) &&
     checkPatternProperties(schema, value, check) &&
     checkPropertyNames(schema, value, check) &&
     checkDependentRequired(schema, value) &&
     checkDependentSchemas(schema, value, check) &&
-    checkConditional(schema, value, check) &&
-    checkUnevaluatedItems(schema, value, check, resolveReference) &&
-    checkUnevaluatedProperties(schema, value, check, resolveReference)
-  ) ? null : 'type';
+    checkLegacyDependencies(schema, value, check) &&
+    checkConditional(schema, value, check)
+  )) return 'type';
+  if (!checkUnevaluatedItems(schema, value, check, references)) return 'unevaluatedItems';
+  if (!checkUnevaluatedProperties(schema, value, check, references)) return 'unevaluatedProperties';
+  return null;
+}
+
+function checkString(schema: Schema, value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const { minLength, maxLength, pattern } = schema;
+  if (typeof minLength === 'number' || typeof maxLength === 'number') {
+    let length = 0;
+    for (const _codePoint of value) length++;
+    if (typeof minLength === 'number' && length < minLength) return 'minLength';
+    if (typeof maxLength === 'number' && length > maxLength) return 'maxLength';
+  }
+  return typeof pattern === 'string' && compilePattern(schema, pattern)?.test(value) !== true ? 'pattern' : null;
+}
+
+function checkOwnProperties(schema: Schema, value: unknown, check: SubSchemaCheck): boolean {
+  if (!isPlainObject(value) || !needsOwnProperties(schema)) return true;
+  const declared = schema['properties'] as Schema;
+  return Object.entries(value).every(([key, member]) =>
+    checkSub(Object.hasOwn(declared, key) ? declared[key] :
+      'patternProperties' in schema ? true : schema['additionalProperties'], member, check));
 }
 
 /** Compare divisibility in decimal, without a floating-point remainder. */
@@ -225,8 +269,9 @@ function checkPatternProperties(
   for (const [key, member] of Object.entries(value)) {
     let matched = false;
     for (const [pattern, sub] of Object.entries(patterns)) {
-      const regexp = compilePattern(pattern);
-      if (regexp === null || !regexp.test(key)) continue;
+      const regexp = compilePattern(schema, pattern);
+      if (regexp === null) return false;
+      if (!regexp.test(key)) continue;
       matched = true;
       if (!checkSub(sub, member, check)) return false;
     }
@@ -273,6 +318,19 @@ function checkDependentSchemas(
   return true;
 }
 
+/** Draft 2020-12 optional compatibility with the legacy mixed dependencies map. */
+function checkLegacyDependencies(schema: Schema, value: unknown, check: SubSchemaCheck): boolean {
+  const dependencies = schema['dependencies'];
+  if (!isPlainObject(dependencies) || !isPlainObject(value)) return true;
+  for (const [trigger, sub] of Object.entries(dependencies)) {
+    if (!Object.hasOwn(value, trigger)) continue;
+    if (Array.isArray(sub)) {
+      if (!sub.every((name) => typeof name === 'string' && Object.hasOwn(value, name))) return false;
+    } else if (!checkSub(sub, value, check)) return false;
+  }
+  return true;
+}
+
 /**
  * §10.2.2.1–§10.2.2.3 — `if` never asserts on its own; its outcome selects
  * `then` or `else`, and a missing branch asserts nothing.
@@ -294,11 +352,11 @@ function checkUnevaluatedItems(
   schema: Record<string, unknown>,
   value: unknown,
   check: SubSchemaCheck,
-  resolveReference: ResolveReference,
+  references: ReferenceScope,
 ): boolean {
   const unevaluated = schema['unevaluatedItems'];
   if (unevaluated === undefined || !Array.isArray(value)) return true;
-  const evaluated = evaluatedItems(schema, value, check, resolveReference);
+  const evaluated = evaluatedItems(schema, value, check, references);
   for (let index = 0; index < value.length; index += 1) {
     if (evaluated.has(index)) continue;
     if (!checkSub(unevaluated, value[index], check)) return false;
@@ -311,11 +369,11 @@ function checkUnevaluatedProperties(
   schema: Record<string, unknown>,
   value: unknown,
   check: SubSchemaCheck,
-  resolveReference: ResolveReference,
+  references: ReferenceScope,
 ): boolean {
   const unevaluated = schema['unevaluatedProperties'];
   if (unevaluated === undefined || !isPlainObject(value)) return true;
-  const evaluated = evaluatedProperties(schema, value, check, resolveReference);
+  const evaluated = evaluatedProperties(schema, value, check, references);
   for (const [key, member] of Object.entries(value)) {
     if (evaluated.has(key)) continue;
     if (!checkSub(unevaluated, member, check)) return false;
@@ -344,11 +402,13 @@ function annotatingSubSchemas(
   schema: Record<string, unknown>,
   value: unknown,
   check: SubSchemaCheck,
-  resolveReference: ResolveReference,
+  references: ReferenceScope,
 ): Record<string, unknown>[] {
   const sources: Record<string, unknown>[] = [];
-  if (typeof schema.$ref === 'string') {
-    const target = resolveReference(schema.$ref, schema);
+  for (const keyword of ['$ref', '$dynamicRef']) {
+    const reference = schema[keyword];
+    if (typeof reference !== 'string') continue;
+    const target = references.resolve(reference, schema, keyword === '$dynamicRef');
     if (isPlainObject(target) && target !== schema) sources.push(target);
   }
 
@@ -368,8 +428,9 @@ function annotatingSubSchemas(
     if (isPlainObject(branch) && checkSub(branch, value, check)) sources.push(branch);
   }
 
-  const dependencies = schema['dependentSchemas'];
-  if (isPlainObject(dependencies) && isPlainObject(value)) {
+  for (const keyword of ['dependentSchemas', 'dependencies']) {
+    const dependencies = schema[keyword];
+    if (!isPlainObject(dependencies) || !isPlainObject(value)) continue;
     for (const [trigger, sub] of Object.entries(dependencies)) {
       if (!Object.hasOwn(value, trigger)) continue;
       if (isPlainObject(sub) && checkSub(sub, value, check)) sources.push(sub);
@@ -384,8 +445,9 @@ function evaluatedProperties(
   schema: Record<string, unknown>,
   value: Record<string, unknown>,
   check: SubSchemaCheck,
-  resolveReference: ResolveReference,
+  references: ReferenceScope,
   visited = new Set<Record<string, unknown>>(),
+  includeLocalUnevaluated = false,
 ): Set<string> {
   const evaluated = new Set<string>();
   if (visited.has(schema)) return evaluated;
@@ -400,7 +462,7 @@ function evaluatedProperties(
   const patterns = schema['patternProperties'];
   if (isPlainObject(patterns)) {
     for (const pattern of Object.keys(patterns)) {
-      const regexp = compilePattern(pattern);
+      const regexp = compilePattern(schema, pattern);
       if (regexp === null) continue;
       for (const key of keys) if (regexp.test(key)) evaluated.add(key);
     }
@@ -408,13 +470,17 @@ function evaluatedProperties(
 
   // `additionalProperties` applies to every key the two above did not claim, so
   // declaring it in any form leaves nothing unevaluated.
-  if (schema['additionalProperties'] !== undefined) {
+  if (schema['additionalProperties'] !== undefined ||
+      (includeLocalUnevaluated && schema['unevaluatedProperties'] !== undefined)) {
     for (const key of keys) evaluated.add(key);
   }
 
-  for (const sub of annotatingSubSchemas(schema, value, check, resolveReference)) {
-    for (const key of evaluatedProperties(sub, value, check, resolveReference, visited)) evaluated.add(key);
-  }
+  references.within(schema, () => {
+    for (const sub of annotatingSubSchemas(schema, value, check, references)) {
+      for (const key of evaluatedProperties(sub, value, check, references, visited, true)) evaluated.add(key);
+    }
+  });
+  visited.delete(schema);
   return evaluated;
 }
 
@@ -423,8 +489,9 @@ function evaluatedItems(
   schema: Record<string, unknown>,
   value: readonly unknown[],
   check: SubSchemaCheck,
-  resolveReference: ResolveReference,
+  references: ReferenceScope,
   visited = new Set<Record<string, unknown>>(),
+  includeLocalUnevaluated = false,
 ): Set<number> {
   const evaluated = new Set<number>();
   if (visited.has(schema)) return evaluated;
@@ -437,7 +504,9 @@ function evaluatedItems(
   }
 
   // `items` covers every position after the prefix, so it leaves no tail.
-  if (schema['items'] !== undefined) {
+  if (includeLocalUnevaluated && schema['unevaluatedItems'] !== undefined) {
+    for (let index = 0; index < value.length; index += 1) evaluated.add(index);
+  } else if (schema['items'] !== undefined) {
     for (let index = prefixLength; index < value.length; index += 1) evaluated.add(index);
   }
 
@@ -449,8 +518,11 @@ function evaluatedItems(
     }
   }
 
-  for (const sub of annotatingSubSchemas(schema, value, check, resolveReference)) {
-    for (const index of evaluatedItems(sub, value, check, resolveReference, visited)) evaluated.add(index);
-  }
+  references.within(schema, () => {
+    for (const sub of annotatingSubSchemas(schema, value, check, references)) {
+      for (const index of evaluatedItems(sub, value, check, references, visited, true)) evaluated.add(index);
+    }
+  });
+  visited.delete(schema);
   return evaluated;
 }

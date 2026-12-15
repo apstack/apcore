@@ -10,7 +10,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep, isAbsolute } from 'node:path';
-import { scanExtensions, scanMultiRoot } from '../../src/registry/scanner.js';
+import { scanExtensions, scanMultiRoot } from '../fixtures/legacy-scanner.js';
 import { ConfigNotFoundError, ConfigError } from '../../src/errors.js';
 
 let tempDir: string;

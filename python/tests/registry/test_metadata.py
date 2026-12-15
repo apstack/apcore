@@ -3,68 +3,16 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 
 import pytest
-import yaml
 
-from apcore.errors import ConfigError, ConfigNotFoundError
 from apcore.registry.metadata import (
-    load_id_map,
-    load_metadata,
     merge_module_metadata,
     parse_dependencies,
 )
 
 
 # === load_metadata() ===
-
-
-class TestLoadMetadata:
-    def test_valid_yaml_all_fields(self, tmp_path: Path) -> None:
-        """Valid YAML with all fields returns parsed dict."""
-        meta = tmp_path / "mod_meta.yaml"
-        meta.write_text(
-            yaml.dump(
-                {
-                    "description": "Test module",
-                    "tags": ["tag1", "tag2"],
-                    "version": "2.0.0",
-                    "dependencies": [{"module_id": "foo.bar"}],
-                    "entry_point": "mod:MyModule",
-                }
-            )
-        )
-        result = load_metadata(meta)
-        assert result["description"] == "Test module"
-        assert result["tags"] == ["tag1", "tag2"]
-        assert result["version"] == "2.0.0"
-
-    def test_nonexistent_file_returns_empty(self, tmp_path: Path) -> None:
-        """Non-existent file returns empty dict."""
-        assert load_metadata(tmp_path / "nonexistent_meta.yaml") == {}
-
-    def test_invalid_yaml_raises(self, tmp_path: Path) -> None:
-        """Invalid YAML content raises ConfigError."""
-        meta = tmp_path / "bad_meta.yaml"
-        meta.write_text("{{invalid yaml:")
-        with pytest.raises(ConfigError):
-            load_metadata(meta)
-
-    def test_partial_fields(self, tmp_path: Path) -> None:
-        """YAML with only some fields returns partial dict."""
-        meta = tmp_path / "partial_meta.yaml"
-        meta.write_text(yaml.dump({"description": "partial", "tags": ["t1"]}))
-        result = load_metadata(meta)
-        assert result["description"] == "partial"
-        assert result["tags"] == ["t1"]
-        assert "version" not in result
-
-    def test_empty_file_returns_empty(self, tmp_path: Path) -> None:
-        """Empty file returns empty dict."""
-        meta = tmp_path / "empty_meta.yaml"
-        meta.write_text("")
-        assert load_metadata(meta) == {}
 
 
 # === parse_dependencies() ===
@@ -240,53 +188,3 @@ class TestMergeModuleMetadata:
 
 
 # === load_id_map() ===
-
-
-class TestLoadIdMap:
-    def test_valid_id_map(self, tmp_path: Path) -> None:
-        """Valid ID map returns dict keyed by file path."""
-        f = tmp_path / "id_map.yaml"
-        f.write_text(
-            yaml.dump(
-                {
-                    "mappings": [
-                        {
-                            "file": "extensions/email/send.py",
-                            "id": "email.send",
-                            "class": "SendModule",
-                        },
-                        {"file": "extensions/legacy/old.py", "id": "legacy.old"},
-                    ]
-                }
-            )
-        )
-        result = load_id_map(f)
-        assert len(result) == 2
-        assert result["extensions/email/send.py"]["id"] == "email.send"
-        assert result["extensions/email/send.py"] == {"id": "email.send"}
-
-    def test_class_field_is_not_carried(self, tmp_path: Path) -> None:
-        """An entry carries `file` and `id` only (D-138); a stray `class` is not read."""
-        f = tmp_path / "id_map.yaml"
-        f.write_text(yaml.dump({"mappings": [{"file": "mod.py", "id": "m", "class": "MyClass"}]}))
-        result = load_id_map(f)
-        assert result["mod.py"] == {"id": "m"}
-
-    def test_nonexistent_raises(self, tmp_path: Path) -> None:
-        """Non-existent file raises ConfigNotFoundError."""
-        with pytest.raises(ConfigNotFoundError):
-            load_id_map(tmp_path / "missing.yaml")
-
-    def test_invalid_yaml_raises(self, tmp_path: Path) -> None:
-        """Invalid YAML raises ConfigError."""
-        f = tmp_path / "bad.yaml"
-        f.write_text("{{invalid")
-        with pytest.raises(ConfigError):
-            load_id_map(f)
-
-    def test_entry_without_class_field(self, tmp_path: Path) -> None:
-        """An entry maps its file to its id."""
-        f = tmp_path / "id_map.yaml"
-        f.write_text(yaml.dump({"mappings": [{"file": "mod.py", "id": "my.mod"}]}))
-        result = load_id_map(f)
-        assert result["mod.py"] == {"id": "my.mod"}

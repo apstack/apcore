@@ -2,22 +2,51 @@
 
 ## Project Context
 
-This repository contains the language-agnostic protocol specification, docs, JSON Schemas, shared conformance fixtures, and independently published Python, TypeScript, and Rust SDKs. The Toolkit, the MCP, A2A, and CLI adapters, and a `core` re-export of apcore live in [apcore-kit](https://github.com/apstack/apcore-kit).
+This repository contains the language-agnostic protocol specification, docs, JSON Schemas, shared conformance fixtures, and independently published Python, TypeScript, and Rust SDKs for **`apcore`**.
+
+Under the **0.35 architectural refocus**, `apcore` is converging to a **pure-memory, zero-I/O, zero-heavy-dependency, protocol-neutral application-layer capability standard library with a reference governance runtime**. Host engineering layers (`config`/ACL rule engine, `runtime`, `ops`, `toolkit`, `packs`) and surface adapters (`mcp`, `a2a`, `cli`), plus a `core` re-export of `apcore`, live in [apcore-kit](https://github.com/apstack/apcore-kit).
 
 Tech stack: **MkDocs Material** + GitHub Pages + JSON Schema Draft 2020-12.
+
+## Architectural Guardrails (Core vs. Kit)
+
+Before proposing or implementing any file, public API, or dependency in `apcore`, read [SCOPE.md](SCOPE.md), [docs/spec/0.35-core-contracts.md](docs/spec/0.35-core-contracts.md), and [docs/spec/0.35-migration-ledger.md](docs/spec/0.35-migration-ledger.md).
+
+### Five Iron Laws
+1. **Pure Memory, Zero I/O, Zero Network, Zero Global State**: Never add disk I/O, YAML parsing, HTTP/socket clients, OS filesystem watchers, or process-global `APCORE_*` env reads to `apcore` Core.
+2. **Strict PEP / PDP Separation**: `apcore` owns the unbypassable PEP pipeline, the two-phase `Authorizer` interface, and minimal stubs. Rule-engine DSLs (`ACL`, `acl_handlers`, `acl_loader`) belong in `apcore-kit/config` or external engines.
+3. **Contracts in Core, Heavy Implementations in Kit or Host**: Define minimal typed interfaces (`Authorizer`, `ApprovalHandler`, `AuditSink`, `ModuleReloader`, `Clock`) in Core; place heavy implementations in `apcore-kit` or host apps.
+4. **Strict Three-Language Parity in Core**: Every Core behavior change must stay aligned across Python, TypeScript, and Rust with shared conformance fixtures.
+5. **No Speculative/Experimental Features in Core 1.0 MUST**: Profile L0, Wire Envelope / `KernelCapabilities`, `ResourceRequirements` / `SandboxEnforcer` / `concurrency: exclusive` / `stream_backpressure`, and `AuditSigner` are **Experimental (Non-Normative)** in `0.35` and must not silently enter Core `1.0` requirements.
+
+### Five-Gate Boundary Checklist
+Every addition to `apcore` must pass all five gates; a "No" on any gate routes it to `apcore-kit` or rejects it:
+1. **Zero-I/O Gate** — 100% pure-memory (no files, network, env vars, or OS watchers)?
+2. **Cross-Domain Generality Gate** — valid across cloud, CLI, orchestrator, browser, and edge/sensor application layers?
+3. **Contract-First Gate** — truly belongs in Core rather than as a thin Core interface with a Kit/host implementation?
+4. **Zero-Heavy-Dependency Gate** — preserves the minimal dependency floor (`pydantic`/`jsonschema`/`referencing`/`typing-extensions` in Python; browser-isomorphic zero-`node:*` zero-`js-yaml` in TS; zero network/YAML/watcher/`tokio/fs` in Rust default crate)?
+5. **Three-Language Sustainability Gate** — committed to long-term Python/TS/Rust parity and conformance fixtures?
+
+### `0.34.1` vs. `0.35.0` Bridge Discipline (CRITICAL for AI Agents)
+- **Current released code is `0.34.1`** (`apcore 0.34.1` + `apcore-kit 0.2.1`). Outgoing subsystems (`Config`, `ACL` rule engine, `AsyncTaskManager`, `EventEmitter`, `sys_modules`, `BindingLoader`, file `SchemaLoader`, etc.) still exist in `0.34.1` until Phase 2 migration into `apcore-kit 0.3.0` is complete.
+- **Target `0.35.0` contracts and dispositions** are specified in [docs/spec/0.35-core-contracts.md](docs/spec/0.35-core-contracts.md) and [docs/spec/0.35-migration-ledger.md](docs/spec/0.35-migration-ledger.md).
+- **Never conflate current vs. target state**:
+  - Do **NOT** document unimplemented `0.35` APIs as existing behavior in `docs/features/*.md`. Keep `docs/features/*.md` truthful to the current code in this branch and use uniform `0.35 Architecture Transition` banners pointing to `docs/spec/0.35-migration-ledger.md`.
+  - Do **NOT** delete outgoing `0.34.1` code before its `apcore-kit 0.3.0` counterpart and compatibility bridge are landed and verified (bridge first, remove last).
+  - Pay special attention to single-language traps documented in [0.35-migration-ledger.md §3](docs/spec/0.35-migration-ledger.md#3-three-language-source-file-disposition) (e.g., Rust `observability/redaction.rs` must move to `utils/redaction.rs`, not be deleted; `schema/ref_resolver` splits in-memory vs file I/O; `pipeline_config` migrates to `apcore-kit/config`, not deleted; `registry/conflicts` duplicate/reserved-word checks stay in Core).
 
 ## Development Guidelines
 
 ### Project Boundaries
 
-- Use [SCOPE.md](SCOPE.md) to determine ownership before designing a feature or fix. APCore owns the module standard, canonical schemas, shared conformance fixtures, and the protocol-neutral runtime that discovers, validates, governs, and executes modules.
-- [apcore-kit](https://github.com/apstack/apcore-kit) owns the Toolkit, the MCP, A2A, and CLI adapters, and a `core` entry point that re-exports this repository's SDKs as the same objects — not a copy. Workflow orchestration, agent logic, and framework integrations belong to their ecosystem projects. For a request that spans repositories, trace the ownership of the behavior and keep the APCore change at the core contract or extension point it owns.
+- Use [SCOPE.md](SCOPE.md) to determine ownership before designing a feature or fix. APCore owns the pure-memory module standard, canonical Core schemas, shared Core conformance fixtures, and the protocol-neutral runtime that validates, governs, and executes modules.
+- [apcore-kit](https://github.com/apstack/apcore-kit) owns the `config`, `runtime`, `ops`, `toolkit`, and `packs` host layers, the MCP, A2A, and CLI surface adapters, and a `core` entry point that re-exports this repository's SDKs as the exact same runtime objects — not a copy. Workflow orchestration, agent logic, and framework integrations belong to their ecosystem projects. For a request that spans repositories, trace the ownership of the behavior and keep the APCore change at the core contract or extension point it owns.
 - Follow this file for repository-wide scope and shared behavior. Also read the local `CLAUDE.md` for each affected SDK ([Python](python/CLAUDE.md), [TypeScript](typescript/CLAUDE.md), [Rust](rust/CLAUDE.md)) for language-specific implementation and checks.
 
 ### Before Implementing Any Change
 
 1. Define the required observable behavior and acceptance criteria, including who relies on the current behavior and which compatibility guarantees apply.
-2. Read the applicable [protocol specification](docs/spec/protocol-spec.md), [decision records](docs/spec/decision-register.md), and feature docs. Trace the actual entry point, call path, and tests in the relevant SDKs to understand the current architecture, the design intent, and the invariants the change must preserve.
+2. Read the applicable [protocol specification](docs/spec/protocol-spec.md), [0.35 Core Contracts](docs/spec/0.35-core-contracts.md), [0.35 Migration Ledger](docs/spec/0.35-migration-ledger.md), [decision records](docs/spec/decision-register.md), and feature docs. Trace the actual entry point, call path, and tests in the relevant SDKs to understand the current architecture, the design intent, and the invariants the change must preserve.
 3. Compare plausible fixes or designs against correctness, compatibility, cross-language impact, and maintenance cost. Reuse existing mechanisms where they fit, and choose the simplest solution that fully meets the requirement at the layer that owns it.
 
 ### New Features and Behavior Changes
@@ -36,19 +65,21 @@ Tech stack: **MkDocs Material** + GitHub Pages + JSON Schema Draft 2020-12.
 
 ```
 apcore/
-├── docs/spec/protocol-spec.md          # Single source of truth (RFC 2119)
-├── schemas/                   # Canonical JSON Schema files (*.schema.json)
-├── conformance/fixtures/      # Cross-language test fixtures (*.json)
-├── python/                    # Python runtime SDK
-├── rust/                      # Rust runtime SDK
-├── typescript/                # TypeScript runtime SDK
+├── docs/spec/protocol-spec.md          # Current normative protocol specification (RFC 2119)
+├── docs/spec/0.35-core-contracts.md    # Target 0.35 normative contracts (P0-1, P0-2, Registry, perception)
+├── docs/spec/0.35-migration-ledger.md  # Item-level 0.34.1 -> 0.35.0 migration ledger & 1.0 gates
+├── schemas/                            # Canonical JSON Schema files (*.schema.json)
+├── conformance/fixtures/               # Cross-language test fixtures (*.json)
+├── python/                             # Python runtime SDK
+├── rust/                               # Rust runtime SDK
+├── typescript/                         # TypeScript runtime SDK
 ├── docs/
-│   ├── features/              # One reference page per runtime subsystem (current behaviour, 3-language examples)
-│   ├── guides/                # How-to tutorials and cookbooks for SDK users
-│   └── spec/                  # Normative spec, conformance, type mapping, algorithms, decision records
-├── planning/                  # Shared internal plans and delivery records
-│   └── <feature>/             # overview.md + plan.md + state.json + tasks/NN-*.md
-└── mkdocs.yml                 # Doc site navigation and extensions
+│   ├── features/                       # One reference page per runtime subsystem (current behaviour, 3-language examples)
+│   ├── guides/                         # How-to tutorials and cookbooks for SDK users
+│   └── spec/                           # Normative spec, conformance, type mapping, algorithms, decision records
+├── planning/                           # Shared internal plans and delivery records
+│   └── <feature>/                      # overview.md + plan.md + state.json + tasks/NN-*.md
+└── mkdocs.yml                          # Doc site navigation and extensions
 ```
 
 **Where to put new files:**
@@ -100,7 +131,7 @@ Deploy: push to `main` → GitHub Actions builds and deploys to GitHub Pages aut
 
 ### Documentation Language
 
-Write all documentation under `docs/` and `planning/` in English, including headings, link labels, and explanatory comments in examples. Preserve literal values when an example depends on them.
+Write all documentation under `docs/`, `SCOPE.md`, `AGENTS.md`, and `planning/` in English, including headings, link labels, and explanatory comments in examples. Preserve literal values when an example depends on them.
 
 ### RFC 2119 Keywords
 In `docs/spec/protocol-spec.md` and `docs/spec/`: use uppercase `MUST`, `MUST NOT`, `SHOULD`, `SHOULD NOT`, `MAY` for normative statements. Never use lowercase "should"/"must" for normative intent.
@@ -152,8 +183,9 @@ Use standardized terms consistently:
 - Keep `planning/` under version control for shared internal implementation plans and delivery records. Publish user-facing documentation under `docs/`.
 - Do NOT create top-level `.md` files without linking them from `README.md`
 - Do NOT use Schema drafts other than Draft 2020-12 in examples
-- Do NOT write history into current-state docs (guides, features, concepts, README). Describe what the product does now; a rule may cite its decision as `(D-xx)`. Backstory — "previously", "SDK X used to", version-tagged notes, audit narratives — belongs only in `CHANGELOG.md` and the decision records under `docs/spec/`
-- Do NOT write versions anywhere but `docs/index.md` (and the spec header / CHANGELOG)
+- Do NOT reference internal or downstream product names in public `apcore` documentation (`SCOPE.md`, `docs/`, `AGENTS.md`, `README.md`); describe capabilities and acceptance gates using generic, protocol-neutral host archetypes (e.g., *Rust subprocess/CLI governance host*, *Python multi-surface workflow/task orchestrator host*, *TypeScript CLI+MCP host*, *TypeScript HTTP-framework web host*).
+- Do NOT write history into current-state docs (guides, features, concepts, README). Describe what the product does now; a rule may cite its decision as `(D-xx)`. Backstory — "previously", "SDK X used to", audit narratives — belongs only in `CHANGELOG.md` and the decision records under `docs/spec/`. **Explicit exception:** concise `!!! info "0.35 Architecture Transition"` banners at the top of outgoing `docs/features/*.md` pages (pointing to `docs/spec/0.35-migration-ledger.md`) and version framing in `docs/POSITIONING.md` are permitted during the `0.34.x -> 0.35.0` bridge window.
+- Do NOT write versions anywhere but `docs/index.md` (and the spec header / CHANGELOG / `0.35-*` transition specs, `docs/POSITIONING.md` version framing, and outgoing `0.35 Architecture Transition` banners)
 
 ## Changelog Format
 
@@ -168,6 +200,9 @@ Types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`. DCO sign-off is requi
 
 ## Other Key Documents
 
+- [`SCOPE.md`](./SCOPE.md) — Architecture constitution, five iron laws, boundary gate, OS boundaries
+- [`docs/spec/0.35-core-contracts.md`](./docs/spec/0.35-core-contracts.md) — Normative Draft for `0.35.0` Core contracts
+- [`docs/spec/0.35-migration-ledger.md`](./docs/spec/0.35-migration-ledger.md) — Item-level `0.34.1 -> 0.35.0` migration ledger
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md) — PR and commit process
 - [`SECURITY.md`](./SECURITY.md) — Vulnerability reporting (never open public issues for security bugs)
 
@@ -175,8 +210,8 @@ Types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`. DCO sign-off is requi
 
 These are the five pillars — read the linked docs before modifying related content:
 
-1. **Module ID = Directory Path** — `executor.email.send_email` derived from file path. See `docs/spec/protocol-spec.md` §"Module ID Specification"
+1. **Module ID = Canonical Dot-Separated Identifier** — `executor.email.send_email` (derived from directory path in filesystem discovery, or registered explicitly in Core). See `docs/spec/protocol-spec.md` §"Module ID Specification"
 2. **Three-Layer Metadata** — Core (required: `input_schema`/`output_schema`/`description`) → Annotation → Extension (`x-` prefix). See `docs/features/schema-system.md`
-3. **Execution Pipeline** — 11 ordered steps (`middleware_before` runs before `input_validation`). See `docs/features/core-executor.md` and `docs/features/execution-pipeline.md`
-4. **ACL Default-Deny** — All inter-module calls require explicit `allow`. See `docs/features/acl-system.md`
+3. **Execution Pipeline** — 11 ordered steps (`0.34.1` baseline in `docs/features/core-executor.md` and `docs/features/execution-pipeline.md`; `0.35.0` target two-phase PEP in `docs/spec/0.35-core-contracts.md`)
+4. **Fail-Closed Governance** — Two-phase `Authorizer` + snapshot-bound `Approval` + unified `AuditSink` (official YAML ACL engine moves to `apcore-kit/config` in `0.35.0`). See `docs/features/acl-system.md` and `docs/spec/0.35-core-contracts.md`
 5. **Layer Hierarchy** — `api.*` → `orchestrator.*` → `executor.*` → `common.*`. Downward only.

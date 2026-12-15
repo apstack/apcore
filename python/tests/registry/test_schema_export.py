@@ -6,10 +6,9 @@ import json
 from typing import Any
 
 import pytest
-import yaml
 from pydantic import BaseModel
 
-from apcore.errors import ModuleNotFoundError
+from apcore.errors import InvalidInputError, ModuleNotFoundError
 from apcore.module import ModuleAnnotations, ModuleExample
 from apcore.registry.registry import Registry
 from apcore.registry.schema_export import (
@@ -166,12 +165,11 @@ class TestExportSchema:
         parsed = json.loads(result)
         assert parsed["module_id"] == "test.annotated"
 
-    def test_export_yaml(self) -> None:
-        """export_schema format='yaml' returns parseable YAML."""
+    def test_export_rejects_non_json(self) -> None:
+        """export_schema is JSON-only; YAML belongs to the toolkit."""
         reg = _make_registry()
-        result = export_schema(reg, "test.annotated", format="yaml")
-        parsed = yaml.safe_load(result)
-        assert parsed["module_id"] == "test.annotated"
+        with pytest.raises(InvalidInputError):
+            export_schema(reg, "test.annotated", format="yaml")
 
     def test_strict_mode(self) -> None:
         """export_schema strict=True applies strict transformations."""
@@ -229,13 +227,11 @@ class TestExportAllSchemas:
         assert "test.annotated" in parsed
         assert "test.simple" in parsed
 
-    def test_export_all_yaml(self) -> None:
-        """export_all_schemas format='yaml' returns YAML with all modules."""
+    def test_export_all_rejects_non_json(self) -> None:
+        """export_all_schemas is JSON-only."""
         reg = _make_registry()
-        result = export_all_schemas(reg, format="yaml")
-        parsed = yaml.safe_load(result)
-        assert "test.annotated" in parsed
-        assert "test.simple" in parsed
+        with pytest.raises(InvalidInputError):
+            export_all_schemas(reg, format="yaml")
 
     def test_empty_registry(self) -> None:
         """export_all_schemas on empty registry returns serialized empty dict."""

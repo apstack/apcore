@@ -18,7 +18,7 @@ apcore is a governed runtime, not a sandbox. The host process trusts every loade
 
 | ID  | Threat                                  | Where mitigated                            |
 |-----|-----------------------------------------|--------------------------------------------|
-| T1  | Unauthorised inter-module invocation    | ACL, pipeline Step 4 — enforced only when an ACL is attached; with no ACL file there is no gate ([§6.6.3.1](./protocol-spec.md#6631-layers-2-and-3-are-inactive-by-absence)) |
+| T1  | Unauthorised inter-module invocation    | The governed executor checks the host authorizer before execution and after validation. [Core authorization contract](./0.35-core-contracts.md#2-p0-1-two-phase-authorization-pep-pipeline-and-final-snapshot-approval-binding) |
 | T2  | Sensitive operation without sign-off    | Approval gate, pipeline Step 5 (§2.3, §2.9) |
 | T3  | Runaway / stack-blowing recursion       | Call-chain guard, pipeline Step 2 (`executor.max_call_depth`, `executor.max_module_repeat`) |
 | T4  | Malformed inputs reaching `execute()`   | Input validation, pipeline Step 7 (JSON Schema) |
@@ -70,7 +70,10 @@ apcore is a governed runtime, not a sandbox. The host process trusts every loade
 
 **Threat.** Crafting an invocation that evades intended access rules.
 
-**No ACL, no gate.** ACL enforcement is opt-in. `APCore` loads `acl/global_acl.yaml` under `acl.root` when that file exists; when it does not, **no ACL is attached** and every inter-module call is allowed. A missing ACL file never synthesizes a default-deny ACL ([§6.6.3.1](./protocol-spec.md#6631-layers-2-and-3-are-inactive-by-absence), D-64). An attached ACL is also not enforced under a strategy that omits the `acl_check` step (`internal`, `testing`, `minimal` — [§6.6.3.2](./protocol-spec.md#6632-a-configured-layer-is-not-necessarily-an-enforced-one)).
+**Bind the intended authorizer at startup.** Core 0.35 does not discover a
+YAML ACL. The host loads the rule file through Kit and supplies its
+authorizer during assembly. Verify both a denied invocation and an
+approval-required invocation before exposing the configured capabilities. [Core authorization contract](./0.35-core-contracts.md#2-p0-1-two-phase-authorization-pep-pipeline-and-final-snapshot-approval-binding)
 
 **Known evasion patterns and mitigations:**
 
@@ -292,124 +295,23 @@ audit:
   include_denied: true
 ```
 
-The approval handler and `ExecutionPolicy` are code, not configuration. Wire them on the executor; `strict` makes a missing handler fail closed, and `gate_destructive` gates every `destructive` module:
+For Core 0.35, load the ACL with Kit and pass its `ACLAuthorizer` during
+governed assembly. Install the host's `GovernedApprovalHandler` and
+`AuditSink` with the same options. A missing approval handler fails closed
+for approval-required calls. An execution policy can require approval for
+destructive modules.
 
-=== "Python"
-
-    ```python
-    from apcore import (
-        APCore,
-        ApprovalRequest,
-        ApprovalResult,
-        CallbackApprovalHandler,
-        Config,
-        ExecutionPolicy,
-    )
-
-
-    async def ask_human(request: ApprovalRequest) -> ApprovalResult:
-        # Replace with a real round-trip (ticket, chat, console prompt).
-        approved = False
-        if approved:
-            return ApprovalResult(status="approved", approved_by="oncall@example.com")
-        return ApprovalResult(status="rejected", reason=f"{request.module_id} not approved")
-
-
-    config = Config.load("apcore.yaml")
-    client = APCore(
-        config=config,
-        policy=ExecutionPolicy(gate_destructive=True, strict=True),
-    )
-    client.executor.set_approval_handler(CallbackApprovalHandler(ask_human))
-    print(client.list_modules())
-    ```
-
-=== "TypeScript"
-
-    ```typescript
-    import {
-      APCore,
-      CallbackApprovalHandler,
-      Config,
-      ExecutionPolicy,
-      createApprovalResult,
-    } from "apcore-js/full";
-    import type { ApprovalRequest, ApprovalResult } from "apcore-js";
-
-    async function askHuman(request: ApprovalRequest): Promise<ApprovalResult> {
-      // Replace with a real round-trip (ticket, chat, console prompt).
-      const approved = false;
-      return approved
-        ? createApprovalResult({ status: "approved", approvedBy: "oncall@example.com" })
-        : createApprovalResult({ status: "rejected", reason: `${request.moduleId} not approved` });
-    }
-
-    const config = Config.load("apcore.yaml");
-    const client = new APCore({
-      config,
-      policy: new ExecutionPolicy(null, { gateDestructive: true, strict: true }),
-    });
-    client.executor.setApprovalHandler(new CallbackApprovalHandler(askHuman));
-    console.log(client.listModules());
-    ```
-
-=== "Rust"
-
-    ```rust
-    use std::path::Path;
-    use std::sync::Arc;
-
-    use apcore::{
-        APCore, ApprovalRequest, ApprovalResult, CallbackApprovalHandler, Config,
-        ExecutionPolicy, Executor, ModuleError, Registry, ACL,
-    };
-
-    async fn ask_human(request: ApprovalRequest) -> Result<ApprovalResult, ModuleError> {
-        // Replace with a real round-trip (ticket, chat, console prompt).
-        let approved = false;
-        if approved {
-            Ok(ApprovalResult::approved("oncall@example.com"))
-        } else {
-            Ok(ApprovalResult::rejected(format!("{} not approved", request.module_id)))
-        }
-    }
-
-    fn build_client() -> Result<APCore, ModuleError> {
-        let config = Config::load(Path::new("apcore.yaml"))?;
-        let registry = Arc::new(Registry::default());
-
-        // `set_approval_handler` needs `&mut Executor`, so build the executor
-        // first. APCore skips config-driven ACL discovery for a supplied
-        // executor, so attach the ACL here.
-        let mut executor = Executor::new(Arc::clone(&registry), config.clone());
-        if let Some(acl) = ACL::discover(&config)? {
-            executor.set_acl(acl);
-        }
-        executor.set_policy(Some(
-            ExecutionPolicy::new(vec![])
-                .with_gate_destructive(true)
-                .with_strict(true),
-        ));
-        executor.set_approval_handler(Box::new(CallbackApprovalHandler::new(ask_human)));
-
-        Ok(APCore::with_options(None, Some(executor), Some(config), None))
-    }
-
-    fn main() -> Result<(), ModuleError> {
-        let client = build_client()?;
-        println!("{:?}", client.list_modules(None, None));
-        Ok(())
-    }
-    ```
+See the [ACL assembly examples](../guides/acl-configuration.md#23-wire-it-in-code)
+and the [0.35 approval contract](./0.35-core-contracts.md#2-p0-1-two-phase-authorization-pep-pipeline-and-final-snapshot-approval-binding).
 
 ### 3.2 Audit checklist
 
 For each production deployment:
 
-- [ ] An ACL file exists under `acl.root` and is loaded (a missing file means **no** ACL, not default-deny), and the running strategy contains the `acl_check` step.
+- [ ] The host loads the intended ACL file, binds its authorizer at assembly, and verifies a denied call cannot reach execution.
 - [ ] The ACL file sets `default_effect: deny`.
 - [ ] No ACL rule grants `allow` from `*` to a `system.control.*` target without an `identity_types: [system]` or equivalent condition. (Check the spelling: a rule targeting `sys.control.*` matches no module and enforces nothing.)
-- [ ] An `ApprovalHandler` is configured, its tokens are bound and single-use, and `ExecutionPolicy(strict = true)` is set so a missing handler fails closed.
+- [ ] A `GovernedApprovalHandler` is configured. Its credentials verify against the final invocation snapshot and are consumed at most once.
 - [ ] `obs.redaction.sensitive_keys`, if set, still contains the 16 defaults plus all application-specific PII keys.
 - [ ] `validate_config()` reports no uncompilable `obs.redaction.regex_patterns` entry.
 - [ ] No module reads `context.data` for authorization decisions (grep your codebase).
@@ -418,6 +320,28 @@ For each production deployment:
 - [ ] `executor.default_timeout` and `executor.global_timeout` are non-zero (`0` disables the limit), and `executor.max_call_depth` fits your call graph.
 - [ ] Trace IDs from external entry points are validated, not propagated raw.
 - [ ] CI runs the conformance fixtures against the SDK version you ship (see [conformance.md §8](./conformance.md#8-conformance-test-fixtures)).
+
+### 3.2.1 Security invariant evidence map
+
+The following fixtures are the named evidence for the security invariants in §1–§2.
+Each SDK drives them through its own test suite; presence of the fixture is not
+evidence — the per-SDK run is.
+
+| Invariant | Fixture(s) |
+|---|---|
+| Unauthorized callers learn no schema, preview, disabled or approval detail before admission | [`capability_discovery.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/capability_discovery.json), [`core_profile_governance.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/core_profile_governance.json) |
+| Two-phase authorization and conditional/pre-validation ordering | [`core_profile_governance.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/core_profile_governance.json), [`governance_state.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/governance_state.json) |
+| Approval binding to the final snapshot, single-use credential, replay rejection | [`approval_gate.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/approval_gate.json), [`final_snapshot_approval_binding.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/final_snapshot_approval_binding.json), [`approval_request_fields.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/approval_request_fields.json) |
+| Audit pre-dispatch failure aborts before execution; post-dispatch failure suppresses retry | [`audit_side_effect_semantics.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/audit_side_effect_semantics.json) |
+| Generation/lease pinning, replace/drain and active-stream safety | [`registry_generation_replace.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/registry_generation_replace.json), [`stream_completion.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/stream_completion.json) |
+| `x-sensitive` and configured redaction before audit/log capture | [`schema_redaction.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_redaction.json) |
+| W3C trace ID validation and child propagation | [`trace_context.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/trace_context.json), [`context_trace_parent.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/context_trace_parent.json) |
+| Context isolation / no implicit parent-key inheritance | [`context_serialization.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/context_serialization.json) |
+| Gate wiring and configured-vs-enforced posture | [`governance_state.json`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/governance_state.json) |
+
+This map is intentionally a subset: it names the fixtures that decide the
+highest-severity invariants. It does not replace the full fixture inventory in
+[conformance.md](./conformance.md).
 
 ### 3.3 Error message hygiene
 

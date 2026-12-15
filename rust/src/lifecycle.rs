@@ -12,7 +12,6 @@ use tokio::time::Instant;
 
 use crate::cancel::CancelToken;
 use crate::errors::{ErrorCode, ModuleError};
-use crate::events::emitter::{ApCoreEvent, EventEmitter};
 use crate::runtime::background_runtime;
 
 pub(crate) const DEFAULT_DRAIN_TIMEOUT_MS: u32 = 5_000;
@@ -45,39 +44,12 @@ pub enum ReloadTimeoutPolicy {
     ContinueWaiting,
 }
 
-/// Drain settings for managed reloads and a trusted Registry watcher.
+/// Drain settings for managed reloads.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReloadOptions {
     pub drain_timeout_ms: Option<u32>,
     pub on_drain_timeout: Option<ReloadTimeoutPolicy>,
-}
-
-impl ReloadOptions {
-    #[cfg(feature = "sys-modules")]
-    pub(crate) fn from_wire(value: &serde_json::Value) -> Result<Self, ModuleError> {
-        let mut wire = value.clone();
-        if let Some(timeout) = wire.get_mut("drain_timeout_ms") {
-            if timeout.is_f64() {
-                let number = timeout.as_f64().unwrap_or(f64::NAN);
-                if (0.0..=f64::from(MAX_TIMEOUT_MS)).contains(&number) && number.fract() == 0.0 {
-                    // The range and integrality checks make the conversion exact.
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    let integral = number as u32;
-                    *timeout = serde_json::json!(integral);
-                }
-            }
-        }
-        serde_json::from_value::<Self>(wire)
-            .map_err(|_| invalid_lifecycle_input("Invalid reload lifecycle options"))?
-            .validate()
-    }
-
-    #[cfg(any(feature = "discovery", feature = "sys-modules"))]
-    pub(crate) fn validate(self) -> Result<Self, ModuleError> {
-        validate_duration(self.drain_timeout_ms, "drain_timeout_ms")?;
-        Ok(self)
-    }
 }
 
 /// Policies for Registry shutdown and this client's event delivery.
@@ -249,6 +221,24 @@ pub struct DrainContext {
 }
 
 impl DrainContext {
+    /// Build a context for a host-managed drain with a monotonic deadline.
+    #[must_use]
+    pub fn new(
+        operation_id: String,
+        module_id: String,
+        reason_kind: DrainReasonKind,
+        cancel_token: CancelToken,
+        deadline: Instant,
+    ) -> Self {
+        Self {
+            operation_id,
+            module_id,
+            reason_kind,
+            cancel_token,
+            deadline,
+        }
+    }
+
     /// Remaining whole milliseconds on the monotonic drain clock.
     #[must_use]
     pub fn remaining_ms(&self) -> u64 {
@@ -359,18 +349,10 @@ struct OperationProgress {
     registry_scope: Option<usize>,
 }
 
-#[derive(Debug)]
-struct EventStage {
-    progress: RwLock<LifecycleEventFlush>,
-    finished: Notify,
-    emitter_scope: usize,
-}
-
 /// A cloneable handle to work that continues independently of its waiters.
 #[derive(Clone, Debug)]
 pub struct LifecycleOperation {
     progress: Arc<OperationProgress>,
-    event_stage: Option<Arc<EventStage>>,
 }
 
 impl LifecycleOperation {
@@ -393,25 +375,13 @@ impl LifecycleOperation {
                 finished: Notify::new(),
                 registry_scope,
             }),
-            event_stage: None,
         }
     }
 
     /// Copy the current report without blocking or changing the operation.
     #[must_use]
     pub fn snapshot(&self) -> LifecycleReport {
-        let event_flush = self
-            .event_stage
-            .as_ref()
-            .map(|stage| *stage.progress.read());
-        let mut report = self.progress.report.read().clone();
-        if let Some(flush) = event_flush {
-            report.event_flush = flush;
-            if report.event_flush == LifecycleEventFlush::Pending {
-                report.status = LifecycleStatus::Pending;
-            }
-        }
-        report
+        self.progress.report.read().clone()
     }
 
     /// Wait for finality or return a progress snapshot when the waiter expires.
@@ -444,10 +414,7 @@ impl LifecycleOperation {
     }
 
     fn is_active(&self) -> bool {
-        self.event_stage.as_ref().map_or_else(
-            || self.progress.report.read().status == LifecycleStatus::Pending,
-            |stage| *stage.progress.read() == LifecycleEventFlush::Pending,
-        )
+        self.progress.report.read().status == LifecycleStatus::Pending
     }
 
     fn waits_for_current_callback(&self) -> bool {
@@ -460,19 +427,11 @@ impl LifecycleOperation {
                 .unwrap_or(false)
                 && self.progress.report.read().status == LifecycleStatus::Pending
         });
-        let emitter_callback = self
-            .event_stage
-            .as_ref()
-            .is_some_and(|stage| EventEmitter::in_delivery_callback(stage.emitter_scope));
-        own_callback || registry_callback || emitter_callback
+        own_callback || registry_callback
     }
 
     async fn wait_until_finished(&self) {
-        let finished = self
-            .event_stage
-            .as_ref()
-            .map_or(&self.progress.finished, |stage| &stage.finished);
-        let notified = finished.notified();
+        let notified = self.progress.finished.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         if self.is_active() {
@@ -501,62 +460,5 @@ impl LifecycleOperation {
             };
         });
         self.progress.finished.notify_waiters();
-    }
-
-    pub(crate) fn with_event_delivery(
-        self,
-        emitter: Arc<EventEmitter>,
-        timeout_ms: u32,
-        runtime: &Handle,
-    ) -> Self {
-        let event_stage = Arc::new(EventStage {
-            progress: RwLock::new(LifecycleEventFlush::Pending),
-            finished: Notify::new(),
-            emitter_scope: emitter.delivery_scope(),
-        });
-        runtime.spawn({
-            let resources = self.clone();
-            let stage = Arc::clone(&event_stage);
-            async move {
-                resources.wait_until_finished().await;
-                let report = resources.snapshot();
-                let forced_count = report
-                    .modules
-                    .iter()
-                    .filter(|row| row.active_at_unload.is_some())
-                    .count();
-                let failure_count = report
-                    .modules
-                    .iter()
-                    .filter(|row| row.error.is_some())
-                    .count();
-                let mut event = ApCoreEvent::new(
-                    "apcore.client.shutdown_resources_completed",
-                    serde_json::json!({
-                        "operation_id": report.operation_id,
-                        "registry_outcome": report.status,
-                        "forced_count": forced_count,
-                        "failure_count": failure_count,
-                    }),
-                );
-                if report.status == LifecycleStatus::Failed {
-                    "error".clone_into(&mut event.severity);
-                }
-                emitter.emit_delivery_semantics(event);
-                let completed = emitter
-                    .shutdown_lifecycle(Duration::from_millis(u64::from(timeout_ms)))
-                    .await;
-                *stage.progress.write() = if completed {
-                    LifecycleEventFlush::Completed
-                } else {
-                    LifecycleEventFlush::Timeout
-                };
-                stage.finished.notify_waiters();
-            }
-        });
-        Self {
-            event_stage: Some(event_stage),
-            ..self
-        }
     }
 }

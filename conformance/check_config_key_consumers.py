@@ -21,7 +21,7 @@ What it enforces
    is the whole point: "declared but inert" must be a written decision rather
    than an accident.
 2. **Probes pass.** An entry marked `live` names a probe below, and the probe is
-   executed against apcore-python: set the key away from its default, observe
+   executed against the Python SDK or Kit host: set the key away from its default, observe
    something **outside `Config`** change.
 3. **A ratchet.** `inert` and `unaudited` counts may fall and may not rise.
 
@@ -63,7 +63,6 @@ else:
 from typing import Callable
 
 HERE = Path(__file__).resolve().parent
-GOVERNANCE = HERE / "fixtures" / "config_key_governance.json"
 MANIFEST = HERE / "config_key_consumers.json"
 
 VALID_STATUSES = {"live", "partial", "inert", "unaudited"}
@@ -96,15 +95,7 @@ def probe(key: str) -> Callable[[Callable[[], str | None]], Callable[[], str | N
 @probe("sys_modules.enabled")
 def _sys_modules_enabled() -> str | None:
     """The master switch registers, or does not register, the system.* modules."""
-    from apcore.client import APCore
-    from apcore.config import Config
-
-    def system_ids(enabled: bool) -> set[str]:
-        cfg = Config.from_defaults()
-        cfg.set("sys_modules.enabled", enabled)
-        return {m for m in APCore(config=cfg).registry.module_ids if m.startswith("system.")}
-
-    on, off = system_ids(True), system_ids(False)
+    on, off = _system_ids(True), _system_ids(False)
     if not on:
         return "sys_modules.enabled=True registered no system.* module"
     if off:
@@ -112,17 +103,20 @@ def _sys_modules_enabled() -> str | None:
     return None
 
 
-def _system_ids(**flags: bool) -> set[str]:
+def _system_ids(enabled: bool = True, **flags: bool) -> set[str]:
     """Register the sys-module section under `flags` and report the system.* IDs."""
-    from apcore.client import APCore
-    from apcore.config import Config
+    from apcore_kit.app import create_app
+    from apcore_kit.config import Config
 
     cfg = Config.from_defaults()
-    cfg.set("sys_modules.enabled", True)
-    cfg.set("sys_modules.events.enabled", True)
+    cfg.set("sys_modules.enabled", enabled)
     for group, value in flags.items():
         cfg.set(f"sys_modules.{group}.enabled", value)
-    return {m for m in APCore(config=cfg).registry.module_ids if m.startswith("system.")}
+    app = create_app(config=cfg, enable_toolkit=False)
+    try:
+        return set(app.sys_module_ids)
+    finally:
+        app.close()
 
 
 def _group_probe(group: str, expected: set[str]) -> str | None:
@@ -159,23 +153,28 @@ def _usage_enabled() -> str | None:
 def _usage_retention() -> str | None:
     from datetime import datetime, timedelta, timezone
 
-    from apcore import Executor
-    from apcore.config import Config
-    from apcore.registry import Registry
-    from apcore.sys_modules.registration import register_sys_modules
+    from apcore.audit import NoopAuditSink
+    from apcore.authorizer import AllowAllAuthorizer
+    from apcore_kit.app import create_app
+    from apcore_kit.config import Config
 
     def call_count(retention_hours: int) -> int:
         config = Config.from_defaults()
         config.set("sys_modules.enabled", True)
         config.set("sys_modules.usage.retention_hours", retention_hours)
-        registry = Registry()
-        executor = Executor(registry, config=config)
-        context = register_sys_modules(registry, executor, config)
-        collector = context["usage_collector"]
-        now = datetime.now(timezone.utc)
-        for age in (5, 0):
-            collector.record("usage.sample", "probe", 1.0, True, (now - timedelta(hours=age)).isoformat())
-        return executor.call("system.usage.summary", {"period": "24h"})["total_calls"]
+        app = create_app(
+            config=config, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(),
+            enable_usage=True, enable_toolkit=False,
+        )
+        try:
+            collector = app.usage_collector
+            assert collector is not None
+            now = datetime.now(timezone.utc)
+            for age in (5, 0):
+                collector.record("usage.sample", "probe", 1.0, True, (now - timedelta(hours=age)).isoformat())
+            return app.call("system.usage.summary", {"period": "24h"})["total_calls"]
+        finally:
+            app.close()
 
     short, long = call_count(2), call_count(12)
     if (short, long) != (1, 2):
@@ -185,21 +184,27 @@ def _usage_retention() -> str | None:
 
 @probe("sys_modules.usage.bucketing_strategy")
 def _usage_bucketing() -> str | None:
-    from apcore.config import Config
-    from apcore.errors import ConfigError
-    from apcore.full import APCore
+    from apcore.audit import NoopAuditSink
+    from apcore.authorizer import AllowAllAuthorizer
+    from apcore_kit.app import create_app
+    from apcore_kit.config import Config, ConfigError
 
     config = Config.from_defaults()
-    config.set("sys_modules.enabled", True)
     config.set("sys_modules.usage.bucketing_strategy", "hourly")
-    APCore(config=config, fail_on_error=True).call("system.usage.summary", {})
+    app = create_app(config=config, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), enable_toolkit=False)
+    try:
+        app.call("system.usage.summary", {})
+    finally:
+        app.close()
 
     config.set("sys_modules.usage.bucketing_strategy", "invalid")
     try:
-        APCore(config=config, fail_on_error=True)
+        app = create_app(config=config, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), enable_toolkit=False)
     except ConfigError as exc:
         if "bucketing_strategy" in str(exc):
             return None
+        return f"invalid usage bucketing strategy raised an unrelated configuration error: {exc}"
+    app.close()
     return "the system-module startup path accepted an invalid usage bucketing strategy"
 
 
@@ -258,7 +263,7 @@ def deprecation_probe() -> str | None:
 
     import yaml
 
-    from apcore.config import Config
+    from apcore_kit.config import Config
 
     base = {"version": "1.0.0", "project": {"name": "probe", "version": "0.1.0"}}
 
@@ -327,38 +332,61 @@ def deprecation_probe() -> str | None:
 
 @probe("stream.max_merge_depth")
 def _max_merge_depth() -> str | None:
-    """The configured cap must govern the merge, and must not be removable."""
-    from apcore.config import Config
-    from apcore.executor import _deep_merge, _resolve_merge_depth
+    """Check how typed Kit settings bound the real governed stream merge."""
+    import asyncio
 
-    cfg = Config.from_defaults()
-    if _resolve_merge_depth(cfg) != 32:
-        return f"the canonical default is 32, got {_resolve_merge_depth(cfg)}"
-    cfg.set("stream.max_merge_depth", 4)
-    if _resolve_merge_depth(cfg) != 4:
-        return "a configured stream.max_merge_depth did not reach the resolver"
+    from apcore.audit import NoopAuditSink
+    from apcore.authorizer import AllowAllAuthorizer
+    from apcore.module import ModuleAnnotations
+    from apcore_kit.app import create_app
+    from apcore_kit.config import Config
 
-    # The cap is observable: below it the merge recurses and base-only keys at
-    # that depth survive; at it the merge replaces and they do not.
-    def nest(depth: int, sibling: str) -> dict:
-        node: dict = {"leaf": sibling, sibling: 1}
+    def nest(depth: int, leaf: dict) -> dict:
         for _ in range(depth):
-            node = {"k": node}
-        return node
+            leaf = {"k": leaf}
+        return leaf
 
-    base = nest(6, "only_base")
-    _deep_merge(base, nest(6, "only_override"), max_depth=4)
-    node = base
-    for _ in range(5):
-        node = node["k"]
-    if "only_base" in node:
-        return "a cap of 4 did not apply at depth 5 — the merge recursed past it"
+    class Stream:
+        description = "Config-key probe stream."
+        input_schema = {"type": "object"}
+        output_schema = {"type": "object"}
+        annotations = ModuleAnnotations(streaming=True)
 
-    # A misconfiguration MUST NOT remove the cap.
+        def execute(self, inputs, context):
+            raise AssertionError("the probe must use the native stream")
+
+        async def stream(self, inputs, context):
+            yield {"deep": nest(32, {"left": 1}), "shallow": nest(31, {"left": 1})}
+            yield {"deep": nest(32, {"right": 2}), "shallow": nest(31, {"right": 2})}
+
+    async def run(value: object) -> dict | None:
+        config = Config.from_defaults()
+        config.set("stream.max_merge_depth", value)
+        app = create_app(
+            config=config, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(),
+            enable_runtime=False, enable_ops=False, enable_toolkit=False,
+        )
+        try:
+            app.registry.register("probe.stream", Stream())
+            execution = app.executor.stream_with_completion("probe.stream", {})
+            async for _ in execution.chunks:
+                pass
+            return (await execution.completion()).output
+        finally:
+            app.close()
+
+    # Equal deep objects distinguish replacement from recursive merging. A
+    # shallow object inside the same two chunks checks that the cap is active.
+    shallow_cap = {"deep": nest(32, {"right": 2}), "shallow": nest(31, {"right": 2})}
+    default_cap = {"deep": nest(32, {"right": 2}), "shallow": nest(31, {"left": 1, "right": 2})}
+    raised_cap = {"deep": nest(32, {"left": 1, "right": 2}), "shallow": default_cap["shallow"]}
+    if asyncio.run(run(4)) != shallow_cap:
+        return "stream.max_merge_depth=4 did not bound the merge of two nested chunks"
+    if asyncio.run(run(40)) != raised_cap:
+        return "stream.max_merge_depth=40 did not admit a deeper recursive merge"
     for bad in (0, -1, "x", None):
-        cfg.set("stream.max_merge_depth", bad)
-        if _resolve_merge_depth(cfg) != 32:
-            return f"stream.max_merge_depth={bad!r} did not fall back to the canonical 32"
+        if asyncio.run(run(bad)) != default_cap:
+            return f"stream.max_merge_depth={bad!r} did not retain the canonical cap"
     return None
 
 
@@ -375,14 +403,13 @@ def _binding_probe(key: str, value: object, entry_patch: dict) -> str | None:
 
     import yaml
 
-    from apcore.bindings import BindingLoader
-    from apcore.config import Config
-    from apcore.errors import BindingFileInvalidError
+    from apcore_kit.toolkit import BindingFileInvalidError, BindingLoader
+    from apcore_kit.config import Config
     from apcore.registry import Registry
 
     entry = {
         "module_id": "probe.module",
-        "target": "probe_targets:noop",
+        "target": "json:dumps",
         "input_schema": {"type": "object", "properties": {}},
         "output_schema": {"type": "object", "properties": {}},
         **entry_patch,
@@ -396,11 +423,12 @@ def _binding_probe(key: str, value: object, entry_patch: dict) -> str | None:
             if configured:
                 cfg.set(key, value)
             try:
-                BindingLoader().load_bindings(str(path), Registry(), cfg)
+                registry = Registry()
+                BindingLoader(trusted_package_prefixes={"json"}).load_and_register(path, registry, config=cfg)
+                if not registry.has("probe.module"):
+                    return "the probe binding did not register its target"
             except BindingFileInvalidError as exc:
                 return str(exc)
-            except Exception:  # noqa: BLE001 — target resolution is not what we assert
-                return None
             return None
 
         if load(configured=False) is not None:
@@ -442,30 +470,37 @@ def _version_require_semver() -> str | None:
 
 
 def _pipeline_probe(key: str, value: object, step_patch: dict) -> str | None:
-    """A validation.pipeline.* limit must be off by default and enforced when set."""
-    from apcore.config import Config
-    from apcore.pipeline_config import ConfigurationError, _validate_pipeline_limits
+    """Check one optional bound at Kit compilation and actual App startup."""
+    from apcore.pipeline import BaseStep, PipelineContext, StepResult
+    from apcore_kit.app import create_app
+    from apcore_kit.config import (
+        Config, PipelineConfigurationError, build_strategy_from_config, register_step_type, unregister_step_type,
+    )
 
     section = {
         "steps": [{"name": "probe_step", "type": "probe_noop", "after": "execute", **step_patch}]
     }
+    class ProbeStep(BaseStep):
+        async def execute(self, context: PipelineContext) -> StepResult:
+            return StepResult(action="continue")
 
-    def run(configured: bool) -> str | None:
-        cfg = Config.from_defaults()
-        if configured:
-            cfg.set(key, value)
+    config = Config({"pipeline": section})
+    register_step_type("probe_noop", lambda _: ProbeStep("probe_noop"))
+    try:
+        strategy = build_strategy_from_config(section, config=config)
+        if not any(isinstance(step, ProbeStep) for step in strategy.steps):
+            return f"{key} default path did not compile the step being measured"
+        config.set(key, value)
         try:
-            _validate_pipeline_limits(section, cfg)
-        except ConfigurationError as exc:
-            return str(exc)
-        return None
-
-    if run(configured=False) is not None:
-        return f"{key} rejected with NO limit configured — the default must be unconstrained"
-    rejected = run(configured=True)
-    if rejected is None:
-        return f"{key}={value!r} did not reject a step that violates it"
-    return None
+            app = create_app(config=config, enable_runtime=False, enable_ops=False, enable_toolkit=False)
+        except PipelineConfigurationError as exc:
+            if key in str(exc):
+                return None
+            return f"{key} was not the reason App startup failed: {exc}"
+        app.close()
+        return f"{key}={value!r} did not reject a step that violates it during startup"
+    finally:
+        unregister_step_type("probe_noop")
 
 
 @probe("validation.pipeline.step_name_max_length")
@@ -506,39 +541,40 @@ def _probe_module():
     return _M()
 
 
-def _client(section: dict):
-    """An `APCore` built from a document carrying `section`."""
-    from apcore import APCore
-    from apcore.config import Config
-
-    doc = {"version": "1.0", "project": {"name": "probe"}, **section}
-    client = APCore(config=Config(doc))
-    client.register("executor.probe.module", _probe_module())
-    return client
-
-
 def _chain_limit_probe(key: str, low: int, chain_len: int, expected: str) -> str | None:
     """A chain limit must reject past the configured bound and admit under it.
 
     Both halves, because a limit that rejects everything passes the first.
     """
+    from apcore.audit import NoopAuditSink
+    from apcore.authorizer import AllowAllAuthorizer
     from apcore.context import Context
+    from apcore_kit.app import create_app
+    from apcore_kit.config import Config
 
     def run(limit: int) -> str:
-        client = _client({"executor": {key.rsplit(".", 1)[-1]: limit}})
+        config = Config({"executor": {key.rsplit(".", 1)[-1]: limit}})
+        app = create_app(
+            config=config, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(),
+            enable_runtime=False, enable_ops=False, enable_toolkit=False,
+        )
         ctx = Context.create()
         for i in range(chain_len):
             ctx = ctx.child(f"executor.probe.n{i}" if "depth" in key else "executor.probe.module")
         try:
-            client.call("executor.probe.module", {}, context=ctx)
+            app.registry.register("executor.probe.module", _probe_module())
+            app.call("executor.probe.module", {}, context=ctx)
         except Exception as exc:  # noqa: BLE001 — the error TYPE is the observation
             return type(exc).__name__
+        finally:
+            app.close()
         return "ok"
 
-    if run(low) != expected:
-        return f"{key}={low} did not reject a chain of {chain_len}: got {run(low)}"
-    if run(10_000) != "ok":
-        return f"{key}=10000 rejected a chain of {chain_len}, so the value is not being read"
+    low_result, high_result = run(low), run(10_000)
+    if low_result != expected:
+        return f"{key}={low} did not reject a chain of {chain_len}: got {low_result}"
+    if high_result != "ok":
+        return f"{key}=10000 rejected a chain of {chain_len}: got {high_result}"
     return None
 
 
@@ -554,8 +590,12 @@ def _max_module_repeat() -> str | None:
 
 def _timeout_probe(key: str) -> str | None:
     """A timeout must fire below the module's own duration and not above it."""
-    import time
+    import asyncio
 
+    from apcore.audit import NoopAuditSink
+    from apcore.authorizer import AllowAllAuthorizer
+    from apcore_kit.app import create_app
+    from apcore_kit.config import Config
     from pydantic import BaseModel
 
     class _In(BaseModel):
@@ -569,12 +609,9 @@ def _timeout_probe(key: str) -> str | None:
         output_schema = _Out
         description = "Sleeps long enough for a 50ms budget to expire."
 
-        def execute(self, inputs: dict, context: object) -> dict:
-            time.sleep(0.30)
+        async def execute(self, inputs: dict, context: object) -> dict:
+            await asyncio.sleep(0.30)
             return {"ok": True}
-
-    from apcore import APCore
-    from apcore.config import Config
 
     def run(ms: int) -> str:
         doc = {
@@ -582,12 +619,17 @@ def _timeout_probe(key: str) -> str | None:
             "project": {"name": "probe"},
             "executor": {key.rsplit(".", 1)[-1]: ms},
         }
-        client = APCore(config=Config(doc))
-        client.register("executor.probe.slow", _Slow())
+        app = create_app(
+            config=Config(doc), authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(),
+            enable_runtime=False, enable_ops=False, enable_toolkit=False,
+        )
+        app.registry.register("executor.probe.slow", _Slow())
         try:
-            client.call("executor.probe.slow", {})
+            app.call("executor.probe.slow", {})
         except Exception as exc:  # noqa: BLE001
             return type(exc).__name__
+        finally:
+            app.close()
         return "ok"
 
     if run(50) != "ModuleTimeoutError":
@@ -621,7 +663,7 @@ def _config_strict() -> str | None:
 
     import yaml
 
-    from apcore.config import Config
+    from apcore_kit.config import Config
 
     def load(strict: object) -> str:
         doc: dict = {"version": "1.0", "project": {"name": "probe"}, "executor": {"bogus": 1}}
@@ -691,8 +733,8 @@ def _discovered(section: dict, build) -> list[str]:
 
     import yaml
 
-    from apcore.config import Config
-    from apcore.registry import Registry
+    from apcore_kit.config import Config
+    from apcore_kit.toolkit import create_discovery_registry
 
     root = Path(tempfile.mkdtemp())
     build(root)
@@ -710,8 +752,7 @@ def _discovered(section: dict, build) -> list[str]:
         previous = logging.getLogger().manager.disable
         logging.disable(logging.CRITICAL)
         try:
-            registry = Registry(config=config)
-            registry.discover()
+            registry = create_discovery_registry(config=config)
             return sorted(registry.module_ids)
         finally:
             logging.disable(previous)
@@ -811,7 +852,7 @@ def _in_project(section: dict, build):
 
     import yaml
 
-    from apcore.config import Config
+    from apcore_kit.config import Config
 
     @contextlib.contextmanager
     def ctx():
@@ -840,7 +881,7 @@ def _acl_root() -> str | None:
     """The configured directory decides whether an ACL is discovered at all."""
     import yaml
 
-    from apcore.acl import ACL
+    from apcore_kit.app import create_app
 
     doc = {"version": "1.0", "default_effect": "allow", "rules": []}
 
@@ -851,10 +892,15 @@ def _acl_root() -> str | None:
 
         return build
 
-    with _in_project({"acl": {"root": "./here"}}, build_at("here")) as (config, _):
-        found = ACL.discover(config)
-    with _in_project({"acl": {"root": "./here"}}, build_at("elsewhere")) as (config, _):
-        missing = ACL.discover(config)
+    def load_acl(where: str):
+        with _in_project({"acl": {"root": "./here"}}, build_at(where)) as (config, _):
+            app = create_app(config=config, enable_runtime=False, enable_ops=False, enable_toolkit=False)
+            try:
+                return app.acl
+            finally:
+                app.close()
+
+    found, missing = load_acl("here"), load_acl("elsewhere")
 
     if found is None:
         return "acl.root pointed at a directory holding global_acl.yaml and nothing was discovered"
@@ -885,8 +931,7 @@ _BINDING_ENTRY = {
 def _loaded_bindings(section: dict, filename: str) -> object:
     import yaml
 
-    from apcore.bindings import BindingLoader
-    from apcore.errors import BindingFileInvalidError
+    from apcore_kit.toolkit import BindingFileInvalidError, BindingLoader
     from apcore.registry import Registry
 
     def build(root):
@@ -934,8 +979,8 @@ def _bindings_pattern() -> str | None:
 
 
 def _schema_loader(section: dict, root):
-    from apcore.config import Config
-    from apcore.schema.loader import SchemaLoader
+    from apcore_kit.config import Config
+    from apcore_kit.toolkit import SchemaLoader
 
     doc = {"version": "1.0", "project": {"name": "probe"}, "schema": {"root": str(root), **section}}
     return SchemaLoader(config=Config(doc))
@@ -1034,6 +1079,7 @@ def _schema_strategy() -> str | None:
     prefer the file, or a probe passes on an implementation that ignores the
     key and always reads one of them.
     """
+    from apcore.errors import SchemaNotFoundError
     from pydantic import BaseModel
 
     class _NativeIn(BaseModel):
@@ -1049,15 +1095,35 @@ def _schema_strategy() -> str | None:
         resolved, _ = loader.get_schema(
             "executor.t.probe", native_input_schema=_NativeIn, native_output_schema=_NativeOut
         )
-        schema = getattr(resolved, "schema", None) or getattr(resolved, "json_schema", {})
-        return sorted(schema.get("properties", {}))
+        return sorted(resolved.json_schema.get("properties", {}))
 
     if props("native_first") != ["native_marker"]:
         return f"strategy=native_first did not prefer the native model: {props('native_first')}"
     for strategy in ("yaml_first", "yaml_only"):
         if props(strategy) != ["yaml_marker"]:
             return f"strategy={strategy} did not prefer the YAML file: {props(strategy)}"
-    return None
+    yaml_first = _schema_loader({"strategy": "yaml_first"}, root)
+    resolved, _ = yaml_first.get_schema("executor.t.missing", _NativeIn, _NativeOut)
+    if resolved.model is not _NativeIn:
+        return "strategy=yaml_first did not keep the native model when YAML was absent"
+    yaml_only = _schema_loader({"strategy": "yaml_only"}, root)
+    try:
+        yaml_only.get_schema("executor.t.missing", _NativeIn, _NativeOut)
+    except SchemaNotFoundError:
+        pass
+    else:
+        return "strategy=yaml_only accepted a native fallback for a missing YAML file"
+
+    broken = root / "executor" / "t" / "broken.schema.yaml"
+    broken.write_text(
+        "description: missing reference\ninput_schema: {$ref: absent.json}\noutput_schema: {type: object}\n",
+        encoding="utf-8",
+    )
+    try:
+        yaml_first.get_schema("executor.t.broken", _NativeIn, _NativeOut)
+    except SchemaNotFoundError:
+        return None
+    return "strategy=yaml_first fell back to native after a YAML reference failed to resolve"
 
 
 # ---------------------------------------------------------------------------
@@ -1065,163 +1131,23 @@ def _schema_strategy() -> str | None:
 # ---------------------------------------------------------------------------
 
 
-def _sys_context(section: dict) -> dict:
-    """The objects `APCore` assembles from `sys_modules.*`, keyed by role.
-
-    The observable for this family is WHICH object the client builds and what
-    it was built with — the caps on the `ErrorHistory`, the presence of a
-    `FileOverridesStore`, the thresholds on the platform-notify middleware, the
-    subscribers on the emitter. Each is outside `Config` and each is produced by
-    `APCore`'s own construction, which is the path an operator actually gets.
-    """
-    import logging
-    import warnings
-
-    from apcore import APCore
-    from apcore.config import Config
-
-    doc = {
-        "version": "1.0",
-        "project": {"name": "probe"},
-        "sys_modules": {"enabled": True, **section},
-    }
-    previous = logging.getLogger().manager.disable
-    logging.disable(logging.CRITICAL)
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            return APCore(config=Config(doc))._sys_modules_context
-    finally:
-        logging.disable(previous)
-
-
 @probe("sys_modules.events.enabled")
 def _sys_events_enabled() -> str | None:
-    """The flag gates the three `system.control.*` modules, ALONGSIDE control.enabled.
+    """The flag controls Kit's local emitter without coupling it to system controls."""
+    from apcore_kit.app import create_app
+    from apcore_kit.config import Config
 
-    Both must be true — measured as a 2x2. Worth pinning precisely, because the
-    coupling is not what the key's name suggests: turning `control.enabled` on
-    while leaving `events.enabled` off registers no control surface at all.
-    """
-    import logging
-    import warnings
-
-    from apcore import APCore
-    from apcore.config import Config
-
-    def control_modules(events: bool, control: bool) -> list[str]:
-        doc = {
-            "version": "1.0",
-            "project": {"name": "probe"},
-            "sys_modules": {
-                "enabled": True,
-                "events": {"enabled": events},
-                "control": {"enabled": control},
-            },
-        }
-        previous = logging.getLogger().manager.disable
-        logging.disable(logging.CRITICAL)
+    for enabled in (True, False):
+        config = Config.from_defaults()
+        config.set("sys_modules.events.enabled", enabled)
+        app = create_app(config=config, enable_toolkit=False)
         try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", DeprecationWarning)
-                client = APCore(config=Config(doc))
-            return sorted(m for m in client.registry.module_ids if m.startswith("system.control."))
+            if (app.event_emitter is not None) != enabled:
+                return f"sys_modules.events.enabled={enabled} did not configure the app emitter"
+            if "system.control.toggle_feature" not in app.sys_module_ids:
+                return "the independent control plane was not registered"
         finally:
-            logging.disable(previous)
-
-    if not control_modules(events=True, control=True):
-        return "events.enabled=true + control.enabled=true registered no control modules"
-    if control_modules(events=False, control=True):
-        return "events.enabled=false still registered control modules, so the flag is ignored"
-    return None
-
-
-@probe("sys_modules.events.subscribers")
-def _sys_events_subscribers() -> str | None:
-    """A declared subscriber is assembled onto the emitter; none means none."""
-    empty = _sys_context({"events": {"enabled": True, "subscribers": []}})["event_emitter"]
-    if getattr(empty, "_subscribers", None):
-        return "an empty subscribers list still produced a subscriber"
-    one = _sys_context(
-        {
-            "events": {
-                "enabled": True,
-                "subscribers": [
-                    {
-                        "type": "webhook",
-                        "url": "https://example.invalid/hook",
-                        "event_pattern": "apcore.*",
-                    }
-                ],
-            }
-        }
-    )["event_emitter"]
-    if len(getattr(one, "_subscribers", []) or []) != 1:
-        return "a declared webhook subscriber was not assembled onto the emitter"
-    return None
-
-
-def _threshold_probe(field: str, attribute: str, values: tuple) -> str | None:
-    """A platform-notify threshold reaches the middleware, and is not a default."""
-    for value in values:
-        section = {"events": {"enabled": True, "thresholds": {field: value}}}
-        middleware = _sys_context(section)["platform_notify_middleware"]
-        actual = getattr(middleware, attribute, None)
-        if actual != value:
-            return f"sys_modules.events.thresholds.{field}={value} reached the middleware as {actual!r}"
-    return None
-
-
-@probe("sys_modules.events.thresholds.error_rate")
-def _sys_threshold_error_rate() -> str | None:
-    return _threshold_probe("error_rate", "_error_rate_threshold", (0.9, 0.25))
-
-
-@probe("sys_modules.events.thresholds.latency_p99_ms")
-def _sys_threshold_latency() -> str | None:
-    return _threshold_probe("latency_p99_ms", "_latency_p99_threshold_ms", (9999, 1234))
-
-
-def _error_history_probe(field: str, attribute: str, values: tuple) -> str | None:
-    for value in values:
-        section = {"error_history": {"enabled": True, field: value}}
-        history = _sys_context(section)["error_history"]
-        actual = getattr(history, attribute, None)
-        if actual != value:
-            return f"sys_modules.error_history.{field}={value} reached the store as {actual!r}"
-    return None
-
-
-@probe("sys_modules.error_history.max_entries_per_module")
-def _sys_history_per_module() -> str | None:
-    return _error_history_probe("max_entries_per_module", "_max_entries_per_module", (5, 77))
-
-
-@probe("sys_modules.error_history.max_total_entries")
-def _sys_history_total() -> str | None:
-    return _error_history_probe("max_total_entries", "_max_total_entries", (7, 999))
-
-
-@probe("sys_modules.control.overrides_path")
-def _sys_control_overrides_path() -> str | None:
-    """The configured path produces a file-backed overrides store; no path, no store."""
-    import tempfile
-    from pathlib import Path
-
-    events_on = {"events": {"enabled": True}}
-    without = _sys_context({"control": {"enabled": True}, **events_on})["overrides_store"]
-    if without is not None:
-        return f"no overrides_path still produced a store: {type(without).__name__}"
-
-    path = Path(tempfile.mkdtemp()) / "overrides.json"
-    store = _sys_context(
-        {"control": {"enabled": True, "overrides_path": str(path)}, **events_on}
-    )["overrides_store"]
-    if store is None:
-        return "a configured overrides_path produced no store"
-    actual = getattr(store, "_path", getattr(store, "path", None))
-    if Path(str(actual)).name != path.name:
-        return f"the store was built at {actual!r}, not at the configured path"
+            app.close()
     return None
 
 
@@ -1233,27 +1159,18 @@ def _sys_control_overrides_path() -> str | None:
 @probe("project.name")
 def _project_name() -> str | None:
     """The configured name is what `system.manifest.full` reports."""
-    import logging
-    import warnings
-
-    from apcore import APCore
-    from apcore.config import Config
+    from apcore.audit import NoopAuditSink
+    from apcore.authorizer import AllowAllAuthorizer
+    from apcore_kit.app import create_app
+    from apcore_kit.config import Config
 
     def manifest(name: str) -> object:
-        doc = {
-            "version": "1.0",
-            "project": {"name": name},
-            "sys_modules": {"enabled": True, "manifest": {"enabled": True}},
-        }
-        previous = logging.getLogger().manager.disable
-        logging.disable(logging.CRITICAL)
+        config = Config({"version": "1.0", "project": {"name": name}})
+        app = create_app(config=config, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), enable_toolkit=False)
         try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", DeprecationWarning)
-                client = APCore(config=Config(doc))
-            return client.call("system.manifest.full", {}).get("project_name")
+            return app.call("system.manifest.full", {}).get("project_name")
         finally:
-            logging.disable(previous)
+            app.close()
 
     for name in ("PROBE_ONE", "PROBE_TWO"):
         reported = manifest(name)
@@ -1264,16 +1181,20 @@ def _project_name() -> str | None:
 
 @probe("project.version")
 def _project_version() -> str | None:
-    from apcore.config import Config
-    from apcore.full import APCore
+    from apcore.audit import NoopAuditSink
+    from apcore.authorizer import AllowAllAuthorizer
+    from apcore_kit.app import create_app
+    from apcore_kit.config import Config
 
     for version in ("1.2.3", "2.3.4"):
         config = Config.from_defaults()
-        config.set("sys_modules.enabled", True)
         config.set("project.name", "fixture")
         config.set("project.version", version)
-        client = APCore(config=config, fail_on_error=True)
-        project = client.call("system.health.summary", {})["project"]
+        app = create_app(config=config, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), enable_toolkit=False)
+        try:
+            project = app.call("system.health.summary", {})["project"]
+        finally:
+            app.close()
         if project != {"name": "fixture", "version": version}:
             return f"project.version={version!r} produced {project!r}"
     return None
@@ -1294,7 +1215,7 @@ def _config_version() -> str | None:
 
     import yaml
 
-    from apcore.config import Config
+    from apcore_kit.config import Config
 
     def load(doc: dict) -> str:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1316,25 +1237,12 @@ def _config_version() -> str | None:
 
 
 def _capture_point(redaction: dict, module_input: dict) -> dict:
-    """Run a real module under `redaction` and return the CAPTURED input.
-
-    Drives the path the LIBRARY itself drives — `APCore(config=…)`, a real
-    execution, `context.redacted_inputs` — rather than
-    `RedactionConfig.from_config` plus a helper. That distinction is why these
-    three keys were recorded `partial` for a day: their probes set the key and
-    observed an effect, but through a factory **nothing in any SDK's `src/`
-    called**, and driving a helper nothing else drives proves the helper. The
-    configured rules reached the capture point in no SDK until #120
-    (PROTOCOL_SPEC §10.6.1 "Where the rules apply").
-
-    Read through a middleware rather than the `Context` handed to `call`: the
-    pipeline derives a child context and the capture point writes to that.
-    """
+    """Run a real governed Kit App call and read the redacted audit input."""
+    from apcore.audit import InMemoryAuditSink
+    from apcore.authorizer import AllowAllAuthorizer
+    from apcore_kit.app import create_app
+    from apcore_kit.config import Config
     from pydantic import BaseModel
-
-    from apcore import APCore
-    from apcore.config import Config
-    from apcore.middleware.base import Middleware
 
     class _In(BaseModel):
         probe_field: str
@@ -1351,26 +1259,21 @@ def _capture_point(redaction: dict, module_input: dict) -> dict:
         def execute(self, inputs: dict, context: object) -> dict:
             return {"ok": True}
 
-    class _Capture(Middleware):
-        def __init__(self) -> None:
-            self.inputs: dict | None = None
-
-        def before(self, module_id: str, inputs: dict, context: object) -> None:
-            self.inputs = context.redacted_inputs
-            return None
-
-    client = APCore(
-        config=Config(
-            {"version": "1.0", "project": {"name": "probe"}, "obs": {"redaction": redaction}}
-        )
+    audit = InMemoryAuditSink()
+    app = create_app(
+        config=Config({"version": "1.0", "project": {"name": "probe"}, "obs": {"redaction": redaction}}),
+        authorizer=AllowAllAuthorizer(), audit_sink=audit,
+        enable_runtime=False, enable_ops=False, enable_toolkit=False,
     )
-    client.register("executor.probe.module", _M())
-    seen = _Capture()
-    client.use(seen)
-    client.call("executor.probe.module", module_input)
-    if seen.inputs is None:
-        raise AssertionError("the capture point did not run")
-    return seen.inputs
+    try:
+        app.registry.register("executor.probe.module", _M())
+        app.call("executor.probe.module", module_input)
+        record = audit.records[-1]
+        if record.phase != "outcome" or record.redacted_inputs is None:
+            raise AssertionError("the governed outcome audit did not capture the module input")
+        return record.redacted_inputs
+    finally:
+        app.close()
 
 
 @probe("obs.redaction.sensitive_keys")
@@ -1663,7 +1566,7 @@ def _self_test_ratchet_ledger() -> list[str]:
 
 
 @contextlib.contextmanager
-def _recording_config_sets() -> "Iterator[set[str]]":
+def _recording_config_sets(config_type: type) -> "Iterator[set[str]]":
     """Record every dot path a probe puts into a ``Config``.
 
     Requirement 2 of this file says a probe must "set the key away from its
@@ -1686,8 +1589,6 @@ def _recording_config_sets() -> "Iterator[set[str]]":
     to a real `apcore.yaml` — which would have pushed probes toward the less
     representative spelling to satisfy the checker.
     """
-    from apcore.config import Config
-
     touched: set[str] = set()
 
     def walk(node: object, prefix: str = "") -> None:
@@ -1698,8 +1599,8 @@ def _recording_config_sets() -> "Iterator[set[str]]":
             touched.add(path)
             walk(value, path)
 
-    original_set = Config.set
-    original_init = Config.__init__
+    original_set = config_type.set
+    original_init = config_type.__init__
 
     def recording_set(self: object, key: str, value: object = None, **kwargs: object) -> object:
         if isinstance(key, str):
@@ -1711,17 +1612,18 @@ def _recording_config_sets() -> "Iterator[set[str]]":
             walk(candidate)
         original_init(self, *args, **kwargs)  # type: ignore[arg-type]
 
-    Config.set = recording_set  # type: ignore[method-assign]
-    Config.__init__ = recording_init  # type: ignore[method-assign]
+    config_type.set = recording_set  # type: ignore[method-assign]
+    config_type.__init__ = recording_init  # type: ignore[method-assign]
     try:
         yield touched
     finally:
-        Config.set = original_set  # type: ignore[method-assign]
-        Config.__init__ = original_init  # type: ignore[method-assign]
+        config_type.set = original_set  # type: ignore[method-assign]
+        config_type.__init__ = original_init  # type: ignore[method-assign]
 
 
-def governance_keys() -> set[str]:
-    doc = json.loads(GOVERNANCE.read_text(encoding="utf-8"))
+def governance_keys(kit_root: Path) -> set[str]:
+    fixture = kit_root / "conformance" / "config" / "config_key_governance.json"
+    doc = json.loads(fixture.read_text(encoding="utf-8"))
 
     def walk(node: object) -> list[str]:
         found: list[str] = []
@@ -1758,7 +1660,7 @@ def _config_allow_unknown() -> str | None:
 
     import yaml
 
-    from apcore.config import Config
+    from apcore_kit.config import Config
 
     class _Collect(logging.Handler):
         def __init__(self) -> None:
@@ -1825,8 +1727,8 @@ def _extensions_roots() -> str | None:
 
     import yaml
 
-    from apcore.config import Config
-    from apcore.registry import Registry
+    from apcore_kit.config import Config
+    from apcore_kit.toolkit import create_discovery_registry
 
     module_src = (
         "from pydantic import BaseModel\n\n\n"
@@ -1858,8 +1760,7 @@ def _extensions_roots() -> str | None:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", DeprecationWarning)
                 config = Config.load(str(root / "apcore.yaml"))
-            registry = Registry(config=config)
-            registry.discover()
+            registry = create_discovery_registry(config=config)
             return set(registry.module_ids)
         finally:
             logging.disable(previous)
@@ -1903,8 +1804,8 @@ def _id_map_overrides() -> str | None:
 
     import yaml
 
-    from apcore.config import Config
-    from apcore.registry import Registry
+    from apcore_kit.config import Config
+    from apcore_kit.toolkit import create_discovery_registry
 
     module_src = (
         "from pydantic import BaseModel\n\n\n"
@@ -1944,8 +1845,7 @@ def _id_map_overrides() -> str | None:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", DeprecationWarning)
                 config = Config.load(str(root / "apcore.yaml"))
-            registry = Registry(config=config)
-            registry.discover()
+            registry = create_discovery_registry(config=config)
             return set(registry.module_ids)
         finally:
             logging.disable(previous)
@@ -1961,266 +1861,71 @@ def _id_map_overrides() -> str | None:
 
 
 # ---------------------------------------------------------------------------
-# Tracing from configuration (D-68 C', spec §10.1.1)
-# ---------------------------------------------------------------------------
-
-
-def _tracing_middlewares(tracing: dict) -> list:
-    """The TracingMiddleware instances a client built from `tracing` installs.
-
-    Through `APCore`, not `build_tracing_middleware`: the builder is new and was
-    never the broken part. What was inert for the whole life of these keys is
-    the step BEFORE it — no SDK extracted `observability.tracing.*` from a
-    `Config` and installed anything, so `enabled: true` produced no middleware
-    and the other four configured one that did not exist.
-    """
-    from apcore import APCore
-    from apcore.config import Config
-    from apcore.observability.tracing import TracingMiddleware
-
-    doc = {"version": "1.0", "project": {"name": "probe"}, "observability": {"tracing": tracing}}
-    client = APCore(config=Config(doc))
-    return [m for m in client.executor.middlewares if isinstance(m, TracingMiddleware)]
-
-
-@probe("observability.tracing.enabled")
-def _tracing_enabled() -> str | None:
-    if _tracing_middlewares({}):
-        return "no tracing configuration installed a middleware anyway"
-    if _tracing_middlewares({"enabled": False}):
-        return "observability.tracing.enabled=false installed a middleware"
-    if len(_tracing_middlewares({"enabled": True})) != 1:
-        return "observability.tracing.enabled=true installed no tracing middleware"
-    return None
-
-
-@probe("observability.tracing.strategy")
-def _tracing_strategy() -> str | None:
-    """The key that decides whether `sampling_rate` is consulted at all."""
-    for name in ("full", "proportional", "error_first", "off"):
-        installed = _tracing_middlewares({"enabled": True, "strategy": name})
-        if not installed:
-            return f"observability.tracing.strategy={name!r} installed no middleware"
-        actual = getattr(installed[0], "_sampling_strategy", None)
-        if actual != name:
-            return f"observability.tracing.strategy={name!r} reached the middleware as {actual!r}"
-    return None
-
-
-@probe("observability.tracing.sampling_rate")
-def _tracing_sampling_rate() -> str | None:
-    """Measured, not read back: the rate only means anything through a strategy.
-
-    Reading the field back would pass on the implementation this key had before
-    v1.44.0 too, where `full` short-circuited ahead of the rate and an operator
-    asking for 10% got 100%.
-    """
-    from apcore.context import Context
-    from apcore.observability.tracing import InMemoryExporter
-
-    from apcore import APCore
-    from apcore.config import Config
-
-    try:
-        from pydantic import BaseModel
-    except ImportError:  # pragma: no cover - pydantic is a hard dependency
-        return "pydantic is not importable; the probe cannot drive a real call"
-
-    class _In(BaseModel):
-        n: int
-
-    class _Out(BaseModel):
-        n: int
-
-    class _Echo:
-        input_schema = _In
-        output_schema = _Out
-        description = "Echo module used to drive real calls through the pipeline."
-
-        def execute(self, inputs: dict, context: Context) -> dict:
-            return {"n": inputs["n"]}
-
-    doc = {
-        "version": "1.0",
-        "project": {"name": "probe"},
-        "observability": {
-            "tracing": {"enabled": True, "strategy": "proportional", "sampling_rate": 0.1}
-        },
-    }
-    client = APCore(config=Config(doc))
-    from apcore.observability.tracing import TracingMiddleware
-
-    installed = [m for m in client.executor.middlewares if isinstance(m, TracingMiddleware)]
-    if not installed:
-        return "a configured sampling_rate installed no middleware to consult it"
-    collected = InMemoryExporter()
-    installed[0].set_exporter(collected)
-    client.register("probe.echo", _Echo())
-    runs = 2000
-    for i in range(runs):
-        client.call("probe.echo", {"n": i})
-    fraction = len(collected.get_spans()) / runs
-    if not 0.05 < fraction < 0.16:
-        return f"sampling_rate=0.1 with strategy=proportional sampled {fraction:.0%}, not ~10%"
-    return None
-
-
-@probe("observability.tracing.exporter")
-def _tracing_exporter() -> str | None:
-    from apcore.observability.tracing import StdoutExporter
-
-    installed = _tracing_middlewares({"enabled": True, "exporter": "stdout"})
-    if not installed or not isinstance(installed[0]._exporter, StdoutExporter):
-        return "observability.tracing.exporter='stdout' did not select the stdout exporter"
-    # `jaeger` names no implementation: it must install NOTHING rather than
-    # silently substituting another exporter (§10.1.1 requirement 4).
-    if _tracing_middlewares({"enabled": True, "exporter": "jaeger"}):
-        return "observability.tracing.exporter='jaeger' installed a middleware anyway"
-    return None
-
-
-@probe("observability.tracing.otlp_endpoint")
-def _tracing_otlp_endpoint() -> str | None:
-    """Proved by the refusal first, because that half needs no optional extra.
-
-    `OTLPExporter` requires the `opentelemetry` extra, which is optional and is
-    absent in CI, and §10.1.1 requirement 4 makes that a first-class outcome:
-    the middleware is NOT installed and the reason is logged. So the load-time
-    rejection below is the part that always runs — and it is the stronger proof
-    anyway, since a configuration can only be refused for this reason by an
-    implementation that READ both keys.
-    """
-    from apcore.config import Config
-    from apcore.errors import ConfigError
-    from apcore.observability.tracing import OTLPExporter
-
-    endpoint = "http://collector.internal:4318/v1/traces"
-
-    # §10.1.1 requirement 3: an endpoint nothing reads is a rejected config,
-    # never a silent no-op.
-    config = Config({
-        "version": "1.0", "project": {"name": "probe"},
-        "observability": {"tracing": {"exporter": "stdout", "otlp_endpoint": endpoint}},
-    })
-    try:
-        config.validate()
-    except ConfigError:
-        pass
-    else:
-        return "otlp_endpoint against a non-OTLP exporter was accepted; it must be rejected at load"
-
-    try:
-        OTLPExporter()
-    except ImportError:
-        # Requirement 4: no middleware, and it must not have substituted one.
-        if _tracing_middlewares({"enabled": True, "exporter": "otlp", "otlp_endpoint": endpoint}):
-            return "the OTLP exporter is unbuildable here and a middleware was installed anyway"
-        return None
-
-    installed = _tracing_middlewares(
-        {"enabled": True, "exporter": "otlp", "otlp_endpoint": endpoint}
-    )
-    if not installed:
-        return "observability.tracing.otlp_endpoint with exporter='otlp' installed no middleware"
-    reached = str(getattr(installed[0]._exporter, "_endpoint", ""))
-    if "collector.internal" not in reached:
-        return f"otlp_endpoint did not reach the exporter; it holds {reached!r}"
-    return None
-
-
-# ---------------------------------------------------------------------------
 # The declarative pipeline (D-72, spec §5.16 requirements 6 and 7)
 # ---------------------------------------------------------------------------
 
 
-def _strategy_steps(section: object) -> list[str]:
-    """Step names of the pipeline an `APCore` builds under a `pipeline:` section.
+def _pipeline_startup_error(section: dict) -> str | None:
+    """Observe how the fixed governed Kit App handles a declared pipeline edit."""
+    from apcore_kit.app import create_app
+    from apcore_kit.config import Config, PipelineConfigurationError
 
-    Goes through the client, not `build_strategy_from_config`: the builder was
-    never the broken part. Its first parameter was a dict the caller supplied,
-    and nothing extracted that dict from a loaded `Config` — so a probe that
-    called the builder directly would have passed on all three SDKs while
-    `pipeline: remove: [acl_check]` in `apcore.yaml` left every step in place.
-    """
-    from apcore import APCore
-    from apcore.config import Config
-
-    doc: dict = {"version": "1.0", "project": {"name": "probe"}}
-    if section is not None:
-        doc["pipeline"] = section
-    client = APCore(config=Config(doc))
-    strategy = getattr(client.executor, "_strategy", None)
-    return [step.name for step in getattr(strategy, "steps", [])]
+    doc = {"version": "1.0", "project": {"name": "probe"}, "pipeline": section}
+    try:
+        app = create_app(config=Config(doc), enable_runtime=False, enable_ops=False, enable_toolkit=False)
+    except PipelineConfigurationError as exc:
+        return str(exc)
+    app.close()
+    return None
 
 
 @probe("pipeline.remove")
 def _pipeline_remove() -> str | None:
-    baseline = _strategy_steps(None)
-    if "output_validation" not in baseline:
-        return "the default pipeline has no output_validation to remove"
-    after = _strategy_steps({"remove": ["output_validation"]})
-    if "output_validation" in after:
-        return "pipeline.remove: ['output_validation'] left the step in the pipeline"
-    if len(after) != len(baseline) - 1:
-        return f"pipeline.remove removed {len(baseline) - len(after)} steps, expected 1"
+    message = _pipeline_startup_error({"remove": ["output_validation"]})
+    if "Cannot remove protected PEP step 'output_validation'" not in (message or ""):
+        return f"pipeline.remove did not reject removing output validation: {message!r}"
+    if _pipeline_startup_error({"remove": []}):
+        return "pipeline.remove rejected an empty, no-op removal"
     return None
 
 
 @probe("pipeline.configure")
 def _pipeline_configure() -> str | None:
-    from apcore import APCore
-    from apcore.config import Config
-
-    doc = {
-        "version": "1.0",
-        "project": {"name": "probe"},
-        "pipeline": {"configure": {"input_validation": {"ignore_errors": True}}},
-    }
-    strategy = getattr(APCore(config=Config(doc)).executor, "_strategy", None)
-    steps = {step.name: step for step in getattr(strategy, "steps", [])}
-    target = steps.get("input_validation")
-    if target is None:
-        return "pipeline.configure dropped the step it was meant to configure"
-    if not getattr(target, "ignore_errors", False):
-        return "pipeline.configure: {input_validation: {ignore_errors: true}} did not take"
-    if list(steps) != _strategy_steps(None):
-        return "pipeline.configure reordered the pipeline; §5.16 requirement 3 says it must not"
+    message = _pipeline_startup_error({"configure": {"input_validation": {"ignore_errors": True}}})
+    if "Cannot weaken protected PEP step 'input_validation'" not in (message or ""):
+        return f"pipeline.configure did not reject weakening input validation: {message!r}"
+    if _pipeline_startup_error({"configure": {}}):
+        return "pipeline.configure rejected an empty, no-op configuration"
     return None
 
 
 @probe("pipeline.steps")
 def _pipeline_steps() -> str | None:
-    """The direction that is not fail-safe: a declared step that never runs."""
-    from apcore.pipeline_config import register_step_type, unregister_step_type
+    """The governed host must reject unsupported edits rather than silently drop them."""
+    from apcore_kit.config.pipeline import register_step_type, unregister_step_type
 
-    class _ProbeStep:
+    class ProbeStep:
         name = "probe_inserted"
         description = "Probe step for the pipeline.steps consumer check."
 
         def __init__(self, _config: object = None) -> None:
             pass
 
-        async def execute(self, state: object) -> object:  # pragma: no cover - never run
+        async def execute(self, state: object) -> object:
             return state
 
-    # `(config_dict) -> BaseStep`, per `register_step_type`'s contract.
-    register_step_type("probe_inserted", _ProbeStep)
+    register_step_type("probe_inserted", ProbeStep)
     try:
-        after = _strategy_steps(
-            {"steps": [{"name": "probe_inserted", "type": "probe_inserted", "after": "execute"}]}
-        )
+        message = _pipeline_startup_error({
+            "steps": [{"name": "probe_inserted", "type": "probe_inserted", "after": "execute"}],
+        })
     finally:
         unregister_step_type("probe_inserted")
-    if "probe_inserted" not in after:
-        return "pipeline.steps declared a step and the pipeline does not contain it"
-    if after.index("probe_inserted") != after.index("execute") + 1:
-        return f"pipeline.steps inserted the step at the wrong position: {after}"
+    if "App uses the fixed governed pipeline" not in (message or ""):
+        return f"pipeline.steps did not report unsupported custom App steps: {message!r}"
+    if _pipeline_startup_error({"steps": []}):
+        return "pipeline.steps rejected an empty, no-op step list"
     return None
-
-
-# ---------------------------------------------------------------------------
-# Extension discovery (spec v1.42.0, §3.5 / §3.6 A04 step 3a)
-# ---------------------------------------------------------------------------
 
 
 @probe("extensions.ignore_patterns")
@@ -2234,8 +1939,8 @@ def _extensions_ignore_patterns() -> str | None:
 
     import yaml
 
-    from apcore.config import Config
-    from apcore.registry import Registry
+    from apcore_kit.config import Config
+    from apcore_kit.toolkit import create_discovery_registry
 
     module_src = (
         "from pydantic import BaseModel\n\n\n"
@@ -2271,8 +1976,7 @@ def _extensions_ignore_patterns() -> str | None:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", DeprecationWarning)
                 config = Config.load(str(root / "apcore.yaml"))
-            registry = Registry(config=config)
-            registry.discover()
+            registry = create_discovery_registry(config=config)
             return set(registry.module_ids)
         finally:
             logging.disable(previous)
@@ -2293,6 +1997,7 @@ def _extensions_ignore_patterns() -> str | None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--sdk-root", default=str(HERE.parent), help="directory holding the sibling SDK checkouts")
+    ap.add_argument("--kit-root", default=str(HERE.parent.parent / "apcore-kit"), help="apcore-kit checkout directory")
     ap.add_argument(
         "--self-test",
         action="store_true",
@@ -2311,7 +2016,8 @@ def main() -> int:
     entries: dict[str, dict] = manifest["keys"]
     ratchet: dict[str, int] = manifest["ratchet"]
     history: list[dict] = manifest.get("ratchet_history", [])
-    declared = governance_keys()
+    kit_root = Path(args.kit_root).resolve()
+    declared = governance_keys(kit_root)
     problems: list[str] = []
 
     # 1. Coverage, both directions.
@@ -2326,25 +2032,20 @@ def main() -> int:
 
     # 2. Shape, and probes.
     python_src = sdk_dir(Path(args.sdk_root).resolve(), "apcore-python") / "src"
-    have_python = python_src.is_dir()
+    kit_src = kit_root / "python" / "src"
+    have_python = python_src.is_dir() and kit_src.is_dir()
+    if not python_src.is_dir():
+        problems.append(f"Core probe checkout is missing at {python_src}; set --sdk-root")
+    if not kit_src.is_dir():
+        problems.append(f"Kit probe checkout is missing at {kit_src}; set --kit-root")
     if have_python:
-        sys.path.insert(0, str(python_src))
-        # "The directory exists" is not "apcore imports". A checkout without the
-        # SDK's runtime dependencies installed satisfies the first and fails the
-        # second, and the failure then arrives as an ImportError traceback from
-        # whichever probe ran first — or, worse, from the `Config.set` recorder,
-        # which is entered OUTSIDE the per-probe try/except and killed the whole
-        # script. Measured on this checker's first CI run. Report it as a
-        # problem instead, naming the missing dependency, so the cause is legible
-        # and the probes are not silently skipped.
+        sys.path[:0] = [str(python_src), str(kit_src)]
         try:
-            import apcore.config  # noqa: F401
+            from apcore_kit.config import Config
         except ImportError as exc:
             problems.append(
-                f"apcore-python is present at {python_src} but does not import: {exc}. "
-                f"Every probe would be skipped, so this check would pass without "
-                f"verifying anything. Install the SDK's runtime dependencies "
-                f"(pydantic, pyyaml, jsonschema) in whatever job runs this."
+                f"The Python SDK or Kit host checkout does not import: {exc}. "
+                "Install the probe dependencies (pydantic, PyYAML, jsonschema)."
             )
             have_python = False
 
@@ -2381,11 +2082,11 @@ def main() -> int:
                 continue
             if not have_python:
                 continue
-            with _recording_config_sets() as touched:
-                try:
+            try:
+                with _recording_config_sets(Config) as touched:
                     failure = PROBES[name]()
-                except Exception as exc:  # noqa: BLE001 — a probe that cannot run IS the finding
-                    failure = f"probe raised {type(exc).__name__}: {exc}"
+            except Exception as exc:  # noqa: BLE001 — a probe that cannot run IS the finding
+                failure = f"probe raised {type(exc).__name__}: {exc}"
             if failure:
                 problems.append(f"{key}: probe {name!r} failed — {failure}")
             elif key not in touched:

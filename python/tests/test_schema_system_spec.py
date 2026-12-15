@@ -3,7 +3,7 @@
 Source spec: apcore/docs/features/schema-system.md
 Contracts under test (5 ``## Contract:`` blocks):
   - ``Schema.validate``           -> apcore.schema.hardening.validate_schema_dict
-  - ``RefResolver -- $ref``       -> apcore.schema.ref_resolver.RefResolver
+  - ``InMemoryRefResolver -- $ref``       -> apcore.schema.ref_resolver.InMemoryRefResolver
   - ``Schema.validate_union``     -> validate_schema_dict (anyOf/oneOf path)
   - ``Schema.validate_recursive`` -> validate_schema_dict (recursive $ref path)
   - ``Schema.content_hash``       -> apcore.schema.hardening.content_hash
@@ -41,7 +41,7 @@ from apcore.errors import (
     SchemaNotFoundError,
 )
 from apcore.schema.hardening import content_hash, validate_schema_dict
-from apcore.schema.ref_resolver import RefResolver
+from apcore.schema.ref_resolver import InMemoryRefResolver
 from apcore.schema.types import SchemaValidationResult
 
 # ---------------------------------------------------------------------------
@@ -197,53 +197,22 @@ def test_validate_property_pure_and_idempotent() -> None:
 
 
 # ===========================================================================
-# Contract: RefResolver -- $ref resolution
-#   Python surface: RefResolver(schemas_dir, max_depth=32)
-#                   .resolve_ref(ref, current_file, ...)  /  .resolve(schema)
+# Contract: InMemoryRefResolver -- $ref resolution
 # ===========================================================================
 
 
 def test_refresolver_input_construction_signature() -> None:
-    """schema_system.resolve_ref.input.construction
-
-    Construction: `schemas_dir` (required) and `max_depth` (optional,
-    default 32).
-    """
-    sig = inspect.signature(RefResolver.__init__)
-    params = sig.parameters
-    assert "schemas_dir" in params
-    assert "max_depth" in params
-    assert params["max_depth"].default == 32
+    sig = inspect.signature(InMemoryRefResolver)
+    assert sig.parameters["max_depth"].default == 32
 
 
-def test_refresolver_input_resolve_ref_signature(tmp_path) -> None:
-    """schema_system.resolve_ref.input.resolve_ref_params
-
-    `resolve_ref(ref_string, current_file, ...)` accepts a single `$ref`
-    string and the file it was found in (`None` for inline schemas).
-    """
-    sig = inspect.signature(RefResolver.resolve_ref)
-    params = list(sig.parameters)
-    assert "ref_string" in params
-    assert "current_file" in params
-    resolver = RefResolver(schemas_dir=str(tmp_path))
-    # Inline local $ref resolves against the in-memory document supplied via resolve().
-    schema = {
-        "type": "object",
-        "properties": {"addr": {"$ref": "#/definitions/Address"}},
-        "definitions": {"Address": {"type": "string"}},
-    }
-    out = resolver.resolve(schema)
-    assert out["properties"]["addr"] == {"type": "string"}
-
-
-def test_refresolver_return_resolves_ref_inline(tmp_path) -> None:
+def test_refresolver_return_resolves_ref_inline() -> None:
     """schema_system.resolve.return.inline_resolved
 
     On success: a schema with the requested `$ref` resolved inline. Local
     (`#/definitions/...`) references MUST be inlined into the parent document.
     """
-    resolver = RefResolver(schemas_dir=str(tmp_path))
+    resolver = InMemoryRefResolver()
     schema = {
         "type": "object",
         "properties": {"addr": {"$ref": "#/definitions/Address"}},
@@ -254,12 +223,12 @@ def test_refresolver_return_resolves_ref_inline(tmp_path) -> None:
     assert out["properties"]["addr"]["minLength"] == 2
 
 
-def test_refresolver_side_effect_input_not_mutated(tmp_path) -> None:
+def test_refresolver_side_effect_input_not_mutated() -> None:
     """schema_system.resolve.side_effect.input_not_mutated
 
     The input document is never mutated (a resolved copy is returned).
     """
-    resolver = RefResolver(schemas_dir=str(tmp_path))
+    resolver = InMemoryRefResolver()
     schema = {
         "type": "object",
         "properties": {"addr": {"$ref": "#/definitions/Address"}},
@@ -270,13 +239,13 @@ def test_refresolver_side_effect_input_not_mutated(tmp_path) -> None:
     assert out is not schema
 
 
-def test_refresolver_error_circular_ref(tmp_path) -> None:
+def test_refresolver_error_circular_ref() -> None:
     """schema_system.resolve.error.circular_ref
 
     `SchemaCircularRefError(code=SCHEMA_CIRCULAR_REF)` MUST be raised when a
     `$ref` cycle is detected.
     """
-    resolver = RefResolver(schemas_dir=str(tmp_path))
+    resolver = InMemoryRefResolver()
     schema = {
         "$ref": "#/definitions/A",
         "definitions": {
@@ -289,7 +258,7 @@ def test_refresolver_error_circular_ref(tmp_path) -> None:
     assert exc_info.value.code == "SCHEMA_CIRCULAR_REF"
 
 
-def test_refresolver_error_ref_not_found_actual_code(tmp_path) -> None:
+def test_refresolver_error_ref_not_found_actual_code() -> None:
     """schema_system.resolve.error.ref_not_found
 
     A referenced schema that cannot be resolved MUST raise
@@ -297,22 +266,21 @@ def test_refresolver_error_ref_not_found_actual_code(tmp_path) -> None:
     schema-system Contract ### Errors block, implemented identically across
     all three SDKs.
     """
-    resolver = RefResolver(schemas_dir=str(tmp_path))
+    resolver = InMemoryRefResolver()
     with pytest.raises(SchemaNotFoundError) as exc_info:
-        resolver.resolve_ref("#/definitions/DoesNotExist", None)
+        resolver.resolve({"$ref": "#/definitions/DoesNotExist"})
     assert exc_info.value.code == "SCHEMA_NOT_FOUND"
 
 
 def test_resolve_ref_property_async_false() -> None:
     """schema_system.resolve_ref.property.async_false
 
-    Property: async == false for both `resolve` and `resolve_ref`.
+    Property: async == false for `resolve`.
     """
-    assert not inspect.iscoroutinefunction(RefResolver.resolve)
-    assert not inspect.iscoroutinefunction(RefResolver.resolve_ref)
+    assert not inspect.iscoroutinefunction(InMemoryRefResolver.resolve)
 
 
-async def test_resolve_property_thread_safe(tmp_path) -> None:
+async def test_resolve_property_thread_safe() -> None:
     """schema_system.resolve.property.thread_safe
 
     Property: thread_safe == true. >= 8 concurrent resolutions over independent
@@ -320,7 +288,7 @@ async def test_resolve_property_thread_safe(tmp_path) -> None:
     """
 
     def resolve_one(idx: int) -> dict:
-        resolver = RefResolver(schemas_dir=str(tmp_path))
+        resolver = InMemoryRefResolver()
         schema = {
             "type": "object",
             "properties": {"v": {"$ref": "#/definitions/V"}},
@@ -334,13 +302,13 @@ async def test_resolve_property_thread_safe(tmp_path) -> None:
         assert out["properties"]["v"]["const"] == i
 
 
-def test_resolve_property_idempotent(tmp_path) -> None:
+def test_resolve_property_idempotent() -> None:
     """schema_system.resolve.property.idempotent
 
     Property: idempotent == true. Re-resolving the same input yields an equal
     resolved document.
     """
-    resolver = RefResolver(schemas_dir=str(tmp_path))
+    resolver = InMemoryRefResolver()
     schema = {
         "type": "object",
         "properties": {"addr": {"$ref": "#/definitions/Address"}},
@@ -351,13 +319,13 @@ def test_resolve_property_idempotent(tmp_path) -> None:
     assert first == second
 
 
-def test_resolve_error_max_depth_exceeded(tmp_path) -> None:
+def test_resolve_error_max_depth_exceeded() -> None:
     """schema_system.resolve.error.max_depth_exceeded
 
     `max_depth` (default 32) caps recursion; exceeding it MUST raise
     `SchemaMaxDepthExceededError(code=SCHEMA_MAX_DEPTH_EXCEEDED)`.
     """
-    resolver = RefResolver(schemas_dir=str(tmp_path), max_depth=3)
+    resolver = InMemoryRefResolver(max_depth=3)
     schema = {
         "$ref": "#/definitions/A",
         "definitions": {

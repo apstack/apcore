@@ -19,7 +19,7 @@ how `approval_gate.json` came to set both governance sources from a single
 boolean and passed in all three SDKs while one of them had a bypass. Coverage
 that nobody can see is coverage nobody can preserve.
 
-    python3 conformance/check_decision_coverage.py [--strict] [--write-ratchet]
+    python3 conformance/check_decision_coverage.py [--kit-root DIR] [--strict] [--write-ratchet]
 
 CI runs this with --strict: the ratchet reached ZERO, so every behavioural
 decision is pinned and a new one landing unpinned is a build failure rather than
@@ -40,14 +40,17 @@ lower value; it refuses to raise one, so the zero cannot be quietly given back.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import sys
 from pathlib import Path
 
 if __package__:
+    from .check_driver_coverage import KIT_DRIVERS, validate_kit_driver
     from .sdk_layout import sdk_dir
 else:
+    from check_driver_coverage import KIT_DRIVERS, validate_kit_driver
     from sdk_layout import sdk_dir
 
 REPO = Path(__file__).resolve().parent.parent
@@ -64,6 +67,46 @@ SOURCES = [
 FIRST_TRACKED = 74
 
 SDK_DIRS = {"python": "apcore-python", "typescript": "apcore-typescript", "rust": "apcore-rust"}
+
+
+def declares_kit_test(sdk: str, source: str, node: str) -> bool:
+    """Resolve the named declaration in Kit, rejecting skipped tests and prose references."""
+    if sdk == "python":
+        try:
+            nodes = ast.parse(source).body
+        except SyntaxError:
+            return False
+
+        def active(item: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+            return not any(re.search(r"\b(?:skip|skipif|xfail)\b", ast.unparse(dec)) for dec in item.decorator_list)
+
+        names = node.split("::")
+        if len(names) == 2:
+            nodes = next(
+                (item.body for item in nodes if isinstance(item, ast.ClassDef) and item.name == names[0] and active(item)),
+                [],
+            )
+        elif len(names) != 1:
+            return False
+        return any(
+            isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and item.name == names[-1] and item.name.startswith("test_")
+            and active(item)
+            for item in nodes
+        )
+    if sdk == "typescript":
+        return bool(re.search(
+            rf"""^\s*(?:it|test)(?:\.each\([^\n]*\))?\(\s*(["']){re.escape(node)}\1""",
+            source, re.M,
+        ))
+    declaration = re.search(
+        rf"^((?:[ \t]*#\[[^\n]+\]\n)+)[ \t]*(?:async )?fn {re.escape(node)}\s*\(",
+        source, re.M,
+    )
+    return bool(
+        declaration and "ignore" not in declaration[1]
+        and re.search(r"#\[(?:tokio::)?test(?:\([^)]*\))?\]", declaration[1])
+    )
 
 
 def load_case_ids(path: Path) -> set[str]:
@@ -109,6 +152,7 @@ def unmeasurable_cases() -> dict[str, set[str]]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--sdk-root", type=Path, default=REPO)
+    ap.add_argument("--kit-root", type=Path, help="paired Kit checkout for migrated decision tests and cases")
     ap.add_argument("--strict", action="store_true",
                     help="exit 1 while any behavioural decision is unpinned")
     ap.add_argument("--write-ratchet", action="store_true",
@@ -135,20 +179,27 @@ def main() -> int:
     cache: dict[str, set[str]] = {}
     unmeasurable = unmeasurable_cases()
     for key, entry in sorted(decisions.items(), key=lambda kv: int(kv[0][2:])):
-        for ref in entry.get("cases", []):
+        cases = [(ref, FIXTURES, False) for ref in entry.get("cases", [])]
+        if entry.get("kit_cases"):
+            if args.kit_root is None:
+                rot.append(f"{key}: pass --kit-root to resolve Kit cases")
+            else:
+                cases.extend((ref, args.kit_root / "conformance", True) for ref in entry["kit_cases"])
+        for ref, fixture_root, kit in cases:
             if "#" not in ref:
                 rot.append(f"{key}: case reference {ref!r} is not 'fixture#case_id'")
                 continue
             fixture, case_id = ref.split("#", 1)
-            path = FIXTURES / fixture
+            path = fixture_root / fixture
             if not path.exists():
                 rot.append(f"{key}: fixture {fixture!r} does not exist")
                 continue
-            if fixture not in cache:
-                cache[fixture] = load_case_ids(path)
-            if case_id not in cache[fixture]:
+            cache_key = str(path)
+            if cache_key not in cache:
+                cache[cache_key] = load_case_ids(path)
+            if case_id not in cache[cache_key]:
                 rot.append(f"{key}: {fixture} has no case {case_id!r}")
-            elif case_id in unmeasurable.get(fixture, ()):
+            elif case_id in unmeasurable.get(path.name if kit else fixture, ()):
                 rot.append(
                     f"{key}: {ref} is listed unpinned/not-measurable by "
                     f"check_case_pinning.py — the map claims coverage the mutation "
@@ -158,7 +209,7 @@ def main() -> int:
         # 3. A linked case must say what makes it discriminating. If that cannot
         #    be written, the case is not discriminating and the decision is
         #    still unpinned.
-        if entry.get("cases") and not entry.get("discriminates"):
+        if (entry.get("cases") or entry.get("kit_cases")) and not entry.get("discriminates"):
             rot.append(f"{key}: has cases and no `discriminates` line")
 
         # A named test file that no longer exists reads as coverage and is not.
@@ -182,6 +233,32 @@ def main() -> int:
                         f"{key}: {sdk} test {path!r} no longer defines "
                         f"{node.rsplit('::', 1)[-1]!r}"
                     )
+        for sdk, files in (entry.get("kit_tests") or {}).items():
+            if sdk not in SDK_DIRS:
+                rot.append(f"{key}: unknown SDK {sdk!r} in kit_tests")
+                continue
+            if args.kit_root is None:
+                rot.append(f"{key}: pass --kit-root to resolve {sdk} Kit tests")
+                continue
+            for ref in files:
+                relative, _, node = ref.partition("::")
+                target = sdk_dir(args.kit_root, SDK_DIRS[sdk]) / relative
+                if not target.is_file():
+                    rot.append(f"{key}: {sdk} Kit test {relative!r} does not exist")
+                elif not node or not declares_kit_test(sdk, target.read_text(encoding="utf-8"), node):
+                    rot.append(f"{key}: {sdk} Kit test {relative!r} has no active declaration {node!r}")
+        for fixture in {ref.split("#", 1)[0] for ref in entry.get("kit_cases", [])}:
+            for sdk in entry.get("binds", SDK_DIRS):
+                if (entry.get("kit_tests") or {}).get(sdk):
+                    continue
+                owner = KIT_DRIVERS.get((Path(fixture).stem, sdk))
+                if owner is None or owner.fixture != f"conformance/{fixture}":
+                    rot.append(f"{key}: {fixture} has no named {sdk} Kit driver")
+                elif args.kit_root is not None:
+                    try:
+                        validate_kit_driver(args.kit_root, owner)
+                    except (OSError, UnicodeError, ValueError) as exc:
+                        rot.append(f"{key}: {exc}")
         for sdk in entry.get("binds") or []:
             if sdk not in SDK_DIRS:
                 rot.append(f"{key}: `binds` names unknown SDK {sdk!r}")
@@ -213,9 +290,9 @@ def main() -> int:
     # as no coverage would understate the work and overstate the backlog —
     # which is its own way of making a number stop meaning anything.
     def pinned(entry: dict) -> bool:
-        if entry.get("cases"):
+        if entry.get("cases") or entry.get("kit_cases"):
             return True
-        tests = entry.get("sdk_tests") or {}
+        tests = (entry.get("sdk_tests") or {}) | (entry.get("kit_tests") or {})
         binds = entry.get("binds") or list(SDK_DIRS)
         return bool(tests) and all(tests.get(sdk) for sdk in binds)
 
@@ -224,9 +301,9 @@ def main() -> int:
         key=lambda k: int(k[2:]),
     )
     by_case = sum(1 for v in decisions.values()
-                  if v["kind"] == "behavioural" and v.get("cases"))
+                  if v["kind"] == "behavioural" and (v.get("cases") or v.get("kit_cases")))
     by_tests = sum(1 for v in decisions.values()
-                   if v["kind"] == "behavioural" and not v.get("cases") and pinned(v))
+                   if v["kind"] == "behavioural" and not (v.get("cases") or v.get("kit_cases")) and pinned(v))
     kinds: dict[str, int] = {}
     for v in decisions.values():
         kinds[v["kind"]] = kinds.get(v["kind"], 0) + 1

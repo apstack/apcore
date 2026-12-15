@@ -23,7 +23,7 @@ import pytest
 from pydantic import BaseModel
 
 from apcore.errors import InvalidInputError
-from apcore.events.emitter import ApCoreEvent, EventEmitter
+from apcore.observer import ObservationEvent
 from apcore.module import ModuleAnnotations
 from apcore.registry.registry import EPHEMERAL_NAMESPACE_PREFIX, Registry
 
@@ -95,9 +95,9 @@ class _DiscoverableVisible:
 
 @dataclass
 class _CapturingSubscriber:
-    events: list[ApCoreEvent] = field(default_factory=list)
+    events: list[ObservationEvent] = field(default_factory=list)
 
-    async def on_event(self, event: ApCoreEvent) -> None:
+    def on_event(self, event: ObservationEvent) -> None:
         self.events.append(event)
 
 
@@ -126,54 +126,6 @@ class _ContextStub:
 
 
 class TestNamespaceReservation:
-    def test_filesystem_discovery_rejects_ephemeral_root(self, tmp_path: Any) -> None:
-        """A directory named ``ephemeral/`` produces canonical IDs ``ephemeral.<file>`` —
-        the registry MUST refuse to register them via the discovery path."""
-        root = tmp_path / "extensions"
-        eph_dir = root / "ephemeral"
-        eph_dir.mkdir(parents=True)
-        # Minimal valid module file
-        (eph_dir / "synth_tool.py").write_text(
-            "from pydantic import BaseModel\n"
-            "class _I(BaseModel):\n"
-            "    value: str = ''\n"
-            "class _O(BaseModel):\n"
-            "    result: str = ''\n"
-            "class SynthTool:\n"
-            "    input_schema = _I\n"
-            "    output_schema = _O\n"
-            "    description = 'fs-derived'\n"
-            "    def execute(self, inputs, ctx=None):\n"
-            "        return {'result': 'x'}\n",
-            encoding="utf-8",
-        )
-        registry = Registry(extensions_dir=str(root))
-        with pytest.raises(InvalidInputError, match="ephemeral"):
-            registry.discover()
-
-    def test_filesystem_discovery_rejects_ephemeral_via_namespace_prefix(self, tmp_path: Any) -> None:
-        """A multi-root extension with ``namespace='ephemeral'`` would also produce
-        forbidden IDs and MUST be rejected."""
-        root = tmp_path / "agent_tools"
-        root.mkdir()
-        (root / "tool.py").write_text(
-            "from pydantic import BaseModel\n"
-            "class _I(BaseModel):\n"
-            "    value: str = ''\n"
-            "class _O(BaseModel):\n"
-            "    result: str = ''\n"
-            "class Tool:\n"
-            "    input_schema = _I\n"
-            "    output_schema = _O\n"
-            "    description = 'ns-prefixed'\n"
-            "    def execute(self, inputs, ctx=None):\n"
-            "        return {'result': 'y'}\n",
-            encoding="utf-8",
-        )
-        registry = Registry(extensions_dirs=[{"root": str(root), "namespace": "ephemeral"}])
-        with pytest.raises(InvalidInputError, match="ephemeral"):
-            registry.discover()
-
     def test_register_accepts_ephemeral_id(self) -> None:
         """``Registry.register()`` MUST accept ``ephemeral.*`` IDs (programmatic-only path)."""
         registry = Registry()
@@ -329,56 +281,37 @@ class TestRequiresApprovalWarning:
 
 
 class TestEphemeralAuditEvents:
-    def _make_emitter(self) -> tuple[EventEmitter, _CapturingSubscriber]:
-        emitter = EventEmitter()
-        sub = _CapturingSubscriber()
-        emitter.subscribe(sub)
-        return emitter, sub
-
-    def _drain(self, emitter: EventEmitter, sub: _CapturingSubscriber, count: int = 1) -> None:
-        """Block until ``sub`` has received ``count`` events (with timeout)."""
-        import time
-
-        deadline = time.monotonic() + 1.0
-        while len(sub.events) < count and time.monotonic() < deadline:
-            time.sleep(0.02)
-
     def test_register_emits_canonical_event(self) -> None:
-        emitter, sub = self._make_emitter()
+        sub = _CapturingSubscriber()
         registry = Registry()
-        registry.set_event_emitter(emitter)
+        registry.add_observer(sub.on_event)
         registry.register("ephemeral.audit_v1", _EphemeralModuleApproved())
-        self._drain(emitter, sub, 1)
-        emitter.shutdown()
 
-        register_events = [e for e in sub.events if e.event_type == "apcore.registry.module_registered"]
+        register_events = [e for e in sub.events if e.event_type == "registry.register"]
         assert len(register_events) == 1
         ev = register_events[0]
         assert ev.module_id == "ephemeral.audit_v1"
         assert ev.severity == "info"
         # Default audit payload — no context = "@external" sentinel
-        assert ev.data.get("caller_id") == "@external"
-        assert ev.data["identity"] is None
-        assert ev.data["namespace_class"] == "ephemeral"
+        assert ev.payload.get("caller_id") == "@external"
+        assert ev.payload["identity"] is None
+        assert ev.payload["namespace_class"] == "ephemeral"
 
     def test_unregister_emits_canonical_event(self) -> None:
-        emitter, sub = self._make_emitter()
+        sub = _CapturingSubscriber()
         registry = Registry()
-        registry.set_event_emitter(emitter)
+        registry.add_observer(sub.on_event)
         registry.register("ephemeral.bye", _EphemeralModuleApproved())
-        self._drain(emitter, sub, 1)
         registry.unregister("ephemeral.bye")
-        self._drain(emitter, sub, 2)
-        emitter.shutdown()
 
-        unreg = [e for e in sub.events if e.event_type == "apcore.registry.module_unregistered"]
+        unreg = [e for e in sub.events if e.event_type == "registry.unregister"]
         assert len(unreg) == 1
         assert unreg[0].module_id == "ephemeral.bye"
 
     def test_audit_payload_includes_caller_id_and_identity(self) -> None:
-        emitter, sub = self._make_emitter()
+        sub = _CapturingSubscriber()
         registry = Registry()
-        registry.set_event_emitter(emitter)
+        registry.add_observer(sub.on_event)
         identity = _IdentityStub(
             id="user-42",
             type="human",
@@ -387,45 +320,35 @@ class TestEphemeralAuditEvents:
         )
         ctx = _ContextStub(caller_id="orchestrator.api", identity=identity)
         registry.register("ephemeral.with_ctx", _EphemeralModuleApproved(), context=ctx)
-        self._drain(emitter, sub, 1)
-        emitter.shutdown()
 
-        ev = next(e for e in sub.events if e.event_type == "apcore.registry.module_registered")
-        assert ev.data["caller_id"] == "orchestrator.api"
-        assert ev.data["identity"]["id"] == "user-42"
-        assert ev.data["identity"]["type"] == "human"
-        assert ev.data["identity"]["roles"] == ["operator"]
-        assert ev.data["identity"]["display_name"] == "Tess Tester"
+        ev = next(e for e in sub.events if e.event_type == "registry.register")
+        assert ev.payload["caller_id"] == "orchestrator.api"
+        assert ev.payload["identity"]["id"] == "user-42"
+        assert ev.payload["identity"]["type"] == "human"
+        assert ev.payload["identity"]["roles"] == ["operator"]
+        assert ev.payload["identity"]["display_name"] == "Tess Tester"
         # Sensitive attribute MUST be redacted (matches D-35 behaviour).
-        assert ev.data["identity"]["bearer_token"] == "<redacted>"
+        assert ev.payload["identity"]["bearer_token"] == "<redacted>"
 
     def test_no_event_for_non_ephemeral_module(self) -> None:
-        """Non-ephemeral registrations MUST NOT trigger the registry-side audit emit."""
-        emitter, sub = self._make_emitter()
+        """Ordinary registration does not carry contextual audit fields."""
+        sub = _CapturingSubscriber()
         registry = Registry()
-        registry.set_event_emitter(emitter)
+        registry.add_observer(sub.on_event)
         registry.register("normal.module", _DiscoverableVisible())
-        # Briefly wait — no event should ever appear.
-        import time
-
-        time.sleep(0.1)
-        emitter.shutdown()
-        assert all(
-            e.module_id != "normal.module" for e in sub.events
-        ), "non-ephemeral registrations must not produce registry-side audit events"
+        registrations = [event for event in sub.events if event.event_type == "registry.register"]
+        assert len(registrations) == 1
+        assert registrations[0].payload == {}
 
     def test_unregister_audit_uses_context_payload(self) -> None:
-        emitter, sub = self._make_emitter()
+        sub = _CapturingSubscriber()
         registry = Registry()
-        registry.set_event_emitter(emitter)
+        registry.add_observer(sub.on_event)
         registry.register("ephemeral.unreg_ctx", _EphemeralModuleApproved())
-        self._drain(emitter, sub, 1)
         ctx = _ContextStub(caller_id="cleanup.daemon")
         assert registry.unregister("ephemeral.unreg_ctx", context=ctx) is True
-        self._drain(emitter, sub, 2)
-        emitter.shutdown()
-        unreg = next(e for e in sub.events if e.event_type == "apcore.registry.module_unregistered")
-        assert unreg.data["caller_id"] == "cleanup.daemon"
+        unreg = next(e for e in sub.events if e.event_type == "registry.unregister")
+        assert unreg.payload["caller_id"] == "cleanup.daemon"
 
     def test_no_emitter_falls_back_to_log(self, caplog: pytest.LogCaptureFixture) -> None:
         """When no emitter is wired the audit info MUST still surface (INFO log)."""
@@ -437,65 +360,20 @@ class TestEphemeralAuditEvents:
             for rec in caplog.records
         ), "expected an INFO log fallback when no EventEmitter is wired"
 
-    def test_bridge_does_not_dual_emit_for_ephemeral(self) -> None:
-        """Single-emit rule (protocol-spec §2.5.1,
-        "Audit events"): when both the registry-side direct
-        emit (``set_event_emitter``) and the ``_bridge_registry_events``
-        callback bridge are wired, an ``ephemeral.*`` registration MUST
-        produce exactly ONE ``apcore.registry.module_registered`` event —
-        the rich one with the contextual payload, not a second empty-payload
-        copy from the bridge.
-        """
-        from apcore.sys_modules.registration import _bridge_registry_events
-
-        emitter, sub = self._make_emitter()
+    def test_ephemeral_registration_emits_one_contextual_observation(self) -> None:
         registry = Registry()
-        registry.set_event_emitter(emitter)
-        # Wire the legacy bridge as well — this is what would have produced
-        # the second empty-payload emit before the single-emit guard landed.
-        _bridge_registry_events(registry, emitter)
+        observed = []
+        registry.add_observer(observed.append)
 
         registry.register("ephemeral.single_emit", _EphemeralModuleApproved())
-        self._drain(emitter, sub, 1)
-        # Give the bridge a chance to fire if the guard regresses.
-        import time
 
-        time.sleep(0.1)
-        emitter.shutdown()
-
-        register_events = [
-            e
-            for e in sub.events
-            if e.event_type == "apcore.registry.module_registered" and e.module_id == "ephemeral.single_emit"
+        events = [
+            event for event in observed
+            if event.event_type == "registry.register" and event.module_id == "ephemeral.single_emit"
         ]
-        assert len(register_events) == 1, (
-            f"expected exactly one apcore.registry.module_registered event for "
-            f"ephemeral.single_emit, got {len(register_events)}: {register_events}"
-        )
-        # And it MUST be the rich one (caller_id present), not the empty bridge emit.
-        assert register_events[0].data.get("caller_id") == "@external"
-        # The legacy bare alias `module_registered` MUST also be suppressed for
-        # ephemeral.* (single-emit rule applies to both canonical and legacy).
-        legacy_events = [
-            e for e in sub.events if e.event_type == "module_registered" and e.module_id == "ephemeral.single_emit"
-        ]
-        assert (
-            legacy_events == []
-        ), "single-emit rule: legacy `module_registered` alias must also be suppressed for ephemeral.* IDs"
-
-
-# ===========================================================================
-# 5. register_internal() rejection of ephemeral.* IDs
-# ===========================================================================
-
-
-class TestRegisterInternalRejectsEphemeral:
-    """Per protocol-spec §2.5.1: ``register_internal()`` MUST reject ``ephemeral.*`` IDs
-    and direct the caller to ``Registry.register()``. Rationale: namespace →
-    registration-mechanism is a 1:1 mapping; mixing blurs the audit-trail
-    distinction between framework-emitted (``system.*``) and caller-emitted
-    (``ephemeral.*``) modules.
-    """
+        assert len(events) == 1
+        assert events[0].payload["caller_id"] == "@external"
+        assert events[0].payload["namespace_class"] == "ephemeral"
 
     def test_register_internal_rejects_ephemeral_id(self) -> None:
         registry = Registry()

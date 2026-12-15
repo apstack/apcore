@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isAsyncHandler } from '../src/middleware/context-namespace.js';
+import { isAsyncHandler } from '../src/middleware/async-handler.js';
 
 describe('async handler detection observes callable metadata', () => {
   it('accepts typed async handlers without invoking them', () => {

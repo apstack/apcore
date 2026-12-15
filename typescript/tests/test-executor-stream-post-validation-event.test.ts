@@ -1,89 +1,91 @@
-/**
- * Regression for A-D-006 — when an EventEmitter is wired into the Executor, a
- * stream Phase-3 (post-stream output validation) failure MUST emit an
- * `apcore.stream.post_validation_failed` event (chunks are already delivered, so
- * the error is not re-raised). Mirrors apcore-python executor.py.
- */
-
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, it, expect, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
+import { describe, expect, it, vi } from 'vitest';
+import { InMemoryAuditSink, NoopAuditSink } from '../src/audit.js';
+import { AllowAllAuthorizer } from '../src/authorizer.js';
 import { CancelToken, ExecutionCancelledError } from '../src/cancel.js';
-import { APCore } from '../src/full.js';
-import { Config } from '../src/config.js';
 import { Context } from '../src/context.js';
-import { ModuleError, ModuleExecuteError } from '../src/errors.js';
+import { ModuleExecuteError, SchemaValidationError } from '../src/errors.js';
 import { Executor } from '../src/executor.js';
-import { FunctionModule } from '../src/decorator.js';
-import { Registry } from '../src/registry/registry.js';
-import type { ApCoreEvent } from '../src/events/emitter.js';
 import { Middleware } from '../src/middleware/base.js';
+import { Registry } from '../src/registry/registry.js';
+import { STREAMING_MARKER } from '../src/streaming.js';
 import { findFixturesRoot } from './spec-repo.js';
 
 type Chunk = Record<string, unknown>;
+const moduleId = 'test.stream';
+
 interface PostProcessingCase {
   id: string;
   input: { chunks: Chunk[]; after_error_code: string };
-  expected: { chunks: Chunk[]; error_code: string | null; on_error_calls: number; post_failure_events: number };
+  expected: {
+    chunks: Chunk[];
+    error_code: string | null;
+    on_error_calls: number;
+    middleware_after: { status: 'failed'; disposition: 'ignored' };
+  };
 }
 
 const fixture = JSON.parse(
   readFileSync(join(findFixturesRoot(), 'stream_post_processing.json'), 'utf8'),
 ) as { test_cases: PostProcessingCase[] };
 
-async function drain(gen: AsyncGenerator<Record<string, unknown>>): Promise<Record<string, unknown>[]> {
-  const chunks: Record<string, unknown>[] = [];
-  for await (const chunk of gen) chunks.push(chunk);
-  return chunks;
+async function makeExecutor(
+  chunks: Chunk[],
+  options: Omit<ConstructorParameters<typeof Executor>[0], 'registry'> = {},
+) {
+  const registry = new Registry();
+  await registry.register(moduleId, {
+    [STREAMING_MARKER]: true,
+    inputSchema: Type.Object({}),
+    outputSchema: Type.Object({ value: Type.Integer() }),
+    description: 'Stream with validated accumulated output',
+    execute: () => ({ value: 0 }),
+    async *stream() { yield* chunks; },
+  });
+  return new Executor({
+    registry, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink(), ...options,
+  });
 }
 
-describe('stream Phase-3 post-validation failure emits event (A-D-006)', () => {
-  it.each(['MODULE_TIMEOUT', 'EXECUTION_CANCELLED'])('reports %s before a pending after hook has finished', async (code) => {
+describe('Governed stream output validation and observation', () => {
+  it.each(['deadline', 'cancellation'])('a %s interrupts an outcome observer after audit', async (interrupt) => {
     vi.useFakeTimers();
-    let release!: () => void;
-    const blocked = new Promise<void>((resolve) => { release = resolve; });
-    let enter!: () => void;
-    const entered = new Promise<void>((resolve) => { enter = resolve; });
     const parent = new CancelToken();
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    let enter!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
     try {
-      const client = new APCore({ config: new Config({ executor: { global_timeout: 100 } }) });
-      const moduleId = 'test.poststream';
-      await client.register(moduleId, {
-        inputSchema: Type.Object({}),
-        outputSchema: Type.Object({ value: Type.Integer() }),
-        description: 'Stream with a blocked after hook',
-        execute: () => ({ value: 0 }),
-        async *stream() { yield { value: 1 }; },
-      });
-      let signal: AbortSignal | undefined;
+      const auditSink = new InMemoryAuditSink();
+      const executor = await makeExecutor([{ value: 1 }], { auditSink });
+      let observerFinished = false;
       class BlockedAfter extends Middleware {
-        override async after(_id: string, _inputs: Chunk, _output: Chunk, context: Context) {
-          signal = context.signal;
+        override async after(): Promise<null> {
           enter();
           await blocked;
+          observerFinished = true;
           return null;
         }
       }
-      client.use(new BlockedAfter());
-      const stream = client.stream(moduleId, {}, Context.create(null, null, parent));
-      await expect(stream.next()).resolves.toEqual({ done: false, value: { value: 1 } });
-      let terminal: unknown;
-      const lastPull = stream.next().then(
-        (result) => { terminal = result; },
-        (error: unknown) => { terminal = error; },
-      );
+      executor.use(new BlockedAfter());
+      const deadline = (Date.now() + 100) / 1000;
+      const stream = executor.streamWithCompletion(moduleId, {}, Context.create(null, null, parent, {}, null, deadline));
+      await expect(stream.chunks.next()).resolves.toEqual({ done: false, value: { value: 1 } });
+      const terminal = stream.chunks.next();
       await entered;
-      if (code === 'EXECUTION_CANCELLED') parent.cancel();
-      await vi.advanceTimersByTimeAsync(code === 'MODULE_TIMEOUT' ? 100 : 0);
-      try {
-        expect(terminal).toMatchObject({ code });
-        expect(signal?.aborted).toBe(true);
-        expect(parent.signal.aborted).toBe(code === 'EXECUTION_CANCELLED');
-      } finally {
-        release();
-        await lastPull;
-      }
+      expect(auditSink.records.at(-1)).toMatchObject({ phase: 'outcome', outcome: 'ok' });
+      if (interrupt === 'cancellation') parent.cancel();
+      await vi.advanceTimersByTimeAsync(interrupt === 'deadline' ? 100 : 0);
+
+      await expect(terminal).resolves.toMatchObject({ done: true });
+      await expect(stream.completion).resolves.toMatchObject({
+        reason: 'completed', errorCode: null, middlewareAfter: { status: 'failed', disposition: 'ignored' },
+      });
+      expect(observerFinished).toBe(false);
+      expect(parent.signal.aborted).toBe(interrupt === 'cancellation');
+      expect(auditSink.records.at(-1)).toMatchObject({ phase: 'outcome', outcome: 'ok' });
     } finally {
       release();
       await parent.drain();
@@ -91,95 +93,41 @@ describe('stream Phase-3 post-validation failure emits event (A-D-006)', () => {
     }
   });
 
-  it.each(fixture.test_cases)('$id', async ({ input, expected }) => {
-    const client = new APCore({
-      config: new Config({ sys_modules: { enabled: true, events: { enabled: true } } }),
-    });
-    const moduleId = 'test.stream';
-    await client.register(moduleId, {
-      inputSchema: Type.Object({}),
-      outputSchema: Type.Object({ value: Type.Integer() }),
-      description: 'Stream post-processing test module',
-      execute: () => ({ value: 0 }),
-      async *stream() { yield* input.chunks; },
-    });
+  it.each(fixture.test_cases)('keeps the audited outcome after observer error $input.after_error_code', async ({ input, expected }) => {
     const onError = vi.fn(() => null);
     class FailingAfter extends Middleware {
       override after(): never {
         if (input.after_error_code === 'EXECUTION_CANCELLED') throw new ExecutionCancelledError();
         throw new ModuleExecuteError(moduleId, 'after failed');
       }
-      override onError(): null { return onError(); }
+      override onError = onError;
     }
-    client.use(new FailingAfter());
-    const events = vi.fn();
-    client.on('apcore.stream.post_validation_failed', events);
-
+    const auditSink = new InMemoryAuditSink();
+    const executor = await makeExecutor(input.chunks, { auditSink, middlewares: [new FailingAfter()] });
+    const stream = executor.streamWithCompletion(moduleId);
     const chunks: Chunk[] = [];
-    let errorCode: string | null = null;
-    try {
-      for await (const chunk of client.stream(moduleId, {})) chunks.push(chunk);
-    } catch (error) {
-      if (!(error instanceof ModuleError)) throw error;
-      errorCode = error.code;
-    }
-    await client.events?.flush();
+    for await (const chunk of stream.chunks) chunks.push(chunk);
     expect(chunks).toEqual(expected.chunks);
-    expect(errorCode).toBe(expected.error_code);
-    expect(onError).toHaveBeenCalledTimes(expected.on_error_calls);
-    expect(events).toHaveBeenCalledTimes(expected.post_failure_events);
-  });
-
-  it('delivers apcore.stream.post_validation_failed through APCore.on()', async () => {
-    const client = new APCore({
-      config: new Config({ sys_modules: { enabled: true, events: { enabled: true } } }),
+    await expect(stream.completion).resolves.toMatchObject({
+      reason: 'completed', errorCode: expected.error_code, middlewareAfter: expected.middleware_after,
     });
-    // Output schema requires an integer `count`, but the stream yields a string,
-    // so post-stream output validation (Phase 3) fails after chunks are sent.
-    const mod = new FunctionModule({
-      execute: () => ({ count: 1 }),
-      moduleId: 'bad.stream',
-      inputSchema: Type.Object({}),
-      outputSchema: Type.Object({ count: Type.Integer() }),
-      description: 'Stream whose accumulated output fails validation',
-    }) as FunctionModule & { stream: (i: Record<string, unknown>) => AsyncGenerator<Record<string, unknown>> };
-    mod.stream = async function* () {
-      yield { count: 'not-an-int' };
-    };
-    await client.register('bad.stream', mod);
-
-    const events: ApCoreEvent[] = [];
-    client.on('apcore.stream.post_validation_failed', (event) => { events.push(event); });
-
-    // Chunks are delivered; Phase-3 failure is swallowed (no throw).
-    const chunks = await drain(client.stream('bad.stream', {}));
-    expect(chunks).toEqual([{ count: 'not-an-int' }]);
-
-    await client.events?.flush();
-    expect(events).toMatchObject([{
-      eventType: 'apcore.stream.post_validation_failed',
-      moduleId: 'bad.stream',
-      severity: 'error',
-    }]);
+    expect(onError).toHaveBeenCalledTimes(expected.on_error_calls);
+    expect(auditSink.records.at(-1)).toMatchObject({ phase: 'outcome', outcome: 'ok', errorCode: null });
   });
 
-  it('does not throw and does not require an EventEmitter (optional wiring)', async () => {
-    const registry = new Registry();
-    const mod = new FunctionModule({
-      execute: () => ({ count: 1 }),
-      moduleId: 'bad.stream2',
-      inputSchema: Type.Object({}),
-      outputSchema: Type.Object({ count: Type.Integer() }),
-      description: 'Stream whose accumulated output fails validation',
-    }) as FunctionModule & { stream: (i: Record<string, unknown>) => AsyncGenerator<Record<string, unknown>> };
-    mod.stream = async function* () {
-      yield { count: 'not-an-int' };
-    };
-    registry.register('bad.stream2', mod);
-
-    const executor = new Executor({ registry });
-    // No emitter wired — must still complete without throwing.
-    const chunks = await drain(executor.stream('bad.stream2', {}));
-    expect(chunks.length).toBeGreaterThan(0);
+  it('audits invalid accumulated output and reports it on the terminal pull and completion', async () => {
+    const auditSink = new InMemoryAuditSink();
+    const executor = await makeExecutor([{ value: 'not-an-int' }], { auditSink });
+    const stream = executor.streamWithCompletion(moduleId);
+    await expect(stream.chunks.next()).resolves.toEqual({ done: false, value: { value: 'not-an-int' } });
+    await expect(stream.chunks.next()).rejects.toBeInstanceOf(SchemaValidationError);
+    expect(auditSink.records.at(-1)).toMatchObject({
+      phase: 'outcome', outcome: 'error', errorCode: 'SCHEMA_VALIDATION_ERROR', executionState: 'executed',
+    });
+    await expect(stream.completion).resolves.toMatchObject({
+      reason: 'failed',
+      errorCode: 'SCHEMA_VALIDATION_ERROR',
+      outputValidation: { status: 'failed', disposition: 'unhandled' },
+    });
   });
 });

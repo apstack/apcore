@@ -164,12 +164,12 @@ my-service/
 
 ## 5. Extension Points
 
-Use the [ExtensionManager API](./features/extension-system.md#contract-extensionmanagerregister){ #51-extensionmanager-api } to register extensions.
+In `0.35.0`, `ExtensionManager` and `ExtensionPoint` are retired. Hosts inject behavior through the direct typed Core interfaces described in the [0.35 Core Contracts](./spec/0.35-core-contracts.md) and the [migration ledger](./spec/0.35-migration-ledger.md).
 
 | Extension point | Purpose | Reference |
 |---|---|---|
-| **Discoverer** | Load modules from custom sources (databases, packages, remote manifests) | [Custom discoverer](./features/extension-system.md#custom-discoverer){ #52-custom-discoverer } · [Registry System](./features/registry-system.md) |
-| **Module validator** | Enforce deployment-specific module constraints | [Custom module validator](./features/extension-system.md#custom-module-validator){ #53-custom-validator } |
+| **Discoverer** | Load modules from custom sources (databases, packages, remote manifests) | [Registry System](./features/registry-system.md) · [Kit Toolkit](https://apcore-kit.apstack.org/spec/toolkit-discovery/) |
+| **Module validator** | Enforce deployment-specific module constraints | [Module Interface](./features/module-interface.md) |
 | **ApprovalHandler** | Connect approvals to Slack, tickets, UI prompts, or policy engines | [Approval System](./features/approval-system.md) · [Approval Cookbook](./guides/cookbook-approval-flow.md) |
 | **ACL / Condition Handlers** | Enforce static YAML rules, dynamic rules, or custom condition evaluators | [ACL System](./features/acl-system.md){ #54-custom-acl } |
 | **Middleware** | Wrap calls with logging, tracing, metrics, retries, or input normalization | [Middleware System](./features/middleware-system.md) · [Middleware Guide](./guides/middleware.md) |
@@ -258,5 +258,5 @@ See [protocol-spec §12.7.2](./spec/protocol-spec.md#1272-contextdata-sharing-se
 
 - [Core Concepts](./concepts.md#4-core-design-principles) — Design principles and core building blocks
 - [Execution Pipeline](./features/execution-pipeline.md) — Step protocol, strategies, and custom steps
-- [Extension Points](./features/extension-system.md) — Plugging in custom discoverers, validators, and handlers
+- [Extension Points](./features/extension-system.md) — Retirement map for the typed Core interfaces
 - [Security Considerations](./spec/security-considerations.md) — Threat model and production hardening

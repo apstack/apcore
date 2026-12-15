@@ -2,7 +2,7 @@
 //!
 //! JSON Schema 2019-09+ makes `$ref` siblings independent assertions, and
 //! PROTOCOL_SPEC §4.11 step 1b already requires them preserved on the
-//! self-reference path. `RefResolver::resolve_inner` read only `map["$ref"]`
+//! self-reference path. `InMemoryRefResolver::resolve_inner` read only `map["$ref"]`
 //! and returned the resolved target, so every other key of the node — its
 //! `description`, its `default`, its `x-sensitive` marker — was dropped.
 //! apcore-python (`ref_resolver.py`, `result.update(sibling_keys)`) and
@@ -14,18 +14,20 @@
 //! sensitive beside a `$ref` was redacted by both peer SDKs and logged in
 //! plaintext by this one.
 
-use std::sync::{Arc, Mutex};
+use crate::governed_client;
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use apcore::config::Config;
 use apcore::context::Context;
 use apcore::errors::ModuleError;
-use apcore::executor::{Executor, REDACTED_VALUE};
+use apcore::executor::REDACTED_VALUE;
 use apcore::module::Module;
 use apcore::registry::registry::Registry;
-use apcore::schema::ref_resolver::RefResolver;
+use apcore::schema::InMemoryRefResolver;
+use apcore::{AuditPhase, Executor, InMemoryAuditSink};
 
 /// The shape the defect was found on: a `$ref` carrying an `x-sensitive`
 /// marker and a `description` of its own.
@@ -55,7 +57,7 @@ fn schema_with_ref_siblings() -> Value {
 
 #[test]
 fn ref_sibling_keys_survive_resolution() {
-    let resolved = RefResolver::new()
+    let resolved = InMemoryRefResolver::default()
         .resolve(&schema_with_ref_siblings())
         .expect("resolve");
 
@@ -107,21 +109,21 @@ fn ref_sibling_values_are_themselves_resolved() {
         }
     });
 
-    let resolved = RefResolver::new().resolve(&schema).expect("resolve");
+    let resolved = InMemoryRefResolver::default()
+        .resolve(&schema)
+        .expect("resolve");
     assert_eq!(
-        resolved.pointer("/properties/owner/additionalProperties"),
+        resolved.pointer("/properties/owner/allOf/1/additionalProperties"),
         Some(&json!({"type": "string", "maxLength": 8})),
         "a `$ref` inside a sibling key MUST be resolved too"
     );
 }
 
 /// A module whose declared input schema is already resolved — the shape a
-/// `schema_ref` binding produces — and which records the redacted inputs the
-/// pipeline computed for it.
+/// `schema_ref` binding produces.
 #[derive(Debug)]
 struct CapturingModule {
     schema: Value,
-    seen_redacted: Arc<Mutex<Option<Value>>>,
 }
 
 #[async_trait]
@@ -135,37 +137,32 @@ impl Module for CapturingModule {
     fn description(&self) -> &'static str {
         "Records the redacted inputs the executor computed"
     }
-    async fn execute(&self, inputs: Value, ctx: &Context<Value>) -> Result<Value, ModuleError> {
-        *self.seen_redacted.lock().expect("lock poisoned") = ctx
-            .redacted_inputs
-            .as_ref()
-            .map(|m| Value::Object(m.clone().into_iter().collect()));
+    async fn execute(&self, inputs: Value, _: &Context<Value>) -> Result<Value, ModuleError> {
         Ok(inputs)
     }
 }
 
-/// End-to-end: the executor's capture point (`BuiltinInputValidation` →
-/// `redact_sensitive_with`) must mask a field whose `x-sensitive` marker sat
-/// beside a `$ref` in the authored schema.
+/// The governed audit must redact an `x-sensitive` sibling of a `$ref`.
 #[tokio::test]
 async fn x_sensitive_beside_a_ref_is_redacted_at_the_capture_point() {
-    let resolved_schema = RefResolver::new()
+    let resolved_schema = InMemoryRefResolver::default()
         .resolve(&schema_with_ref_siblings())
         .expect("resolve");
 
-    let seen_redacted = Arc::new(Mutex::new(None));
+    let audit = Arc::new(InMemoryAuditSink::default());
     let registry = Arc::new(Registry::new());
     registry
         .register_module(
             "executor.accounts.read_account",
             Box::new(CapturingModule {
                 schema: resolved_schema,
-                seen_redacted: Arc::clone(&seen_redacted),
             }),
         )
         .expect("register module");
 
-    let executor = Executor::new(Arc::clone(&registry), Arc::new(Config::default()));
+    let mut config = governed_client::governed_config();
+    config.audit_sink = Some(audit.clone());
+    let executor = Executor::in_memory_governed(registry, config);
     let inputs = json!({
         "owner": {"id": "u-1", "email": "alice@example.com"},
         "note": "hello",
@@ -175,11 +172,12 @@ async fn x_sensitive_beside_a_ref_is_redacted_at_the_capture_point() {
         .await
         .expect("call succeeds");
 
-    let redacted = seen_redacted
-        .lock()
-        .expect("lock poisoned")
-        .clone()
-        .expect("the pipeline must have computed redacted_inputs");
+    let redacted = audit
+        .records()
+        .into_iter()
+        .find(|record| record.phase == AuditPhase::Intent)
+        .and_then(|record| record.redacted_inputs)
+        .expect("intent audit carries validated, redacted input");
 
     assert_eq!(
         redacted.get("owner"),

@@ -12,9 +12,9 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { EventEmitter, createEvent } from '../../src/events/emitter.js';
-import type { ApCoreEvent, EventSubscriber } from '../../src/events/emitter.js';
-import { CircuitBreakerWrapper } from '../../src/events/circuit-breaker.js';
+import { EventEmitter, createEvent } from '../legacy-events/emitter.js';
+import type { ApCoreEvent, EventSubscriber } from '../legacy-events/emitter.js';
+import { CircuitBreakerWrapper } from '../legacy-events/circuit-breaker.js';
 
 class Filtered implements EventSubscriber {
   readonly received: string[] = [];

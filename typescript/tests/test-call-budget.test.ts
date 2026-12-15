@@ -1,10 +1,13 @@
+import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
+import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { AllowAllAuthorizer } from '../src/authorizer.js';
+import { InMemoryAuditSink, type AuditRecord } from '../src/audit.js';
 import { Type } from '@sinclair/typebox';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  APCore, CallBudget, CallbackApprovalHandler, CancelToken, Context, Executor, Middleware, Registry,
-  RetrySignal, STREAMING_MARKER, createAnnotations, createApprovalResult,
+  APCore, CallBudget, CancelToken, Context, Executor, InMemoryGovernedApprovalHandler, Registry,
+  STREAMING_MARKER, createAnnotations, createApprovalResult,
 } from '../src/index.js';
-import { AsyncTaskManager, RetryConfig } from '../src/async-task.js';
 
 const id = 'budget.run';
 const emptySchema = Type.Object({});
@@ -24,7 +27,7 @@ describe('CallBudget', () => {
     const estimatedCosts = { [id]: 4 };
     const budget = new CallBudget({ maxCalls: 2, maxCost: 6, estimatedCosts });
     estimatedCosts[id] = 9;
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const root = Context.create();
     const context = root.withBudget(budget);
     root.recordCost(1);
@@ -50,12 +53,15 @@ describe('CallBudget', () => {
     const registry = new Registry();
     const handlerEntered = deferred();
     const answer = deferred();
-    const approvalHandler = new CallbackApprovalHandler(async () => {
+    const governedApprovalHandler = new InMemoryGovernedApprovalHandler();
+    vi.spyOn(governedApprovalHandler, 'requestApproval').mockImplementation(async () => {
       handlerEntered.release();
       await answer.promise;
-      return createApprovalResult({ status: 'pending', approvalId: 'wait' });
+      return createApprovalResult({ status: 'pending', auditId: 'wait' });
     });
-    const executor = new Executor({ registry, approvalHandler });
+    const executor = new Executor({
+      registry, governedApprovalHandler, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink(),
+    });
     const execute = vi.fn(() => ({}));
     await registry.register(id, { ...definition(execute), annotations: createAnnotations({ requiresApproval: true }) });
     const budget = new CallBudget({ maxCalls: 1 });
@@ -75,24 +81,23 @@ describe('CallBudget', () => {
     expect(execute).not.toHaveBeenCalled();
   });
 
-  it('charges a failing business attempt and its actual retry, including traced calls', async () => {
+  it('charges a failed business attempt and a separately submitted retry with tracing', async () => {
     const registry = new Registry();
     const execute = vi.fn().mockImplementationOnce(() => { throw new Error('retry'); }).mockReturnValue({});
-    const executor = new Executor({ registry });
-    class RetryOnce extends Middleware {
-      override onError(): RetrySignal { return new RetrySignal({}); }
-    }
-    executor.use(new RetryOnce());
+    const executor = new Executor({ registry, authorizer: new LocalTestAuthorizer(), auditSink: new LocalTestAuditSink() });
     await registry.register(id, definition(execute));
     const budget = new CallBudget({ maxCalls: 2, maxCost: 6, estimatedCosts: { [id]: 3 } });
-    const [output, trace] = await executor.callWithTrace(id, {}, Context.create().withBudget(budget));
+    const context = Context.create().withBudget(budget);
+    await expect(executor.callWithTrace(id, {}, context)).rejects.toMatchObject({ code: 'MODULE_EXECUTE_ERROR' });
+    expect(budget.snapshot()).toEqual({ callsUsed: 1, callsReserved: 0, costUsed: 3 });
+    const [output, trace] = await executor.callWithTrace(id, {}, context);
     expect(output).toEqual({});
     expect(trace.success).toBe(true);
     expect(budget.snapshot()).toEqual({ callsUsed: 2, callsReserved: 0, costUsed: 6 });
   });
 
   it('rejects estimates above the remaining limit and keeps reported overrun charged', async () => {
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const execute = vi.fn((_inputs: unknown, context: Context) => {
       context.recordCost(7);
       return {};
@@ -113,7 +118,7 @@ describe('CallBudget', () => {
   });
 
   it.each([{ maxCalls: 0 }, { maxCost: 0 }])('does not apply budget limits during preflight (%o)', async (limits) => {
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const execute = vi.fn(() => ({}));
     await client.register(id, definition(execute));
     const budget = new CallBudget({ ...limits, estimatedCosts: { [id]: 1 } });
@@ -125,7 +130,7 @@ describe('CallBudget', () => {
   });
 
   it('preserves the handler result after a handled cost overrun and retains the charge', async () => {
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const execute = vi.fn((_inputs: unknown, context: Context) => {
       expect(() => context.recordCost(2)).toThrow(expect.objectContaining({
         code: 'CALL_BUDGET_EXCEEDED', details: { dimension: 'cost' },
@@ -144,7 +149,7 @@ describe('CallBudget', () => {
   });
 
   it('continues a stream after its producer handles a reported cost overrun', async () => {
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const stream = vi.fn(async function* (_inputs: unknown, context: Context) {
       expect(() => context.recordCost(2)).toThrow(expect.objectContaining({ code: 'CALL_BUDGET_EXCEEDED' }));
       yield { done: true };
@@ -162,7 +167,7 @@ describe('CallBudget', () => {
   });
 
   it('charges a stream only when its registered producer starts and supports actual settlement', async () => {
-    const client = new APCore();
+    const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
     const stream = vi.fn(async function* (_inputs: unknown, context: Context) {
       context.recordCost(2);
       yield { done: true };
@@ -183,74 +188,62 @@ describe('CallBudget', () => {
     expect(stream).toHaveBeenCalledOnce();
   });
 
-  it('releases pre-dispatch cancellation reservations and rejects a strategy without a guard', async () => {
+  it('releases reservations when cancelled while waiting for approval before dispatch', async () => {
     const registry = new Registry();
     const execute = vi.fn(() => ({}));
-    await registry.register(id, definition(execute));
-    const executor = new Executor({ registry });
-    const guardPassed = deferred();
+    await registry.register(id, {
+      ...definition(execute),
+      annotations: createAnnotations({ requiresApproval: true }),
+    });
+    const approvalRequested = deferred();
     const release = deferred();
-    executor.addStepMiddleware({ async beforeStep(name) {
-      if (name === 'execute') {
-        guardPassed.release();
-        await release.promise;
-      }
-    } });
+    const governedApprovalHandler = new InMemoryGovernedApprovalHandler('approved');
+    const original = governedApprovalHandler.requestApproval.bind(governedApprovalHandler);
+    vi.spyOn(governedApprovalHandler, 'requestApproval').mockImplementation(async request => {
+      approvalRequested.release();
+      await release.promise;
+      return original(request);
+    });
+    const auditSink = new InMemoryAuditSink();
+    const executor = new Executor({
+      registry, governedApprovalHandler, authorizer: new LocalTestAuthorizer(), auditSink,
+    });
     const token = new CancelToken();
     const budget = new CallBudget({ maxCalls: 1 });
     const invocation = executor.call(id, {}, Context.create(null, null, token).withBudget(budget));
-    await guardPassed.promise;
-    expect(budget.snapshot()).toEqual({ callsUsed: 0, callsReserved: 1, costUsed: 0 });
-    token.cancel();
+    await approvalRequested.promise;
+    try {
+      expect(budget.snapshot()).toEqual({ callsUsed: 0, callsReserved: 1, costUsed: 0 });
+      token.cancel();
+      expect(budget.snapshot()).toEqual({ callsUsed: 0, callsReserved: 0, costUsed: 0 });
+      await expect(invocation).rejects.toMatchObject({ code: 'EXECUTION_CANCELLED' });
+    } finally {
+      release.release();
+    }
     expect(budget.snapshot()).toEqual({ callsUsed: 0, callsReserved: 0, costUsed: 0 });
-    release.release();
-    await expect(invocation).rejects.toMatchObject({ code: 'EXECUTION_CANCELLED' });
-    expect(budget.snapshot()).toEqual({ callsUsed: 0, callsReserved: 0, costUsed: 0 });
-    const minimal = new Executor({ registry, strategy: 'minimal' });
-    await expect(minimal.call(id, {}, Context.create().withBudget(budget))).rejects.toMatchObject({
-      code: 'PIPELINE_CONFIGURATION_ERROR',
-    });
     expect(execute).not.toHaveBeenCalled();
+    expect(auditSink.records).toEqual([expect.objectContaining({
+      phase: 'outcome', outcome: 'cancelled', executionState: 'not_executed',
+    })]);
   });
 
-  it('rejects skipped dispatch and does not spend the reserved call or return injected output', async () => {
+  it('releases reserved calls when audit cannot acknowledge dispatch', async () => {
     const registry = new Registry();
     const execute = vi.fn(() => ({}));
     await registry.register(id, definition(execute));
-    const executor = new Executor({ registry });
-    executor.currentStrategy.insertAfter('input_validation', {
-      name: 'skip_dispatch', description: 'Skip the business body', removable: true, replaceable: true,
-      async execute(ctx) {
-        ctx.output = { injected: true };
-        return { action: 'skip_to', skipTo: 'return_result' };
-      },
+    const executor = new Executor({
+      registry,
+      authorizer: new LocalTestAuthorizer(),
+      auditSink: { record: (entry: AuditRecord) => ({ acknowledged: entry.phase !== 'intent' }) },
     });
     const budget = new CallBudget({ maxCalls: 1 });
     const context = Context.create().withBudget(budget);
-    await expect(executor.call(id, {}, context)).rejects.toMatchObject({ code: 'PIPELINE_CONFIGURATION_ERROR' });
+    await expect(executor.call(id, {}, context)).rejects.toMatchObject({ code: 'AUDIT_RESERVATION_FAILED' });
     const stream = executor.streamWithCompletion(id, {}, context);
-    await expect(stream.chunks.next()).rejects.toMatchObject({ code: 'PIPELINE_CONFIGURATION_ERROR' });
+    await expect(stream.chunks.next()).rejects.toMatchObject({ code: 'AUDIT_RESERVATION_FAILED' });
     await expect(stream.completion).resolves.toMatchObject({ reason: 'failed' });
     expect(execute).not.toHaveBeenCalled();
     expect(budget.snapshot()).toEqual({ callsUsed: 0, callsReserved: 0, costUsed: 0 });
   });
 
-  it('does not retry exhausted budgets in the background task loop', async () => {
-    const client = new APCore();
-    const execute = vi.fn(() => ({}));
-    await client.register(id, definition(execute));
-    const manager = new AsyncTaskManager({ executor: client.executor });
-    const budget = new CallBudget({ maxCalls: 0 });
-    try {
-      const taskId = await manager.submit(id, {}, {
-        context: Context.create().withBudget(budget),
-        retry: new RetryConfig({ maxRetries: 1, retryDelayMs: 0 }),
-      });
-      await vi.waitFor(async () => expect((await manager.getStatus(taskId))?.status).toBe('failed'));
-      expect(await manager.getStatus(taskId)).toMatchObject({ retryCount: 0 });
-      expect(execute).not.toHaveBeenCalled();
-    } finally {
-      await manager.shutdown();
-    }
-  });
 });

@@ -17,12 +17,6 @@
 
 import { describe, it, expect } from 'vitest';
 import { Context, type ContextFactory, Identity } from '../src/context.js';
-import { ExtensionManager } from '../src/extensions.js';
-import { Executor } from '../src/executor.js';
-import { Registry } from '../src/registry/registry.js';
-import { Middleware } from '../src/middleware/base.js';
-import { MetricsCollector } from '../src/observability/metrics.js';
-import { estimateP99FromHistogram } from '../src/observability/metrics-utils.js';
 
 // ---------------------------------------------------------------------------
 // D-76 — `ContextFactory.createContext(request)`
@@ -72,116 +66,5 @@ describe('D-76: the context factory takes a request', () => {
     // `tsc --noEmit` is part of the gate that runs this file.
     const factory: ContextFactory = new WebFactory();
     expect(factory.createContext.length).toBe(1);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// D-78 — `ExtensionManager.apply` must not drain the store
-// ---------------------------------------------------------------------------
-
-describe('D-78: apply retains the store', () => {
-  // No Postconditions section existed, and apcore-rust consumed its
-  // registrations. Applying one manager to two executors wires both here and
-  // only the first there, silently. The decision cites the block's own
-  // `idempotent: false` row as decisive: it promises that calling `apply`
-  // twice STACKS middleware, and only a non-consuming implementation can
-  // produce that observable.
-
-  class Probe extends Middleware {}
-
-  function managerWithOneMiddleware(): { mgr: ExtensionManager; probe: Probe } {
-    const mgr = new ExtensionManager();
-    const probe = new Probe();
-    mgr.register('middleware', probe);
-    return { mgr, probe };
-  }
-
-  const executor = (): Executor => new Executor({ registry: new Registry() });
-
-  it('the store survives apply', () => {
-    const { mgr, probe } = managerWithOneMiddleware();
-    mgr.apply(new Registry(), executor());
-    expect(mgr.getAll('middleware')).toHaveLength(1);
-    expect(mgr.getAll('middleware')[0]).toBe(probe);
-  });
-
-  it('one manager wires two executors', () => {
-    // The consequence the decision is about: a drained store wires the first
-    // executor and silently leaves the second bare.
-    const { mgr, probe } = managerWithOneMiddleware();
-    const first = executor();
-    const second = executor();
-    mgr.apply(new Registry(), first);
-    mgr.apply(new Registry(), second);
-
-    expect(first.middlewares).toContain(probe);
-    expect(second.middlewares).toContain(probe);
-  });
-
-  it('applying twice to one executor stacks', () => {
-    // `idempotent: false` — the row that settled the decision, and the
-    // assertion a consuming implementation cannot satisfy: the second apply
-    // has nothing left to wire.
-    const { mgr, probe } = managerWithOneMiddleware();
-    const ex = executor();
-    mgr.apply(new Registry(), ex);
-    mgr.apply(new Registry(), ex);
-
-    expect(ex.middlewares.filter((m) => m === probe)).toHaveLength(2);
-  });
-
-  it('control: an empty manager wires nothing', () => {
-    // Without this, "both executors have the middleware" is also satisfied by
-    // an executor that arrives with middleware of its own.
-    const ex = executor();
-    const before = [...ex.middlewares];
-    new ExtensionManager().apply(new Registry(), ex);
-    expect(ex.middlewares).toEqual(before);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// D-106 — a p99 beyond the largest bucket is that bucket, not zero
-// ---------------------------------------------------------------------------
-
-describe('D-106: p99 falls back to the largest finite bucket', () => {
-  // Returning 0.0 reports the FASTEST possible latency for the SLOWEST
-  // modules, so a latency alert can never fire for a module slower than the
-  // top bucket.
-
-  function collectorWith(seconds: number, moduleId: string): MetricsCollector {
-    const m = new MetricsCollector();
-    for (let i = 0; i < 5; i++) m.observeDuration(moduleId, seconds);
-    return m;
-  }
-
-  it('every observation overflowing reports the top bucket', () => {
-    const m = new MetricsCollector();
-    const top = m.buckets[m.buckets.length - 1] as number;
-    for (let i = 0; i < 5; i++) m.observeDuration('executor.d106.slow', top * 2);
-
-    const { p99LatencyMs } = estimateP99FromHistogram(m, 'executor.d106.slow');
-    expect(p99LatencyMs).toBeCloseTo(top * 1000, 0);
-  });
-
-  it('control: no data still reports zero', () => {
-    // Zero must still mean "no data". Without this, the fix could be a blanket
-    // "always return the top bucket", which reports the SLOWEST possible
-    // latency for a module that was never called.
-    const { p99LatencyMs } = estimateP99FromHistogram(
-      new MetricsCollector(),
-      'executor.d106.never_called',
-    );
-    expect(p99LatencyMs).toBe(0);
-  });
-
-  it('control: an in-range observation is not pushed to the top', () => {
-    // The other direction: a fast module must not report the top bucket.
-    const m = collectorWith(0.02, 'executor.d106.fast');
-    const topMs = (m.buckets[m.buckets.length - 1] as number) * 1000;
-    const { p99LatencyMs } = estimateP99FromHistogram(m, 'executor.d106.fast');
-
-    expect(p99LatencyMs).toBeGreaterThan(0);
-    expect(p99LatencyMs).toBeLessThan(topMs);
   });
 });

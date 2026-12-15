@@ -38,32 +38,80 @@ jobs:
         with:
           ref: ${{ inputs.release_commit }}
           persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: apstack/apcore-kit
+          ref: ${{ vars.APCORE_KIT_CONFORMANCE_REF || 'main' }}
+          path: apcore-kit-source
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: 1.86.0
-      - name: Package the macro and its SDK
+      - name: Package Core and verify the macro dependency
         shell: bash
+        env:
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
         run: |
-          # Package both workspace crates together to stage the macro in
-          # Cargo's temporary registry. Keep the published dependency and its
-          # checksum in the SDK archive's lockfile.
           rustup toolchain install 1.100.0 --profile minimal
-          cargo +1.100.0 package --locked --all-features -p apcore -p apcore-macros
+          if [[ -n "$RELEASE_COMMIT" ]]; then
+            # Releases lock Core against the published macro archive.
+            cargo +1.100.0 package --locked --all-features -p apcore
+          else
+            # Cargo can package both members before either is published.
+            # Verify the extracted archives in the downstream build below.
+            cargo +1.100.0 package --locked --all-features --workspace --no-verify
+          fi
           python3 - <<'PYTHON'
-          import hashlib
+          from hashlib import sha256
+          from os import environ
           from pathlib import Path
           import tarfile
           import tomllib
 
           sdk, = Path("target/package").glob("apcore-[0-9]*.crate")
-          macros, = Path("target/package").glob("apcore-macros-[0-9]*.crate")
           with tarfile.open(sdk) as archive:
               lockfile = archive.extractfile(f"{sdk.stem}/Cargo.lock")
               assert lockfile is not None
               lock = tomllib.loads(lockfile.read().decode("utf-8"))
+              manifest_file = archive.extractfile(f"{sdk.stem}/Cargo.toml")
+              assert manifest_file is not None
+              manifest = tomllib.loads(manifest_file.read().decode("utf-8"))
+              removed_modules = {
+                  "src/acl.rs",
+                  "src/acl_handlers.rs",
+                  "src/sys_modules.rs",
+                  "src/events.rs",
+                  "src/observability.rs",
+                  "src/bindings.rs",
+                  "src/config.rs",
+                  "src/extensions.rs",
+                  "src/pipeline_config.rs",
+                  "src/middleware/yaml_config.rs",
+                  "src/registry/default_discoverer.rs",
+                  "src/registry/scanner.rs",
+                  "src/schema/loader.rs",
+                  "src/schema/openai_strict.rs",
+                  "src/schema/ref_resolver.rs",
+              }
+              names = set(archive.getnames())
+              assert not any(f"{sdk.stem}/{module}" in names for module in removed_modules)
+              for module in ("events", "observability", "sys_modules"):
+                  assert not any(name.startswith(f"{sdk.stem}/src/{module}/") for name in names), module
+          removed_features = {"config", "discovery", "events", "events-file", "full", "observability"}
+          assert not removed_features & manifest["features"].keys()
+          removed_dependencies = {"reqwest", "h2", "hyper", "notify", "url"}
+          locked_dependencies = {package["name"] for package in lock["package"]}
+          assert not removed_dependencies & locked_dependencies
+          assert "serde_yaml_ng" not in manifest["dependencies"]
+          assert all("tokio/fs" not in enabled for enabled in manifest["features"].values())
           macro, = (package for package in lock["package"] if package["name"] == "apcore-macros")
           assert macro["source"] == "registry+https://github.com/rust-lang/crates.io-index"
-          assert macro["checksum"] == hashlib.sha256(macros.read_bytes()).hexdigest()
+          assert len(macro["checksum"]) == 64
+          workspace_macro = tomllib.loads(Path("apcore-macros/Cargo.toml").read_text())["package"]["version"]
+          assert macro["version"] == workspace_macro
+          if not environ.get("RELEASE_COMMIT"):
+              archive = Path("target/package") / f"apcore-macros-{workspace_macro}.crate"
+              assert sha256(archive.read_bytes()).hexdigest() == macro["checksum"]
           PYTHON
       - name: Run downstream examples against the packaged crate
         shell: bash
@@ -71,12 +119,24 @@ jobs:
           CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
         run: |
           sdk=( "$PWD"/target/package/apcore-[0-9]*.crate )
-          macro=( "$PWD"/target/package/apcore-macros-[0-9]*.crate )
+          shopt -s nullglob
+          macros=( "$PWD"/target/package/apcore-macros-[0-9]*.crate )
           temporary=$(mktemp -d)
           cd "$temporary"
-          mkdir sdk macros
+          mkdir sdk
           tar -xzf "${sdk[0]}" --strip-components=1 -C sdk
-          tar -xzf "${macro[0]}" --strip-components=1 -C macros
+          if (( ${#macros[@]} )); then
+            [[ ${#macros[@]} == 1 ]]
+            mkdir -p macro .cargo
+            tar -xzf "${macros[0]}" --strip-components=1 -C macro
+            cat > .cargo/config.toml <<'EOF'
+          [patch.crates-io]
+          apcore-macros = { path = "macro" }
+          EOF
+            cargo +1.100.0 tree --manifest-path sdk/Cargo.toml --features macros --edges normal
+          fi
+          cargo +1.100.0 tree --manifest-path sdk/Cargo.toml --locked --features macros --edges normal
+          python3 "$GITHUB_WORKSPACE/apcore-kit-source/scripts/stage-rust-release.py" "$temporary/kit"
           cp sdk/Cargo.lock Cargo.lock
           python3 "$GITHUB_WORKSPACE/conformance/extract_doc_examples.py" rust "$temporary"
           cat > Cargo.toml <<'EOF'
@@ -87,7 +147,8 @@ jobs:
           rust-version = "1.86"
 
           [dependencies]
-          apcore = { path = "sdk", features = ["config", "events", "macros"] }
+          apcore = { path = "sdk", features = ["macros"] }
+          apcore-kit = { path = "kit", default-features = false, features = ["config"], optional = true }
           async-trait = "0.1.92"
           futures-util = "0.3"
           schemars = "0.8"
@@ -95,8 +156,11 @@ jobs:
           serde_json = "1"
           tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
+          [features]
+          host-example = ["dep:apcore-kit"]
+
           [patch.crates-io]
-          apcore-macros = { path = "macros" }
+          apcore = { path = "sdk" }
 
           [[bin]]
           name = "quick-start"
@@ -105,6 +169,7 @@ jobs:
           [[bin]]
           name = "governed-stream"
           path = "governed-stream/example.rs"
+          required-features = ["host-example"]
 
           [[bin]]
           name = "typed-module"
@@ -115,7 +180,7 @@ jobs:
           path = "invocation-budget/example.rs"
           EOF
           (cd quick-start && cargo run --quiet --manifest-path ../Cargo.toml --bin quick-start)
-          (cd governed-stream && cargo run --locked --quiet --manifest-path ../Cargo.toml --bin governed-stream)
+          (cd governed-stream && cargo +1.100.0 run --locked --quiet --manifest-path ../Cargo.toml --features host-example --bin governed-stream)
           (cd typed-module && cargo run --locked --quiet --manifest-path ../Cargo.toml --bin typed-module)
           (cd invocation-budget && cargo run --locked --quiet --manifest-path ../Cargo.toml --bin invocation-budget)
       - name: Name the prepared artifact
@@ -129,4 +194,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ steps.archive.outputs.name }}
-          path: rust/target/package/*.crate
+          path: |
+            rust/target/package/apcore-[0-9]*.crate
+            rust/target/package/apcore-macros-[0-9]*.crate

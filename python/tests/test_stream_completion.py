@@ -13,19 +13,21 @@ from pydantic import BaseModel
 
 from apcore import (
     APCore,
+    APCoreOptions,
+    AllowAllAuthorizer,
     CancelToken,
-    Config,
     Context,
     ExecutionCancelledError,
-    Executor,
+    ExecutorSettings,
+    InMemoryAuditSink,
     ModuleError,
     ModuleExecuteError,
     ModuleTimeoutError,
-    Registry,
 )
-from apcore.builtin_steps import BuiltinOutputValidation, build_standard_strategy
+from apcore.audit import AuditAck, AuditRecord
+from apcore.clock import FakeClock
+from apcore.errors import AuditPostCommitError
 from apcore.middleware import Middleware
-from apcore.pipeline import ExecutionStrategy, PipelineState, StepMiddleware
 from conformance.canonical_fixtures import load_fixture
 
 
@@ -41,7 +43,7 @@ class _FallbackModule:
         self.case = case
         self.execution_count = 0
         self.output_schema = (
-            _ValueOutput if case["validation"] in {"invalid", "ignored", "recovered", "no_match"} else None
+            _ValueOutput if case["validation"] in {"invalid", "ignored", "recovered", "no_match", "removed"} else None
         )
 
     async def execute(self, inputs: dict[str, Any], context: Context) -> dict[str, Any]:
@@ -86,40 +88,29 @@ class _FixtureMiddleware(Middleware):
         return {"recovered": True} if self.case["action"] == "recover_after_first" else None
 
 
-class _RecoverValidation(StepMiddleware):
-    def on_step_error(self, step_name: str, state: PipelineState, error: Exception) -> dict[str, Any] | None:
-        return {"value": 1} if step_name == "output_validation" else None
+def _client(*, settings: ExecutorSettings | None = None, audit: InMemoryAuditSink | None = None) -> APCore:
+    return APCore(options=APCoreOptions(
+        authorizer=AllowAllAuthorizer(),
+        audit_sink=audit if audit is not None else InMemoryAuditSink(),
+        settings=settings,
+    ))
 
 
 def _fixture_client(
     case: dict[str, Any], after_gate: tuple[asyncio.Event, asyncio.Event] | None = None
 ) -> tuple[APCore, _FallbackModule]:
-    config = Config({"stream": {"max_merge_depth": case["max_merge_depth"]}}) if "max_merge_depth" in case else None
-    client = APCore(config=config)
+    settings = ExecutorSettings(max_stream_merge_depth=case["max_merge_depth"]) if "max_merge_depth" in case else None
+    client = _client(settings=settings)
     module = _NativeModule(case) if case["mode"] == "native" else _FallbackModule(case)
     client.register("fixture.stream", module)
     client.use(_FixtureMiddleware(case, after_gate))
-    strategy = client.executor.current_strategy
-    match case["validation"]:
-        case "removed":
-            strategy.remove("output_validation")
-        case "ignored":
-            step = BuiltinOutputValidation()
-            step.ignore_errors = True
-            strategy.configure_step("output_validation", step)
-        case "recovered":
-            strategy.add_step_middleware(_RecoverValidation())
-        case "no_match":
-            step = BuiltinOutputValidation()
-            step.match_modules = ["other.*"]
-            strategy.configure_step("output_validation", step)
     return client, module
 
 
 @pytest.mark.parametrize("case", load_fixture("stream_completion.json")["test_cases"], ids=lambda case: case["id"])
 async def test_stream_completion_shared_contract(case: dict[str, Any]) -> None:
     inputs = case["input"]
-    expected = case["expected"]
+    expected = case["expected"] | case.get("governed_expected", {})
     action = inputs["action"]
     blocked_after = action in {"timeout_during_after", "cancel_during_after"}
     after_gate = (asyncio.Event(), asyncio.Event()) if blocked_after else None
@@ -142,8 +133,12 @@ async def test_stream_completion_shared_contract(case: dict[str, Any]) -> None:
                     await entered.wait()
                     if action == "cancel_during_after":
                         token.cancel()
-                    await pull
-                    pytest.fail("The final pull must report cancellation or timeout")
+                    try:
+                        chunks.append(await pull)
+                    except StopAsyncIteration:
+                        pass
+                    else:
+                        assert [chunk async for chunk in execution.chunks] == []
                 finally:
                     release.set()
             else:
@@ -172,7 +167,7 @@ async def test_stream_completion_shared_contract(case: dict[str, Any]) -> None:
         assert not token.is_cancelled
 
 
-async def test_close_settles_while_a_producer_is_still_cleaning_up() -> None:
+async def test_governed_close_records_outcome_while_cleanup_keeps_the_lease() -> None:
     entered, cleanup_started, release_cleanup, cleanup_finished = [asyncio.Event() for _ in range(4)]
     token = CancelToken()
 
@@ -192,8 +187,10 @@ async def test_close_settles_while_a_producer_is_still_cleaning_up() -> None:
                 cleanup_finished.set()
 
     module = SlowCleanup({"validation": "pass"})
-    client = APCore()
+    audit = InMemoryAuditSink()
+    client = _client(audit=audit)
     client.register("fixture.close", module)
+    generation = client.registry.current_generation_handle("fixture.close")
     execution = client.executor.stream_with_completion("fixture.close", context=Context.create(cancel_token=token))
     async with asyncio.timeout(2):
         assert await anext(execution.chunks) == {"value": 1}
@@ -202,52 +199,33 @@ async def test_close_settles_while_a_producer_is_still_cleaning_up() -> None:
         try:
             await execution.aclose()
             assert (await execution.completion()).reason == "consumer_closed"
-            with pytest.raises(StopAsyncIteration):
-                await pull
             await cleanup_started.wait()
             assert not cleanup_finished.is_set()
+            assert client.registry.active_leases(generation) == 1
             assert module.child_token is not None and module.child_token.is_cancelled
             assert not token.is_cancelled
+            assert [(record.phase, record.outcome) for record in audit.records] == [
+                ("intent", "unknown"), ("outcome", "cancelled")
+            ]
         finally:
             release_cleanup.set()
+        with pytest.raises(StopAsyncIteration):
+            await pull
         await cleanup_finished.wait()
+        await execution._wait_for_cleanup()
+        assert client.registry.active_leases(generation) == 0
 
 
-async def test_pre_execution_recovery_keeps_the_failure_without_a_snapshot() -> None:
-    class RecoverBefore(Middleware):
-        def before(self, module_id: str, inputs: dict[str, Any], context: Context) -> None:
-            raise ModuleExecuteError(module_id, "before failed")
-
-        def on_error(
-            self, module_id: str, inputs: dict[str, Any], error: Exception, context: Context
-        ) -> dict[str, bool]:
-            return {"recovered": True}
-
-    client, module = _fixture_client({"mode": "native", "validation": "pass", "after": "pass"})
-    client.use(RecoverBefore())
+async def test_governed_fallback_captures_validated_output_after_audit() -> None:
+    audit = InMemoryAuditSink()
+    client = _client(audit=audit)
+    client.register(
+        "fixture.stream", _FallbackModule({"validation": "pass", "chunks": [{"value": 1}]})
+    )
     execution = client.stream_with_completion("fixture.stream")
-    assert [chunk async for chunk in execution.chunks] == [{"recovered": True}]
-    assert module.execution_count == 0
-    completion = await execution.completion()
-    assert completion.reason == "failed"
-    assert completion.error_code == "MODULE_EXECUTE_ERROR"
-    assert completion.output is None
-    assert completion.output_validation.reason == "not_reached"
-
-
-async def test_fallback_captures_output_without_any_post_processing_steps() -> None:
-    client, module = _fixture_client(
-        {"mode": "fallback", "validation": "removed", "after": "pass", "action": "drain", "chunks": [{"value": 1}]}
-    )
-    steps = client.executor.current_strategy.steps
-    strategy = ExecutionStrategy(
-        "without_post_processing",
-        [step for step in steps if step.name not in ("middleware_after", "return_result")],
-    )
-    executor = Executor(client.registry, strategy=strategy)
-    execution = executor.stream_with_completion("fixture.stream")
 
     chunk = await anext(execution.chunks)
+    assert [record.phase for record in audit.records] == ["intent", "outcome"]
     assert chunk == {"value": 1}
     chunk["value"] = 2
     assert [other async for other in execution.chunks] == []
@@ -255,29 +233,30 @@ async def test_fallback_captures_output_without_any_post_processing_steps() -> N
     completion = await execution.completion()
     assert completion.reason == "completed"
     assert completion.output == {"value": 1}
-    assert completion.output_validation.reason == "not_configured"
-    assert completion.middleware_after.reason == "not_configured"
-    assert module.execution_count == 1
+    assert completion.output_validation.status == "passed"
+    assert completion.audit_status == "recorded"
 
 
-async def test_failure_outside_the_reported_post_steps_has_a_terminal_error() -> None:
-    class FailReturn(StepMiddleware):
-        def before_step(self, step_name: str, state: PipelineState) -> None:
-            if step_name == "return_result" and state.context.output is not None:
-                raise ModuleExecuteError("fixture.stream", "return failed")
+async def test_governed_fallback_withholds_output_when_final_audit_fails() -> None:
+    class IntentOnlyAudit(InMemoryAuditSink):
+        async def record(self, entry: AuditRecord) -> AuditAck:
+            if entry.phase == "outcome":
+                return AuditAck(acknowledged=False)
+            return await super().record(entry)
 
-    client, _ = _fixture_client(
-        {"mode": "native", "validation": "pass", "after": "pass", "action": "drain", "chunks": [{"value": 1}]}
-    )
-    client.executor.current_strategy.add_step_middleware(FailReturn())
+    client = _client(audit=IntentOnlyAudit())
+    client.register("fixture.stream", _FallbackModule({"validation": "pass", "chunks": [{"value": 1}]}))
     execution = client.stream_with_completion("fixture.stream")
-    assert [chunk async for chunk in execution.chunks] == [{"value": 1}]
+
+    with pytest.raises(AuditPostCommitError):
+        await anext(execution.chunks)
+
     completion = await execution.completion()
     assert completion.reason == "failed"
-    assert completion.error_code == "MODULE_EXECUTE_ERROR"
-    assert completion.output == {"value": 1}
-    assert completion.output_validation.status == "passed"
-    assert completion.middleware_after.status == "passed"
+    assert completion.audit_status == "post_commit_failed"
+    assert completion.execution_state == "executed"
+    assert completion.retryable is False
+    assert completion.output is None
 
 
 async def test_stream_factory_cannot_hold_first_pull_past_global_deadline() -> None:
@@ -296,8 +275,9 @@ async def test_stream_factory_cannot_hold_first_pull_past_global_deadline() -> N
 
             return chunks()
 
-    client = APCore()
+    client = _client()
     client.register("fixture.factory", SlowFactory({"validation": "pass"}))
+    generation = client.registry.current_generation_handle("fixture.factory")
     global_deadline = time.time() + 0.05
     execution = client.stream_with_completion(
         "fixture.factory", context=Context.create(global_deadline=global_deadline)
@@ -311,10 +291,45 @@ async def test_stream_factory_cannot_hold_first_pull_past_global_deadline() -> N
             await pull
         assert error.value.code == "MODULE_TIMEOUT"
         assert (await execution.completion()).reason == "timed_out"
+        assert client.registry.active_leases(generation) == 1
     finally:
         release.set()
         await execution.aclose()
         await asyncio.gather(pull, return_exceptions=True)
+        await execution._wait_for_cleanup()
+    assert client.registry.active_leases(generation) == 0
+
+
+async def test_stream_suppresses_a_ready_chunk_at_the_deadline() -> None:
+    clock = FakeClock(100)
+    finalized = asyncio.Event()
+    audit = InMemoryAuditSink()
+
+    class ReadyStream(_NativeModule):
+        resources = {"timeout": 20}
+
+        async def stream(self, inputs, context):
+            try:
+                yield {"value": 1}
+                clock.advance(20)
+                yield {"value": 2}
+            finally:
+                finalized.set()
+
+    client = _client(audit=audit)
+    client.register("fixture.ready", ReadyStream({"validation": "pass"}))
+    generation = client.registry.current_generation_handle("fixture.ready")
+    execution = client.stream_with_completion("fixture.ready", context=Context.create(clock=clock))
+    assert await anext(execution.chunks) == {"value": 1}
+    with pytest.raises(ModuleTimeoutError):
+        await anext(execution.chunks)
+    completion = await execution.completion()
+    assert completion.reason == "timed_out"
+    assert completion.audit_status == "recorded"
+    assert [record.error_code for record in audit.records] == [None, "MODULE_TIMEOUT"]
+    await asyncio.wait_for(finalized.wait(), 1)
+    await execution._wait_for_cleanup()
+    assert client.registry.active_leases(generation) == 0
 
 
 async def test_cancel_while_waiting_for_final_eof() -> None:
@@ -326,7 +341,7 @@ async def test_cancel_while_waiting_for_final_eof() -> None:
             entered.set()
             await release.wait()
 
-    client = APCore()
+    client = _client()
     client.register("fixture.end", SlowEnd({"validation": "pass"}))
     parent = CancelToken()
     execution = client.stream_with_completion("fixture.end", context=Context.create(cancel_token=parent))
@@ -351,7 +366,7 @@ async def test_unary_none_reports_a_module_execution_error() -> None:
         async def execute(self, inputs: dict[str, Any], context: Context) -> Any:
             return None
 
-    client = APCore()
+    client = _client()
     client.register("fixture.empty", Empty({"validation": "pass"}))
     execution = client.stream_with_completion("fixture.empty")
     with pytest.raises(ModuleExecuteError):
@@ -383,7 +398,7 @@ async def test_unary_module_timeout_survives_suspending_on_error(with_completion
         async def on_error(self, module_id: str, inputs: dict[str, Any], error: Exception, context: Context) -> None:
             await asyncio.sleep(0)
 
-    client = APCore()
+    client = _client()
     client.register("fixture.slow", SlowFallback({"validation": "pass"}))
     client.use(ObserveError())
     context = Context.create(cancel_token=parent)
@@ -402,49 +417,28 @@ async def test_unary_module_timeout_survives_suspending_on_error(with_completion
         await asyncio.wait_for(finished.wait(), 1)
 
 
-async def test_return_result_middleware_runs_once_after_native_chunks() -> None:
+async def test_governed_after_observer_runs_once_after_native_chunks_and_audit() -> None:
+    audit = InMemoryAuditSink()
     observed = []
 
-    class ObserveReturn(StepMiddleware):
-        def before_step(self, step_name: str, state: PipelineState) -> None:
-            if step_name == "return_result":
-                observed.append(state.context.output)
+    class ObserveAfter(Middleware):
+        def after(self, module_id: str, inputs: dict[str, Any], output: dict[str, Any], context: Context) -> None:
+            observed.append((output, [record.phase for record in audit.records]))
 
-    client, _ = _fixture_client(
-        {"mode": "native", "validation": "pass", "after": "pass", "action": "drain", "chunks": [{"value": 1}]}
-    )
-    client.executor.current_strategy.add_step_middleware(ObserveReturn())
+    client = _client(audit=audit)
+    client.register("fixture.stream", _NativeModule({
+        "validation": "pass", "after": "pass", "action": "drain", "chunks": [{"value": 1}],
+    }))
+    client.use(ObserveAfter())
     execution = client.stream_with_completion("fixture.stream")
     assert await anext(execution.chunks) == {"value": 1}
     assert observed == []
     assert [chunk async for chunk in execution.chunks] == []
     assert (await execution.completion()).reason == "completed"
-    assert observed == [{"value": 1}]
+    assert observed == [({"value": 1}, ["intent", "outcome"])]
 
 
-async def test_before_validation_hook_failure_does_not_capture_an_early_snapshot() -> None:
-    class FailBeforeValidation(StepMiddleware):
-        def before_step(self, step_name: str, state: PipelineState) -> None:
-            if step_name == "output_validation":
-                raise ModuleExecuteError("fixture.stream", "output setup failed")
-
-    client, _ = _fixture_client(
-        {"mode": "native", "validation": "pass", "after": "pass", "action": "drain", "chunks": [{"value": 1}]}
-    )
-    client.executor.current_strategy.add_step_middleware(FailBeforeValidation())
-    execution = client.stream_with_completion("fixture.stream")
-    assert [chunk async for chunk in execution.chunks] == [{"value": 1}]
-    completion = await execution.completion()
-    assert completion.output is None
-    assert completion.output_validation.status != "passed"
-
-
-async def test_native_output_is_detached_before_yield_and_exact_at_validation() -> None:
-    class ChangeAtBoundary(StepMiddleware):
-        def before_step(self, step_name: str, state: PipelineState) -> None:
-            if step_name == "output_validation" and state.context.output is not None:
-                state.context.output["boundary"] = True
-
+async def test_native_output_is_detached_before_yield() -> None:
     client, _ = _fixture_client(
         {
             "mode": "native",
@@ -454,15 +448,14 @@ async def test_native_output_is_detached_before_yield_and_exact_at_validation() 
             "chunks": [{"nested": {"value": 1}}],
         }
     )
-    client.executor.current_strategy.add_step_middleware(ChangeAtBoundary())
     execution = client.stream_with_completion("fixture.stream")
     chunk = await anext(execution.chunks)
     chunk["nested"]["value"] = 2
     assert [next_chunk async for next_chunk in execution.chunks] == []
-    assert (await execution.completion()).output == {"nested": {"value": 1}, "boundary": True}
+    assert (await execution.completion()).output == {"nested": {"value": 1}}
 
 
-async def test_close_owns_cancellation_even_if_custom_strategy_keeps_the_bound_context() -> None:
+async def test_governed_close_only_cancels_the_child_context() -> None:
     closed = asyncio.Event()
 
     class ProbeToken(_NativeModule):
@@ -476,17 +469,10 @@ async def test_close_owns_cancellation_even_if_custom_strategy_keeps_the_bound_c
                 closed.set()
 
     module = ProbeToken({"validation": "pass"})
-    registry = Registry()
-    registry.register("fixture.close", module)
-    standard = build_standard_strategy(registry=registry)
-    custom = ExecutionStrategy(
-        "host_context",
-        [step for step in standard.steps if step.name != "context_creation"],
-        validate_dependencies=False,
-    )
-    executor = Executor(registry, strategy=custom)
+    client = _client()
+    client.register("fixture.close", module)
     parent = CancelToken()
-    execution = executor.stream_with_completion("fixture.close", context=Context.create(cancel_token=parent))
+    execution = client.stream_with_completion("fixture.close", context=Context.create(cancel_token=parent))
     async with asyncio.timeout(2):
         assert await anext(execution.chunks) == {"value": 1}
         await execution.aclose()

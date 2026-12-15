@@ -4,19 +4,19 @@ from __future__ import annotations
 
 import re
 
-
+from apcore import AllowAllAuthorizer, NoopAuditSink
 from apcore.context import Context
 from apcore.executor import Executor
 from apcore.middleware import Middleware
 
 
 class _ContextRecorder(Middleware):
-    """Captures context objects from before() calls."""
+    """Captures context objects from after() calls."""
 
     def __init__(self):
         self.contexts: list[Context] = []
 
-    def before(self, module_id, inputs, context):
+    def after(self, module_id, inputs, output, context):
         self.contexts.append(context)
         return None
 
@@ -30,7 +30,9 @@ class TestEndToEndFlow:
 
     def test_trace_id_is_32_hex_format(self, int_registry):
         recorder = _ContextRecorder()
-        executor = Executor(registry=int_registry, middlewares=[recorder])
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=int_registry, middlewares=[recorder]
+        )
         executor.call("greet", {"name": "Alice"})
         assert len(recorder.contexts) == 1
         trace_id = recorder.contexts[0].trace_id
@@ -53,7 +55,9 @@ class TestEndToEndFlow:
 
     def test_fresh_context_no_state_leakage(self, int_registry):
         recorder = _ContextRecorder()
-        executor = Executor(registry=int_registry, middlewares=[recorder])
+        executor = Executor(
+            authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink(), registry=int_registry, middlewares=[recorder]
+        )
         executor.call("greet", {"name": "Alice"})
         executor.call("greet", {"name": "Bob"})
         assert len(recorder.contexts) == 2

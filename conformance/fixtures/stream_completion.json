@@ -2,6 +2,7 @@
   "profile": "core",
   "description": "The opt-in completion handle reports one invocation's canonical JSON output, individual post-processing outcomes, and terminal reason, including on close or failure.",
   "driver_contract": "Drive the public stream-with-completion API. `mode` chooses native streaming or single-call fallback. The fixture module emits the objects in `chunks`, or `chunks[0]` for fallback. Validation `invalid`, `ignored`, `recovered`, and `no_match` use a schema requiring an integer value. `ignored` configures ignore_errors and `recovered` uses step middleware recovery. Validation `removed` and `no_match` remove or scope that step. After `mutate` changes `value` to 2 in place; `fail` raises MODULE_EXECUTE_ERROR; `cancel` raises EXECUTION_CANCELLED. `execution_count` counts module body entry, not an iterator pull. For early close, cancellation or timeout, settle and observe completion independently of producer cleanup. For `timeout_after_first` hold the producer's next item past the deadline. For `timeout_during_after` or `cancel_during_after`, start the final pull, wait until after has entered its blocked callback, then allow the caller deadline or cancellation to settle completion before releasing the callback. For `recover_after_first`, outer module on_error returns {\"recovered\":true}. Project idiomatic field names to snake_case in assertions.",
+  "governed_driver_contract": "Merge each governed_expected override into expected. Output validation runs for every result, fallback payloads reach callers only after successful validation and audit settlement, and observer errors, timeouts, mutations and offered recovery do not change settled results. A terminal outcome can be reported after audit while an active producer still owns its generation lease for pending cleanup.",
   "test_cases": [
     {
       "id": "native_merge_replaces_arrays",
@@ -26,42 +27,121 @@
     {
       "id": "fallback_once_and_detached_from_after_mutation",
       "input": {"mode":"fallback","validation":"pass","after":"mutate","action":"drain","chunks":[{"value":1}]},
-      "expected": {"reason":"completed","output":{"value":1},"output_validation":{"status":"passed"},"middleware_after":{"status":"passed"},"error_code":null,"execution_count":1,"chunks":[{"value":2}]}
+      "expected": {"reason":"completed","output":{"value":1},"output_validation":{"status":"passed"},"middleware_after":{"status":"passed"},"error_code":null,"execution_count":1,"chunks":[{"value":2}]},
+      "governed_expected": {
+        "chunks": [{"value": 1}]
+      }
     },
     {
       "id": "invalid_native_output_remains_visible",
       "input": {"mode":"native","validation":"invalid","after":"pass","action":"drain","chunks":[{"value":"bad"}]},
-      "expected": {"reason":"completed","output":{"value":"bad"},"output_validation":{"status":"failed","disposition":"unhandled"},"middleware_after":{"status":"skipped","reason":"not_reached"},"error_code":null,"execution_count":1,"chunks":[{"value":"bad"}]}
+      "expected": {"reason":"completed","output":{"value":"bad"},"output_validation":{"status":"failed","disposition":"unhandled"},"middleware_after":{"status":"skipped","reason":"not_reached"},"error_code":null,"execution_count":1,"chunks":[{"value":"bad"}]},
+      "governed_expected": {
+        "reason": "failed",
+        "error_code": "SCHEMA_VALIDATION_ERROR",
+        "output_validation": {
+          "status": "failed",
+          "disposition": "unhandled"
+        },
+        "middleware_after": {
+          "status": "skipped",
+          "reason": "not_reached"
+        }
+      }
     },
     {
       "id": "validation_removed",
       "input": {"mode":"native","validation":"removed","after":"mutate","action":"drain","chunks":[{"value":"bad"}]},
-      "expected": {"reason":"completed","output":{"value":"bad"},"output_validation":{"status":"skipped","reason":"not_configured"},"middleware_after":{"status":"passed"},"error_code":null,"execution_count":1,"chunks":[{"value":"bad"}]}
+      "expected": {"reason":"completed","output":{"value":"bad"},"output_validation":{"status":"skipped","reason":"not_configured"},"middleware_after":{"status":"passed"},"error_code":null,"execution_count":1,"chunks":[{"value":"bad"}]},
+      "governed_expected": {
+        "reason": "failed",
+        "error_code": "SCHEMA_VALIDATION_ERROR",
+        "output_validation": {
+          "status": "failed",
+          "disposition": "unhandled"
+        },
+        "middleware_after": {
+          "status": "skipped",
+          "reason": "not_reached"
+        }
+      }
     },
     {
       "id": "validation_outside_match",
       "input": {"mode":"native","validation":"no_match","after":"mutate","action":"drain","chunks":[{"value":"bad"}]},
-      "expected": {"reason":"completed","output":{"value":"bad"},"output_validation":{"status":"skipped","reason":"no_match"},"middleware_after":{"status":"passed"},"error_code":null,"execution_count":1,"chunks":[{"value":"bad"}]}
+      "expected": {"reason":"completed","output":{"value":"bad"},"output_validation":{"status":"skipped","reason":"no_match"},"middleware_after":{"status":"passed"},"error_code":null,"execution_count":1,"chunks":[{"value":"bad"}]},
+      "governed_expected": {
+        "reason": "failed",
+        "error_code": "SCHEMA_VALIDATION_ERROR",
+        "output_validation": {
+          "status": "failed",
+          "disposition": "unhandled"
+        },
+        "middleware_after": {
+          "status": "skipped",
+          "reason": "not_reached"
+        }
+      }
     },
     {
       "id": "validation_failure_ignored_by_strategy",
       "input": {"mode":"native","validation":"ignored","after":"pass","action":"drain","chunks":[{"value":"bad"}]},
-      "expected": {"reason":"completed","output":{"value":"bad"},"output_validation":{"status":"failed","disposition":"ignored"},"middleware_after":{"status":"passed"},"error_code":null,"execution_count":1,"chunks":[{"value":"bad"}]}
+      "expected": {"reason":"completed","output":{"value":"bad"},"output_validation":{"status":"failed","disposition":"ignored"},"middleware_after":{"status":"passed"},"error_code":null,"execution_count":1,"chunks":[{"value":"bad"}]},
+      "governed_expected": {
+        "reason": "failed",
+        "error_code": "SCHEMA_VALIDATION_ERROR",
+        "output_validation": {
+          "status": "failed",
+          "disposition": "unhandled"
+        },
+        "middleware_after": {
+          "status": "skipped",
+          "reason": "not_reached"
+        }
+      }
     },
     {
       "id": "validation_failure_recovered_by_step_middleware",
       "input": {"mode":"native","validation":"recovered","after":"pass","action":"drain","chunks":[{"value":"bad"}]},
-      "expected": {"reason":"completed","output":{"value":"bad"},"output_validation":{"status":"failed","disposition":"recovered"},"middleware_after":{"status":"passed"},"error_code":null,"execution_count":1,"chunks":[{"value":"bad"}]}
+      "expected": {"reason":"completed","output":{"value":"bad"},"output_validation":{"status":"failed","disposition":"recovered"},"middleware_after":{"status":"passed"},"error_code":null,"execution_count":1,"chunks":[{"value":"bad"}]},
+      "governed_expected": {
+        "reason": "failed",
+        "error_code": "SCHEMA_VALIDATION_ERROR",
+        "output_validation": {
+          "status": "failed",
+          "disposition": "unhandled"
+        },
+        "middleware_after": {
+          "status": "skipped",
+          "reason": "not_reached"
+        }
+      }
     },
     {
       "id": "native_after_failure",
       "input": {"mode":"native","validation":"pass","after":"fail","action":"drain","chunks":[{"value":1}]},
-      "expected": {"reason":"completed","output":{"value":1},"output_validation":{"status":"passed"},"middleware_after":{"status":"failed","disposition":"unhandled"},"error_code":null,"execution_count":1,"chunks":[{"value":1}]}
+      "expected": {"reason":"completed","output":{"value":1},"output_validation":{"status":"passed"},"middleware_after":{"status":"failed","disposition":"unhandled"},"error_code":null,"execution_count":1,"chunks":[{"value":1}]},
+      "governed_expected": {
+        "reason": "completed",
+        "error_code": null,
+        "middleware_after": {
+          "status": "failed",
+          "disposition": "ignored"
+        }
+      }
     },
     {
       "id": "cancel_in_after",
       "input": {"mode":"native","validation":"pass","after":"cancel","action":"drain","chunks":[{"value":1}]},
-      "expected": {"reason":"cancelled","output":{"value":1},"output_validation":{"status":"passed"},"middleware_after":{"status":"failed","disposition":"unhandled"},"error_code":"EXECUTION_CANCELLED","execution_count":1,"chunks":[{"value":1}]}
+      "expected": {"reason":"cancelled","output":{"value":1},"output_validation":{"status":"passed"},"middleware_after":{"status":"failed","disposition":"unhandled"},"error_code":"EXECUTION_CANCELLED","execution_count":1,"chunks":[{"value":1}]},
+      "governed_expected": {
+        "reason": "completed",
+        "error_code": null,
+        "middleware_after": {
+          "status": "failed",
+          "disposition": "ignored"
+        }
+      }
     },
     {
       "id": "producer_fails_after_partial_chunk",
@@ -71,7 +151,14 @@
     {
       "id": "producer_recovery_chunk_keeps_failure",
       "input": {"mode":"native","validation":"pass","after":"pass","action":"recover_after_first","chunks":[{"value":1}]},
-      "expected": {"reason":"failed","output":null,"output_validation":{"status":"skipped","reason":"not_reached"},"middleware_after":{"status":"skipped","reason":"not_reached"},"error_code":"MODULE_EXECUTE_ERROR","execution_count":1,"chunks":[{"value":1},{"recovered":true}]}
+      "expected": {"reason":"failed","output":null,"output_validation":{"status":"skipped","reason":"not_reached"},"middleware_after":{"status":"skipped","reason":"not_reached"},"error_code":"MODULE_EXECUTE_ERROR","execution_count":1,"chunks":[{"value":1},{"recovered":true}]},
+      "governed_expected": {
+        "chunks": [
+          {
+            "value": 1
+          }
+        ]
+      }
     },
     {
       "id": "close_before_consuming",
@@ -96,22 +183,64 @@
     {
       "id": "timeout_during_after",
       "input": {"mode":"native","validation":"pass","after":"block","action":"timeout_during_after","chunks":[{"value":1}]},
-      "expected": {"reason":"timed_out","output":{"value":1},"output_validation":{"status":"passed"},"middleware_after":{"status":"skipped","reason":"not_reached"},"error_code":"MODULE_TIMEOUT","execution_count":1,"chunks":[{"value":1}]}
+      "expected": {"reason":"timed_out","output":{"value":1},"output_validation":{"status":"passed"},"middleware_after":{"status":"skipped","reason":"not_reached"},"error_code":"MODULE_TIMEOUT","execution_count":1,"chunks":[{"value":1}]},
+      "governed_expected": {
+        "reason": "completed",
+        "error_code": null,
+        "middleware_after": {
+          "status": "failed",
+          "disposition": "ignored"
+        }
+      }
     },
     {
       "id": "cancel_during_after",
       "input": {"mode":"native","validation":"pass","after":"block","action":"cancel_during_after","chunks":[{"value":1}]},
-      "expected": {"reason":"cancelled","output":{"value":1},"output_validation":{"status":"passed"},"middleware_after":{"status":"skipped","reason":"not_reached"},"error_code":"EXECUTION_CANCELLED","execution_count":1,"chunks":[{"value":1}]}
+      "expected": {"reason":"cancelled","output":{"value":1},"output_validation":{"status":"passed"},"middleware_after":{"status":"skipped","reason":"not_reached"},"error_code":"EXECUTION_CANCELLED","execution_count":1,"chunks":[{"value":1}]},
+      "governed_expected": {
+        "reason": "completed",
+        "error_code": null,
+        "middleware_after": {
+          "status": "failed",
+          "disposition": "ignored"
+        }
+      }
     },
     {
       "id": "fallback_timeout_during_after",
       "input": {"mode":"fallback","validation":"pass","after":"block","action":"timeout_during_after","chunks":[{"value":1}]},
-      "expected": {"reason":"timed_out","output":{"value":1},"output_validation":{"status":"passed"},"middleware_after":{"status":"skipped","reason":"not_reached"},"error_code":"MODULE_TIMEOUT","execution_count":1,"chunks":[]}
+      "expected": {"reason":"timed_out","output":{"value":1},"output_validation":{"status":"passed"},"middleware_after":{"status":"skipped","reason":"not_reached"},"error_code":"MODULE_TIMEOUT","execution_count":1,"chunks":[]},
+      "governed_expected": {
+        "reason": "completed",
+        "error_code": null,
+        "middleware_after": {
+          "status": "failed",
+          "disposition": "ignored"
+        },
+        "chunks": [
+          {
+            "value": 1
+          }
+        ]
+      }
     },
     {
       "id": "fallback_cancel_during_after",
       "input": {"mode":"fallback","validation":"pass","after":"block","action":"cancel_during_after","chunks":[{"value":1}]},
-      "expected": {"reason":"cancelled","output":{"value":1},"output_validation":{"status":"passed"},"middleware_after":{"status":"skipped","reason":"not_reached"},"error_code":"EXECUTION_CANCELLED","execution_count":1,"chunks":[]}
+      "expected": {"reason":"cancelled","output":{"value":1},"output_validation":{"status":"passed"},"middleware_after":{"status":"skipped","reason":"not_reached"},"error_code":"EXECUTION_CANCELLED","execution_count":1,"chunks":[]},
+      "governed_expected": {
+        "reason": "completed",
+        "error_code": null,
+        "middleware_after": {
+          "status": "failed",
+          "disposition": "ignored"
+        },
+        "chunks": [
+          {
+            "value": 1
+          }
+        ]
+      }
     }
   ]
 }

@@ -1,5 +1,5 @@
 site_name: apcore — AI-Perceivable Core
-site_description: An embeddable microframework for application capabilities that agents and code can call.
+site_description: An embeddable, cross-language standard library for application capabilities that agents and code can call.
 site_url: https://apcore.apstack.org/
 repo_url: https://github.com/apstack/apcore
 repo_name: apstack/apcore
@@ -158,9 +158,13 @@ nav:
       - spec/index.md
       - Normative:
           - Protocol Specification: spec/protocol-spec.md
+          - "0.35 Core Contracts (Draft)": spec/0.35-core-contracts.md
+          - "0.35 Migration Ledger": spec/0.35-migration-ledger.md
           - Conformance: spec/conformance.md
           - Type Mapping: spec/type-mapping.md
           - API Surface & Naming: spec/api-surface-conventions.md
+          - API Stability & Compatibility: spec/api-stability.md
+          - Legacy Compatibility Exit: spec/legacy-compatibility-exit.md
       - Reference:
           - Project Scope: SCOPE.md
           - Algorithm Reference: spec/algorithms.md
