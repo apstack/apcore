@@ -154,7 +154,7 @@ describe('Public entry authorizer / EntryScope', () => {
       annotations: createAnnotations({ readonly: true, openWorld: false }),
       execute: () => ({ ok: true }),
     });
-    const bound = compileBoundEntry(registry, publicSpec(), Executor as never, {
+    const bound = compileBoundEntry(registry, publicSpec(), Executor, {
       auditSink: new InMemoryAuditSink(),
     });
     expect(bound.remoteGovernanceReady).toBe(true);
@@ -232,7 +232,7 @@ describe('Public entry authorizer / EntryScope', () => {
       },
     );
     const sink = new InMemoryAuditSink();
-    const bound = compileBoundEntry(registry, publicSpec(), Executor as never, { auditSink: sink });
+    const bound = compileBoundEntry(registry, publicSpec(), Executor, { auditSink: sink });
     await expect(bound.call('pub.read', {})).rejects.toMatchObject({ code: 'ACL_DENIED' });
     expect(execute).not.toHaveBeenCalled();
   });
@@ -273,15 +273,25 @@ describe('Public entry authorizer / EntryScope', () => {
           { moduleId: 'pub.versioned', moduleVersion: '1.0.0', resourceScope: 'scope-1' },
         ],
       }),
-      Executor as never,
+      Executor,
       { auditSink: new InMemoryAuditSink() },
     );
+    await expect(bound.preflight('pub.versioned', {}, undefined, '2.0.0')).resolves.toMatchObject({ valid: false });
+    const allowed = bound.streamWithCompletion('pub.versioned', {}, undefined, '1.0.0');
+    await expect(allowed.chunks.next()).resolves.toMatchObject({ value: { v: '1.0.0' } });
+    await allowed.chunks.next();
+    expect((await allowed.completion).reason).toBe('completed');
+    const denied = bound.streamWithCompletion('pub.versioned', {}, undefined, '2.0.0');
+    await expect(denied.chunks.next()).rejects.toMatchObject({ code: 'ACL_DENIED' });
+    expect((await denied.completion).executionState).toBe('not_executed');
     await expect(bound.call('pub.versioned', {}, undefined, '2.0.0')).rejects.toMatchObject({
       code: 'ACL_DENIED',
     });
     await expect(bound.call('pub.versioned', {}, undefined, '1.0.0')).resolves.toEqual({
       v: '1.0.0',
     });
+    await bound.close();
+    expect(() => bound.streamWithCompletion('pub.versioned')).toThrow(/closed/);
   });
 
   it('denies destructive modules that merely hide behind metadata on a public entry', async () => {
@@ -299,7 +309,7 @@ describe('Public entry authorizer / EntryScope', () => {
       undefined,
       { annotations: { destructive: false } },
     );
-    const bound = compileBoundEntry(registry, publicSpec(), Executor as never, {
+    const bound = compileBoundEntry(registry, publicSpec(), Executor, {
       auditSink: new InMemoryAuditSink(),
     });
     await expect(bound.call('pub.read', {})).rejects.toMatchObject({ code: 'ACL_DENIED' });
@@ -325,7 +335,7 @@ describe('Public entry authorizer / EntryScope', () => {
     const bound = compileBoundEntry(
       registry,
       publicSpec({ allowedTargets: ['pub.read', 'pub.hidden'] }),
-      Executor as never,
+      Executor,
       { auditSink: new InMemoryAuditSink() },
     );
     const page = bound.discover();
@@ -354,7 +364,7 @@ describe('Public entry authorizer / EntryScope', () => {
     };
     const bound = new BoundEntry({
       registry,
-      executor: fakeExecutor as never,
+      executor: fakeExecutor,
       scope,
     });
     const identity = createIdentity('u1', 'user', ['r']);
@@ -399,7 +409,7 @@ describe('Public entry authorizer / EntryScope', () => {
         clock: new FakeClock(10),
       },
     };
-    const bound = new BoundEntry({ registry, executor: fakeExecutor as never, scope });
+    const bound = new BoundEntry({ registry, executor: fakeExecutor, scope });
     const ctx = Context.create(createIdentity('u1', 'user')).withIdempotencyKey('idem-be');
     const outcome = (await bound.invoke('pub.denied', {}, ctx)) as Record<string, unknown>;
     expect(outcome['error']).toMatchObject({ code: 'ACL_DENIED' });
@@ -746,4 +756,46 @@ describe('Standard Schema validation uses the injected Clock and timeout reason'
     expect(outcome).toMatchObject({ code: 'MODULE_TIMEOUT' });
     expect((capturedToken as CancelToken | null)?.reason).toBe('timeout');
   }, 2000);
+});
+
+describe('slot metadata and drain timers', () => {
+  const mod = (name: string, requiresApproval = false) => ({
+    description: name, tags: [name], annotations: createAnnotations({ requiresApproval }),
+    inputSchema: { type: 'object' }, outputSchema: { type: 'object' }, execute: () => ({}),
+  });
+
+  it('recomputes module declarations and retains only explicit overrides', async () => {
+    const registry = new Registry();
+    await registry.register('demo.meta', mod('old', true));
+    const overrides = { tags: ['host'], annotations: { requires_approval: true } };
+    await registry.registerVersionSlot('demo.meta', mod('old'), '2.0.0', overrides);
+    overrides.annotations.requires_approval = false;
+    overrides.tags.length = 0;
+    registry.replace('demo.meta', mod('new'));
+    registry.replace('demo.meta', mod('new'), '2.0.0');
+    const executor = new Executor({
+      registry, authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink(),
+    });
+    expect((await executor.validate('demo.meta', {})).requiresApproval).toBe(false);
+    expect((await executor.validate('demo.meta', {}, null, '2.0.0')).requiresApproval).toBe(true);
+    expect(registry.getDefinition('demo.meta')).toMatchObject({
+      description: 'new', tags: ['new'], annotations: { requiresApproval: false },
+    });
+    expect(registry.resolveSlotSnapshot('demo.meta', '2.0.0').descriptor).toMatchObject({
+      description: 'new', tags: ['host'], annotations: { requiresApproval: true },
+    });
+  });
+
+  it('cancels the timer when the last lease drains first', async () => {
+    const registry = new Registry();
+    await registry.register('demo.drain', mod('sample'));
+    const handle = registry.currentGenerationHandle('demo.drain');
+    const lease = registry.acquireGenerationLease(handle);
+    const clock = new FakeClock();
+    const timer = vi.spyOn(clock, 'sleepUntilMs');
+    const drained = registry.waitForDrain(handle, 100, clock);
+    lease.release();
+    expect(await drained).toBe(true);
+    expect(timer.mock.calls[0][1]?.aborted).toBe(true);
+  });
 });

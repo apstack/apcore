@@ -756,7 +756,7 @@ function makeAuditRecord(params: {
     commitState: params.commitState ?? 'not_applicable',
     outcome: params.outcome,
     errorCode: params.errorCode,
-    durationMs: Math.max(0, nowMs - params.startMs),
+    durationMs: params.phase === 'intent' ? 0 : Math.max(0, nowMs - params.startMs),
     monotonicMs: nowMs,
     wallUtcMs: params.clock.wallUtcMs(),
   });
@@ -2485,6 +2485,25 @@ async function closeResourceLeases(
   }
 }
 
+// Track the first potentially side-effecting operation, even if it never returns.
+interface Step9Boundary {
+  started: boolean;
+  check(): void;
+}
+
+function step9Boundary(
+  moduleId: string, context: Context, clock: Clock, deadlineMs: number | null, budgetMs: number,
+): Step9Boundary {
+  return {
+    started: false,
+    check() {
+      const token = context.cancelToken;
+      if (deadlineMs !== null && clock.monotonicMs() >= deadlineMs) token?.cancel('timeout');
+      if (token?.isCancelled) throw buildDeadlineRaceError(moduleId, context, budgetMs);
+    },
+  };
+}
+
 async function openStep9Resources(params: {
   config: GovernedConfig;
   context: Context;
@@ -2493,6 +2512,7 @@ async function openStep9Resources(params: {
   generation: number;
   deadlineMs: number | null;
   isStream: boolean;
+  boundary: Step9Boundary;
 }): Promise<{ opened: ResourceLease[]; uow: UnitOfWork | null; initialCommitState: CommitState }> {
   const { config, context, moduleId, attemptId, generation, deadlineMs, isStream } = params;
   const uowFactory = config.unitOfWorkFactory as UnitOfWorkFactory | null | undefined;
@@ -2521,11 +2541,11 @@ async function openStep9Resources(params: {
   const injected = new Map<string, unknown>();
   const initialCommitState: CommitState = uowFactory != null ? 'not_started' : 'not_applicable';
 
+  let uow: UnitOfWork | null = null;
+  let beginningTransaction = false;
   try {
     for (const factory of factories) {
-      if (scope.cancelToken.isCancelled) {
-        throw new ExecutionCancelledError('Execution was cancelled', scope.cancelToken.reason);
-      }
+      params.boundary.check();
       const key = factory.injectKey;
       if (injected.has(key.name)) {
         throw new Error(`Duplicate InjectKey registered: '${key.name}'`);
@@ -2537,34 +2557,15 @@ async function openStep9Resources(params: {
         }
       }
       const roMap = createReadonlyResourceMap(injected, deps);
+      params.boundary.started = true;
       const rLease = await factory.open(scope, roMap);
       opened.push(rLease);
       injected.set(key.name, rLease.value);
-      if (scope.cancelToken.isCancelled) {
-        throw new ExecutionCancelledError('Execution was cancelled', scope.cancelToken.reason);
-      }
+      params.boundary.check();
     }
-  } catch (err) {
-    const isCancel = err instanceof ExecutionCancelledError;
-    await closeResourceLeases(opened, isCancel ? 'cancelled' : 'acquisition_failed');
-    context._setInjectedResources(new Map());
-    if (isCancel) throw err;
-    throw new ModuleError(
-      'RESOURCE_ACQUISITION_FAILED',
-      'ResourceFactory acquisition failed',
-      undefined,
-      err instanceof Error ? err : undefined,
-      context.traceId,
-      true,
-    );
-  }
-
-  let uow: UnitOfWork | null = null;
-  if (uowFactory != null) {
-    try {
-      if (scope.cancelToken.isCancelled) {
-        throw new ExecutionCancelledError('Execution was cancelled', scope.cancelToken.reason);
-      }
+    if (uowFactory != null) {
+      beginningTransaction = true;
+      params.boundary.check();
       const key = uowFactory.injectKey;
       if (injected.has(key.name)) {
         throw new Error(`Duplicate InjectKey for UnitOfWork: '${key.name}'`);
@@ -2578,23 +2579,25 @@ async function openStep9Resources(params: {
         }
       }
       const roMap = createReadonlyResourceMap(injected, deps);
+      params.boundary.started = true;
       uow = await uowFactory.begin(scope, roMap);
       // Bind ONLY the restricted business view (uow.value), never the UnitOfWork controller.
       injected.set(key.name, uow.value);
-    } catch (err) {
-      const isCancel = err instanceof ExecutionCancelledError;
-      await closeResourceLeases(opened, isCancel ? 'cancelled' : 'acquisition_failed');
-      context._setInjectedResources(new Map());
-      if (isCancel) throw err;
-      throw new ModuleError(
-        'TRANSACTION_BEGIN_FAILED',
-        'UnitOfWork begin failed',
-        undefined,
-        err instanceof Error ? err : undefined,
-        context.traceId,
-        true,
-      );
     }
+  } catch (err) {
+    const interrupted = err instanceof ExecutionCancelledError || err instanceof CallBudgetExceededError;
+    const reason = err instanceof ModuleTimeoutError ? 'timeout' : interrupted ? 'cancelled' : 'acquisition_failed';
+    await closeResourceLeases(opened, reason);
+    context._setInjectedResources(new Map());
+    if (reason !== 'acquisition_failed') throw err;
+    throw new ModuleError(
+      beginningTransaction ? 'TRANSACTION_BEGIN_FAILED' : 'RESOURCE_ACQUISITION_FAILED',
+      beginningTransaction ? 'UnitOfWork begin failed' : 'ResourceFactory acquisition failed',
+      undefined,
+      err instanceof Error ? err : undefined,
+      context.traceId,
+      true,
+    );
   }
 
   context._setInjectedResources(injected);
@@ -3010,7 +3013,7 @@ async function settleOutcome(params: {
       auditStatus,
       errorCode: obsErrCode,
       errorMessage: sanitizeErrorMessage(obsErrCode, rawObsMsg),
-      durationMs: outcomeRecord.durationMs,
+      durationMs: context.executionDurationMs,
       redactedInputs: deepClone(snapshot.redactedInputs),
       redactedOutput: redactedOut === null ? null : deepClone(redactedOut),
     };
@@ -3187,15 +3190,9 @@ export async function runGovernedCall(params: {
 
     try {
       const { deadlineMs, budgetMs } = executionDeadline(execCtx, clock, timeoutMs);
-      const checkBeforeDispatch = (): void => {
-        if (deadlineMs !== null && clock.monotonicMs() >= deadlineMs) derivedToken.cancel('timeout');
-        if (derivedToken.isCancelled) {
-          throw buildDeadlineRaceError(moduleId, execCtx, budgetMs, retryable);
-        }
-      };
-
+      const boundary = step9Boundary(moduleId, execCtx, clock, deadlineMs, budgetMs);
       try {
-        checkBeforeDispatch();
+        boundary.check();
         // Start the budget before Step 9 can open resources or begin a transaction.
         finishBudget = budget?.commit() ?? null;
         const res = await openStep9Resources({
@@ -3206,20 +3203,17 @@ export async function runGovernedCall(params: {
           generation: handle.generation,
           deadlineMs,
           isStream: false,
+          boundary,
         });
         openedResources = res.opened;
         uow = res.uow;
         initialCommitState = res.initialCommitState;
-        checkBeforeDispatch();
+        boundary.check();
       } catch (resErr) {
         budget?.release();
         const errObj = resErr instanceof Error ? resErr : new Error(String(resErr));
         moduleError = errObj;
-        const unknownState =
-          errObj instanceof ModuleError &&
-          (errObj.code === 'RESOURCE_ACQUISITION_FAILED' ||
-            errObj.code === 'TRANSACTION_BEGIN_FAILED');
-        executionState = unknownState ? 'unknown' : 'not_executed';
+        executionState = boundary.started ? 'unknown' : 'not_executed';
         moduleOutcome = errObj instanceof ExecutionCancelledError ? 'cancelled' : 'unknown';
       }
 
@@ -3699,287 +3693,260 @@ export async function* runGovernedStream(params: {
 
     try {
       const { deadlineMs, budgetMs } = executionDeadline(execCtx, clock, timeoutMs);
-      const deadlineExpired = deadlineMs !== null && clock.monotonicMs() >= deadlineMs;
-      if (deadlineExpired || derivedToken.isCancelled) {
+      const boundary = step9Boundary(moduleId, execCtx, clock, deadlineMs, budgetMs);
+      try {
+        boundary.check();
+        finishBudget = budget?.commit() ?? null;
+        const res = await openStep9Resources({
+          config,
+          context: execCtx,
+          moduleId,
+          attemptId,
+          generation: handle.generation,
+          deadlineMs,
+          isStream: true,
+          boundary,
+        });
+        openedResources = res.opened;
+        boundary.check();
+      } catch (resErr) {
         budget?.release();
-        if (deadlineExpired) derivedToken.cancel('timeout');
-        const dlErr = buildDeadlineRaceError(moduleId, execCtx, budgetMs);
-        moduleError = dlErr;
-        executionState = 'not_executed';
-        moduleOutcome = dlErr instanceof ExecutionCancelledError ? 'cancelled' : 'unknown';
+        moduleError = resErr instanceof Error ? resErr : new Error(String(resErr));
+        executionState = boundary.started ? 'unknown' : 'not_executed';
+        moduleOutcome = moduleError instanceof ExecutionCancelledError ? 'cancelled' : 'unknown';
         finishedNormally = true;
-      } else {
-        let resourceError: Error | null = null;
+      }
+      if (moduleError === null) {
+        execStartMs = clock.monotonicMs();
+        moduleStarted = true;
+        const validateStreamChunk = compileStreamChunkValidator(
+          mod['outputSchema'] ?? mod['output_schema'],
+        );
         try {
-          finishBudget = budget?.commit() ?? null;
-          const res = await openStep9Resources({
-            config,
-            context: execCtx,
-            moduleId,
-            attemptId,
-            generation: handle.generation,
-            deadlineMs,
-            isStream: true,
-          });
-          openedResources = res.opened;
-        } catch (resErr) {
-          budget?.release();
-          resourceError = resErr instanceof Error ? resErr : new Error(String(resErr));
-          moduleError = resourceError;
-          const resourceUnknown =
-            resourceError instanceof ModuleError &&
-            (resourceError.code === 'RESOURCE_ACQUISITION_FAILED' ||
-              resourceError.code === 'TRANSACTION_BEGIN_FAILED' ||
-              resourceError.code === 'TRANSACTION_ROLLBACK_FAILED');
-          executionState = resourceUnknown ? 'unknown' : 'not_executed';
-          moduleOutcome =
-            resourceError instanceof ExecutionCancelledError ? 'cancelled' : 'unknown';
-          finishedNormally = true;
-        }
-        if (resourceError === null) {
-          const deadlineExpiredAfterResources =
-            deadlineMs !== null && clock.monotonicMs() >= deadlineMs;
-          if (deadlineExpiredAfterResources || derivedToken.isCancelled) {
-            budget?.release();
-            if (deadlineExpiredAfterResources) derivedToken.cancel('timeout');
-            moduleError = buildDeadlineRaceError(moduleId, execCtx, 0, retryable);
-            executionState = 'not_executed';
-            moduleOutcome =
-              moduleError instanceof ExecutionCancelledError ? 'cancelled' : 'unknown';
-            finishedNormally = true;
-          } else {
-          execStartMs = clock.monotonicMs();
-          moduleStarted = true;
-          const validateStreamChunk = compileStreamChunkValidator(
-            mod['outputSchema'] ?? mod['output_schema'],
-          );
-          try {
-            if (isNativeStream) {
-              const gen = (
-                streamFn as (
-                  args: Record<string, unknown>,
-                  ctx: Context,
-                ) => AsyncIterable<Record<string, unknown>>
-              ).call(mod, deepClone(snapshot.inputs), execCtx);
-              const iter = gen[Symbol.asyncIterator]();
-              let chunkIndex = 0;
-              let pullTimedOutOrCancelled = false;
-              let pendingNextPromise: Promise<unknown> | null = null;
-              try {
-                while (true) {
-                  const deadlineExpired = deadlineMs !== null && clock.monotonicMs() >= deadlineMs;
-                  if (deadlineExpired || derivedToken.isCancelled) {
-                    pullTimedOutOrCancelled = true;
-                    if (deadlineExpired) derivedToken.cancel('timeout');
-                    throw buildDeadlineRaceError(moduleId, execCtx, budgetMs, retryable);
-                  }
-                  const nextPromise = iter.next();
-                  if (derivedToken.isCancelled) {
-                    pullTimedOutOrCancelled = true;
-                    pendingNextPromise = nextPromise.then(
-                      () => {},
-                      () => {},
-                    );
-                    throw buildDeadlineRaceError(moduleId, execCtx, budgetMs, retryable);
-                  }
-                  let gotNext = false;
-                  const nextRacer = nextPromise.then((result) => {
-                    gotNext = true;
-                    return { kind: 'ok' as const, result };
-                  });
-                  let onAbort!: () => void;
-                  const cancelled = new Promise<{ kind: 'cancelled' }>((resolve) => {
-                    onAbort = () => resolve({ kind: 'cancelled' });
-                    derivedToken.signal.addEventListener('abort', onAbort, { once: true });
-                  });
-                  const deadlineWait = deadlineMs === null ? null : new AbortController();
-                  const racers: Array<
-                    Promise<
-                      | { kind: 'ok'; result: IteratorResult<Record<string, unknown>> }
-                      | { kind: 'timeout' }
-                      | { kind: 'cancelled' }
-                    >
-                  > = [nextRacer, cancelled];
-                  let raced;
-                  try {
-                    if (deadlineMs !== null) {
-                      racers.push(
-                        clock
-                          .sleepUntilMs(deadlineMs, deadlineWait?.signal)
-                          .then(() => ({ kind: 'timeout' as const })),
-                      );
-                    }
-                    raced = await Promise.race(racers);
-                  } finally {
-                    deadlineWait?.abort();
-                    derivedToken.signal.removeEventListener('abort', onAbort);
-                  }
-                  if (raced.kind !== 'ok' && !gotNext) {
-                    nextRacer.catch(() => {});
-                    pullTimedOutOrCancelled = true;
-                    pendingNextPromise = nextPromise.then(
-                      () => {},
-                      () => {},
-                    );
-                    if (raced.kind === 'timeout' && !derivedToken.isCancelled)
-                      derivedToken.cancel('timeout');
-                    throw buildDeadlineRaceError(moduleId, execCtx, budgetMs, retryable);
-                  }
-                  const iterResult =
-                    raced.kind === 'ok' ? raced.result : { done: true, value: undefined };
-                  if (iterResult.done) break;
-                  const chunk = normalizeModuleObject(iterResult.value);
-                  derivedToken.check();
-                  if (chunk === null) {
-                    const value = iterResult.value;
-                    const type =
-                      value === null
-                        ? 'null'
-                        : Array.isArray(value)
-                          ? 'array'
-                          : typeof value === 'boolean'
-                            ? 'bool'
-                            : typeof value;
-                    throw new InvalidInputError(
-                      `Streaming chunk at index ${chunkIndex} is not a JSON object`,
-                      {
-                        details: {
-                          code: 'STREAM_CHUNK_NOT_OBJECT',
-                          chunk_index: chunkIndex,
-                          actual_type: type,
-                        },
-                      },
-                    );
-                  }
-                  try {
-                    validateStreamChunk?.(chunk);
-                  } catch (valErr) {
-                    deepMergeChunk(accumulated, chunk, 0, params.mergeDepthCap);
-                    params.observation?.recordGovernedOutput(deepClone(accumulated), false);
-                    throw valErr;
-                  }
-                  deepMergeChunk(accumulated, chunk, 0, params.mergeDepthCap);
-                  chunkIndex += 1;
-                  yield deepClone(chunk);
-                }
-              } finally {
-                const teardownWaiters: Array<Promise<unknown>> = [];
-                if (pendingNextPromise !== null) {
-                  teardownWaiters.push(pendingNextPromise);
-                }
-                if (typeof iter.return === 'function') {
-                  try {
-                    const retPromise = Promise.resolve(iter.return());
-                    if (pullTimedOutOrCancelled) {
-                      teardownWaiters.push(
-                        retPromise.then(
-                          () => {},
-                          () => {},
-                        ),
-                      );
-                    } else {
-                      await retPromise;
-                    }
-                  } catch (closeErr) {
-                    if (moduleError === null) {
-                      moduleError =
-                        closeErr instanceof Error ? closeErr : new Error(String(closeErr));
-                      executionState = 'executed';
-                      moduleOutcome = 'error';
-                    }
-                  }
-                }
-                if (teardownWaiters.length > 0) {
-                  let allSettled = false;
-                  const combined = Promise.all(teardownWaiters).then(() => {
-                    allSettled = true;
-                  });
-                  await Promise.resolve();
-                  if (!allSettled) {
-                    // Keep the generation lease pinned until BOTH pending next() and return() settle.
-                    pendingReturnCleanup = combined;
-                  }
-                }
-              }
-            } else {
-              const executeFn = mod['execute'] as (
+          if (isNativeStream) {
+            const gen = (
+              streamFn as (
                 args: Record<string, unknown>,
                 ctx: Context,
-              ) => Record<string, unknown> | Promise<Record<string, unknown>>;
-              const execPromise = Promise.resolve(
-                executeFn.call(mod, deepClone(snapshot.inputs), execCtx),
-              );
-              if (derivedToken.isCancelled) {
-                pendingReturnCleanup = execPromise.then(
-                  () => {},
-                  () => {},
-                );
-                throw buildDeadlineRaceError(moduleId, execCtx, budgetMs, retryable);
-              }
-              const execution = execPromise.then((value) => ({ kind: 'ok' as const, value }));
-              let onAbort!: () => void;
-              const cancelled = new Promise<{ kind: 'cancelled' }>((resolve) => {
-                onAbort = () => resolve({ kind: 'cancelled' });
-                derivedToken.signal.addEventListener('abort', onAbort, { once: true });
-              });
-              const deadlineWait = deadlineMs === null ? null : new AbortController();
-              const racers: Array<
-                Promise<
-                  | { kind: 'ok'; value: Record<string, unknown> }
-                  | { kind: 'timeout' }
-                  | { kind: 'cancelled' }
-                >
-              > = [execution, cancelled];
-              let raced;
-              try {
-                if (deadlineMs !== null) {
-                  racers.push(
-                    clock
-                      .sleepUntilMs(deadlineMs, deadlineWait?.signal)
-                      .then(() => ({ kind: 'timeout' as const })),
+              ) => AsyncIterable<Record<string, unknown>>
+            ).call(mod, deepClone(snapshot.inputs), execCtx);
+            const iter = gen[Symbol.asyncIterator]();
+            let chunkIndex = 0;
+            let pullTimedOutOrCancelled = false;
+            let pendingNextPromise: Promise<unknown> | null = null;
+            try {
+              while (true) {
+                const deadlineExpired = deadlineMs !== null && clock.monotonicMs() >= deadlineMs;
+                if (deadlineExpired || derivedToken.isCancelled) {
+                  pullTimedOutOrCancelled = true;
+                  if (deadlineExpired) derivedToken.cancel('timeout');
+                  throw buildDeadlineRaceError(moduleId, execCtx, budgetMs, retryable);
+                }
+                const nextPromise = iter.next();
+                if (derivedToken.isCancelled) {
+                  pullTimedOutOrCancelled = true;
+                  pendingNextPromise = nextPromise.then(
+                    () => {},
+                    () => {},
+                  );
+                  throw buildDeadlineRaceError(moduleId, execCtx, budgetMs, retryable);
+                }
+                let gotNext = false;
+                const nextRacer = nextPromise.then((result) => {
+                  gotNext = true;
+                  return { kind: 'ok' as const, result };
+                });
+                let onAbort!: () => void;
+                const cancelled = new Promise<{ kind: 'cancelled' }>((resolve) => {
+                  onAbort = () => resolve({ kind: 'cancelled' });
+                  derivedToken.signal.addEventListener('abort', onAbort, { once: true });
+                });
+                const deadlineWait = deadlineMs === null ? null : new AbortController();
+                const racers: Array<
+                  Promise<
+                    | { kind: 'ok'; result: IteratorResult<Record<string, unknown>> }
+                    | { kind: 'timeout' }
+                    | { kind: 'cancelled' }
+                  >
+                > = [nextRacer, cancelled];
+                let raced;
+                try {
+                  if (deadlineMs !== null) {
+                    racers.push(
+                      clock
+                        .sleepUntilMs(deadlineMs, deadlineWait?.signal)
+                        .then(() => ({ kind: 'timeout' as const })),
+                    );
+                  }
+                  raced = await Promise.race(racers);
+                } finally {
+                  deadlineWait?.abort();
+                  derivedToken.signal.removeEventListener('abort', onAbort);
+                }
+                if (raced.kind !== 'ok' && !gotNext) {
+                  nextRacer.catch(() => {});
+                  pullTimedOutOrCancelled = true;
+                  pendingNextPromise = nextPromise.then(
+                    () => {},
+                    () => {},
+                  );
+                  if (raced.kind === 'timeout' && !derivedToken.isCancelled)
+                    derivedToken.cancel('timeout');
+                  throw buildDeadlineRaceError(moduleId, execCtx, budgetMs, retryable);
+                }
+                const iterResult =
+                  raced.kind === 'ok' ? raced.result : { done: true, value: undefined };
+                if (iterResult.done) break;
+                const chunk = normalizeModuleObject(iterResult.value);
+                derivedToken.check();
+                if (chunk === null) {
+                  const value = iterResult.value;
+                  const type =
+                    value === null
+                      ? 'null'
+                      : Array.isArray(value)
+                        ? 'array'
+                        : typeof value === 'boolean'
+                          ? 'bool'
+                          : typeof value;
+                  throw new InvalidInputError(
+                    `Streaming chunk at index ${chunkIndex} is not a JSON object`,
+                    {
+                      details: {
+                        code: 'STREAM_CHUNK_NOT_OBJECT',
+                        chunk_index: chunkIndex,
+                        actual_type: type,
+                      },
+                    },
                   );
                 }
-                raced = await Promise.race(racers);
-              } finally {
-                deadlineWait?.abort();
-                derivedToken.signal.removeEventListener('abort', onAbort);
+                try {
+                  validateStreamChunk?.(chunk);
+                } catch (valErr) {
+                  deepMergeChunk(accumulated, chunk, 0, params.mergeDepthCap);
+                  params.observation?.recordGovernedOutput(deepClone(accumulated), false);
+                  throw valErr;
+                }
+                deepMergeChunk(accumulated, chunk, 0, params.mergeDepthCap);
+                chunkIndex += 1;
+                yield deepClone(chunk);
               }
-              if (raced.kind !== 'ok') {
-                // Keep the generation lease until the original execution settles.
-                execution.catch(() => {});
-                pendingReturnCleanup = execPromise.then(
-                  () => {},
-                  () => {},
-                );
-                if (raced.kind === 'timeout' && !derivedToken.isCancelled)
-                  derivedToken.cancel('timeout');
-                throw buildDeadlineRaceError(moduleId, execCtx, budgetMs, retryable);
+            } finally {
+              const teardownWaiters: Array<Promise<unknown>> = [];
+              if (pendingNextPromise !== null) {
+                teardownWaiters.push(pendingNextPromise);
               }
-              deepMergeChunk(
-                accumulated,
-                normalizeUnaryOutput(moduleId, raced.value),
-                0,
-                params.mergeDepthCap,
+              if (typeof iter.return === 'function') {
+                try {
+                  const retPromise = Promise.resolve(iter.return());
+                  if (pullTimedOutOrCancelled) {
+                    teardownWaiters.push(
+                      retPromise.then(
+                        () => {},
+                        () => {},
+                      ),
+                    );
+                  } else {
+                    await retPromise;
+                  }
+                } catch (closeErr) {
+                  if (moduleError === null) {
+                    moduleError =
+                      closeErr instanceof Error ? closeErr : new Error(String(closeErr));
+                    executionState = 'executed';
+                    moduleOutcome = 'error';
+                  }
+                }
+              }
+              if (teardownWaiters.length > 0) {
+                let allSettled = false;
+                const combined = Promise.all(teardownWaiters).then(() => {
+                  allSettled = true;
+                });
+                await Promise.resolve();
+                if (!allSettled) {
+                  // Keep the generation lease pinned until BOTH pending next() and return() settle.
+                  pendingReturnCleanup = combined;
+                }
+              }
+            }
+          } else {
+            const executeFn = mod['execute'] as (
+              args: Record<string, unknown>,
+              ctx: Context,
+            ) => Record<string, unknown> | Promise<Record<string, unknown>>;
+            const execPromise = Promise.resolve(
+              executeFn.call(mod, deepClone(snapshot.inputs), execCtx),
+            );
+            if (derivedToken.isCancelled) {
+              pendingReturnCleanup = execPromise.then(
+                () => {},
+                () => {},
               );
+              throw buildDeadlineRaceError(moduleId, execCtx, budgetMs, retryable);
             }
-            if (moduleError !== null) throw moduleError;
-            executionState = 'executed';
-            moduleOutcome = 'ok';
-            finishedNormally = true;
-          } catch (err) {
-            finishedNormally = true;
-            moduleError = normalizeExecutionError(err, moduleId, execCtx, budgetMs, retryable);
-            if (moduleError instanceof ExecutionCancelledError) {
-              executionState = 'unknown';
-              moduleOutcome = 'cancelled';
-            } else if (moduleError instanceof ModuleTimeoutError) {
-              executionState = 'unknown';
-              moduleOutcome = 'error';
-            } else {
-              executionState = 'executed';
-              moduleOutcome = 'error';
+            const execution = execPromise.then((value) => ({ kind: 'ok' as const, value }));
+            let onAbort!: () => void;
+            const cancelled = new Promise<{ kind: 'cancelled' }>((resolve) => {
+              onAbort = () => resolve({ kind: 'cancelled' });
+              derivedToken.signal.addEventListener('abort', onAbort, { once: true });
+            });
+            const deadlineWait = deadlineMs === null ? null : new AbortController();
+            const racers: Array<
+              Promise<
+                | { kind: 'ok'; value: Record<string, unknown> }
+                | { kind: 'timeout' }
+                | { kind: 'cancelled' }
+              >
+            > = [execution, cancelled];
+            let raced;
+            try {
+              if (deadlineMs !== null) {
+                racers.push(
+                  clock
+                    .sleepUntilMs(deadlineMs, deadlineWait?.signal)
+                    .then(() => ({ kind: 'timeout' as const })),
+                );
+              }
+              raced = await Promise.race(racers);
+            } finally {
+              deadlineWait?.abort();
+              derivedToken.signal.removeEventListener('abort', onAbort);
             }
+            if (raced.kind !== 'ok') {
+              // Keep the generation lease until the original execution settles.
+              execution.catch(() => {});
+              pendingReturnCleanup = execPromise.then(
+                () => {},
+                () => {},
+              );
+              if (raced.kind === 'timeout' && !derivedToken.isCancelled)
+                derivedToken.cancel('timeout');
+              throw buildDeadlineRaceError(moduleId, execCtx, budgetMs, retryable);
+            }
+            deepMergeChunk(
+              accumulated,
+              normalizeUnaryOutput(moduleId, raced.value),
+              0,
+              params.mergeDepthCap,
+            );
           }
+          if (moduleError !== null) throw moduleError;
+          executionState = 'executed';
+          moduleOutcome = 'ok';
+          finishedNormally = true;
+        } catch (err) {
+          finishedNormally = true;
+          moduleError = normalizeExecutionError(err, moduleId, execCtx, budgetMs, retryable);
+          if (moduleError instanceof ExecutionCancelledError) {
+            executionState = 'unknown';
+            moduleOutcome = 'cancelled';
+          } else if (moduleError instanceof ModuleTimeoutError) {
+            executionState = 'unknown';
+            moduleOutcome = 'error';
+          } else {
+            executionState = 'executed';
+            moduleOutcome = 'error';
           }
         }
       }

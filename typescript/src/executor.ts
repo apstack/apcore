@@ -1186,8 +1186,9 @@ export class Executor {
     moduleId: string,
     inputs?: Record<string, unknown> | null,
     context?: Context | null,
+    versionHint?: string | null,
   ): Promise<PreflightResult> {
-    return this._validate(moduleId, inputs, context);
+    return this._validate(moduleId, inputs, context, undefined, versionHint);
   }
 
   /** @internal Preflight a typed handle against its original registration. */
@@ -1205,6 +1206,7 @@ export class Executor {
     inputs: Record<string, unknown> | null | undefined,
     context: Context | null | undefined,
     declaration?: BoundDeclaration,
+    versionHint?: string | null,
   ): Promise<PreflightResult> {
     this.sealExecutionExtensions();
     const checks: PreflightCheckResult[] = [];
@@ -1243,6 +1245,7 @@ export class Executor {
       moduleId,
       inputs,
       context: validateCtx,
+      versionHint,
       declaration,
       ...settings,
     });

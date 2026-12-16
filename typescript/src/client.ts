@@ -352,8 +352,9 @@ export class APCore {
     moduleId: string,
     inputs?: Record<string, unknown> | null,
     context?: Context | null,
+    versionHint?: string | null,
   ): Promise<PreflightResult> {
-    return this.executor.validate(moduleId, inputs, context);
+    return this.executor.validate(moduleId, inputs, context, versionHint);
   }
 
   listCallable(context: Context | null = null, options: CapabilitySearchOptions = {}): CapabilityPage {

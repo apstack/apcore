@@ -10,6 +10,8 @@ import { AllowAllAuthorizer, type AccessDecision, type AuthorizationRequest, typ
 import type { ApprovalHandler } from './approval.js';
 import type { Clock } from './clock.js';
 import type { ExecutorSettings } from './executor-settings.js';
+import type { StreamExecution } from './stream-completion.js';
+import type { Context } from './context.js';
 import { Executor } from './executor.js';
 import type { InputNormalizer } from './governed.js';
 import type { ExecutionPolicy } from './policy.js';
@@ -429,7 +431,7 @@ export function projectSafeOutcomeForModel(outcome: {
 
 export interface BoundEntryTargetExecutor {
   listCallable(context?: unknown, options?: unknown): { readonly items: readonly { readonly moduleId: string }[]; readonly nextCursor?: string | null; readonly totalCount?: number };
-  validate(moduleId: string, inputs?: Record<string, unknown> | null, context?: unknown): Promise<unknown>;
+  validate(moduleId: string, inputs?: Record<string, unknown> | null, context?: unknown, versionHint?: string | null): Promise<unknown>;
   invoke(moduleId: string, inputs?: Record<string, unknown> | null, context?: unknown, versionHint?: string | null): Promise<unknown>;
   call(moduleId: string, inputs?: Record<string, unknown> | null, context?: unknown, versionHint?: string | null): Promise<Record<string, unknown>>;
 }
@@ -503,7 +505,7 @@ function resolveTargetGovernance(
   }
   const declared = hasOverrideAnnotations
     ? override.annotations
-    : typeof registry.getDeclaredAnnotations === 'function'
+    : slotVersion === null && typeof registry.getDeclaredAnnotations === 'function'
       ? registry.getDeclaredAnnotations(moduleId)
       : (descriptor?.annotations ?? null);
   const annotations = governanceUnion(liveAnnotations, declared) as ScopeGovernanceAnnotations;
@@ -704,7 +706,7 @@ export interface CompileBoundEntryOptions {
 export function compileBoundEntry(
   registry: Registry,
   spec: EntrySpec,
-  executorCtor: new (opts: Record<string, unknown>) => BoundEntryTargetExecutor,
+  executorCtor: new (opts: ConstructorParameters<typeof Executor>[0]) => BoundEntryTargetExecutor,
   opts: CompileBoundEntryOptions = {},
 ): BoundEntry {
   const mode = spec.mode ?? 'local';
@@ -932,9 +934,10 @@ export class BoundEntry {
     moduleId: string,
     inputs?: Record<string, unknown> | null,
     context?: unknown,
+    versionHint?: string | null,
   ): Promise<unknown> {
     this._ensureOpen();
-    if (!this._targetAllowedByScope(moduleId)) {
+    if (!this._targetAllowedByScope(moduleId, versionHint)) {
       return {
         valid: false,
         checks: [
@@ -946,7 +949,7 @@ export class BoundEntry {
         ],
       };
     }
-    return this._executor.validate(moduleId, inputs, context);
+    return this._executor.validate(moduleId, inputs, context, versionHint);
   }
 
   private _scopeDeniedContext(context: unknown): {
@@ -1114,6 +1117,29 @@ export class BoundEntry {
       outcome.traceId,
       false,
     );
+  }
+
+  /** Only a scope-bound executor can enforce the entry at lazy stream admission. */
+  streamWithCompletion(
+    moduleId: string,
+    inputs?: Record<string, unknown> | null,
+    context?: Context | null,
+    versionHint?: string | null,
+  ): StreamExecution {
+    this._ensureOpen();
+    if (!(this._executor instanceof Executor) || !this._executorEnforcesScope()) {
+      throw new AssemblyConfigError('Streaming requires an executor bound to this entry scope');
+    }
+    return this._executor.streamWithCompletion(moduleId, inputs, context, versionHint);
+  }
+
+  stream(
+    moduleId: string,
+    inputs?: Record<string, unknown> | null,
+    context?: Context | null,
+    versionHint?: string | null,
+  ): StreamExecution['chunks'] {
+    return this.streamWithCompletion(moduleId, inputs, context, versionHint).chunks;
   }
 
   async close(): Promise<void> {

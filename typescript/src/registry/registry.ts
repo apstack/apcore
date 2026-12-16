@@ -162,6 +162,7 @@ function outputSchemaDigest(schema: Record<string, unknown>): string {
 
 /** @internal Registration state used to compensate for a failed reload. */
 export interface RegistrationSnapshot {
+  readonly overrides?: Record<string, unknown>;
   readonly moduleId: string;
   readonly module: unknown;
   readonly metadata: Record<string, unknown>;
@@ -413,6 +414,8 @@ export class Registry {
 
   // 0.35 slot-qualified generation / reload / enable-disable state
   private readonly _versionSlots = new Map<string, Map<string, unknown>>();
+  // Keep host overrides separate from the old module defaults across replacements.
+  private readonly _slotOverrides = new Map<string, Record<string, unknown>>();
   private readonly _versionSlotMeta = new Map<string, Map<string, Record<string, unknown>>>();
   private readonly _slotGenerations = new Map<string, number>();
   private readonly _slotDisabled = new Set<string>();
@@ -585,7 +588,7 @@ export class Registry {
     for (const removal of this._removals.get(moduleId) ?? []) {
       if (removal.module === module && removal.progress.phase !== 'done') throw new DuplicateModuleIdError(moduleId);
     }
-    const overrides: Record<string, unknown> = { ...(metadata ?? {}) };
+    const overrides = snapshotRegistryData({ ...(metadata ?? {}) });
     if (version != null) overrides['version'] = version;
     const mod = module as Record<string, unknown>;
     const merged = options?.mergedMetadata ?? mergeModuleMetadata(mod, overrides);
@@ -614,6 +617,7 @@ export class Registry {
       }
       slots.set(slotVersion, module);
       const slotKey = this._slotKey(moduleId, slotVersion);
+      this._slotOverrides.set(slotKey, snapshotRegistryData(overrides));
       // Advance generation monotonically on every publication (including re-registration after unregister).
       this._slotGenerations.set(slotKey, (this._slotGenerations.get(slotKey) ?? 0) + 1);
       this._lowercaseMap.set(moduleId.toLowerCase(), moduleId);
@@ -763,6 +767,7 @@ export class Registry {
     const prefix = `${moduleId}@`;
     for (const key of [...this._slotGenerations.keys()]) {
       if (key.startsWith(prefix)) {
+        this._slotOverrides.delete(key);
         this._slotGenerations.set(key, (this._slotGenerations.get(key) ?? 0) + 1);
       }
     }
@@ -1353,10 +1358,13 @@ export class Registry {
   snapshotRegistration(moduleId: string): RegistrationSnapshot | null {
     const generation = this._executionGenerations.get(moduleId);
     if (!generation) return null;
+    const metadata = this.getModuleMetadata(moduleId);
+    const key = this._slotKey(moduleId, String(metadata['version'] ?? '1.0.0'));
     return {
       moduleId,
       module: this._modules.get(moduleId),
-      metadata: this.getModuleMetadata(moduleId),
+      metadata,
+      overrides: snapshotRegistryData(this._slotOverrides.get(key)),
       sourceFile: this._sourceFiles.get(moduleId),
       generation,
     };
@@ -1368,7 +1376,7 @@ export class Registry {
     validateModuleId(moduleId, true);
     this._assertModuleStructure(moduleId, module, false);
     this._assertNoIdConflict(moduleId, new Set());
-    await this._registerWithOnLoad(moduleId, module, null, null, {
+    await this._registerWithOnLoad(moduleId, module, null, snapshot.overrides, {
       sourceFile,
       mergedMetadata: metadata,
       beforePublish,
@@ -1992,18 +2000,17 @@ export class Registry {
     if (slots.has(versionSlot)) {
       throw new DuplicateModuleIdError(moduleId);
     }
+    const overrides = snapshotRegistryData({ ...(metadata ?? {}), version: versionSlot });
+    const mergedSlotMeta = mergeModuleMetadata(module as Record<string, unknown>, overrides);
     slots.set(versionSlot, module);
     let slotMetas = this._versionSlotMeta.get(moduleId);
     if (!slotMetas) {
       slotMetas = new Map();
       this._versionSlotMeta.set(moduleId, slotMetas);
     }
-    const mergedSlotMeta = mergeModuleMetadata(module as Record<string, unknown>, {
-      ...(metadata ?? {}),
-      version: versionSlot,
-    });
-    slotMetas.set(versionSlot, mergedSlotMeta);
     const key = this._slotKey(moduleId, versionSlot);
+    this._slotOverrides.set(key, snapshotRegistryData(overrides));
+    slotMetas.set(versionSlot, mergedSlotMeta);
     // Advance monotonically across unregister + re-register (never reset back to 1).
     const nextGen = (this._slotGenerations.get(key) ?? 0) + 1;
     this._slotGenerations.set(key, nextGen);
@@ -2252,25 +2259,29 @@ export class Registry {
     const deadline = timeoutMs != null ? clk.monotonicMs() + timeoutMs : null;
     if (deadline !== null && clk.monotonicMs() >= deadline) return false;
 
-    const drainPromise = new Promise<boolean>((resolve) => {
-      let waiters = this._genDrainWaiters.get(hKey);
-      if (!waiters) {
-        waiters = new Set();
-        this._genDrainWaiters.set(hKey, waiters);
-      }
-      const onDrain = () => {
-        waiters?.delete(onDrain);
-        resolve(true);
-      };
-      waiters.add(onDrain);
-    });
-
-    if (deadline === null) {
-      return await drainPromise;
+    let waiters = this._genDrainWaiters.get(hKey);
+    if (!waiters) {
+      waiters = new Set();
+      this._genDrainWaiters.set(hKey, waiters);
     }
-
-    const timerPromise = clk.sleepUntilMs(deadline).then(() => (this._genLeases.get(hKey) ?? 0) === 0);
-    return await Promise.race([drainPromise, timerPromise]);
+    let onDrain!: () => void;
+    const drained = new Promise<boolean>((resolve) => {
+      onDrain = () => resolve(true);
+    });
+    waiters.add(onDrain);
+    const timer = new AbortController();
+    try {
+      if (deadline === null) return await drained;
+      const expired = clk.sleepUntilMs(deadline, timer.signal)
+        .then(() => (this._genLeases.get(hKey) ?? 0) === 0);
+      return await Promise.race([drained, expired]);
+    } finally {
+      timer.abort();
+      waiters.delete(onDrain);
+      if (waiters.size === 0 && this._genDrainWaiters.get(hKey) === waiters) {
+        this._genDrainWaiters.delete(hKey);
+      }
+    }
   }
 
   cancelGeneration(handle: GenerationHandle, reason: CancelReason = 'host_shutdown'): number {
@@ -2508,25 +2519,15 @@ export class Registry {
       slots = new Map();
       this._versionSlots.set(moduleId, slots);
     }
+    const updatedMeta = mergeModuleMetadata(newModule as Record<string, unknown>, {
+      ...snapshotRegistryData(this._slotOverrides.get(slotKey)),
+      version: versionSlot,
+    });
     slots.set(versionSlot, newModule);
-    const existingSlotMeta = this._versionSlotMeta.get(moduleId)?.get(versionSlot);
-    if (existingSlotMeta !== undefined) {
-      this._versionSlotMeta.get(moduleId)!.set(
-        versionSlot,
-        mergeModuleMetadata(newModule as Record<string, unknown>, {
-          ...existingSlotMeta,
-          version: versionSlot,
-        }),
-      );
-    }
-    const currentMeta = this._moduleMeta.get(moduleId);
-    const currentMetaVersion = String(currentMeta?.['version'] ?? '1.0.0');
-    if (currentMetaVersion === versionSlot) {
+    const slotMeta = this._versionSlotMeta.get(moduleId);
+    if (slotMeta?.has(versionSlot)) slotMeta.set(versionSlot, updatedMeta);
+    if (String(this._moduleMeta.get(moduleId)?.['version'] ?? '1.0.0') === versionSlot) {
       this._modules.set(moduleId, newModule);
-      const updatedMeta = mergeModuleMetadata(newModule as Record<string, unknown>, {
-        ...(currentMeta ?? {}),
-        version: versionSlot,
-      });
       this._moduleMeta.set(moduleId, updatedMeta);
     }
     this._schemaCache.delete(moduleId);

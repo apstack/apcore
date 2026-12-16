@@ -427,7 +427,8 @@ describe('Checkpoint A blocking invariants (TypeScript)', () => {
     });
     const res1 = await ex1.invoke('demo.r4cancel', {}, Context.create(undefined, undefined, tok1));
     expect(res1.status).toBe('cancelled');
-    expect(res1.executionState).toBe('not_executed');
+    expect(res1.executionState).toBe('unknown');
+    expect(res1.recovery?.action).toBe('reconcile');
     expect(cancelEvents).toEqual(['cancel=true', 'close:cancelled']);
 
     // 2. Cancel while running defers rollback until after body exits
