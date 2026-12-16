@@ -52,6 +52,16 @@ pub struct ReloadOptions {
     pub on_drain_timeout: Option<ReloadTimeoutPolicy>,
 }
 
+/// Pure lifecycle contract implemented by a host's managed reloader.
+#[async_trait::async_trait]
+pub trait ModuleReloader: Send + Sync {
+    async fn reload(
+        &self,
+        module_id: &str,
+        options: Option<ReloadOptions>,
+    ) -> Result<LifecycleReport, ModuleError>;
+}
+
 /// Policies for Registry shutdown and this client's event delivery.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

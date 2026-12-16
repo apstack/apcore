@@ -31,6 +31,7 @@ profiles during setup. Adapter wire projections are verified in [APCore Kit](htt
 | `canonicalize_name.json` | §2.2.1 | Public bare-name canonicalization: ASCII separator repair, original-name retention, structured diagnostics, and the 192-character segment limit; distinct from A02 module-ID normalization |
 | `id_conflict_reserved_words.json` | A02 | Reserved-word ID conflicts are detected on the FIRST SEGMENT only; later segments are unrestricted (spec §2.6 step 2, v1.26.0, #99) |
 | `call_chain.json` | A20 | Call chain safety (depth, frequency, circularity) |
+| `predispatch_audit_outcome.json` | 0.35 Core Contracts §3.4 | Pre-dispatch audit and terminal outcomes across cancellation, deadlines, and intent acknowledgement |
 | `idempotency_key_ownership.json` | 0.35 Core Contracts §5.3 | Invocation-owned idempotency keys and explicit nested keys |
 | `error_codes.json` | A17 | Error code registry collision detection; canonical 14 reserved prefixes + exact-framework-code rejection for one-off codes (sync A-D-006/A-D-007) |
 | `version_negotiation.json` | A14 | SDK/module version compatibility |
@@ -57,6 +58,7 @@ profiles during setup. Adapter wire projections are verified in [APCore Kit](htt
 | `stream_post_processing.json` | D-20 | Native streams propagate cancellation from after-middleware and report ordinary post-processing failures as events |
 | `stream_completion.json` | SDK streaming completion | One invocation reports its canonical output, individual post-processing outcomes, and termination through the opt-in stream handle |
 | `approval_gate.json` | A05 | Approval gate Step 5: explicit compatibility policy, result-status outcomes, and scoped resumption |
+| `execution_policy_flags.json` | §7.9 | Boolean execution policy switches, defaults and invalid values |
 | `core_profile_governance.json` | §7.4, §7.9 | Core Profile defaults and explicit overrides through public preflight and execution, including an injected Executor |
 | `post_validation_policy.json` | §7.4.1 | Opt-in policy evaluation, validated input approval binding, preflight, scoped resumption and zero stream starts on rejection |
 | `static_allowlist_authorizer.json` | 0.35 Core Contracts §2.2 | Exact caller and module pair checks for authorization and visibility |
@@ -83,7 +85,8 @@ profiles during setup. Adapter wire projections are verified in [APCore Kit](htt
 | `two_phase_authorization.json` | 0.35 Core Contracts §2 | Two-phase `Authorizer` contract: pre-admission denial before validation/preview/approval, `MODULE_DISABLED` masking under `deny` and `allow_conditional`, fail-closed PDP errors, and `check_visibility()` hints |
 | `final_snapshot_approval_binding.json` | 0.35 Core Contracts §2.4–§2.5 | Live-OR-registry annotation merge, zero `strict=False` waiver in Governed Mode, mandatory credential verification, Step 1 credential stripping, Step 7 read-only `verify_approval` vs Step 8 atomic `consume_approval`, concurrent single-use resume, partition-scoped revocation, expiry, and async consume failure |
 | `audit_side_effect_semantics.json` | 0.35 Core Contracts §3 | Mandatory `fail_closed` pre-dispatch `intent` reservation, post-dispatch `AUDIT_POST_COMMIT_FAILED` and `fail_open` retry suppression, audit settlement before `on_error` and `after`, preservation of the module result, and credential redaction with non-redeemable `approval_correlation_id` |
-| `public_entry_targets.json` | 0.35 Core Contracts §2.8 | Exact Public target allowlist and restrictive live and descriptor annotations |
+| `public_entry_targets.json` | 0.35 Core Contracts §2.7 | Exact Public target allowlist and restrictive live and descriptor annotations |
+| `registry_replacement_overrides.json` | 0.35 Core Contracts §4 | Preserve slot registration overlays while publishing the replacement schema |
 | `registry_generation_replace.json` | 0.35 Core Contracts §4 | Slot-qualified `GenerationHandle`, atomic conditional `commit_replace`, reload reservation exclusivity (`MODULE_RELOAD_CONFLICT`), `disable`/`enable` generation increments, and in-flight lease pinning |
 | `cancel_reason_and_clock.json` | 0.35 Core Contracts §5 | `CancelReason` deterministic severity precedence, parent-to-child escalation on first transition and re-escalation, deadline race error-code selection, and injectable `Clock` with nullable `wall_utc_ms` |
 | `perception_pure_memory.json` | 0.35 Core Contracts §6 | Bounded `ErrorHistory` eviction and fingerprint normalization/deduplication, zero-I/O `UsageCollector`, and `ThresholdAlertMiddleware` hysteresis |

@@ -246,7 +246,7 @@ impl InMemoryRefResolver {
         let target = Self::navigate_pointer(target_root, pointer, ref_string).or_else(|error| {
             target_base
                 .fallback
-                .and_then(|node| node.pointer(pointer))
+                .and_then(|node| Self::navigate_pointer(node, pointer, ref_string).ok())
                 .ok_or(error)
         })?;
         let mut next_visited = visited.clone();
@@ -363,32 +363,33 @@ impl InMemoryRefResolver {
         pointer: &str,
         ref_string: &str,
     ) -> Result<&'a Value, ModuleError> {
-        if pointer.is_empty() {
-            return Ok(document);
+        let missing = || {
+            ModuleError::new(
+                ErrorCode::SchemaNotFound,
+                format!("Schema not found: {ref_string}"),
+            )
+        };
+        let mut decoded = decode_fragment(pointer).ok_or_else(&missing)?;
+        if !decoded.is_empty() && !decoded.starts_with('/') {
+            decoded.insert(0, '/');
         }
-        let mut segments = pointer.split('/');
-        let mut current = document;
-        let first = segments.next();
-        if let Some(seg) = first {
-            if !seg.is_empty() {
-                let decoded = seg.replace("~1", "/").replace("~0", "~");
-                current = current.get(&decoded).ok_or_else(|| {
-                    ModuleError::new(
-                        ErrorCode::SchemaNotFound,
-                        format!("{ref_string} (segment '{decoded}' not found)"),
-                    )
-                })?;
-            }
-        }
-        for seg in segments {
-            let decoded = seg.replace("~1", "/").replace("~0", "~");
-            current = current.get(&decoded).ok_or_else(|| {
-                ModuleError::new(
-                    ErrorCode::SchemaNotFound,
-                    format!("{ref_string} (segment '{decoded}' not found)"),
-                )
-            })?;
-        }
-        Ok(current)
+        document.pointer(&decoded).ok_or_else(missing)
     }
+}
+
+pub(crate) fn decode_fragment(fragment: &str) -> Option<String> {
+    let encoded = fragment.as_bytes();
+    let mut decoded = Vec::with_capacity(encoded.len());
+    let mut index = 0;
+    while index < encoded.len() {
+        if encoded[index] == b'%' {
+            let digits = std::str::from_utf8(encoded.get(index + 1..index + 3)?).ok()?;
+            decoded.push(u8::from_str_radix(digits, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(encoded[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
 }

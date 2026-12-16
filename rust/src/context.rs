@@ -543,7 +543,11 @@ impl<T: Default> Context<T> {
     where
         T: Clone,
     {
-        let caller_id = self.call_chain.last().cloned();
+        let caller_id = self
+            .call_chain
+            .last()
+            .cloned()
+            .or_else(|| self.caller_id.clone());
         let mut call_chain = self.call_chain.clone();
         call_chain.push(target_module_id.to_string());
 

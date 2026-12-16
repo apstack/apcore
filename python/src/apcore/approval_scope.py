@@ -291,7 +291,14 @@ class ScopedApprovalStore:
         """Record a human/approver decision without touching audit_gate or consumption."""
         with self._lock:
             rec = self._by_correlation.get(correlation_id)
-            if rec is None or rec.consumption == "consumed" or rec.decision in {"expired", "rejected"}:
+            if rec is None or rec.consumption == "consumed" or rec.decision != "pending":
+                return False
+            if (
+                rec.expires_at_ms is not None
+                and self._authoritative_now_ms is not None
+                and self._authoritative_now_ms() >= rec.expires_at_ms
+            ):
+                rec.decision = "expired"
                 return False
             rec.decision = decision
             return True

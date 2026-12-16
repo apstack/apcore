@@ -1,0 +1,19 @@
+{
+  "profile": "core",
+  "description": "Slot replacement keeps the original registration overrides and uses the replacement module schema.",
+  "test_cases": [
+    {
+      "id": "replacement_retains_declared_approval_and_labels",
+      "registration_overrides": {
+        "annotations": {"requires_approval": true},
+        "metadata": {"labels": ["retained"]}
+      },
+      "replacement_schema": {"type": "object", "properties": {"revision": {"type": "string"}}},
+      "expected": {
+        "requires_approval": true,
+        "labels": ["retained"],
+        "uses_replacement_schema": true
+      }
+    }
+  ]
+}

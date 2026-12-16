@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
-from typing import Literal, TypedDict, Unpack
+from typing import Literal, Protocol, TypedDict, Unpack
 from uuid import uuid4
 
 from apcore.errors import ErrorCodes, InvalidInputError, ModuleError
@@ -38,6 +38,20 @@ _StopReason = Literal["operation_deadline"]
 _HostDrainAction = Literal["continue_waiting", "cancel_then_force"]
 _AbortReason = Literal["drain_timeout", "drain_error"]
 _SELF_WAIT = "A lifecycle callback cannot wait for its own operation"
+
+
+@dataclass(frozen=True)
+class ReloadOptions:
+    """Drain settings for a governed reload."""
+
+    drain_timeout_ms: int | None = None
+    on_drain_timeout: Literal["abort_reload", "continue_waiting"] | None = None
+
+
+class ModuleReloader(Protocol):
+    """Pure lifecycle contract implemented by a host's managed reloader."""
+
+    async def reload(self, module_id: str, options: ReloadOptions | None = None) -> LifecycleReport: ...
 
 
 @dataclass(frozen=True)

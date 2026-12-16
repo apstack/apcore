@@ -15,7 +15,8 @@ use apcore::authorizer::{
     AuthorizationRequest, CallbackAuthorizer, DecisionVerdict, VisibilityDecision, VisibilityHint,
 };
 use apcore::perception::{
-    AlertEvent, AlertThreshold, ErrorHistory, ThresholdAlertObserver, UsageCollector, UsageObserver,
+    AlertEvent, AlertThreshold, ErrorHistory, ErrorHistoryObserver, ThresholdAlertObserver,
+    UsageCollector, UsageObserver,
 };
 use apcore::registry::ModuleDescriptor;
 use apcore::{
@@ -579,7 +580,7 @@ struct SpyApprovalHandler {
     verify_calls: Arc<AtomicUsize>,
     consume_calls: Arc<AtomicUsize>,
     barrier: Option<Arc<tokio::sync::Barrier>>,
-    expected_authority: Option<(Value, Value)>,
+    expected_authority: Option<(Value, Value, Value)>,
 }
 
 #[async_trait]
@@ -596,9 +597,11 @@ impl ApprovalHandler for SpyApprovalHandler {
             assert_eq!(request.tags, ["reports"]);
         }
         assert!(request.annotations.requires_approval);
-        if let Some((chain, scopes)) = &self.expected_authority {
+        if let Some((chain, scopes, partition)) = &self.expected_authority {
             let binding = request.binding.as_ref().unwrap();
-            let authority = &binding.scope.as_ref().unwrap().authority_scope;
+            let scope = binding.scope.as_ref().unwrap();
+            assert_eq!(json!(scope.partition_id), *partition);
+            let authority = &scope.authority_scope;
             assert_eq!(json!(authority.delegation_chain), *chain);
             assert_eq!(json!(authority.scopes), *scopes);
         }
@@ -677,6 +680,38 @@ async fn test_final_snapshot_approval_binding_fixture() {
         let case_id = case["id"].as_str().unwrap();
         let expected = &case["expected"];
 
+        if let Some(scenarios) = case["human_decisions"].as_array() {
+            use apcore::approval_scope::{ApprovalDecisionState, ScopedApprovalStore};
+
+            let results: Vec<_> = scenarios
+                .iter()
+                .map(|scenario| {
+                    let now = scenario["now_ms"].as_i64().unwrap();
+                    let store = ScopedApprovalStore::with_authoritative_clock(std::sync::Arc::new(
+                        move || now,
+                    ));
+                    let (_, correlation) = store.create_pending_grant(
+                        None,
+                        "attempt",
+                        false,
+                        scenario["expires_at_ms"].as_i64(),
+                        None,
+                    );
+                    scenario["decisions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|decision| {
+                            let decision: ApprovalDecisionState =
+                                serde_json::from_value(decision.clone()).unwrap();
+                            store.record_human_decision(&correlation, decision)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(json!(results), expected["decision_results"], "{case_id}");
+            continue;
+        }
         if let Some(confirmations) = case["audit_confirmations"].as_array() {
             use apcore::approval_scope::{ApprovalAuditCoordinator, ScopedApprovalStore};
 
@@ -760,8 +795,12 @@ async fn test_final_snapshot_approval_binding_fixture() {
             "policy_requires": strict_pol && (live_req || reg_req),
         });
         let req_digest = canonical_args_digest(&req_val).unwrap();
-        let inner = Arc::new(InMemoryApprovalHandler::new("approved"));
         let mode = case["handler_mode"].as_str().unwrap().to_string();
+        let inner = Arc::new(match mode.as_str() {
+            "reference_default" => InMemoryApprovalHandler::default(),
+            "timeout" => InMemoryApprovalHandler::new("timeout"),
+            _ => InMemoryApprovalHandler::new("approved"),
+        });
         let revocation_epoch = if mode == "rebind_partition_epoch" {
             inner.bump_revocation_epoch("default").unwrap()
         } else {
@@ -824,9 +863,13 @@ async fn test_final_snapshot_approval_binding_fixture() {
             verify_calls: verify_calls.clone(),
             consume_calls: consume_calls.clone(),
             barrier,
-            expected_authority: expected
-                .get("delegation_chain")
-                .map(|chain| (chain.clone(), expected["authority_scopes"].clone())),
+            expected_authority: expected.get("delegation_chain").map(|chain| {
+                (
+                    chain.clone(),
+                    expected["authority_scopes"].clone(),
+                    expected["partition_id"].clone(),
+                )
+            }),
         });
 
         let sink = Arc::new(InMemoryAuditSink::new(
@@ -837,10 +880,28 @@ async fn test_final_snapshot_approval_binding_fixture() {
         let policy = Arc::new(ExecutionPolicy::new(vec![]).with_strict(strict));
 
         let mut gov = GovernedConfig::default();
-        gov.authorizer = Some(Arc::new(AllowAllAuthorizer));
+        gov.authorizer = if let Some(metadata) = case.get("approval_metadata").cloned() {
+            Some(Arc::new(CallbackAuthorizer::new(move |_request| {
+                let metadata = metadata.clone();
+                async move {
+                    let mut decision = AccessDecision::new(DecisionVerdict::Allow);
+                    decision.approval_metadata = Some(metadata);
+                    Ok(decision)
+                }
+            })))
+        } else {
+            Some(Arc::new(AllowAllAuthorizer))
+        };
         gov.audit_sink = Some(sink.clone());
         gov.audit_failure_policy = AuditFailurePolicy::FailClosed;
-        gov.approval_handler = if mode == "none" { None } else { Some(spy) };
+        let store = (mode == "scoped_store_round_trip")
+            .then(|| Arc::new(apcore::approval_scope::ScopedApprovalStore::new()));
+        if let Some(store) = &store {
+            gov.approval_handler = Some(store.clone());
+            gov.approval_audit_coordinator = Some(store.clone());
+        } else {
+            gov.approval_handler = if mode == "none" { None } else { Some(spy) };
+        }
         gov.policy = Some(policy);
         gov.clock = Some(clock.clone());
         if mode == "rebind_partition_epoch" {
@@ -857,6 +918,38 @@ async fn test_final_snapshot_approval_binding_fixture() {
         }
 
         let exe = Arc::new(Executor::in_memory_governed(reg.clone(), gov));
+
+        if let Some(store) = store {
+            let first = exe.invoke(module_id, base_inputs.clone(), None, None).await;
+            let projected = first.to_conformance_projection();
+            assert_eq!(projected["status"], expected["first_status"]);
+            let credential = store.last_issued_credential().unwrap();
+            assert!(!projected.to_string().contains(&credential));
+            let correlation = projected["approval"]["approval_correlation_id"]
+                .as_str()
+                .unwrap();
+            assert!(store.record_human_decision(
+                correlation,
+                apcore::approval_scope::ApprovalDecisionState::Approved
+            ));
+            let mut resume = base_inputs.clone();
+            resume["_approval_token"] = json!(credential);
+            let result = exe.invoke(module_id, resume.clone(), None, None).await;
+            assert_eq!(
+                result.to_conformance_projection()["status"],
+                expected["resume_status"]
+            );
+            let replay = exe.invoke(module_id, resume, None, None).await;
+            assert_eq!(
+                replay.to_conformance_projection()["error"]["code"],
+                expected["replay_error"]
+            );
+            assert_eq!(
+                json!(starts.load(Ordering::SeqCst)),
+                expected["module_starts"]
+            );
+            continue;
+        }
 
         let mut call_inputs = base_inputs.clone();
         if let Some(cred) = supply_cred {
@@ -916,7 +1009,7 @@ async fn test_final_snapshot_approval_binding_fixture() {
                     id.as_str().unwrap().into(),
                     "user".into(),
                     vec![],
-                    [("scopes".into(), case["identity_attrs_scopes"].clone())].into(),
+                    serde_json::from_value(case["identity_attrs"].clone()).unwrap(),
                 )
             };
             let mut identity = actor(&chain[0])
@@ -1665,9 +1758,9 @@ async fn test_registry_generation_replace_fixture() {
                 .unwrap();
                 let res = reg.begin_reload(module_id, None).unwrap();
                 let handle = res.handle.clone();
-                reg.close_admissions(&handle).unwrap();
+                reg.close_admissions(&res).unwrap();
                 assert!(!reg.admissions_open(&handle));
-                reg.abort_reload(res);
+                reg.abort_reload(res.clone());
                 assert_eq!(
                     reg.admissions_open(&handle),
                     expected["admissions_open_after_abort"].as_bool().unwrap(),
@@ -1680,6 +1773,19 @@ async fn test_registry_generation_replace_fixture() {
                     expected["generation_after_abort"].as_u64().unwrap(),
                     "{case_id}"
                 );
+                let successor = reg.begin_reload(module_id, None).unwrap();
+                let error = reg.close_admissions(&res).unwrap_err();
+                assert_eq!(
+                    json!(error.wire_code()),
+                    expected["expired_reservation_error"],
+                    "{case_id}"
+                );
+                assert_eq!(
+                    json!(reg.admissions_open(&successor.handle)),
+                    expected["admissions_open_after_expired_reservation"],
+                    "{case_id}"
+                );
+                reg.abort_reload(successor);
             }
             other => panic!("unknown action {other}"),
         }
@@ -1882,6 +1988,77 @@ fn test_perception_pure_memory_fixture() {
                     entries[0].fingerprint,
                     expected["fingerprint"].as_str().unwrap(),
                     "{case_id}: fingerprint"
+                );
+            }
+            "observe_outcomes" => {
+                let collector = Arc::new(UsageCollector::new(60_000, None));
+                let history = Arc::new(ErrorHistory::new(10, None));
+                let usage_observer = UsageObserver::new(collector.clone());
+                let history_observer = ErrorHistoryObserver::new(history.clone());
+                for outcome in case["outcomes"].as_array().unwrap() {
+                    let record = json!({"module_id": "demo.mod", "module_outcome": outcome});
+                    usage_observer.observe(&record);
+                    history_observer.observe(&record);
+                }
+                assert_eq!(
+                    Some(collector.get_stats("demo.mod").error_count),
+                    expected["non_ok_count"].as_u64(),
+                    "{case_id}"
+                );
+                let entries = history.list_entries(None);
+                assert_eq!(entries.len(), 1, "{case_id}");
+                assert_eq!(
+                    Some(entries[0].error_code.as_str()),
+                    expected["history_error_code"].as_str(),
+                    "{case_id}"
+                );
+            }
+            "usage_fake_clock" => {
+                let clock = Arc::new(FakeClock::new(100, None));
+                let collector =
+                    UsageCollector::new(case["window_ms"].as_i64().unwrap(), Some(clock.clone()));
+                collector.record_call("demo.mod", false, 0.0);
+                assert_eq!(
+                    Some(collector.get_stats("demo.mod").call_count),
+                    expected["calls_before_advance"].as_u64(),
+                    "{case_id}"
+                );
+                clock.advance(case["advance_ms"].as_i64().unwrap());
+                assert_eq!(
+                    Some(collector.get_stats("demo.mod").call_count),
+                    expected["calls_after_advance"].as_u64(),
+                    "{case_id}"
+                );
+            }
+            "alert_callback_isolation" => {
+                let emitted = Arc::new(Mutex::new(Vec::new()));
+                let emitted_cb = emitted.clone();
+                let observer = ThresholdAlertObserver::new(
+                    AlertThreshold {
+                        error_rate_threshold: case["error_rate_threshold"].as_f64(),
+                        latency_ms_threshold: case["latency_threshold_ms"].as_f64(),
+                        min_samples: 1,
+                        ..AlertThreshold::default()
+                    },
+                    4,
+                    None,
+                    Some(Arc::new(move |event| {
+                        let metric = event.metric.as_str();
+                        emitted_cb.lock().unwrap().push(metric);
+                        assert_ne!(metric, "error_rate", "probe callback failed");
+                    })),
+                );
+                observer.record_outcome("demo.mod", true, case["duration_ms"].as_f64().unwrap());
+                let emitted = emitted.lock().unwrap();
+                assert_eq!(
+                    Some(emitted.contains(&"error_rate")),
+                    expected["error_rate_delivered"].as_bool(),
+                    "{case_id}"
+                );
+                assert_eq!(
+                    Some(emitted.contains(&"latency_ms")),
+                    expected["latency_delivered"].as_bool(),
+                    "{case_id}"
                 );
             }
             "usage_stats" => {
@@ -2601,7 +2778,8 @@ async fn test_governed_public_paths_and_hardening() {
         .records()
         .iter()
         .any(|r| r.phase == AuditPhase::Outcome
-            && r.outcome == apcore::AuditOutcome::ApprovalPending));
+            && r.outcome == apcore::AuditOutcome::Error
+            && r.error_code.as_deref() == Some("APPROVAL_PENDING")));
 
     let empty_tok_err = pend_exe
         .call(

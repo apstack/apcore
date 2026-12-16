@@ -6,7 +6,7 @@
 import type { AuthorizationPhase, DecisionVerdict } from './authorizer.js';
 
 export type AuditPhase = 'intent' | 'outcome';
-export type AuditOutcome = 'ok' | 'error' | 'denied' | 'approval_pending' | 'cancelled' | 'unknown';
+export type AuditOutcome = 'ok' | 'error' | 'denied' | 'cancelled' | 'unknown';
 export type ExecutionState = 'not_executed' | 'unknown' | 'executed';
 export type CommitState = 'not_applicable' | 'not_started' | 'committed' | 'rolled_back' | 'unknown';
 export type AuditStatus =
@@ -47,6 +47,8 @@ export interface AuditRecord {
   readonly durationMs: number;
   readonly monotonicMs: number;
   readonly wallUtcMs: number | null;
+  readonly prevHash?: string | null;
+  readonly signature?: string | null;
 }
 
 export interface AuditAck {
@@ -143,6 +145,12 @@ export class NoopAuditSink implements AuditSink {
   async record(entry: AuditRecord): Promise<AuditAck> {
     return Object.freeze({ acknowledged: true, recordId: entry.auditId });
   }
+}
+
+/** @internal Accept only safe static rule identifiers in audit records. */
+export function safeAuditRuleId(ruleId: string | null): string | null {
+  return typeof ruleId === 'string' && ruleId.length <= 64 &&
+    /^[A-Za-z0-9]/.test(ruleId) && !/[^A-Za-z0-9_.:-]/.test(ruleId) ? ruleId : null;
 }
 
 export function isDiscardingAuditSink(sink: AuditSink | null | undefined): boolean {

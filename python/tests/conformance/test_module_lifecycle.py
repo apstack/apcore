@@ -20,7 +20,7 @@ from apcore import (
 )
 from apcore.audit import InMemoryAuditSink
 from apcore.authorizer import AllowAllAuthorizer
-from apcore.errors import ApprovalDeniedError, ModuleError, ModuleNotFoundError
+from apcore.errors import ModuleError, ModuleNotFoundError, ModuleReloadConflictError
 
 from .canonical_fixtures import load_fixture
 
@@ -107,7 +107,7 @@ async def _await_admission_closed(client: APCore, module_id: str) -> str:
                 await client.call_async(module_id, {})
             except ModuleNotFoundError as error:
                 return error.code
-            except ApprovalDeniedError as error:
+            except ModuleReloadConflictError as error:
                 assert error.details["execution_state"] == "not_executed"
                 return error.code
             await asyncio.sleep(0.001)

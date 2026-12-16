@@ -11,7 +11,7 @@ import {
   DuplicateModuleIdError,
   ErrorCodes,
   InvalidInputError,
-  ModuleError,
+  ModuleDisabledError,
   ModuleNotFoundError,
   ModuleReloadConflictError,
   StreamingInterfaceError,
@@ -37,9 +37,8 @@ import { governanceUnion } from '../schema/annotations.js';
 import { jsonSchemaToTypeBox, sortedKeysStringify, sourceSchemaFor } from '../schema/loader-pure.js';
 import { getSchema } from './schema-query.js';
 import { toStrictSchema } from '../schema/strict.js';
-import type { DependencyInfo, ModuleDescriptor, OutputDeclaration } from './types.js';
+import type { ModuleDescriptor, OutputDeclaration } from './types.js';
 import { detectIdConflicts, validateModule } from './validation.js';
-import { matchesVersionHint } from './version.js';
 
 /** @internal Opt-in policy for one generation. */
 export interface ManagedDrainPolicy {
@@ -2103,11 +2102,15 @@ export class Registry {
     }
   }
 
-  closeAdmissions(handle: GenerationHandle): void {
+  closeAdmissions(reservation: SlotReloadReservation): void {
     if (this._shutdown) throw new ModuleReloadConflictError('The module registry is shut down');
+    const handle = reservation?.handle;
+    if (!handle) throw new ModuleReloadConflictError('Closing admissions requires an active reload reservation');
     const key = this._slotKey(handle.moduleId, handle.versionSlot);
-    if (this._slotGeneration(key) !== handle.generation) {
-      throw new ModuleReloadConflictError(`Stale GenerationHandle for '${handle.moduleId}'`);
+    const active = this._slotReservations.get(key);
+    if (!active || active.reservationId !== reservation.reservationId ||
+        active.handle.generation !== handle.generation || this._slotGenerations.get(key) !== handle.generation) {
+      throw new ModuleReloadConflictError(`Reload reservation no longer owns '${handle.moduleId}' slot '${handle.versionSlot}'`);
     }
     this._slotClosedAdmissions.add(key);
   }
@@ -2143,12 +2146,12 @@ export class Registry {
     cancelToken?: CancelToken | null,
   ): { release: () => void } {
     const slotKey = this._slotKey(handle.moduleId, handle.versionSlot);
+    if (this._slotDisabled.has(slotKey)) throw new ModuleDisabledError(handle.moduleId);
     if (
       this._shutdown != null ||
       !this._slotStillRegistered(handle) ||
       this._draining.has(handle.moduleId) ||
       this._slotClosedAdmissions.has(slotKey) ||
-      this._slotDisabled.has(slotKey) ||
       this._slotGeneration(slotKey) !== handle.generation
     ) {
       throw new ModuleReloadConflictError(`Admissions closed or generation stale for '${handle.moduleId}'`);
@@ -2183,12 +2186,12 @@ export class Registry {
     cancelToken?: CancelToken | null,
   ): GenerationLease {
     const slotKey = this._slotKey(handle.moduleId, handle.versionSlot);
+    if (this._slotDisabled.has(slotKey)) throw new ModuleDisabledError(handle.moduleId);
     if (
       this._shutdown != null ||
       !this._slotStillRegistered(handle) ||
       this._draining.has(handle.moduleId) ||
       this._slotClosedAdmissions.has(slotKey) ||
-      this._slotDisabled.has(slotKey) ||
       this._slotGeneration(slotKey) !== handle.generation
     ) {
       throw new ModuleReloadConflictError(`Admissions closed or generation stale for '${handle.moduleId}'`);

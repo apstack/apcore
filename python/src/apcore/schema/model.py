@@ -393,11 +393,18 @@ class _ArtifactSourceSchemaModel(_SourceSchemaModel):
     model_config = ConfigDict(hide_input_in_errors=True)
 
 
-def _uses_dynamic_references(schema: Mapping[str, Any] | bool) -> bool:
-    if isinstance(schema, bool):
+def _requires_source_reference_validation(schema: object) -> bool:
+    # Let the compiler's metaschema checks report malformed child values.
+    if not isinstance(schema, Mapping):
         return False
+    ref = schema.get("$ref")
+    if isinstance(ref, str):
+        # A naked pointer can use the existing lazy annotation. Plain-name
+        # anchors and sibling assertions require the surrounding schema.
+        if (ref.startswith("#") and ref != "#" and not ref.startswith("#/")) or len(schema) > 1:
+            return True
     return "$dynamicRef" in schema or any(
-        _uses_dynamic_references(child) for child in DRAFT202012.subresources_of(schema)
+        _requires_source_reference_validation(child) for child in DRAFT202012.subresources_of(schema)
     )
 
 
@@ -561,9 +568,12 @@ class SchemaModelCompiler:
         if validate_source:
             json_schema = deepcopy(json_schema)
         lowered = lower_artifact_assertions(json_schema) if root is None or validate_source else None
-        # Dynamic anchors depend on the whole document's evaluation scope.
-        # Independent field validators cannot preserve that scope.
-        if validate_source or lowered is not None or (root is None and _uses_dynamic_references(json_schema)):
+        # Anchored and sibling references need the original document's
+        # evaluation scope. A root reference also has no field to carry it.
+        needs_reference_context = root is None and (
+            "$ref" in json_schema or _requires_source_reference_validation(json_schema)
+        )
+        if validate_source or lowered is not None or needs_reference_context:
             return _generate_source_model(json_schema, model_name, lowered_artifacts=lowered)
         if root is None:
             root = json_schema

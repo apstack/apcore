@@ -33,6 +33,8 @@ from apcore.lifecycle import (
     LifecycleModuleReport,
     LifecycleOperation,
     LifecycleReport,
+    ModuleReloader,
+    ReloadOptions,
     ShutdownOptions,
     UnregisterOptions,
 )
@@ -73,6 +75,8 @@ __all__ = [
     "SystemClock",
     "LifecycleOperation",
     "LifecycleReport",
+    "ModuleReloader",
+    "ReloadOptions",
     "LifecycleModuleReport",
     "LifecycleError",
     "ShutdownOptions",

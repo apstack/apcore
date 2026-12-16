@@ -1,5 +1,5 @@
 import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
-import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Type } from '@sinclair/typebox';

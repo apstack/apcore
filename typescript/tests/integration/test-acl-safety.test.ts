@@ -1,5 +1,5 @@
 import { AllowAllAuthorizer as LocalTestAuthorizer } from '../../src/authorizer.js';
-import { NoopAuditSink as LocalTestAuditSink } from '../../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../../src/audit.js';
 import { legacyExecutorSettings } from '../fixtures/node-host.js';
 import { describe, it, expect } from 'vitest';
 import { v4 as uuidv4 } from 'uuid';

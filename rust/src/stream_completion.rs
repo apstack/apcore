@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-use crate::audit::{AuditStatus, ExecutionState, ModuleOutcome};
+use crate::audit::{AuditStatus, CommitState, ExecutionState, ModuleOutcome};
 use crate::cancel::CancelToken;
 use crate::errors::{ErrorCode, ModuleError};
 
@@ -104,6 +104,9 @@ pub struct StreamCompletion {
     /// 0.35 governed execution-state contract (`not_executed` | `executed` | `unknown`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_state: Option<ExecutionState>,
+    /// Settled state of the managed transaction, when governed execution reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_state: Option<CommitState>,
     /// Convenience projection of `execution_state` (`Some(false)` / `Some(true)` / `None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executed: Option<bool>,
@@ -142,6 +145,7 @@ impl StreamCompletion {
             middleware_after: StreamStepOutcome::pending(after_configured),
             error_code: None,
             execution_state: None,
+            commit_state: None,
             executed: None,
             audit_status: None,
             audit_id: None,
@@ -159,6 +163,7 @@ impl StreamCompletion {
 #[derive(Debug, Clone)]
 pub(crate) struct StreamAuditMetadata {
     pub execution_state: ExecutionState,
+    pub commit_state: CommitState,
     pub executed: Option<bool>,
     pub audit_status: AuditStatus,
     pub audit_id: Option<String>,
@@ -353,6 +358,7 @@ impl StreamRecorder {
     pub(crate) fn record_audit_metadata(&self, meta: StreamAuditMetadata) {
         let mut state = self.0.lock();
         state.result.execution_state = Some(meta.execution_state);
+        state.result.commit_state = Some(meta.commit_state);
         state.result.executed = meta.executed;
         state.result.audit_status = Some(meta.audit_status);
         state.result.audit_id = meta.audit_id;

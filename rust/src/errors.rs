@@ -742,6 +742,8 @@ pub fn user_fixable_for_code(code: ErrorCode) -> Option<bool> {
         // Official-layer codes.
         ErrorCode::Official(code) if code.starts_with("BINDING_") => Some(true),
         ErrorCode::Official(code) if code.starts_with("CONFIG_") => Some(false),
+        // Durable input pins non-retryability and leaves user_fixable unspecified.
+        ErrorCode::Official("INPUT_REQUIRED" | "INPUT_RESUME_UNAVAILABLE") => None,
         ErrorCode::Official(code) if CORE_035_RESERVED_CODES.contains(&code) => Some(false),
         // Unlisted codes (e.g. MODULE_EXECUTE_ERROR) stay unset.
         _ => None,

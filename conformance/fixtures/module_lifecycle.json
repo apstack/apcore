@@ -76,7 +76,7 @@
         "active_output": {
           "count": 1
         },
-        "new_call_error": "APPROVAL_DENIED",
+        "new_call_error": "MODULE_RELOAD_CONFLICT",
         "events": [
           "finish",
           "unload"
@@ -129,7 +129,7 @@
         ]
       },
       "governed_expected": {
-        "new_call_error": "APPROVAL_DENIED",
+        "new_call_error": "MODULE_RELOAD_CONFLICT",
         "other_output_during_drain": {
           "count": 0
         },
@@ -230,7 +230,7 @@
       "governed_expected": {
         "wait_status": "pending",
         "drain_timed_out": true,
-        "new_call_error": "APPROVAL_DENIED",
+        "new_call_error": "MODULE_RELOAD_CONFLICT",
         "active_output": {
           "count": 1
         },

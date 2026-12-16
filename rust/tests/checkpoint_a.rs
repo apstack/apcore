@@ -472,6 +472,8 @@ async fn iv20_in_memory_audit_sink_rejects_zero_and_bounds_capacity_one() {
             duration_ms: 0,
             monotonic_ms: 0,
             wall_utc_ms: None,
+            prev_hash: None,
+            signature: None,
         };
         assert!(sink.record(rec).await.unwrap().acknowledged);
     }

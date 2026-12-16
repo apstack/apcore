@@ -2407,14 +2407,18 @@ class Registry:
                 self._owned_reloads.remove(reservation.reservation_id)
                 self._lifecycle_changed.notify_all()
 
-    def close_admissions(self, handle: GenerationHandle) -> None:
-        """Stop new dispatches to *handle*'s slot while keeping active leases intact."""
+    def close_admissions(self, reservation: ReloadReservation) -> None:
+        """Stop new dispatches to the reserved slot while keeping active leases intact."""
         with self._lock:
             if self._closed:
                 raise ModuleReloadConflictError("The module registry is shut down")
+            if not isinstance(reservation, ReloadReservation):
+                raise ModuleReloadConflictError("Closing admissions requires an active reload reservation")
+            handle = reservation.handle
             slot_key = (handle.module_id, handle.version_slot)
-            if self._slot_generation_locked(slot_key) != handle.generation:
-                raise ModuleReloadConflictError(f"Stale GenerationHandle {handle}")
+            if (self._slot_reservations.get(slot_key) != reservation
+                    or self._slot_generations.get(slot_key) != handle.generation):
+                raise ModuleReloadConflictError(f"Reload reservation no longer owns {slot_key}")
             self._slot_closed_admissions.add(slot_key)
 
     def admissions_open(self, handle: GenerationHandle) -> bool:
@@ -2455,12 +2459,13 @@ class Registry:
         """
         with self._lock:
             slot_key = (handle.module_id, handle.version_slot)
+            if slot_key in self._slot_disabled:
+                raise ModuleDisabledError(module_id=handle.module_id)
             if (
                 self._closed
                 or not self._slot_still_registered_locked(handle)
                 or handle.module_id in self._draining
                 or slot_key in self._slot_closed_admissions
-                or slot_key in self._slot_disabled
                 or self._slot_generation_locked(slot_key) != handle.generation
             ):
                 raise ModuleReloadConflictError(f"Admissions closed or generation stale for {handle}")
@@ -2486,12 +2491,13 @@ class Registry:
         """Acquire a slot-qualified execution lease pinned to *handle* and release on exit."""
         with self._lock:
             slot_key = (handle.module_id, handle.version_slot)
+            if slot_key in self._slot_disabled:
+                raise ModuleDisabledError(module_id=handle.module_id)
             if (
                 self._closed
                 or not self._slot_still_registered_locked(handle)
                 or handle.module_id in self._draining
                 or slot_key in self._slot_closed_admissions
-                or slot_key in self._slot_disabled
                 or self._slot_generation_locked(slot_key) != handle.generation
             ):
                 raise ModuleReloadConflictError(f"Admissions closed or generation stale for {handle}")

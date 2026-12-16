@@ -432,6 +432,8 @@ assert not set(sys.modules).intersection({
         "LifecycleModuleReport",
         "LifecycleOperation",
         "LifecycleReport",
+        "ModuleReloader",
+        "ReloadOptions",
         "Module",
         "ModuleAnnotations",
         "ModuleError",

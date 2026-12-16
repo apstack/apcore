@@ -1,7 +1,7 @@
 /** Node test assembly for the pre-slim source-level integration suite. */
 import { buildGovernanceProjection, type AclProvider } from '../../src/acl-provider.js';
 import type { ApprovalHandler } from '../../src/approval.js';
-import { NoopAuditSink, type AuditFailurePolicy, type AuditSink } from '../../src/audit.js';
+import { InMemoryAuditSink, type AuditFailurePolicy, type AuditSink } from '../../src/audit.js';
 import { AllowAllAuthorizer, CallbackAuthorizer, type Authorizer } from '../../src/authorizer.js';
 import type { CapabilitySearchProvider } from '../../src/capability-discovery.js';
 import { APCore as RuntimeAPCore } from '../../src/client.js';
@@ -721,7 +721,7 @@ function assembleExecutor(options?: LegacyAPCoreOptions): Executor {
       ...(options?.governedApprovalHandler !== undefined
         ? { governedApprovalHandler: options.governedApprovalHandler }
         : {}),
-      auditSink: options?.auditSink === undefined ? new NoopAuditSink() : options.auditSink,
+      auditSink: options?.auditSink === undefined ? new InMemoryAuditSink() : options.auditSink,
       ...(options?.auditFailurePolicy !== undefined
         ? { auditFailurePolicy: options.auditFailurePolicy }
         : {}),

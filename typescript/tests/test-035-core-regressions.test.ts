@@ -153,6 +153,8 @@ describe('Public entry authorizer / EntryScope', () => {
   ) as { test_cases: {
     id: string; allowed_targets: string[];
     descriptor_annotations?: { readonly: boolean; open_world: boolean };
+    live_open_world?: boolean;
+    grant_version?: string;
     expected: { allowed: boolean };
   }[] };
 
@@ -162,12 +164,15 @@ describe('Public entry authorizer / EntryScope', () => {
       description: 'Public read',
       inputSchema: { type: 'object' },
       outputSchema: { type: 'object' },
-      annotations: createAnnotations({ readonly: true, openWorld: false }),
+      annotations: createAnnotations({ readonly: true, openWorld: entryCase.live_open_world ?? false }),
       execute: () => ({ ok: true }),
     }, undefined, entryCase.descriptor_annotations ? { annotations: entryCase.descriptor_annotations } : undefined);
-    const entry = compileBoundEntry(registry, publicSpec({ allowedTargets: entryCase.allowed_targets }), Executor, {
-      auditSink: new InMemoryAuditSink(),
-    });
+    const entry = compileBoundEntry(registry, publicSpec({
+      allowedTargets: entryCase.allowed_targets,
+      openWorldGrants: entryCase.grant_version ? [
+        { moduleId: 'pub.read', moduleVersion: entryCase.grant_version, resourceScope: 'read-api' },
+      ] : [],
+    }), Executor, { auditSink: new InMemoryAuditSink() });
     expect(entry.discover().items.length > 0).toBe(entryCase.expected.allowed);
     const outcome = await entry.invoke('pub.read', {});
     expect(outcome).toMatchObject({ status: entryCase.expected.allowed ? 'succeeded' : 'denied' });
@@ -304,6 +309,11 @@ describe('Public entry authorizer / EntryScope', () => {
       Executor,
       { auditSink: new InMemoryAuditSink() },
     );
+    expect(Reflect.get(bound.scope, 'openWorldGrants')).toBeDefined();
+    vi.spyOn(bound.executor, 'listCallable').mockReturnValue({
+      items: [{ moduleId: 'pub.versioned', version: '1.0.0' }, { moduleId: 'pub.versioned', version: '2.0.0' }],
+    } as ReturnType<typeof bound.executor.listCallable>);
+    expect(bound.discover().items).toEqual([{ moduleId: 'pub.versioned', version: '1.0.0' }]);
     await expect(bound.preflight('pub.versioned', {}, undefined, '2.0.0')).resolves.toMatchObject({ valid: false });
     const allowed = bound.streamWithCompletion('pub.versioned', {}, undefined, '1.0.0');
     await expect(allowed.chunks.next()).resolves.toMatchObject({ value: { v: '1.0.0' } });
@@ -885,5 +895,37 @@ describe('governed invocation input and context ownership', () => {
     expect(output).toEqual(expected);
     expect(sink.records.filter((r) => r.moduleId === 'mod.inner').map((r) => r.idempotencyKey))
       .toEqual([expected.implicit, expected.implicit, expected.explicit, expected.explicit]);
+  });
+});
+
+
+describe('registry replacement preserves slot overrides', () => {
+  const fixture = JSON.parse(readFileSync(join(findFixturesRoot(), 'registry_replacement_overrides.json'), 'utf8')) as {
+    test_cases: {
+      id: string;
+      registration_overrides: Record<string, unknown>;
+      replacement_schema: Record<string, unknown>;
+      expected: { requires_approval: boolean; labels: string[]; uses_replacement_schema: boolean };
+    }[];
+  };
+
+  it.each(fixture.test_cases)('$id', async (entryCase) => {
+    const registry = new Registry();
+    const id = 'demo.reload';
+    const initial = {
+      description: 'Reload test',
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      execute: () => ({}),
+    };
+    await registry.register(id, initial, undefined, entryCase.registration_overrides);
+    for (let i = 0; i < 2; i++) {
+      registry.commitReplace(registry.beginReload(id), { ...initial, inputSchema: entryCase.replacement_schema });
+      const result = registry.getDefinition(id)!;
+      expect(result.annotations?.requiresApproval).toBe(entryCase.expected.requires_approval);
+      expect(result.metadata?.['labels']).toEqual(entryCase.expected.labels);
+      expect(JSON.stringify(result.inputSchema) === JSON.stringify(entryCase.replacement_schema))
+        .toBe(entryCase.expected.uses_replacement_schema);
+    }
   });
 });

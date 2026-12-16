@@ -855,7 +855,7 @@ class BoundEntry:
         sink = getattr(gov_cfg, "audit_sink", None)
         if sink is None:
             return failure_status
-        from apcore.audit import AuditRecord, is_discarding_audit_sink
+        from apcore.audit import AuditRecord, _safe_audit_rule_id, is_discarding_audit_sink
 
         if is_discarding_audit_sink(sink):
             return failure_status
@@ -877,7 +877,7 @@ class BoundEntry:
                 redacted_inputs=None,
                 redacted_output=None,
                 auth_verdict="deny",
-                auth_rule_id=f"scope:{self._scope.entry_id}",
+                auth_rule_id=_safe_audit_rule_id(f"scope:{self._scope.entry_id}"),
                 approval_status="not_required",
                 approval_correlation_id=None,
                 execution_state="not_executed",

@@ -42,9 +42,9 @@ class _FallbackModule:
     def __init__(self, case: dict[str, Any]) -> None:
         self.case = case
         self.execution_count = 0
-        self.output_schema = (
-            _ValueOutput if case["validation"] in {"invalid", "ignored", "recovered", "no_match", "removed"} else None
-        )
+        self.output_schema = case.get("output_schema")
+        if self.output_schema is None and case["validation"] in {"invalid", "ignored", "recovered", "no_match", "removed"}:
+            self.output_schema = _ValueOutput
 
     async def execute(self, inputs: dict[str, Any], context: Context) -> dict[str, Any]:
         self.execution_count += 1
@@ -144,6 +144,8 @@ async def test_stream_completion_shared_contract(case: dict[str, Any]) -> None:
         "middleware_after"
     ]
     assert completion.error_code == expected["error_code"]
+    if "commit_state" in expected:
+        assert completion.commit_state == expected["commit_state"]
     if "retryable" in expected:
         assert completion.retryable is expected["retryable"]
         assert completion.execution_state == expected["execution_state"]

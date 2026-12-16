@@ -566,7 +566,7 @@ export class Context<T = null> {
   child(targetModuleId: string, cancelToken: CancelToken | null = this.cancelToken): Context<T> {
     const child = new Context<T>(
       this.traceId,
-      this.callChain.length > 0 ? this.callChain[this.callChain.length - 1] : null,
+      this.callChain.at(-1) ?? this.callerId,
       [...this.callChain, targetModuleId],
       this.executor,
       this.identity,

@@ -946,7 +946,7 @@ describe('apcore Conformance Suite (TypeScript)', () => {
     fixture.test_cases.forEach((tc: any) => {
       it(tc.id, () => {
         const validator = new SchemaValidator(false);
-        const result = validator.validate(tc.input, typeboxSchema);
+        const result = validator.validate(tc.input, tc.schema ? moduleSchema(tc.schema) : typeboxSchema);
         expect(result.valid).toBe(tc.expected.valid);
         expect(result.errorCode ?? null).toBe(tc.expected.error_code);
       });

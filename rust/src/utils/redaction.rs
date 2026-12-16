@@ -57,7 +57,7 @@ const MAX_PORTABLE_SCAN_LENGTH: u64 = (1 << 53) - 1;
 
 /// Runtime-configurable redaction rules layered on top of schema-level
 /// (`x-sensitive`) annotations.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RedactionConfig {
     /// Glob-dialect entries (those containing `*` or `?`), LOWER-CASED.
     ///
@@ -94,6 +94,12 @@ pub fn normalize_key_for_match(s: &str) -> String {
     out.to_lowercase()
         .replace('-', "_")
         .replace(char::is_whitespace, "_")
+}
+
+impl Default for RedactionConfig {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RedactionConfig {
@@ -186,7 +192,7 @@ impl RedactionConfig {
 
         // Field-name rule applies based on the field this value is bound to.
         if let Some(name) = field_name {
-            if !protected && self.field_matches(name) {
+            if !protected && !value.is_null() && self.field_matches(name) {
                 *value = Value::String(self.replacement.clone());
                 return;
             }

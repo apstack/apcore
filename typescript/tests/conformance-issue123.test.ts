@@ -5,7 +5,7 @@
  * requirements to the two scenarios that otherwise expect later checks.
  */
 import { AllowAllAuthorizer as LocalTestAuthorizer, DenyAllAuthorizer } from '../src/authorizer.js';
-import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { legacyExecutorSettings } from './fixtures/node-host.js';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';

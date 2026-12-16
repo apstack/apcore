@@ -5,7 +5,7 @@
 
 import { uuidV4 as uuidv4 } from './utils/uuid.js';
 import { ModuleError } from './errors.js';
-import { isDiscardingAuditSink, type AuditRecord, type AuditSink } from './audit.js';
+import { isDiscardingAuditSink, safeAuditRuleId, type AuditRecord, type AuditSink } from './audit.js';
 import { AllowAllAuthorizer, type AccessDecision, type AuthorizationRequest, type Authorizer, type VisibilityDecision } from './authorizer.js';
 import type { ApprovalHandler } from './approval.js';
 import type { Clock } from './clock.js';
@@ -89,6 +89,7 @@ export interface EntryScope {
   readonly accessSource: EffectiveAccessSource;
   readonly auditMode: EffectiveAuditMode;
   readonly allowedTargets: ReadonlySet<string> | null;
+  readonly openWorldGrants: Readonly<Record<string, string>>;
   readonly policyRevision: string;
   readonly revocationEpoch: number;
   readonly partitionRevocationEpochs?: Readonly<Record<string, number>>;
@@ -109,6 +110,24 @@ function readonlyTargets(values: readonly string[]): ReadonlySet<string> {
     },
   });
   return view;
+}
+
+function snapshotGrants(grants: readonly PublicOpenWorldGrant[] = []): Readonly<Record<string, string>> {
+  return Object.freeze(Object.fromEntries(grants.map((grant) => [
+    grantKey(grant.moduleId, grant.moduleVersion), grant.resourceScope,
+  ])));
+}
+
+function grantKey(moduleId: string, version: string): string {
+  return JSON.stringify([moduleId, version]);
+}
+
+function scopeWithGrants(scope: EntryScope, grants?: readonly PublicOpenWorldGrant[]): EntryScope {
+  if (!grants?.length) return scope;
+  return Object.freeze({
+    ...scope,
+    openWorldGrants: Object.freeze({ ...snapshotGrants(grants), ...scope.openWorldGrants }),
+  });
 }
 
 function resolveAudit(
@@ -313,6 +332,7 @@ export function compileEntryScope(spec: EntrySpec): EntryScope {
     accessSource,
     auditMode: effectiveAudit,
     allowedTargets: spec.allowedTargets ? readonlyTargets(spec.allowedTargets) : null,
+    openWorldGrants: snapshotGrants(spec.openWorldGrants),
     policyRevision: spec.policyRevision ?? '0',
     revocationEpoch,
     partitionRevocationEpochs,
@@ -430,7 +450,7 @@ export function projectSafeOutcomeForModel(outcome: {
 }
 
 export interface BoundEntryTargetExecutor {
-  listCallable(context?: unknown, options?: unknown): { readonly items: readonly { readonly moduleId: string }[]; readonly nextCursor?: string | null; readonly totalCount?: number };
+  listCallable(context?: unknown, options?: unknown): { readonly items: readonly { readonly moduleId: string; readonly version?: string }[]; readonly nextCursor?: string | null; readonly totalCount?: number };
   validate(moduleId: string, inputs?: Record<string, unknown> | null, context?: unknown, versionHint?: string | null): Promise<unknown>;
   invoke(moduleId: string, inputs?: Record<string, unknown> | null, context?: unknown, versionHint?: string | null): Promise<unknown>;
   call(moduleId: string, inputs?: Record<string, unknown> | null, context?: unknown, versionHint?: string | null): Promise<Record<string, unknown>>;
@@ -527,7 +547,6 @@ function resolveTargetGovernance(
 function targetAllowedByScope(
   registry: BoundEntryRegistryLike,
   scope: EntryScope,
-  openWorldGrants: Map<string, string>,
   moduleId: string,
   override?: TargetGovernanceOverride,
   versionHint?: string | null,
@@ -544,8 +563,8 @@ function targetAllowedByScope(
     }
     const openWorld = ann.openWorld ?? true;
     if (openWorld) {
-      const key = `${moduleId}@${target.version}`;
-      if (!openWorldGrants.has(key)) return false;
+      const key = grantKey(moduleId, target.version);
+      if (!Object.hasOwn(scope.openWorldGrants, key)) return false;
     }
   }
   return true;
@@ -554,7 +573,6 @@ function targetAllowedByScope(
 export class PublicEntryAuthorizer implements Authorizer {
   private readonly _registry: BoundEntryRegistryLike;
   private readonly _scope: EntryScope;
-  private readonly _openWorldGrants: Map<string, string>;
 
   constructor(
     registry: BoundEntryRegistryLike,
@@ -562,17 +580,13 @@ export class PublicEntryAuthorizer implements Authorizer {
     openWorldGrants?: readonly PublicOpenWorldGrant[],
   ) {
     this._registry = registry;
-    this._scope = scope;
-    this._openWorldGrants = new Map(
-      (openWorldGrants ?? []).map((g) => [`${g.moduleId}@${g.moduleVersion}`, g.resourceScope]),
-    );
+    this._scope = scopeWithGrants(scope, openWorldGrants);
   }
 
   authorize(request: AuthorizationRequest): AccessDecision {
     const allowed = targetAllowedByScope(
       this._registry,
       this._scope,
-      this._openWorldGrants,
       request.moduleId,
       { annotations: request.annotations, version: request.moduleVersion },
     );
@@ -603,7 +617,6 @@ export class PublicEntryAuthorizer implements Authorizer {
       targetAllowedByScope(
         this._registry,
         this._scope,
-        this._openWorldGrants,
         moduleId,
         override,
       )
@@ -622,7 +635,6 @@ export class ScopedAuthorizer implements Authorizer {
   private readonly _registry: BoundEntryRegistryLike;
   private readonly _inner: Authorizer | null;
   private readonly _scope: EntryScope;
-  private readonly _openWorldGrants: Map<string, string>;
 
   constructor(
     registry: BoundEntryRegistryLike,
@@ -632,10 +644,7 @@ export class ScopedAuthorizer implements Authorizer {
   ) {
     this._registry = registry;
     this._inner = inner;
-    this._scope = scope;
-    this._openWorldGrants = new Map(
-      (openWorldGrants ?? []).map((g) => [`${g.moduleId}@${g.moduleVersion}`, g.resourceScope]),
-    );
+    this._scope = scopeWithGrants(scope, openWorldGrants);
   }
 
   authorize(request: AuthorizationRequest): Promise<AccessDecision> | AccessDecision {
@@ -643,7 +652,6 @@ export class ScopedAuthorizer implements Authorizer {
       !targetAllowedByScope(
         this._registry,
         this._scope,
-        this._openWorldGrants,
         request.moduleId,
         { annotations: request.annotations, version: request.moduleVersion },
       )
@@ -677,7 +685,6 @@ export class ScopedAuthorizer implements Authorizer {
       !targetAllowedByScope(
         this._registry,
         this._scope,
-        this._openWorldGrants,
         moduleId,
         override,
       )
@@ -811,25 +818,25 @@ export function compileBoundEntry(
   let compiledAuthorizer: Authorizer | undefined;
   let localZeroConfig = false;
   if (scope.mode === 'public') {
-    compiledAuthorizer = new PublicEntryAuthorizer(registry, scope, spec.openWorldGrants);
+    compiledAuthorizer = new PublicEntryAuthorizer(registry, scope);
   } else if (scope.mode === 'local') {
     if (authorizer === null && scope.allowedTargets === null) {
       compiledAuthorizer = undefined;
       localZeroConfig = true;
     } else if (scope.allowedTargets !== null) {
-      compiledAuthorizer = new ScopedAuthorizer(registry, authorizer, scope, spec.openWorldGrants);
+      compiledAuthorizer = new ScopedAuthorizer(registry, authorizer, scope);
     } else {
       compiledAuthorizer = authorizer ?? undefined;
     }
   } else if (scope.mode === 'host_managed') {
     compiledAuthorizer =
       scope.allowedTargets !== null
-        ? new ScopedAuthorizer(registry, effectiveVerifier, scope, spec.openWorldGrants)
+        ? new ScopedAuthorizer(registry, effectiveVerifier, scope)
         : (effectiveVerifier ?? undefined);
   } else {
     compiledAuthorizer =
       scope.allowedTargets !== null
-        ? new ScopedAuthorizer(registry, authorizer, scope, spec.openWorldGrants)
+        ? new ScopedAuthorizer(registry, authorizer, scope)
         : (authorizer ?? undefined);
   }
 
@@ -859,7 +866,6 @@ export function compileBoundEntry(
     registry,
     executor: ex,
     scope,
-    openWorldGrants: spec.openWorldGrants,
   });
 }
 
@@ -867,7 +873,6 @@ export class BoundEntry {
   private readonly _registry: BoundEntryRegistryLike;
   private readonly _executor: BoundEntryTargetExecutor;
   private readonly _scope: EntryScope;
-  private readonly _openWorldGrants: Map<string, string>;
   private _closed = false;
 
   constructor(options: {
@@ -878,10 +883,7 @@ export class BoundEntry {
   }) {
     this._registry = options.registry;
     this._executor = options.executor;
-    this._scope = options.scope;
-    this._openWorldGrants = new Map(
-      (options.openWorldGrants ?? []).map((g) => [`${g.moduleId}@${g.moduleVersion}`, g.resourceScope]),
-    );
+    this._scope = scopeWithGrants(options.scope, options.openWorldGrants);
   }
 
   get scope(): EntryScope {
@@ -920,7 +922,6 @@ export class BoundEntry {
     return targetAllowedByScope(
       this._registry,
       this._scope,
-      this._openWorldGrants,
       moduleId,
       undefined,
       versionHint,
@@ -931,11 +932,11 @@ export class BoundEntry {
     return this._executor instanceof Executor && this._executor.isBoundToEntryScope(this._scope);
   }
 
-  discover(context?: unknown, options?: unknown): { readonly items: readonly { readonly moduleId: string }[]; readonly nextCursor?: string | null; readonly totalCount?: number } {
+  discover(context?: unknown, options?: unknown): { readonly items: readonly { readonly moduleId: string; readonly version?: string }[]; readonly nextCursor?: string | null; readonly totalCount?: number } {
     this._ensureOpen();
     const page = this._executor.listCallable(context, options);
     if (this._scope.allowedTargets === null && this._scope.mode !== 'public') return page;
-    const filtered = page.items.filter((item) => this._targetAllowedByScope(item.moduleId));
+    const filtered = page.items.filter((item) => this._targetAllowedByScope(item.moduleId, item.version));
     return { ...page, items: filtered, totalCount: filtered.length };
   }
 
@@ -1059,7 +1060,7 @@ export class BoundEntry {
           redactedInputs: null,
           redactedOutput: null,
           authVerdict: 'deny',
-          authRuleId: `scope:${this._scope.entryId}`,
+          authRuleId: safeAuditRuleId(`scope:${this._scope.entryId}`),
           authPhase: 'pre_execute',
           approvalStatus: 'not_required',
           approvalCorrelationId: null,

@@ -81,7 +81,9 @@
       "version": "1.0.0",
       "expected": {
         "admissions_open_after_abort": true,
-        "generation_after_abort": 1
+        "generation_after_abort": 1,
+        "expired_reservation_error": "MODULE_RELOAD_CONFLICT",
+        "admissions_open_after_expired_reservation": true
       }
     }
   ]

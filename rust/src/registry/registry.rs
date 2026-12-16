@@ -412,6 +412,7 @@ struct RegistryCore {
     modules: HashMap<String, Arc<dyn Module>>,
     descriptors: HashMap<String, ModuleDescriptor>,
     output_generations: HashMap<String, Arc<()>>,
+    descriptor_overrides: HashMap<(String, String), DescriptorOverrides>,
     /// Reference counts for safe hot-reload — prevents unloading while in use.
     ref_counts: HashMap<String, Arc<ModuleReferences>>,
     // The explicit acquire/release API identifies leases by name only. Retain
@@ -732,7 +733,38 @@ impl Drop for RemovalCompletion {
     }
 }
 
+#[derive(Clone, Default)]
+struct DescriptorOverrides {
+    annotations: Option<ModuleAnnotations>,
+    metadata: HashMap<String, serde_json::Value>,
+    display: Option<serde_json::Value>,
+}
+
+impl DescriptorOverrides {
+    fn declared(descriptor: &ModuleDescriptor) -> Self {
+        Self {
+            annotations: descriptor.annotations.clone(),
+            metadata: descriptor.metadata.clone(),
+            display: descriptor.display.clone(),
+        }
+    }
+
+    fn apply(self, descriptor: &mut ModuleDescriptor) {
+        if let Some(annotations) = self.annotations {
+            descriptor.annotations = Some(annotations);
+        }
+        if let Some(display) = self.display {
+            descriptor.display = Some(display);
+        }
+        if self.metadata.contains_key("dependencies") {
+            descriptor.dependencies = dependencies_from_metadata(&self.metadata);
+        }
+        descriptor.metadata.extend(self.metadata);
+    }
+}
+
 struct RegistrationOptions<'a> {
+    descriptor_overrides: DescriptorOverrides,
     allow_reserved: bool,
     run_validator: bool,
     context: Option<&'a crate::Context<serde_json::Value>>,
@@ -778,6 +810,7 @@ impl RegistryCore {
             modules: HashMap::new(),
             descriptors: HashMap::new(),
             output_generations: HashMap::new(),
+            descriptor_overrides: HashMap::new(),
             ref_counts: HashMap::new(),
             manual_leases: HashMap::new(),
             pending_removals: HashMap::new(),
@@ -822,6 +855,7 @@ impl RegistryCore {
     fn remove_module(&mut self, name: &str) -> Option<RemovedRegistration> {
         let primary = self.modules.remove(name)?;
         self.output_generations.remove(name);
+        self.descriptor_overrides.retain(|(id, _), _| id != name);
         // INVARIANT: publication installs the module and its descriptor under the same lock.
         self.descriptors
             .remove(name)
@@ -1291,11 +1325,13 @@ impl Registry {
         descriptor: ModuleDescriptor,
         context: Option<&crate::Context<serde_json::Value>>,
     ) -> Result<(), ModuleError> {
+        let overrides = DescriptorOverrides::declared(&descriptor);
         self.register_core_with_context(
             name,
             module.into(),
             descriptor,
             RegistrationOptions {
+                descriptor_overrides: overrides,
                 allow_reserved: false,
                 run_validator: true,
                 context,
@@ -1327,7 +1363,18 @@ impl Registry {
         context: Option<&crate::Context<serde_json::Value>>,
     ) -> Result<(), ModuleError> {
         let descriptor = Self::descriptor_from_module(name, module.as_ref());
-        self.register_with_context(name, module, descriptor, context)
+        self.register_core_with_context(
+            name,
+            module.into(),
+            descriptor,
+            RegistrationOptions {
+                descriptor_overrides: DescriptorOverrides::default(),
+                allow_reserved: false,
+                run_validator: true,
+                context,
+                resume: None,
+            },
+        )
     }
 
     fn descriptor_from_module(name: &str, module: &dyn Module) -> ModuleDescriptor {
@@ -1427,6 +1474,10 @@ impl Registry {
         metadata: Option<HashMap<String, serde_json::Value>>,
     ) -> Result<(), ModuleError> {
         let metadata = metadata.unwrap_or_default();
+        let overrides = DescriptorOverrides {
+            metadata: metadata.clone(),
+            ..Default::default()
+        };
         // `metadata["dependencies"]` was discarded here: the descriptor hard-coded
         // an empty list, so the same call that builds a working dependency graph
         // in apcore-python and apcore-typescript built an empty one in Rust and
@@ -1484,9 +1535,20 @@ impl Registry {
         // explicit version of an ID that is already registered is another
         // version, not a duplicate.
         if version.is_some_and(|v| !v.is_empty()) && self.has(name) {
-            return self.add_version(name, &module.into(), descriptor, None);
+            return self.add_version(name, &module.into(), descriptor, overrides, None);
         }
-        self.register(name, module, descriptor)
+        self.register_core_with_context(
+            name,
+            module.into(),
+            descriptor,
+            RegistrationOptions {
+                descriptor_overrides: overrides,
+                allow_reserved: false,
+                run_validator: true,
+                context: None,
+                resume: None,
+            },
+        )
     }
 
     /// Add another version of a registered module. The highest version is the
@@ -1497,6 +1559,7 @@ impl Registry {
         name: &str,
         module: &Arc<dyn Module>,
         descriptor: ModuleDescriptor,
+        descriptor_overrides: DescriptorOverrides,
         reload_owner: Option<&str>,
     ) -> Result<(), ModuleError> {
         if module.as_async_lifecycle().is_some() {
@@ -1587,6 +1650,10 @@ impl Registry {
                 );
                 core.publish_active_module(name, latest_module, latest_descriptor);
             }
+            core.descriptor_overrides.insert(
+                (name.to_owned(), published_version.clone()),
+                descriptor_overrides,
+            );
             self.bump_slot_generation(name, &published_version);
         }
 
@@ -2160,11 +2227,13 @@ impl Registry {
         allow_reserved: bool,
         run_validator: bool,
     ) -> Result<(), ModuleError> {
+        let overrides = DescriptorOverrides::declared(&descriptor);
         self.register_core_with_context(
             name,
             module,
             descriptor,
             RegistrationOptions {
+                descriptor_overrides: overrides,
                 allow_reserved,
                 run_validator,
                 context: None,
@@ -2185,6 +2254,7 @@ impl Registry {
         options: RegistrationOptions<'_>,
     ) -> Result<(), ModuleError> {
         let RegistrationOptions {
+            descriptor_overrides,
             allow_reserved,
             run_validator,
             context,
@@ -2233,6 +2303,10 @@ impl Registry {
                             .insert(name.to_lowercase(), name.to_string());
                         let published_version = descriptor.version.clone();
                         core.publish_active_module(name, Arc::clone(&module_arc), descriptor);
+                        core.descriptor_overrides.insert(
+                            (name.to_owned(), published_version.clone()),
+                            descriptor_overrides,
+                        );
                         self.bump_slot_generation(name, &published_version);
                         true
                     }
@@ -3129,19 +3203,25 @@ impl Registry {
         Ok(reservation)
     }
 
-    /// Stop new admissions to `handle`'s slot while keeping active leases intact.
-    pub fn close_admissions(&self, handle: &GenerationHandle) -> Result<(), ModuleError> {
+    /// Stop new admissions to the reserved slot while keeping active leases intact.
+    pub fn close_admissions(&self, reservation: &SlotReloadReservation) -> Result<(), ModuleError> {
         let core = self.core.read();
         if core.closed {
             return Err(Self::reload_closed_error());
         }
+        let handle = &reservation.handle;
         let key = (handle.module_id.clone(), handle.version_slot.clone());
         let mut st = self.slot_state.lock();
-        let cur = *st.generations.get(&key).unwrap_or(&1);
-        if cur != handle.generation {
+        let owns_slot = st.reservations.get(&key).is_some_and(|active| {
+            active.reservation_id == reservation.reservation_id && active.handle == *handle
+        });
+        if !owns_slot || st.generations.get(&key) != Some(&handle.generation) {
             return Err(ModuleError::new(
                 crate::errors::ErrorCode::ModuleReloadConflict,
-                format!("Stale GenerationHandle for '{}'", handle.module_id),
+                format!(
+                    "Reload reservation no longer owns '{}' slot '{}'",
+                    key.0, key.1
+                ),
             ));
         }
         st.closed_admissions.insert(key);
@@ -3251,8 +3331,10 @@ impl Registry {
             ));
         }
         let mut st = self.slot_state.lock();
+        if st.disabled.contains(&key) {
+            return Err(ModuleError::module_disabled(&handle.module_id));
+        }
         if st.closed_admissions.contains(&key)
-            || st.disabled.contains(&key)
             || *st.generations.get(&key).unwrap_or(&1) != handle.generation
         {
             return Err(ModuleError::new(
@@ -3303,8 +3385,10 @@ impl Registry {
             ));
         }
         let mut st = self.slot_state.lock();
+        if st.disabled.contains(&key) {
+            return Err(ModuleError::module_disabled(&handle.module_id));
+        }
         if st.closed_admissions.contains(&key)
-            || st.disabled.contains(&key)
             || *st.generations.get(&key).unwrap_or(&1) != handle.generation
         {
             return Err(ModuleError::new(
@@ -3435,6 +3519,10 @@ impl Registry {
         // and generation under both locks before changing any slot state.
         let mut new_descriptor = Self::descriptor_from_module(&key.0, new_module.as_ref());
         new_descriptor.version.clone_from(&key.1);
+        let overrides = self.core.read().descriptor_overrides.get(&key).cloned();
+        if let Some(overrides) = overrides {
+            overrides.apply(&mut new_descriptor);
+        }
         self.check_registration(&key.0, &new_module, &mut new_descriptor, true, true)?;
 
         let mut core = self.core.write();

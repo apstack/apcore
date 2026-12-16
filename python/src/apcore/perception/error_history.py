@@ -5,11 +5,11 @@ from __future__ import annotations
 import hashlib
 import re
 import threading
-import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
+from apcore.clock import Clock, SystemClock
 from apcore.resources import Observer
 
 __all__ = [
@@ -59,10 +59,11 @@ class ErrorEntry:
 class ErrorHistory:
     """Thread-safe bounded pure-memory error buffer (zero StorageBackend/I/O)."""
 
-    def __init__(self, max_entries: int = 1000) -> None:
+    def __init__(self, max_entries: int = 1000, *, clock: Clock | None = None) -> None:
         if max_entries <= 0:
             raise ValueError("max_entries must be a positive integer")
         self._max_entries = max_entries
+        self._clock = clock if clock is not None else SystemClock()
         self._lock = threading.Lock()
         self._entries: OrderedDict[str, ErrorEntry] = OrderedDict()
 
@@ -79,7 +80,7 @@ class ErrorHistory:
         now_ms: int | None = None,
     ) -> ErrorEntry:
         """Record an error occurrence, deduplicating by fingerprint and evicting oldest."""
-        ts = now_ms if now_ms is not None else time.monotonic_ns() // 1_000_000
+        ts = now_ms if now_ms is not None else self._clock.monotonic_ms()
         fp = compute_fingerprint(error_code, module_id, message)
         with self._lock:
             existing = self._entries.get(fp)

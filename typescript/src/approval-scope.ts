@@ -7,7 +7,11 @@
 import { uuidV4 as uuidv4 } from './utils/uuid.js';
 import {
   approvalBindingsEqual,
+  createApprovalResult,
   type ApprovalBinding,
+  type ApprovalHandler,
+  type ApprovalRequest,
+  type ApprovalResult,
   type ApprovalConsumeResult,
   type ApprovalVerification,
 } from './approval.js';
@@ -188,15 +192,40 @@ interface ScopedGrantRecord {
   confirmedReceipt: string | null;
 }
 
-export class ScopedApprovalStore implements ApprovalAuditCoordinator {
+export class ScopedApprovalStore implements ApprovalAuditCoordinator, ApprovalHandler {
   private readonly _byCredential = new Map<string, ScopedGrantRecord>();
   private readonly _byCorrelation = new Map<string, ScopedGrantRecord>();
   private readonly _byOpKey = new Map<string, ScopedGrantRecord>();
   private readonly _revocationEpochs = new Map<string, number>();
   private readonly _authoritativeNowMs?: () => number;
+  private _lastIssuedCredential: string | null = null;
 
   constructor(options: { authoritativeNowMs?: () => number } = {}) {
     this._authoritativeNowMs = options.authoritativeNowMs;
+  }
+
+  /** Most recently issued credential for the trusted host's out-of-band channel. */
+  get lastIssuedCredential(): string | null {
+    return this._lastIssuedCredential;
+  }
+
+  async requestApproval(request: ApprovalRequest): Promise<ApprovalResult> {
+    const binding = request.binding;
+    const { credential, correlationId } = this.createPendingGrant({
+      binding: binding?.scope ? createScopedApprovalBinding(binding, binding.scope) : null,
+      attemptId: request.attemptId ?? '',
+      requiredAudit: request.auditRequired === true,
+    });
+    this._lastIssuedCredential = credential;
+    return createApprovalResult({ status: 'pending', auditId: correlationId });
+  }
+
+  verifyApproval(credential: string, binding: ApprovalBinding, nowMs: number): Promise<ApprovalVerification> {
+    return this.verifyScoped(credential, binding.scope ? createScopedApprovalBinding(binding, binding.scope) : null, nowMs);
+  }
+
+  consumeApproval(credential: string, binding: ApprovalBinding, nowMs: number): Promise<ApprovalConsumeResult> {
+    return this.consumeScoped(credential, binding.scope ? createScopedApprovalBinding(binding, binding.scope) : null, nowMs);
   }
 
   private _storeNowMs(fallbackMs: number): number {

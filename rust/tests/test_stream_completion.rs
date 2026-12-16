@@ -47,6 +47,9 @@ impl Module for FixtureModule {
     }
 
     fn output_schema(&self) -> Value {
+        if let Some(schema) = self.input.get("output_schema") {
+            return schema.clone();
+        }
         if self.input["validation"] == "pass" {
             json!({"type": "object"})
         } else {
@@ -255,6 +258,9 @@ async fn run_fixture_case(case: &Value) {
         "{id}"
     );
     assert_eq!(result["error_code"], expected["error_code"], "{id}");
+    if expected.get("commit_state").is_some() {
+        assert_eq!(result["commit_state"], expected["commit_state"], "{id}");
+    }
     if expected.get("retryable").is_some() {
         assert_eq!(result["retryable"], expected["retryable"], "{id}");
         assert_eq!(

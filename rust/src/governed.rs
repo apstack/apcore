@@ -382,13 +382,12 @@ pub(crate) async fn wait_for_audit_operation<T>(
     if interrupted() {
         return None;
     }
-    let result = tokio::select! {
+    tokio::select! {
         biased;
+        result = operation => Some(result),
         () = wait_for_cancellation(token) => None,
         () = wait_for_execution_deadline(clock, deadline) => None,
-        result = operation => Some(result),
-    };
-    result.filter(|_| !interrupted())
+    }
 }
 
 async fn emit_audit_ack(
@@ -495,15 +494,6 @@ async fn authorize_phase(
     Ok(decision)
 }
 
-fn safe_rule_id(rule_id: &str) -> bool {
-    let mut bytes = rule_id.bytes();
-    rule_id.len() <= 64
-        && bytes
-            .next()
-            .is_some_and(|byte| byte.is_ascii_alphanumeric())
-        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn make_audit_record(
     attempt_id: &str,
@@ -542,7 +532,7 @@ fn make_audit_record(
         redacted_inputs,
         redacted_output,
         auth_verdict,
-        auth_rule_id: auth_rule_id.filter(|rule_id| safe_rule_id(rule_id)),
+        auth_rule_id: auth_rule_id.filter(|rule_id| crate::audit::safe_rule_id(rule_id)),
         auth_phase,
         approval_status,
         approval_correlation_id,
@@ -557,6 +547,8 @@ fn make_audit_record(
         },
         monotonic_ms: now_ms,
         wall_utc_ms: clock.wall_utc_ms(),
+        prev_hash: None,
+        signature: None,
     }
 }
 
@@ -810,6 +802,19 @@ async fn admit_steps_1_to_6(
             .await;
             return Err(err);
         }
+    }
+
+    if config
+        .audit_sink
+        .as_ref()
+        .is_some_and(|sink| sink.discards_records())
+    {
+        return Err(ModuleError::new(
+            ErrorCode::Official("CONFIG_INVALID"),
+            "Discarding audit sinks are rejected",
+        )
+        .with_retryable(false)
+        .with_user_fixable(true));
     }
 
     // Step 1: Strip and validate credential format before any downstream step.
@@ -2268,7 +2273,7 @@ async fn admit_steps_7_and_8(
             "p2_requires": p2_decision.verdict == DecisionVerdict::RequireApproval || p2_decision.approval_required,
             "policy_requires": policy_requires,
         });
-        let req_digest = final_arguments_digest(&req_val).unwrap_or_else(|_| "req-v2".to_string());
+        let req_digest = final_arguments_digest(&req_val)?;
         crate::approval_scope::ApprovalScope {
             entry_id,
             partition_id,
@@ -2542,7 +2547,7 @@ async fn admit_steps_7_and_8(
                     AuditApprovalStatus::Pending,
                     approval_correlation_id.clone(),
                     ExecutionState::NotExecuted,
-                    AuditOutcome::ApprovalPending,
+                    AuditOutcome::Error,
                     Some("APPROVAL_PENDING".to_string()),
                     start_ms,
                     clock,
@@ -2878,6 +2883,11 @@ async fn admit_steps_7_and_8(
                             trace_id: recovery.trace_id.clone(),
                             idempotency_key: recovery.idempotency_key.clone(),
                             execution_state: recovery.execution_state,
+                            commit_state: if config.unit_of_work_factory.is_some() {
+                                CommitState::NotStarted
+                            } else {
+                                CommitState::NotApplicable
+                            },
                             executed: recovery.executed,
                             audit_status: recovery.audit_status,
                             module_outcome: recovery.module_outcome,
@@ -3014,33 +3024,58 @@ async fn admit_steps_7_and_8(
 
     // Register Step 8 admission commit under Registry's atomic lock WITHOUT acquiring an
     // execution lease (active_leases stays strictly 0 until consume_approval succeeds, per §2.5.B).
-    let Ok(_commit_guard) = registry.begin_admission_commit(handle, context.cancel_token.clone())
-    else {
-        let audit_status = emit_safe_pre_dispatch_outcome(
-            config,
-            attempt_id,
-            context,
-            module_id,
-            Some(handle),
-            Some(snapshot.canonical_args_digest.clone()),
-            Some(snapshot.redacted_inputs.clone()),
-            Some(p2_decision.verdict),
-            auth_rule_id.clone(),
-            Some(AuthorizationPhase::PostValidation),
-            AuditApprovalStatus::Rejected,
-            approval_correlation_id.clone(),
-            AuditOutcome::Error,
-            "APPROVAL_DENIED",
-            start_ms,
-            clock,
-        )
-        .await;
-        permit_guard.set_abort("APPROVAL_DENIED", audit_status);
-        return Err(step8_approval_denied(
-            "Registration disabled, draining, or generation stale",
-            attempt_id,
-            &context.trace_id,
-        ));
+    let _commit_guard = match registry.begin_admission_commit(handle, context.cancel_token.clone())
+    {
+        Ok(guard) => guard,
+        Err(cause) => {
+            let (mut error, status) =
+                if cause.code == ErrorCode::ModuleDisabled || s16.credential.is_none() {
+                    (cause, approval_status)
+                } else {
+                    (
+                        step8_approval_denied(
+                            "Registration disabled, draining, or generation stale",
+                            attempt_id,
+                            &context.trace_id,
+                        ),
+                        AuditApprovalStatus::Rejected,
+                    )
+                };
+            error
+                .details
+                .insert("execution_state".into(), serde_json::json!("not_executed"));
+            error
+                .details
+                .insert("executed".into(), serde_json::json!(false));
+            error
+                .details
+                .insert("attempt_id".into(), serde_json::json!(attempt_id));
+            error
+                .details
+                .insert("trace_id".into(), serde_json::json!(context.trace_id));
+            let code = error.wire_code().into_owned();
+            let audit_status = emit_safe_pre_dispatch_outcome(
+                config,
+                attempt_id,
+                context,
+                module_id,
+                Some(handle),
+                Some(snapshot.canonical_args_digest.clone()),
+                Some(snapshot.redacted_inputs.clone()),
+                Some(p2_decision.verdict),
+                auth_rule_id.clone(),
+                Some(AuthorizationPhase::PostValidation),
+                status,
+                approval_correlation_id.clone(),
+                AuditOutcome::Error,
+                &code,
+                start_ms,
+                clock,
+            )
+            .await;
+            permit_guard.set_abort(&code, audit_status);
+            return Err(error);
+        }
     };
 
     if let (Some(cred), Some(handler)) =
@@ -3151,32 +3186,57 @@ async fn admit_steps_7_and_8(
     }
 
     // Promote to execution GenerationLease ONLY AFTER consumption succeeded (§2.5.B).
-    let Ok(lease) = registry.acquire_generation_lease(handle, context.cancel_token.clone()) else {
-        let audit_status = emit_safe_pre_dispatch_outcome(
-            config,
-            attempt_id,
-            context,
-            module_id,
-            Some(handle),
-            Some(snapshot.canonical_args_digest.clone()),
-            Some(snapshot.redacted_inputs.clone()),
-            Some(p2_decision.verdict),
-            auth_rule_id.clone(),
-            Some(AuthorizationPhase::PostValidation),
-            AuditApprovalStatus::Rejected,
-            approval_correlation_id.clone(),
-            AuditOutcome::Error,
-            "APPROVAL_DENIED",
-            start_ms,
-            clock,
-        )
-        .await;
-        permit_guard.set_abort("APPROVAL_DENIED", audit_status);
-        return Err(step8_approval_denied(
-            "Cancelled or slot changed during approval consumption",
-            attempt_id,
-            &context.trace_id,
-        ));
+    let lease = match registry.acquire_generation_lease(handle, context.cancel_token.clone()) {
+        Ok(guard) => guard,
+        Err(cause) => {
+            let (mut error, status) =
+                if cause.code == ErrorCode::ModuleDisabled || s16.credential.is_none() {
+                    (cause, approval_status)
+                } else {
+                    (
+                        step8_approval_denied(
+                            "Cancelled or slot changed during approval consumption",
+                            attempt_id,
+                            &context.trace_id,
+                        ),
+                        AuditApprovalStatus::Rejected,
+                    )
+                };
+            error
+                .details
+                .insert("execution_state".into(), serde_json::json!("not_executed"));
+            error
+                .details
+                .insert("executed".into(), serde_json::json!(false));
+            error
+                .details
+                .insert("attempt_id".into(), serde_json::json!(attempt_id));
+            error
+                .details
+                .insert("trace_id".into(), serde_json::json!(context.trace_id));
+            let code = error.wire_code().into_owned();
+            let audit_status = emit_safe_pre_dispatch_outcome(
+                config,
+                attempt_id,
+                context,
+                module_id,
+                Some(handle),
+                Some(snapshot.canonical_args_digest.clone()),
+                Some(snapshot.redacted_inputs.clone()),
+                Some(p2_decision.verdict),
+                auth_rule_id.clone(),
+                Some(AuthorizationPhase::PostValidation),
+                status,
+                approval_correlation_id.clone(),
+                AuditOutcome::Error,
+                &code,
+                start_ms,
+                clock,
+            )
+            .await;
+            permit_guard.set_abort(&code, audit_status);
+            return Err(error);
+        }
     };
 
     let acquired_permits = permit_guard.disarm();
@@ -3213,7 +3273,7 @@ async fn settle_outcome(
     attempt_id: &str,
     start_ms: i64,
     clock: &dyn Clock,
-    uow: Option<Box<dyn UnitOfWork>>,
+    uow: Option<(Box<dyn UnitOfWork>, Option<i64>, u64)>,
     initial_commit_state: CommitState,
     release_guard: Option<&AttemptReleaseGuard>,
     mut trace: Option<&mut StepTraceRecorder<'_>>,
@@ -3254,12 +3314,25 @@ async fn settle_outcome(
     }
 
     // Step 10.5 (W4): Runtime-owned single-owner exclusive commit / rollback AFTER output validation.
-    if let Some(tx) = uow {
-        let cancelled_before_commit = context
-            .cancel_token
-            .as_ref()
-            .is_some_and(CancelToken::is_cancelled);
-        if module_error.is_none() && !cancelled_before_commit {
+    if let Some((tx, deadline_ms, timeout_ms)) = uow {
+        if module_error.is_none() {
+            if let Some(error) =
+                execution_interruption(module_id, context, clock, deadline_ms, timeout_ms)
+            {
+                if let Some(guard) = release_guard {
+                    guard.set_close_reason(interruption_close_reason(&error));
+                }
+                module_outcome = if error.code == ErrorCode::ExecutionCancelled {
+                    ModuleOutcome::Cancelled
+                } else {
+                    ModuleOutcome::Error
+                };
+                module_error = Some(error);
+                execution_state = ExecutionState::Unknown;
+                module_output = None;
+            }
+        }
+        if module_error.is_none() {
             match tx.commit().await.state {
                 CommitResultState::Committed => {
                     commit_state = CommitState::Committed;
@@ -3290,12 +3363,6 @@ async fn settle_outcome(
                 }
             }
         } else {
-            if cancelled_before_commit && module_error.is_none() {
-                module_error = Some(deadline_race_error(module_id, context, 0));
-                execution_state = ExecutionState::Unknown;
-                module_outcome = ModuleOutcome::Cancelled;
-                module_output = None;
-            }
             match tx.rollback().await.state {
                 RollbackResultState::RolledBack => {
                     commit_state = CommitState::RolledBack;
@@ -3533,6 +3600,7 @@ async fn settle_outcome(
         };
         rec.record_audit_metadata(StreamAuditMetadata {
             execution_state,
+            commit_state,
             executed: executed_bool,
             audit_status,
             audit_id: if audit_status == AuditStatus::Disabled {
@@ -4033,7 +4101,7 @@ pub(crate) async fn run_governed_call_with_trace_managed(
             &attempt_id,
             start_ms,
             clock.as_ref(),
-            settle_uow,
+            settle_uow.map(|transaction| (transaction, deadline_ms, timeout_ms)),
             settle_initial_commit_state,
             Some(release_guard.as_ref()),
             Some(&mut trace_rec),
@@ -4287,7 +4355,7 @@ fn spawn_close_settlement(mut state: GovernedStreamCloseState, recorder: Option<
     handle.spawn(async move {
         // Hold the slot GenerationLease across close outcome audit settlement so drain
         // never completes before audit settles.
-        let _lease = state.lease;
+        let closing_lease = state.lease;
         let release_guard = state.release_guard;
         let cancel_err = ExecutionCancelledError::new(
             &state.module_id,
@@ -4329,6 +4397,7 @@ fn spawn_close_settlement(mut state: GovernedStreamCloseState, recorder: Option<
             rg.set_close_reason(CloseReason::Cancelled);
             rg.release_async().await;
         }
+        drop(closing_lease);
         if let Some(rec) = recorder {
             let err = res
                 .err()
@@ -4521,6 +4590,45 @@ pub(crate) fn run_governed_stream<'a>(
         let mut stream_lease = Some(Arc::clone(&s78_lease));
         let output_schema = s16.module.output_schema();
 
+        // Pre-dispatch deadline check before entering Step 9.
+        let (deadline_ms, timeout_ms) = execution_deadline(&exec_ctx, clock.as_ref(), timeout_ms);
+        if let Some(dl) = deadline_ms {
+            if clock.monotonic_ms() >= dl {
+                if let Some(tok) = &exec_ctx.cancel_token {
+                    tok.cancel_with_reason(CancelReason::Timeout);
+                }
+                let err = deadline_race_error(&module_id, &exec_ctx, 0);
+                let settled = settle_outcome(
+                    config,
+                    redaction.as_ref(),
+                    recorder.as_ref(),
+                    &module_id,
+                    &s16,
+                    s78_approval_status,
+                    s78_approval_correlation_id,
+                    ExecutionState::NotExecuted,
+                    ModuleOutcome::Unknown,
+                    None,
+                    Some(err),
+                    Some(&output_schema),
+                    &exec_ctx,
+                    &attempt_id,
+                    start_ms,
+                    clock.as_ref(),
+                    None,
+                    CommitState::NotApplicable,
+                    Some(stream_release_guard.as_ref()),
+                    None,
+                )
+                .await;
+                stream_release_guard.release_async().await;
+                if let Err(e) = settled {
+                    Err(e)?;
+                }
+                return;
+            }
+        }
+
         // Start CallBudget permit right before entering Step 9.
         let active_budget = if let Some(reservation) = budget_reservation.as_ref() {
             if let Some(permit) = reservation.permit(&module_id) {
@@ -4566,45 +4674,6 @@ pub(crate) fn run_governed_stream<'a>(
         } else {
             None
         };
-
-        // Pre-dispatch deadline check before entering Step 9.
-        let (deadline_ms, timeout_ms) = execution_deadline(&exec_ctx, clock.as_ref(), timeout_ms);
-        if let Some(dl) = deadline_ms {
-            if clock.monotonic_ms() >= dl {
-                if let Some(tok) = &exec_ctx.cancel_token {
-                    tok.cancel_with_reason(CancelReason::Timeout);
-                }
-                let err = deadline_race_error(&module_id, &exec_ctx, 0);
-                let settled = settle_outcome(
-                    config,
-                    redaction.as_ref(),
-                    recorder.as_ref(),
-                    &module_id,
-                    &s16,
-                    s78_approval_status,
-                    s78_approval_correlation_id,
-                    ExecutionState::NotExecuted,
-                    ModuleOutcome::Unknown,
-                    None,
-                    Some(err),
-                    Some(&output_schema),
-                    &exec_ctx,
-                    &attempt_id,
-                    start_ms,
-                    clock.as_ref(),
-                    None,
-                    CommitState::NotApplicable,
-                    Some(stream_release_guard.as_ref()),
-                    None,
-                )
-                .await;
-                stream_release_guard.release_async().await;
-                if let Err(e) = settled {
-                    Err(e)?;
-                }
-                return;
-            }
-        }
 
         // Install the close-settlement slot BEFORE resource acquisition so a stream
         // dropped while awaiting factory.open() still emits its terminal outcome audit.
@@ -4739,29 +4808,17 @@ pub(crate) fn run_governed_stream<'a>(
             );
             let mut chunk_index: usize = 0;
             loop {
-                if let Some(tok) = &exec_ctx.cancel_token {
-                    if let Err(cancel_err) = tok.check() {
-                        module_error = Some(ModuleError::from(cancel_err));
-                        execution_state = ExecutionState::Unknown;
-                        module_outcome = ModuleOutcome::Cancelled;
-                        break;
-                    }
-                }
-                if let Some(dl) = deadline_ms {
-                    if clock.monotonic_ms() >= dl {
-                        if let Some(tok) = &exec_ctx.cancel_token {
-                            tok.cancel_with_reason(CancelReason::Timeout);
-                        }
-                        let err = deadline_race_error(&module_id, &exec_ctx, timeout_ms);
-                        module_outcome = if err.code == ErrorCode::ExecutionCancelled {
-                            ModuleOutcome::Cancelled
-                        } else {
-                            ModuleOutcome::Error
-                        };
-                        execution_state = ExecutionState::Unknown;
-                        module_error = Some(err);
-                        break;
-                    }
+                if let Some(error) = execution_interruption(
+                    &module_id, &exec_ctx, clock.as_ref(), deadline_ms, timeout_ms,
+                ) {
+                    module_outcome = if error.code == ErrorCode::ExecutionCancelled {
+                        ModuleOutcome::Cancelled
+                    } else {
+                        ModuleOutcome::Error
+                    };
+                    execution_state = ExecutionState::Unknown;
+                    module_error = Some(error);
+                    break;
                 }
                 let next_item = tokio::select! {
                     biased;
@@ -4864,6 +4921,7 @@ pub(crate) fn run_governed_stream<'a>(
             }
         }
 
+        drop(s78_lease);
         // Transition close_slot atomically from Active -> Settling(rx) and reclaim GenerationLease.
         // Run final settlement in a spawned Tokio task owning the lease so even if the consumer
         // drops or calls close() while awaiting final audit, settlement completes uninterrupted
@@ -4910,7 +4968,7 @@ pub(crate) fn run_governed_stream<'a>(
             let lease_owned = stream_lease.take();
             let rg_owned = stream_release_guard;
             let join = rt.spawn(async move {
-                let _lease = lease_owned;
+                let settlement_lease = lease_owned;
                 let res = settle_outcome(
                     &cfg_owned,
                     redaction_owned.as_ref(),
@@ -4935,6 +4993,7 @@ pub(crate) fn run_governed_stream<'a>(
                 )
                 .await;
                 rg_owned.release_async().await;
+                drop(settlement_lease);
                 let _ = settle_tx.send(res.as_ref().err().cloned());
                 res
             });

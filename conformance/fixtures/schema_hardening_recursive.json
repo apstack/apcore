@@ -15,6 +15,16 @@
   },
   "test_cases": [
     {
+      "id": "local_pointer_resolves_array_index_and_uri_fragment",
+      "schema": {
+        "type": "object",
+        "allOf": [{"$defs": {"postal code": {"type": "integer"}}}],
+        "properties": {"code": {"$ref": "#/allOf/0/$defs/postal%20code"}}
+      },
+      "input": {"code": "sample"},
+      "expected": {"valid": false, "error_code": "SCHEMA_VALIDATION_ERROR"}
+    },
+    {
       "id": "tree_node_depth_1",
       "description": "Single root node with no children — simplest valid tree",
       "input": { "value": "root" },

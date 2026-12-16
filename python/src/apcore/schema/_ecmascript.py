@@ -79,7 +79,7 @@ def _translate(pattern: str, *, rust: bool) -> str:
 
 
 @lru_cache(maxsize=512)
-def _compile(pattern: str) -> Callable[[str], bool]:
+def compile_ecmascript_pattern(pattern: str) -> Callable[[str], bool]:
     # Python's engine supplies backreferences and lookaround. The existing
     # pydantic-core engine supplies Unicode property escapes.
     try:
@@ -112,7 +112,7 @@ _schema_formats = FormatChecker(formats=Draft202012Validator.FORMAT_CHECKER.chec
 @_schema_formats.checks("regex", raises=SchemaParseError)
 def _valid_regex(value: object) -> bool:
     if isinstance(value, str):
-        _compile(value)
+        compile_ecmascript_pattern(value)
     return True
 
 
@@ -122,7 +122,7 @@ def check_schema(schema: dict[str, Any]) -> None:
 
 
 def validate_pattern(validator: Any, pattern: str, instance: Any, schema: Any) -> Iterator[JsonSchemaError]:
-    if validator.is_type(instance, "string") and not _compile(pattern)(instance):
+    if validator.is_type(instance, "string") and not compile_ecmascript_pattern(pattern)(instance):
         yield JsonSchemaError("Value does not match the declared pattern")
 
 
@@ -132,14 +132,14 @@ def validate_pattern_properties(
     if not validator.is_type(instance, "object"):
         return
     for pattern, subschema in patterns.items():
-        matches = _compile(pattern)
+        matches = compile_ecmascript_pattern(pattern)
         for key, value in instance.items():
             if matches(key):
                 yield from validator.descend(value, subschema, path=key, schema_path=pattern)
 
 
 def _additional_keys(instance: dict[str, Any], schema: dict[str, Any]) -> set[str]:
-    patterns = [_compile(pattern) for pattern in schema.get("patternProperties", {})]
+    patterns = [compile_ecmascript_pattern(pattern) for pattern in schema.get("patternProperties", {})]
     return {
         key for key in instance
         if key not in schema.get("properties", {}) and not any(matches(key) for matches in patterns)

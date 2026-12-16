@@ -24,6 +24,7 @@ export function stripExtensions(node: unknown, stripDefaults: boolean = true, na
   }
 
   for (const [key, value] of Object.entries(obj)) {
+    if (!nameMap && ['const', 'enum', 'default', 'examples'].includes(key)) continue;
     if (typeof value === 'object' && value !== null) {
       if (Array.isArray(value)) {
         for (const item of value) {

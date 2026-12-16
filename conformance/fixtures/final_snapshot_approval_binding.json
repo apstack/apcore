@@ -17,6 +17,52 @@
   },
   "test_cases": [
     {
+      "id": "scoped_store_handles_required_audit_and_single_use_resume",
+      "live_requires_approval": true,
+      "handler_mode": "scoped_store_round_trip",
+      "expected": {
+        "first_status": "pending_approval",
+        "resume_status": "succeeded",
+        "replay_error": "APPROVAL_DENIED",
+        "module_starts": 1
+      }
+    },
+    {
+      "id": "reference_approval_handler_denies_by_default",
+      "live_requires_approval": true,
+      "handler_mode": "reference_default",
+      "expected": {
+        "error_code": "APPROVAL_DENIED", "approval_requests": 1, "module_starts": 0
+      }
+    },
+    {
+      "id": "reference_approval_handler_can_report_timeout",
+      "live_requires_approval": true,
+      "handler_mode": "timeout",
+      "expected": {
+        "error_code": "APPROVAL_TIMEOUT", "approval_requests": 1, "module_starts": 0
+      }
+    },
+    {
+      "id": "human_decisions_are_terminal_and_respect_store_expiry",
+      "human_decisions": [
+        {"now_ms": 1000, "expires_at_ms": 1200, "decisions": ["approved", "rejected"]},
+        {"now_ms": 1200, "expires_at_ms": 1200, "decisions": ["approved"]}
+      ],
+      "expected": {"decision_results": [[true, false], [false]]}
+    },
+    {
+      "id": "approval_requirement_rejects_noncanonical_metadata",
+      "handler_mode": "approve",
+      "live_requires_approval": true,
+      "approval_metadata": {"count": 9007199254740992},
+      "expected": {
+        "error_code": "POLICY_EVALUATION_ERROR",
+        "approval_requests": 0,
+        "module_starts": 0
+      }
+    },
+    {
       "id": "pending_audit_confirmation_requires_matching_attempt_and_receipt",
       "audit_confirmations": [
         {"grant_attempt_id": "", "attempt_id": "", "receipt": null},
@@ -31,10 +77,11 @@
       "live_requires_approval": true,
       "handler_mode": "approve",
       "identity_chain": ["alice", "service", "agent"],
-      "identity_attrs_scopes": ["orders:write"],
+      "identity_attrs": {"scopes": ["orders:write"], "partition_id": "", "tenant_id": "tenant-a"},
       "expected": {
         "delegation_chain": ["alice", "service", "agent"],
         "authority_scopes": ["orders:read"],
+        "partition_id": "tenant-a",
         "error_code": null,
         "approval_requests": 1,
         "module_starts": 1

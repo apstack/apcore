@@ -397,8 +397,8 @@ impl ExecutionPolicy {
 
         Ok(Self {
             rules,
-            gate_destructive: doc.gate_destructive,
-            strict: doc.strict,
+            gate_destructive: doc.gate_destructive.unwrap_or(true),
+            strict: doc.strict.unwrap_or(true),
         })
     }
 }
@@ -449,14 +449,8 @@ fn argument_shape(arguments: &serde_json::Value) -> Vec<(&str, &'static str)> {
 struct PolicyDoc {
     #[serde(default)]
     rules: Vec<RuleDoc>,
-    #[serde(default = "enabled_by_default")]
-    gate_destructive: bool,
-    #[serde(default = "enabled_by_default")]
-    strict: bool,
-}
-
-fn enabled_by_default() -> bool {
-    true
+    gate_destructive: Option<bool>,
+    strict: Option<bool>,
 }
 
 #[derive(Deserialize)]

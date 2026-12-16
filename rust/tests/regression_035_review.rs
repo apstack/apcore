@@ -465,7 +465,7 @@ async fn public_entry_target_contract() {
         let module_id = "pub.read";
         let live = ModuleAnnotations {
             readonly: true,
-            open_world: false,
+            open_world: case["live_open_world"].as_bool().unwrap_or(false),
             ..Default::default()
         };
         let mut descriptor = descriptor(module_id, live.clone());
@@ -489,9 +489,18 @@ async fn public_entry_target_contract() {
             .iter()
             .map(|id| id.as_str().unwrap())
             .collect();
+        let mut spec = public_spec(allowed, false);
+        if let Some(version) = case["grant_version"].as_str() {
+            spec.open_world_grants
+                .push(apcore::entry::PublicOpenWorldGrant {
+                    module_id: module_id.into(),
+                    module_version: version.into(),
+                    resource_scope: "read-api".into(),
+                });
+        }
         let entry = compile_bound_entry(
             registry,
-            &public_spec(allowed, false),
+            &spec,
             None,
             Some(Arc::new(InMemoryAuditSink::default())),
             HashMap::new(),
@@ -3218,4 +3227,357 @@ async fn denied_preflight_neither_discloses_approval_nor_audits() {
     assert!(!result.valid);
     assert!(!result.requires_approval);
     assert!(sink.records().is_empty());
+}
+
+#[test]
+fn execution_policy_flags_conformance() {
+    let path = crate::conformance_env::find_fixtures_root().join("execution_policy_flags.json");
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for case in fixture["test_cases"].as_array().unwrap() {
+        let expected = &case["expected"];
+        let result = apcore::ExecutionPolicy::from_value(case["input"].clone());
+        if expected["rejected"] == true {
+            assert!(result.is_err(), "{}", case["id"]);
+        } else {
+            let policy = result.unwrap_or_else(|error| panic!("{}: {error}", case["id"]));
+            assert_eq!(
+                json!(policy.gate_destructive),
+                expected["gate_destructive"],
+                "{}",
+                case["id"]
+            );
+            assert_eq!(json!(policy.strict), expected["strict"], "{}", case["id"]);
+        }
+    }
+}
+
+#[test]
+fn registry_replacement_preserves_overrides() {
+    let path =
+        crate::conformance_env::find_fixtures_root().join("registry_replacement_overrides.json");
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for case in fixture["test_cases"].as_array().unwrap() {
+        let registry = Registry::new();
+        let module_id = "demo.reload";
+        let overrides = &case["registration_overrides"];
+        let mut declared = descriptor(
+            module_id,
+            serde_json::from_value(overrides["annotations"].clone()).unwrap(),
+        );
+        declared.metadata = serde_json::from_value(overrides["metadata"].clone()).unwrap();
+        let plain =
+            || TestModule::new(ModuleAnnotations::default(), |_, _| async { Ok(json!({})) });
+        registry
+            .register(module_id, Box::new(plain()), declared)
+            .unwrap();
+        for _ in 0..2 {
+            let mut replacement = plain();
+            replacement.input_schema = case["replacement_schema"].clone();
+            registry
+                .commit_replace(
+                    registry.begin_reload(module_id, None).unwrap(),
+                    Arc::new(replacement),
+                )
+                .unwrap();
+            let result = registry.get_definition(module_id).unwrap().unwrap();
+            let expected = &case["expected"];
+            assert_eq!(
+                json!(result.annotations.unwrap().requires_approval),
+                expected["requires_approval"]
+            );
+            assert_eq!(result.metadata["labels"], expected["labels"]);
+            assert_eq!(
+                json!(result.input_schema == case["replacement_schema"]),
+                expected["uses_replacement_schema"]
+            );
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PredispatchAuditSink {
+    token: apcore::CancelToken,
+    intent_ack: Option<bool>,
+    disable_on_intent: Option<Arc<Registry>>,
+    records: Mutex<Vec<AuditRecord>>,
+}
+
+#[async_trait]
+impl AuditSink for PredispatchAuditSink {
+    async fn record(&self, record: AuditRecord) -> Result<AuditAck, ModuleError> {
+        self.records.lock().unwrap().push(record.clone());
+        let mut acknowledged = true;
+        if record.phase == apcore::audit::AuditPhase::Intent {
+            if let Some(registry) = &self.disable_on_intent {
+                registry.disable("demo.predispatch").unwrap();
+            }
+            if let Some(intent_ack) = self.intent_ack {
+                self.token.cancel();
+                acknowledged = intent_ack;
+            }
+        }
+        if record.phase == apcore::audit::AuditPhase::Outcome && self.disable_on_intent.is_some() {
+            assert_eq!(
+                record.approval_status,
+                apcore::audit::AuditApprovalStatus::NotRequired
+            );
+        }
+        Ok(AuditAck {
+            acknowledged,
+            record_id: Some(record.audit_id),
+            error: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn conformance_predispatch_audit_outcome() {
+    let path = crate::conformance_env::find_fixtures_root().join("predispatch_audit_outcome.json");
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for case in fixture["test_cases"].as_array().unwrap() {
+        let registry = Arc::new(Registry::new());
+        registry
+            .register_module(
+                "demo.predispatch",
+                Box::new(TestModule::new(
+                    ModuleAnnotations::default(),
+                    |_, _| async { panic!("unexpected dispatch") },
+                )),
+            )
+            .unwrap();
+        let token = apcore::CancelToken::new();
+        if case["cancel_before"].as_bool() == Some(true) {
+            token.cancel();
+        }
+        let clock = Arc::new(FakeClock::new(0, None));
+        let expires = case["expire_in_authorizer"].as_bool() == Some(true);
+        let auth_clock = clock.clone();
+        let deny_rule_id = case["deny_rule_id"].as_str().map(str::to_owned);
+        let mut cfg = plain_gov();
+        cfg.clock = Some(clock);
+        cfg.audit_disabled = case["audit_disabled"].as_bool().unwrap_or(false);
+        cfg.authorizer = Some(Arc::new(apcore::authorizer::CallbackAuthorizer::new(
+            move |request: &AuthorizationRequest| {
+                if expires && request.phase == AuthorizationPhase::PreExecute {
+                    auth_clock.advance(10);
+                }
+                let rule = deny_rule_id.clone();
+                async move {
+                    if let Some(rule_id) = rule {
+                        let mut decision = AccessDecision::deny("fixture denied");
+                        decision.rule_id = Some(rule_id);
+                        Ok(decision)
+                    } else {
+                        Ok(AccessDecision::allow())
+                    }
+                }
+            },
+        )));
+        let sink = Arc::new(PredispatchAuditSink {
+            token: token.clone(),
+            intent_ack: case["intent_ack"].as_bool(),
+            disable_on_intent: (case["disable_on_intent"].as_bool() == Some(true))
+                .then(|| registry.clone()),
+            records: Mutex::new(Vec::new()),
+        });
+        cfg.audit_sink = Some(sink.clone());
+        let executor = Executor::in_memory_governed_with_settings(
+            registry,
+            cfg,
+            apcore::ExecutorSettings {
+                global_timeout: 10,
+                ..Default::default()
+            },
+        );
+        let module_id = if case["invalid_module"].as_bool() == Some(true) {
+            ""
+        } else {
+            "demo.predispatch"
+        };
+        let mut context = Context::anonymous();
+        context.cancel_token = Some(token);
+        let outcome = executor
+            .invoke(module_id, json!({}), Some(&context), None)
+            .await;
+        let expected = &case["expected"];
+        assert_eq!(
+            json!(outcome.error.unwrap().code),
+            expected["error_code"],
+            "{}",
+            case["id"]
+        );
+        assert_eq!(
+            json!(sink
+                .records
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|record| record.phase)
+                .collect::<Vec<_>>()),
+            expected["phases"],
+            "{}",
+            case["id"]
+        );
+        assert_eq!(
+            json!(outcome.execution_state),
+            expected["execution_state"],
+            "{}",
+            case["id"]
+        );
+        assert_eq!(
+            json!(outcome.audit_id.is_some_and(|id| id.starts_with("aud-"))),
+            expected["audit_id_present"],
+            "{}",
+            case["id"]
+        );
+        if let Some(value) = expected.get("auth_verdict") {
+            let mut record = sink.records.lock().unwrap().last().unwrap().clone();
+            let wire = serde_json::to_value(&record).unwrap();
+            assert_eq!(&wire["auth_verdict"], value, "{}", case["id"]);
+            if let Some(rule) = expected.get("auth_rule_id") {
+                assert_eq!(&wire["auth_rule_id"], rule, "{}", case["id"]);
+            }
+            record.prev_hash = Some("fixture-link".into());
+            record.signature = Some("fixture-signature".into());
+            let roundtrip: AuditRecord =
+                serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
+            assert_eq!(roundtrip.prev_hash, record.prev_hash);
+            assert_eq!(roundtrip.signature, record.signature);
+            assert_eq!(roundtrip.auth_verdict, record.auth_verdict);
+        }
+    }
+}
+
+struct ExpiringOutputSchema {
+    test: TestModule,
+    expire: Arc<AtomicBool>,
+    clock: Arc<FakeClock>,
+}
+
+#[async_trait]
+impl Module for ExpiringOutputSchema {
+    fn description(&self) -> &str {
+        self.test.description()
+    }
+    fn input_schema(&self) -> Value {
+        self.test.input_schema()
+    }
+    fn output_schema(&self) -> Value {
+        if self.expire.swap(false, Ordering::SeqCst) {
+            self.clock.advance(10);
+        }
+        self.test.output_schema()
+    }
+    async fn execute(&self, inputs: Value, context: &Context<Value>) -> Result<Value, ModuleError> {
+        self.test.execute(inputs, context).await
+    }
+}
+
+#[tokio::test]
+async fn expired_stream_does_not_spend_call_budget() {
+    let clock = Arc::new(FakeClock::new(0, None));
+    let expire = Arc::new(AtomicBool::new(false));
+    let registry = Arc::new(Registry::new());
+    registry
+        .register_module(
+            "demo.expiring",
+            Box::new(ExpiringOutputSchema {
+                test: TestModule::new(ModuleAnnotations::default(), |_, _| async {
+                    panic!("unexpected dispatch")
+                }),
+                expire: expire.clone(),
+                clock: clock.clone(),
+            }),
+        )
+        .unwrap();
+    let mut config = plain_gov();
+    config.clock = Some(clock);
+    let executor = Executor::in_memory_governed_with_settings(
+        registry,
+        config,
+        apcore::ExecutorSettings {
+            global_timeout: 10,
+            ..Default::default()
+        },
+    );
+    let budget = Arc::new(
+        apcore::CallBudget::new(Some(1), Some(3), [("demo.expiring".into(), 3)].into()).unwrap(),
+    );
+    let context = Context::anonymous().with_budget(Some(budget.clone()));
+    expire.store(true, Ordering::SeqCst);
+    let (mut chunks, completion) =
+        executor.stream_with_completion("demo.expiring", json!({}), Some(&context), None);
+    let error = chunks.next().await.unwrap().unwrap_err();
+    assert_eq!(error.code, ErrorCode::ModuleTimeout);
+    assert_eq!(
+        completion.await.execution_state,
+        Some(ExecutionState::NotExecuted)
+    );
+    let snapshot = budget.snapshot();
+    assert_eq!(
+        (
+            snapshot.calls_used,
+            snapshot.calls_reserved,
+            snapshot.cost_used
+        ),
+        (0, 0, 0)
+    );
+}
+
+#[tokio::test]
+async fn direct_executor_rejects_discarding_audit_before_dispatch() {
+    let reg = Arc::new(Registry::new());
+    let reached = Arc::new(AtomicBool::new(false));
+    let body_reached = reached.clone();
+    reg.register_module(
+        "demo.discard",
+        Box::new(TestModule::new(
+            ModuleAnnotations::default(),
+            move |_, _| {
+                let reached = body_reached.clone();
+                async move {
+                    reached.store(true, Ordering::SeqCst);
+                    Ok(json!({}))
+                }
+            },
+        )),
+    )
+    .unwrap();
+    let mut cfg = plain_gov();
+    cfg.audit_sink = Some(Arc::new(DiscardingSink));
+    let executor = Executor::in_memory_governed(reg, cfg);
+    let result = executor.invoke("demo.discard", json!({}), None, None).await;
+    assert_eq!(result.error.unwrap().code, "CONFIG_INVALID");
+    assert!(!reached.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn explicit_top_level_caller_is_preserved_for_visibility() {
+    let reg = Arc::new(Registry::new());
+    reg.register_module(
+        "demo.caller",
+        Box::new(TestModule::new(
+            ModuleAnnotations::default(),
+            |_, _| async { Ok(json!({"ok": true})) },
+        )),
+    )
+    .unwrap();
+    let mut conf = plain_gov();
+    conf.authorizer = Some(Arc::new(
+        apcore::authorizer::StaticAllowlistAuthorizer::new([(
+            Some("fixture.host".into()),
+            "demo.caller".into(),
+        )]),
+    ));
+    let executor = Executor::in_memory_governed(reg, conf);
+    let mut context = Context::anonymous();
+    context.caller_id = Some("fixture.host".into());
+    let page = executor
+        .list_callable(Some(&context), CapabilityQuery::default())
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert!(executor
+        .call("demo.caller", json!({}), Some(&context), None)
+        .await
+        .is_ok());
 }

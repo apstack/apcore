@@ -13,6 +13,8 @@ from referencing import Registry, Resource
 from referencing.exceptions import Unresolvable
 from referencing.jsonschema import DRAFT202012, specification_with
 
+from apcore.errors import SchemaParseError
+from apcore.schema._ecmascript import compile_ecmascript_pattern
 from apcore.utils.pattern import match_glob
 
 logger = logging.getLogger(__name__)
@@ -186,15 +188,22 @@ class _SchemaRedactor:
         # Resolver is a dialect-dependent third-party type; validate its contents.
         pending = [(schema, resolver)]
         views: list[tuple[dict[str, Any], Any]] = []
-        seen: set[int] = set()
+        seen: set[tuple[int, tuple[str, ...]]] = set()
         while pending:
             current, context = pending.pop()
-            if id(current) in seen:
+            ancestors = [uri for uri, _registry in context.dynamic_scope()]
+            scope = tuple(dict.fromkeys(reversed(ancestors)))
+            key = (id(current), scope)
+            if key in seen:
                 continue
-            seen.add(id(current))
+            seen.add(key)
             views.append((current, context))
-            reference = current.get("$ref")
-            if isinstance(reference, str):
+            dialect = self._dialects.get(id(current), self._root_dialect)
+            references = ("$ref", "$dynamicRef") if "2020-12" in dialect else ("$ref",)
+            for keyword in references:
+                reference = current.get(keyword)
+                if not isinstance(reference, str):
+                    continue
                 try:
                     resolved = context.lookup(reference)
                     if isinstance(resolved.contents, dict):
@@ -263,12 +272,12 @@ class _SchemaRedactor:
                     if not isinstance(pat, str) or not isinstance(field_schema, dict):
                         continue
                     try:
-                        compiled = re.compile(pat)
-                    except re.error:
+                        matches = compile_ecmascript_pattern(pat)
+                    except SchemaParseError:
                         continue
                     child = resolver.in_subresource(self._resource(field_schema))
                     for name in list(data.keys()):
-                        if compiled.search(name):
+                        if matches(name):
                             matched.add(name)
                             child_path = (
                                 f"{path}/{name.replace('~', '~0').replace('/', '~1')}"

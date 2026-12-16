@@ -1040,3 +1040,34 @@ it('rejects a replacement whose metadata getter changes the generation', async (
   expect(registry.currentGenerationHandle(id)?.generation).toBe(reservation.handle.generation + 2);
   expect(registry.get(id)).toBe(original);
 });
+
+
+it('rolls back when the execution deadline expires after the module returns and before commit', async () => {
+  const registry = new Registry();
+  const clock = new FakeClock(0);
+  let returned = false;
+  const commit = vi.fn(async () => ({ state: 'committed' as const }));
+  const rollback = vi.fn(async () => ({ state: 'rolled_back' as const }));
+  await registry.register('mod.commit_deadline', {
+    description: 'Advance time on output schema access after execution',
+    inputSchema: { type: 'object' },
+    get outputSchema() {
+      if (returned) clock.advance(10);
+      return { type: 'object' };
+    },
+    execute: () => { returned = true; return {}; },
+  });
+  const executor = new Executor({
+    registry, clock, authorizer: allow, auditSink: new InMemoryAuditSink(),
+    settings: { globalTimeoutMs: 10 },
+    unitOfWorkFactory: {
+      injectKey: createInjectKey('deadline-db'),
+      begin: async () => ({ value: {}, commit, rollback }),
+    },
+  });
+  await expect(executor.invoke('mod.commit_deadline', {})).resolves.toMatchObject({
+    commitState: 'rolled_back', error: { code: 'MODULE_TIMEOUT' },
+  });
+  expect(commit).not.toHaveBeenCalled();
+  expect(rollback).toHaveBeenCalledOnce();
+});

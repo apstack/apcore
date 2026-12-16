@@ -31,7 +31,7 @@ def _client_for_execution(registry: Registry | None = None) -> APCore:
         registry=registry,
         authorizer=AllowAllAuthorizer(),
         audit_sink=InMemoryAuditSink(),
-        approval_handler=InMemoryApprovalHandler(),
+        approval_handler=InMemoryApprovalHandler(default_decision="approved"),
     ))
 
 

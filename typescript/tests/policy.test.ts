@@ -9,6 +9,9 @@
  * Ported from apcore-python tests/test_policy.py.
  */
 
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { findFixturesRoot } from './spec-repo.js';
 import { describe, expect, it } from 'vitest';
 import { Type } from '@sinclair/typebox';
 
@@ -496,5 +499,30 @@ describe('validate() with policy', () => {
     const executor = makeExecutor();
     expect((await executor.validate('admin.reset', {})).requiresApproval).toBe(true);
     expect((await executor.validate('orders.list_orders', {})).requiresApproval).toBe(false);
+  });
+});
+
+
+describe('execution policy flags conformance', () => {
+  const fixture = JSON.parse(readFileSync(join(findFixturesRoot(), 'execution_policy_flags.json'), 'utf8')) as {
+    test_cases: {
+      id: string;
+      input: { gate_destructive?: boolean; strict?: boolean };
+      expected: { rejected?: boolean; gate_destructive?: boolean; strict?: boolean };
+    }[];
+  };
+
+  it.each(fixture.test_cases)('$id', ({ input, expected }) => {
+    for (const load of [
+      () => ExecutionPolicy.fromObject(input),
+      () => new ExecutionPolicy(null, { gateDestructive: input.gate_destructive, strict: input.strict }),
+    ]) {
+      if (expected.rejected) expect(load).toThrow();
+      else {
+        const policy = load();
+        expect(policy.gateDestructive).toBe(expected.gate_destructive);
+        expect(policy.strict).toBe(expected.strict);
+      }
+    }
   });
 });

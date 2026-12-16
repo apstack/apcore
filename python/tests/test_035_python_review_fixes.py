@@ -67,10 +67,14 @@ from conformance.canonical_fixtures import load_fixture
 @pytest.mark.parametrize("case", load_fixture("public_entry_targets.json")["test_cases"], ids=lambda case: case["id"])
 async def test_public_entry_target_contract(case: dict[str, Any]) -> None:
     registry = Registry()
-    module = _EchoModule(ModuleAnnotations(readonly=True, open_world=False))
+    module = _EchoModule(ModuleAnnotations(readonly=True, open_world=case.get("live_open_world", False)))
     declared = case.get("descriptor_annotations")
     registry.register("pub.read", module, metadata={"annotations": declared} if declared else None)
-    entry = _public_bound(registry, tuple(case["allowed_targets"]))
+    grants = (
+        (PublicOpenWorldGrant("pub.read", case["grant_version"], "read-api"),)
+        if "grant_version" in case else ()
+    )
+    entry = _public_bound(registry, tuple(case["allowed_targets"]), grants=grants)
     expected = case["expected"]
     assert bool(entry.discover().items) is expected["allowed"]
     outcome = await entry.invoke("pub.read", {})
@@ -1394,3 +1398,37 @@ async def test_nested_invocation_uses_only_its_explicit_idempotency_key(case: di
     assert [record.idempotency_key for record in sink.records if record.module_id == "mod.inner"] == [
         expected["implicit"], expected["implicit"], expected["explicit"], expected["explicit"],
     ]
+
+
+@pytest.mark.parametrize("case", load_fixture("registry_replacement_overrides.json")["test_cases"], ids=lambda case: case["id"])
+def test_registry_replacement_preserves_overrides(case: dict[str, Any]) -> None:
+    registry = Registry()
+    module_id = "demo.reload"
+    registry.register(module_id, _EchoModule(), metadata=case["registration_overrides"])
+    for _ in range(2):
+        replacement = _EchoModule()
+        replacement.input_schema = case["replacement_schema"]
+        registry.commit_replace(registry.begin_reload(module_id), replacement)
+        descriptor = registry.get_definition(module_id)
+        assert descriptor and descriptor.annotations is not None
+        expected = case["expected"]
+        assert descriptor.annotations.requires_approval is expected["requires_approval"]
+        assert descriptor.metadata["labels"] == expected["labels"]
+        assert (descriptor.input_schema == case["replacement_schema"]) is expected["uses_replacement_schema"]
+
+
+def test_direct_executor_rejects_discarding_audit_sink() -> None:
+    from apcore.audit import NoopAuditSink
+
+    with pytest.raises(ModuleError) as error:
+        Executor(Registry(), audit_sink=NoopAuditSink())
+    assert error.value.code == "CONFIG_INVALID"
+
+
+@pytest.mark.asyncio
+async def test_governance_state_includes_default_destructive_gate() -> None:
+    reg = Registry()
+    reg.register_internal("system.control.fixture", _EchoModule(ModuleAnnotations(destructive=True)))
+    executor = Executor(reg, audit_disabled=True, local_zero_config=True)
+    assert executor.governance_state().all_control_modules_require_approval
+    assert (await executor.validate_async("system.control.fixture", {})).requires_approval

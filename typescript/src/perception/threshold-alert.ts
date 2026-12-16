@@ -141,7 +141,11 @@ export class ThresholdAlertObserver implements OutcomeObserver {
 
     if (this._onAlert) {
       for (const ev of events) {
-        this._onAlert(ev);
+        try {
+          this._onAlert(ev);
+        } catch {
+          // Later alerts still belong to this observation.
+        }
       }
     }
   }

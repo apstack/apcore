@@ -43,6 +43,8 @@ export type {
   LifecycleModuleReport,
   LifecycleOperation,
   LifecycleReport,
+  ModuleReloader,
+  ReloadOptions,
   ShutdownOptions,
   UnregisterOptions,
 } from './lifecycle.js';

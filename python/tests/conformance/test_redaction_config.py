@@ -63,6 +63,9 @@ def test_fixture_case_ids_are_covered() -> None:
     """A new fixture case must fail here rather than land undriven."""
     driven = {
         # PROTOCOL_SPEC 10.6 / A13 — x-sensitive inside combinator branches (D-152).
+        "deep_capture_preserves_correlation_and_redacts_sensitive_fields",
+        "dynamic_reference_uses_outer_redaction_anchor",
+        "custom_capture_replacement_preserves_null_and_matches_unicode",
         "x_sensitive_inside_an_any_of_branch_is_redacted",
         "x_sensitive_in_any_branch_redacts_the_value_whichever_branch_it_matches",
         "x_sensitive_in_an_all_of_branch_is_redacted",

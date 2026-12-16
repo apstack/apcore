@@ -15,7 +15,6 @@ from apcore._post_validation_policy import _argument_digest
 from apcore.acl_provider import VisibilityDecision
 from apcore.context import Context, Identity
 from apcore.errors import InvalidInputError, ModuleNotFoundError, PolicyEvaluationError
-from apcore.policy import ExecutionPolicy
 from apcore.schema.annotations import governance_union
 
 if TYPE_CHECKING:
@@ -381,11 +380,7 @@ def _access_hint(executor: Executor, module_id: str, annotations: Any, access: V
         if access.approval_required
         else ("conditional" if access.approval_conditional else "allowed")
     )
-    effective_policy = executor._governed_config.policy or ExecutionPolicy()
-    needs_approval = bool(
-        (annotations is not None and annotations.requires_approval)
-        or effective_policy.resolve(module_id, annotations).needs_approval
-    )
+    needs_approval = executor._effective_requires_approval(module_id, annotations)
     if needs_approval and base_hint == "allowed":
         return "requires_approval"
     return base_hint

@@ -22,6 +22,7 @@ from apcore.context import Context
 from apcore.errors import ACLDeniedError, ApprovalDeniedError
 from apcore.executor import Executor
 from apcore.module import ModuleAnnotations
+from conformance.canonical_fixtures import load_fixture
 from apcore.registry import Registry
 
 # ---------------------------------------------------------------------------
@@ -770,3 +771,16 @@ class TestPolicyCallSite:
         assert handler.requests == [], "a small call is not gated"
         executor.call("orders.list_orders", {"amount": 5000})
         assert len(handler.requests) == 1, "a large call is gated"
+
+
+@pytest.mark.parametrize("case", load_fixture("execution_policy_flags.json")["test_cases"], ids=lambda case: case["id"])
+def test_execution_policy_flag_conformance(case: dict[str, Any]) -> None:
+    expected = case["expected"]
+    for load_policy in (ExecutionPolicy.from_dict, lambda options: ExecutionPolicy(**options)):
+        if expected.get("rejected"):
+            with pytest.raises(ValueError):
+                load_policy(case["input"])
+        else:
+            policy = load_policy(case["input"])
+            assert policy.gate_destructive is expected["gate_destructive"]
+            assert policy.strict is expected["strict"]

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { Type } from '@sinclair/typebox';
 import yaml from 'js-yaml';
 import { describe, expect, it, vi } from 'vitest';
-import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../src/audit.js';
 /** Issue #123 regression guards beyond the shared fixture cases. */
 import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
 import { CancelToken, ExecutionCancelledError } from '../src/cancel.js';

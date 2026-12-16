@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import threading
-import time
 from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
+from apcore.clock import Clock, SystemClock
 from apcore.resources import Observer
 
 __all__ = [
@@ -30,11 +30,14 @@ class UsageSummary:
 class UsageCollector:
     """Thread-safe pure-memory sliding-window usage collector."""
 
-    def __init__(self, max_samples: int = 10_000, window_ms: int | None = None) -> None:
+    def __init__(
+        self, max_samples: int = 10_000, window_ms: int | None = None, *, clock: Clock | None = None
+    ) -> None:
         if max_samples <= 0:
             raise ValueError("max_samples must be a positive integer")
         self._max_samples = max_samples
         self._window_ms = window_ms
+        self._clock = clock if clock is not None else SystemClock()
         self._lock = threading.Lock()
         # Each sample: (timestamp_ms, module_id, is_error, duration_ms)
         self._samples: deque[tuple[int, str, bool, float]] = deque(maxlen=max_samples)
@@ -48,14 +51,14 @@ class UsageCollector:
         now_ms: int | None = None,
     ) -> None:
         """Record a single invocation outcome and duration."""
-        ts = now_ms if now_ms is not None else time.monotonic_ns() // 1_000_000
+        ts = now_ms if now_ms is not None else self._clock.monotonic_ms()
         with self._lock:
             self._samples.append((ts, module_id, is_error, float(duration_ms)))
             self._prune_locked(ts)
 
     def summary(self, module_id: str | None = None, *, now_ms: int | None = None) -> UsageSummary:
         """Return bounded windowed call/error/latency statistics."""
-        ts = now_ms if now_ms is not None else time.monotonic_ns() // 1_000_000
+        ts = now_ms if now_ms is not None else self._clock.monotonic_ms()
         with self._lock:
             self._prune_locked(ts)
             selected = [s for s in self._samples if module_id is None or s[1] == module_id]

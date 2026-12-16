@@ -14,10 +14,10 @@ import { ConfigError, InvalidInputError } from './errors.js';
 import { Executor } from './executor.js';
 import type { ExecutorSettings } from './executor-settings.js';
 import type { InputNormalizer } from './governed.js';
-import {
-  type LifecycleOperation,
-  type ShutdownOptions,
-  type UnregisterOptions,
+import type {
+  LifecycleOperation,
+  ShutdownOptions,
+  UnregisterOptions,
 } from './lifecycle.js';
 import type { ExecutionPolicy } from './policy.js';
 import { createAnnotations, type ModuleAnnotations, type ModuleExample, type PreflightResult, type ResourceLimits } from './module.js';

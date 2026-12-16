@@ -140,7 +140,9 @@ class _GrantRecord:
 class InMemoryApprovalHandler:
     """Thread-safe pure-memory reference ApprovalHandler with atomic single-use consumption."""
 
-    def __init__(self, *, default_decision: Literal["approved", "rejected", "pending"] = "approved") -> None:
+    def __init__(
+        self, *, default_decision: Literal["approved", "rejected", "pending", "timeout"] = "rejected",
+    ) -> None:
         self._default_decision = default_decision
         self._lock = threading.Lock()
         self._grants: dict[str, _GrantRecord] = {}
@@ -206,6 +208,8 @@ class InMemoryApprovalHandler:
                     self._last_issued_credential = cred
             # Never place the redeemable bearer credential into public approval_id or audit_id.
             return ApprovalResult(status="pending", approval_id=None, audit_id=corr)
+        if self._default_decision == "timeout":
+            return ApprovalResult(status="timeout", reason="Approval timed out", audit_id=corr)
         return ApprovalResult(status="rejected", reason="Rejected by InMemoryApprovalHandler", audit_id=corr)
 
     async def verify_approval(

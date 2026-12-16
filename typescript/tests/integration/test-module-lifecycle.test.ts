@@ -212,7 +212,7 @@ describe('module lifecycle through APCore', () => {
     }
 
     await expect(waiting).rejects.toMatchObject({
-      code: 'APPROVAL_DENIED',
+      code: 'MODULE_RELOAD_CONFLICT',
       message: expect.stringContaining('generation stale'),
     });
     expect(execute).not.toHaveBeenCalled();

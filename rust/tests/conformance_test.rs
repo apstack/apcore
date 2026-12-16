@@ -1637,10 +1637,15 @@ async fn conformance_approval_gate() {
         let mut config = GovernedConfig::default();
         config.authorizer = Some(Arc::new(AllowAllAuthorizer));
         let required_audit = tc["required_audit"] == true;
-        config.audit_disabled = !required_audit;
-        if required_audit {
-            config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
-            config.audit_failure_policy = apcore::AuditFailurePolicy::FailClosed;
+        let sink = Arc::new(InMemoryAuditSink::default());
+        config.audit_disabled = !(required_audit || tc["optional_audit"] == true);
+        if !config.audit_disabled {
+            config.audit_sink = Some(sink.clone());
+            config.audit_failure_policy = if required_audit {
+                apcore::AuditFailurePolicy::FailClosed
+            } else {
+                apcore::AuditFailurePolicy::FailOpen
+            };
         }
         if let Some(policy) = tc.get("execution_policy") {
             config.policy = Some(Arc::new(
@@ -1686,6 +1691,26 @@ async fn conformance_approval_gate() {
             .await
             .to_conformance_projection();
 
+        if let Some(expected_record) = expected.get("audit_record") {
+            let records: Vec<_> = sink
+                .records()
+                .into_iter()
+                .filter(|record| record.phase == apcore::AuditPhase::Outcome)
+                .collect();
+            assert_eq!(records.len(), 1, "{id}");
+            let record = &records[0];
+            assert_eq!(
+                json!({
+                    "outcome": record.outcome,
+                    "error_code": record.error_code,
+                    "approval_status": record.approval_status,
+                    "execution_state": record.execution_state,
+                }),
+                *expected_record,
+                "{id}"
+            );
+            assert_eq!(outcome["status"], expected["invocation_status"], "{id}");
+        }
         let resumed = resume.is_some();
         let scoped = resume.is_some_and(|value| value["scoped_handler"] == true);
         assert_eq!(

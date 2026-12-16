@@ -5,7 +5,7 @@
  */
 
 import type { ApprovalHandler } from './approval.js';
-import type { AuditFailurePolicy, AuditSink } from './audit.js';
+import { isDiscardingAuditSink, type AuditFailurePolicy, type AuditSink } from './audit.js';
 import { AllowAllAuthorizer, type Authorizer, safeCheckVisibility } from './authorizer.js';
 import { CancelToken } from './cancel.js';
 import {
@@ -24,6 +24,7 @@ import { Context } from './context.js';
 import type { BoundDeclaration } from './declaration-invocation.js';
 import type { EntryScope } from './entry.js';
 import {
+  ConfigError,
   ContextBindingError,
   ErrorCodes,
   InvalidInputError,
@@ -60,7 +61,9 @@ import { isMergeRecord } from './utils/chunk-merge.js';
 import {
   type RedactionReferenceContext,
   createRedactionReferenceContext,
+  resolveLocalDynamicSchemaReference,
   resolveRedactionReference,
+  schemaResourceUri,
 } from './utils/redaction-references.js';
 import { RedactionConfig, type RedactionRules } from './utils/redaction-rules.js';
 import { uuidV4 as uuidv4 } from './utils/uuid.js';
@@ -100,13 +103,13 @@ export const CTX_GLOBAL_DEADLINE = '_apcore.executor.global_deadline';
 export function redactSensitive(
   data: Record<string, unknown>,
   schemaDict: Record<string, unknown>,
-  rules?: Pick<RedactionRules, 'redact'> | null,
+  rules?: (Pick<RedactionRules, 'redact'> & Partial<Pick<RedactionRules, 'replacement'>>) | null,
 ): Record<string, unknown> {
   const redacted = (captureRedactableValue(data, new Set()) ?? {}) as Record<string, unknown>;
   const sourceSchema = sourceSchemaFor(schemaDict);
-  redactFields(redacted, sourceSchema, createRedactionReferenceContext(sourceSchema));
-  redactSecretPrefix(redacted);
   const configured = rules ?? RedactionConfig.default();
+  const replacement = configured.replacement ?? REDACTED_VALUE;
+  redactFields(redacted, sourceSchema, createRedactionReferenceContext(sourceSchema), replacement, []);
   return configured.redact(redacted) as Record<string, unknown>;
 }
 
@@ -146,27 +149,54 @@ const COMBINATORS = ['anyOf', 'oneOf', 'allOf'] as const;
  * declared directly (protocol-spec §10.6, A13, D-152). `Secret | None` puts the
  * marker in `anyOf[0]`, so a walk that read only the top level logged it.
  */
+interface RedactionSchemaView {
+  schema: Record<string, unknown>;
+  scope: readonly string[];
+}
+
 function schemaVariants(
   schema: Record<string, unknown>,
   context: RedactionReferenceContext,
-): Record<string, unknown>[] {
-  const variants: Record<string, unknown>[] = [];
-  const pending = [schema];
-  const visited = new Set<object>();
+  outerScope: readonly string[],
+): RedactionSchemaView[] {
+  const variants: RedactionSchemaView[] = [];
+  const pending = [{ schema, scope: outerScope }];
+  const visited = new Map<object, Set<string>>();
   while (pending.length > 0) {
-    const variant = pending.pop();
-    if (variant === undefined || visited.has(variant)) continue;
-    visited.add(variant);
-    variants.push(variant);
+    const view = pending.pop();
+    if (view === undefined) continue;
+    const variant = view.schema;
+    const resource = schemaResourceUri(context, variant);
+    const scope = context.hasDynamicReferences && !view.scope.includes(resource)
+      ? [...view.scope, resource]
+      : view.scope;
+    const key = JSON.stringify(scope);
+    let visitedScopes = visited.get(variant);
+    if (visitedScopes === undefined) {
+      visitedScopes = new Set();
+      visited.set(variant, visitedScopes);
+    }
+    if (visitedScopes.has(key)) continue;
+    visitedScopes.add(key);
+    variants.push({ schema: variant, scope });
     const reference = variant['$ref'];
     if (typeof reference === 'string') {
       const target = resolveRedactionReference(reference, context, variant);
-      if (target !== undefined) pending.push(target);
+      if (target !== undefined) pending.push({ schema: target, scope });
+    }
+    const dynamicReference = variant['$dynamicRef'];
+    const dialect = context.dialects.get(variant);
+    if (typeof dynamicReference === 'string' &&
+        !(typeof dialect === 'string' && !dialect.includes('2020-12'))) {
+      const target = resolveLocalDynamicSchemaReference(dynamicReference, context, variant, scope);
+      if (isPlainObject(target)) pending.push({ schema: target, scope });
     }
     for (const keyword of COMBINATORS) {
       const branches = variant[keyword];
       if (!Array.isArray(branches)) continue;
-      for (const branch of branches) if (isPlainObject(branch)) pending.push(branch);
+      for (const branch of branches) {
+        if (isPlainObject(branch)) pending.push({ schema: branch, scope });
+      }
     }
   }
   return variants;
@@ -181,20 +211,22 @@ function redactBySchema(
   value: unknown,
   schema: Record<string, unknown>,
   context: RedactionReferenceContext,
+  replacement: string,
+  scope: readonly string[],
 ): unknown {
   if (value === null || value === undefined) return value;
-  const variants = schemaVariants(schema, context);
-  if (variants.some((v) => v['x-sensitive'] === true)) {
-    return REDACTED_VALUE;
+  const variants = schemaVariants(schema, context, scope);
+  if (variants.some((view) => view.schema['x-sensitive'] === true)) {
+    return replacement;
   }
 
   if (Array.isArray(value)) {
-    for (const variant of variants) redactArrayBySchema(value, variant, context);
+    for (const view of variants) redactArrayBySchema(value, view.schema, context, replacement, view.scope);
     return value;
   }
 
   if (isPlainObject(value)) {
-    redactFields(value, schema, context);
+    redactFields(value, schema, context, replacement, scope);
   }
   return value;
 }
@@ -203,6 +235,8 @@ function redactArrayBySchema(
   value: unknown[],
   schema: Record<string, unknown>,
   context: RedactionReferenceContext,
+  replacement: string,
+  scope: readonly string[],
 ): void {
   const dialect = context.dialects.get(schema) ?? context.rootSchema['$schema'];
   const legacyTuple =
@@ -218,7 +252,7 @@ function redactArrayBySchema(
         ? (tuple[index] ?? schema['additionalItems'])
         : schema['items'];
     if (isPlainObject(itemSchema)) {
-      value[index] = redactBySchema(value[index], itemSchema, context);
+      value[index] = redactBySchema(value[index], itemSchema, context, replacement, scope);
     }
   }
 }
@@ -227,8 +261,10 @@ function redactFields(
   data: Record<string, unknown>,
   schemaDict: Record<string, unknown>,
   context: RedactionReferenceContext,
+  replacement: string,
+  scope: readonly string[],
 ): void {
-  for (const variant of schemaVariants(schemaDict, context)) {
+  for (const { schema: variant, scope: localScope } of schemaVariants(schemaDict, context, scope)) {
     const properties = variant['properties'];
     const patternProperties = variant['patternProperties'];
     const additionalProperties = variant['additionalProperties'];
@@ -237,7 +273,7 @@ function redactFields(
       for (const [fieldName, fieldSchema] of Object.entries(properties)) {
         if (!(fieldName in data) || !isPlainObject(fieldSchema)) continue;
         matchedKeys.add(fieldName);
-        data[fieldName] = redactBySchema(data[fieldName], fieldSchema, context);
+        data[fieldName] = redactBySchema(data[fieldName], fieldSchema, context, replacement, localScope);
       }
     }
     if (isPlainObject(patternProperties)) {
@@ -245,48 +281,22 @@ function redactFields(
         if (!isPlainObject(fieldSchema)) continue;
         let regex: RegExp;
         try {
-          regex = new RegExp(pattern);
+          regex = new RegExp(pattern, 'u');
         } catch {
           continue;
         }
         for (const fieldName of Object.keys(data)) {
           if (!regex.test(fieldName)) continue;
           matchedKeys.add(fieldName);
-          data[fieldName] = redactBySchema(data[fieldName], fieldSchema, context);
+          data[fieldName] = redactBySchema(data[fieldName], fieldSchema, context, replacement, localScope);
         }
       }
     }
     if (isPlainObject(additionalProperties)) {
       for (const fieldName of Object.keys(data)) {
         if (matchedKeys.has(fieldName)) continue;
-        data[fieldName] = redactBySchema(data[fieldName], additionalProperties, context);
+        data[fieldName] = redactBySchema(data[fieldName], additionalProperties, context, replacement, localScope);
       }
-    }
-  }
-}
-
-function redactSecretPrefix(data: Record<string, unknown>): void {
-  for (const key of Object.keys(data)) {
-    const value = data[key];
-    if (key.startsWith('_secret_') && value !== null && value !== undefined) {
-      data[key] = REDACTED_VALUE;
-    } else if (Array.isArray(value)) {
-      // Recurse into array elements so _secret_ keys inside objects (or
-      // deeper nested arrays) are redacted too. Mirrors apcore-python
-      // utils/redaction.py `_redact_in_list` (sync finding A-D-003).
-      redactSecretPrefixInList(value);
-    } else if (typeof value === 'object' && value !== null) {
-      redactSecretPrefix(value as Record<string, unknown>);
-    }
-  }
-}
-
-function redactSecretPrefixInList(items: unknown[]): void {
-  for (const item of items) {
-    if (Array.isArray(item)) {
-      redactSecretPrefixInList(item);
-    } else if (typeof item === 'object' && item !== null) {
-      redactSecretPrefix(item as Record<string, unknown>);
     }
   }
 }
@@ -386,6 +396,9 @@ export class Executor {
       throw new InvalidInputError(
         'An ApprovalHandler implementing requestApproval, verifyApproval, and consumeApproval is required',
       );
+    }
+    if (isDiscardingAuditSink(options.auditSink)) {
+      throw new ConfigError('Discarding audit sinks are rejected');
     }
     this._governedConfig = {
       authorizer: options.authorizer ?? null,
@@ -607,10 +620,7 @@ export class Executor {
       vis.accessHint === 'conditional'
         ? vis.accessHint
         : 'conditional';
-    const effectivePolicy = this._governedConfig.policy ?? new ExecutionPolicy();
-    const needsApproval =
-      mergedAnn?.requiresApproval === true ||
-      effectivePolicy.resolve(moduleId, mergedAnn ?? undefined).needsApproval === true;
+    const needsApproval = this._effectiveRequiresApproval(moduleId, mergedAnn);
     if (needsApproval && accessHint === 'allowed') {
       accessHint = 'requires_approval';
     }
@@ -641,6 +651,11 @@ export class Executor {
    *
    * Computed from the currently installed governed providers and registrations.
    */
+  private _effectiveRequiresApproval(moduleId: string, annotations?: ModuleAnnotations | null): boolean {
+    const policy = this._governedConfig.policy ?? new ExecutionPolicy();
+    return annotations?.requiresApproval === true || policy.resolve(moduleId, annotations ?? undefined).needsApproval;
+  }
+
   governanceState(): GovernanceState {
     const allIds = this._registry.list({ visibility: ['public', 'hidden'] });
     const controlIds = allIds.filter((id) => id.startsWith('system.control.'));
@@ -652,7 +667,7 @@ export class Executor {
     );
     const allControlModulesRequireApproval =
       controlIds.length > 0 &&
-      controlIds.every((id) => Boolean(this._moduleGovernanceAnnotations(id)?.requiresApproval));
+      controlIds.every((id) => this._effectiveRequiresApproval(id, this._moduleGovernanceAnnotations(id)));
     const aclConfigured = this._governedConfig.authorizer !== null;
     const approvalHandlerConfigured = this._governedConfig.approvalHandler !== null;
     const unprotectedControlSurface =
@@ -995,7 +1010,7 @@ export class Executor {
         execState =
           diag?.executionState ??
           (details['execution_state'] as 'not_executed' | 'executed' | 'unknown' | undefined) ??
-          (errCode === 'MODULE_TIMEOUT' || errCode === 'EXECUTION_CANCELLED'
+          (!auditDisabled && (errCode === 'MODULE_TIMEOUT' || errCode === 'EXECUTION_CANCELLED')
             ? 'unknown'
             : 'not_executed');
         modOut =
@@ -1026,7 +1041,7 @@ export class Executor {
         auditId = auditDisabled
           ? null
           : (diag?.auditId ??
-            (typeof details['audit_id'] === 'string' ? details['audit_id'] : null));
+            (typeof details['audit_id'] === 'string' ? details['audit_id'] : `aud-${uuidv4()}`));
         settledAttemptId =
           diag?.attemptId ??
           (typeof details['attempt_id'] === 'string' ? details['attempt_id'] : attemptId);

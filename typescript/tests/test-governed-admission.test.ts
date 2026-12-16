@@ -109,8 +109,8 @@ describe('governed authorization and audit admission', () => {
   });
 
   it.each([
-    { interrupt: 'deadline', code: 'MODULE_TIMEOUT', outcome: 'error' },
-    { interrupt: 'cancellation', code: 'EXECUTION_CANCELLED', outcome: 'cancelled' },
+    { interrupt: 'deadline', code: 'AUDIT_RESERVATION_FAILED', outcome: 'error' },
+    { interrupt: 'cancellation', code: 'AUDIT_RESERVATION_FAILED', outcome: 'error' },
   ])('settles a blocked intent reservation after $interrupt without dispatch', async ({ interrupt, code, outcome }) => {
     const clock = new FakeClock(1000, 10_000);
     const started = deferred();

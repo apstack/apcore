@@ -1,5 +1,5 @@
 import { AllowAllAuthorizer as LocalTestAuthorizer } from '../../src/authorizer.js';
-import { NoopAuditSink as LocalTestAuditSink } from '../../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../../src/audit.js';
 import { Executor, Registry, STREAMING_MARKER } from '../../src/index.js';
 import { jsonSchemaToTypeBox } from '../../src/schema/loader-pure.js';
 import { describe, expect, it, vi } from 'vitest';

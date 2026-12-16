@@ -123,8 +123,8 @@ pub use lifecycle::{
     DrainAbortReason, DrainAbortedContext, DrainContext, DrainReasonKind, DrainTimeoutPolicy,
     LifecycleCompensation, LifecycleEventFlush, LifecycleFailure, LifecycleHook, LifecycleKind,
     LifecycleModuleReport, LifecycleOperation, LifecycleOutcome, LifecyclePhase, LifecycleReport,
-    LifecycleStatus, LifecycleStopReason, ReloadOptions, ReloadTimeoutPolicy, ShutdownOptions,
-    UnregisterOptions,
+    LifecycleStatus, LifecycleStopReason, ModuleReloader, ReloadOptions, ReloadTimeoutPolicy,
+    ShutdownOptions, UnregisterOptions,
 };
 pub use module::{
     AsyncLifecycleModule, Change, ChunkStream, DrainableModule, Module, ModuleAnnotations,

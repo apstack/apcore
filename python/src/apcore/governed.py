@@ -45,6 +45,7 @@ from apcore.audit import (
     CommitState,
     ExecutionState,
     ModuleOutcome,
+    _safe_audit_rule_id,
 )
 from apcore.authorizer import (
     AccessDecision,
@@ -425,9 +426,9 @@ def _strip_required_deep(schema: Any) -> Any:
     for k, v in schema.items():
         if k == "required":
             continue
-        if k == "properties" and isinstance(v, dict):
+        if k in ("properties", "$defs", "definitions", "patternProperties") and isinstance(v, dict):
             out[k] = {pk: _strip_required_deep(pv) for pk, pv in v.items()}
-        elif k in ("allOf", "anyOf", "oneOf"):
+        elif k in ("allOf", "anyOf", "oneOf", "additionalProperties", "items", "prefixItems", "additionalItems"):
             out[k] = _strip_required_deep(v)
         else:
             out[k] = v
@@ -588,10 +589,11 @@ def _safe_correlation_id(
 
 def _trusted_partition(context: Context[Any]) -> str:
     attrs = getattr(context.identity, "attrs", None) or {}
-    partition = attrs.get("partition_id")
-    if partition is None:
-        partition = attrs.get("tenant_id")
-    return str(partition) if partition not in (None, "") else "default"
+    for key in ("partition_id", "tenant_id"):
+        partition = attrs.get(key)
+        if isinstance(partition, str) and partition:
+            return partition
+    return "default"
 
 
 async def _emit_audit_ack(
@@ -605,6 +607,8 @@ async def _emit_audit_ack(
 ) -> tuple[bool, str | None]:
     if sink is None:
         return False, None
+    # Terminal audit owns a separate bounded settlement window.
+    strict_deadline = record.phase == "intent" and strict_deadline
     dl_ms: int | None = None
     if context is not None and clock is not None:
         raw_dl = context._governed_deadline_ms
@@ -632,9 +636,12 @@ async def _emit_audit_ack(
             loop = asyncio.get_running_loop()
             cancel_fut = loop.create_future()
 
-            def _on_cancel() -> None:
+            def _resolve_cancel() -> None:
                 if cancel_fut is not None and not cancel_fut.done():
-                    loop.call_soon_threadsafe(cancel_fut.set_result, None)
+                    cancel_fut.set_result(None)
+
+            def _on_cancel() -> None:
+                loop.call_soon_threadsafe(_resolve_cancel)
 
             unsub_cancel = context.cancel_token._listen(_on_cancel)
             if context.cancel_token.is_cancelled and not cancel_fut.done():
@@ -735,7 +742,7 @@ def _make_audit_record(
         redacted_inputs=redacted_inputs,
         redacted_output=redacted_output,
         auth_verdict=auth_verdict,  # type: ignore[arg-type]
-        auth_rule_id=auth_rule_id,
+        auth_rule_id=_safe_audit_rule_id(auth_rule_id),
         auth_phase=auth_phase,
         approval_status=approval_status,  # type: ignore[arg-type]
         approval_correlation_id=approval_correlation_id,
@@ -1342,7 +1349,6 @@ async def _admit_steps_7_and_8(
     )
 
     from apcore.approval_scope import ApprovalScope, canonicalize_authority_scope
-    import hashlib
 
     entry_scope = config.entry_scope
     entry_id = str(getattr(entry_scope, "entry_id", None) or "default")
@@ -1373,22 +1379,16 @@ async def _admit_steps_7_and_8(
         delegation_chain=delegation_chain,
         constraints=auth_constraints,
     )
-    req_payload = json.dumps(
-        {
-            "needs_approval": needs_approval,
-            "ann_requires_approval": bool(merged_ann.requires_approval),
-            "ann_destructive": bool(merged_ann.destructive),
-            "policy_requires": policy_requires,
-            "p1_requires": bool(p1_decision.verdict == "require_approval" or p1_decision.approval_required),
-            "p2_requires": bool(p2_decision.verdict == "require_approval" or p2_decision.approval_required),
-            "p1_metadata": p1_decision.approval_metadata,
-            "p2_metadata": p2_decision.approval_metadata,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    )
-    approval_requirement_digest = hashlib.sha256(req_payload.encode("utf-8")).hexdigest()
+    approval_requirement_digest = _argument_digest({
+        "needs_approval": needs_approval,
+        "ann_requires_approval": bool(merged_ann.requires_approval),
+        "ann_destructive": bool(merged_ann.destructive),
+        "policy_requires": policy_requires,
+        "p1_requires": bool(p1_decision.verdict == "require_approval" or p1_decision.approval_required),
+        "p2_requires": bool(p2_decision.verdict == "require_approval" or p2_decision.approval_required),
+        "p1_metadata": p1_decision.approval_metadata,
+        "p2_metadata": p2_decision.approval_metadata,
+    })
     approval_scope = ApprovalScope(
         entry_id=entry_id,
         partition_id=partition_id,
@@ -1618,7 +1618,7 @@ async def _admit_steps_7_and_8(
                 approval_status="pending",
                 approval_correlation_id=approval_correlation_id,
                 execution_state="not_executed",
-                outcome="approval_pending",
+                outcome="error",
                 error_code="APPROVAL_PENDING",
                 start_ms=start_ms,
                 clock=clock,
@@ -2022,6 +2022,12 @@ async def _admit_steps_7_and_8(
                 registry.begin_admission_commit(handle, cancel_token=context.cancel_token)
             )
         except Exception as exc:
+            err = exc if isinstance(exc, ModuleError) and (
+                isinstance(exc, ModuleDisabledError) or credential is None
+            ) else ApprovalDeniedError(
+                ApprovalResult(status="rejected", reason="Registration disabled, draining, or generation stale"),
+                module_id=module_id,
+            )
             await _emit_audit(
                 config.audit_sink,
                 _make_audit_record(
@@ -2037,21 +2043,17 @@ async def _admit_steps_7_and_8(
                     auth_verdict=p2_decision.verdict,
                     auth_rule_id=p2_decision.rule_id or p1_decision.rule_id,
                     auth_phase="post_validation",
-                    approval_status="rejected",
+                    approval_status="rejected" if isinstance(err, ApprovalDeniedError) else approval_status,
                     approval_correlation_id=approval_correlation_id,
                     execution_state="not_executed",
                     outcome="error",
-                    error_code="APPROVAL_DENIED",
+                    error_code=err.code,
                     start_ms=start_ms,
                     clock=clock,
                 ),
                 context=context,
                 clock=clock,
                 strict_deadline=False,
-            )
-            err = ApprovalDeniedError(
-                ApprovalResult(status="rejected", reason="Registration disabled, draining, or generation stale"),
-                module_id=module_id,
             )
             err.details.update(
                 {
@@ -2257,6 +2259,12 @@ async def _admit_steps_7_and_8(
             try:
                 lease = _EnteredLease(registry.acquire_generation_lease(handle, cancel_token=context.cancel_token))
             except Exception as exc:
+                err = exc if isinstance(exc, ModuleError) and (
+                    isinstance(exc, ModuleDisabledError) or credential is None
+                ) else ApprovalDeniedError(
+                    ApprovalResult(status="rejected", reason="Cancelled or slot changed during approval consumption"),
+                    module_id=module_id,
+                )
                 await _emit_audit(
                     config.audit_sink,
                     _make_audit_record(
@@ -2272,24 +2280,17 @@ async def _admit_steps_7_and_8(
                         auth_verdict=p2_decision.verdict,
                         auth_rule_id=p2_decision.rule_id or p1_decision.rule_id,
                         auth_phase="post_validation",
-                        approval_status="rejected",
+                        approval_status="rejected" if isinstance(err, ApprovalDeniedError) else approval_status,
                         approval_correlation_id=approval_correlation_id,
                         execution_state="not_executed",
                         outcome="error",
-                        error_code="APPROVAL_DENIED",
+                        error_code=err.code,
                         start_ms=start_ms,
                         clock=clock,
                     ),
                     context=context,
                     clock=clock,
                     strict_deadline=False,
-                )
-                err = ApprovalDeniedError(
-                    ApprovalResult(
-                        status="rejected",
-                        reason="Cancelled or slot changed during approval consumption",
-                    ),
-                    module_id=module_id,
                 )
                 err.details.update(
                     {
@@ -2333,6 +2334,8 @@ async def _settle_outcome(
     record_step: Callable[[str], None] | None = None,
     uow: Any = None,
     uow_context: contextvars.Context | None = None,
+    execution_deadline_ms: int | None = None,
+    execution_timeout_ms: int = 0,
     initial_commit_state: Any = "not_applicable",
     outcome_observers: tuple[Any, ...] | None = None,
 ) -> tuple[dict[str, Any] | None, Exception | None]:
@@ -2356,8 +2359,15 @@ async def _settle_outcome(
 
     # Step 10.5 (W4): Runtime-owned exclusive commit / rollback AFTER output validation.
     if uow is not None:
-        cancelled_before_commit = bool(context.cancel_token is not None and context.cancel_token.is_cancelled)
-        if module_error is None and not cancelled_before_commit:
+        if module_error is None:
+            try:
+                _check_before_dispatch(module_id, context, clock, execution_deadline_ms, execution_timeout_ms)
+            except (ModuleTimeoutError, ExecutionCancelledError, CallBudgetExceededError) as exc:
+                module_error = exc
+                execution_state = "unknown"
+                module_outcome = "cancelled" if isinstance(exc, ExecutionCancelledError) else "error"
+                validated_output = None
+        if module_error is None:
             try:
                 c_res = await asyncio.create_task(uow.commit(), context=uow_context)
                 c_state = getattr(c_res, "state", "unknown")
@@ -2386,13 +2396,6 @@ async def _settle_outcome(
                     retryable=False,
                 )
         else:
-            if cancelled_before_commit and module_error is None:
-                module_error = ExecutionCancelledError(
-                    reason=context.cancel_token.reason if context.cancel_token else "caller_cancelled"
-                )
-                execution_state = "unknown"
-                module_outcome = "cancelled"
-                validated_output = None
             try:
                 rb_res = await asyncio.create_task(uow.rollback(), context=uow_context)
                 rb_state = getattr(rb_res, "state", "unknown")
@@ -3197,7 +3200,6 @@ async def run_governed_call(
             module_error = ExecutionCancelledError(reason=exec_ctx.cancel_token.reason)
             defer_cleanup = False
             finish_budget()
-            exec_ctx._governed_duration_ms = 0
         else:
             execution_state = "unknown"
             work = acquisition.execute(module, snapshot._inputs_for_dispatch(), exec_ctx)
@@ -3327,8 +3329,14 @@ async def run_governed_call(
                 record_step=recorder,
                 uow=settle_uow,
                 uow_context=acquisition.task_context,
+                execution_deadline_ms=deadline_ms,
+                execution_timeout_ms=effective_timeout_ms,
                 initial_commit_state=settle_initial_commit_state,
             )
+            if isinstance(final_err, ModuleTimeoutError):
+                close_reason = "timeout"
+            elif isinstance(final_err, ExecutionCancelledError):
+                close_reason = "cancelled"
         finally:
             if defer_cleanup:
                 _track_execution_cleanup(config, lease.release_after(finish_work, task_context=acquisition.task_context))

@@ -18,7 +18,8 @@ pub use crate::executor::{Executor, ExecutorSettings, GovernanceState};
 pub use crate::governed::{GovernedConfig, InvocationSnapshot};
 pub use crate::lifecycle::{
     DrainAbortedContext, DrainContext, LifecycleFailure, LifecycleHook, LifecycleModuleReport,
-    LifecycleOperation, LifecycleReport, ReloadOptions, ShutdownOptions, UnregisterOptions,
+    LifecycleOperation, LifecycleReport, ModuleReloader, ReloadOptions, ShutdownOptions,
+    UnregisterOptions,
 };
 pub use crate::outcome::resolve_invocation_outcome;
 pub use crate::policy::{ExecutionPolicy, PolicyRule};

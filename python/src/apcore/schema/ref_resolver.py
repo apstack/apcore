@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 from typing import Any
+from urllib.parse import unquote
 
 from apcore.errors import (
     SchemaCircularRefError,
@@ -278,7 +279,11 @@ class InMemoryRefResolver:
     def _navigate_pointer(document: dict[str, Any], pointer: str, ref_string: str) -> Any:
         if not pointer:
             return document
-        segments = pointer.split("/")
+        try:
+            fragments = unquote(pointer, errors="strict")
+        except UnicodeDecodeError as error:
+            raise SchemaNotFoundError(schema_id=ref_string) from error
+        segments = fragments.split("/")
         if segments and segments[0] == "":
             segments = segments[1:]
         current: Any = document
@@ -286,6 +291,16 @@ class InMemoryRefResolver:
             seg = segment.replace("~1", "/").replace("~0", "~")
             if isinstance(current, dict) and seg in current:
                 current = current[seg]
-            else:
-                raise SchemaNotFoundError(schema_id=f"{ref_string} (segment '{seg}' not found)")
+                continue
+            if (
+                isinstance(current, list)
+                and seg.isascii() and seg.isdecimal()
+                and (len(seg) == 1 or seg[0] != "0")
+                and len(seg) <= len(str(len(current)))
+            ):
+                index = int(seg)
+                if index < len(current):
+                    current = current[index]
+                    continue
+            raise SchemaNotFoundError(schema_id=f"{ref_string} (segment '{seg}' not found)")
         return current

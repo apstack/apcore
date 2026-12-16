@@ -20,13 +20,6 @@ import { matchGlob } from './pattern.js';
  * `apiKey` is kept alongside `api_key` / `apikey` for camelCase parity
  * because TypeScript's `matchPattern` is case-sensitive.
  */
-/**
- * Maximum recursion depth for nested redaction. Matches the spec's schema
- * validation depth limit (32) so the redactor can never run away on a
- * deeply-nested or cyclic structure.
- */
-const MAX_REDACTION_DEPTH = 32;
-
 export const DEFAULT_REDACTION_FIELD_PATTERNS: readonly string[] = [
   '_secret_*',
   'password',
@@ -211,48 +204,56 @@ export class RedactionConfig {
     return result;
   }
 
-  /**
-   * Recursively redact a value: any key matching a sensitive-key pattern is
-   * replaced; nested objects and arrays are descended (depth-bounded). Mirrors
-   * apcore-python's `_redact_secrets_recursive`.
-   */
-  redact(value: unknown, depth: number = 0): unknown {
-    if (typeof value === 'string' && this._valueMatches(value)) return this.replacement;
-    return this._redactTree(value, depth, new Set());
-  }
+  /** Redact JSON-shaped values using a work stack and a per-path cycle guard. */
+  redact(value: unknown, _depth?: number): unknown {
+    type Work =
+      | { leave: object }
+      | { value: unknown; key?: string; assign: (value: unknown) => void };
 
-  private _redactTree(value: unknown, depth: number, parents: ReadonlySet<object>): unknown {
-    if (value === null || typeof value !== 'object') return value;
-    if (parents.has(value)) return '[Circular]';
-    if (depth > MAX_REDACTION_DEPTH) return this.replacement;
-    const ancestors = new Set(parents).add(value);
-    if (Array.isArray(value)) {
-      return value.map((item) =>
-        // A string ELEMENT is matched against `regex_patterns` at its own
-        // position. It used to be handed straight back to `redact`, which only
-        // ever consults the value rule from inside `_shouldRedact` — and that
-        // needs a field name an array element does not have. So a secret in a
-        // list was returned in plaintext here while apcore-python
-        // (`_redact_in_list`) and apcore-rust (`redact_inner(item, None)`)
-        // both replaced it. Found by the fixture case added for §10.6.1
-        // requirement 2, which is the requirement's other half: containers are
-        // descended into, so declining to STRINGIFY a container must not turn
-        // into skipping what is inside it.
-        typeof item === 'string' && this._valueMatches(item)
-          ? this.replacement
-          : this._redactTree(item, depth + 1, ancestors),
-      );
+    const ancestors = new Set<object>();
+    let output: unknown;
+    const pending: Work[] = [{ value, assign: (result) => { output = result; } }];
+    while (pending.length > 0) {
+      const entry = pending.pop();
+      if (entry === undefined) break;
+      if ('leave' in entry) {
+        ancestors.delete(entry.leave);
+        continue;
+      }
+      const incoming = entry.value;
+      const redact = entry.key === undefined
+        ? typeof incoming === 'string' && this._valueMatches(incoming)
+        : this._shouldRedact(entry.key, incoming);
+      if (redact) {
+        entry.assign(this.replacement);
+      } else if (incoming === null || typeof incoming !== 'object') {
+        entry.assign(incoming);
+      } else if (ancestors.has(incoming)) {
+        entry.assign('[Circular]');
+      } else {
+        ancestors.add(incoming);
+        pending.push({ leave: incoming });
+        if (Array.isArray(incoming)) {
+          const copy = new Array<unknown>(incoming.length);
+          entry.assign(copy);
+          incoming.forEach((item, index) => {
+            pending.push({ value: item, assign: (child) => { copy[index] = child; } });
+          });
+        } else {
+          const entries = Object.entries(incoming);
+          const copy: Record<string, unknown> = Object.fromEntries(entries.map(([key]) => [key, undefined]));
+          entry.assign(copy);
+          for (const [key, item] of entries) {
+            pending.push({ value: item, key, assign: (child) => { copy[key] = child; } });
+          }
+        }
+      }
     }
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => {
-        const redacted = this._shouldRedact(key, item);
-        return [key, redacted ? this.replacement : this._redactTree(item, depth + 1, ancestors)];
-      }),
-    );
+    return output;
   }
 
   private _shouldRedact(fieldName: string, value: unknown): boolean {
-    if (PROTECTED_LOG_FIELDS.has(fieldName)) return false;
+    if (value === null || value === undefined || PROTECTED_LOG_FIELDS.has(fieldName)) return false;
     return this._matchesFieldName(fieldName) || (typeof value === 'string' && this._valueMatches(value));
   }
 

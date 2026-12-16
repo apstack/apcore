@@ -152,6 +152,8 @@ from apcore.lifecycle import (
     LifecycleModuleReport,
     LifecycleOperation,
     LifecycleReport,
+    ModuleReloader,
+    ReloadOptions,
     ShutdownOptions,
     UnregisterOptions,
 )
@@ -366,6 +368,8 @@ __all__ = [
     "LifecycleModuleReport",
     "LifecycleOperation",
     "LifecycleReport",
+    "ModuleReloader",
+    "ReloadOptions",
     "Module",
     "ModuleAnnotations",
     "ModuleError",

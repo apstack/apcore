@@ -26,6 +26,9 @@ const cases = fixture.test_cases.filter(
 describe('Core schema capture in schema_redaction.json', () => {
   it('drives the schema cases', () => {
     expect(cases.map(test => test.id)).toEqual([
+      "deep_capture_preserves_correlation_and_redacts_sensitive_fields",
+      "dynamic_reference_uses_outer_redaction_anchor",
+      "custom_capture_replacement_preserves_null_and_matches_unicode",
       "x_sensitive_inside_an_any_of_branch_is_redacted",
       "x_sensitive_in_any_branch_redacts_the_value_whichever_branch_it_matches",
       "x_sensitive_in_an_all_of_branch_is_redacted",

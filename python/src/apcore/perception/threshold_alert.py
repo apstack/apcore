@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import threading
-import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from apcore.clock import Clock
 from apcore.perception.usage import UsageCollector
 from apcore.resources import Observer
 
@@ -49,6 +49,7 @@ class ThresholdAlertObserver(Observer):
         latency_clear_ms: float | None = None,
         min_calls: int = 5,
         max_modules: int = 10_000,
+        clock: Clock | None = None,
     ) -> None:
         if not 0.0 <= error_rate_threshold <= 1.0:
             raise ValueError("error_rate_threshold must be between 0.0 and 1.0")
@@ -56,7 +57,8 @@ class ThresholdAlertObserver(Observer):
         if effective_clear > error_rate_threshold:
             raise ValueError("clear_threshold must be <= error_rate_threshold")
         self._on_alert = on_alert
-        self._collector = collector if collector is not None else UsageCollector()
+        self._collector = collector if collector is not None else UsageCollector(clock=clock)
+        self._clock = clock if clock is not None else self._collector._clock
         self._owns_collector = collector is None
         self._error_rate_threshold = error_rate_threshold
         self._clear_threshold = effective_clear
@@ -82,7 +84,7 @@ class ThresholdAlertObserver(Observer):
         summary = self._collector.summary(module_id)
         if summary.total_calls < self._min_calls:
             return
-        now_ms = time.monotonic_ns() // 1_000_000
+        now_ms = self._clock.monotonic_ms()
         events: list[AlertEvent] = []
         with self._lock:
             active = self._active_alerts.get(module_id, set())
@@ -125,7 +127,10 @@ class ThresholdAlertObserver(Observer):
                 self._active_alerts.pop(module_id, None)
 
         for event in events:
-            self._on_alert(event)
+            try:
+                self._on_alert(event)
+            except Exception:
+                continue
 
     def observe(self, redacted_outcome: Any) -> None:
         if not isinstance(redacted_outcome, dict):

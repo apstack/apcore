@@ -114,7 +114,7 @@ async fn admission_closed(client: &APCore, module_id: &str) -> String {
                     return error.wire_code().into_owned();
                 }
                 Err(error)
-                    if error.code == ErrorCode::ApprovalDenied
+                    if error.code == ErrorCode::ModuleReloadConflict
                         && error.details.get("execution_state") == Some(&json!("not_executed")) => {
                 }
                 outcome => assert!(outcome.is_ok(), "unexpected error: {outcome:?}"),
