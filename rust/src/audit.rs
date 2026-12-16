@@ -344,15 +344,19 @@ impl AuditDiagnosticCapture {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.diagnostic = Some(diagnostic.clone());
+        let (commit_state, approval_correlation_id) =
+            state.settled_facts.as_ref().map_or((None, None), |facts| {
+                (facts.commit_state, facts.approval_correlation_id.clone())
+            });
         state.settled_facts = Some(SettledOutcomeFacts {
             attempt_id: diagnostic.attempt_id.clone(),
             audit_id: Some(diagnostic.audit_id.clone()),
             execution_state: diagnostic.execution_state,
             module_outcome: diagnostic.module_outcome,
-            commit_state: None,
+            commit_state,
             audit_status: diagnostic.audit_status,
             module_error_code: diagnostic.module_error_code.clone(),
-            approval_correlation_id: None,
+            approval_correlation_id,
         });
     }
 }

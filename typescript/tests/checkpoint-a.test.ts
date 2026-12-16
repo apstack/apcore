@@ -1,4 +1,10 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { findSchemasRoot } from './spec-repo.js';
+import { jsonSchemaToTypeBox } from '../src/schema/loader-pure.js';
+import type { CloseReason, ResourceScope } from '../src/resources.js';
+import { SchemaValidator } from '../src/schema/validator.js';
 import {
   InMemoryAuditSink,
   ScopedApprovalStore,
@@ -94,6 +100,25 @@ describe('Checkpoint A blocking invariants (TypeScript)', () => {
       operationKey: 'op-1',
     });
 
+    expect(store.createPendingGrant({
+      binding,
+      attemptId: 'retry',
+      requiredAudit: true,
+      operationKey: 'op-1',
+    })).toEqual({ credential, correlationId });
+    await expect(store.confirmApprovalAudit(correlationId, 'retry', 'aud-1', null))
+      .resolves.toMatchObject({ confirmed: false, gateState: 'pending' });
+    await expect(store.confirmApprovalAudit(correlationId, 'att-1', '', null))
+      .resolves.toMatchObject({ confirmed: false, gateState: 'pending' });
+
+    const failed = store.createPendingGrant({ binding, attemptId: 'att-2', requiredAudit: true });
+    expect(store.recordHumanDecision(failed.correlationId, 'approved')).toBe(true);
+    store.markAuditGateFailed(failed.correlationId);
+    await expect(store.confirmApprovalAudit(failed.correlationId, 'att-2', 'aud-2', null))
+      .resolves.toMatchObject({ confirmed: false, gateState: 'failed' });
+    await expect(store.consumeScoped(failed.credential, binding, 100))
+      .resolves.toMatchObject({ consumed: false, status: 'rejected' });
+
     expect(store.recordHumanDecision(correlationId, 'approved')).toBe(true);
     expect((await store.verifyScoped(credential, binding, 100)).valid).toBe(false);
     expect((await store.consumeScoped(credential, binding, 100)).consumed).toBe(false);
@@ -102,6 +127,9 @@ describe('Checkpoint A blocking invariants (TypeScript)', () => {
     const c2 = await store.confirmApprovalAudit(correlationId, 'att-1', 'aud-1', 'rcpt-1');
     expect(c1.confirmed).toBe(true);
     expect(c2.confirmed).toBe(true);
+    await expect(store.confirmApprovalAudit(correlationId, 'att-1', 'different-audit', null))
+      .resolves.toMatchObject({ confirmed: false, gateState: 'confirmed' });
+
 
     expect((await store.verifyScoped(credential, binding, 100)).valid).toBe(true);
     const consume1 = await store.consumeScoped(credential, binding, 100);
@@ -191,9 +219,8 @@ describe('Checkpoint A blocking invariants (TypeScript)', () => {
     expect((await store.verifyScoped(credential, null, 10)).valid).toBe(false);
 
     store.bumpRevocationEpoch('tenant-a');
-    expect(
-      (await store.verifyScoped(credential, baseBinding, 10, { revocationScope: 'tenant-a' })).valid,
-    ).toBe(false);
+    expect((await store.verifyScoped(credential, baseBinding, 10)).valid).toBe(false);
+    expect((await store.consumeScoped(credential, baseBinding, 10)).consumed).toBe(false);
   });
 
   it('A-4: Compound failure (ok + commit unknown + required audit fail) preserves facts & reconcile', () => {
@@ -222,6 +249,13 @@ describe('Checkpoint A blocking invariants (TypeScript)', () => {
     const proj = toConformanceProjection(outcome);
     expect(proj.audit_status).toBe('post_commit_failed');
     expect(proj.commit_state).toBe('unknown');
+    // Validate the projection against the authoritative invocation-outcome schema.
+    const schema = JSON.parse(
+      readFileSync(join(findSchemasRoot(), 'invocation-outcome.schema.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    const outcomeSchema = jsonSchemaToTypeBox(schema);
+    const validation = new SchemaValidator(false).validate(proj, outcomeSchema);
+    expect(validation.valid, JSON.stringify(validation)).toBe(true);
   });
 
   it('IV-20: InMemoryAuditSink rejects non-positive maxEntries', () => {
@@ -384,10 +418,10 @@ describe('Checkpoint A blocking invariants (TypeScript)', () => {
       auditSink: new InMemoryAuditSink(),
       resourceFactories: [{
         injectKey: createInjectKey('k'),
-        async open(scope) {
+        async open(scope: ResourceScope) {
           tok1.cancel();
           cancelEvents.push(`cancel=${scope.cancelToken.isCancelled}`);
-          return { value: 1, close: (r) => { cancelEvents.push(`close:${r}`); } };
+          return { value: 1, close: (r: CloseReason) => { cancelEvents.push(`close:${r}`); } };
         },
       }],
     });

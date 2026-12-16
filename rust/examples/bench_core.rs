@@ -358,8 +358,7 @@ async fn main() {
     let mut approval_config = GovernedConfig::default();
     approval_config.authorizer = Some(Arc::new(AllowAllAuthorizer));
     approval_config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
-    approval_config.approval_handler =
-        Some(Arc::new(InMemoryApprovalHandler::new("approved")));
+    approval_config.approval_handler = Some(Arc::new(InMemoryApprovalHandler::new("approved")));
     let approval = Executor::in_memory_governed(Arc::clone(&registry), approval_config);
 
     let mut failure_config = GovernedConfig::default();

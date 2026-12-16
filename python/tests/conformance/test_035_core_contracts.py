@@ -44,6 +44,7 @@ from conformance.canonical_fixtures import case_ids, load_fixture
 
 TWO_PHASE_FIXTURE = "two_phase_authorization.json"
 APPROVAL_FIXTURE = "final_snapshot_approval_binding.json"
+APPROVAL_GATE_FIXTURE = "approval_gate.json"
 AUDIT_FIXTURE = "audit_side_effect_semantics.json"
 REGISTRY_FIXTURE = "registry_generation_replace.json"
 CANCEL_CLOCK_FIXTURE = "cancel_reason_and_clock.json"
@@ -198,6 +199,78 @@ async def test_two_phase_authorization(case: dict[str, Any]) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case", load_fixture(APPROVAL_GATE_FIXTURE)["test_cases"], ids=case_ids(APPROVAL_GATE_FIXTURE))
+async def test_approval_gate(case: dict[str, Any]) -> None:
+    expected = case["expected"]
+    base_requires = case.get("module_requires_approval", False)
+    sources = case.get("governance_sources", {"module": base_requires, "descriptor": base_requires})
+    module_id = "test.approval_gate"
+    resume = case.get("resume")
+    approved_binding: ApprovalBinding | None = None
+    requests = verifies = consumes = 0
+
+    class Mod:
+        description = "Approval gate fixture"
+        input_schema = output_schema = {"type": "object"}
+        annotations = ModuleAnnotations(requires_approval=sources["module"])
+
+        def execute(self, inputs: dict[str, Any], context: Context) -> dict[str, Any]:
+            return inputs
+
+    class Handler:
+        async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
+            nonlocal requests
+            requests += 1
+            return ApprovalResult(**case["approval_result"], audit_id="review-public-id")
+
+        async def verify_approval(self, credential: str, binding: ApprovalBinding, now_ms: int) -> ApprovalVerification:
+            nonlocal verifies, approved_binding
+            verifies += 1
+            assert resume is not None and credential == resume["credential"]
+            if resume.get("scoped_handler"):
+                assert binding.canonical_args_digest == _argument_digest(expected["resume_arguments"])
+                approved_binding = binding
+            return ApprovalVerification(approved_binding is not None, "approved" if approved_binding else "rejected")
+
+        async def consume_approval(self, credential: str, binding: ApprovalBinding, now_ms: int) -> ApprovalConsumeResult:
+            nonlocal consumes
+            consumes += 1
+            assert binding == approved_binding
+            return ApprovalConsumeResult(True, "consumed")
+
+    registry = Registry()
+    registry.register(module_id, Mod(), metadata={"annotations": {"requires_approval": sources["descriptor"]}})
+    required_audit = case.get("required_audit", False)
+    executor = Executor(
+        registry, authorizer=AllowAllAuthorizer(), audit_disabled=not required_audit,
+        audit_sink=InMemoryAuditSink() if required_audit else None,
+        audit_failure_policy="fail_closed",
+        approval_handler=Handler() if case["approval_handler_configured"] else None,
+        policy=ExecutionPolicy(strict=case.get("execution_policy", {}).get("strict", True)),
+    )
+    inputs = {"v": 1} if resume is None else {**resume["arguments"], "_approval_token": resume["credential"]}
+    outcome = await executor.invoke(module_id, inputs)
+    if expected["outcome"] == "proceed":
+        assert outcome.status == "succeeded"
+        assert outcome.output == {"v": 1}
+    else:
+        assert outcome.error is not None and outcome.error.code == expected["error_code"]
+        assert outcome.execution_state == "not_executed"
+        if expected.get("approval_correlation_id"):
+            assert outcome.approval is not None
+            assert outcome.approval.approval_correlation_id == expected["approval_correlation_id"]
+            credential = case["approval_result"]["approval_id"]
+            assert credential not in str(outcome.to_conformance_projection())
+        if expected.get("recovery_action"):
+            assert outcome.recovery is not None and outcome.recovery.action == expected["recovery_action"]
+            assert outcome.approval is None
+
+    assert requests == int(resume is None and expected["gate_invoked"])
+    assert verifies == int(resume is not None and case["approval_handler_configured"])
+    assert consumes == int(resume is not None and bool(resume.get("scoped_handler")))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", load_fixture(APPROVAL_FIXTURE)["test_cases"], ids=case_ids(APPROVAL_FIXTURE))
 async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
     expected = case["expected"]
@@ -237,6 +310,11 @@ async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
     import hashlib
     import json
     from apcore.approval_scope import ApprovalScope, canonicalize_authority_scope
+    from apcore.entry import EntrySpec, compile_entry_scope
+
+    mode = case["handler_mode"]
+    inner_handler = InMemoryApprovalHandler(default_decision="approved")
+    revocation_epoch = inner_handler.bump_revocation_epoch("default") if mode == "rebind_partition_epoch" else 0
 
     live_req = bool(case.get("live_requires_approval", False))
     reg_req = bool(case.get("registry_requires_approval", False))
@@ -261,7 +339,7 @@ async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
         partition_id="default",
         authority_scope=canonicalize_authority_scope(),
         approval_requirement_digest=hashlib.sha256(req_payload.encode("utf-8")).hexdigest(),
-        revocation_epoch=0,
+        revocation_epoch=revocation_epoch,
     )
     binding = ApprovalBinding(
         registry_namespace=reg.registry_namespace,
@@ -275,11 +353,12 @@ async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
         scope=default_scope,
     )
 
-    inner_handler = InMemoryApprovalHandler(default_decision="approved")
     supply_cred = case.get("supply_credential")
-    mode = case["handler_mode"]
 
-    if supply_cred and mode in ("valid_single_use", "expire_before_consume", "consume_timeout"):
+    if supply_cred and mode in (
+        "valid_single_use", "expire_before_consume", "consume_timeout",
+        "revoke_after_verify", "revoke_other_partition", "rebind_partition_epoch",
+    ):
         expires_at = 1050 if mode == "expire_before_consume" else 5000
         inner_handler.issue_grant(supply_cred, binding, status="approved", expires_at_ms=expires_at)
 
@@ -308,6 +387,9 @@ async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
                 await verify_barrier.wait()
             if mode == "expire_before_consume":
                 clock.advance(100)
+            if mode in {"revoke_after_verify", "revoke_other_partition"}:
+                assert res.valid
+                inner_handler.bump_revocation_epoch("default" if mode == "revoke_after_verify" else "other")
             return res
 
         async def consume_approval(
@@ -329,6 +411,10 @@ async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
         approval_handler=None if mode == "none" else SpyHandler(),
         policy=policy,
         clock=clock,
+        entry_scope=compile_entry_scope(EntrySpec(
+            mode="local", entry_id="default", sink_present=True, has_provider=True,
+            partition_revocation_epochs={"default": revocation_epoch},
+        )) if mode == "rebind_partition_epoch" else None,
     )
 
     call_inputs = dict(base_inputs)

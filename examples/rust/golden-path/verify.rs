@@ -2,16 +2,17 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use apcore::approval::{
-    ApprovalBinding, ApprovalConsumeResult, ApprovalRequest, ApprovalResult, ApprovalVerification,
-    GovernedApprovalHandler, InMemoryGovernedApprovalHandler,
+    ApprovalBinding, ApprovalConsumeResult, ApprovalHandler, ApprovalRequest, ApprovalResult,
+    ApprovalVerification, InMemoryApprovalHandler,
 };
 use apcore::audit::{AuditPhase, InMemoryAuditSink};
 use apcore::authorizer::{
     AccessDecision, AuthorizationPhase, CallbackAuthorizer, DecisionVerdict, VisibilityDecision,
     VisibilityHint,
 };
+use apcore::entry::{compile_entry_scope, AuditDeclaration, BoundEntry, EntryAccessMode, EntrySpec};
 use apcore::{APCore, GovernedClientOptions, ModuleError, ModulePack};
-use apcore_kit::mcp::{async_serve, AsyncServeConfig, Authenticator, Identity};
+use apcore_kit::mcp::{async_serve, AsyncServeConfig, Authenticator, BackendSource, Identity};
 use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
 use axum::http::Request;
@@ -39,11 +40,11 @@ const NOTES: ModulePack = ModulePack::new(&[lookup::DECLARATION]);
 #[derive(Debug)]
 struct Review {
     arguments: Mutex<Vec<Value>>,
-    handler: InMemoryGovernedApprovalHandler,
+    handler: InMemoryApprovalHandler,
 }
 
 #[async_trait]
-impl GovernedApprovalHandler for Review {
+impl ApprovalHandler for Review {
     async fn request_approval(
         &self,
         request: &ApprovalRequest,
@@ -116,7 +117,7 @@ async fn request(app: &Router, method: &str, params: Value) -> Value {
 async fn typed_pack_and_mcp_use_the_same_governed_executor() {
     let review = Arc::new(Review {
         arguments: Mutex::new(Vec::new()),
-        handler: InMemoryGovernedApprovalHandler::new("approved"),
+        handler: InMemoryApprovalHandler::new("approved"),
     });
     let audit = Arc::new(InMemoryAuditSink::default());
     let mut options = GovernedClientOptions::default();
@@ -140,6 +141,17 @@ async fn typed_pack_and_mcp_use_the_same_governed_executor() {
     ));
     options.governed_config.approval_handler = Some(review.clone());
     options.governed_config.audit_sink = Some(audit.clone());
+    let scope = compile_entry_scope(&EntrySpec {
+        mode: EntryAccessMode::Authorized,
+        remote: true,
+        has_provider: true,
+        has_identity_source: true,
+        audit: AuditDeclaration::Required,
+        sink_present: true,
+        ..EntrySpec::default()
+    })
+    .unwrap();
+    options.governed_config.entry_scope = Some(scope.clone());
     let core = APCore::in_memory_governed(options);
     NOTES.register(&core).unwrap();
 
@@ -162,8 +174,9 @@ async fn typed_pack_and_mcp_use_the_same_governed_executor() {
     };
     assert!(lookup::HANDLE.invoke(&core, private, None).await.is_err());
 
+    let entry = BoundEntry::new(core.registry_arc(), core.executor_arc(), scope, HashMap::new());
     let app = async_serve(
-        core.executor_arc(),
+        BackendSource::BoundEntry(Arc::new(entry)),
         AsyncServeConfig {
             authenticator: Some(Arc::new(FixtureAuthenticator)),
             require_auth: Some(true),

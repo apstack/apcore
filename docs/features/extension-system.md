@@ -9,7 +9,7 @@ description: "Compose APCore using typed providers and explicit Registry registr
 
 ## Register typed providers {#contract-extensionmanagerregister}
 
-Pass an `Authorizer`, `GovernedApprovalHandler`, `AuditSink`, or `Clock` to the executor during assembly. Each provider implements one Core contract and the executor decides when to invoke it. The host can also supply a `ModuleReloader` for explicit replacement operations. See the [Core contracts](../spec/0.35-core-contracts.md) and [explicit module replacement](./registry-system.md#explicit-module-replacement).
+Pass an `Authorizer`, `ApprovalHandler`, `AuditSink`, or `Clock` to the executor during assembly. Each provider implements one Core contract and the executor decides when to invoke it. The host can also supply a `ModuleReloader` for explicit replacement operations. See the [Core contracts](../spec/0.35-core-contracts.md) and [explicit module replacement](./registry-system.md#explicit-module-replacement).
 
 This local example supplies an in-memory audit sink and an allowlist for one module. Register the allowed module in the registry before invoking it.
 

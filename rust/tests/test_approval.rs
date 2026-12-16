@@ -114,7 +114,16 @@ async fn test_auto_approve_handler_verify_and_consume_approval() {
         identity_projection: None,
         canonical_args_digest: "d".to_string(),
         digest_encoding_version: ApprovalBinding::DEFAULT_DIGEST_ENCODING_VERSION.to_string(),
-        scope: None,
+        scope: Some(
+            apcore::ApprovalScope::try_new(
+                "default",
+                "default",
+                apcore::AuthorityScope::default(),
+                "test-policy",
+                0,
+            )
+            .unwrap(),
+        ),
     };
     handler.issue_grant("tok-1", binding.clone(), "approved", None, None);
     let verified = handler

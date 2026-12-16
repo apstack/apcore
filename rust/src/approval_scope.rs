@@ -12,6 +12,28 @@ use crate::approval::{ApprovalBinding, ApprovalConsumeResult, ApprovalVerificati
 use crate::errors::ModuleError;
 
 pub const APPROVAL_BINDING_FORMAT_V2: &str = "apcore-approval-v2";
+pub(crate) const MAX_REVOCATION_EPOCH: u64 = (1 << 53) - 1;
+
+pub(crate) fn advance_revocation_epoch(
+    epochs: &mut HashMap<String, u64>,
+    partition_id: &str,
+) -> Result<u64, ModuleError> {
+    let current = epochs.get(partition_id).copied().unwrap_or(0);
+    if current >= MAX_REVOCATION_EPOCH {
+        return Err(ModuleError::invalid_input(
+            "Approval revocation epoch exhausted",
+        ));
+    }
+    let next = current + 1;
+    epochs.insert(partition_id.to_owned(), next);
+    Ok(next)
+}
+
+pub(crate) fn epoch_matches(epochs: &HashMap<String, u64>, scope: Option<&ApprovalScope>) -> bool {
+    scope.is_some_and(|scope| {
+        scope.revocation_epoch == epochs.get(&scope.partition_id).copied().unwrap_or(0)
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,6 +113,11 @@ impl ApprovalScope {
         {
             return Err(ModuleError::invalid_input(
                 "ApprovalScope requires non-empty entry_id, partition_id, and approval_requirement_digest",
+            ));
+        }
+        if revocation_epoch > MAX_REVOCATION_EPOCH {
+            return Err(ModuleError::invalid_input(
+                "ApprovalScope.revocation_epoch must be a non-negative safe integer",
             ));
         }
         Ok(Self {
@@ -218,17 +245,12 @@ impl ScopedApprovalStore {
         *guard.revocation_epochs.get(revocation_scope).unwrap_or(&0)
     }
 
-    pub fn bump_revocation_epoch(&self, revocation_scope: &str) -> u64 {
+    pub fn bump_revocation_epoch(&self, revocation_scope: &str) -> Result<u64, ModuleError> {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = guard
-            .revocation_epochs
-            .entry(revocation_scope.to_string())
-            .or_insert(0);
-        *entry += 1;
-        *entry
+        advance_revocation_epoch(&mut guard.revocation_epochs, revocation_scope)
     }
 
     pub fn create_pending_grant(
@@ -291,10 +313,21 @@ impl ScopedApprovalStore {
         let Some(rec) = guard.by_credential.get_mut(&cred) else {
             return false;
         };
+        // Only a pending, unused, unexpired grant may transition. Rejected and
+        // expired are terminal states (0.35 Core Contracts §2.5.B).
         if rec.consumption == ApprovalConsumptionState::Consumed
-            || rec.decision == ApprovalDecisionState::Expired
+            || rec.decision != ApprovalDecisionState::Pending
         {
             return false;
+        }
+        if let (Some(now), Some(expires_at)) = (
+            self.authoritative_now_ms.as_ref().map(|clock| clock()),
+            rec.expires_at_ms,
+        ) {
+            if now >= expires_at {
+                rec.decision = ApprovalDecisionState::Expired;
+                return false;
+            }
         }
         rec.decision = decision;
         true
@@ -333,7 +366,7 @@ impl ScopedApprovalStore {
     }
 
     fn check_redeemable(
-        rec: &mut ScopedGrantRecord,
+        rec: &ScopedGrantRecord,
         binding: Option<&ScopedApprovalBinding>,
         store_now: i64,
         revocation_epochs: &HashMap<String, u64>,
@@ -353,15 +386,16 @@ impl ScopedApprovalStore {
                 Some("Approval binding or scope mismatch".to_string()),
             );
         }
-        if let Some(rev_scope) = revocation_scope {
-            let cur_epoch = *revocation_epochs.get(rev_scope).unwrap_or(&0);
-            if stored.scope.revocation_epoch != cur_epoch {
-                return (
-                    false,
-                    "rejected",
-                    Some("Approval grant revoked by revocation_epoch increment".to_string()),
-                );
-            }
+        if !epoch_matches(revocation_epochs, Some(&stored.scope))
+            || revocation_scope.is_some_and(|key| {
+                stored.scope.revocation_epoch != revocation_epochs.get(key).copied().unwrap_or(0)
+            })
+        {
+            return (
+                false,
+                "rejected",
+                Some("Approval grant revoked or epoch unavailable".to_string()),
+            );
         }
         if rec.consumption == ApprovalConsumptionState::Consumed {
             return (
@@ -372,7 +406,6 @@ impl ScopedApprovalStore {
         }
         if let Some(exp) = rec.expires_at_ms {
             if store_now >= exp {
-                rec.decision = ApprovalDecisionState::Expired;
                 return (false, "expired", Some("Approval grant expired".to_string()));
             }
         }
@@ -403,14 +436,13 @@ impl ScopedApprovalStore {
             other => (
                 false,
                 "rejected",
-                Some(format!(
-                    "Approval audit_gate is {:?} (not confirmed)",
-                    other
-                )),
+                Some(format!("Approval audit_gate is {other:?} (not confirmed)")),
             ),
         }
     }
 
+    // Keep the approval store operation awaitable for callers of this API.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn verify_scoped(
         &self,
         credential: &str,
@@ -418,13 +450,12 @@ impl ScopedApprovalStore {
         now_ms: i64,
         revocation_scope: Option<&str>,
     ) -> ApprovalVerification {
-        let store_now = self.store_now_ms(now_ms);
-        let mut guard = self
+        let guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let epochs = guard.revocation_epochs.clone();
-        let Some(rec) = guard.by_credential.get_mut(credential) else {
+        let store_now = self.store_now_ms(now_ms);
+        let Some(rec) = guard.by_credential.get(credential) else {
             return ApprovalVerification {
                 valid: false,
                 status: "rejected".to_string(),
@@ -432,8 +463,13 @@ impl ScopedApprovalStore {
                 approval_correlation_id: None,
             };
         };
-        let (ok, status, reason) =
-            Self::check_redeemable(rec, binding, store_now, &epochs, revocation_scope);
+        let (ok, status, reason) = Self::check_redeemable(
+            rec,
+            binding,
+            store_now,
+            &guard.revocation_epochs,
+            revocation_scope,
+        );
         ApprovalVerification {
             valid: ok,
             status: status.to_string(),
@@ -442,6 +478,8 @@ impl ScopedApprovalStore {
         }
     }
 
+    // Keep the approval store operation awaitable for callers of this API.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn consume_scoped(
         &self,
         credential: &str,
@@ -449,13 +487,17 @@ impl ScopedApprovalStore {
         now_ms: i64,
         revocation_scope: Option<&str>,
     ) -> ApprovalConsumeResult {
-        let store_now = self.store_now_ms(now_ms);
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let epochs = guard.revocation_epochs.clone();
-        let Some(rec) = guard.by_credential.get_mut(credential) else {
+        let store_now = self.store_now_ms(now_ms);
+        let StoreInner {
+            by_credential,
+            revocation_epochs,
+            ..
+        } = &mut *guard;
+        let Some(rec) = by_credential.get_mut(credential) else {
             return ApprovalConsumeResult {
                 consumed: false,
                 status: "rejected".to_string(),
@@ -464,7 +506,7 @@ impl ScopedApprovalStore {
             };
         };
         let (ok, status, reason) =
-            Self::check_redeemable(rec, binding, store_now, &epochs, revocation_scope);
+            Self::check_redeemable(rec, binding, store_now, revocation_epochs, revocation_scope);
         if !ok {
             let mapped = match status {
                 "consumed" => "already_consumed",

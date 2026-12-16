@@ -9,7 +9,7 @@ import pytest
 
 import apcore
 import apcore.perception as perception
-from apcore import APCore, APCoreOptions, Executor, InMemoryAuditSink, Registry
+from apcore import APCore, APCoreOptions, Executor
 from apcore.errors import ModuleDisabledError, ModuleNotFoundError
 from apcore.perception import (
     ErrorHistory,

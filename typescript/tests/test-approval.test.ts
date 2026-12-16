@@ -9,6 +9,7 @@ import {
   createApprovalResult,
 } from '../src/approval.js';
 import type { ApprovalBinding, ApprovalHandler, ApprovalRequest, ApprovalResult } from '../src/approval.js';
+import { canonicalizeAuthorityScope, createApprovalScope } from '../src/approval-scope.js';
 import { Context } from '../src/context.js';
 import {
   ApprovalDeniedError,
@@ -230,6 +231,12 @@ describe('InMemoryApprovalHandler', () => {
     callerId: null,
     identityProjection: null,
     canonicalArgsDigest: 'abc123',
+    scope: createApprovalScope({
+      entryId: 'default',
+      partitionId: 'default',
+      authorityScope: canonicalizeAuthorityScope({}),
+      approvalRequirementDigest: 'test-policy',
+    }),
   };
 
   it('rejects by default on requestApproval', async () => {

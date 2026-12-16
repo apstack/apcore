@@ -22,8 +22,7 @@ use serde_json::{json, Value};
 use apcore::errors::retryable_for_code;
 use apcore::{
     ChunkStream, Context, ErrorCode, Executor, ExecutorSettings, Module, ModuleError,
-    OutcomeObserver,
-    Registry,
+    OutcomeObserver, Registry,
 };
 
 // ---------------------------------------------------------------------------

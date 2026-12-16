@@ -7,7 +7,7 @@ from importlib import import_module
 
 import pytest
 
-from apcore import AllowAllAuthorizer, InMemoryAuditSink
+from apcore import AllowAllAuthorizer
 from apcore.audit import InMemoryAuditSink
 from apcore.authorizer import StaticAllowlistAuthorizer
 from apcore.context import Context

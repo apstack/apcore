@@ -28,8 +28,6 @@ mod call_chain_guard_spec;
 mod cancellation_spec;
 #[path = "checkpoint_a.rs"]
 mod checkpoint_a;
-#[path = "w4_extensions.rs"]
-mod w4_extensions;
 #[path = "conformance_env.rs"]
 mod conformance_env;
 #[path = "conformance_high_drift.rs"]
@@ -38,10 +36,16 @@ mod conformance_high_drift;
 mod context_object_spec;
 #[path = "context_serialization_test.rs"]
 mod context_serialization_test;
+#[path = "regression_035_review.rs"]
+mod regression_035_review;
+#[path = "test_approval_request_fields_conformance.rs"]
+mod test_approval_request_fields_conformance;
+#[path = "w4_extensions.rs"]
+mod w4_extensions;
 // Retired in 0.35 (tested private apcore::pipeline / apcore::middleware / apcore::builtin_steps):
 // core_executor_spec, middleware_system_spec, test_approval_decision_event,
 // test_approval_gate_decides_from_live_module, test_approval_request_caller_id_action,
-// test_approval_request_fields_conformance, test_approval_request_live_module_metadata,
+// test_approval_request_live_module_metadata,
 // test_builtin_steps, test_middleware*, test_pipeline*, test_spec_decision_followup,
 // test_governance_state, test_gate_step_configure.
 #[path = "decorator_bindings_spec.rs"]

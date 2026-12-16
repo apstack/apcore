@@ -7,8 +7,8 @@ Next, or CheckedHandle. Runtime exclusively owns Step 9 business dispatch.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Generic, Literal, Protocol, TypeVar, runtime_checkable
 
@@ -186,6 +186,8 @@ class UnitOfWork(Protocol[T]):
 
     `value` MUST be a scoped business view (e.g., repository/session) that never
     exposes commit(), rollback(), or close() to business modules.
+    Views that support concurrent borrows expose their ScopedBorrowGuard as
+    `borrow_guard` on the transaction handle for runtime-managed finalization.
     """
 
     @property
@@ -246,9 +248,13 @@ class ScopedBorrowGuard:
     def active_borrows(self) -> int:
         return self._active
 
+    def seal(self) -> None:
+        """Prevent new borrows while existing users drain."""
+        self._sealed = True
+
     async def seal_and_wait(self) -> None:
         """Prevent new borrows and wait until all active in-flight borrows finish."""
-        self._sealed = True
+        self.seal()
         await self._zero_event.wait()
 
 

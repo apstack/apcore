@@ -539,6 +539,8 @@ impl ActiveAttemptTable {
     pub(crate) async fn wait_for_zero(&self) {
         loop {
             let notified = self.zero_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.count() == 0 {
                 return;
             }
@@ -788,6 +790,8 @@ impl Executor {
     }
 
     /// Structured 0.35 invocation entry with an optional logical `invocation_id` (shared across retries).
+    // The result and durable audit record jointly determine the structured outcome.
+    #[allow(clippy::too_many_lines)]
     pub async fn invoke_with_id(
         &self,
         module_id: &str,
@@ -1021,19 +1025,10 @@ impl Executor {
                                 .get("approval_correlation_id")
                                 .and_then(|v| v.as_str())
                                 .map(ToOwned::to_owned)
-                        })
-                        .or_else(|| {
-                            details
-                                .get("audit_id")
-                                .and_then(|v| v.as_str())
-                                .map(ToOwned::to_owned)
-                        })
-                        .unwrap_or_else(|| {
-                            format!("corr-{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
                         });
                     Some(crate::outcome::OutcomeApproval {
                         status: crate::outcome::OutcomeApprovalStatus::Pending,
-                        approval_correlation_id: Some(corr),
+                        approval_correlation_id: corr,
                     })
                 } else {
                     None
@@ -1179,6 +1174,18 @@ impl Executor {
         inputs: &serde_json::Value,
         ctx: Option<&Context<serde_json::Value>>,
     ) -> Result<PreflightResult, ModuleError> {
+        self.validate_with_version_hint(module_id, inputs, ctx, None)
+            .await
+    }
+
+    /// Run governed preflight against an explicit version slot hint.
+    pub(crate) async fn validate_with_version_hint(
+        &self,
+        module_id: &str,
+        inputs: &serde_json::Value,
+        ctx: Option<&Context<serde_json::Value>>,
+        version_hint: Option<&str>,
+    ) -> Result<PreflightResult, ModuleError> {
         // Sync finding A-D-010: validate() is a NON-THROWING preflight —
         // a malformed module_id MUST be reported as a failed check, not
         // bubble up as a `ModuleError`. apcore-python and apcore-typescript
@@ -1212,7 +1219,7 @@ impl Executor {
             module_id,
             inputs.clone(),
             &context,
-            None,
+            version_hint,
         )
         .await)
     }
@@ -1326,7 +1333,6 @@ impl Executor {
                 let mut context = initial_context.unwrap_or_else(Context::<Value>::anonymous);
                 context.bind_executor(self.instance_handle())?;
                 let settings = self.settings();
-                let merge_depth = settings.max_merge_depth;
                 let mut stream = crate::governed::run_governed_stream(
                     &self.registry,
                     &self.governed_config,
@@ -1338,23 +1344,14 @@ impl Executor {
                     recorder.clone(),
                     close_slot,
                 );
-                let mut accumulated = Value::Object(serde_json::Map::new());
                 while let Some(item) = stream.next().await {
                     match item {
-                        Ok(chunk) => {
-                            if chunk.is_object() {
-                                deep_merge_value(&mut accumulated, &chunk, 0, merge_depth);
-                            }
-                            yield chunk;
-                        }
+                        Ok(chunk) => yield chunk,
                         Err(err) => {
                             Err(err)?;
                             return;
                         }
                     }
-                }
-                if let Some(recorder) = recorder.as_ref() {
-                    recorder.capture_if_missing(&accumulated);
                 }
                 return;
             }
@@ -1423,11 +1420,24 @@ impl Executor {
     ///
     /// Use `.to_string()` on the result for a human-readable summary.
     pub fn describe_pipeline(&self) -> StrategyInfo {
+        let steps = [
+            "context_creation",
+            "module_lookup",
+            "pre_execute_authorization",
+            "input_normalization",
+            "input_validation",
+            "post_validation_authorization",
+            "approval_verification",
+            "dispatch_admission",
+            "execute",
+            "output_validation",
+            "audit_outcome",
+        ];
         StrategyInfo {
             name: "governed".to_string(),
-            step_count: 0,
-            step_names: Vec::new(),
-            description: "governed".to_string(),
+            step_count: steps.len(),
+            step_names: steps.iter().map(|step| (*step).to_string()).collect(),
+            description: "Fixed governed execution pipeline".to_string(),
         }
     }
 

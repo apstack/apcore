@@ -14,40 +14,17 @@ apcore separates **how the framework runs calls** (vertical technical layers) fr
 
 ### 1.1 Framework Technical Layers (Vertical)
 
-HTTP endpoints, CLI commands, agent surfaces, and direct code can invoke modules through the Executor. The figure shows the main layers and selected steps of the standard strategy.
+HTTP endpoints, CLI commands, and agent surfaces bind to a Core entry. Local code can call the client directly. The executor resolves the registered capability and enforces the governed execution sequence.
 
-```text
-┌─────────────────────────────────────────────────────────────────┐
-│                    Application / Surface Layer                  │
-│   ┌─────────────────┐  ┌─────────────────┐  ┌────────────────┐  │
-│   │   HTTP API      │  │   CLI           │  │   MCP / A2A    │  │
-│   └────────┬────────┘  └────────┬────────┘  └───────┬────────┘  │
-│            │                    │                    │           │
-│            └────────────────────┼────────────────────┘           │
-│                                 ▼                                │
-├─────────────────────────────────────────────────────────────────┤
-│                    Execution Layer (Executor)                    │
-│   ┌────────┐ ┌────────┐ ┌────────┐ ┌────────┐ ┌─────────────┐   │
-│   │  ACL   │→│Approval│→│Middlew.│→│Validate│→│   Execute   │   │
-│   │ Check  │ │  Gate  │ │ Before │ │ Input  │ │   Module    │   │
-│   └────────┘ └────────┘ └────────┘ └────────┘ └─────────────┘   │
-│                                 ▲                                │
-│                                 │ Look up module                 │
-├─────────────────────────────────┼───────────────────────────────┤
-│                    Registry Layer (Registry)                     │
-│   ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────────┐    │
-│   │ Discover │→ │  ID Map  │→ │ Validate │→ │ Module Store │    │
-│   └──────────┘  └──────────┘  └──────────┘  └──────────────┘    │
-│                                 ▲                                │
-│                                 │ Register / scan                │
-├─────────────────────────────────┼───────────────────────────────┤
-│                    Module Layer (Your Code)                      │
-│          Registered functions, YAML bindings, or extensions/     │
-└─────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TD
+    Surface["Host surface or local code"] --> Executor["Core executor"]
+    Registry["In-memory registry"] --> Executor
+    Executor --> Module["Business module"]
 ```
 
 - [Registry and module discovery](./features/registry-system.md#discovery-pipeline){ #23-registry } <span id="31-module-discovery-flow"></span>
-- [Executor](./features/core-executor.md){ #24-executor } · [Context](./features/context-object.md){ #25-context } · [ACL](./features/acl-system.md){ #26-acl-access-control } · [Middleware](./features/middleware-system.md){ #27-middleware }
+- [Executor](./features/core-executor.md){ #24-executor } · [Context](./features/context-object.md){ #25-context } · [ACL](./features/acl-system.md){ #26-acl-access-control } · [Typed execution hooks](./features/middleware-system.md){ #27-middleware }
 
 ### 1.2 Suggested Business Layers (Horizontal)
 
@@ -78,32 +55,14 @@ Regardless of language (Python, TypeScript, or Rust), apcore preserves five guar
 | Invariant | Rule | Why it matters |
 |---|---|---|
 | **ID Persistence** | `Module ID = Relative Path` (when discovered) | The same folder layout produces identical IDs across Python, TypeScript, and Rust. |
-| **Schema Mandate** | Every module declares `input_schema`, `output_schema`, and `description` | The standard strategy validates inputs and module outputs against JSON Schema Draft 2020-12. |
+| **Schema Mandate** | Every module declares `input_schema`, `output_schema`, and `description` | The governed executor validates inputs and module outputs against JSON Schema Draft 2020-12. |
 | **Trace Continuity** | One `trace_id` propagates through nested calls | Every parent and child invocation correlates in traces and audit logs. |
-| **ACL Default-Deny** | Attach an ACL with `default_effect: deny` and use a strategy with `acl_check`. | The ruleset denies unmatched calls. |
+| **Authorization** | Bind an authorizer to the entry as required by its access mode. | Core enforces caller and argument-dependent decisions before dispatch. |
 | **Context Sharing** | `context.data` is shared by reference down a call chain | Parent and child modules can coordinate request-scoped state without globals. |
 
 ### 2.2 The 11-Step Execution Pipeline
 
-The standard strategy defines 11 ordered steps. The work done at each step depends on the call and the Executor configuration.
-
-```text
- 1. context_creation    Build Context (trace_id, caller_id, call_chain, identity)
- 2. call_chain_guard    Block circular calls, depth overflow, and repeat spikes
- 3. module_lookup       Resolve target_id in Registry (and check toggle state)
- 4. acl_check           Evaluate the attached ACL for caller_id → target_id
- 5. approval_gate       Require approval if annotated, gated by policy, or required by ACL
- 6. middleware_before   Run before() hooks in priority order (may transform inputs)
- 7. input_validation    Validate inputs against input_schema
- 8. execute             Invoke module.execute() (or stream())
- 9. output_validation   Validate the module output against output_schema
-10. middleware_after    Run after() hooks in reverse order (may replace output)
-11. return_result       Return the resulting output
-    on error:           Run on_error() hooks in reverse order, then surface ModuleError
-```
-
-!!! tip "Customizing the pipeline"
-    The standard strategy covers most apps. For step protocols, preset strategies (`standard`, `minimal`, `performance`, `testing`, `internal`), and custom step insertion, see [Core Executor](./features/core-executor.md) and [Execution Pipeline](./features/execution-pipeline.md).
+The [fixed execution pipeline](./features/execution-pipeline.md) resolves a capability and checks access before disclosing validation results. It validates a detached invocation snapshot, checks argument-dependent access, resolves approval, and completes admission before dispatch. Output validation and audit settlement precede publication of the final outcome.
 
 ---
 
@@ -115,20 +74,7 @@ The standard strategy defines 11 ordered steps. The work done at each step depen
 
 ### 3.1 Call & Error Flow
 
-```text
-Client.call(target_id, inputs, context)
-   │
-   ├─ Guard / Lookup / ACL / Approval fail ─► ModuleError (middleware NOT run)
-   │
-   ├─ Middleware before() runs
-   ├─ Input validation fails ───────────────► Middleware on_error() ─► SchemaValidationError
-   ├─ Module.execute() raises ──────────────► Middleware on_error() ─► ModuleError
-   ├─ Output validation fails ──────────────► Middleware on_error() ─► SchemaValidationError
-   │
-   └─ Middleware after() runs ──────────────► Result returned
-```
-
-Output validation checks the module’s return value. An `after()` hook that replaces it is responsible for conforming to the output schema. An `on_error()` recovery can also supply the final result. See [Middleware System](./features/middleware-system.md#onion-execution).
+An authorization denial, input rejection, pending approval, or admission failure ends the attempt before business dispatch. When the module starts, Core tracks its execution, validates the result, and settles the attempt before publishing the outcome. [Typed execution hooks](./features/middleware-system.md) run only at their designated stages.
 
 Non-apcore exceptions raised inside `execute()` are wrapped into `MODULE_EXECUTE_ERROR` with the original exception preserved as the cause. To help callers or AI agents recover, raise `ModuleError` with `retryable`, `user_fixable`, `suggestion`, and `ai_guidance` (see [Error System](./features/error-system.md)).
 
@@ -172,8 +118,7 @@ In `0.35.0`, `ExtensionManager` and `ExtensionPoint` are retired. Hosts inject b
 | **Module validator** | Enforce deployment-specific module constraints | [Module Interface](./features/module-interface.md) |
 | **ApprovalHandler** | Connect approvals to Slack, tickets, UI prompts, or policy engines | [Approval System](./features/approval-system.md) · [Approval Cookbook](./guides/cookbook-approval-flow.md) |
 | **ACL / Condition Handlers** | Enforce static YAML rules, dynamic rules, or custom condition evaluators | [ACL System](./features/acl-system.md){ #54-custom-acl } |
-| **Middleware** | Wrap calls with logging, tracing, metrics, retries, or input normalization | [Middleware System](./features/middleware-system.md) · [Middleware Guide](./guides/middleware.md) |
-| **Pipeline Steps & Strategies** | Insert, replace, or reorder execution pipeline stages | [Execution Pipeline](./features/execution-pipeline.md) |
+| **Typed execution hooks** | Normalize inputs, enforce admission, scope resources, and collect settled telemetry | [Hook reference](./features/middleware-system.md) · [Migration guide](./guides/middleware.md) |
 | **Exporters & Subscribers** | Send traces, metrics, and framework events to OTLP, Prometheus, or webhooks | [Observability](./features/observability.md){ #64-observable } · [Event System](./features/event-system.md) |
 
 ---
@@ -195,7 +140,7 @@ In `0.35.0`, `ExtensionManager` and `ExtensionPoint` are retired. Hosts inject b
 | **Executor** | Safe | `call()` / `call_async()` execute concurrently with isolated per-call contexts |
 | **Context** | Partially safe | Immutable metadata is safe; concurrent mutation of `context.data` requires caller sync |
 | **ACL** | Safe | Reads are lock-free/safe; runtime mutations (`add_rule`, `remove_rule`, `reload`) are internally locked |
-| **Middleware & Modules** | Caller responsibility | Instances are shared singletons — keep per-call state in `context.data`, not instance fields |
+| **Providers and modules** | Caller responsibility | Instances may be shared across concurrent calls. Keep invocation state local and synchronize shared state. |
 
 <span id="72-concurrent-execution-model"></span>
 
@@ -236,7 +181,7 @@ TypeScript and Rust execute asynchronously by default. Python supports both sync
 
 | Object | Created | Destroyed | Scope |
 |---|---|---|---|
-| `Registry`, `Executor`, `Middleware` | App startup | App shutdown | Application-level |
+| `Registry`, `Executor`, host-installed providers | App startup | App shutdown | Application-level |
 | Module instance | `register()` / `discover()` | `unregister()` / shutdown | Application-level (singleton) |
 | `Context` | Each `call()` | When `call()` returns | Invocation-level |
 

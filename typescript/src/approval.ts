@@ -1,9 +1,8 @@
 /**
  * Approval system: interfaces, data types, built-in handlers.
  *
- * Provides a pluggable gate at Executor Step 4.5, between ACL enforcement
- * and input validation. When a module declares requiresApproval=true and
- * an ApprovalHandler is configured, the handler is invoked before execution.
+ * Step 7 requests or verifies approval against the validated invocation.
+ * Step 8 atomically consumes a verified grant before execution.
  */
 
 import type { ApprovalScope } from './approval-scope.js';
@@ -44,6 +43,9 @@ export interface ApprovalRequest {
   readonly canonicalArgsDigest?: string;
   /** Present when approval is bound to scoped or issuer-qualified authority. */
   readonly authorityKey?: string;
+  /** The governed attempt ID this approval belongs to. */
+  readonly attemptId?: string;
+  readonly auditRequired?: boolean;
   /** 9-field canonical binding attached in Governed Assembly Mode. */
   readonly binding?: ApprovalBinding;
 }
@@ -70,6 +72,8 @@ export function createApprovalRequest(options: {
   moduleVersion?: string | null;
   canonicalArgsDigest?: string;
   authorityKey?: string;
+  attemptId?: string;
+  auditRequired?: boolean;
   binding?: ApprovalBinding;
 }): ApprovalRequest {
   return Object.freeze({
@@ -86,6 +90,8 @@ export function createApprovalRequest(options: {
       ? { canonicalArgsDigest: options.canonicalArgsDigest }
       : {}),
     ...(options.authorityKey !== undefined ? { authorityKey: options.authorityKey } : {}),
+    ...(options.attemptId !== undefined ? { attemptId: options.attemptId } : {}),
+    ...(options.auditRequired !== undefined ? { auditRequired: options.auditRequired } : {}),
     ...(options.binding !== undefined ? { binding: options.binding } : {}),
   });
 }
@@ -240,11 +246,25 @@ interface StoredGrant {
 export class InMemoryApprovalHandler implements ApprovalHandler {
   private readonly _defaultDecision: 'approved' | 'rejected' | 'pending' | 'timeout';
   private readonly _grants = new Map<string, StoredGrant>();
+  private readonly _revocationEpochs = new Map<string, number>();
   private _seq = 0;
   private _lastIssuedCredential: string | null = null;
 
   constructor(defaultDecision: 'approved' | 'rejected' | 'pending' | 'timeout' = 'rejected') {
     this._defaultDecision = defaultDecision;
+  }
+
+  /** Advance the authoritative epoch for a trusted partition in this store. */
+  bumpRevocationEpoch(partitionId: string): number {
+    const epoch = (this._revocationEpochs.get(partitionId) ?? 0) + 1;
+    if (!Number.isSafeInteger(epoch)) throw new RangeError('Approval revocation epoch exhausted');
+    this._revocationEpochs.set(partitionId, epoch);
+    return epoch;
+  }
+
+  private _epochMatches(binding: ApprovalBinding): boolean {
+    const scope = binding.scope;
+    return scope != null && scope.revocationEpoch === (this._revocationEpochs.get(scope.partitionId) ?? 0);
   }
 
   /** Out-of-band accessor for the most recently issued pending resume credential. */
@@ -342,7 +362,7 @@ export class InMemoryApprovalHandler implements ApprovalHandler {
         approvalCorrelationId: grant.correlationId,
       });
     }
-    if (!approvalBindingsEqual(grant.binding, binding)) {
+    if (!approvalBindingsEqual(grant.binding, binding) || !this._epochMatches(binding)) {
       return Object.freeze({
         valid: false,
         status: 'rejected' as const,
@@ -386,7 +406,7 @@ export class InMemoryApprovalHandler implements ApprovalHandler {
         approvalCorrelationId: grant.correlationId,
       });
     }
-    if (grant.status !== 'approved' || !approvalBindingsEqual(grant.binding, binding)) {
+    if (grant.status !== 'approved' || !approvalBindingsEqual(grant.binding, binding) || !this._epochMatches(binding)) {
       return Object.freeze({
         consumed: false,
         status: 'rejected' as const,

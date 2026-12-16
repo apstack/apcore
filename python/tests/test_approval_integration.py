@@ -98,6 +98,7 @@ def governed_executor(
         authorizer=AllowAllAuthorizer() if authorizer is None else authorizer,
         approval_handler=handler,
         audit_sink=InMemoryAuditSink(),
+        audit_failure_policy="fail_open",
         outcome_observers=[] if middleware is None else [middleware],
     )
 
@@ -215,7 +216,8 @@ class TestApprovalHandler:
         )
         with pytest.raises(ApprovalDeniedError) as exc_info:
             executor.call("admin.delete_user", {"user_id": "123"}, context=user_ctx)
-        assert "Admin role required" in exc_info.value.message
+        assert exc_info.value.code == "APPROVAL_DENIED"
+        assert "Admin role required" not in exc_info.value.message
 
 
 class TestGovernedApprovalResumption:
@@ -243,11 +245,11 @@ class TestGovernedApprovalResumption:
         handler.issue_grant(credential, request.binding, correlation_id=correlation_id)
 
         inputs = {"user_id": "123", "_approval_token": credential}
-        with pytest.raises(ApprovalDeniedError, match="binding mismatch"):
+        with pytest.raises(ApprovalDeniedError, match="Approval verification failed"):
             executor.call(
                 "admin.delete_user", {"user_id": "456", "_approval_token": credential}, context=caller_context
             )
-        with pytest.raises(ApprovalDeniedError, match="binding mismatch"):
+        with pytest.raises(ApprovalDeniedError, match="Approval verification failed"):
             executor.call(
                 "admin.delete_user", inputs, context=Context.create(identity=Identity(id="other", type="user"))
             )
@@ -256,7 +258,7 @@ class TestGovernedApprovalResumption:
 
         assert executor.call("admin.delete_user", inputs, context=caller_context) == {"deleted": True, "user_id": "123"}
         assert handler.is_consumed(credential)
-        with pytest.raises(ApprovalDeniedError, match="already consumed"):
+        with pytest.raises(ApprovalDeniedError, match="Approval verification failed"):
             executor.call("admin.delete_user", inputs, context=caller_context)
         assert observer.after_calls == ["admin.delete_user"]
         request_approval.assert_awaited_once()

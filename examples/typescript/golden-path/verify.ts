@@ -5,14 +5,14 @@ import {
   APCore,
   CallbackAuthorizer,
   InMemoryAuditSink,
-  InMemoryGovernedApprovalHandler,
+  InMemoryApprovalHandler,
   type ApprovalRequest,
 } from 'apcore-js';
 import { ExecutionRouter, MCPServerFactory } from 'apcore-kit/mcp';
 import { z } from 'zod/v4';
 
 const approved: unknown[] = [];
-class Review extends InMemoryGovernedApprovalHandler {
+class Review extends InMemoryApprovalHandler {
   override async requestApproval(request: ApprovalRequest) {
     approved.push(request.arguments['noteId']);
     return super.requestApproval(request);

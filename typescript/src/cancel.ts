@@ -12,7 +12,7 @@
  */
 
 import type { Context } from './context.js';
-import { ModuleError, ModuleTimeoutError } from './errors.js';
+import { CallBudgetExceededError, ModuleError, ModuleTimeoutError } from './errors.js';
 import { drainExecutions, linkExecutionParent, trackExecution } from './execution-lifetime.js';
 
 export type CancelReason =
@@ -235,6 +235,20 @@ export class CancelToken {
   }
 }
 
+function cancellationErrorFor(
+  moduleId: string,
+  token: CancelToken | null,
+  timeoutMs: number,
+  retryable: boolean,
+  defaultTimeout: boolean,
+): Error {
+  const reason = token?.reason ?? (defaultTimeout ? 'timeout' : null);
+  const code = deadlineRaceErrorCode(reason);
+  if (code === 'CALL_BUDGET_EXCEEDED') return new CallBudgetExceededError('calls');
+  if (code === 'MODULE_TIMEOUT') return new ModuleTimeoutError(moduleId, timeoutMs, { retryable });
+  return new ExecutionCancelledError('Execution was cancelled', reason);
+}
+
 /** @internal Wait for an operation while keeping its physical lifetime registered. */
 export async function awaitExecution<T>(
   execution: Promise<T>,
@@ -247,11 +261,9 @@ export async function awaitExecution<T>(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
   let onAbort: (() => void) | undefined;
-  const timeoutError = (): ModuleTimeoutError =>
-    new ModuleTimeoutError(moduleId, timeoutMs, { retryable });
   const interruption = new Promise<never>((_, reject) => {
     onAbort = (): void => {
-      if (!timedOut) reject(new ExecutionCancelledError());
+      if (!timedOut) reject(cancellationErrorFor(moduleId, token, timeoutMs, retryable, false));
     };
     token?.signal.addEventListener('abort', onAbort, { once: true });
     if (token?.isCancelled || token?.signal.aborted) onAbort();
@@ -259,16 +271,16 @@ export async function awaitExecution<T>(
       timer = setTimeout(() => {
         // Publish cancellation before returning the deadline's own error.
         timedOut = true;
-        token?.cancel();
-        reject(timeoutError());
+        token?.cancel('timeout');
+        reject(cancellationErrorFor(moduleId, token, timeoutMs, retryable, true));
       }, timeoutMs);
   });
   try {
     const output = await Promise.race([execution, interruption]);
-    if (timedOut) throw timeoutError();
+    if (timedOut) throw cancellationErrorFor(moduleId, token, timeoutMs, retryable, true);
     return output;
   } catch (error) {
-    if (timedOut) throw timeoutError();
+    if (timedOut) throw cancellationErrorFor(moduleId, token, timeoutMs, retryable, true);
     throw error;
   } finally {
     if (timer !== undefined) clearTimeout(timer);
@@ -287,30 +299,33 @@ export async function awaitContextOperation<T>(
   const clock = context.clock;
   const governedDeadline = context._getGovernedDeadlineMs();
   const deadline = context.globalDeadline;
+  const hasGovernedDeadline = governedDeadline !== null && clock !== null;
+  const hasDeadline = hasGovernedDeadline || deadline !== null;
   const checkInterruption = (): number => {
-    if (context.signal.aborted) throw new ExecutionCancelledError();
-    const remainingMs =
-      governedDeadline !== null && clock !== null
-        ? governedDeadline - clock.monotonicMs()
-        : deadline === null
-          ? 0
-          : deadline * 1000 - Date.now();
-    if (deadline !== null && remainingMs <= 0) {
-      token?.cancel();
-      throw new ModuleTimeoutError(moduleId, 0, { retryable });
+    if (context.signal.aborted) {
+      throw cancellationErrorFor(moduleId, token, 0, retryable, false);
+    }
+    const remainingMs = hasGovernedDeadline
+      ? governedDeadline - clock.monotonicMs()
+      : deadline === null
+        ? 0
+        : deadline * 1000 - Date.now();
+    if (hasDeadline && remainingMs <= 0) {
+      token?.cancel('timeout');
+      throw cancellationErrorFor(moduleId, token, Math.max(0, remainingMs), retryable, true);
     }
     return Math.ceil(remainingMs);
   };
 
   const timeoutMs = checkInterruption();
-  if (governedDeadline !== null && clock !== null) {
+  if (hasGovernedDeadline) {
     const timer = new AbortController();
     try {
       const result = await Promise.race([
         awaitExecution(start(), token, moduleId, 0, retryable),
         clock.sleepUntilMs(governedDeadline, timer.signal).then(() => {
           token?.cancel('timeout');
-          throw new ModuleTimeoutError(moduleId, timeoutMs, { retryable });
+          throw cancellationErrorFor(moduleId, token, timeoutMs, retryable, true);
         }),
       ]);
       checkInterruption();

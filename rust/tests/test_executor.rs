@@ -367,10 +367,25 @@ async fn test_describe_pipeline_returns_strategy_info() {
     let info: StrategyInfo = client.executor().describe_pipeline();
 
     assert_eq!(info.name, "governed");
-    assert_eq!(info.step_count, 0);
-    assert!(info.step_names.is_empty());
+    assert_eq!(info.step_count, 11);
+    assert_eq!(
+        info.step_names,
+        vec![
+            "context_creation",
+            "module_lookup",
+            "pre_execute_authorization",
+            "input_normalization",
+            "input_validation",
+            "post_validation_authorization",
+            "approval_verification",
+            "dispatch_admission",
+            "execute",
+            "output_validation",
+            "audit_outcome",
+        ]
+    );
 
-    assert_eq!(info.description, "governed");
+    assert_eq!(info.description, "Fixed governed execution pipeline");
 }
 
 // Regression for sync finding A-002 — Executor.validate() must accept an

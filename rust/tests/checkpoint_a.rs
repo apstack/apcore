@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex};
 use apcore::{
     resolve_invocation_outcome, ApprovalAuditCoordinator, ApprovalBinding, ApprovalDecisionState,
     ApprovalScope, AuditPhase, AuditRecord, AuditSink, AuditStatus, AuthorityScope, CommitResult,
-    CommitResultState, CommitState, ExecutionState, InMemoryAuditSink, InjectKey,
-    InvocationStatus, ModuleOutcome, RecoveryAction, ResolveOutcomeInput, RollbackResult,
-    RollbackResultState, ScopedApprovalBinding, ScopedApprovalStore, ScopedBorrowGuard,
-    ScopedViewClosedError, UnitOfWork,
+    CommitResultState, CommitState, ExecutionState, InMemoryAuditSink, InjectKey, InvocationStatus,
+    ModuleOutcome, RecoveryAction, ResolveOutcomeInput, RollbackResult, RollbackResultState,
+    ScopedApprovalBinding, ScopedApprovalStore, ScopedBorrowGuard, ScopedViewClosedError,
+    UnitOfWork,
 };
 use async_trait::async_trait;
 use tokio::sync::Notify;
@@ -110,7 +110,8 @@ impl UnitOfWork for TestUnitOfWork {
 #[tokio::test]
 async fn checkpoint_a1_rust_async_borrow_seal_and_unique_uow_take() {
     let db = Arc::new(MockDb::default());
-    let mut owned_uow: Option<Box<dyn UnitOfWork>> = Some(Box::new(TestUnitOfWork::new(Arc::clone(&db))));
+    let mut owned_uow: Option<Box<dyn UnitOfWork>> =
+        Some(Box::new(TestUnitOfWork::new(Arc::clone(&db))));
 
     let key: InjectKey<ScopedRepoView> = InjectKey::new("refund.repo");
     assert_eq!(key.name(), "refund.repo");
@@ -196,8 +197,18 @@ async fn checkpoint_a2_approval_audit_gate_non_redeemable_before_ack() {
     );
 
     assert!(store.record_human_decision(&corr, ApprovalDecisionState::Approved));
-    assert!(!store.verify_scoped(&cred, Some(&binding), 100, None).await.valid);
-    assert!(!store.consume_scoped(&cred, Some(&binding), 100, None).await.consumed);
+    assert!(
+        !store
+            .verify_scoped(&cred, Some(&binding), 100, None)
+            .await
+            .valid
+    );
+    assert!(
+        !store
+            .consume_scoped(&cred, Some(&binding), 100, None)
+            .await
+            .consumed
+    );
 
     let r1 = store
         .confirm_approval_audit(&corr, "att-1", "aud-1", Some("rcpt-1"))
@@ -209,8 +220,18 @@ async fn checkpoint_a2_approval_audit_gate_non_redeemable_before_ack() {
         .unwrap();
     assert!(r1.confirmed && r2.confirmed);
 
-    assert!(store.verify_scoped(&cred, Some(&binding), 100, None).await.valid);
-    assert!(store.consume_scoped(&cred, Some(&binding), 100, None).await.consumed);
+    assert!(
+        store
+            .verify_scoped(&cred, Some(&binding), 100, None)
+            .await
+            .valid
+    );
+    assert!(
+        store
+            .consume_scoped(&cred, Some(&binding), 100, None)
+            .await
+            .consumed
+    );
     let c2 = store.consume_scoped(&cred, Some(&binding), 100, None).await;
     assert!(!c2.consumed && c2.status == "already_consumed");
 }
@@ -245,7 +266,8 @@ async fn checkpoint_a3_approval_scope_five_fields_and_revocation() {
     )
     .unwrap();
     let base_binding = ScopedApprovalBinding::new(core.clone(), base_scope.clone());
-    let (cred, corr) = store.create_pending_grant(Some(base_binding.clone()), "att-1", false, None, None);
+    let (cred, corr) =
+        store.create_pending_grant(Some(base_binding.clone()), "att-1", false, None, None);
     store.record_human_decision(&corr, ApprovalDecisionState::Approved);
 
     let reordered = ScopedApprovalBinding::new(
@@ -265,15 +287,26 @@ async fn checkpoint_a3_approval_scope_five_fields_and_revocation() {
         )
         .unwrap(),
     );
-    assert!(store.verify_scoped(&cred, Some(&reordered), 10, None).await.valid);
+    assert!(
+        store
+            .verify_scoped(&cred, Some(&reordered), 10, None)
+            .await
+            .valid
+    );
 
     let bad_scopes = vec![
-        ApprovalScope::try_new("cli:prod", "tenant-a", base_scope.authority_scope.clone(), "req-v1", 0).unwrap(),
-        ApprovalScope::try_new("mcp:prod", "tenant-b", base_scope.authority_scope.clone(), "req-v1", 0).unwrap(),
+        ApprovalScope::try_new(
+            "cli:prod",
+            "tenant-a",
+            base_scope.authority_scope.clone(),
+            "req-v1",
+            0,
+        )
+        .unwrap(),
         ApprovalScope::try_new(
             "mcp:prod",
-            "tenant-a",
-            AuthorityScope::canonical(["a".to_string()], [], [], vec!["root".into(), "delegate".into()], BTreeMap::new()),
+            "tenant-b",
+            base_scope.authority_scope.clone(),
             "req-v1",
             0,
         )
@@ -281,26 +314,71 @@ async fn checkpoint_a3_approval_scope_five_fields_and_revocation() {
         ApprovalScope::try_new(
             "mcp:prod",
             "tenant-a",
-            AuthorityScope::canonical(["a".to_string(), "b".to_string()], [], [], vec!["delegate".into(), "root".into()], BTreeMap::new()),
+            AuthorityScope::canonical(
+                ["a".to_string()],
+                [],
+                [],
+                vec!["root".into(), "delegate".into()],
+                BTreeMap::new(),
+            ),
             "req-v1",
             0,
         )
         .unwrap(),
-        ApprovalScope::try_new("mcp:prod", "tenant-a", base_scope.authority_scope.clone(), "req-v2", 0).unwrap(),
-        ApprovalScope::try_new("mcp:prod", "tenant-a", base_scope.authority_scope.clone(), "req-v1", 1).unwrap(),
+        ApprovalScope::try_new(
+            "mcp:prod",
+            "tenant-a",
+            AuthorityScope::canonical(
+                ["a".to_string(), "b".to_string()],
+                [],
+                [],
+                vec!["delegate".into(), "root".into()],
+                BTreeMap::new(),
+            ),
+            "req-v1",
+            0,
+        )
+        .unwrap(),
+        ApprovalScope::try_new(
+            "mcp:prod",
+            "tenant-a",
+            base_scope.authority_scope.clone(),
+            "req-v2",
+            0,
+        )
+        .unwrap(),
+        ApprovalScope::try_new(
+            "mcp:prod",
+            "tenant-a",
+            base_scope.authority_scope.clone(),
+            "req-v1",
+            1,
+        )
+        .unwrap(),
     ];
     for bad in bad_scopes {
         let candidate = ScopedApprovalBinding::new(core.clone(), bad);
-        assert!(!store.verify_scoped(&cred, Some(&candidate), 10, None).await.valid);
+        assert!(
+            !store
+                .verify_scoped(&cred, Some(&candidate), 10, None)
+                .await
+                .valid
+        );
     }
     assert!(!store.verify_scoped(&cred, None, 10, None).await.valid);
 
-    store.bump_revocation_epoch("tenant-a");
+    store.bump_revocation_epoch("tenant-a").unwrap();
     assert!(
         !store
-            .verify_scoped(&cred, Some(&base_binding), 10, Some("tenant-a"))
+            .verify_scoped(&cred, Some(&base_binding), 10, None)
             .await
             .valid
+    );
+    assert!(
+        !store
+            .consume_scoped(&cred, Some(&base_binding), 10, None)
+            .await
+            .consumed
     );
 }
 
@@ -326,16 +404,40 @@ fn checkpoint_a4_compound_failure_precedence() {
         diagnostics: vec![],
     });
     assert_eq!(outcome.status, InvocationStatus::Failed);
-    assert_eq!(outcome.error.as_ref().unwrap().code, "AUDIT_POST_COMMIT_FAILED");
+    assert_eq!(
+        outcome.error.as_ref().unwrap().code,
+        "AUDIT_POST_COMMIT_FAILED"
+    );
     assert_eq!(outcome.module_outcome, ModuleOutcome::Ok);
     assert_eq!(outcome.commit_state, CommitState::Unknown);
     assert_eq!(outcome.execution_state, ExecutionState::Unknown);
     assert_eq!(outcome.executed, None);
     assert!(!outcome.retryable);
-    assert_eq!(outcome.recovery.as_ref().unwrap().action, RecoveryAction::Reconcile);
+    assert_eq!(
+        outcome.recovery.as_ref().unwrap().action,
+        RecoveryAction::Reconcile
+    );
     let proj = outcome.to_conformance_projection();
     assert_eq!(proj["audit_status"], "post_commit_failed");
     assert_eq!(proj["commit_state"], "unknown");
+
+    // Validate the projection against the authoritative invocation-outcome schema.
+    let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../schemas/invocation-outcome.schema.json");
+    let schema: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&schema_path).unwrap()).unwrap();
+    let validator = jsonschema::options()
+        .should_validate_formats(false)
+        .build(&schema)
+        .unwrap();
+    let errors: Vec<String> = validator
+        .iter_errors(&proj)
+        .map(|error| error.to_string())
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "invocation-outcome projection failed schema: {errors:?}"
+    );
 }
 
 #[tokio::test]
@@ -399,7 +501,9 @@ fn checkpoint_a_emit_assembly_evidence_if_requested() {
 
 #[tokio::test]
 async fn w3_zero_config_local_apcore_and_sub_entries() {
-    use apcore::contract::{AuditStatus as CStatus, CommitState as CCommit, ExecutionState as CExec};
+    use apcore::contract::{
+        AuditStatus as CStatus, CommitState as CCommit, ExecutionState as CExec,
+    };
     use apcore::runtime::APCore;
 
     let mut core = APCore::new();
@@ -425,7 +529,12 @@ async fn w3_zero_config_local_apcore_and_sub_entries() {
     .unwrap();
 
     let out = core
-        .invoke("text.slug", serde_json::json!({"text": "Hello World"}), None, None)
+        .invoke(
+            "text.slug",
+            serde_json::json!({"text": "Hello World"}),
+            None,
+            None,
+        )
         .await;
     assert_eq!(out.status, InvocationStatus::Succeeded);
     assert_eq!(out.output, Some(serde_json::json!({"slug": "hello-world"})));
@@ -437,10 +546,15 @@ async fn w3_zero_config_local_apcore_and_sub_entries() {
 
 #[tokio::test]
 async fn r2_executor_wires_approval_scope_and_audit_ack_receipt() {
-    use apcore::approval::{ApprovalHandler, ApprovalRequest, ApprovalResult, InMemoryApprovalHandler};
+    use apcore::approval::{
+        ApprovalHandler, ApprovalRequest, ApprovalResult, InMemoryApprovalHandler,
+    };
     use apcore::approval_scope::{ApprovalAuditGateState, AuditGateConfirmResult};
     use apcore::audit::{AuditAck, AuditRecord, AuditSink};
-    use apcore::entry::{compile_bound_entry, EntryAccessMode, EntrySpec};
+    use apcore::entry::{
+        compile_bound_entry, compile_bound_entry_with_approval, AuditDeclaration, EntryAccessMode,
+        EntrySpec,
+    };
     use apcore::module::{Module, ModuleAnnotations};
     use apcore::registry::ModuleDescriptor;
     use std::sync::{Arc, Mutex};
@@ -448,13 +562,26 @@ async fn r2_executor_wires_approval_scope_and_audit_ack_receipt() {
     struct ApprovalMod;
     #[async_trait::async_trait]
     impl Module for ApprovalMod {
-        fn description(&self) -> &str { "needs approval" }
-        fn input_schema(&self) -> serde_json::Value { serde_json::json!({"type": "object"}) }
-        fn output_schema(&self) -> serde_json::Value { serde_json::json!({"type": "object"}) }
-        fn annotations(&self) -> ModuleAnnotations {
-            ModuleAnnotations { requires_approval: true, ..Default::default() }
+        fn description(&self) -> &str {
+            "needs approval"
         }
-        async fn execute(&self, _inputs: serde_json::Value, _ctx: &apcore::Context<serde_json::Value>) -> Result<serde_json::Value, apcore::ModuleError> {
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        fn output_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        fn annotations(&self) -> ModuleAnnotations {
+            ModuleAnnotations {
+                requires_approval: true,
+                ..Default::default()
+            }
+        }
+        async fn execute(
+            &self,
+            _inputs: serde_json::Value,
+            _ctx: &apcore::Context<serde_json::Value>,
+        ) -> Result<serde_json::Value, apcore::ModuleError> {
             Ok(serde_json::json!({"ok": true}))
         }
     }
@@ -466,16 +593,29 @@ async fn r2_executor_wires_approval_scope_and_audit_ack_receipt() {
     }
     #[async_trait::async_trait]
     impl ApprovalHandler for InspectHandler {
-        async fn request_approval(&self, req: &ApprovalRequest) -> Result<ApprovalResult, apcore::ModuleError> {
+        async fn request_approval(
+            &self,
+            req: &ApprovalRequest,
+        ) -> Result<ApprovalResult, apcore::ModuleError> {
             if let Some(b) = req.binding.clone() {
                 self.bindings.lock().unwrap().push(b);
             }
             self.inner.request_approval(req).await
         }
-        async fn verify_approval(&self, c: &str, b: &ApprovalBinding, now: i64) -> Result<apcore::approval::ApprovalVerification, apcore::ModuleError> {
+        async fn verify_approval(
+            &self,
+            c: &str,
+            b: &ApprovalBinding,
+            now: i64,
+        ) -> Result<apcore::approval::ApprovalVerification, apcore::ModuleError> {
             self.inner.verify_approval(c, b, now).await
         }
-        async fn consume_approval(&self, c: &str, b: &ApprovalBinding, now: i64) -> Result<apcore::approval::ApprovalConsumeResult, apcore::ModuleError> {
+        async fn consume_approval(
+            &self,
+            c: &str,
+            b: &ApprovalBinding,
+            now: i64,
+        ) -> Result<apcore::approval::ApprovalConsumeResult, apcore::ModuleError> {
             self.inner.consume_approval(c, b, now).await
         }
     }
@@ -493,9 +633,22 @@ async fn r2_executor_wires_approval_scope_and_audit_ack_receipt() {
     struct InspectCoord(Mutex<Vec<(String, Option<String>)>>);
     #[async_trait::async_trait]
     impl ApprovalAuditCoordinator for InspectCoord {
-        async fn confirm_approval_audit(&self, _corr: &str, _att: &str, audit_id: &str, receipt: Option<&str>) -> Result<AuditGateConfirmResult, apcore::ModuleError> {
-            self.0.lock().unwrap().push((audit_id.to_string(), receipt.map(str::to_owned)));
-            Ok(AuditGateConfirmResult { confirmed: true, gate_state: ApprovalAuditGateState::Confirmed, reason: None })
+        async fn confirm_approval_audit(
+            &self,
+            _corr: &str,
+            _att: &str,
+            audit_id: &str,
+            receipt: Option<&str>,
+        ) -> Result<AuditGateConfirmResult, apcore::ModuleError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((audit_id.to_string(), receipt.map(str::to_owned)));
+            Ok(AuditGateConfirmResult {
+                confirmed: true,
+                gate_state: ApprovalAuditGateState::Confirmed,
+                reason: None,
+            })
         }
     }
 
@@ -505,9 +658,14 @@ async fn r2_executor_wires_approval_scope_and_audit_ack_receipt() {
         "description": "needs approval",
         "input_schema": {"type": "object"},
         "output_schema": {"type": "object"}
-    })).unwrap();
-    desc.annotations = Some(ModuleAnnotations { requires_approval: true, ..Default::default() });
-    reg.register("demo.task", Box::new(ApprovalMod), desc).unwrap();
+    }))
+    .unwrap();
+    desc.annotations = Some(ModuleAnnotations {
+        requires_approval: true,
+        ..Default::default()
+    });
+    reg.register("demo.task", Box::new(ApprovalMod), desc)
+        .unwrap();
 
     let handler = Arc::new(InspectHandler {
         inner: InMemoryApprovalHandler::new("pending"),
@@ -516,32 +674,51 @@ async fn r2_executor_wires_approval_scope_and_audit_ack_receipt() {
     let coord = Arc::new(InspectCoord::default());
 
     for i in 1u64..=2 {
-        let mut gov = apcore::GovernedConfig::default();
-        gov.authorizer = Some(Arc::new(apcore::AllowAllAuthorizer));
-        gov.audit_sink = Some(Arc::new(ReceiptSink));
-        gov.approval_handler = Some(Arc::clone(&handler) as Arc<dyn ApprovalHandler>);
-        gov.approval_audit_coordinator = Some(Arc::clone(&coord) as Arc<dyn ApprovalAuditCoordinator>);
         let spec = EntrySpec {
             mode: EntryAccessMode::Local,
             entry_id: Some(format!("entry-{i}")),
             revocation_epoch: i,
             has_provider: true,
             sink_present: true,
+            audit: AuditDeclaration::Required,
+            requires_pending_approval_coordination: true,
             ..EntrySpec::default()
         };
-        let bound = compile_bound_entry(
+        let mut spec_without_components = spec.clone();
+        spec_without_components.has_approval_audit_coordinator = true;
+        assert!(compile_bound_entry(
+            Arc::clone(&reg),
+            &spec_without_components,
+            Some(Arc::new(apcore::AllowAllAuthorizer)),
+            Some(Arc::new(ReceiptSink)),
+            std::collections::HashMap::new(),
+        )
+        .is_err());
+        let bound = compile_bound_entry_with_approval(
             Arc::clone(&reg),
             &spec,
             Some(Arc::new(apcore::AllowAllAuthorizer)),
             Some(Arc::new(ReceiptSink)),
+            Some(Arc::clone(&handler) as Arc<dyn ApprovalHandler>),
+            Some(Arc::clone(&coord) as Arc<dyn ApprovalAuditCoordinator>),
             std::collections::HashMap::new(),
-        ).unwrap();
-        gov.entry_scope = Some(bound.scope().clone());
-        let ex = apcore::Executor::in_memory_governed(Arc::clone(&reg), gov);
+        )
+        .unwrap();
         let mut attrs = std::collections::HashMap::new();
-        attrs.insert("partition_id".to_string(), serde_json::json!(format!("p-{i}")));
-        let ctx = apcore::Context::new(apcore::Identity::new("u1".into(), "user".into(), vec![], attrs));
-        let out = ex.invoke("demo.task", serde_json::json!({}), Some(&ctx), None).await;
+        attrs.insert(
+            "partition_id".to_string(),
+            serde_json::json!(format!("p-{i}")),
+        );
+        let ctx = apcore::Context::new(apcore::Identity::new(
+            "u1".into(),
+            "user".into(),
+            vec![],
+            attrs,
+        ));
+        let out = bound
+            .invoke("demo.task", serde_json::json!({}), Some(&ctx), None)
+            .await
+            .unwrap();
         assert_eq!(out.status, InvocationStatus::PendingApproval);
     }
 
@@ -571,7 +748,9 @@ async fn r3_truthful_audit_commit_state_and_disabled_stream() {
     struct StrictMod;
     #[async_trait::async_trait]
     impl apcore::Module for StrictMod {
-        fn description(&self) -> &str { "strict" }
+        fn description(&self) -> &str {
+            "strict"
+        }
         fn input_schema(&self) -> serde_json::Value {
             serde_json::json!({
                 "type": "object",
@@ -620,13 +799,18 @@ async fn r3_truthful_audit_commit_state_and_disabled_stream() {
     gov.authorizer = Some(Arc::new(apcore::AllowAllAuthorizer));
     gov.audit_sink = Some(Arc::clone(&sink) as Arc<dyn apcore::AuditSink>);
     let ex = apcore::Executor::in_memory_governed(Arc::clone(&reg), gov);
-    let out = ex.invoke("demo.r3", serde_json::json!({"x": "bad"}), None, None).await;
+    let out = ex
+        .invoke("demo.r3", serde_json::json!({"x": "bad"}), None, None)
+        .await;
     assert_eq!(out.status, InvocationStatus::Failed);
     assert_eq!(out.audit_status, AuditStatus::Recorded);
     let recs = sink.records();
     assert_eq!(recs.len(), 1);
     assert_eq!(recs[0].phase, AuditPhase::Outcome);
-    assert_eq!(recs[0].error_code.as_deref(), Some("SCHEMA_VALIDATION_ERROR"));
+    assert_eq!(
+        recs[0].error_code.as_deref(),
+        Some("SCHEMA_VALIDATION_ERROR")
+    );
     assert_eq!(out.audit_id.as_deref(), Some(recs[0].audit_id.as_str()));
 
     // 2. Failing sink never fabricates recorded
@@ -635,7 +819,9 @@ async fn r3_truthful_audit_commit_state_and_disabled_stream() {
     gov_fail.authorizer = Some(Arc::new(apcore::AllowAllAuthorizer));
     gov_fail.audit_sink = Some(fail_sink);
     let ex_fail = apcore::Executor::in_memory_governed(Arc::clone(&reg), gov_fail);
-    let out_fail = ex_fail.invoke("demo.r3", serde_json::json!({"x": "bad"}), None, None).await;
+    let out_fail = ex_fail
+        .invoke("demo.r3", serde_json::json!({"x": "bad"}), None, None)
+        .await;
     assert_eq!(out_fail.audit_status, AuditStatus::PreDispatchOutcomeFailed);
 
     // 3. UoW commit_state matches AuditRecord.commit_state + WR-14 compound diagnostics
@@ -647,17 +833,25 @@ async fn r3_truthful_audit_commit_state_and_disabled_stream() {
             Arc::new(self.0)
         }
         async fn commit(self: Box<Self>) -> apcore::CommitResult {
-            apcore::CommitResult { state: self.0, diagnostic: None }
+            apcore::CommitResult {
+                state: self.0,
+                diagnostic: None,
+            }
         }
         async fn rollback(self: Box<Self>) -> apcore::RollbackResult {
-            apcore::RollbackResult { state: apcore::RollbackResultState::RolledBack, diagnostic: None }
+            apcore::RollbackResult {
+                state: apcore::RollbackResultState::RolledBack,
+                diagnostic: None,
+            }
         }
     }
     #[derive(Debug)]
     struct TestUowFactory(apcore::CommitResultState);
     #[async_trait::async_trait]
     impl apcore::UnitOfWorkFactory for TestUowFactory {
-        fn inject_key_name(&self) -> &str { "db" }
+        fn inject_key_name(&self) -> &str {
+            "db"
+        }
         async fn begin(
             &self,
             _scope: &apcore::ResourceScope,
@@ -670,17 +864,27 @@ async fn r3_truthful_audit_commit_state_and_disabled_stream() {
     let mut gov_uow = apcore::GovernedConfig::default();
     gov_uow.authorizer = Some(Arc::new(apcore::AllowAllAuthorizer));
     gov_uow.audit_sink = Some(Arc::clone(&sink_ok) as Arc<dyn apcore::AuditSink>);
-    gov_uow.unit_of_work_factory = Some(Arc::new(TestUowFactory(apcore::CommitResultState::Committed)));
+    gov_uow.unit_of_work_factory = Some(Arc::new(TestUowFactory(
+        apcore::CommitResultState::Committed,
+    )));
     let ex_uow = apcore::Executor::in_memory_governed(Arc::clone(&reg), gov_uow);
-    let out_ok = ex_uow.invoke("demo.r3", serde_json::json!({"x": 1}), None, None).await;
+    let out_ok = ex_uow
+        .invoke("demo.r3", serde_json::json!({"x": 1}), None, None)
+        .await;
     assert_eq!(out_ok.commit_state, CommitState::Committed);
-    assert_eq!(sink_ok.records().last().unwrap().commit_state, CommitState::Committed);
+    assert_eq!(
+        sink_ok.records().last().unwrap().commit_state,
+        CommitState::Committed
+    );
 
     #[derive(Debug)]
     struct FailOutcomeSink;
     #[async_trait::async_trait]
     impl apcore::AuditSink for FailOutcomeSink {
-        async fn record(&self, record: AuditRecord) -> Result<apcore::AuditAck, apcore::ModuleError> {
+        async fn record(
+            &self,
+            record: AuditRecord,
+        ) -> Result<apcore::AuditAck, apcore::ModuleError> {
             Ok(apcore::AuditAck {
                 acknowledged: record.phase == AuditPhase::Intent,
                 record_id: None,
@@ -691,19 +895,27 @@ async fn r3_truthful_audit_commit_state_and_disabled_stream() {
     let mut gov_comp = apcore::GovernedConfig::default();
     gov_comp.authorizer = Some(Arc::new(apcore::AllowAllAuthorizer));
     gov_comp.audit_sink = Some(Arc::new(FailOutcomeSink));
-    gov_comp.unit_of_work_factory = Some(Arc::new(TestUowFactory(apcore::CommitResultState::Unknown)));
+    gov_comp.unit_of_work_factory =
+        Some(Arc::new(TestUowFactory(apcore::CommitResultState::Unknown)));
     let ex_comp = apcore::Executor::in_memory_governed(Arc::clone(&reg), gov_comp);
-    let out_comp = ex_comp.invoke("demo.r3", serde_json::json!({"x": 1}), None, None).await;
+    let out_comp = ex_comp
+        .invoke("demo.r3", serde_json::json!({"x": 1}), None, None)
+        .await;
     assert_eq!(out_comp.audit_status, AuditStatus::PostCommitFailed);
     assert_eq!(out_comp.commit_state, CommitState::Unknown);
-    assert!(out_comp.diagnostics.iter().any(|d| d.get("underlying_error_code").and_then(|v| v.as_str()) == Some("TRANSACTION_COMMIT_UNKNOWN")));
+    assert!(out_comp
+        .diagnostics
+        .iter()
+        .any(|d| d.get("underlying_error_code").and_then(|v| v.as_str())
+            == Some("TRANSACTION_COMMIT_UNKNOWN")));
 
     // 4. Disabled audit stream reports audit_status=Disabled and audit_id=None
     let mut gov_dis = apcore::GovernedConfig::default();
     gov_dis.authorizer = Some(Arc::new(apcore::AllowAllAuthorizer));
     gov_dis.audit_disabled = true;
     let ex_dis = apcore::Executor::in_memory_governed(Arc::clone(&reg), gov_dis);
-    let (mut chunks, completion) = ex_dis.stream_with_completion("demo.r3", serde_json::json!({"x": 1}), None, None);
+    let (mut chunks, completion) =
+        ex_dis.stream_with_completion("demo.r3", serde_json::json!({"x": 1}), None, None);
     while let Some(_item) = chunks.next().await {}
     let comp = completion.await;
     assert_eq!(comp.audit_status, Some(AuditStatus::Disabled));
@@ -723,8 +935,13 @@ async fn r4_stream_mid_acquisition_drop_closes_opened_resource_and_open_cancel_s
     struct TrackingLease(Arc<AtomicBool>);
     #[async_trait::async_trait]
     impl apcore::ResourceLease for TrackingLease {
-        fn value(&self) -> Arc<dyn std::any::Any + Send + Sync> { Arc::new(()) }
-        async fn close(self: Box<Self>, _reason: apcore::CloseReason) -> Result<(), apcore::ModuleError> {
+        fn value(&self) -> Arc<dyn std::any::Any + Send + Sync> {
+            Arc::new(())
+        }
+        async fn close(
+            self: Box<Self>,
+            _reason: apcore::CloseReason,
+        ) -> Result<(), apcore::ModuleError> {
             self.0.store(true, Ordering::SeqCst);
             Ok(())
         }
@@ -734,8 +951,14 @@ async fn r4_stream_mid_acquisition_drop_closes_opened_resource_and_open_cancel_s
     struct FirstFactory(Arc<AtomicBool>);
     #[async_trait::async_trait]
     impl apcore::ResourceFactory for FirstFactory {
-        fn inject_key_name(&self) -> &str { "r1" }
-        async fn open(&self, _scope: &apcore::ResourceScope, _res: &apcore::ReadonlyResourceMap) -> Result<Box<dyn apcore::ResourceLease>, apcore::ModuleError> {
+        fn inject_key_name(&self) -> &str {
+            "r1"
+        }
+        async fn open(
+            &self,
+            _scope: &apcore::ResourceScope,
+            _res: &apcore::ReadonlyResourceMap,
+        ) -> Result<Box<dyn apcore::ResourceLease>, apcore::ModuleError> {
             Ok(Box::new(TrackingLease(Arc::clone(&self.0))))
         }
     }
@@ -744,8 +967,14 @@ async fn r4_stream_mid_acquisition_drop_closes_opened_resource_and_open_cancel_s
     struct HangingFactory(Arc<tokio::sync::Notify>);
     #[async_trait::async_trait]
     impl apcore::ResourceFactory for HangingFactory {
-        fn inject_key_name(&self) -> &str { "r2" }
-        async fn open(&self, _scope: &apcore::ResourceScope, _res: &apcore::ReadonlyResourceMap) -> Result<Box<dyn apcore::ResourceLease>, apcore::ModuleError> {
+        fn inject_key_name(&self) -> &str {
+            "r2"
+        }
+        async fn open(
+            &self,
+            _scope: &apcore::ResourceScope,
+            _res: &apcore::ReadonlyResourceMap,
+        ) -> Result<Box<dyn apcore::ResourceLease>, apcore::ModuleError> {
             self.0.notify_one();
             std::future::pending::<()>().await;
             unreachable!()
@@ -755,10 +984,20 @@ async fn r4_stream_mid_acquisition_drop_closes_opened_resource_and_open_cancel_s
     struct SimpleMod(Arc<AtomicBool>);
     #[async_trait::async_trait]
     impl apcore::Module for SimpleMod {
-        fn description(&self) -> &str { "r4" }
-        fn input_schema(&self) -> serde_json::Value { serde_json::json!({"type": "object"}) }
-        fn output_schema(&self) -> serde_json::Value { serde_json::json!({"type": "object"}) }
-        async fn execute(&self, _i: serde_json::Value, _c: &apcore::Context<serde_json::Value>) -> Result<serde_json::Value, apcore::ModuleError> {
+        fn description(&self) -> &str {
+            "r4"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        fn output_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn execute(
+            &self,
+            _i: serde_json::Value,
+            _c: &apcore::Context<serde_json::Value>,
+        ) -> Result<serde_json::Value, apcore::ModuleError> {
             self.0.store(true, Ordering::SeqCst);
             Ok(serde_json::json!({}))
         }
@@ -771,8 +1010,10 @@ async fn r4_stream_mid_acquisition_drop_closes_opened_resource_and_open_cancel_s
         "description": "r4",
         "input_schema": {"type": "object"},
         "output_schema": {"type": "object"}
-    })).unwrap();
-    reg.register("demo.r4", Box::new(SimpleMod(Arc::clone(&executed))), desc).unwrap();
+    }))
+    .unwrap();
+    reg.register("demo.r4", Box::new(SimpleMod(Arc::clone(&executed))), desc)
+        .unwrap();
 
     // 1. Dropping stream future mid-acquisition still closes already-opened r1 asynchronously
     let mut gov = apcore::GovernedConfig::default();
@@ -793,7 +1034,10 @@ async fn r4_stream_mid_acquisition_drop_closes_opened_resource_and_open_cancel_s
         // Dropping `s` here while suspended inside r2.open() MUST close r1!
     }
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-    assert!(res1_closed.load(Ordering::SeqCst), "r1 must be closed asynchronously when stream is dropped mid-acquisition");
+    assert!(
+        res1_closed.load(Ordering::SeqCst),
+        "r1 must be closed asynchronously when stream is dropped mid-acquisition"
+    );
     assert!(!executed.load(Ordering::SeqCst));
 
     // 2. Cancellation during resource open closes resource and skips execute
@@ -801,8 +1045,14 @@ async fn r4_stream_mid_acquisition_drop_closes_opened_resource_and_open_cancel_s
     struct CancelOpenFactory(Arc<AtomicBool>);
     #[async_trait::async_trait]
     impl apcore::ResourceFactory for CancelOpenFactory {
-        fn inject_key_name(&self) -> &str { "r_cancel" }
-        async fn open(&self, scope: &apcore::ResourceScope, _res: &apcore::ReadonlyResourceMap) -> Result<Box<dyn apcore::ResourceLease>, apcore::ModuleError> {
+        fn inject_key_name(&self) -> &str {
+            "r_cancel"
+        }
+        async fn open(
+            &self,
+            scope: &apcore::ResourceScope,
+            _res: &apcore::ReadonlyResourceMap,
+        ) -> Result<Box<dyn apcore::ResourceLease>, apcore::ModuleError> {
             scope.cancel_token.cancel();
             Ok(Box::new(TrackingLease(Arc::clone(&self.0))))
         }
@@ -813,9 +1063,12 @@ async fn r4_stream_mid_acquisition_drop_closes_opened_resource_and_open_cancel_s
     gov2.audit_sink = Some(Arc::new(InMemoryAuditSink::new(true, None)));
     gov2.resource_factories = vec![Arc::new(CancelOpenFactory(Arc::clone(&cancel_closed)))];
     let ex2 = apcore::Executor::in_memory_governed(Arc::clone(&reg), gov2);
-    let out2 = ex2.invoke("demo.r4", serde_json::json!({}), None, None).await;
+    let out2 = ex2
+        .invoke("demo.r4", serde_json::json!({}), None, None)
+        .await;
     assert_eq!(out2.status, InvocationStatus::Cancelled);
-    assert_eq!(out2.execution_state, ExecutionState::NotExecuted);
+    // Resource initialization has started, even though the business module is skipped.
+    assert_eq!(out2.execution_state, ExecutionState::Unknown);
     assert!(cancel_closed.load(Ordering::SeqCst));
     assert!(!executed.load(Ordering::SeqCst));
 }

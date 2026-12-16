@@ -9,8 +9,8 @@ use std::sync::Arc;
 use apcore::{
     APCore, AllowAllAuthorizer, ApprovalBinding, ApprovalConsumeResult, ApprovalHandler,
     ApprovalRequest, ApprovalResult, ApprovalVerification, CallBudget, CancelToken, ChunkStream,
-    Context, ErrorCode, Executor, GovernedConfig, InMemoryAuditSink, Module,
-    ModuleAnnotations, ModuleError, Registry,
+    Context, ErrorCode, Executor, GovernedConfig, InMemoryAuditSink, Module, ModuleAnnotations,
+    ModuleError, Registry,
 };
 use async_trait::async_trait;
 use futures_util::{stream, StreamExt};
@@ -263,6 +263,7 @@ async fn pending_and_cancelled_calls_release_a_concurrent_reservation() {
     let mut governance = GovernedConfig::default();
     governance.authorizer = Some(Arc::new(AllowAllAuthorizer));
     governance.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
+    governance.audit_failure_policy = apcore::AuditFailurePolicy::FailOpen;
     governance.approval_handler = Some(Arc::new(pending.clone()));
     let client = Arc::new(APCore::with_executor(Executor::in_memory_governed(
         Registry::new(),

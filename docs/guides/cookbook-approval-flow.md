@@ -6,7 +6,7 @@ description: "Cookbook: approval-gated modules with an ApprovalHandler — decid
 
 > **Type:** User cookbook. **Normative spec:** [PROTOCOL_SPEC §7](../spec/protocol-spec.md#7-approval-system). Feature reference: [features/approval-system.md](../features/approval-system.md).
 
-End-to-end recipe: a module that must be signed off before it runs, served by an `ApprovalHandler`. Phase A decides during the call; Phase B returns `pending`, and the caller retries later with `_approval_token`.
+End-to-end recipe: a module that must be signed off before it runs, served by an `ApprovalHandler`. Phase A decides during the call. Phase B returns a pending decision and a later invocation can carry the credential delivered by the host.
 
 ## When to use this pattern
 
@@ -18,7 +18,7 @@ End-to-end recipe: a module that must be signed off before it runs, served by an
 
 - Checks that need no human: use input schema constraints or the module's `preflight()`.
 - "May this caller use this module at all?" is an ACL question ([ACL Configuration Guide](./acl-configuration.md)). The ACL check runs before the approval gate.
-- Rate limiting belongs in middleware.
+- Rate limiting belongs in the host or a typed AdmissionGuard.
 
 ---
 
@@ -116,216 +116,30 @@ To confirm a module is gated, run a preflight: `validate()` reports the effectiv
 
 ## 2. Phase A — decide during the call
 
-The handler returns `approved` or `rejected` before the call continues. `CallbackApprovalHandler` wraps an async function. This policy approves small refunds and rejects the rest; replace it with a call to your review tool when the answer comes back within the request.
-
-=== "Python"
-    ```python
-    from apcore.approval import ApprovalRequest, ApprovalResult, CallbackApprovalHandler
-
-
-    async def refund_policy(request: ApprovalRequest) -> ApprovalResult:
-        if request.arguments.get("amount_cents", 0) <= 10_000:
-            return ApprovalResult(status="approved", approved_by="policy:small-refund")
-        return ApprovalResult(status="rejected", reason="refunds over 100.00 need a reviewer")
-
-
-    client.executor.set_approval_handler(CallbackApprovalHandler(refund_policy))
-
-    result = client.call("finance.refund", {"order_id": "o-1", "amount_cents": 2_500, "reason": "duplicate"})
-    print(result)  # {'refund_id': 'rf_o-1'}
-    ```
-
-=== "TypeScript"
-    ```typescript
-    import { CallbackApprovalHandler, createApprovalResult } from 'apcore-js';
-    import type { ApprovalRequest, ApprovalResult } from 'apcore-js';
-
-    const refundPolicy = async (request: ApprovalRequest): Promise<ApprovalResult> => {
-      if ((request.arguments.amount_cents as number) <= 10_000) {
-        return createApprovalResult({ status: 'approved', approvedBy: 'policy:small-refund' });
-      }
-      return createApprovalResult({ status: 'rejected', reason: 'refunds over 100.00 need a reviewer' });
-    };
-
-    client.executor.setApprovalHandler(new CallbackApprovalHandler(refundPolicy));
-
-    const result = await client.call('finance.refund', { order_id: 'o-1', amount_cents: 2_500, reason: 'duplicate' });
-    console.log(result); // { refund_id: 'rf_o-1' }
-    ```
-
-Core 0.35 wires approvals through `GovernedApprovalHandler` in governed assembly; see the [Approval System](../features/approval-system.md#usage) for the Rust handler example.
-
-
-A `rejected` result reaches the caller as `APPROVAL_DENIED`; `timeout` as `APPROVAL_TIMEOUT`.
+Install an explicit `ApprovalHandler` when constructing the governed client or
+entry. The handler decides in `request_approval`. An approved decision lets
+the executor proceed through final admission. A refusal or timeout produces
+`APPROVAL_DENIED` or `APPROVAL_TIMEOUT` with a safe public decision summary.
+The Golden Path examples show constructor wiring in
+[Python](https://github.com/apstack/apcore/tree/main/examples/python/golden-path),
+[TypeScript](https://github.com/apstack/apcore/tree/main/examples/typescript/golden-path)
+and [Rust](https://github.com/apstack/apcore/tree/main/examples/rust/golden-path).
 
 ## 3. Phase B — return `pending`, resume later
 
-When sign-off takes minutes or hours, the handler returns `pending` with an `approval_id` straight away. The call fails with `APPROVAL_PENDING` carrying that id. Once a reviewer has decided, the caller repeats the call with the id as `_approval_token` in the inputs; the gate removes the credential and passes the current invocation to the handler's scoped resume method.
+Store the request's complete binding, decision, expiry, audit gate and
+consumption state in a host approval store. Return a pending decision with a
+public non-redeemable correlation identifier when available. The host sends
+the original requester any redeemable credential through its trusted
+approval channel.
 
-Phase B uses a scoped handler. This example keeps short-lived approvals in memory. For resumption across processes or restarts, store the scope, expiry, and decision together, and consume an approved credential in one transaction.
-
-=== "Python"
-    ```python
-    import json
-    import time
-    import uuid
-    from threading import Lock
-
-    from apcore import ApprovalRequest, ApprovalResult, Context, Identity
-    from apcore.errors import ApprovalPendingError
-
-
-    class ReviewQueueHandler:
-        """Queues each request and answers once a reviewer has decided."""
-
-        def __init__(self) -> None:
-            self._lock = Lock()
-            self._reviews: dict[str, tuple[str, float, ApprovalResult]] = {}
-
-        @staticmethod
-        def _scope(request: ApprovalRequest) -> str:
-            identity = request.context.identity
-            principal = [identity.type, identity.id] if identity else None
-            return json.dumps(
-                [principal, request.caller_id, request.module_id, request.arguments],
-                sort_keys=True,
-                separators=(",", ":"),
-                allow_nan=False,
-            )
-
-        async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
-            approval_id = uuid.uuid4().hex
-            pending = ApprovalResult(status="pending", approval_id=approval_id)
-            with self._lock:
-                self._reviews[approval_id] = (self._scope(request), time.monotonic() + 300, pending)
-            return pending
-
-        async def check_approval(self, approval_id: str) -> ApprovalResult:
-            with self._lock:
-                entry = self._reviews.get(approval_id)
-                if entry is None:
-                    return ApprovalResult(status="rejected")
-                return ApprovalResult(status=entry[2].status, approved_by=entry[2].approved_by)
-
-        async def check_approval_for_call(self, approval_id: str, request: ApprovalRequest) -> ApprovalResult:
-            scope = self._scope(request)
-            with self._lock:
-                entry = self._reviews.get(approval_id)
-                if entry is None or entry[0] != scope:
-                    return ApprovalResult(status="rejected")
-                if time.monotonic() >= entry[1]:
-                    del self._reviews[approval_id]
-                    return ApprovalResult(status="timeout")
-                decision = entry[2]
-                if decision.status == "approved":
-                    del self._reviews[approval_id]
-                return decision
-
-        def record(self, approval_id: str, approved: bool, reviewer: str) -> None:
-            with self._lock:
-                scope, expiry, _ = self._reviews[approval_id]
-                self._reviews[approval_id] = (
-                    scope, expiry, ApprovalResult(status="approved" if approved else "rejected", approved_by=reviewer)
-                )
-
-
-    queue = ReviewQueueHandler()
-    client.executor.set_approval_handler(queue)
-
-    args = {"order_id": "o-2", "amount_cents": 25_000, "reason": "damaged"}
-    context = Context.create(identity=Identity(id="requester"))
-    try:
-        client.call("finance.refund", args, context=context)
-    except ApprovalPendingError as error:
-        approval_id = error.approval_id
-        assert approval_id is not None
-    else:
-        raise RuntimeError("Expected the refund to await review")
-
-    # Later, after the reviewer has signed off:
-    queue.record(approval_id, approved=True, reviewer="alice@example.com")
-    result = client.call("finance.refund", {**args, "_approval_token": approval_id}, context=context)
-    print(result)  # {'refund_id': 'rf_o-2'}
-    ```
-
-=== "TypeScript"
-    ```typescript
-    import { randomUUID } from 'node:crypto';
-    import { isDeepStrictEqual } from 'node:util';
-    import { ApprovalPendingError, Context, createApprovalResult, createIdentity } from 'apcore-js';
-    import type { ApprovalHandler, ApprovalRequest, ApprovalResult } from 'apcore-js';
-
-    function scopeOf(request: ApprovalRequest) {
-      const identity = request.context.identity;
-      return {
-        principal: identity ? [identity.type, identity.id] : null,
-        callerId: request.callerId,
-        moduleId: request.moduleId,
-        arguments: structuredClone(request.arguments),
-      };
-    }
-
-    class ReviewQueueHandler implements ApprovalHandler {
-      private readonly reviews = new Map<string, {
-        scope: ReturnType<typeof scopeOf>;
-        expiry: number;
-        decision: ApprovalResult;
-      }>();
-
-      async requestApproval(request: ApprovalRequest): Promise<ApprovalResult> {
-        const approvalId = randomUUID();
-        const decision = createApprovalResult({ status: 'pending', approvalId });
-        this.reviews.set(approvalId, { scope: scopeOf(request), expiry: Date.now() + 300_000, decision });
-        return decision;
-      }
-
-      async checkApproval(approvalId: string): Promise<ApprovalResult> {
-        const decision = this.reviews.get(approvalId)?.decision;
-        return createApprovalResult({ status: decision?.status ?? 'rejected', approvedBy: decision?.approvedBy });
-      }
-
-      async checkApprovalForCall(approvalId: string, request: ApprovalRequest): Promise<ApprovalResult> {
-        const entry = this.reviews.get(approvalId);
-        if (!entry || !isDeepStrictEqual(entry.scope, scopeOf(request))) {
-          return createApprovalResult({ status: 'rejected' });
-        }
-        if (Date.now() >= entry.expiry) {
-          this.reviews.delete(approvalId);
-          return createApprovalResult({ status: 'timeout' });
-        }
-        if (entry.decision.status === 'approved') this.reviews.delete(approvalId);
-        return entry.decision;
-      }
-
-      record(approvalId: string, approved: boolean, reviewer: string): void {
-        const entry = this.reviews.get(approvalId);
-        if (!entry) throw new Error('No pending review');
-        entry.decision = createApprovalResult({ status: approved ? 'approved' : 'rejected', approvedBy: reviewer });
-      }
-    }
-
-    const queue = new ReviewQueueHandler();
-    client.executor.setApprovalHandler(queue);
-
-    const args = { order_id: 'o-2', amount_cents: 25_000, reason: 'damaged' };
-    const context = Context.create(createIdentity('requester'));
-    let approvalId: string;
-    try {
-      await client.call('finance.refund', args, context);
-      throw new Error('Expected the refund to await review');
-    } catch (e) {
-      if (!(e instanceof ApprovalPendingError) || e.approvalId === null) throw e;
-      approvalId = e.approvalId; // persist it together with args
-    }
-
-    // Later, after the reviewer has signed off:
-    queue.record(approvalId, true, 'alice@example.com');
-    const resumed = await client.call('finance.refund', { ...args, _approval_token: approvalId }, context);
-    console.log(resumed); // { refund_id: 'rf_o-2' }
-    ```
-
-The Rust review-queue handler implements `GovernedApprovalHandler` (`request_approval`, `verify_approval`, `consume_approval`) in `0.35.0`; see the [Approval System](../features/approval-system.md#usage) for the credential-bound shape.
-
+On resumption, `verify_approval` reads the current grant without changing it.
+During admission, `consume_approval` compares the final binding and current
+partition epoch and commits consumption once. With required audit,
+`ApprovalAuditCoordinator` confirms the acknowledged pending outcome before
+the grant becomes redeemable, independently of the human decision. See
+[Core Contracts §2.5](../spec/0.35-core-contracts.md#25-merged-approval-gate-single-use-credentials-and-mutation-integrity)
+and [Durability Boundary](../spec/design-durability-boundary.md).
 
 ## 4. What happens when no handler is attached
 
@@ -337,30 +151,26 @@ with the Executor's governance report.
 
 ### Deploying a scoped approval handler
 
-For deployments with pending approvals, deploy a handler that supports scoped resumption before routing resume requests to the new runtime. Plan the cutover with any service that shares approval records.
-
-1. Resume existing records only when the approval store can establish the original trusted principal when present, `caller_id`, canonical target ID, arguments and expiry. Keep credential verification and consumption in one atomic operation.
-2. Expire records that lack this information and ask the requester to submit a new approval request. Preserve the audit record and avoid replaying the business action during migration.
-3. In a staging deployment using the same store and adapter as production, create a pending request before the cutover. Confirm it resumes once after cutover when the original scope is available. Confirm that expired records and records missing scope require a new request. Use a module with a harmless, observable side effect for this check.
+Use the same registry namespace only where the bound registration and its
+generation are known to be continuous. Expire historic grants that lack the
+required binding or safe audit state. For a durable store, verify the full
+pending-to-resume path across a restart, then verify revocation and repeated
+consumption against a harmless module before routing existing approvals.
 
 ## 5. Pitfalls
 
-| Pitfall | Symptom | Fix |
-|---------|---------|-----|
-| No handler attached | The default gate returns `APPROVAL_DENIED` for calls that require approval | Attach an explicit handler in the host and inspect the Executor's governance report |
-| Using `CallbackApprovalHandler` for Phase B | Every resume fails with `APPROVAL_DENIED` ("Phase B not supported") | Implement `check_approval_for_call()` in your handler (section 3) |
-| Handler raises instead of returning `rejected` | The caller gets the raised error (a non-apcore exception arrives as `MODULE_EXECUTE_ERROR`), not `APPROVAL_DENIED` | Return an `ApprovalResult` with `status="rejected"` for a refusal; let only genuine failures raise |
-| Reusable tokens | One sign-off approves many calls | Consume the credential in `check_approval_for_call()` (section 3); see [security-considerations.md §2.3](../spec/security-considerations.md#23-approval-gate-replay-t2) |
-| Resuming re-runs the early pipeline | ACL audit entries and approval events appear twice for one logical call | Expected: a resume starts again at step 1 — context creation, call-chain guard, lookup, ACL, approval. Middleware `before` hooks run once, on the call that gets through |
-| Retrying `APPROVAL_TIMEOUT` in a tight loop | Repeated prompts to the same reviewer | Back off, or turn the timeout into a Phase B `pending` |
+| Pitfall | Required behavior |
+| --- | --- |
+| An approval handler is absent | Governed execution rejects an approval-required call or resume credential with `APPROVAL_DENIED`. |
+| A caller receives `APPROVAL_PENDING` | Use the public correlation ID to track the decision. Obtain the resume credential through the trusted host channel. |
+| The pending audit confirmation is indeterminate | Reconcile the durable approval and audit records. Core returns `AUDIT_PRE_DISPATCH_FAILED` without automatic retry. |
+| A grant is submitted twice | The approval store rejects subsequent consumption against the full final binding. |
 
 ## 6. Built-in handlers
 
-| Handler | Use |
-|---------|-----|
-| `CallbackApprovalHandler(fn)` | Phase A decisions from an async function |
-| `AutoApproveHandler` | Tests and local development only — approves everything |
-| `AlwaysDenyHandler` | Tests, or to block every gated module explicitly |
+Core ships `InMemoryApprovalHandler` for in-process use. The host owns durable
+approval storage. A remote or persistent host must use the typed governed
+approval and audit contracts independently of the transport.
 
 ---
 

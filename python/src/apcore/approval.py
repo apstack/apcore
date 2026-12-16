@@ -47,6 +47,8 @@ class ApprovalRequest:
     canonical_args_digest: str | None = field(default=None, repr=False)
     authority_key: str | None = field(default=None, repr=False)
     binding: ApprovalBinding | None = field(default=None, repr=False)
+    attempt_id: str | None = None
+    audit_required: bool = False
 
 
 @dataclass(frozen=True)
@@ -142,7 +144,21 @@ class InMemoryApprovalHandler:
         self._default_decision = default_decision
         self._lock = threading.Lock()
         self._grants: dict[str, _GrantRecord] = {}
+        self._revocation_epochs: dict[str, int] = {}
         self._last_issued_credential: str | None = None
+
+    def bump_revocation_epoch(self, partition_id: str) -> int:
+        """Advance the authoritative epoch for a trusted partition in this store."""
+        with self._lock:
+            epoch = self._revocation_epochs.get(partition_id, 0) + 1
+            if epoch > (1 << 53) - 1:
+                raise OverflowError("Approval revocation epoch exhausted")
+            self._revocation_epochs[partition_id] = epoch
+            return epoch
+
+    def _epoch_matches_locked(self, binding: ApprovalBinding) -> bool:
+        scope = binding.scope
+        return scope is not None and scope.revocation_epoch == self._revocation_epochs.get(scope.partition_id, 0)
 
     @property
     def last_issued_credential(self) -> str | None:
@@ -202,7 +218,7 @@ class InMemoryApprovalHandler:
             rec = self._grants.get(credential)
             if rec is None:
                 return ApprovalVerification(valid=False, status="rejected", reason="Unknown credential")
-            if rec.binding != binding:
+            if rec.binding != binding or not self._epoch_matches_locked(binding):
                 return ApprovalVerification(
                     valid=False,
                     status="mismatch",
@@ -217,7 +233,6 @@ class InMemoryApprovalHandler:
                     approval_correlation_id=rec.correlation_id,
                 )
             if rec.expires_at_ms is not None and now_ms >= rec.expires_at_ms:
-                rec.status = "expired"
                 return ApprovalVerification(
                     valid=False,
                     status="expired",
@@ -250,7 +265,7 @@ class InMemoryApprovalHandler:
             rec = self._grants.get(credential)
             if rec is None:
                 return ApprovalConsumeResult(consumed=False, status="rejected", reason="Unknown credential")
-            if rec.binding != binding:
+            if rec.binding != binding or not self._epoch_matches_locked(binding):
                 return ApprovalConsumeResult(
                     consumed=False,
                     status="mismatch",

@@ -6,9 +6,10 @@ import asyncio
 import inspect
 import json
 import logging
+import threading
 import uuid
-from collections import OrderedDict
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections import OrderedDict, deque
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -32,6 +33,7 @@ from apcore.approval import (
     ApprovalRequest,
     ApprovalResult,
 )
+from apcore.approval_scope import AuditGateConfirmResult
 from apcore.audit import (
     AuditAck,
     AuditFailurePolicy,
@@ -39,6 +41,7 @@ from apcore.audit import (
     AuditRecord,
     AuditRecoveryPayload,
     AuditSink,
+    CommitState,
     ExecutionState,
     ModuleOutcome,
 )
@@ -99,6 +102,7 @@ _DIGEST_ENCODING_VERSION = "apcore-canon-v1"
 _VALID_PHASE1_VERDICTS = frozenset({"allow", "allow_conditional", "deny", "require_approval"})
 _VALID_PHASE2_VERDICTS = frozenset({"allow", "deny", "require_approval"})
 _MAX_DIAGNOSTICS = 1024
+_OUTCOME_AUDIT_CLEANUP_TIMEOUT_MS = 2000
 _logger = logging.getLogger(__name__)
 
 
@@ -146,7 +150,8 @@ class GovernedConfig:
     entry_scope: Any = None
     last_diagnostic: AuditRecoveryPayload | None = None
     diagnostics: OrderedDict[str, AuditRecoveryPayload] = field(default_factory=OrderedDict)
-    _slot_locks: dict[tuple[str, str], asyncio.Lock] = field(default_factory=dict, repr=False)
+    _slot_locks: dict[tuple[str, str], "_SlotAdmissionLock"] = field(default_factory=dict, repr=False)
+    _slot_locks_guard: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _execution_cleanup_tasks: set[asyncio.Task[None]] = field(default_factory=set, init=False, repr=False)
 
     def record_diagnostic(self, context: Context[Any], payload: AuditRecoveryPayload) -> None:
@@ -174,12 +179,99 @@ class GovernedConfig:
     def diagnostic_for(self, attempt_id: str) -> AuditRecoveryPayload | None:
         return self.diagnostics.get(attempt_id)
 
-    def slot_lock(self, slot_key: tuple[str, str]) -> asyncio.Lock:
-        lock = self._slot_locks.get(slot_key)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._slot_locks[slot_key] = lock
-        return lock
+    def slot_lock(self, slot_key: tuple[str, str]) -> "_SlotAdmissionLock":
+        with self._slot_locks_guard:
+            lock = self._slot_locks.get(slot_key)
+            if lock is None:
+                lock = _SlotAdmissionLock()
+                self._slot_locks[slot_key] = lock
+            return lock
+
+
+class _SlotWaiter:
+    __slots__ = ("loop", "future", "granted")
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop = loop
+        self.future: asyncio.Future[None] = loop.create_future()
+        self.granted = False
+
+
+class _SlotAdmissionLock:
+    """Async FIFO mutex safe across event loops and threads.
+
+    ``asyncio.Lock`` permanently binds to the first event loop that contends on
+    it, which breaks Executor's multi-threaded sync bridge and sequential
+    ``asyncio.run()`` loops. Waiters here carry their own loop and are woken
+    with ``call_soon_threadsafe``.
+    """
+
+    def __init__(self) -> None:
+        self._mutex = threading.Lock()
+        self._held = False
+        self._waiters: deque[_SlotWaiter] = deque()
+
+    async def acquire(self) -> None:
+        loop = asyncio.get_running_loop()
+        with self._mutex:
+            if not self._held:
+                self._held = True
+                return
+            waiter = _SlotWaiter(loop)
+            self._waiters.append(waiter)
+        try:
+            await waiter.future
+        except BaseException:
+            with self._mutex:
+                if waiter.granted:
+                    waiter.granted = False
+                    self._held = False
+                    self._wake_next_locked()
+                else:
+                    try:
+                        self._waiters.remove(waiter)
+                    except ValueError:
+                        pass
+            raise
+
+    def release(self) -> None:
+        with self._mutex:
+            if not self._held:
+                return
+            self._held = False
+            self._wake_next_locked()
+
+    def _wake_next_locked(self) -> None:
+        while self._waiters:
+            waiter = self._waiters.popleft()
+            if waiter.future.done():
+                continue
+            waiter.granted = True
+            self._held = True
+            try:
+                waiter.loop.call_soon_threadsafe(self._grant, waiter)
+                return
+            except RuntimeError:
+                waiter.granted = False
+                self._held = False
+        self._held = False
+
+    def _grant(self, waiter: _SlotWaiter) -> None:
+        if waiter.future.done():
+            with self._mutex:
+                if waiter.granted:
+                    waiter.granted = False
+                    self._held = False
+                    self._wake_next_locked()
+            return
+        waiter.future.set_result(None)
+
+    async def __aenter__(self) -> "_SlotAdmissionLock":
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
 
 
 def _identity_projection(context: Context[Any]) -> str | None:
@@ -305,13 +397,21 @@ _SAFE_ERROR_MESSAGES: dict[str, str] = {
 }
 
 
+_DEFAULT_SAFE_ERROR_MESSAGE = "Execution failed"
+
+
 def sanitize_error_message(error_code: str | None, raw_message: str | None) -> str | None:
-    """Return a safe, secret-free error summary for structured outcomes and observers (IV-18)."""
+    """Return a safe, secret-free error summary for structured outcomes and observers (IV-18).
+
+    Never forwards raw custom exception text; unknown codes resolve to a fixed
+    generic summary so preset sensitive markers cannot survive into observers
+    or structured results.
+    """
     if raw_message is None and error_code is None:
         return None
     if error_code in _SAFE_ERROR_MESSAGES:
         return _SAFE_ERROR_MESSAGES[error_code]
-    return raw_message
+    return _DEFAULT_SAFE_ERROR_MESSAGE
 
 
 def _strip_required_deep(schema: Any) -> Any:
@@ -474,7 +574,7 @@ def _safe_correlation_id(
     handler: Any = None,
 ) -> str | None:
     """Scrub correlation ID if a misbehaving handler echoed the bearer credential."""
-    if cid is None:
+    if not isinstance(cid, str) or not cid:
         return None
     if credential is not None and cid == credential:
         return None
@@ -484,6 +584,14 @@ def _safe_correlation_id(
     return cid
 
 
+def _trusted_partition(context: Context[Any]) -> str:
+    attrs = getattr(context.identity, "attrs", None) or {}
+    partition = attrs.get("partition_id")
+    if partition is None:
+        partition = attrs.get("tenant_id")
+    return str(partition) if partition not in (None, "") else "default"
+
+
 async def _emit_audit_ack(
     sink: AuditSink | None,
     record: AuditRecord,
@@ -491,23 +599,23 @@ async def _emit_audit_ack(
     context: Context[Any] | None = None,
     clock: Clock | None = None,
     strict_deadline: bool = True,
+    cleanup_deadline_ms: int | None = None,
 ) -> tuple[bool, str | None]:
     if sink is None:
         return False, None
     dl_ms: int | None = None
-    if context is not None and clock is not None and context._governed_deadline_ms is not None:
+    if context is not None and clock is not None:
         raw_dl = context._governed_deadline_ms
         now = clock.monotonic_ms()
         if strict_deadline:
-            if now >= raw_dl:
-                return False, None
-            dl_ms = raw_dl
-        elif raw_dl > now:
-            dl_ms = raw_dl
+            if raw_dl is not None:
+                if now >= raw_dl:
+                    return False, None
+                dl_ms = raw_dl
         else:
-            # Post-dispatch outcome after Step 9 timeout: independent bounded cleanup budget
-            # (default 2,000 ms per invocation.md).
-            dl_ms = now + 2000
+            dl_ms = cleanup_deadline_ms if cleanup_deadline_ms is not None else now + _OUTCOME_AUDIT_CLEANUP_TIMEOUT_MS
+            if now >= dl_ms:
+                return False, None
     try:
         rec_coro = sink.record(record)
         r_task: asyncio.Task[Any] = asyncio.ensure_future(rec_coro)
@@ -543,6 +651,7 @@ async def _emit_audit_ack(
                 else:
                     for p in pending:
                         p.cancel()
+                        p.add_done_callback(_consume_task_result)
                     return False, None
             else:
                 ack = await r_task
@@ -681,6 +790,23 @@ def _raise_for_deadline_race(module_id: str, context: Context[Any], timeout_ms: 
     raise ExecutionCancelledError(reason=reason)
 
 
+def _check_before_dispatch(
+    module_id: str,
+    context: Context[Any],
+    clock: Clock,
+    deadline_ms: int | None,
+    timeout_ms: int,
+) -> None:
+    token = context.cancel_token
+    if deadline_ms is not None and clock.monotonic_ms() >= deadline_ms:
+        if token is None:
+            raise ModuleTimeoutError(module_id=module_id, timeout_ms=timeout_ms)
+        token.cancel("timeout")
+        _raise_for_deadline_race(module_id, context, timeout_ms)
+    if token is not None and token.is_cancelled:
+        _raise_for_deadline_race(module_id, context, timeout_ms)
+
+
 async def _admit_steps_1_to_6(
     *,
     registry: Registry,
@@ -699,9 +825,40 @@ async def _admit_steps_1_to_6(
 ) -> tuple[Any, ModuleAnnotations, GenerationHandle, InvocationSnapshot, AccessDecision, AccessDecision, str | None]:
     # Invocation guard: call-chain depth / cycle check when called nested.
     if context.call_chain:
-        guard_call_chain(
-            module_id, context.call_chain, max_call_depth=max_call_depth, max_module_repeat=max_module_repeat,
-        )
+        try:
+            guard_call_chain(
+                module_id, context.call_chain, max_call_depth=max_call_depth, max_module_repeat=max_module_repeat,
+            )
+        except ModuleError as chain_exc:
+            if not config.audit_disabled:
+                await _emit_audit(
+                    config.audit_sink,
+                    _make_audit_record(
+                        attempt_id=attempt_id,
+                        phase="outcome",
+                        context=context,
+                        module_id=module_id,
+                        handle=None,
+                        module_version=None,
+                        canonical_digest=None,
+                        redacted_inputs=None,
+                        redacted_output=None,
+                        auth_verdict="not_evaluated",
+                        auth_rule_id=None,
+                        auth_phase=None,
+                        approval_status="not_required",
+                        approval_correlation_id=None,
+                        execution_state="not_executed",
+                        outcome="error",
+                        error_code=chain_exc.code,
+                        start_ms=start_ms,
+                        clock=clock,
+                    ),
+                    context=context,
+                    clock=clock,
+                    strict_deadline=True,
+                )
+            raise
 
     # Step 1: Strip and validate credential format before any downstream step.
     business_inputs, credential = _extract_credential(inputs)
@@ -897,7 +1054,16 @@ async def _admit_steps_1_to_6(
     # Step 4: Declared pure input normalization (never sees credential).
     normalized = deepcopy(business_inputs)
     for normalizer in config.normalizers:
-        normalized = deepcopy(normalizer(module_id, normalized, context))
+        normalize_member: Callable[[str, dict[str, Any]], dict[str, Any]] | None = getattr(
+            normalizer, "normalize", None
+        )
+        if callable(normalize_member):
+            result = normalize_member(module_id, normalized)
+        elif callable(normalizer):
+            result = normalizer(module_id, normalized, context)
+        else:
+            raise InvalidInputError("Normalizer must implement normalize() or be callable")
+        normalized = deepcopy(result)
 
     # Revalidate principal frame after normalizers before Phase 2.
     if context.caller_id != initial_caller_id or _identity_projection(context) != initial_identity_proj:
@@ -1071,6 +1237,34 @@ async def _admit_steps_1_to_6(
 
     # Deferred MODULE_DISABLED check after allow_conditional passes Step 6.
     if not registry.is_enabled(module_id, version_slot=handle.version_slot):
+        if not config.audit_disabled:
+            await _emit_audit(
+                config.audit_sink,
+                _make_audit_record(
+                    attempt_id=attempt_id,
+                    phase="outcome",
+                    context=context,
+                    module_id=module_id,
+                    handle=handle,
+                    module_version=module_version,
+                    canonical_digest=snapshot.canonical_args_digest,
+                    redacted_inputs=snapshot.redacted_inputs,
+                    redacted_output=None,
+                    auth_verdict=p2_decision.verdict,
+                    auth_rule_id=p2_decision.rule_id or p1_decision.rule_id,
+                    auth_phase="post_validation",
+                    approval_status="not_required",
+                    approval_correlation_id=None,
+                    execution_state="not_executed",
+                    outcome="error",
+                    error_code="MODULE_DISABLED",
+                    start_ms=start_ms,
+                    clock=clock,
+                ),
+                context=context,
+                clock=clock,
+                strict_deadline=True,
+            )
         raise ModuleDisabledError(module_id=module_id)
 
     if record_step is not None:
@@ -1148,25 +1342,42 @@ async def _admit_steps_7_and_8(
 
     entry_scope = config.entry_scope
     entry_id = str(getattr(entry_scope, "entry_id", None) or "default")
-    revocation_epoch = int(getattr(entry_scope, "revocation_epoch", 0) or 0)
 
     ident = context.identity
     ident_attrs = getattr(ident, "attrs", None) or {}
-    raw_partition = ident_attrs.get("partition_id") or ident_attrs.get("tenant_id")
-    partition_id = str(raw_partition) if raw_partition not in (None, "") else "default"
+    partition_id = _trusted_partition(context)
+    revocation_epoch = getattr(entry_scope, "partition_revocation_epochs", {}).get(
+        partition_id, getattr(entry_scope, "revocation_epoch", 0)
+    )
 
     raw_roles = tuple(getattr(ident, "roles", ()) or ()) if ident is not None else ()
     raw_perms = ident_attrs.get("permissions") or ()
-    raw_scopes = ident_attrs.get("scopes") or ()
-    raw_chain = getattr(ident, "delegation_chain", ()) or ()
-    delegation_chain = tuple(
-        str(getattr(hop, "subject", hop)) for hop in raw_chain
-    ) if isinstance(raw_chain, (list, tuple)) else ()
+    ident_scopes = getattr(ident, "scopes", None) if ident is not None else None
+    raw_scopes = ident_scopes if ident_scopes is not None else (ident_attrs.get("scopes") or ())
+    raw_chain = getattr(ident, "delegation_chain", None)
+    if raw_chain is None and ident is not None and callable(getattr(ident, "_lineage", None)):
+        try:
+            raw_chain = tuple(reversed(ident._lineage()))
+        except Exception:
+            raw_chain = ()
+    if isinstance(raw_chain, (list, tuple)):
+        def _hop_id(hop: Any) -> str:
+            if hasattr(hop, "id"):
+                return str(hop.id)
+            if isinstance(hop, Mapping) and "id" in hop:
+                return str(hop["id"])
+            return str(getattr(hop, "subject", hop))
+
+        delegation_chain = tuple(_hop_id(hop) for hop in raw_chain)
+    else:
+        delegation_chain = ()
     auth_constraints: dict[str, Any] = {}
-    if getattr(ident, "issuer", None):
-        auth_constraints["issuer"] = str(ident.issuer)
-    if getattr(ident, "type", None):
-        auth_constraints["identity_type"] = str(ident.type)
+    issuer = getattr(ident, "issuer", None)
+    if issuer:
+        auth_constraints["issuer"] = str(issuer)
+    identity_type = getattr(ident, "type", None)
+    if identity_type:
+        auth_constraints["identity_type"] = str(identity_type)
 
     authority_scope = canonicalize_authority_scope(
         permissions=[str(p) for p in raw_perms] if isinstance(raw_perms, (list, tuple, set, frozenset)) else (),
@@ -1325,7 +1536,7 @@ async def _admit_steps_7_and_8(
                 strict_deadline=True,
             )
             raise ApprovalDeniedError(
-                ApprovalResult(status="rejected", reason=ver.reason or f"Approval {ver.status}"),
+                ApprovalResult(status="rejected", reason="Approval verification failed"),
                 module_id=module_id,
             )
         approval_status = "approved"
@@ -1347,6 +1558,8 @@ async def _admit_steps_7_and_8(
             canonical_args_digest=snapshot.canonical_args_digest,
             authority_key=snapshot.identity_projection,
             binding=binding,
+            attempt_id=attempt_id,
+            audit_required=not config.audit_disabled and config.audit_failure_policy == "fail_closed",
         )
         try:
             dl_ms = context._governed_deadline_ms
@@ -1424,12 +1637,14 @@ async def _admit_steps_7_and_8(
                 clock=clock,
             )
             if not config.audit_disabled:
+                cleanup_deadline_ms = clock.monotonic_ms() + _OUTCOME_AUDIT_CLEANUP_TIMEOUT_MS
                 pending_acked, pending_receipt = await _emit_audit_ack(
                     config.audit_sink,
                     pending_rec,
                     context=context,
                     clock=clock,
                     strict_deadline=False,
+                    cleanup_deadline_ms=cleanup_deadline_ms,
                 )
                 if config.audit_failure_policy == "fail_closed":
                     if not pending_acked:
@@ -1451,38 +1666,49 @@ async def _admit_steps_7_and_8(
                             details=recovery.to_dict(),
                             retryable=False,
                         )
-                    if config.approval_audit_coordinator is not None:
+                    confirmed = False
+                    coordinator = config.approval_audit_coordinator or config.approval_handler
+                    confirm: Callable[[str, str, str, str | None], Awaitable[AuditGateConfirmResult]] | None = (
+                        getattr(coordinator, "confirm_approval_audit", None)
+                    )
+                    if approval_correlation_id is not None and callable(confirm):
                         try:
-                            coord_res = await config.approval_audit_coordinator.confirm_approval_audit(
-                                approval_correlation_id or "",
-                                attempt_id,
-                                pending_rec.audit_id,
-                                pending_receipt,
+                            coord_res = await _await_with_cancellation(
+                                lambda: confirm(
+                                    approval_correlation_id,
+                                    attempt_id,
+                                    pending_rec.audit_id,
+                                    pending_receipt,
+                                ),
+                                None,
+                                None,
+                                clock=clock,
+                                deadline_ms=cleanup_deadline_ms,
                             )
-                            confirmed = bool(getattr(coord_res, "confirmed", False))
+                            confirmed = getattr(coord_res, "confirmed", False) is True
                         except Exception:
                             confirmed = False
-                        if not confirmed:
-                            recovery = AuditRecoveryPayload(
-                                audit_id=pending_rec.audit_id,
-                                attempt_id=attempt_id,
-                                trace_id=context.trace_id,
-                                idempotency_key=context.idempotency_key,
-                                execution_state="not_executed",
-                                executed=False,
-                                audit_status="recorded",
-                                module_outcome="unknown",
-                                retryable=False,
-                            )
-                            config.record_diagnostic(context, recovery)
-                            det = recovery.to_dict()
-                            det["activation_pending_reconcile"] = True
-                            raise ModuleError(
-                                code="AUDIT_PRE_DISPATCH_FAILED",
-                                message="Pending approval audit gate activation unconfirmed; reconcile approval store",
-                                details=det,
-                                retryable=False,
-                            )
+                    if not confirmed:
+                        recovery = AuditRecoveryPayload(
+                            audit_id=pending_rec.audit_id,
+                            attempt_id=attempt_id,
+                            trace_id=context.trace_id,
+                            idempotency_key=context.idempotency_key,
+                            execution_state="not_executed",
+                            executed=False,
+                            audit_status="recorded",
+                            module_outcome="unknown",
+                            retryable=False,
+                        )
+                        config.record_diagnostic(context, recovery)
+                        det = recovery.to_dict()
+                        det["activation_pending_reconcile"] = True
+                        raise ModuleError(
+                            code="AUDIT_PRE_DISPATCH_FAILED",
+                            message="Pending approval audit gate activation unconfirmed; reconcile approval store",
+                            details=det,
+                            retryable=False,
+                        )
             # Only the public audit identifier crosses the pending error boundary.
             safe_res = ApprovalResult(status="pending", audit_id=approval_correlation_id)
             raise ApprovalPendingError(safe_res, module_id=module_id)
@@ -1514,7 +1740,7 @@ async def _admit_steps_7_and_8(
                 clock=clock,
                 strict_deadline=False,
             )
-            raise ApprovalTimeoutError(res, module_id=module_id)
+            raise ApprovalTimeoutError(ApprovalResult(status="timeout"), module_id=module_id)
         else:
             await _emit_audit(
                 config.audit_sink,
@@ -1543,7 +1769,7 @@ async def _admit_steps_7_and_8(
                 clock=clock,
                 strict_deadline=False,
             )
-            raise ApprovalDeniedError(res, module_id=module_id)
+            raise ApprovalDeniedError(ApprovalResult(status="rejected"), module_id=module_id)
 
     # Fail fast with MODULE_TIMEOUT before Step 8 intent reservation if deadline already expired.
     if context._governed_deadline_ms is not None:
@@ -1595,11 +1821,6 @@ async def _admit_steps_7_and_8(
             max(0, context._governed_deadline_ms - clock.monotonic_ms())
             if context._governed_deadline_ms is not None
             else None
-        )
-        partition_id = (
-            str(context.identity.attrs.get("partition_id", "default"))
-            if context.identity is not None and isinstance(context.identity.attrs, dict)
-            else "default"
         )
         adm_view = AdmissionView(
             partition_id=partition_id,
@@ -1981,8 +2202,7 @@ async def _admit_steps_7_and_8(
                     err = ApprovalDeniedError(
                         ApprovalResult(
                             status="rejected",
-                            reason=getattr(consumed, "reason", None)
-                            or f"Approval consume failed ({getattr(consumed, 'status', 'rejected')})",
+                            reason="Approval consumption failed",
                         ),
                         module_id=module_id,
                     )
@@ -2315,6 +2535,7 @@ async def _settle_outcome(
                 executed=executed_bool,
                 audit_status="dropped_fail_open",
                 module_outcome=module_outcome,
+                commit_state=commit_state,
                 module_error_code=err_code,
                 retryable=False,
             )
@@ -2357,6 +2578,7 @@ async def _settle_outcome(
             executed=executed_bool,
             audit_status="recorded",
             module_outcome=module_outcome,
+            commit_state=commit_state,
             module_error_code=err_code,
             retryable=False,
         )
@@ -2502,12 +2724,12 @@ async def _open_step9_resources(
     attempt_id: str,
     generation: int,
     deadline_ms: int | None,
+    check_boundary: Callable[[], None],
     is_stream: bool,
-) -> tuple[list[Any], Any, str]:
+) -> tuple[list[Any], Any, CommitState]:
     """Open Step 9 ResourceFactories and optional UnitOfWorkFactory, binding scoped views to context."""
-    from types import MappingProxyType
     from apcore.cancel import CancelToken
-    from apcore.resources import ResourceScope
+    from apcore.resources import ResourceScope, make_readonly_resource_map
 
     if is_stream and config.unit_of_work_factory is not None:
         raise ModuleError(
@@ -2516,13 +2738,8 @@ async def _open_step9_resources(
             retryable=False,
         )
 
-    partition_id = (
-        str(context.identity.attrs.get("partition_id", "default"))
-        if context.identity is not None and isinstance(context.identity.attrs, dict)
-        else "default"
-    )
     r_scope = ResourceScope(
-        partition_id=partition_id,
+        partition_id=_trusted_partition(context),
         module_id=module_id,
         caller_id=context.caller_id,
         attempt_id=attempt_id,
@@ -2534,76 +2751,148 @@ async def _open_step9_resources(
     injected: dict[Any, Any] = {}
     uow: Any = None
     has_uow = config.unit_of_work_factory is not None
-    initial_commit_state = "not_started" if has_uow else "not_applicable"
+    initial_commit_state: CommitState = "not_started" if has_uow else "not_applicable"
 
     try:
         for factory in config.resource_factories:
-            if r_scope.cancel_token.is_cancelled:
-                raise ExecutionCancelledError(reason=r_scope.cancel_token.reason)
+            check_boundary()
             key = factory.inject_key
             if key in injected:
                 raise ValueError(f"Duplicate InjectKey registered: {key!r}")
-            for dep in getattr(factory, "depends_on", ()):
+            declared_deps = tuple(getattr(factory, "depends_on", ()))
+            for dep in declared_deps:
                 if dep not in injected:
                     raise ValueError(f"Missing dependency InjectKey {dep!r} for {key!r}")
-            res = factory.open(r_scope, MappingProxyType(injected))
+            res = factory.open(r_scope, make_readonly_resource_map(injected, declared_deps))
             r_lease = await res if inspect.isawaitable(res) else res
             opened.append(r_lease)
             injected[key] = r_lease.value
-            if r_scope.cancel_token.is_cancelled:
-                raise ExecutionCancelledError(reason=r_scope.cancel_token.reason)
+            check_boundary()
+    except ModuleTimeoutError as exc:
+        await _close_resource_leases(opened, reason="timeout")
+        exc._step9_commit_state = initial_commit_state
+        exc._step9_execution_state = "unknown" if opened else "not_executed"
+        raise
     except (ExecutionCancelledError, asyncio.CancelledError) as exc:
         await _close_resource_leases(opened, reason="cancelled")
         context._injected_resources = {}
         if isinstance(exc, ExecutionCancelledError):
+            exc._step9_commit_state = initial_commit_state
+            exc._step9_execution_state = "unknown" if opened else "not_executed"
             raise
-        raise ExecutionCancelledError(reason=r_scope.cancel_token.reason) from exc
+        err = ExecutionCancelledError(reason=r_scope.cancel_token.reason)
+        err._step9_commit_state = initial_commit_state
+        err._step9_execution_state = "unknown" if opened else "not_executed"
+        raise err from exc
     except Exception as exc:
         await _close_resource_leases(opened, reason="acquisition_failed")
         context._injected_resources = {}
-        raise ModuleError(
+        err = ModuleError(
             code="RESOURCE_ACQUISITION_FAILED",
             message="ResourceFactory acquisition failed",
-            retryable=True,
-        ) from exc
+            retryable=False,
+        )
+        err._step9_commit_state = initial_commit_state
+        err._step9_execution_state = "unknown"
+        raise err from exc
 
     if config.unit_of_work_factory is not None:
         try:
-            if r_scope.cancel_token.is_cancelled:
-                raise ExecutionCancelledError(reason=r_scope.cancel_token.reason)
             uow_factory = config.unit_of_work_factory
             key = uow_factory.inject_key
             if key in injected:
                 raise ValueError(f"Duplicate InjectKey for UnitOfWork: {key!r}")
-            for dep in getattr(uow_factory, "depends_on", ()):
+            declared_deps = tuple(getattr(uow_factory, "depends_on", ()))
+            for dep in declared_deps:
                 if dep not in injected:
                     raise ValueError(f"Missing dependency InjectKey {dep!r} for UnitOfWork {key!r}")
-            res = uow_factory.begin(r_scope, MappingProxyType(injected))
+            res = uow_factory.begin(r_scope, make_readonly_resource_map(injected, declared_deps))
             uow = await res if inspect.isawaitable(res) else res
-            # Bind ONLY the restricted business view (uow.value), never the UnitOfWork controller.
-            injected[key] = uow.value
-            if r_scope.cancel_token.is_cancelled:
-                try:
-                    rb = uow.rollback()
-                    if inspect.isawaitable(rb):
-                        await rb
-                except Exception:
-                    pass
-                raise ExecutionCancelledError(reason=r_scope.cancel_token.reason)
         except (ExecutionCancelledError, asyncio.CancelledError) as exc:
             await _close_resource_leases(opened, reason="cancelled")
             context._injected_resources = {}
             if isinstance(exc, ExecutionCancelledError):
+                exc._step9_commit_state = "not_started"
+                exc._step9_execution_state = "not_executed"
                 raise
-            raise ExecutionCancelledError(reason=r_scope.cancel_token.reason) from exc
+            err = ExecutionCancelledError(reason=r_scope.cancel_token.reason)
+            err._step9_commit_state = "not_started"
+            err._step9_execution_state = "not_executed"
+            raise err from exc
         except Exception as exc:
             await _close_resource_leases(opened, reason="acquisition_failed")
             context._injected_resources = {}
-            raise ModuleError(
+            err = ModuleError(
                 code="TRANSACTION_BEGIN_FAILED",
                 message="UnitOfWork begin failed",
-                retryable=True,
-            ) from exc
+                retryable=False,
+            )
+            err._step9_commit_state = "unknown"
+            err._step9_execution_state = "unknown"
+            raise err from exc
+
+        async def rollback_uow() -> str:
+            try:
+                guard = getattr(uow, "borrow_guard", None)
+                if guard is not None:
+                    await guard.seal_and_wait()
+                rb = uow.rollback()
+                if inspect.isawaitable(rb):
+                    rb = await rb
+                state = getattr(rb, "state", "unknown")
+                return state if state == "rolled_back" else "unknown"
+            except Exception:
+                return "unknown"
+
+        try:
+            check_boundary()
+            # Bind ONLY the restricted business view (uow.value), never the UnitOfWork controller.
+            injected[key] = uow.value
+            check_boundary()
+        except (ModuleTimeoutError, ExecutionCancelledError, asyncio.CancelledError) as exc:
+            rb_state = await rollback_uow()
+            await _close_resource_leases(opened, reason="timeout" if isinstance(exc, ModuleTimeoutError) else "cancelled")
+            context._injected_resources = {}
+            if rb_state != "rolled_back":
+                err = ModuleError(
+                    code="TRANSACTION_ROLLBACK_FAILED",
+                    message="UnitOfWork rollback confirmation failed; reconcile transaction state",
+                    retryable=False,
+                )
+                err._step9_commit_state = "unknown"
+                err._step9_execution_state = "unknown"
+                raise err from exc
+            cancel_err = (
+                exc
+                if isinstance(exc, (ModuleTimeoutError, ExecutionCancelledError))
+                else ExecutionCancelledError(reason=r_scope.cancel_token.reason)
+            )
+            cancel_err._step9_commit_state = "rolled_back"
+            cancel_err._step9_execution_state = "unknown"
+            if isinstance(exc, (ModuleTimeoutError, ExecutionCancelledError)):
+                raise cancel_err
+            raise cancel_err from exc
+        except Exception as exc:
+            rb_state = await rollback_uow()
+            await _close_resource_leases(opened, reason="acquisition_failed")
+            context._injected_resources = {}
+            if rb_state != "rolled_back":
+                err = ModuleError(
+                    code="TRANSACTION_ROLLBACK_FAILED",
+                    message="UnitOfWork rollback confirmation failed; reconcile transaction state",
+                    retryable=False,
+                )
+                err._step9_commit_state = "unknown"
+                err._step9_execution_state = "unknown"
+                raise err from exc
+            err = ModuleError(
+                code="TRANSACTION_BEGIN_FAILED",
+                message="UnitOfWork begin failed",
+                retryable=False,
+            )
+            err._step9_commit_state = "unknown"
+            err._step9_execution_state = "unknown"
+            raise err from exc
 
     context._injected_resources = {k.name if hasattr(k, "name") else str(k): v for k, v in injected.items()}
     return opened, uow, initial_commit_state
@@ -2735,45 +3024,15 @@ async def run_governed_call(
     initial_commit_state: Any = "not_started" if config.unit_of_work_factory is not None else "not_applicable"
 
     with lease:
-        # Check already-expired deadline BEFORE dispatch so expired calls never execute.
         deadline_ms, effective_timeout_ms = _execution_deadline(exec_ctx, clock, timeout_ms)
-        if deadline_ms is not None:
-            if clock.monotonic_ms() >= deadline_ms:
-                if budget_res is not None:
-                    budget_res.release()
-                if exec_ctx.cancel_token is not None:
-                    exec_ctx.cancel_token.cancel("timeout")
-                try:
-                    _raise_for_deadline_race(module_id, exec_ctx, effective_timeout_ms)
-                except Exception as dl_exc:
-                    try:
-                        _, final_err = await _settle_outcome(
-                            config=config,
-                                module_id=module_id,
-                            handle=handle,
-                            snapshot=snapshot,
-                            p1_decision=p1_decision,
-                            p2_decision=p2_decision,
-                            approval_status=approval_status,
-                            approval_correlation_id=approval_correlation_id,
-                            execution_state="not_executed",
-                            module_outcome="unknown",
-                            module_output=None,
-                            module_error=dl_exc,
-                            output_schema=None,
-                            context=exec_ctx,
-                            attempt_id=attempt_id,
-                            start_ms=start_ms,
-                            clock=clock,
-                            initial_commit_state=initial_commit_state,
-                        )
-                    finally:
-                        _release_permits_capacity(step8_permits)
-                    assert final_err is not None
-                    raise final_err from dl_exc
-
-        # Step 9.0 (W4): Acquire ResourceFactories & optional UnitOfWorkFactory before module.execute().
+        check_boundary = partial(
+            _check_before_dispatch, module_id, exec_ctx, clock, deadline_ms, effective_timeout_ms,
+        )
         try:
+            check_boundary()
+            if budget_res is not None:
+                budget_res.start()
+                exec_ctx._budget_reservation = budget_res
             opened_resources, uow, initial_commit_state = await _open_step9_resources(
                 config=config,
                 context=exec_ctx,
@@ -2781,11 +3040,29 @@ async def run_governed_call(
                 attempt_id=attempt_id,
                 generation=handle.generation,
                 deadline_ms=deadline_ms,
+                check_boundary=check_boundary,
                 is_stream=False,
             )
         except ModuleError as res_exc:
             if budget_res is not None:
                 budget_res.release()
+                budget_res.finish()
+                exec_ctx._budget_reservation = None
+            res_code = getattr(res_exc, "code", None)
+            res_commit_state = getattr(res_exc, "_step9_commit_state", initial_commit_state)
+            explicit_exec_state = getattr(res_exc, "_step9_execution_state", None)
+            if explicit_exec_state is not None:
+                res_exec_state: ExecutionState = explicit_exec_state
+            elif res_code in {
+                "RESOURCE_ACQUISITION_FAILED",
+                "TRANSACTION_BEGIN_FAILED",
+                "TRANSACTION_ROLLBACK_FAILED",
+            }:
+                res_exec_state = "unknown"
+            else:
+                res_exec_state = "not_executed"
+            if res_exec_state == "unknown":
+                res_exc.retryable = False
             try:
                 _, final_err = await _settle_outcome(
                     config=config,
@@ -2796,9 +3073,7 @@ async def run_governed_call(
                     p2_decision=p2_decision,
                     approval_status=approval_status,
                     approval_correlation_id=approval_correlation_id,
-                    execution_state="unknown"
-                    if getattr(res_exc, "code", None) in {"RESOURCE_ACQUISITION_FAILED", "TRANSACTION_BEGIN_FAILED"}
-                    else "not_executed",
+                    execution_state=res_exec_state,
                     module_outcome="cancelled" if isinstance(res_exc, ExecutionCancelledError) else "unknown",
                     module_output=None,
                     module_error=res_exc,
@@ -2807,30 +3082,12 @@ async def run_governed_call(
                     attempt_id=attempt_id,
                     start_ms=start_ms,
                     clock=clock,
-                    initial_commit_state=initial_commit_state,
+                    initial_commit_state=res_commit_state,
                 )
             finally:
                 _release_permits_capacity(step8_permits)
             assert final_err is not None
             raise final_err from res_exc
-
-        if budget_res is not None:
-            try:
-                budget_res.start()
-                exec_ctx._budget_reservation = budget_res
-            except BaseException:
-                if uow is not None:
-                    try:
-                        rb = uow.rollback()
-                        if inspect.isawaitable(rb):
-                            await rb
-                    except Exception:
-                        pass
-                await _close_resource_leases(opened_resources)
-                exec_ctx._injected_resources = {}
-                _release_permits_capacity(step8_permits)
-                budget_res.release()
-                raise
 
         exec_start_ms = clock.monotonic_ms()
         def finish_budget() -> None:
@@ -2838,6 +3095,7 @@ async def run_governed_call(
                 budget_res.finish()
                 exec_ctx._budget_reservation = None
 
+        work: asyncio.Task[Any] | None = None
         if exec_ctx.cancel_token is not None and exec_ctx.cancel_token.is_cancelled:
             execution_state = "not_executed"
             module_outcome = "cancelled"
@@ -2886,6 +3144,33 @@ async def run_governed_call(
                     _consume_task_result(work)
                 exec_ctx._governed_duration_ms = max(0, clock.monotonic_ms() - exec_start_ms)
 
+        borrow_guard = getattr(uow, "borrow_guard", None)
+        if borrow_guard is not None:
+            borrow_guard.seal()
+            if not defer_cleanup and borrow_guard.active_borrows:
+                try:
+                    await _await_with_cancellation(
+                        borrow_guard.seal_and_wait,
+                        exec_ctx.cancel_token,
+                        None,
+                        clock=clock,
+                        deadline_ms=deadline_ms,
+                    )
+                except (_AwaitDeadlineExpired, ExecutionCancelledError) as exc:
+                    if isinstance(exc, _AwaitDeadlineExpired):
+                        if exec_ctx.cancel_token is not None:
+                            exec_ctx.cancel_token.cancel("timeout")
+                        try:
+                            _raise_for_deadline_race(module_id, exec_ctx, effective_timeout_ms)
+                        except ModuleError as reason:
+                            exc = reason
+                    if module_error is None:
+                        module_error = exc
+                        module_error.retryable = False
+                        module_outcome = "cancelled" if isinstance(exc, ExecutionCancelledError) else "error"
+                    execution_state = "unknown"
+                    defer_cleanup = True
+
         close_reason = (
             "timeout"
             if isinstance(module_error, ModuleTimeoutError)
@@ -2901,10 +3186,13 @@ async def run_governed_call(
 
         async def finish_work() -> None:
             try:
-                await asyncio.gather(work, return_exceptions=True)
+                if work is not None:
+                    await asyncio.gather(work, return_exceptions=True)
             finally:
                 if deferred_uow is not None:
                     try:
+                        if borrow_guard is not None:
+                            await borrow_guard.seal_and_wait()
                         rb = deferred_uow.rollback()
                         if inspect.isawaitable(rb):
                             await rb
@@ -3136,7 +3424,23 @@ async def _await_stream_step(
             deferred_cleanup.append(task)
             pending.remove(task)
         if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+            # Give cooperative tasks one scheduling turn to unwind, but never await a
+            # non-cooperative awaitable (e.g. an approval handler that swallows
+            # CancelledError) indefinitely; detach remaining tasks and observe exceptions.
+            await asyncio.sleep(0)
+            still_pending = [item for item in pending if not item.done()]
+            for item in still_pending:
+                def _consume_detached(done_item: asyncio.Future[Any]) -> None:
+                    if not done_item.cancelled():
+                        try:
+                            done_item.exception()
+                        except BaseException:
+                            pass
+
+                item.add_done_callback(_consume_detached)
+            done_now = [item for item in pending if item.done()]
+            if done_now:
+                await asyncio.gather(*done_now, return_exceptions=True)
 
 
 async def run_governed_stream(
@@ -3270,43 +3574,14 @@ async def run_governed_stream(
 
     with lease:
         deadline_ms, effective_timeout_ms = _execution_deadline(exec_ctx, clock, timeout_ms)
-        if deadline_ms is not None and clock.monotonic_ms() >= deadline_ms:
-            if budget_res is not None:
-                budget_res.release()
-            if exec_ctx.cancel_token is not None:
-                exec_ctx.cancel_token.cancel("timeout")
-            try:
-                _raise_for_deadline_race(module_id, exec_ctx, effective_timeout_ms)
-            except Exception as dl_exc:
-                try:
-                    _, final_err = await _settle_outcome(
-                        config=config,
-                        module_id=module_id,
-                        handle=handle,
-                        snapshot=snapshot,
-                        p1_decision=p1_decision,
-                        p2_decision=p2_decision,
-                        approval_status=approval_status,
-                        approval_correlation_id=approval_correlation_id,
-                        execution_state="not_executed",
-                        module_outcome="unknown",
-                        module_output=None,
-                        module_error=dl_exc,
-                        output_schema=None,
-                        context=exec_ctx,
-                        attempt_id=attempt_id,
-                        start_ms=start_ms,
-                        clock=clock,
-                        audit_observer=audit_observer,
-                        stream_observation=stream_observation,
-                    )
-                finally:
-                    _release_permits_capacity(step8_permits)
-                assert final_err is not None
-                raise final_err from dl_exc
-
-        # Step 9.0 (W4): Open ResourceFactories across stream producer lifetime.
+        check_boundary = partial(
+            _check_before_dispatch, module_id, exec_ctx, clock, deadline_ms, effective_timeout_ms,
+        )
         try:
+            check_boundary()
+            if budget_res is not None:
+                budget_res.start()
+                exec_ctx._budget_reservation = budget_res
             opened_resources, _, _ = await _open_step9_resources(
                 config=config,
                 context=exec_ctx,
@@ -3314,11 +3589,22 @@ async def run_governed_stream(
                 attempt_id=attempt_id,
                 generation=handle.generation,
                 deadline_ms=deadline_ms,
+                check_boundary=check_boundary,
                 is_stream=True,
             )
         except ModuleError as res_exc:
             if budget_res is not None:
                 budget_res.release()
+                budget_res.finish()
+                exec_ctx._budget_reservation = None
+            if getattr(res_exc, "_step9_execution_state", None) is not None:
+                stream_res_exec: ExecutionState = res_exc._step9_execution_state
+            elif getattr(res_exc, "code", None) in {"RESOURCE_ACQUISITION_FAILED", "TRANSACTION_BEGIN_FAILED"}:
+                stream_res_exec = "unknown"
+            else:
+                stream_res_exec = "not_executed"
+            if stream_res_exec == "unknown":
+                res_exc.retryable = False
             try:
                 _, final_err = await _settle_outcome(
                     config=config,
@@ -3329,9 +3615,7 @@ async def run_governed_stream(
                     p2_decision=p2_decision,
                     approval_status=approval_status,
                     approval_correlation_id=approval_correlation_id,
-                    execution_state="unknown"
-                    if getattr(res_exc, "code", None) in {"RESOURCE_ACQUISITION_FAILED", "TRANSACTION_BEGIN_FAILED"}
-                    else "not_executed",
+                    execution_state=stream_res_exec,
                     module_outcome="cancelled" if isinstance(res_exc, ExecutionCancelledError) else "unknown",
                     module_output=None,
                     module_error=res_exc,
@@ -3342,26 +3626,18 @@ async def run_governed_stream(
                     clock=clock,
                     audit_observer=audit_observer,
                     stream_observation=stream_observation,
+                    initial_commit_state=getattr(res_exc, "_step9_commit_state", "not_applicable"),
                 )
             finally:
                 _release_permits_capacity(step8_permits)
             assert final_err is not None
             raise final_err from res_exc
 
-        if budget_res is not None:
-            try:
-                budget_res.start()
-                exec_ctx._budget_reservation = budget_res
-            except BaseException:
-                await _close_resource_leases(opened_resources)
-                exec_ctx._injected_resources = {}
-                _release_permits_capacity(step8_permits)
-                budget_res.release()
-                raise
-
         exec_start_ms = clock.monotonic_ms()
         agen: Any = None
         pending_producer_steps: list[asyncio.Future[Any]] = []
+        close_reason = "completed"
+        generator_exit = False
 
         async def close_producer() -> None:
             producer = agen
@@ -3385,7 +3661,7 @@ async def run_governed_stream(
                 await close_producer()
             finally:
                 try:
-                    await _close_resource_leases(opened_resources)
+                    await _close_resource_leases(opened_resources, reason=close_reason)
                 finally:
                     exec_ctx._injected_resources = {}
                     _release_permits_capacity(step8_permits)
@@ -3452,7 +3728,7 @@ async def run_governed_stream(
             module_error = ExecutionCancelledError(reason="caller_cancelled")
             execution_state = "unknown"
             module_outcome = "cancelled"
-            raise
+            generator_exit = True
         except ModuleTimeoutError as exc:
             # 0.35 W1/W2 contract: once dispatched (execution_state=unknown), top-level
             # retryable MUST be False even when annotations.idempotent=True.
@@ -3485,6 +3761,15 @@ async def run_governed_stream(
                         module_outcome = "error"
                 finally:
                     finish_budget()
+            close_reason = (
+                "timeout"
+                if isinstance(module_error, ModuleTimeoutError)
+                else "cancelled"
+                if isinstance(module_error, ExecutionCancelledError)
+                else "error"
+                if module_error is not None
+                else "completed"
+            )
             exec_ctx._governed_duration_ms = max(0, clock.monotonic_ms() - exec_start_ms)
             try:
                 validated_output, final_err = await _settle_outcome(
@@ -3518,13 +3803,16 @@ async def run_governed_stream(
                         stream_observation.deferred_cleanup = cleanup
                 else:
                     try:
-                        await _close_resource_leases(opened_resources)
+                        await _close_resource_leases(opened_resources, reason=close_reason)
                     finally:
                         exec_ctx._injected_resources = {}
                         _release_permits_capacity(step8_permits)
         if final_err is not None:
             if stream_observation is not None and not callable(stream_fn):
                 stream_observation.output = None
-            raise final_err
+            if not generator_exit or isinstance(final_err, AuditPostCommitError):
+                raise final_err
+        if generator_exit:
+            return
         if not callable(stream_fn) and validated_output is not None:
             yield deepcopy(validated_output)

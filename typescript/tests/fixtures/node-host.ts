@@ -11,7 +11,6 @@ import { Executor } from '../../src/executor.js';
 import { ExecutorSettings } from '../../src/executor-settings.js';
 import { createRedactionRules } from '../../src/utils/redaction-rules.js';
 import type { LifecycleCallbacks } from '../../src/lifecycle.js';
-import type { Middleware } from '../../src/middleware/index.js';
 import type { ExecutionPolicy } from '../../src/policy.js';
 import { createNodeLifecycleCallbacks } from './node-lifecycle.js';
 import { createRegistryFilesystem, type RegistryFilesystem } from './node-registry-filesystem.js';
@@ -642,7 +641,7 @@ export interface LegacyAPCoreOptions {
   auditSink?: AuditSink | null;
   auditFailurePolicy?: AuditFailurePolicy;
   clock?: Clock | null;
-  middlewares?: readonly Middleware[];
+  middlewares?: readonly unknown[];
 }
 
 /** @internal Translate the outgoing Node assembly config into runtime settings. */

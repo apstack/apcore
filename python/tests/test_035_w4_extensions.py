@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from apcore import CallBudget
 from apcore.approval import (
     ApprovalConsumeResult,
     ApprovalRequest,
@@ -40,6 +41,7 @@ from apcore.resources import (
     PermitOutcomeFacts,
     ResourceScope,
     RollbackResult,
+    ScopedBorrowGuard,
 )
 
 
@@ -72,6 +74,141 @@ class _SimpleModule:
 class _StreamModule(_SimpleModule):
     async def stream(self, inputs: dict[str, Any], context: Context[Any]):
         yield await self._fn(inputs, context)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("failure", ["budget", "deadline"])
+async def test_pre_dispatch_failures_settle_without_entering_module(stream: bool, failure: str) -> None:
+    clock = FakeClock()
+    activity: list[str] = []
+
+    class Lease:
+        value = "sample"
+
+        async def close(self, reason: CloseReason) -> None:
+            activity.append(f"close:{reason}")
+
+    class Factory:
+        inject_key = InjectKey("sample", str)
+        depends_on = ()
+
+        async def open(self, scope: ResourceScope, resources: Mapping[Any, Any]) -> Lease:
+            activity.append("open")
+            clock.advance(10)
+            return Lease()
+
+    class TransactionFactory:
+        inject_key = InjectKey("transaction", str)
+        depends_on = ()
+
+        async def begin(self, scope: ResourceScope, resources: Mapping[Any, Any]) -> Any:
+            pytest.fail("Budget or deadline rejection must precede transaction begin")
+
+    async def run(inputs: dict[str, Any], context: Context[Any]) -> dict[str, Any]:
+        pytest.fail("Budget or deadline rejection must precede module execution")
+
+    registry = Registry()
+    mod = _StreamModule if stream else _SimpleModule
+    registry.register("mod.boundary", mod(run))
+    audit = InMemoryAuditSink()
+    executor = Executor(
+        registry,
+        authorizer=_AllowAuthorizer(),
+        audit_sink=audit,
+        resource_factories=[Factory()],
+        unit_of_work_factory=None if stream else TransactionFactory(),
+        settings=ExecutorSettings(global_timeout_ms=10),
+        clock=clock,
+    )
+    context = _ctx(clock)
+    if failure == "budget":
+        budget = CallBudget(max_cost=0, estimated_costs={"mod.boundary": 1})
+        context = context.with_budget(budget)
+    with pytest.raises(ModuleError) as caught:
+        if stream:
+            async for _ in executor.stream("mod.boundary", {"x": 1}, context=context):
+                pytest.fail("Rejected stream must not emit chunks")
+        else:
+            await executor.call_async("mod.boundary", {"x": 1}, context=context)
+    expected_code = "CALL_BUDGET_EXCEEDED" if failure == "budget" else "MODULE_TIMEOUT"
+    assert caught.value.code == expected_code
+    assert [(record.phase, record.error_code) for record in audit.records] == [
+        ("intent", None), ("outcome", expected_code),
+    ]
+    if failure == "budget":
+        assert activity == []
+        assert budget.snapshot().calls_reserved == budget.snapshot().calls_used == 0
+        assert audit.records[-1].execution_state == "not_executed"
+    else:
+        assert activity == ["open", "close:timeout"]
+
+
+@pytest.mark.parametrize("times_out", [False, True])
+async def test_transaction_waits_for_active_borrow_before_finalization(times_out: bool) -> None:
+    clock = FakeClock()
+    sealed = asyncio.Event()
+    finalizations: list[str] = []
+
+    class ObservableBorrowGuard(ScopedBorrowGuard):
+        def seal(self) -> None:
+            super().seal()
+            sealed.set()
+
+    guard = ObservableBorrowGuard()
+
+    class Transaction:
+        value = "view"
+        borrow_guard = guard
+
+        async def commit(self) -> CommitResult:
+            assert guard.is_sealed and guard.active_borrows == 0
+            finalizations.append("commit")
+            return CommitResult(state="committed")
+
+        async def rollback(self) -> RollbackResult:
+            assert guard.is_sealed and guard.active_borrows == 0
+            finalizations.append("rollback")
+            return RollbackResult(state="rolled_back")
+
+    class TransactionFactory:
+        inject_key = InjectKey("transaction", str)
+        depends_on = ()
+
+        async def begin(self, scope: ResourceScope, resources: Mapping[Any, Any]) -> Transaction:
+            return Transaction()
+
+    async def run(inputs: dict[str, Any], context: Context[Any]) -> dict[str, Any]:
+        guard.enter()
+        return {"y": inputs["x"]}
+
+    registry = Registry()
+    registry.register("mod.borrowed", _SimpleModule(run))
+    executor = Executor(
+        registry,
+        authorizer=_AllowAuthorizer(),
+        audit_sink=InMemoryAuditSink(),
+        unit_of_work_factory=TransactionFactory(),
+        settings=ExecutorSettings(global_timeout_ms=10),
+        clock=clock,
+    )
+    task = asyncio.create_task(executor.invoke("mod.borrowed", {"x": 1}, context=_ctx(clock)))
+    try:
+        await asyncio.wait_for(sealed.wait(), 1)
+        assert finalizations == [] and not task.done()
+        if times_out:
+            clock.advance(10)
+            outcome = await asyncio.wait_for(task, 1)
+            assert outcome.status == "timed_out"
+            assert outcome.commit_state == "unknown"
+            assert executor.active_attempts_count > 0
+            assert finalizations == []
+    finally:
+        guard.exit()
+    outcome = await asyncio.wait_for(task, 1)
+    await asyncio.wait_for(executor.wait_for_active_attempts(), 1)
+    assert finalizations == (["rollback"] if times_out else ["commit"])
+    if not times_out:
+        assert outcome.commit_state == "committed"
 
 
 # ---------------------------------------------------------------------------
@@ -142,9 +279,126 @@ class _PendingApprovalHandler:
         return ApprovalConsumeResult(consumed=True, status="consumed")
 
 
+@pytest.mark.parametrize("confirmation", ["stall", "malformed"])
+async def test_pending_confirmation_fails_closed(confirmation: str) -> None:
+    clock = FakeClock()
+    entered = asyncio.Event()
+
+    class Audit(InMemoryAuditSink):
+        async def record(self, entry: AuditRecord) -> Any:
+            if entry.phase == "outcome":
+                clock.advance(1500)
+            return await super().record(entry)
+
+    class Coordinator:
+        async def confirm_approval_audit(self, *_args: Any) -> AuditGateConfirmResult:
+            entered.set()
+            if confirmation == "malformed":
+                return AuditGateConfirmResult(confirmed="indeterminate")  # type: ignore[arg-type]
+            await asyncio.Future()
+            pytest.fail("Indeterminate confirmation cannot produce a receipt")
+
+    async def run(inputs: dict[str, Any], context: Context[Any]) -> dict[str, Any]:
+        pytest.fail("Pending approval cannot enter the module")
+
+    registry = Registry()
+    registry.register("mod.confirm", _SimpleModule(run, annotations=ModuleAnnotations(requires_approval=True)))
+    executor = Executor(
+        registry,
+        authorizer=_AllowAuthorizer(),
+        audit_sink=Audit(),
+        approval_handler=_PendingApprovalHandler(),
+        approval_audit_coordinator=Coordinator(),
+        clock=clock,
+    )
+    task = asyncio.create_task(executor.invoke("mod.confirm", {"x": 1}, context=_ctx(clock)))
+    await asyncio.wait_for(entered.wait(), 1)
+    if confirmation == "stall":
+        clock.advance(500)
+    result = await asyncio.wait_for(task, 1)
+    assert result.error.code == "AUDIT_PRE_DISPATCH_FAILED"
+    assert result.executed is False
+    assert result.recovery.action == "reconcile"
+
+
+@pytest.mark.parametrize("decision", ["pending", "rejected", "timeout"])
+async def test_approval_errors_publish_only_safe_decision_data(decision: str) -> None:
+    class Handler(_PendingApprovalHandler):
+        async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
+            return ApprovalResult(status=decision, reason="private fixture note", metadata={"fixture": "internal"})
+
+    async def run(inputs: dict[str, Any], context: Context[Any]) -> dict[str, Any]:
+        pytest.fail("Unapproved module must never execute")
+
+    registry = Registry()
+    registry.register("mod.review", _SimpleModule(run, annotations=ModuleAnnotations(requires_approval=True)))
+    executor = Executor(registry, authorizer=_AllowAuthorizer(), approval_handler=Handler(), audit_disabled=True)
+    if decision == "pending":
+        result = await executor.invoke("mod.review", {"x": 1}, context=_ctx())
+        assert result.status == "pending_approval"
+        assert result.approval.approval_correlation_id is None
+        assert result.recovery.action == "await_approval"
+    else:
+        with pytest.raises(ModuleError) as caught:
+            await executor.call_async("mod.review", {"x": 1}, context=_ctx())
+        expected_code = "APPROVAL_DENIED" if decision == "rejected" else "APPROVAL_TIMEOUT"
+        assert caught.value.code == expected_code
+        assert caught.value.result.reason is None
+        assert not caught.value.result.metadata
+
+
 class _FailingAuditSink:
     async def append(self, record: AuditRecord) -> None:
         raise RuntimeError("audit storage offline")
+
+
+async def test_trusted_tenant_partition_is_shared_by_approval_and_execution() -> None:
+    partitions: list[str] = []
+
+    class Handler(_PendingApprovalHandler):
+        async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
+            partitions.append(request.binding.scope.partition_id)
+            return ApprovalResult(status="approved")
+
+    class Guard:
+        def acquire(self, view: AdmissionView) -> Any:
+            partitions.append(view.partition_id)
+            return self
+
+        def record_outcome(self, facts: PermitOutcomeFacts) -> None:
+            pass
+
+        def release_capacity(self) -> None:
+            pass
+
+    class Factory:
+        inject_key = InjectKey("tenant.resource", str)
+        depends_on = ()
+        value = "resource"
+
+        async def open(self, scope: ResourceScope, resources: Mapping[Any, Any]) -> Any:
+            partitions.append(scope.partition_id)
+            return self
+
+        async def close(self, reason: CloseReason) -> None:
+            pass
+
+    async def run(inputs: dict[str, Any], context: Context[Any]) -> dict[str, Any]:
+        return {"y": inputs["x"]}
+
+    registry = Registry()
+    registry.register("mod.partition", _SimpleModule(run, annotations=ModuleAnnotations(requires_approval=True)))
+    executor = Executor(
+        registry,
+        authorizer=_AllowAuthorizer(),
+        approval_handler=Handler(),
+        audit_disabled=True,
+        admission_guards=[Guard()],
+        resource_factories=[Factory()],
+    )
+    context = Context.create(identity=Identity(id="test", attrs={"tenant_id": "tenant-a"}))
+    assert await executor.call_async("mod.partition", {"x": 1}, context=context) == {"y": 1}
+    assert partitions == ["tenant-a"] * 3
 
 
 @pytest.mark.asyncio
@@ -555,4 +809,3 @@ async def test_w5_iv19_real_step_timed_trace_and_public_lifecycle_compose() -> N
     assert rep.status == "completed"
     assert rep.event_flush == "completed"
     assert seen_ids == [source.operation_id]
-

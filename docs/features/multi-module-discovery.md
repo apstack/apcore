@@ -13,7 +13,8 @@ Give each module its own canonical ID and register it through the public Registr
 
 === "Python"
     ```python
-    from apcore import Registry, module
+    from apcore import Registry
+    from apcore.decorator import module
 
     registry = Registry()
 

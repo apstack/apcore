@@ -672,6 +672,7 @@ impl DrainGuard<'_> {
             core: Arc::clone(self.core),
             name: self.name.to_owned(),
             references: Arc::clone(&self.references),
+            armed: true,
         };
         Some((removed, completion))
     }
@@ -710,11 +711,20 @@ struct RemovalCompletion {
     core: Arc<RwLock<RegistryCore>>,
     name: String,
     references: Arc<ModuleReferences>,
+    armed: bool,
+}
+
+impl RemovalCompletion {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for RemovalCompletion {
     fn drop(&mut self) {
-        self.references.complete_removal(&self.core, &self.name);
+        if self.armed {
+            self.references.complete_removal(&self.core, &self.name);
+        }
     }
 }
 
@@ -2447,7 +2457,7 @@ impl Registry {
                 event,
             });
             // Keep pending_removals tracking active until PendingRemoval finishes on last lease drop.
-            std::mem::forget(completion);
+            completion.disarm();
             references.finish_removal(false);
             return Ok(false);
         }
@@ -2837,6 +2847,11 @@ impl Registry {
                     return Some(found.module.clone());
                 }
             }
+            return core
+                .descriptors
+                .get(module_id)
+                .filter(|descriptor| descriptor.version == slot)
+                .and_then(|_| core.modules.get(module_id).cloned());
         }
         core.modules.get(module_id).cloned()
     }

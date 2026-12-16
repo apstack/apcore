@@ -29,9 +29,7 @@ use apcore::errors::ModuleError;
 use apcore::executor::Executor;
 use apcore::module::{Module, ModuleAnnotations};
 use apcore::registry::registry::{ModuleDescriptor, Registry, DEFAULT_MODULE_VERSION};
-use apcore::{
-    AllowAllAuthorizer, ExecutionPolicy, GovernedConfig, InMemoryAuditSink, PolicyRule,
-};
+use apcore::{AllowAllAuthorizer, ExecutionPolicy, GovernedConfig, InMemoryAuditSink, PolicyRule};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 

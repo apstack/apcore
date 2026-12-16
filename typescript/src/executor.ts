@@ -22,6 +22,7 @@ import {
 import type { Clock } from './clock.js';
 import { Context } from './context.js';
 import type { BoundDeclaration } from './declaration-invocation.js';
+import type { EntryScope } from './entry.js';
 import {
   ContextBindingError,
   ErrorCodes,
@@ -29,7 +30,7 @@ import {
   ModuleError,
   ModuleNotFoundError,
 } from './errors.js';
-import { DEFAULT_STREAM_MERGE_DEPTH, ExecutorSettings } from './executor-settings.js';
+import { ExecutorSettings } from './executor-settings.js';
 import {
   type GovernedConfig,
   type InputNormalizer,
@@ -47,6 +48,7 @@ import { snapshotRegistryData } from './registry/metadata-pure.js';
 import { MAX_MODULE_ID_LENGTH, MODULE_ID_PATTERN } from './registry/registry.js';
 import type { Registry } from './registry/registry.js';
 import type { ModuleDescriptor } from './registry/types.js';
+import type { AdmissionGuard, OutcomeObserver, ResourceFactory, UnitOfWorkFactory } from './resources.js';
 import { governanceUnion } from './schema/annotations.js';
 import { sourceSchemaFor } from './schema/loader-pure.js';
 import {
@@ -54,6 +56,7 @@ import {
   type StreamExecution,
   createStreamExecution,
 } from './stream-completion.js';
+import { isMergeRecord } from './utils/chunk-merge.js';
 import {
   type RedactionReferenceContext,
   createRedactionReferenceContext,
@@ -288,57 +291,7 @@ function redactSecretPrefixInList(items: unknown[]): void {
   }
 }
 
-function isMergeRecord(value: unknown): value is Record<string, unknown> {
-  if (value === null || typeof value !== 'object') return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === null || proto === Object.prototype;
-}
-
-function copyChunkValue(value: unknown, active = new Map<object, unknown>()): unknown {
-  if (!Array.isArray(value) && !isMergeRecord(value)) return value;
-  if (active.has(value)) return active.get(value);
-  const copy: Record<string, unknown> | unknown[] = Array.isArray(value)
-    ? new Array(value.length)
-    : {};
-  active.set(value, copy);
-  for (const [key, item] of Object.entries(value)) {
-    Object.defineProperty(copy, key, {
-      value: copyChunkValue(item, active),
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    });
-  }
-  active.delete(value);
-  return copy;
-}
-
-export function deepMergeChunk(
-  base: Record<string, unknown>,
-  overlay: Record<string, unknown>,
-  depth = 0,
-  maxDepth: number = DEFAULT_STREAM_MERGE_DEPTH,
-): void {
-  for (const [key, value] of Object.entries(overlay)) {
-    if (
-      depth < maxDepth &&
-      Object.hasOwn(base, key) &&
-      isMergeRecord(base[key]) &&
-      isMergeRecord(value)
-    ) {
-      deepMergeChunk(base[key] as Record<string, unknown>, value, depth + 1, maxDepth);
-    } else {
-      // At the depth cap, replace rather than recurse. Define own data keys
-      // directly so JSON properties cannot invoke inherited setters.
-      Object.defineProperty(base, key, {
-        value: copyChunkValue(value),
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
-    }
-  }
-}
+export { deepMergeChunk } from './utils/chunk-merge.js';
 
 /**
  * Bind the Executor to a Context, tolerating both the current public method
@@ -354,6 +307,14 @@ function bindExecutorToCtx<C>(ctx: C, executor: unknown): C {
   ) as C;
 }
 
+export interface ExecutionExtensions {
+  readonly normalizers: readonly InputNormalizer[];
+  readonly admissionGuards: readonly AdmissionGuard[];
+  readonly resourceFactories: readonly ResourceFactory[];
+  readonly unitOfWorkFactory: UnitOfWorkFactory | null;
+  readonly outcomeObservers: readonly OutcomeObserver[];
+}
+
 export class Executor {
   private _registry: Registry;
   private readonly _settings: ExecutorSettings;
@@ -361,10 +322,10 @@ export class Executor {
   private _capabilitySearchProvider: CapabilitySearchProvider | null = null;
   private readonly _capabilityCursors = new CapabilityCursorStore();
   private readonly _coreObservers = new ObserverRegistry();
-  private readonly _callbackIds = new WeakMap<object, number>();
-  private _nextCallbackId = 0;
   private readonly _governedConfig: GovernedConfig;
   private readonly _activeAttempts = new Set<Promise<unknown>>();
+  private _extensionsSealed = false;
+  private _assemblyOutcomeObservers: readonly unknown[];
 
   constructor(options: {
     registry: Registry;
@@ -433,7 +394,7 @@ export class Executor {
       approvalHandler,
       policy: options.policy ?? null,
       clock: options.clock ?? null,
-      normalizers: options.normalizers ?? [],
+      normalizers: [...(options.normalizers ?? [])],
       lastDiagnostic: null,
       localZeroConfig: Boolean(options.localZeroConfig),
       auditDisabled: Boolean(options.auditDisabled),
@@ -444,6 +405,7 @@ export class Executor {
       approvalAuditCoordinator: options.approvalAuditCoordinator ?? null,
       entryScope: options.entryScope ?? null,
     };
+    this._assemblyOutcomeObservers = this._governedConfig.outcomeObservers ?? [];
     this.setCapabilitySearchProvider(options.capabilitySearchProvider ?? null);
   }
 
@@ -453,11 +415,24 @@ export class Executor {
 
   /** Describe the fixed governed strategy. */
   describePipeline(): StrategyInfo {
+    const steps = [
+      'context_creation',
+      'module_lookup',
+      'pre_execute_authorization',
+      'input_normalization',
+      'input_validation',
+      'post_validation_authorization',
+      'approval_verification',
+      'dispatch_admission',
+      'execute',
+      'output_validation',
+      'audit_outcome',
+    ];
     return {
       name: 'governed',
-      stepCount: 0,
-      stepNames: [],
-      description: 'governed',
+      stepCount: steps.length,
+      stepNames: steps,
+      description: 'Fixed governed execution pipeline',
     };
   }
 
@@ -716,6 +691,54 @@ export class Executor {
     return this._coreObservers.remove(observer);
   }
 
+  /** Snapshot the typed extensions installed on this executor. */
+  get executionExtensions(): ExecutionExtensions {
+    const config = this._governedConfig;
+    return Object.freeze({
+      normalizers: Object.freeze([...config.normalizers]),
+      admissionGuards: Object.freeze([...((config.admissionGuards ?? []) as readonly AdmissionGuard[])]),
+      resourceFactories: Object.freeze([...((config.resourceFactories ?? []) as readonly ResourceFactory[])]),
+      unitOfWorkFactory: (config.unitOfWorkFactory ?? null) as UnitOfWorkFactory | null,
+      outcomeObservers: Object.freeze([...((config.outcomeObservers ?? []) as readonly OutcomeObserver[])]),
+    });
+  }
+
+  /** Configure typed extensions during assembly, before the first invocation or preflight. */
+  configureExecutionExtensions(options: Partial<ExecutionExtensions>): void {
+    if (this._extensionsSealed) {
+      throw new ModuleError(
+        'CONFIG_INVALID',
+        'Cannot change execution extensions after execution or binding has started',
+        {},
+        undefined,
+        undefined,
+        false,
+      );
+    }
+    const config = this._governedConfig;
+    if (options.normalizers !== undefined) config.normalizers = [...options.normalizers];
+    if (options.admissionGuards !== undefined) config.admissionGuards = [...options.admissionGuards];
+    if (options.resourceFactories !== undefined) config.resourceFactories = [...options.resourceFactories];
+    if (options.unitOfWorkFactory !== undefined) config.unitOfWorkFactory = options.unitOfWorkFactory;
+    if (options.outcomeObservers !== undefined) {
+      const attached = (config.outcomeObservers ?? []).filter(
+        (observer) => !this._assemblyOutcomeObservers.includes(observer),
+      );
+      this._assemblyOutcomeObservers = [...options.outcomeObservers];
+      config.outcomeObservers = [...this._assemblyOutcomeObservers, ...attached];
+    }
+  }
+
+  /** Freeze the extension assembly before publishing a host entry. */
+  sealExecutionExtensions(): void {
+    this._extensionsSealed = true;
+  }
+
+  /** Whether this executor enforces exactly this entry scope. */
+  isBoundToEntryScope(scope: EntryScope): boolean {
+    return this._governedConfig.entryScope === scope;
+  }
+
   /** Attach a read-only Step 11 OutcomeObserver (isolated; cannot mutate outputs). */
   addOutcomeObserver(observer: { observe(redactedOutcome: unknown): void }): Executor {
     if (!observer || typeof observer.observe !== 'function') {
@@ -839,6 +862,7 @@ export class Executor {
     versionHint: string | null | undefined,
     declaration?: BoundDeclaration,
   ): Promise<[Record<string, unknown>, PipelineTrace]> {
+    this.sealExecutionExtensions();
     try {
       this._validateModuleId(moduleId);
     } catch (err) {
@@ -1022,9 +1046,7 @@ export class Executor {
                 facts?.approvalCorrelationId ??
                 (typeof details['approval_correlation_id'] === 'string'
                   ? details['approval_correlation_id']
-                  : typeof details['audit_id'] === 'string'
-                    ? details['audit_id']
-                    : `corr-${uuidv4().slice(0, 12)}`),
+                  : null),
             }
           : undefined;
       const extraDiagnostics =
@@ -1118,32 +1140,43 @@ export class Executor {
     versionHint?: string | null,
     tracker?: StreamCompletionTracker,
   ): AsyncGenerator<Record<string, unknown>> {
-    try {
-      this._validateModuleId(moduleId);
-    } catch (err) {
-      this._coreObservers.notify(
-        createObservationEvent('executor.call_failed', moduleId, {
-          errorCode: err instanceof ModuleError ? err.code : null,
-          traceId: context?.traceId ?? null,
-        }),
-      );
-      throw err;
-    }
-    let ctx = context ?? Context.create();
-    ctx = bindExecutorToCtx(ctx, this);
-    const settings = this._settingsForInvocation();
-    yield* runGovernedStream({
-      registry: this._registry,
-      config: this._governedConfig,
-      redactFn: (data, schema) => redactSensitive(data, schema ?? {}, settings.auditRedaction),
-      moduleId,
-      inputs,
-      context: ctx,
-      versionHint,
-      ...settings,
-      mergeDepthCap: settings.maxStreamMergeDepth,
-      observation: tracker,
+    this.sealExecutionExtensions();
+    let resolveAttempt!: () => void;
+    const attempt = new Promise<void>((resolve) => {
+      resolveAttempt = resolve;
     });
+    this._activeAttempts.add(attempt);
+    try {
+      try {
+        this._validateModuleId(moduleId);
+      } catch (err) {
+        this._coreObservers.notify(
+          createObservationEvent('executor.call_failed', moduleId, {
+            errorCode: err instanceof ModuleError ? err.code : null,
+            traceId: context?.traceId ?? null,
+          }),
+        );
+        throw err;
+      }
+      let ctx = context ?? Context.create();
+      ctx = bindExecutorToCtx(ctx, this);
+      const settings = this._settingsForInvocation();
+      yield* runGovernedStream({
+        registry: this._registry,
+        config: this._governedConfig,
+        redactFn: (data, schema) => redactSensitive(data, schema ?? {}, settings.auditRedaction),
+        moduleId,
+        inputs,
+        context: ctx,
+        versionHint,
+        ...settings,
+        mergeDepthCap: settings.maxStreamMergeDepth,
+        observation: tracker,
+      });
+    } finally {
+      resolveAttempt();
+      this._activeAttempts.delete(attempt);
+    }
   }
 
   /**
@@ -1173,6 +1206,7 @@ export class Executor {
     context: Context | null | undefined,
     declaration?: BoundDeclaration,
   ): Promise<PreflightResult> {
+    this.sealExecutionExtensions();
     const checks: PreflightCheckResult[] = [];
 
     // Check 0: module_id format (before pipeline)

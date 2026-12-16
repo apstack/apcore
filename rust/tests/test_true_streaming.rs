@@ -17,10 +17,7 @@ use std::time::{Duration, Instant};
 use apcore::context::Context;
 use apcore::errors::ErrorCode;
 use apcore::module::{Module, ModuleAnnotations};
-use apcore::{
-    APCore, ChunkStream, ModuleError, OutcomeObserver,
-    StreamingModule,
-};
+use apcore::{APCore, ChunkStream, ModuleError, OutcomeObserver, StreamingModule};
 use async_stream::stream;
 use async_trait::async_trait;
 use futures_util::StreamExt;

@@ -62,6 +62,14 @@ pub struct ApprovalRequest {
     /// Optional 9-field canonical binding populated in Governed Assembly Mode (0.35 Core Contracts §2.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<ApprovalBinding>,
+    /// Core-generated attempt identifier for this invocation attempt, so an
+    /// approval store can bind pending grants to the exact attempt that
+    /// Step 11 will confirm through `ApprovalAuditCoordinator`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    /// A pending grant must wait for confirmation of the outcome audit.
+    #[serde(skip)]
+    pub audit_required: bool,
 }
 
 impl ApprovalRequest {
@@ -230,9 +238,15 @@ struct StoredGrant {
 #[derive(Debug)]
 pub struct InMemoryApprovalHandler {
     default_decision: String,
-    grants: std::sync::Mutex<HashMap<String, StoredGrant>>,
+    state: std::sync::Mutex<InMemoryApprovalState>,
     seq: std::sync::atomic::AtomicU64,
     last_issued_credential: std::sync::Mutex<Option<String>>,
+}
+
+#[derive(Debug, Default)]
+struct InMemoryApprovalState {
+    grants: HashMap<String, StoredGrant>,
+    revocation_epochs: HashMap<String, u64>,
 }
 
 impl Default for InMemoryApprovalHandler {
@@ -246,10 +260,19 @@ impl InMemoryApprovalHandler {
     pub fn new(default_decision: impl Into<String>) -> Self {
         Self {
             default_decision: default_decision.into(),
-            grants: std::sync::Mutex::new(HashMap::new()),
+            state: std::sync::Mutex::new(InMemoryApprovalState::default()),
             seq: std::sync::atomic::AtomicU64::new(0),
             last_issued_credential: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Advance the authoritative epoch for a trusted partition in this store.
+    pub fn bump_revocation_epoch(&self, partition_id: &str) -> Result<u64, ModuleError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::approval_scope::advance_revocation_epoch(&mut state.revocation_epochs, partition_id)
     }
 
     /// Return the most recently issued pending bearer credential (out-of-band resume channel).
@@ -272,10 +295,10 @@ impl InMemoryApprovalHandler {
         let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let corr = correlation_id.unwrap_or_else(|| format!("corr-{seq}"));
         let mut guard = self
-            .grants
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(
+        guard.grants.insert(
             credential.into(),
             StoredGrant {
                 binding,
@@ -311,10 +334,10 @@ impl ApprovalHandler for InMemoryApprovalHandler {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cred.clone());
                 if let Some(binding) = request.binding.clone() {
                     let mut guard = self
-                        .grants
+                        .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.insert(
+                    guard.grants.insert(
                         cred,
                         StoredGrant {
                             binding,
@@ -341,10 +364,10 @@ impl ApprovalHandler for InMemoryApprovalHandler {
         now_ms: i64,
     ) -> Result<ApprovalVerification, ModuleError> {
         let guard = self
-            .grants
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(grant) = guard.get(credential) else {
+        let Some(grant) = guard.grants.get(credential) else {
             return Ok(ApprovalVerification {
                 valid: false,
                 status: "rejected".to_string(),
@@ -378,7 +401,12 @@ impl ApprovalHandler for InMemoryApprovalHandler {
                 approval_correlation_id: Some(grant.correlation_id.clone()),
             });
         }
-        if &grant.binding != binding {
+        if &grant.binding != binding
+            || !crate::approval_scope::epoch_matches(
+                &guard.revocation_epochs,
+                binding.scope.as_ref(),
+            )
+        {
             return Ok(ApprovalVerification {
                 valid: false,
                 status: "rejected".to_string(),
@@ -401,10 +429,12 @@ impl ApprovalHandler for InMemoryApprovalHandler {
         now_ms: i64,
     ) -> Result<ApprovalConsumeResult, ModuleError> {
         let mut guard = self
-            .grants
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(grant) = guard.get_mut(credential) else {
+        let epoch_matches =
+            crate::approval_scope::epoch_matches(&guard.revocation_epochs, binding.scope.as_ref());
+        let Some(grant) = guard.grants.get_mut(credential) else {
             return Ok(ApprovalConsumeResult {
                 consumed: false,
                 status: "rejected".to_string(),
@@ -430,7 +460,7 @@ impl ApprovalHandler for InMemoryApprovalHandler {
                 });
             }
         }
-        if grant.status != "approved" || &grant.binding != binding {
+        if grant.status != "approved" || &grant.binding != binding || !epoch_matches {
             return Ok(ApprovalConsumeResult {
                 consumed: false,
                 status: "rejected".to_string(),

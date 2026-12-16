@@ -10,8 +10,8 @@ use apcore::registry::ModuleDescriptor;
 use apcore::{
     detect_id_conflicts, official_layer_reserved_codes, APCore, AllowAllAuthorizer, ConflictType,
     Context, ErrorCode, ErrorCodeRegistry, GovernedClientOptions, GovernedConfig,
-    InMemoryApprovalHandler, InMemoryAuditSink, InMemoryRefResolver, Module,
-    ModuleAnnotations, ModuleError, ObservationEvent, ObserverRegistry, OFFICIAL_LAYER_IDS,
+    InMemoryApprovalHandler, InMemoryAuditSink, InMemoryRefResolver, Module, ModuleAnnotations,
+    ModuleError, ObservationEvent, ObserverRegistry, OFFICIAL_LAYER_IDS,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -46,10 +46,17 @@ async fn default_clients_are_governed_without_implicit_authority() {
     }
 
     // Explicit governed constructors fail closed without an explicit authorizer.
-    let governed_clients = [
-        APCore::from_options(apcore::APCoreOptions::default()),
-        APCore::in_memory_governed(GovernedClientOptions::default()),
-    ];
+    // (from_options with no authorizer/sink mirrors the Python/TypeScript
+    // clients and defaults to local zero-config, audited below.)
+    let options_client = APCore::from_options(apcore::APCoreOptions::default());
+    let options_governance = options_client
+        .executor()
+        .governed_config()
+        .expect("governed default");
+    assert!(options_governance.local_zero_config);
+    assert!(options_governance.audit_disabled);
+
+    let governed_clients = [APCore::in_memory_governed(GovernedClientOptions::default())];
     for client in governed_clients {
         let governance = client
             .executor()

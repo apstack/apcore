@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Protocol 2.0.0 draft revision 8 forwards the approval cutover to the
+  fixed 0.35 pipeline and documents separate verification, consumption
+  and public correlation.
+
 - Move the official ACL rule engine, YAML configuration, filesystem discovery,
   system modules, observability exporters, and surface adapters to APCore Kit
   `0.3.0`. Core keeps only the PEP pipeline, PDP interfaces, in-memory
@@ -74,9 +78,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Move the 16 host configuration, ACL, binding, metadata, and system-module
   schemas to `apcore-kit`; Core now ships only `module-schema`,
   `module-schema-export`, and `artifact-ref`.
-- Remove the migrated and retired conformance fixtures from Core. Core now
-  ships 63 JSON fixtures; the remaining 39 moved fixtures plus
-  `binding_yaml_canonical.yaml` live in `apcore-kit`.
+- Remove the migrated and retired conformance fixtures from Core. The retired
+  editable pipeline and middleware fixtures (`pipeline_hardening.json`,
+  `pipeline_step_middleware.json`, `middleware_lifecycle.json`) are removed
+  with their drivers. Core now ships 60 JSON fixtures; the remaining 39 moved
+  fixtures plus `binding_yaml_canonical.yaml` live in `apcore-kit`.
+- Document every property of `schemas/invocation-outcome.schema.json`, link
+  the authoritative outcome projection from the conformance specification and
+  README, and align the feature and contract docs with the fixed governed
+  pipeline and the six new 0.35 Core error codes.
 - Remove the compatibility `registry.conflicts`, `registry.dependencies`, and
   `middleware.context_namespace` modules. Conflict checks live in
   `registry.validation`; dependency ordering and context namespace policy are

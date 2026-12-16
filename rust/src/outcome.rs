@@ -231,6 +231,8 @@ pub struct ResolveOutcomeInput {
     pub diagnostics: Vec<Value>,
 }
 
+// The ordered resolution rules combine execution, module, commit, and audit facts.
+#[allow(clippy::too_many_lines)]
 #[must_use]
 pub fn resolve_invocation_outcome(input: ResolveOutcomeInput) -> InvocationOutcome<Value> {
     let mut eff_exec = input.execution_state;
@@ -269,8 +271,9 @@ pub fn resolve_invocation_outcome(input: ResolveOutcomeInput) -> InvocationOutco
                 }));
             }
         }
+        let promoted_from_other = eff_error_code.as_deref() != Some("AUDIT_POST_COMMIT_FAILED");
         eff_error_code = Some("AUDIT_POST_COMMIT_FAILED".to_string());
-        if eff_error_msg.is_none() {
+        if promoted_from_other || eff_error_msg.is_none() {
             eff_error_msg = Some(
                 "Post-dispatch required audit write failed; reconcile before retrying.".to_string(),
             );
@@ -285,8 +288,9 @@ pub fn resolve_invocation_outcome(input: ResolveOutcomeInput) -> InvocationOutco
         eff_exec = ExecutionState::NotExecuted;
         eff_mod_outcome = ModuleOutcome::Unknown;
         eff_mod_err = None;
+        let promoted_from_other = eff_error_code.as_deref() != Some("AUDIT_RESERVATION_FAILED");
         eff_error_code = Some("AUDIT_RESERVATION_FAILED".to_string());
-        if eff_error_msg.is_none() {
+        if promoted_from_other || eff_error_msg.is_none() {
             eff_error_msg =
                 Some("Required pre-dispatch audit intent reservation failed.".to_string());
         }
@@ -303,8 +307,9 @@ pub fn resolve_invocation_outcome(input: ResolveOutcomeInput) -> InvocationOutco
         eff_exec = ExecutionState::NotExecuted;
         eff_mod_outcome = ModuleOutcome::Unknown;
         eff_mod_err = None;
+        let promoted_from_other = eff_error_code.as_deref() != Some("AUDIT_PRE_DISPATCH_FAILED");
         eff_error_code = Some("AUDIT_PRE_DISPATCH_FAILED".to_string());
-        if eff_error_msg.is_none() {
+        if promoted_from_other || eff_error_msg.is_none() {
             eff_error_msg = Some(
                 "Required pending approval audit confirmation failed; reconcile approval store."
                     .to_string(),

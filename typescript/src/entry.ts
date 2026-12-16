@@ -10,7 +10,11 @@ import { AllowAllAuthorizer, type AccessDecision, type AuthorizationRequest, typ
 import type { ApprovalHandler } from './approval.js';
 import type { Clock } from './clock.js';
 import type { ExecutorSettings } from './executor-settings.js';
+import { Executor } from './executor.js';
+import type { InputNormalizer } from './governed.js';
+import type { ExecutionPolicy } from './policy.js';
 import type { Registry } from './registry/registry.js';
+import { governanceUnion } from './schema/annotations.js';
 
 export type EntryAccessMode = 'local' | 'public' | 'host_managed' | 'authorized' | 'omitted';
 export type AuditDeclaration = 'omitted' | 'disabled' | 'required' | 'best_effort';
@@ -70,6 +74,7 @@ export interface EntrySpec {
   readonly openWorldGrants?: readonly PublicOpenWorldGrant[];
   readonly policyRevision?: string;
   readonly revocationEpoch?: number;
+  readonly partitionRevocationEpochs?: Readonly<Record<string, number>>;
   readonly requiresPendingApprovalCoordination?: boolean;
   readonly hasApprovalAuditCoordinator?: boolean;
 }
@@ -84,7 +89,24 @@ export interface EntryScope {
   readonly allowedTargets: ReadonlySet<string> | null;
   readonly policyRevision: string;
   readonly revocationEpoch: number;
+  readonly partitionRevocationEpochs?: Readonly<Record<string, number>>;
   readonly localInstanceScopeId: string | null;
+}
+
+function readonlyTargets(values: readonly string[]): ReadonlySet<string> {
+  const data = new Set(values);
+  const view: ReadonlySet<string> = Object.freeze({
+    size: data.size,
+    has: (value: string) => data.has(value),
+    entries: () => data.entries(),
+    keys: () => data.keys(),
+    values: () => data.values(),
+    [Symbol.iterator]: () => data.values(),
+    forEach(callback: (value: string, key: string, set: ReadonlySet<string>) => void, thisArg?: unknown) {
+      for (const value of data) callback.call(thisArg, value, value, view);
+    },
+  });
+  return view;
 }
 
 function resolveAudit(
@@ -273,6 +295,14 @@ export function compileEntryScope(spec: EntrySpec): EntryScope {
     throw new AssemblyConfigError(`Unsupported entry mode: ${String(mode)}`, 'mode');
   }
 
+  const revocationEpoch = spec.revocationEpoch ?? 0;
+  const partitionRevocationEpochs = Object.freeze({ ...spec.partitionRevocationEpochs });
+  const invalidPartitionEpoch = Object.entries(partitionRevocationEpochs).some(
+    ([partition, epoch]) => !partition || !Number.isSafeInteger(epoch) || epoch < 0,
+  );
+  if (!Number.isSafeInteger(revocationEpoch) || revocationEpoch < 0 || invalidPartitionEpoch) {
+    throw new AssemblyConfigError('Invalid approval revocation epoch configuration', 'revocation_epoch');
+  }
   return Object.freeze({
     entryId: spec.entryId ?? `${mode}:${uuidv4()}`,
     mode,
@@ -280,9 +310,10 @@ export function compileEntryScope(spec: EntrySpec): EntryScope {
     multiTenant: Boolean(spec.multiTenant),
     accessSource,
     auditMode: effectiveAudit,
-    allowedTargets: spec.allowedTargets ? new Set(spec.allowedTargets) : null,
+    allowedTargets: spec.allowedTargets ? readonlyTargets(spec.allowedTargets) : null,
     policyRevision: spec.policyRevision ?? '0',
-    revocationEpoch: spec.revocationEpoch ?? 0,
+    revocationEpoch,
+    partitionRevocationEpochs,
     localInstanceScopeId: mode === 'local' ? uuidv4() : null,
   });
 }
@@ -337,7 +368,8 @@ const MODEL_SAFE_MESSAGES: Readonly<Record<string, string>> = Object.freeze({
   APPROVAL_PENDING: 'Approval required',
   APPROVAL_TIMEOUT: 'Approval timed out',
   SCHEMA_VALIDATION_ERROR: 'Validation failed',
-  INVALID_INPUT: 'Invalid input',
+  GENERAL_INVALID_INPUT: 'Invalid input',
+  INVALID_MODULE_ID: 'Invalid input',
   MODULE_NOT_FOUND: 'Capability not found',
   MODULE_DISABLED: 'Capability is disabled',
   MODULE_TIMEOUT: 'Execution timed out',
@@ -402,8 +434,83 @@ export interface BoundEntryTargetExecutor {
   call(moduleId: string, inputs?: Record<string, unknown> | null, context?: unknown, versionHint?: string | null): Promise<Record<string, unknown>>;
 }
 
+type ScopeGovernanceAnnotations = {
+  readonly readonly?: boolean;
+  readonly destructive?: boolean;
+  readonly requiresApproval?: boolean;
+  readonly openWorld?: boolean;
+} | null;
+
 export interface BoundEntryRegistryLike {
-  getDefinition(moduleId: string): { version?: string; annotations?: { readonly?: boolean; destructive?: boolean; requiresApproval?: boolean; openWorld?: boolean } | null } | null;
+  getDefinition(moduleId: string): { version?: string; annotations?: ScopeGovernanceAnnotations } | null;
+  get?(moduleId: string): unknown;
+  getDeclaredAnnotations?(moduleId: string): ScopeGovernanceAnnotations;
+  resolveSlotSnapshot?(moduleId: string, versionSlot?: string | null): {
+    module: unknown;
+    descriptor: { version?: string; annotations?: ScopeGovernanceAnnotations } | null;
+    handle: { versionSlot: string };
+  };
+}
+
+interface EffectiveTargetGovernance {
+  readonly annotations: ScopeGovernanceAnnotations;
+  readonly version: string;
+}
+
+interface TargetGovernanceOverride {
+  readonly annotations?: ScopeGovernanceAnnotations | undefined;
+  readonly version?: string | null;
+}
+
+function resolveTargetGovernance(
+  registry: BoundEntryRegistryLike,
+  moduleId: string,
+  override?: TargetGovernanceOverride,
+  versionHint?: string | null,
+): EffectiveTargetGovernance | null {
+  let descriptor: { version?: string; annotations?: ScopeGovernanceAnnotations } | null = null;
+  let liveAnnotations: unknown = null;
+  let slotVersion: string | null = null;
+  const lookupVersion = versionHint ?? override?.version ?? null;
+
+  if (
+    lookupVersion != null &&
+    lookupVersion !== '' &&
+    typeof registry.resolveSlotSnapshot === 'function'
+  ) {
+    try {
+      const snapshot = registry.resolveSlotSnapshot(moduleId, lookupVersion);
+      const liveModule = snapshot.module as Record<string, unknown> | null;
+      liveAnnotations = liveModule?.['annotations'] ?? null;
+      descriptor = snapshot.descriptor;
+      slotVersion = snapshot.handle?.versionSlot ?? null;
+    } catch {
+      return null;
+    }
+  }
+  if (descriptor === null && slotVersion === null) {
+    descriptor = registry.getDefinition(moduleId);
+    if (typeof registry.get === 'function') {
+      const liveModule = registry.get(moduleId) as Record<string, unknown> | null;
+      liveAnnotations = liveModule?.['annotations'] ?? null;
+    }
+  }
+
+  const hasOverrideAnnotations =
+    override !== undefined && Object.prototype.hasOwnProperty.call(override, 'annotations');
+  if (descriptor === null && liveAnnotations === null && !hasOverrideAnnotations) {
+    return null;
+  }
+  const declared = hasOverrideAnnotations
+    ? override.annotations
+    : typeof registry.getDeclaredAnnotations === 'function'
+      ? registry.getDeclaredAnnotations(moduleId)
+      : (descriptor?.annotations ?? null);
+  const annotations = governanceUnion(liveAnnotations, declared) as ScopeGovernanceAnnotations;
+  return {
+    annotations,
+    version: override?.version ?? slotVersion ?? descriptor?.version ?? '1.0.0',
+  };
 }
 
 function targetAllowedByScope(
@@ -411,20 +518,22 @@ function targetAllowedByScope(
   scope: EntryScope,
   openWorldGrants: Map<string, string>,
   moduleId: string,
+  override?: TargetGovernanceOverride,
+  versionHint?: string | null,
 ): boolean {
   if (scope.allowedTargets !== null && !scope.allowedTargets.has(moduleId)) {
     return false;
   }
   if (scope.mode === 'public') {
-    const desc = registry.getDefinition(moduleId);
-    if (!desc) return false;
-    const ann = desc.annotations;
+    const target = resolveTargetGovernance(registry, moduleId, override, versionHint);
+    if (!target) return false;
+    const ann = target.annotations;
     if (!ann || ann.readonly !== true || ann.destructive === true || ann.requiresApproval === true) {
       return false;
     }
     const openWorld = ann.openWorld ?? true;
     if (openWorld) {
-      const key = `${moduleId}@${desc.version ?? '1.0.0'}`;
+      const key = `${moduleId}@${target.version}`;
       if (!openWorldGrants.has(key)) return false;
     }
   }
@@ -449,7 +558,14 @@ export class PublicEntryAuthorizer implements Authorizer {
   }
 
   authorize(request: AuthorizationRequest): AccessDecision {
-    if (targetAllowedByScope(this._registry, this._scope, this._openWorldGrants, request.moduleId)) {
+    const allowed = targetAllowedByScope(
+      this._registry,
+      this._scope,
+      this._openWorldGrants,
+      request.moduleId,
+      { annotations: request.annotations, version: request.moduleVersion },
+    );
+    if (allowed) {
       return { verdict: 'allow', ruleId: `public:${this._scope.entryId}` };
     }
     return {
@@ -459,8 +575,28 @@ export class PublicEntryAuthorizer implements Authorizer {
     };
   }
 
-  checkVisibility(moduleId: string): VisibilityDecision {
-    if (targetAllowedByScope(this._registry, this._scope, this._openWorldGrants, moduleId)) {
+  checkVisibility(
+    moduleId: string,
+    descriptor?: { version?: string; annotations?: ScopeGovernanceAnnotations } | null,
+    _context?: unknown,
+  ): VisibilityDecision {
+    const override: TargetGovernanceOverride | undefined = descriptor
+      ? {
+          ...(Object.prototype.hasOwnProperty.call(descriptor, 'annotations')
+            ? { annotations: descriptor.annotations }
+            : {}),
+          ...(typeof descriptor.version === 'string' ? { version: descriptor.version } : {}),
+        }
+      : undefined;
+    if (
+      targetAllowedByScope(
+        this._registry,
+        this._scope,
+        this._openWorldGrants,
+        moduleId,
+        override,
+      )
+    ) {
       return { visible: true, accessHint: 'allowed' };
     }
     return {
@@ -492,7 +628,15 @@ export class ScopedAuthorizer implements Authorizer {
   }
 
   authorize(request: AuthorizationRequest): Promise<AccessDecision> | AccessDecision {
-    if (!targetAllowedByScope(this._registry, this._scope, this._openWorldGrants, request.moduleId)) {
+    if (
+      !targetAllowedByScope(
+        this._registry,
+        this._scope,
+        this._openWorldGrants,
+        request.moduleId,
+        { annotations: request.annotations, version: request.moduleVersion },
+      )
+    ) {
       return {
         verdict: 'deny',
         reason: `Target '${request.moduleId}' is outside entry scope '${this._scope.entryId}'`,
@@ -506,7 +650,27 @@ export class ScopedAuthorizer implements Authorizer {
   }
 
   checkVisibility(moduleId: string, descriptor: unknown, context: unknown): VisibilityDecision {
-    if (!targetAllowedByScope(this._registry, this._scope, this._openWorldGrants, moduleId)) {
+    const desc =
+      descriptor !== null && typeof descriptor === 'object'
+        ? (descriptor as { version?: string; annotations?: ScopeGovernanceAnnotations })
+        : null;
+    const override: TargetGovernanceOverride | undefined = desc
+      ? {
+          ...(Object.prototype.hasOwnProperty.call(desc, 'annotations')
+            ? { annotations: desc.annotations }
+            : {}),
+          ...(typeof desc.version === 'string' ? { version: desc.version } : {}),
+        }
+      : undefined;
+    if (
+      !targetAllowedByScope(
+        this._registry,
+        this._scope,
+        this._openWorldGrants,
+        moduleId,
+        override,
+      )
+    ) {
       return {
         visible: false,
         accessHint: 'denied',
@@ -526,7 +690,9 @@ export interface CompileBoundEntryOptions {
   readonly hostVerifier?: Authorizer | null;
   readonly identitySource?: unknown;
   readonly approvalHandler?: ApprovalHandler | null;
+  readonly policy?: ExecutionPolicy | null;
   readonly approvalAuditCoordinator?: unknown;
+  readonly normalizers?: readonly InputNormalizer[];
   readonly admissionGuards?: readonly unknown[];
   readonly resourceFactories?: readonly unknown[];
   readonly unitOfWorkFactory?: unknown;
@@ -664,7 +830,9 @@ export function compileBoundEntry(
     auditDisabled: scope.auditMode === 'disabled',
     localZeroConfig,
     approvalHandler: opts.approvalHandler ?? undefined,
+    policy: opts.policy ?? undefined,
     approvalAuditCoordinator: opts.approvalAuditCoordinator ?? undefined,
+    normalizers: opts.normalizers,
     admissionGuards: opts.admissionGuards,
     resourceFactories: opts.resourceFactories,
     unitOfWorkFactory: opts.unitOfWorkFactory,
@@ -673,6 +841,8 @@ export function compileBoundEntry(
     settingsProvider: opts.settingsProvider,
     entryScope: scope,
   });
+
+  if (ex instanceof Executor) ex.sealExecutionExtensions();
 
   return new BoundEntry({
     registry,
@@ -719,19 +889,35 @@ export class BoundEntry {
     return this._closed;
   }
 
+  /** Whether this live entry is enforced by a matching remote Core runtime. */
+  get remoteGovernanceReady(): boolean {
+    return !this._closed
+      && this._scope.remote
+      && this._executor instanceof Executor
+      && this._executor.registry === this._registry
+      && this._executorEnforcesScope()
+      && this._executor.remoteGovernanceReady;
+  }
+
   private _ensureOpen(): void {
     if (this._closed) {
       throw new ModuleError('EXECUTION_CANCELLED', `BoundEntry '${this._scope.entryId}' is closed`, {}, undefined, undefined, false);
     }
   }
 
-  private _targetAllowedByScope(moduleId: string): boolean {
-    return targetAllowedByScope(this._registry, this._scope, this._openWorldGrants, moduleId);
+  private _targetAllowedByScope(moduleId: string, versionHint?: string | null): boolean {
+    return targetAllowedByScope(
+      this._registry,
+      this._scope,
+      this._openWorldGrants,
+      moduleId,
+      undefined,
+      versionHint,
+    );
   }
 
   private _executorEnforcesScope(): boolean {
-    const gov = (this._executor as { governedConfig?: { entryScope?: unknown } }).governedConfig;
-    return gov?.entryScope === this._scope;
+    return this._executor instanceof Executor && this._executor.isBoundToEntryScope(this._scope);
   }
 
   discover(context?: unknown, options?: unknown): { readonly items: readonly { readonly moduleId: string }[]; readonly nextCursor?: string | null; readonly totalCount?: number } {
@@ -763,26 +949,72 @@ export class BoundEntry {
     return this._executor.validate(moduleId, inputs, context);
   }
 
-  async invoke(
-    moduleId: string,
-    inputs?: Record<string, unknown> | null,
-    context?: unknown,
-    versionHint?: string | null,
-  ): Promise<unknown> {
-    this._ensureOpen();
-    if (this._executorEnforcesScope() || this._targetAllowedByScope(moduleId)) {
-      return this._executor.invoke(moduleId, inputs, context, versionHint);
+  private _scopeDeniedContext(context: unknown): {
+    traceId: string;
+    callerId: string | null;
+    idempotencyKey: string | null;
+    identity: Record<string, unknown> | null;
+    sink: AuditSink | null;
+    monotonicMs: number;
+    wallUtcMs: number | null;
+  } {
+    const ctx =
+      context !== null && typeof context === 'object'
+        ? (context as Record<string, unknown>)
+        : null;
+    const traceId =
+      typeof ctx?.['traceId'] === 'string' && ctx['traceId'].length > 0
+        ? ctx['traceId']
+        : uuidv4().replace(/-/g, '');
+    const callerId = typeof ctx?.['callerId'] === 'string' ? ctx['callerId'] : null;
+    const idempotencyKey =
+      typeof ctx?.['idempotencyKey'] === 'string' ? ctx['idempotencyKey'] : null;
+    const rawIdentity = ctx?.['identity'];
+    let identity: Record<string, unknown> | null = null;
+    if (rawIdentity !== null && typeof rawIdentity === 'object') {
+      const ident = rawIdentity as Record<string, unknown>;
+      identity = {
+        id: ident['id'],
+        type: ident['type'],
+        roles: Array.isArray(ident['roles']) ? [...ident['roles']] : [],
+      };
     }
+    const gov = (
+      this._executor as {
+        governedConfig?: { auditSink?: AuditSink | null; clock?: Clock | null };
+      }
+    ).governedConfig;
+    const clock = gov?.clock ?? (ctx?.['clock'] as Clock | null | undefined) ?? null;
+    const monotonicMs =
+      clock !== null && typeof clock.monotonicMs === 'function' ? clock.monotonicMs() : 0;
+    const wallUtcMs =
+      clock !== null && typeof clock.wallUtcMs === 'function' ? clock.wallUtcMs() : null;
+    return {
+      traceId,
+      callerId,
+      idempotencyKey,
+      identity,
+      sink: gov?.auditSink ?? null,
+      monotonicMs,
+      wallUtcMs,
+    };
+  }
+
+  private async _scopeDeniedOutcome(
+    moduleId: string,
+    context: unknown,
+  ): Promise<import('./outcome.js').InvocationOutcome> {
     const { resolveInvocationOutcome } = await import('./outcome.js');
+    const info = this._scopeDeniedContext(context);
     const attemptId = `att-${uuidv4()}`;
     const invocationId = `inv-${uuidv4()}`;
-    const traceId = uuidv4().replace(/-/g, '');
     const errorMessage = `Target '${moduleId}' is outside entry scope '${this._scope.entryId}'`;
     if (this._scope.auditMode === 'disabled') {
       return resolveInvocationOutcome({
         invocationId,
         attemptId,
-        traceId,
+        traceId: info.traceId,
+        idempotencyKey: info.idempotencyKey,
         auditId: null,
         executionState: 'not_executed',
         moduleOutcome: 'unknown',
@@ -792,24 +1024,25 @@ export class BoundEntry {
         errorMessage,
       });
     }
-    const gov = (this._executor as { governedConfig?: { auditSink?: AuditSink | null } }).governedConfig;
-    const sink = gov?.auditSink ?? null;
     const auditId = `aud-${uuidv4()}`;
-    let auditStatus: 'recorded' | 'pre_dispatch_outcome_failed' = 'pre_dispatch_outcome_failed';
-    if (sink && !isDiscardingAuditSink(sink)) {
+    const failedAuditStatus: 'pre_dispatch_outcome_failed' | 'dropped_fail_open' =
+      this._scope.auditMode === 'best_effort' ? 'dropped_fail_open' : 'pre_dispatch_outcome_failed';
+    let auditStatus: 'recorded' | 'pre_dispatch_outcome_failed' | 'dropped_fail_open' =
+      failedAuditStatus;
+    if (info.sink && !isDiscardingAuditSink(info.sink)) {
       try {
         const rec: AuditRecord = {
           auditId,
           attemptId,
           phase: 'outcome',
-          traceId,
+          traceId: info.traceId,
           moduleId,
           moduleVersion: null,
           versionSlot: null,
           registrationGeneration: null,
-          callerId: null,
-          identity: null,
-          idempotencyKey: null,
+          callerId: info.callerId,
+          identity: info.identity,
+          idempotencyKey: info.idempotencyKey,
           canonicalArgsDigest: null,
           redactedInputs: null,
           redactedOutput: null,
@@ -823,21 +1056,22 @@ export class BoundEntry {
           outcome: 'denied',
           errorCode: 'ACL_DENIED',
           durationMs: 0,
-          monotonicMs: 0,
-          wallUtcMs: null,
+          monotonicMs: info.monotonicMs,
+          wallUtcMs: info.wallUtcMs,
         };
-        const ack = await sink.record(rec);
+        const ack = await info.sink.record(rec);
         if (ack?.acknowledged === true) {
           auditStatus = 'recorded';
         }
       } catch {
-        auditStatus = 'pre_dispatch_outcome_failed';
+        auditStatus = failedAuditStatus;
       }
     }
     return resolveInvocationOutcome({
       invocationId,
       attemptId,
-      traceId,
+      traceId: info.traceId,
+      idempotencyKey: info.idempotencyKey,
       auditId,
       executionState: 'not_executed',
       moduleOutcome: 'unknown',
@@ -848,6 +1082,19 @@ export class BoundEntry {
     });
   }
 
+  async invoke(
+    moduleId: string,
+    inputs?: Record<string, unknown> | null,
+    context?: unknown,
+    versionHint?: string | null,
+  ): Promise<unknown> {
+    this._ensureOpen();
+    if (this._executorEnforcesScope() || this._targetAllowedByScope(moduleId, versionHint)) {
+      return this._executor.invoke(moduleId, inputs, context, versionHint);
+    }
+    return this._scopeDeniedOutcome(moduleId, context);
+  }
+
   async call(
     moduleId: string,
     inputs?: Record<string, unknown> | null,
@@ -855,10 +1102,18 @@ export class BoundEntry {
     versionHint?: string | null,
   ): Promise<Record<string, unknown>> {
     this._ensureOpen();
-    if (this._executorEnforcesScope() || this._targetAllowedByScope(moduleId)) {
+    if (this._executorEnforcesScope() || this._targetAllowedByScope(moduleId, versionHint)) {
       return this._executor.call(moduleId, inputs, context, versionHint);
     }
-    throw new ModuleError('ACL_DENIED', `Target '${moduleId}' is outside entry scope '${this._scope.entryId}'`, {}, undefined, undefined, false);
+    const outcome = await this._scopeDeniedOutcome(moduleId, context);
+    throw new ModuleError(
+      'ACL_DENIED',
+      `Target '${moduleId}' is outside entry scope '${this._scope.entryId}'`,
+      {},
+      undefined,
+      outcome.traceId,
+      false,
+    );
   }
 
   async close(): Promise<void> {

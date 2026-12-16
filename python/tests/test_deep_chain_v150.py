@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from apcore import APCore, InMemoryAuditSink
+from apcore import APCore
 from apcore.audit import InMemoryAuditSink
 from apcore.authorizer import AllowAllAuthorizer
 from apcore.executor import Executor, ExecutorSettings

@@ -1,63 +1,66 @@
 ---
-description: "Core Executor running the 11-step call pipeline: context creation, call-chain guard, registry lookup, ACL, approval, before/after middleware, schema validation+redaction, timeout."
+description: "Core Executor running the fixed 11-step governed pipeline: context creation, module lookup, two-phase Authorizer, normalization, snapshot validation, approval verification, atomic admission, execution, output validation, and outcome audit."
 ---
 
 # Core Execution Engine
 
+!!! info "0.35 Architecture Transition"
+    Core `0.35.0` runs **Governed Assembly** only: `Executor` owns one fixed, unbypassable 11-step PEP pipeline ([0.35 Core Contracts §2.3](../spec/0.35-core-contracts.md#23-normative-pep-execution-sequence)). The editable `ExecutionStrategy` / `PipelineEngine` / `Step` engine, preset strategies, `StepMiddleware`, and `builtin_steps` are removed. Host-side pipeline configuration belongs to **`apcore-kit/config`**, and host middleware-style concerns map to Step 8 `AdmissionGuard`, Step 9 `ResourceFactory` / `UnitOfWorkFactory`, and Step 11 `OutcomeObserver`. See [0.35 Migration Ledger](../spec/0.35-migration-ledger.md).
+
 <!-- preamble-tier-doc -->
-> **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §12 SDK Implementation Guide.
+> **Type:** Implementation guide. **Normative spec:** [PROTOCOL_SPEC](../spec/protocol-spec.md) §12 SDK Implementation Guide and [0.35 Core Contracts](../spec/0.35-core-contracts.md).
 
 
 ## Overview
 
-The Executor is the central orchestration component of apcore. Every module call runs through an ordered pipeline of steps — context creation, safety checks, lookup, access control, approval, middleware, validation, execution with timeouts, and result return. The pipeline is an `ExecutionStrategy` run by a `PipelineEngine`; this page describes what the Executor does with it. Strategies, the Step protocol, presets and the engine itself are described in [Execution Pipeline](./execution-pipeline.md).
+The Executor is the central orchestration component of apcore. Every module call runs through Core's fixed, ordered 11-step governed pipeline — context creation and credential stripping, module lookup, pre-execute authorization, input normalization, schema validation and snapshot freeze, post-validation authorization, approval verification, dispatch admission, tracked execution, output validation and transaction settlement, and outcome audit. The pipeline is not configurable: its step order is a structural invariant, and Core runs no editable strategy or middleware engine. See [0.35 Core Contracts §2.3](../spec/0.35-core-contracts.md#23-normative-pep-execution-sequence).
 
 ## Requirements
 
-- Orchestrate module calls through a well-defined, sequential pipeline with clear separation of concerns at each step.
+- Orchestrate module calls through the fixed 11-step PEP sequence with clear separation of concerns at each step.
 - Enforce call-chain safety — depth limit, circular-call detection and self-recursion bound — before any module code runs.
-- Look up modules from the Registry and enforce the ACL and the approval gate before execution.
+- Look up modules from the Registry and enforce two-phase `Authorizer` decisions and the approval gate before dispatch.
 - Validate inputs and outputs against the module schemas, and expose redacted copies (fields marked `x-sensitive`) for logging.
-- Run module-level middleware before and after the module (onion model), with error recovery through `on_error`.
+- Run only explicitly declared pure `Normalizer` hooks before validation; support reversible `AdmissionGuard` permits, `ResourceFactory` leases, one `UnitOfWork`, and read-only `OutcomeObserver`s at their pipeline boundaries.
 - Enforce a per-module timeout and a global deadline for the whole call tree.
-- Surface every failure to the caller as its original typed error.
+- Surface every failure to the caller as its original typed error, carrying the unified execution-state, audit-status, and retryability contract.
 
 ## Technical Design
 
 ### Execution Pipeline
 
-The standard strategy runs eleven steps, in this order in all three SDKs:
+The Executor runs the fixed governed pipeline: eleven steps, in this order in all three SDKs.
 
-1. **`context_creation`** — Derives the Context for this call: a child of the caller's Context (the target appended to `call_chain`, `caller_id` set to the previous module) or a fresh top-level one. When the Context carries no `global_deadline`, it is set from `executor.global_timeout`.
+1. **`context_creation`** — Derives the Context for this call (a child of the caller's Context, or a fresh top-level one), sets the global deadline, and strips and validates the resume credential before any downstream step. Call-chain depth, circular-call, and repeat guards run at invocation entry.
 
-2. **`call_chain_guard`** — Rejects the call when the chain is too deep (`executor.max_call_depth`, default 32 → `CALL_DEPTH_EXCEEDED`), circular (A→B→A → `CIRCULAR_CALL`), or a module recurses into itself more than `executor.max_module_repeat` times (default 3 → `CALL_FREQUENCY_EXCEEDED`). A cancelled `cancel_token` is also detected here. The exact rules are Algorithm A20 — see [Call Chain Guard](./call-chain-guard.md).
+2. **`module_lookup`** — Atomically resolves the target `(module, descriptor, generation handle)` from the Registry, including `version_hint` selection and the OR-merged live/registry governance annotations. Disabled status is held back so unauthorized callers cannot learn it.
 
-3. **`module_lookup`** — Resolves the module from the Registry (`MODULE_NOT_FOUND` when it is not registered, `MODULE_DISABLED` when it has been disabled through `system.control.toggle_feature`). It also resolves the registry's declared annotations, computes the governance projection of the arguments for the ACL `arguments` condition, and sets `context.redacted_inputs` from the incoming inputs so that before-middleware can log safely.
+3. **`pre_execute_authorization`** — Phase 1 pre-admission `Authorizer.authorize(phase="pre_execute", inputs=None, canonical_args_digest=None)` evaluation. Failures fail closed (`ACL_DENIED` / `POLICY_EVALUATION_ERROR`). `allow_conditional` permits only guarded progression to Steps 4–6 and still requires Phase 2. `require_approval` records an approval requirement; `deny` is terminal.
 
-4. **`acl_check`** — Evaluates the attached ACL for (`caller_id`, or `@external` when it is null; target module ID; Context). A denial raises `ACL_DENIED`. With no ACL attached the step allows the call. A rule carrying `approval: required` is recorded for Step 5.
+4. **`input_normalization`** — Runs the explicitly declared pure `Normalizer` hooks on a detached, credential-free copy of the inputs. Normalizers MUST have zero business or external side effects.
 
-5. **`approval_gate`** — Evaluates the module annotation, registry metadata, policy rules, and the call's ACL approval requirement. Destructive modules require approval by default. When approval is required, a configured `ApprovalHandler` decides. Rejected, timed-out and pending decisions raise `APPROVAL_DENIED`, `APPROVAL_TIMEOUT`, and `APPROVAL_PENDING`. Without a handler, the default gate raises `APPROVAL_DENIED` before running the module. See [Approval System](./approval-system.md).
+5. **`input_validation`** — Validates the normalized inputs against the module's `input_schema` (`SCHEMA_VALIDATION_ERROR`), freezes the detached immutable `InvocationSnapshot`, computes the lossless `apcore-canon-v1` `canonical_args_digest`, and records `redacted_inputs`.
 
-6. **`middleware_before`** — Runs every middleware's `before()` in priority order; each may replace the inputs. A failure here runs the `on_error` chain. See [Middleware System](./middleware-system.md).
+6. **`post_validation_authorization`** — Mandatory Phase 2 `Authorizer.authorize(phase="post_validation", ...)` against the frozen snapshot's validated inputs and digest. Returning `allow_conditional` here fails closed with `POLICY_EVALUATION_ERROR`. A disabled target surfaces `MODULE_DISABLED` only after admission succeeds.
 
-7. **`input_validation`** — Validates the (possibly middleware-modified) inputs against the module's `input_schema` (`SCHEMA_VALIDATION_ERROR`) and refreshes `context.redacted_inputs` from them.
+7. **`approval_verification`** — Evaluates the merged approval requirement (live OR registry annotations, `ExecutionPolicy`, and both Authorizer phases) and, when a credential was supplied, performs strictly read-only `ApprovalHandler.verify_approval(...)` even if the Authorizer allowed the call. A pending decision creates a non-redeemable grant under required audit and ends this attempt with `APPROVAL_PENDING`. See [Approval System](./approval-system.md).
 
-8. **`execute`** — Checks the cancel token once more, then invokes the module under the per-module timeout, clamped to the remaining global deadline (see [Timeouts](#timeouts)). An error from the module runs the `on_error` chain.
+8. **`dispatch_admission`** — Acquires reversible pure-memory `AdmissionGuard` permits, reserves the pre-dispatch `intent` audit entry (under `fail_closed`, a missing or unacknowledged `AuditAck` blocks dispatch with `AUDIT_RESERVATION_FAILED`), then atomically re-checks admission state and calls `ApprovalHandler.consume_approval(...)` (single-use) while acquiring the generation-scoped execution lease.
 
-9. **`output_validation`** — Validates the output against the module's `output_schema` and sets `context.redacted_output`.
+9. **`execute`** — The runtime-owned tracked execution boundary: transitions `execution_state` to `unknown`, opens `ResourceFactory` leases in dependency order, optionally begins one `UnitOfWork`, and dispatches the module body once with the frozen snapshot inputs and scoped business views under the per-module timeout, clamped to the remaining global deadline (see [Timeouts](#timeouts)).
 
-10. **`middleware_after`** — Runs every middleware's `after()` in reverse order; each may replace the output.
+10. **`output_validation`** — Validates the output against the module's `output_schema` (`SCHEMA_VALIDATION_ERROR`), freezes and redacts the output, then commits the `UnitOfWork` only after validation passes or rolls it back before commit starts.
 
-11. **`return_result`** — Returns the final output.
+11. **`audit_outcome`** — Settles the final `outcome` audit record (verifying `AuditAck`) before observers run, releases resources, permits, and the generation lease exactly once in reverse order, and publishes the `InvocationOutcome`.
 
-`context_creation`, `module_lookup`, `execute` and `return_result` cannot be removed from a strategy; the other seven can be removed by presets (`internal`, `testing`, `performance`, `minimal`) or custom strategies. Each step also declares `match_modules`, `ignore_errors`, `pure` and `timeout_ms`. See [Execution Pipeline](./execution-pipeline.md).
+The step order is structural and cannot be removed, reordered, or replaced by presets or custom strategies ([0.35 Core Contracts §2.5.C.4](../spec/0.35-core-contracts.md#c-strict-mutation-recovery-rules-unbypassable-engine-mandate)). The pipeline describes itself as `governed` with these eleven step names; see [Fixed Governed Pipeline Introspection](#strategies-and-step-level-extension).
 
 ### Key Types
 
-- **Executor** — Runs the pipeline; owns the middleware chain, the ACL, the approval handler, the optional `ExecutionPolicy` and the timeout settings.
-- **Context** — Per-call state: `trace_id`, `caller_id`, `call_chain`, `identity`, the shared `data` map and the redacted copies. See [Context Object](./context-object.md).
-- **Identity** — The caller identity the ACL evaluates. See [Identity System](./identity-system.md).
-- **Config** — Supplies `executor.default_timeout`, `executor.global_timeout`, `executor.max_call_depth`, `executor.max_module_repeat`, `pipeline.*` and the redaction rules.
+- **Executor** — Runs the fixed governed pipeline; owns the governed configuration: `Authorizer`, `AuditSink`, `ApprovalHandler`, `ExecutionPolicy`, `Clock`, `Normalizer`s, `AdmissionGuard`s, `ResourceFactory`s, an optional `UnitOfWorkFactory`, read-only `OutcomeObserver`s, and `ExecutorSettings`.
+- **Context** — Per-call state: `trace_id`, `caller_id`, `call_chain`, `identity`, `idempotency_key`, the shared `data` map and the redacted copies. See [Context Object](./context-object.md).
+- **Identity** — The caller identity the `Authorizer` evaluates. See [Identity System](./identity-system.md).
+- **ExecutorSettings** — Typed in-memory limits and redaction: `default_timeout_ms`, `global_timeout_ms`, `max_stream_merge_depth`, `max_call_depth`, `max_module_repeat`, and `audit_redaction`. Host configuration is assembled in `apcore-kit` and translated into these Core settings.
 
 ### Sync/Async Bridge
 
@@ -69,7 +72,7 @@ Python exposes both `call()` (blocking) and `call_async()` (coroutine). The bloc
 
 ### Error Propagation (Algorithm A11)
 
-Every execution path (sync, async, stream) wraps exceptions via `propagate_error()`, so middleware always receives a `ModuleError` carrying the trace context. Internally, a failing step is wrapped in `PipelineStepError` (see [Fail-Fast Error Handling](#fail-fast-error-handling)); the Executor unwraps it, so callers catch the original typed error.
+Every execution path (sync, async, stream) propagates exceptions via `propagate_error()`, so callers receive a `ModuleError` carrying the trace context. The governed pipeline surfaces the underlying typed cause rather than an internal step wrapper (see [Fail-Fast Error Handling](#fail-fast-error-handling)).
 
 ### Deep Merge for Streaming
 
@@ -77,79 +80,23 @@ Streamed chunks are accumulated with a recursive deep merge, capped at `stream.m
 
 ### Validation (Preflight)
 
-`validate()` evaluates the strategy's pure steps. Steps 1–4 and 7 perform the standard context, call-chain, lookup, ACL, and input checks. The dry run skips `approval_gate`, middleware, and module execution. `PreflightResult.requires_approval` reports the governance-effective requirement without invoking an `ApprovalHandler`. A failed `acl` check suppresses the optional module `preflight()` and `preview()` hooks. See [PROTOCOL_SPEC §12.8](../spec/protocol-spec.md#128-executorvalidate-cross-language-implementation-guide) and [Contract: APCore.validate](./apcore-client.md#contract-apcorevalidate).
+`validate()` runs governed Steps 1–6 (context creation, module lookup, pre-execute authorization, input normalization, input validation, and post-validation authorization) and computes the Step 7 effective approval requirement. It never dispatches the module body, prompts for approval, consumes an approval credential, or emits approval/policy decision events. `PreflightResult.requires_approval` reports the governance-effective requirement without invoking an `ApprovalHandler`. A failed authorization suppresses the optional module `preflight()` and `preview()` hooks. See [PROTOCOL_SPEC §12.8](../spec/protocol-spec.md#128-executorvalidate-cross-language-implementation-guide) and [Contract: APCore.validate](./apcore-client.md#contract-apcorevalidate).
 
 In Python, `Executor.validate_async()` runs the same checks and module hooks on the calling event loop. Both Python entry points accept `version_hint` as a keyword and use the same module lookup as `call()`.
 
 ### Execution State Machine
 
 ```text
-  ┌─────────┐
-  │  idle   │
-  └────┬────┘
-       │ call()
-       ▼
-  ┌──────────┐  depth/cycle/freq  ┌────────────────────────────────┐
-  │call_chain│───────────────────▶│ CALL_DEPTH_EXCEEDED            │
-  │  guard   │                    │ / CIRCULAR_CALL                │
-  └────┬─────┘                    │ / CALL_FREQUENCY_EXCEEDED      │
-       │ check passed             └────────────────────────────────┘
-       ▼
-  ┌─────────┐   not registered    ┌──────────────────┐
-  │ lookup  │────────────────────▶│ MODULE_NOT_FOUND │
-  └────┬────┘   / disabled        │ / MODULE_DISABLED│
-       │                          └──────────────────┘
-       │ module found
-       ▼
-  ┌─────────┐   denied            ┌──────────────────┐
-  │  acl    │────────────────────▶│ ACL_DENIED       │
-  └────┬────┘                     └──────────────────┘
-       │ allowed
-       ▼
-  ┌──────────┐ rejected/timeout  ┌──────────────────────────┐
-  │ approval │──────────────────▶│ APPROVAL_DENIED          │
-  │   gate   │                   │ / APPROVAL_TIMEOUT       │
-  └────┬─────┘                   │ / APPROVAL_PENDING       │
-       │                         └──────────────────────────┘
-       │ approved (or not required)
-       ▼
-  ┌──────────┐
-  │ before   │──── middleware error ──▶ on_error chain
-  │middleware│
-  └────┬─────┘
-       │ inputs possibly replaced
-       ▼
-  ┌──────────┐   invalid          ┌─────────────────────────┐
-  │ validate │───────────────────▶│ SCHEMA_VALIDATION_ERROR │
-  │  input   │                    └─────────────────────────┘
-  └────┬─────┘
-       │ valid
-       ▼
-  ┌──────────┐   error / timeout  ┌──────────────────────┐
-  │ execute  │───────────────────▶│ on_error chain       │
-  │  module  │                    └──────────────────────┘
-  └────┬─────┘
-       │ success
-       ▼
-  ┌──────────┐   invalid          ┌─────────────────────────┐
-  │ validate │───────────────────▶│ SCHEMA_VALIDATION_ERROR │
-  │  output  │                    └─────────────────────────┘
-  └────┬─────┘
-       │
-       ▼
-  ┌──────────┐
-  │  after   │
-  │middleware│
-  └────┬─────┘
-       │
-       ▼
-  ┌──────────┐
-  │  return  │
-  │  result  │
-  └──────────┘
+context_creation -> module_lookup -> pre_execute_authorization -> input_normalization
+  -> input_validation -> post_validation_authorization -> approval_verification
+  -> dispatch_admission -> execute -> output_validation -> audit_outcome
 ```
 
-The `on_error` chain runs over the middlewares whose `before()` was entered; a recovery value becomes the call's output, and a `RetrySignal` re-runs the pipeline with new inputs. Cancellation bypasses it (see [Cancellation Short-Circuit](#cancellation-short-circuit)).
+- **Before Step 9**: every failure terminates the attempt with `execution_state: "not_executed"` and `executed: false`; a Phase 1 `deny` returns `ACL_DENIED`/`POLICY_DENIED`, an `ApprovalHandler` rejection returns `APPROVAL_DENIED`, a timeout returns `APPROVAL_TIMEOUT`, and a pending decision returns `APPROVAL_PENDING` (`status: "pending_approval"`).
+- **Inside Step 9**: the attempt transitions to `execution_state: "unknown"` before the first side-effecting action, then to `"executed"` on definite completion or definite module error. A failure after that point never claims `not_executed` and is never retryable.
+- **Step 10–11**: output validation failure, transaction commit/rollback ambiguity, or fail-closed outcome-audit failure surfaces the unified execution-state contract (`audit_status`, `commit_state`, `module_outcome`, `module_error_code`, `retryable: false`) and emits the authoritative `InvocationOutcome`.
+
+Cancellation is cooperative and sticky: a cancelled `cancel_token` before dispatch terminates with `EXECUTION_CANCELLED` and `execution_state: "not_executed"`, while cancellation after Step 9 starts surfaces `EXECUTION_CANCELLED` with `execution_state: "unknown"` or `"executed"` and is non-retryable (see [Cancellation Short-Circuit](#cancellation-short-circuit)).
 
 ### Timeouts
 
@@ -160,7 +107,7 @@ The `on_error` chain runs over the middlewares whose `before()` was entered; a r
 
 The per-module timeout applies to Step 8 and is clamped to the time left before the global deadline, so a nested call tree cannot outlive its root's budget. `0` disables the per-module limit (the global deadline still applies); a negative timeout raises `GENERAL_INVALID_INPUT`.
 
-Python's synchronous `call()`, `validate()`, and `call_with_trace()` use a worker thread when the calling thread has an active event loop or another sync caller is using the cached loop. The worker wait defaults to the time remaining on the supplied Context deadline or the selected strategy's known global budget, plus one second of grace. Without a known deadline, the worker waits for the pipeline to finish. The pipeline applies its own execution timeouts in either case. TypeScript and Rust call APIs are async and use the pipeline deadlines directly.
+Python's synchronous `call()`, `validate()`, and `call_with_trace()` use a worker thread when the calling thread has an active event loop or another sync caller is using the cached loop. The worker wait defaults to the time remaining on the supplied Context deadline or the Executor's `ExecutorSettings.global_timeout_ms`, plus one second of grace. Without a known deadline, the worker waits for the pipeline to finish. The governed pipeline applies its own execution timeouts in either case. TypeScript and Rust call APIs are async and use the pipeline deadlines directly.
 
 To change the Python worker wait, use per-call `timeout_ms`, `Executor(sync_bridge_timeout_ms=...)`, or `apcore-python.executor.sync_bridge_timeout` in Config Bus namespace mode, in that order. The environment override is `APCORE_PYTHON_EXECUTOR_SYNC__BRIDGE__TIMEOUT`. All three use milliseconds. Set the value to `0` for an unbounded worker wait.
 
@@ -281,54 +228,42 @@ See [PROTOCOL_SPEC §12.7 Concurrency Model Specification](../spec/protocol-spec
 
 ### Fail-Fast Error Handling
 
-When a step fails, the engine stops and wraps the error in `PipelineStepError` (carrying the step name), unless the step is configured with `ignore_errors: true` — then the failure is logged and the pipeline continues with the step's output absent. `ignore_errors` is set per step through `pipeline.configure` (D-72):
-
-```yaml
-pipeline:
-  configure:
-    output_validation:      # map keyed by step name
-      ignore_errors: true
-```
-
-`PipelineStepError` is an engine-level type. `Executor.call()` unwraps it, so callers catch the typed cause — for a failed input validation, `SchemaValidationError` (`SCHEMA_VALIDATION_ERROR`) — and middleware `on_error` hooks see the same cause. It is observable directly only when driving a `PipelineEngine` yourself. Normative text: [PROTOCOL_SPEC §5.16](../spec/protocol-spec.md#516-pipeline-control-flow-requirements).
+Governed pipeline steps fail fast: an error in any step immediately terminates that attempt and surfaces the typed `ModuleError` (for example `SchemaValidationError` / `SCHEMA_VALIDATION_ERROR`, `ACL_DENIED`, `APPROVAL_DENIED`, `AUDIT_RESERVATION_FAILED`). The fixed governed pipeline has no per-step `ignore_errors` switch, no user-removable steps, and no error-recovery hook chain; declarative pipeline configuration and custom step behavior belong to `apcore-kit/config` and run outside the governed Executor. Callers catch the original typed cause rather than an internal bookkeeping wrapper. Normative text: [PROTOCOL_SPEC §5.16](../spec/protocol-spec.md#516-pipeline-control-flow-requirements) and [0.35 Core Contracts §2.3](../spec/0.35-core-contracts.md#23-normative-pep-execution-sequence).
 
 ### Strategies and Step-Level Extension
 
-The Executor is constructed with a strategy — the standard one by default, a preset by name, a custom `ExecutionStrategy`, or the strategy built from the `pipeline:` section of the Config (§5.16 requirement 6). Introspection lives on the Executor:
+The Executor always runs the fixed governed pipeline and accepts no strategy, preset, or strategy-name argument. The `pipeline` modules keep only the trace and introspection vocabulary: `PipelineTrace`, `StepTrace`, `StepResult`, `StrategyInfo`, and `GovernanceState`. Introspection lives on the Executor:
 
 | Surface | Description |
 |---------|-------------|
-| `Executor.register_strategy(name, strategy)` | Python / TypeScript: registers a strategy resolvable by name at construction. Rust's module-level `register_strategy(StrategyInfo)` registers introspection info only; `Executor::with_strategy_name` resolves the five built-in presets |
-| `executor.list_strategies()` | `StrategyInfo` (`name`, `step_count`, `step_names`, `description`) for the current strategy followed by every registered one |
-| `executor.describe_pipeline()` | `StrategyInfo` for the current strategy |
-| `executor.current_strategy` | The running `ExecutionStrategy` (Python property, TypeScript getter; Rust `strategy()`) |
+| `executor.list_strategies()` | Returns a single `StrategyInfo` for the fixed governed pipeline |
+| `executor.describe_pipeline()` | Returns `StrategyInfo` (`name: "governed"`, `step_count: 11`, the eleven governed `step_names`, and description `"Fixed governed execution pipeline"`) |
+| `executor.is_governed` | Python property / TypeScript getter `isGoverned`: `true` for every Executor |
 
-Replacing a step (`configure_step`), step middleware (`StepMiddleware`), and the `run_until` predicate are strategy- and engine-level features:
-
-- **Step middleware** is registered on the strategy (Python `strategy.add_step_middleware()`, Rust `ExecutionStrategy::add_step_middleware()` before the Executor is built) or, in TypeScript, on a `PipelineEngine` instance — the Executor's own engine is not reachable from `APCore`. Its contract is in [Middleware System](./middleware-system.md#pipeline-step-middleware).
-- **[`run_until`](./execution-pipeline.md#run_until)** is a predicate over `PipelineState` that halts the pipeline after the step for which it returns `true`. It is accepted by the pipeline engine — Python `PipelineEngine().run(strategy, ctx, run_until=...)` or `PipelineContext.run_until`, TypeScript `PipelineContext.runUntil`, Rust `PipelineEngine::run_until(&strategy, &mut ctx, predicate)` / `RunOptions::run_until` — and is **not** an option of `Executor.call()` or `APCore.call()` in any SDK.
-
-See [Execution Pipeline](./execution-pipeline.md) for all three.
+`call_with_trace()` / `callWithTrace()` returns the result with a `PipelineTrace` for the same governed run. Host-side declarative `pipeline:` configuration and custom step compilation belong to `apcore-kit/config`; see [0.35 Migration Ledger §3](../spec/0.35-migration-ledger.md#3-three-language-source-file-disposition).
 
 ## Contract: Executor.governance_state
 
-`acl != null` does not mean ACL evaluation runs. The ACL and approval gates are pipeline **steps**, and three of the built-in presets — `internal`, `testing` and `minimal` — remove `acl_check` ([§6.6.3.2](../spec/protocol-spec.md#6632-a-configured-layer-is-not-necessarily-an-enforced-one)). An executor can therefore hold an ACL that is never consulted. `governance_state()` separates the two questions; it is a **pure read** that never enforces, warns, throws or mutates. Normative specification: [PROTOCOL_SPEC §6.6.5](../spec/protocol-spec.md#665-governance-state-query).
+In Core `0.35` Governed Assembly the fixed pipeline always runs its authorization gate (Step 3/6) and approval gate (Step 7), so `acl != null` no longer means "maybe unenforced by a removed strategy step". `governance_state()` still separates what is configured from what is wired and engaged, and reports the derived protection posture as a **pure read** that never enforces, warns, throws or mutates. Normative specification: [PROTOCOL_SPEC §6.6.5](../spec/protocol-spec.md#665-governance-state-query).
 
 ### Governance State API
+
+`GovernanceState` exposes ten fields: eight observation booleans, the derived `unprotected_control_surface`, and `governed_assembly`.
 
 | Field | Answers |
 |---|---|
 | `control_modules_registered` | Is at least one `system.control.*` module in the registry? |
-| `read_modules_registered` | Is at least one read-only `system.*` module registered? |
-| `acl_configured` | Is an ACL object attached? |
-| `builtin_acl_gate_wired` | Does the **running strategy** contain the built-in ACL gate (matched by type, never by step name)? |
+| `read_modules_registered` | Is at least one read-only `system.*` module (`system.health.*`, `system.usage.*`, or `system.manifest.*`) registered? |
+| `acl_configured` | Is an `Authorizer` attached to the governed configuration? |
+| `builtin_acl_gate_wired` | Is the built-in authorization gate wired into the fixed governed pipeline? Always `true` in Core `0.35` |
 | `approval_handler_configured` | Is an `ApprovalHandler` attached? |
-| `builtin_approval_gate_wired` | Does the running strategy contain the built-in approval gate? |
-| `policy_strict` | Is `ExecutionPolicy(strict=true)` set — the approval gate failing closed **on a call it engages on**? |
-| `all_control_modules_require_approval` | Does **every** registered `system.control.*` module declare `requires_approval`? |
-| `unprotected_control_surface` | Derived: control modules are registered and no recognised built-in gate is configured, wired **and actually engaged** for them. |
+| `builtin_approval_gate_wired` | Is the built-in approval gate wired into the fixed governed pipeline? Always `true` in Core `0.35` |
+| `policy_strict` | Does the effective policy enforce strict approval? Always `true` in Governed Assembly |
+| `all_control_modules_require_approval` | Does **every** registered `system.control.*` module declare `requires_approval`? (`false` when no control module is registered) |
+| `unprotected_control_surface` | Derived: control modules are registered, no `Authorizer` is attached, and not every control module declares `requires_approval`. |
+| `governed_assembly` | `true` when running in Core `0.35` Governed Assembly Mode; always `true` in Core `0.35` and retained for callers that read the field. |
 
-**The two gates are not symmetric.** `acl_check` evaluates every call, so "configured + wired" means the gate stands in front of `system.control.*`. `approval_gate` resolves per module and returns immediately when the module does not need approval — so a wired gate with a handler attached, or with `strict=true`, gates nothing for a control module that never declares `requires_approval`. That is why `all_control_modules_require_approval` is a separate observation and a required conjunct of the derived flag ([§6.6.5.1.1](../spec/protocol-spec.md#66511-why-the-two-gates-are-not-symmetric)).
+**The two gates are not symmetric.** The authorization gate evaluates every call, so "configured + wired" means the gate stands in front of `system.control.*`. The approval gate resolves per module and returns immediately when the module does not need approval — so a wired gate with a handler attached, or with `strict=true`, gates nothing for a control module that never declares `requires_approval`. That is why `all_control_modules_require_approval` is a separate observation and a required conjunct of the derived flag ([§6.6.5.1.1](../spec/protocol-spec.md#66511-why-the-two-gates-are-not-symmetric)).
 
 === "Python"
     ```python
@@ -339,7 +274,7 @@ See [Execution Pipeline](./execution-pipeline.md) for all three.
 
     # An attached ACL that no step consults.
     if state.acl_configured and not state.builtin_acl_gate_wired:
-        print("ACL attached but the running strategy has no acl_check step")
+        print("Authorizer attached but the built-in authorization gate is not wired")
 
     # An approval handler the gate never reaches, because a control module
     # does not declare requires_approval.
@@ -358,7 +293,7 @@ See [Execution Pipeline](./execution-pipeline.md) for all three.
     const state = client.executor.governanceState();
 
     if (state.aclConfigured && !state.builtinAclGateWired) {
-        console.warn("ACL attached but the running strategy has no acl_check step");
+        console.warn("Authorizer attached but the built-in authorization gate is not wired");
     }
 
     if (state.unprotectedControlSurface) {
@@ -375,7 +310,7 @@ See [Execution Pipeline](./execution-pipeline.md) for all three.
         let state = client.executor().governance_state();
 
         if state.acl_configured && !state.builtin_acl_gate_wired {
-            eprintln!("ACL attached but the running strategy has no acl_check step");
+            eprintln!("Authorizer attached but the built-in authorization gate is not wired");
         }
 
         if state.unprotected_control_surface {
@@ -384,7 +319,7 @@ See [Execution Pipeline](./execution-pipeline.md) for all three.
     }
     ```
 
-**What `unprotected_control_surface` does not say.** It reports the *absence of a gate*, never the presence of protection: a wired ACL that permits every call still yields `false`. And `true` does not mean the call will succeed — a deployment may enforce through a custom step, custom middleware or an upstream gateway, none of which this accessor can see. Do not surface it as a security verdict, and do not add an `is_secure`-shaped inverse. Adapters that warn at startup about an unprotected control surface should call this accessor rather than re-derive it from `describe_pipeline()`, which reports step names only and cannot tell a built-in gate from a look-alike.
+**What `unprotected_control_surface` does not say.** It reports the *absence of a gate*, never the presence of protection: a wired authorizer that permits every call still yields `false`. And `true` does not mean the call will succeed — a deployment might enforce through host-level policy or an upstream gateway, neither of which this accessor can see. Do not surface it as a security verdict, and do not add an `is_secure`-shaped inverse. Adapters that warn at startup about an unprotected control surface SHOULD call this accessor rather than re-derive it from `describe_pipeline()`, which reports step names only and cannot tell a built-in gate from a look-alike.
 
 ### Inputs
 - No inputs
@@ -393,7 +328,7 @@ See [Execution Pipeline](./execution-pipeline.md) for all three.
 - None — `governance_state()` MUST NOT enforce, warn, throw, or mutate ([§6.6.5.3](../spec/protocol-spec.md#6653-constraints), constraint 1)
 
 ### Returns
-- `GovernanceState` — the eight observation booleans plus the derived `unprotected_control_surface`. MUST NOT expose the ACL object, the `ApprovalHandler`, the `ExecutionPolicy`, or any rule content ([§6.6.5.3](../spec/protocol-spec.md#6653-constraints), constraint 2).
+- `GovernanceState` — the ten fields listed in [Governance State API](#governance-state-api): the eight observation booleans, the derived `unprotected_control_surface`, and `governed_assembly`. MUST NOT expose the authorizer object, the `ApprovalHandler`, the `ExecutionPolicy`, or any rule content ([§6.6.5.3](../spec/protocol-spec.md#6653-constraints), constraint 2).
 
 ### Properties
 - async: false
@@ -420,19 +355,19 @@ Normative behavioral contract. All SDK implementations MUST satisfy these guaran
 
 1. Validate `module_id`; reject with `InvalidInputError(code=INVALID_MODULE_ID)`.
 2. Bind the Executor to the Context ([Contract: Executor binding to Context](#contract-executor-binding-to-context)).
-3. Run the pipeline (see [Execution Pipeline](#execution-pipeline)), including `on_error` recovery and `RetrySignal` re-runs.
-4. Emit spans, metrics and events per configuration.
+3. Run the fixed governed pipeline (see [Execution Pipeline](#execution-pipeline)) through dispatch, transaction settlement, and outcome audit.
+4. Notify observers and emit the structured `InvocationOutcome` per configured governance.
 
 ### Errors
 
 - `InvalidInputError(code=INVALID_MODULE_ID)` — `module_id` fails the entry guard.
 - `ModuleNotFoundError(code=MODULE_NOT_FOUND)` — `module_id` not present in the registry.
 - `ModuleDisabledError(code=MODULE_DISABLED)` — the module has been disabled at runtime.
-- `CallDepthExceededError`, `CircularCallError`, `CallFrequencyExceededError`, `ACLDeniedError`, `ApprovalDeniedError`, `ApprovalTimeoutError`, `ApprovalPendingError`, `SchemaValidationError`, `ModuleTimeoutError`, `ExecutionCancelledError`, `ContextBindingError`, and errors raised by the module or middleware — propagated as their original typed error ([Error Unwrap Rule](#error-unwrap-rule)).
+- `CallDepthExceededError`, `CircularCallError`, `CallFrequencyExceededError`, `ACLDeniedError`, `ApprovalDeniedError`, `ApprovalTimeoutError`, `ApprovalPendingError`, `SchemaValidationError`, `ModuleTimeoutError`, `ExecutionCancelledError`, `AuditReservationError`, `AuditPostCommitError`, `ContextBindingError`, and errors raised by the module or injected governance components — propagated as their original typed error ([Error Unwrap Rule](#error-unwrap-rule)).
 
 ### Returns
 
-- On success: validated output conforming to the module's output schema (after-middleware applied), or an `on_error` recovery value.
+- On success: validated output conforming to the module's output schema (committed and redacted per Step 10).
 - On failure: raises (Python/TypeScript) / returns `Err` (Rust).
 
 ### Properties
@@ -443,29 +378,29 @@ Normative behavioral contract. All SDK implementations MUST satisfy these guaran
 
 ### Trace Variants (`call_with_trace` / `callWithTrace`)
 
-SDKs MAY expose a trace-returning variant — `call_with_trace` in Python and Rust, `callWithTrace` in TypeScript — that returns the result together with a `PipelineTrace` (per-step timings and middleware events). When implemented, it MUST share **identical error-recovery semantics** with `call()` (D-19):
+SDKs MAY expose a trace-returning variant — `call_with_trace` in Python and Rust, `callWithTrace` in TypeScript — that returns the result together with a `PipelineTrace` (per-step timings and outcomes). When implemented, it MUST share **identical error semantics** with `call()` (D-19):
 
-- **MUST** run the same pipeline, including the `on_error` chain — a middleware that recovers in `call()` recovers here, and an error that propagates in `call()` propagates here.
+- **MUST** run the same fixed governed pipeline; an error that propagates in `call()` propagates here unchanged.
 - **MUST** apply the [Cancellation Short-Circuit](#cancellation-short-circuit).
 - **MUST** apply the [Error Unwrap Rule](#error-unwrap-rule).
-- **MUST** populate the returned `PipelineTrace` with every middleware event observed, including `on_error` recovery.
+- **MUST** populate the returned `PipelineTrace` with the governed steps that ran up to completion or failure.
 
-It differs from `call()` only in its return shape; events, metrics and ACL audit records MUST be identical.
+It differs from `call()` only in its return shape; events, metrics and audit records MUST be identical.
 
 ### Cancellation Short-Circuit
 
-When an execution is cancelled (`ExecutionCancelledError` from the `CancelToken`), the Executor MUST propagate it directly, bypassing the `on_error` chain — cancellation is a caller-driven request to stop, not a recoverable failure, and a logging or retry middleware must not be able to swallow or restart it. SDKs detect it after unwrapping `PipelineStepError` / `MiddlewareChainError` (D-20).
+When an execution is cancelled (`ExecutionCancelledError` from the `CancelToken`), the Executor MUST surface it directly as `EXECUTION_CANCELLED` — cancellation is a caller-driven request to stop, not a recoverable failure, and no hook is permitted to swallow or restart it. Post-Step-9 cancellation never downgrades `execution_state` back to `not_executed` and is non-retryable (D-20).
 
 ### Cancel Token Mid-Pipeline Check
 
-The pipeline MUST observe `cancel_token` cancellation at two points, in addition to the module's own checks (D-21):
+The governed pipeline MUST observe `cancel_token` cancellation at these points, in addition to the module's own checks and the Step 8 atomic admission re-check (D-21):
 
-1. **Step 2 (`call_chain_guard`)** — before any validation or middleware work.
-2. **Step 8 (`execute`)** — immediately before invoking the module.
+1. **Step 1 (`context_creation`)** — before module lookup, validation, or authorization work.
+2. **Step 9 (`execute`)** — immediately before invoking the module and again within the timed wait.
 
 ### Error Unwrap Rule
 
-When a middleware (`before` / `after` / `on_error`) raises a typed error such as `ApprovalDeniedError`, the chain machinery may wrap it in `MiddlewareChainError`. The Executor MUST unwrap the wrapper and surface the **original typed cause** unchanged; SDKs MUST NOT replace it with a generic `ModuleExecuteError`, which would stop callers — MCP/A2A bridges in particular — from dispatching on the error code (D-22).
+Internal bookkeeping MUST NOT replace the **original typed cause**: when a governance component or module raises a typed error such as `ApprovalDeniedError`, the Executor surfaces that error unchanged rather than a generic wrapper such as `ModuleExecuteError`. Callers — MCP/A2A bridges in particular — dispatch on the wire error code (D-22).
 
 ## Contract: Context.create
 
@@ -490,7 +425,7 @@ These Context fields are **not** caller inputs:
 - `caller_id` — always null at top level; managed by `Context.child()`.
 - `call_chain` — empty at top level; managed by the Executor.
 - `executor` — bound by the Executor at pipeline entry ([Contract: Executor binding to Context](#contract-executor-binding-to-context)).
-- `redacted_inputs` — set by pipeline Step 3 (`module_lookup`, from the incoming inputs) and refreshed at Step 7 (`input_validation`); `redacted_output` — set at Step 9 (`output_validation`).
+- `redacted_inputs` — set at Step 5 (`input_validation`) from the detached snapshot; `redacted_output` — set at Step 10 (`output_validation`).
 
 ### Preconditions
 
@@ -653,28 +588,30 @@ Callers that need a wall-clock deadline to cross process boundaries SHOULD store
 
 ## Dependencies
 
-- **Registry** — Module lookup (Step 3).
-- **Schema System** — Input and output validation (Steps 7 and 9).
-- **ACL System**, **Approval System** — Steps 4 and 5.
-- **Middleware System** — Steps 6 and 10 and the `on_error` chain.
+- **Registry** — Module lookup (Step 2).
+- **Schema System** — Input and output validation (Steps 5 and 10).
+- **Authorizer** — Two-phase pre-execute and post-validation authorization (Steps 3 and 6).
+- **Approval System** — Merged approval gate and read-only verification (Step 7); atomic single-use consumption (Step 8).
+- **Audit System** — Pre-dispatch intent reservation (Step 8) and outcome audit settlement (Step 11).
+- **Resources, Admission Guards & Unit of Work** — Reversible permits (Step 8), resource leases, transaction begin/commit/rollback (Steps 9–10).
 
 ??? info "Python SDK reference"
     Not a protocol requirement — the Python SDK's source layout for users of `apcore-python`.
 
     | File | Purpose |
     |------|---------|
-    | `executor.py` | `Executor`: entry points, validate, error recovery |
-    | `builtin_steps.py` | The eleven built-in steps and the preset strategies |
-    | `pipeline.py` | `PipelineEngine`, `ExecutionStrategy`, `PipelineContext`, `StepMiddleware` |
+    | `executor.py` | `Executor`: public entry points, preflight, governed assembly, introspection |
+    | `governed.py` | Fixed 11-step governed PEP engine: snapshot, two-phase authorization, approval, audit, resources/transactions, settlement |
+    | `pipeline.py` | Trace and introspection types only: `PipelineTrace`, `StepTrace`, `StepResult`, `StrategyInfo`, `GovernanceState` |
     | `context.py` | `Context`, `Identity` |
 
     Runtime dependency: `pydantic>=2.0` for schema validation.
 
 ## Testing Strategy
 
-- **Unit tests** cover each pipeline step in isolation for success and failure.
+- **Pipeline tests** cover the ordered governed steps and their failure outcomes across success and failure paths.
 - **Timeout tests** verify per-module and global-deadline enforcement for sync and async modules.
 - **Call-chain tests** exercise depth limits, circular detection and self-recursion bounds.
 - **Redaction tests** confirm that `x-sensitive` fields are masked in `redacted_inputs` / `redacted_output` while the module receives the real values.
-- **Error tests** confirm that callers receive the typed cause, not `PipelineStepError` or `MiddlewareChainError`, and that cancellation bypasses `on_error`.
-- **Integration tests** run full pipelines through the Executor with real Registry and schema instances.
+- **Error tests** confirm that callers receive the typed cause, not an internal wrapper, and that cancellation is never retried.
+- **Integration tests** run full governed pipelines through the Executor with real Registry and schema instances.

@@ -10,7 +10,7 @@ import pytest
 from conformance.canonical_fixtures import load_fixture
 from pydantic import BaseModel, Field
 
-from apcore import InMemoryAuditSink, Observer
+from apcore import Observer
 from apcore.audit import InMemoryAuditSink
 from apcore.authorizer import AllowAllAuthorizer
 from apcore.cancel import CancelToken, ExecutionCancelledError

@@ -14,7 +14,10 @@ import weakref
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import Any, Literal, TypeGuard
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard
+
+if TYPE_CHECKING:
+    from apcore.audit import CommitState, ExecutionState
 
 __all__ = [
     "ModuleError",
@@ -108,6 +111,9 @@ class ModuleError(Exception):
     _default_retryable: bool | None = None
     # Intended for trusted diagnostics. The serializable cause is a separate field.
     validator_cause: Exception | None = None
+    # Recorded on errors during governed resource acquisition and transaction setup.
+    _step9_commit_state: CommitState
+    _step9_execution_state: ExecutionState
 
     def __init__(
         self,
@@ -314,6 +320,10 @@ class ApprovalPendingError(ApprovalError):
             **kwargs,
         )
         self.details["approval_id"] = approval_id
+        correlation_id = getattr(result, "audit_id", None)
+        if correlation_id is not None:
+            # Public, non-redeemable correlation identifier (never the bearer credential).
+            self.details["approval_correlation_id"] = correlation_id
 
     @property
     def approval_id(self) -> str | None:
@@ -1076,6 +1086,12 @@ class ErrorCodes:
     INVALID_PARENT_ID = "INVALID_PARENT_ID"
     AUDIT_RESERVATION_FAILED = "AUDIT_RESERVATION_FAILED"
     AUDIT_POST_COMMIT_FAILED = "AUDIT_POST_COMMIT_FAILED"
+    AUDIT_PRE_DISPATCH_FAILED = "AUDIT_PRE_DISPATCH_FAILED"
+    RESOURCE_ACQUISITION_FAILED = "RESOURCE_ACQUISITION_FAILED"
+    TRANSACTION_BEGIN_FAILED = "TRANSACTION_BEGIN_FAILED"
+    TRANSACTION_COMMIT_FAILED = "TRANSACTION_COMMIT_FAILED"
+    TRANSACTION_COMMIT_UNKNOWN = "TRANSACTION_COMMIT_UNKNOWN"
+    TRANSACTION_ROLLBACK_FAILED = "TRANSACTION_ROLLBACK_FAILED"
 
     # Note: this class is intentionally NOT instantiated. All callers access the
     # constants as class attributes (`ErrorCodes.MODULE_NOT_FOUND`). A previous

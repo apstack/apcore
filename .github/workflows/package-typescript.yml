@@ -15,6 +15,10 @@ on:
     paths: *package-paths
   workflow_call:
     inputs:
+      core_only:
+        description: Build and verify reusable Core candidate artifacts without pairing Kit
+        type: boolean
+        default: false
       release_commit:
         type: string
         default: ''
@@ -41,12 +45,6 @@ jobs:
         with:
           ref: ${{ inputs.release_commit }}
           persist-credentials: false
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          repository: apstack/apcore-kit
-          ref: ${{ vars.APCORE_KIT_CONFORMANCE_REF || 'main' }}
-          path: apcore-kit-source
-          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
@@ -71,19 +69,6 @@ jobs:
           artifact=core-npm-distribution
           if [[ -n "$RELEASE_COMMIT" ]]; then artifact="$artifact-$GITHUB_RUN_ATTEMPT"; fi
           printf 'artifact=%s\nintegrity=sha512-%s\n' "$artifact" "$integrity" >> "$GITHUB_OUTPUT"
-      - name: Build Kit against the candidate Core tarball
-        shell: bash
-        run: |
-          archive=( "$GITHUB_WORKSPACE"/dist-archives/*.tgz )
-          cd "$GITHUB_WORKSPACE/apcore-kit-source/typescript"
-          CORE_TARBALL="${archive[0]}" node --input-type=module <<'EOF'
-          import { appendFileSync } from 'node:fs';
-          appendFileSync('pnpm-workspace.yaml', '\noverrides:\n  apcore-js: ' + JSON.stringify('file:' + process.env.CORE_TARBALL) + '\n');
-          EOF
-          pnpm install --no-frozen-lockfile
-          pnpm build
-          mkdir -p "$RUNNER_TEMP/kit-npm"
-          pnpm pack --pack-destination "$RUNNER_TEMP/kit-npm"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '20.0.0'
@@ -112,7 +97,13 @@ jobs:
           import * as core from 'apcore-js';
           const root = 'node_modules/apcore-js';
           const manifest = JSON.parse(readFileSync(`${root}/package.json`, 'utf8'));
-          assert.deepEqual(Object.keys(manifest.exports).sort(), ['.', './context-keys', './core', './perception']);
+          assert.deepEqual(Object.keys(manifest.exports).sort(), [
+            '.', './context-keys', './contract', './core', './experimental', './perception', './runtime',
+          ]);
+          for (const [subpath, entry] of Object.entries(manifest.exports)) {
+            assert.ok(existsSync(root + '/' + entry.types), 'Missing declarations: ' + subpath);
+            await import('apcore-js' + subpath.slice(1));
+          }
           assert.equal(manifest.peerDependencies, undefined);
           for (const file of ['full.js', 'node-api.js', 'config.js', 'bindings.js', 'acl.js', 'acl.d.ts', 'sys-modules', 'registry/node-filesystem.js', 'schema/loader.js', 'schema/openai-strict.js']) {
             assert.ok(!existsSync(`${root}/dist/${file}`), `Unexpected host file: ${file}`);
@@ -144,10 +135,10 @@ jobs:
           node --conditions=browser --experimental-import-meta-resolve verify-browser.mjs
           npm install --ignore-scripts --no-audit --no-fund esbuild@0.28.2
           cat > core-browser-entry.mjs <<'EOF'
-          import { AllowAllAuthorizer, APCore, NoopAuditSink } from 'apcore-js';
+          import { AllowAllAuthorizer, APCore, InMemoryAuditSink } from 'apcore-js';
 
           async function run() {
-            const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
+            const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
             await client.register('browser.echo', {
               description: 'Echo a browser input',
               inputSchema: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'] },
@@ -167,7 +158,6 @@ jobs:
             --virtual-time-budget=5000 --dump-dom "file://$temporary/core-browser.html" > core-browser-result.html
           cat core-browser-result.html
           grep -F 'data-core="passed"' core-browser-result.html
-          node --input-type=module -e 'import {accessSync} from "node:fs"; for (const entry of ["index", "core", "context-keys"]) accessSync(`node_modules/apcore-js/dist/${entry}.d.ts`);'
           python3 "$GITHUB_WORKSPACE/conformance/extract_doc_examples.py" typescript "$temporary"
           ./node_modules/.bin/tsc --strict --module NodeNext --target ES2022 --rootDir . --outDir compiled \
             quick-start/example.ts typed-module/example.ts invocation-budget/example.ts
@@ -176,9 +166,36 @@ jobs:
           (cd invocation-budget && node ../compiled/invocation-budget/example.js)
           printf 'consumer=%s\n' "$temporary" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: inputs.core_only != true || inputs.release_commit != ''
+        with:
+          node-version: '22'
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        if: inputs.core_only != true || inputs.release_commit != ''
+        with:
+          repository: apstack/apcore-kit
+          ref: ${{ vars.APCORE_KIT_CONFORMANCE_REF || 'main' }}
+          path: apcore-kit-source
+          persist-credentials: false
+      - name: Build Kit against the candidate Core tarball
+        if: inputs.core_only != true || inputs.release_commit != ''
+        shell: bash
+        run: |
+          archive=( "$GITHUB_WORKSPACE"/dist-archives/*.tgz )
+          cd "$GITHUB_WORKSPACE/apcore-kit-source/typescript"
+          CORE_TARBALL="${archive[0]}" node --input-type=module <<'EOF'
+          import { appendFileSync } from 'node:fs';
+          appendFileSync('pnpm-workspace.yaml', '\noverrides:\n  apcore-js: ' + JSON.stringify('file:' + process.env.CORE_TARBALL) + '\n');
+          EOF
+          pnpm install --no-frozen-lockfile
+          pnpm build
+          mkdir -p "$RUNNER_TEMP/kit-npm"
+          pnpm pack --pack-destination "$RUNNER_TEMP/kit-npm"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: inputs.core_only != true || inputs.release_commit != ''
         with:
           node-version: '20.10.0'
       - name: Run paired checks on the Kit Node floor
+        if: inputs.core_only != true || inputs.release_commit != ''
         shell: bash
         env:
           CORE_CONSUMER: ${{ steps.core_floor.outputs.consumer }}

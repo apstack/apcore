@@ -392,6 +392,7 @@ pub struct ContextRuntime {
     pub(crate) governed_duration_ms: Option<f64>,
     pub(crate) governed_deadline_ms: Option<i64>,
     pub(crate) idempotency_key: Option<String>,
+    pub(crate) idempotency_key_depth: Option<usize>,
     pub(crate) audit_capture: Option<crate::audit::AuditDiagnosticCapture>,
     pub(crate) audit_intent_failure: Option<String>,
     pub(crate) clock: Option<Arc<dyn Clock>>,
@@ -404,6 +405,7 @@ impl ContextRuntime {
             active_budget: Weak::new(),
             governed_duration_ms: None,
             idempotency_key: None,
+            idempotency_key_depth: None,
             audit_capture: None,
             audit_intent_failure: None,
             injected_resources: Arc::new(HashMap::new()),
@@ -853,6 +855,7 @@ impl<T: Default> Context<T> {
     #[must_use]
     pub fn with_idempotency_key(mut self, key: impl Into<String>) -> Self {
         self.runtime.idempotency_key = Some(key.into());
+        self.runtime.idempotency_key_depth = Some(self.call_chain.len());
         self
     }
 

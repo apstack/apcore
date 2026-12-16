@@ -1,6 +1,16 @@
 import type { AuditStatus, CommitState } from './audit.js';
-import { awaitExecution, type CancelToken, ExecutionCancelledError } from './cancel.js';
-import { ModuleError } from './errors.js';
+import {
+  awaitExecution,
+  deadlineRaceErrorCode,
+  type CancelToken,
+  ExecutionCancelledError,
+} from './cancel.js';
+import {
+  AuditPostCommitError,
+  CallBudgetExceededError,
+  ModuleError,
+  ModuleTimeoutError,
+} from './errors.js';
 import { trackExecution } from './execution-lifetime.js';
 
 export type StreamCompletionReason = 'completed' | 'failed' | 'cancelled' | 'timed_out' | 'consumer_closed';
@@ -110,7 +120,9 @@ export function createStreamExecution(
   let settled = false;
   let closed = false;
   let started = false;
-  let interruption: ExecutionCancelledError | undefined;
+  let interruption: Error | undefined;
+  let cleanupError: Error | undefined;
+  let cleanupPromise: Promise<void> | null = null;
   const end = { done: true, value: undefined } as const;
 
   function settle(reason: StreamCompletionReason, errorCode: string | null = null): void {
@@ -121,17 +133,47 @@ export function createStreamExecution(
     resolve(tracker.result(errorCode === null ? reason : errorReason(errorCode), errorCode));
   }
 
+  function cancellationError(): Error {
+    const reason = token.reason;
+    const code = deadlineRaceErrorCode(reason);
+    if (code === 'CALL_BUDGET_EXCEEDED') return new CallBudgetExceededError('calls');
+    if (code === 'MODULE_TIMEOUT') return new ModuleTimeoutError(moduleId, 0);
+    return new ExecutionCancelledError('Execution was cancelled', reason);
+  }
+
+  function postCommitErrorFrom(error: unknown): AuditPostCommitError | null {
+    if (error instanceof AuditPostCommitError) return error;
+    if (tracker.auditMetadata?.auditStatus === 'post_commit_failed') {
+      return new AuditPostCommitError('Post-dispatch audit outcome recording failed', {
+        audit_status: 'post_commit_failed',
+        audit_id: tracker.auditMetadata.auditId ?? null,
+        attempt_id: tracker.auditMetadata.attemptId ?? null,
+      });
+    }
+    return null;
+  }
+
   function onCancelled(): void {
     // An outcome already recorded by the producer is authoritative. At that
     // point cancellation can interrupt only the observers.
     if (settled || tracker.auditMetadata !== null) return;
-    const error = new ExecutionCancelledError();
+    const error = cancellationError();
     interruption = error;
     token.signal.removeEventListener('abort', onCancelled);
     token.cancel();
-    const cleanup = source.return(undefined);
+    const cleanup = Promise.resolve().then(() => source.return(undefined));
     trackExecution(token, cleanup);
-    void cleanup.catch(() => {}).finally(() => { settle('cancelled', error.code); });
+    cleanupPromise = cleanup.then(
+      () => undefined,
+      (cleanupFailure: unknown) => {
+        const postCommit = postCommitErrorFrom(cleanupFailure);
+        if (postCommit !== null) cleanupError = postCommit;
+      },
+    );
+    void cleanupPromise.finally(() => {
+      const terminal = cleanupError ?? interruption ?? error;
+      settle('failed', errorCodeOf(terminal));
+    });
   }
 
   async function close(): Promise<void> {
@@ -153,11 +195,18 @@ export function createStreamExecution(
     async next() {
       if (settled) return end;
       try {
+        if (interruption) {
+          if (cleanupPromise !== null) await cleanupPromise;
+          throw cleanupError ?? interruption;
+        }
         if (!started) {
           started = true;
           if (token.signal.aborted) onCancelled();
           else token.signal.addEventListener('abort', onCancelled, { once: true });
-          if (interruption) throw interruption;
+          if (interruption) {
+            if (cleanupPromise !== null) await cleanupPromise;
+            throw cleanupError ?? interruption;
+          }
         }
         const pull = source.next();
         let result: IteratorResult<Chunk>;
@@ -172,12 +221,16 @@ export function createStreamExecution(
           result = await pull;
         }
         if (closed) return end;
-        if (interruption) throw interruption;
+        if (interruption) {
+          if (cleanupPromise !== null) await cleanupPromise;
+          throw cleanupError ?? interruption;
+        }
         if (result.done) settle('completed');
         return result;
       } catch (error) {
         if (closed) return end;
-        const terminalError = interruption ?? error;
+        if (interruption && cleanupPromise !== null) await cleanupPromise;
+        const terminalError = cleanupError ?? interruption ?? error;
         settle('failed', errorCodeOf(terminalError));
         throw terminalError;
       }

@@ -172,6 +172,7 @@ function governedExecutor(
     registry,
     authorizer: new LocalTestAuthorizer(),
     auditSink,
+    auditFailurePolicy: 'fail_open',
     approvalHandler,
     policy: new ExecutionPolicy([], { strict: false }),
   });

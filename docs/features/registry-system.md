@@ -225,7 +225,7 @@ The following in-memory examples use a permissive authorizer and a no-op audit s
     ```python
     from pydantic import BaseModel
 
-    from apcore import AllowAllAuthorizer, Context, Executor, NoopAuditSink, Registry
+    from apcore import AllowAllAuthorizer, Context, Executor, InMemoryAuditSink, Registry
 
 
     class AddInput(BaseModel):
@@ -262,7 +262,7 @@ The following in-memory examples use a permissive authorizer and a no-op audit s
     mod = registry.get("math.add")                    # the AddModule instance
     descriptor = registry.get_definition("math.add")  # ModuleDescriptor
 
-    executor = Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=NoopAuditSink())
+    executor = Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink())
     import asyncio
 
     print(asyncio.run(executor.call("math.add", {"a": 1, "b": 2})))  # {'sum': 3}
@@ -270,7 +270,7 @@ The following in-memory examples use a permissive authorizer and a no-op audit s
 === "TypeScript"
     ```typescript
     import { Type } from "@sinclair/typebox";
-    import { AllowAllAuthorizer, Executor, NoopAuditSink, Registry } from "apcore-js";
+    import { AllowAllAuthorizer, Executor, InMemoryAuditSink, Registry } from "apcore-js";
 
     const registry = new Registry();
 
@@ -292,7 +292,7 @@ The following in-memory examples use a permissive authorizer and a no-op audit s
     const descriptor = registry.getDefinition("math.add");
 
     const executor = new Executor({
-      registry, authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink(),
+      registry, authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink(),
     });
     console.log(await executor.call("math.add", { a: 1, b: 2 })); // { sum: 3 }
     ```
@@ -301,7 +301,7 @@ The following in-memory examples use a permissive authorizer and a no-op audit s
     use std::sync::Arc;
 
     use apcore::registry::Registry;
-    use apcore::{AllowAllAuthorizer, Context, Executor, GovernedConfig, Module, ModuleError, NoopAuditSink};
+    use apcore::{AllowAllAuthorizer, Context, Executor, GovernedConfig, InMemoryAuditSink, Module, ModuleError};
     use async_trait::async_trait;
     use serde_json::{json, Value};
 
@@ -342,7 +342,7 @@ The following in-memory examples use a permissive authorizer and a no-op audit s
 
         let mut governance = GovernedConfig::default();
         governance.authorizer = Some(Arc::new(AllowAllAuthorizer));
-        governance.audit_sink = Some(Arc::new(NoopAuditSink));
+        governance.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
         let executor = Executor::in_memory_governed(registry, governance);
         let out = executor.call("math.add", json!({ "a": 1, "b": 2 }), None, None).await?;
         println!("{out} {module_ids:?} {filtered:?} {found} {}", descriptor.is_some());

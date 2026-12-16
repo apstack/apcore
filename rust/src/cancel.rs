@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
 
 static NEXT_EXECUTION: AtomicU64 = AtomicU64::new(1);
@@ -15,7 +15,6 @@ struct ExecutionState {
     active: Mutex<HashMap<u64, ExecutionRecord>>,
     changed: tokio::sync::Notify,
     cancelled: tokio::sync::Notify,
-    timeout_error: OnceLock<Box<ModuleError>>,
     abort_requested: AtomicBool,
 }
 
@@ -135,6 +134,8 @@ pub struct ExecutionCancelledError {
     pub module_id: Option<String>,
     /// Human-readable reason or description for the cancellation.
     pub message: String,
+    /// Structured cancellation reason, when known (0.35 Core Contracts §5.1).
+    pub reason: Option<CancelReason>,
 }
 
 impl std::fmt::Display for ExecutionCancelledError {
@@ -156,7 +157,15 @@ impl ExecutionCancelledError {
         Self {
             module_id: Some(module_id.into()),
             message: message.into(),
+            reason: None,
         }
+    }
+
+    /// Attach a structured [`CancelReason`].
+    #[must_use]
+    pub fn with_reason(mut self, reason: Option<CancelReason>) -> Self {
+        self.reason = reason;
+        self
     }
 
     /// Build an `ExecutionCancelledError` with no module ID — the shape a bare
@@ -166,6 +175,7 @@ impl ExecutionCancelledError {
         Self {
             module_id: None,
             message: message.into(),
+            reason: None,
         }
     }
 
@@ -182,6 +192,12 @@ impl ExecutionCancelledError {
             err.details.insert(
                 "module_id".to_string(),
                 serde_json::Value::String(module_id.clone()),
+            );
+        }
+        if let Some(reason) = self.reason {
+            err.details.insert(
+                "reason".to_string(),
+                serde_json::Value::String(reason.as_str().to_string()),
             );
         }
         err
@@ -308,11 +324,6 @@ impl CancelToken {
     /// Cancel the call directly admitted to a retiring registration.
     pub(crate) fn cancel_for_retirement(&self) {
         self.cancel();
-    }
-
-    /// Timeout belonging to this call, rather than an ancestor's cancellation.
-    pub(crate) fn timeout_error(&self) -> Option<&ModuleError> {
-        self.executions.timeout_error.get().map(Box::as_ref)
     }
 
     /// Return a view of this invocation's token that records module-side
@@ -496,9 +507,10 @@ impl CancelToken {
         if self.is_cancelled() {
             // No module is in hand here, so none is reported — see
             // `ExecutionCancelledError` for why no sentinel is substituted.
-            Err(ExecutionCancelledError::without_module(
-                "Execution was cancelled",
-            ))
+            Err(
+                ExecutionCancelledError::without_module("Execution was cancelled")
+                    .with_reason(self.reason()),
+            )
         } else {
             Ok(())
         }
@@ -521,10 +533,10 @@ impl CancelToken {
     /// callers can match on cancellation specifically before widening.
     pub fn check_for(&self, module_id: &str) -> Result<(), ExecutionCancelledError> {
         if self.is_cancelled() {
-            Err(ExecutionCancelledError::new(
-                module_id,
-                "Execution was cancelled",
-            ))
+            Err(
+                ExecutionCancelledError::new(module_id, "Execution was cancelled")
+                    .with_reason(self.reason()),
+            )
         } else {
             Ok(())
         }

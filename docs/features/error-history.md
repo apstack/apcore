@@ -13,7 +13,7 @@ description: "Record a bounded in-memory history of Core errors and deduplicate 
 
 ## Configuration
 
-Construct a history with a finite capacity and attach its observer middleware to the executor if you want to collect observed invocation failures automatically. An application can record other errors directly. The history keeps records in process memory. For host-managed reporting, see [Kit observability](https://apcore-kit.apstack.org/spec/observability/).
+Construct a history with a finite capacity and attach its Step 11 outcome observer to the client or executor if you want to collect observed invocation failures automatically. An application can record other errors directly. The history keeps records in process memory. For host-managed reporting, see [Kit observability](https://apcore-kit.apstack.org/spec/observability/).
 
 ## API
 
@@ -28,7 +28,8 @@ Construct a history with a finite capacity and attach its observer middleware to
 
 === "Python"
     ```python
-    from apcore.perception import ErrorHistory, ErrorHistoryMiddleware
+    from apcore import APCore
+    from apcore.perception import ErrorHistory, ErrorHistoryObserver
 
     history = ErrorHistory(max_entries=1000)
     for order_id in (48213, 48214):
@@ -36,12 +37,14 @@ Construct a history with a finite capacity and attach its observer middleware to
 
     [entry] = history.entries()
     assert entry.count == 2
-    middleware = ErrorHistoryMiddleware(history)
+    client = APCore()
+    client.add_outcome_observer(ErrorHistoryObserver(history))
     ```
 
 === "TypeScript"
     ```typescript
-    import { ErrorHistory, ErrorHistoryPerceptionMiddleware } from "apcore-js/perception";
+    import { APCore } from "apcore-js";
+    import { ErrorHistory, ErrorHistoryObserver } from "apcore-js/perception";
 
     const history = new ErrorHistory({ maxEntries: 1000 });
     for (const orderId of [48213, 48214]) {
@@ -50,14 +53,16 @@ Construct a history with a finite capacity and attach its observer middleware to
 
     const [entry] = history.listEntries("orders.submit");
     console.assert(entry.count === 2);
-    const middleware = new ErrorHistoryPerceptionMiddleware(history);
+    const client = new APCore();
+    client.addOutcomeObserver(new ErrorHistoryObserver(history));
     ```
 
 === "Rust"
     ```rust
     use std::sync::Arc;
 
-    use apcore::perception::{ErrorHistory, ErrorHistoryPerceptionMiddleware};
+    use apcore::perception::{ErrorHistory, ErrorHistoryObserver};
+    use apcore::APCore;
 
     let history = Arc::new(ErrorHistory::new(1000, None));
     for order_id in [48213, 48214] {
@@ -65,10 +70,11 @@ Construct a history with a finite capacity and attach its observer middleware to
     }
 
     assert_eq!(history.list_entries(Some("orders.submit"))[0].count, 2);
-    let middleware = ErrorHistoryPerceptionMiddleware::new(history);
+    let client = APCore::in_memory();
+    client.add_outcome_observer(Arc::new(ErrorHistoryObserver::new(history)));
     ```
 
-Attach the middleware using the executor's [middleware registration API](./middleware-system.md).
+See [outcome observer registration](./middleware-system.md#outcome-observers) for how the executor delivers settled telemetry.
 
 ## Error fingerprinting
 
