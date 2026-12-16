@@ -14,6 +14,7 @@ pub use crate::audit::{
     AuditAck, AuditApprovalStatus, AuditFailurePolicy, AuditOutcome, AuditPhase, AuditRecord,
     AuditRecoveryPayload, AuditSink, AuditStatus, CommitState, ExecutionState, ModuleOutcome,
 };
+pub use crate::authorizer::AccessDecision;
 pub use crate::authorizer::{
     AccessDecision as AuthorizationDecision, AuthorizationPhase, AuthorizationRequest, Authorizer,
     DecisionVerdict, VisibilityDecision as AuthorizerVisibilityDecision, VisibilityHint,

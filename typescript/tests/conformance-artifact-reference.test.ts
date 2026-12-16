@@ -156,6 +156,7 @@ describe('artifact reference invocation', () => {
       next: Type.Optional(self),
     }, {
       if: { required: ['next'] },
+      // biome-ignore lint/suspicious/noThenProperty: exercise the JSON Schema conditional keyword.
       then: { properties: { reference: artifact } },
     }), { $id: 'ArtifactChain' });
     const validator = new SchemaValidator();

@@ -128,3 +128,23 @@ async fn test_function_module_schemas_round_trip() {
     assert_eq!(fm.input_schema(), input_schema);
     assert_eq!(fm.output_schema(), output_schema);
 }
+
+#[test]
+fn function_module_defaults_fixture() {
+    let path = crate::conformance_env::find_fixtures_root().join("function_module_defaults.json");
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for case in fixture["test_cases"].as_array().unwrap() {
+        let module = FunctionModule::new::<_, ()>(
+            serde_json::from_value(case["annotations"].clone()).unwrap(),
+            json!({"type": "object"}),
+            json!({"type": "object"}),
+            echo_handler(),
+        );
+        assert_eq!(json!(module.version()), case["expected"]["version"]);
+        assert_eq!(
+            json!(module.annotations.cache_ttl),
+            case["expected"]["cache_ttl"]
+        );
+        assert_eq!(json!(module.annotations.extra), case["expected"]["extra"]);
+    }
+}

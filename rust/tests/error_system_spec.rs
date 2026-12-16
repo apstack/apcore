@@ -483,3 +483,57 @@ async fn error_system_to_dict_property_thread_safe() {
         );
     }
 }
+
+#[test]
+fn default_error_metadata_and_display_follow_the_wire_code() {
+    let code = ErrorCode::ModuleNotFound;
+    assert_eq!(
+        ModuleError::new(code, "Missing").to_string(),
+        "[MODULE_NOT_FOUND] Missing"
+    );
+    for code in [
+        ErrorCode::ErrorFormatterDuplicate,
+        ErrorCode::ModuleIdConflict,
+        ErrorCode::InvalidSegment,
+        ErrorCode::IdTooLong,
+        ErrorCode::ModuleReloadConflict,
+        ErrorCode::StreamingInterfaceMismatch,
+        ErrorCode::ContextBindingError,
+    ] {
+        assert_eq!(
+            ModuleError::new(code, "fixture").retryable,
+            Some(false),
+            "{}",
+            code.wire_str()
+        );
+    }
+    let (_, authority) = ErrorCodeRegistry::with_authority();
+    let toolkit = authority.issue("toolkit").unwrap();
+    let err = ModuleError::new_official(
+        &toolkit,
+        "BINDING_SCHEMA_INFERENCE_FAILED",
+        "Invalid binding",
+    )
+    .unwrap();
+    assert_eq!(err.wire_code(), "BINDING_SCHEMA_INFERENCE_FAILED");
+    assert_eq!(err.retryable, Some(false));
+    assert_eq!(err.user_fixable, Some(true));
+}
+
+#[test]
+fn failed_error_registry_replacement_preserves_previous_codes() {
+    let mut registry = ErrorCodeRegistry::new();
+    registry
+        .register("mod.a", &["FIXTURE_A".into()].into_iter().collect())
+        .unwrap();
+    let err = registry
+        .register("mod.a", &["MODULE_TIMEOUT".into()].into_iter().collect())
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ErrorCodeCollision);
+    assert_eq!(err.details["error_code"], "MODULE_TIMEOUT");
+    assert!(registry.all_codes().contains("FIXTURE_A"));
+    registry
+        .register("mod.a", &std::collections::HashSet::new())
+        .unwrap();
+    assert!(!registry.all_codes().contains("FIXTURE_A"));
+}

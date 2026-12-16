@@ -291,7 +291,7 @@ export function sanitizeErrorMessage(
   if (errorCode && Object.prototype.hasOwnProperty.call(SAFE_ERROR_MESSAGES, errorCode)) {
     return SAFE_ERROR_MESSAGES[errorCode]!;
   }
-  return rawMessage ?? null;
+  return 'Execution failed';
 }
 
 function stripRequiredDeep(schema: unknown): unknown {

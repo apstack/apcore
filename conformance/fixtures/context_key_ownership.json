@@ -1,0 +1,17 @@
+{
+  "profile": "core",
+  "description": "ContextKey reads and removes only values stored in Context.data.",
+  "test_cases": [
+    {
+      "id": "inherited_name_is_absent_until_explicitly_set",
+      "key": "toString",
+      "value": 42,
+      "expected": {
+        "exists_before": false,
+        "value_before": null,
+        "value_after_set": 42,
+        "exists_after_delete": false
+      }
+    }
+  ]
+}

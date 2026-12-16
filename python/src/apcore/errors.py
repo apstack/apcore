@@ -628,7 +628,7 @@ class InputRequiredError(ModuleError):
         if not _valid_input_request_id(request_id) or not _valid_input_milliseconds(expires_at_ms):
             raise InvalidInputError("Invalid input request metadata")
         super().__init__(
-            code="INPUT_REQUIRED",
+            code=ErrorCodes.INPUT_REQUIRED,
             message="Additional input is required",
             details={"request_id": request_id, "expires_at_ms": expires_at_ms},
         )
@@ -1052,6 +1052,8 @@ class ErrorCodes:
     VERSION_INCOMPATIBLE = "VERSION_INCOMPATIBLE"
     ERROR_CODE_COLLISION = "ERROR_CODE_COLLISION"
     GENERAL_NOT_IMPLEMENTED = "GENERAL_NOT_IMPLEMENTED"
+    INPUT_REQUIRED = "INPUT_REQUIRED"
+    INPUT_RESUME_UNAVAILABLE = "INPUT_RESUME_UNAVAILABLE"
     DEPENDENCY_NOT_FOUND = "DEPENDENCY_NOT_FOUND"
     DEPENDENCY_VERSION_MISMATCH = "DEPENDENCY_VERSION_MISMATCH"
     VERSION_CONSTRAINT_INVALID = "VERSION_CONSTRAINT_INVALID"
@@ -1407,9 +1409,6 @@ class ErrorCodeRegistry:
                 official-layer reserved code, a reserved prefix, or a code
                 already registered by another module.
         """
-        if not codes:
-            return
-
         with self._lock:
             for code in codes:
                 # Check collision with framework or official-layer reserved codes
@@ -1439,9 +1438,10 @@ class ErrorCodeRegistry:
                             conflict_source=f"reserved prefix '{prefix}'",
                         )
 
-            self._all_codes.difference_update(self._module_codes.get(module_id, ()))
-            self._module_codes[module_id] = frozenset(codes)
-            self._all_codes.update(codes)
+            self._all_codes.difference_update(self._module_codes.pop(module_id, ()))
+            if codes:
+                self._module_codes[module_id] = frozenset(codes)
+                self._all_codes.update(codes)
 
     def unregister(self, module_id: str) -> None:
         """Remove all error codes registered by a module."""

@@ -314,8 +314,7 @@ fn test_module_error_no_trace_id_by_default() {
 fn test_module_error_display() {
     let err = ModuleError::new(ErrorCode::ACLDenied, "access denied");
     let s = format!("{err}");
-    assert!(s.contains("ACLDenied"));
-    assert!(s.contains("access denied"));
+    assert_eq!(s, "[ACL_DENIED] access denied");
 }
 
 #[test]

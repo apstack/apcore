@@ -1,12 +1,11 @@
 // APCore Protocol — Dependency-free Core observation callback seam (0.35 Core Decoupling)
 
-use std::sync::{Arc, LazyLock};
-use std::time::Instant;
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 use serde_json::Value;
 
-static MONOTONIC_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+use crate::clock::{Clock, SystemClock};
 
 /// Lightweight in-memory observation event emitted by Core primitives.
 #[derive(Debug, Clone)]
@@ -22,8 +21,7 @@ pub struct ObservationEvent {
 impl ObservationEvent {
     #[must_use]
     pub fn new(event_type: impl Into<String>, module_id: Option<String>, payload: Value) -> Self {
-        #[allow(clippy::cast_possible_truncation)]
-        let now_ms = MONOTONIC_EPOCH.elapsed().as_millis() as i64;
+        let now_ms = SystemClock::new().monotonic_ms();
         Self {
             event_type: event_type.into(),
             module_id,
@@ -127,5 +125,22 @@ impl ObserverRegistry {
                 observer(event);
             }));
         }
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn event_timestamp_uses_system_monotonic_origin() {
+        let clock = SystemClock::new();
+        while clock.monotonic_ms() < 2 {
+            std::thread::yield_now();
+        }
+        let before = clock.monotonic_ms();
+        let event = ObservationEvent::new("test", None, Value::Null);
+        let after = clock.monotonic_ms();
+        assert!((before..=after).contains(&event.monotonic_ms));
     }
 }

@@ -7,6 +7,7 @@ import threading
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from typing import TYPE_CHECKING, Literal, TypeVar
+from weakref import WeakSet
 
 from apcore.errors import ModuleError
 
@@ -91,11 +92,12 @@ class CancelToken:
         self._parent = parent
         self._lock = threading.Lock()
         self._listeners: set[Callable[[], None]] = set()
+        self._children: WeakSet[CancelToken] = WeakSet()
         if parent is not None:
-            parent_reason = parent.reason
-            if parent.is_cancelled:
-                self._cancelled = True
-                self._reason = parent_reason or "caller_cancelled"
+            with parent._lock:
+                parent._children.add(self)
+                self._cancelled = parent._cancelled
+                self._reason = parent._reason
 
     @property
     def is_cancelled(self) -> bool:
@@ -124,14 +126,18 @@ class CancelToken:
         """Request cancellation with deterministic severity escalation."""
         if reason not in _CANCEL_REASON_SEVERITY:
             raise ValueError(f"Unknown CancelReason: {reason!r}")
-        with self._lock:
-            was_cancelled = self._cancelled
-            next_reason = _higher_reason(self._reason, reason)
-            if was_cancelled and next_reason == self._reason:
-                return
-            self._cancelled = True
-            self._reason = next_reason
-            listeners = tuple(self._listeners)
+        pending = [self]
+        listeners: set[Callable[[], None]] = set()
+        while pending:
+            token = pending.pop()
+            with token._lock:
+                next_reason = _higher_reason(token._reason, reason)
+                if token._cancelled and next_reason == token._reason:
+                    continue
+                token._cancelled = True
+                token._reason = next_reason
+                pending.extend(token._children)
+                listeners.update(token._listeners)
         for listener in listeners:
             listener()
 
@@ -140,15 +146,12 @@ class CancelToken:
         with self._lock:
             self._listeners.add(listener)
             cancelled = self._cancelled
-        unsubscribe_parent = self._parent._listen(listener) if self._parent is not None else None
         if cancelled:
             listener()
 
         def unsubscribe() -> None:
             with self._lock:
                 self._listeners.discard(listener)
-            if unsubscribe_parent is not None:
-                unsubscribe_parent()
 
         return unsubscribe
 

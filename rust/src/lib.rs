@@ -76,6 +76,7 @@ pub use audit::{
     AuditRecoveryPayload, AuditSink, AuditStatus, CommitState, ExecutionState, InMemoryAuditSink,
     ModuleOutcome,
 };
+pub use authorizer::AccessDecision;
 pub use authorizer::{
     safe_check_visibility, AccessDecision as AuthorizationDecision, AllowAllAuthorizer,
     AuthorizationPhase, AuthorizationRequest, Authorizer, CallbackAuthorizer, DecisionVerdict,
@@ -100,9 +101,10 @@ pub use context_keys::{
 pub use decorator::FunctionModule;
 pub use durable_input::{prepare_input_resume, InputRequiredError, InputResume};
 pub use entry::{
-    compile_entry_scope, evaluate_assembly_matrix_case, AclRootState, AuditDeclaration,
-    EffectiveAccessSource, EffectiveAuditMode, EntryAccessMode, EntryScope, EntrySpec,
-    ImplicitAclState, PublicCatalogueState,
+    compile_entry_scope, evaluate_assembly_matrix_case, project_safe_outcome_for_model,
+    AclRootState, AuditDeclaration, BoundEntry, EffectiveAccessSource, EffectiveAuditMode,
+    EntryAccessMode, EntryScope, EntrySpec, ImplicitAclState, PublicCatalogueState,
+    PublicOpenWorldGrant,
 };
 pub use error_formatter::{ErrorFormatter, ErrorFormatterRegistry};
 pub use errors::{

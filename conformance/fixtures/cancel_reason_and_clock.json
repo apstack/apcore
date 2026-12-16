@@ -6,6 +6,17 @@
   },
   "test_cases": [
     {
+      "id": "ancestor_reset_preserves_preexisting_descendant_cancellation",
+      "action": "ancestor_reset_preserves_descendant",
+      "reasons": ["caller_cancelled", "host_shutdown"],
+      "expected": {
+        "parent_cancelled": false,
+        "existing_child_reason": "host_shutdown",
+        "existing_grandchild_reason": "host_shutdown",
+        "new_child_cancelled": false
+      }
+    },
+    {
       "id": "severity_precedence_escalation_on_same_token",
       "action": "escalate_sequence",
       "reasons": ["caller_cancelled", "timeout", "emergency_stop", "timeout"],

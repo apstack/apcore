@@ -1,3 +1,4 @@
+import { type Clock, SystemClock } from './clock.js';
 import type { Context } from './context.js';
 import { InvalidInputError } from './errors.js';
 import { cursorPrincipal } from './identity.js';
@@ -118,13 +119,15 @@ function buildCursorBinding(context: Context | null, filters: SearchFilters): st
 export class CapabilityCursorStore {
   private readonly _records = new Map<string, CursorRecord>();
 
+  constructor(private readonly _clock: Clock = new SystemClock()) {}
+
   clear(): void {
     this._records.clear();
   }
 
   read(cursor: string, context: Context | null, filters: SearchFilters): CursorPosition {
     const record = this._records.get(cursor);
-    if (record === undefined || record.expiresAt <= Date.now() ||
+    if (record === undefined || record.expiresAt <= this._clock.monotonicMs() ||
         record.binding !== buildCursorBinding(context, filters)) throw invalidCursor();
     return record;
   }
@@ -136,7 +139,7 @@ export class CapabilityCursorStore {
       const oldest = this._records.keys().next().value;
       if (oldest !== undefined) this._records.delete(oldest);
     }
-    this._records.set(cursor, { ...position, binding, expiresAt: Date.now() + CURSOR_TTL_MS });
+    this._records.set(cursor, { ...position, binding, expiresAt: this._clock.monotonicMs() + CURSOR_TTL_MS });
     return cursor;
   }
 }

@@ -20,7 +20,7 @@ import type {
   UnregisterOptions,
 } from './lifecycle.js';
 import type { ExecutionPolicy } from './policy.js';
-import { createAnnotations, type ModuleAnnotations, type ModuleExample, type PreflightResult, type ResourceLimits } from './module.js';
+import { createAnnotations, type ModuleAnnotations, type ModuleExample, type PreflightResult, type PreviewResult, type ResourceLimits } from './module.js';
 import type { StreamExecution } from './stream-completion.js';
 import { Registry } from './registry/registry.js';
 import type { ModuleDescriptor } from './registry/types.js';
@@ -91,6 +91,8 @@ export interface DefineModuleOptions<Input extends StandardSchemaV1, Output exte
   annotations?: Partial<ModuleAnnotations>;
   execute: (inputs: StandardSchemaOutput<Input>, context: Context) =>
     StandardSchemaInput<Output> | Promise<StandardSchemaInput<Output>>;
+  preview?: (inputs: StandardSchemaOutput<Input>, context: Context) =>
+    PreviewResult | null | Promise<PreviewResult | null>;
 }
 
 /** A typed reference to a module registered with this client. */
@@ -98,6 +100,7 @@ export interface BoundModule<Input, Output> {
   readonly id: string;
   invoke(inputs: Input, context?: Context | null, versionHint?: string | null): Promise<Output>;
   validate(inputs: Input, context?: Context | null): Promise<PreflightResult>;
+  preview(inputs: Input, context?: Context | null): Promise<PreviewResult>;
 }
 
 /**
@@ -248,6 +251,12 @@ export class APCore {
         await this.executor.callDeclaration(id, declaration, inputs as Record<string, unknown>, context, versionHint) as StandardSchemaOutput<Output>,
       validate: (inputs: StandardSchemaInput<Input>, context?: Context | null) =>
         this.executor.validateDeclaration(id, declaration, inputs as Record<string, unknown>, context),
+      preview: async (inputs: StandardSchemaInput<Input>, context?: Context | null) => {
+        const validation = await this.executor.validateDeclaration(
+          id, declaration, inputs as Record<string, unknown>, context,
+        );
+        return { changes: validation.predictedChanges };
+      },
     });
   }
 

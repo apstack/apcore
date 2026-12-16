@@ -1858,6 +1858,37 @@ async fn test_cancel_reason_and_clock_fixture() {
                     "{case_id}"
                 );
             }
+            "ancestor_reset_preserves_descendant" => {
+                let parent = CancelToken::new();
+                let child = parent.derive();
+                let grandchild = child.derive();
+                for reason in case["reasons"].as_array().unwrap() {
+                    parent.cancel_with_reason(
+                        CancelReason::from_str_opt(reason.as_str().unwrap()).unwrap(),
+                    );
+                }
+                parent.reset();
+                assert_eq!(
+                    Some(parent.is_cancelled()),
+                    expected["parent_cancelled"].as_bool(),
+                    "{case_id}"
+                );
+                assert_eq!(
+                    child.reason().map(CancelReason::as_str),
+                    expected["existing_child_reason"].as_str(),
+                    "{case_id}"
+                );
+                assert_eq!(
+                    grandchild.reason().map(CancelReason::as_str),
+                    expected["existing_grandchild_reason"].as_str(),
+                    "{case_id}"
+                );
+                assert_eq!(
+                    Some(parent.derive().is_cancelled()),
+                    expected["new_child_cancelled"].as_bool(),
+                    "{case_id}"
+                );
+            }
             "cancel_child_only" => {
                 let parent = CancelToken::new();
                 let child = parent.derive();

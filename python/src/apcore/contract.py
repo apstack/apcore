@@ -35,6 +35,7 @@ from apcore.approval_scope import (
 )
 from apcore.audit import (
     AuditAck,
+    AuditApprovalStatus,
     AuditFailurePolicy,
     AuditOutcome,
     AuditPhase,
@@ -77,6 +78,7 @@ from apcore.outcome import (
     OutcomeApprovalStatus,
     OutcomeError,
     OutcomeRecovery,
+    executed_from_state,
     RecoveryAction,
 )
 from apcore.registry.types import DependencyInfo, ModuleDescriptor
@@ -101,6 +103,8 @@ from apcore.resources import (
     UnitOfWork,
     UnitOfWorkFactory,
 )
+
+from apcore.resources import Observer as OutcomeObserver
 
 __all__ = [
     "CapabilityDeclaration",
@@ -155,6 +159,7 @@ __all__ = [
     "AuditStatus",
     "ModuleOutcome",
     "AuditOutcome",
+    "AuditApprovalStatus",
     "AuditFailurePolicy",
     "AuditAck",
     "AuditRecord",
@@ -167,6 +172,7 @@ __all__ = [
     "OutcomeError",
     "OutcomeApproval",
     "OutcomeRecovery",
+    "executed_from_state",
     "RETRYABLE_CANDIDATE_CODES",
     "CloseReason",
     "CommitResultState",
@@ -176,6 +182,7 @@ __all__ = [
     "AdmissionPermit",
     "AdmissionGuard",
     "Normalizer",
+    "OutcomeObserver",
     "Observer",
     "InjectKey",
     "ResourceScope",

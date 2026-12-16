@@ -337,6 +337,13 @@ fn client_with_gate(gate: Arc<Gate>, hosted: bool) -> APCore {
 async fn registration_preserves_descriptor_and_builtin_call_guards() {
     let client = governed_client::governed_client();
     let typed = || serde_json::from_value::<TypedInput>(raw_input()).unwrap();
+    assert!(
+        !declared::HANDLE
+            .validate(&client, typed(), None)
+            .await
+            .unwrap()
+            .valid
+    );
     assert_eq!(declared::HANDLE.module_id(), "demo.typed");
     assert_eq!(declared::DECLARATION.module_id(), "demo.typed");
     let err = declared::HANDLE
@@ -346,6 +353,19 @@ async fn registration_preserves_descriptor_and_builtin_call_guards() {
     assert_eq!(err.code, ErrorCode::ModuleNotFound);
 
     PACK.register(&client).unwrap();
+    assert!(
+        declared::HANDLE
+            .validate(&client, typed(), None)
+            .await
+            .unwrap()
+            .valid
+    );
+    assert!(declared::HANDLE
+        .preview(&client, typed(), None)
+        .await
+        .unwrap()
+        .changes
+        .is_empty());
     let descriptor = client
         .registry()
         .get_definition("demo.typed")

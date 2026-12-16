@@ -122,7 +122,7 @@ Configure sampling and export in the application's telemetry SDK. A host adapter
 
 | Operation | Python | TypeScript | Rust | Result / errors |
 |---|---|---|---|---|
-| Parse headers | `TraceContext.extract(headers)` | `TraceContext.extract(headers)` (plain object, `Headers` or `Map`) | `TraceContext::extract(&headers)`; `extract_context(&headers)` also fills `tracestate` | `TraceParent` or `None`/`null`; never raises |
+| Parse headers | `TraceContext.extract(headers)` | `TraceContext.extract(headers)` (plain object, `Headers` or `Map`) | `TraceContext::extract(&headers)`; `extract_context(&headers)` returns the full context | `TraceParent` or `None`/`null`; never raises |
 | Build headers | `TraceContext.inject(context, parent_id=None)` | `TraceContext.inject(context, parentId?)` | `inject(&ctx)`; `inject_checked(&ctx, parent_id, trace_flags, tracestate)` | `traceparent` (+ `tracestate` when the context carries one). Bad override: Python `InvalidParentIdError` (a `ValueError`), TypeScript `Error` with `code = "INVALID_PARENT_ID"`, Rust `inject_checked` → `Err` with `ErrorCode::InvalidParentId` |
 | Strict parse of one `traceparent` value | `TraceContext.from_traceparent(value)` | `TraceContext.fromTraceparent(value)` | `TraceParent::parse(value)` | `TraceParent` without `tracestate`; malformed input raises a codeless `ValueError` / `Error` (Rust: `Err` with `GENERAL_INVALID_INPUT`) |
 

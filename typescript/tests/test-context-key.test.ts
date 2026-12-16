@@ -2,7 +2,10 @@
  * Tests for ContextKey typed accessor.
  */
 
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, it, expect } from 'vitest';
+import { findFixturesRoot } from './spec-repo.js';
 import { ContextKey } from '../src/context-key.js';
 import { Context } from '../src/context.js';
 
@@ -87,4 +90,20 @@ describe('ContextKey', () => {
     // or throws in strict mode. We verify the name stays unchanged.
     expect(key.name).toBe('test');
   });
+});
+
+it('checks only stored keys in context_key_ownership.json', () => {
+  const fixture = JSON.parse(readFileSync(join(findFixturesRoot(), 'context_key_ownership.json'), 'utf8')) as {
+    test_cases: Array<{ key: string; value: number; expected: Record<string, unknown> }>;
+  };
+  for (const { key: name, value, expected } of fixture.test_cases) {
+    const key = new ContextKey<number>(name);
+    const ctx = makeCtx();
+    expect(key.exists(ctx)).toBe(expected['exists_before']);
+    expect(key.get(ctx) ?? null).toBe(expected['value_before']);
+    key.set(ctx, value);
+    expect(key.get(ctx)).toBe(expected['value_after_set']);
+    key.delete(ctx);
+    expect(key.exists(ctx)).toBe(expected['exists_after_delete']);
+  }
 });

@@ -835,6 +835,18 @@ async def test_cancel_reason_and_clock(case: dict[str, Any]) -> None:
         assert child.is_cancelled is expected["child_cancelled"]
         assert child.reason == expected["child_reason"]
 
+    elif action == "ancestor_reset_preserves_descendant":
+        parent = CancelToken()
+        child = parent.child()
+        grandchild = child.child()
+        for reason in case["reasons"]:
+            parent.cancel(reason)
+        parent.reset()
+        assert parent.is_cancelled is expected["parent_cancelled"]
+        assert child.reason == expected["existing_child_reason"]
+        assert grandchild.reason == expected["existing_grandchild_reason"]
+        assert parent.child().is_cancelled is expected["new_child_cancelled"]
+
     elif action == "cancel_child_only":
         parent = CancelToken()
         child = parent.child()
@@ -888,6 +900,44 @@ def test_perception_pure_memory(case: dict[str, Any]) -> None:
         assert len(hist) == expected["unique_entries"]
         assert hist.top(1)[0].count == expected["top_count"]
         assert hist.top(1)[0].fingerprint == expected["fingerprint"]
+
+    elif action == "observe_outcomes":
+        collector = UsageCollector()
+        history = ErrorHistory()
+        usage_observer = UsageObserver(collector)
+        history_observer = ErrorHistoryObserver(history)
+        for outcome in case["outcomes"]:
+            record = {"module_id": "demo.mod", "module_outcome": outcome}
+            usage_observer.observe(record)
+            history_observer.observe(record)
+        assert collector.summary("demo.mod").error_count == expected["non_ok_count"]
+        assert [entry.error_code for entry in history.entries()] == [expected["history_error_code"]]
+
+    elif action == "usage_fake_clock":
+        clock = FakeClock(initial_monotonic_ms=100)
+        collector = UsageCollector(window_ms=case["window_ms"], clock=clock)
+        collector.record_call("demo.mod")
+        assert collector.summary("demo.mod").total_calls == expected["calls_before_advance"]
+        clock.advance(case["advance_ms"])
+        assert collector.summary("demo.mod").total_calls == expected["calls_after_advance"]
+
+    elif action == "alert_callback_isolation":
+        emitted: list[str] = []
+
+        def observe(event: AlertEvent) -> None:
+            emitted.append(event.metric)
+            if event.metric == "error_rate":
+                raise RuntimeError("probe callback failed")
+
+        observer = ThresholdAlertObserver(
+            on_alert=observe,
+            error_rate_threshold=case["error_rate_threshold"],
+            latency_threshold_ms=case["latency_threshold_ms"],
+            min_calls=1,
+        )
+        observer.record_outcome("demo.mod", is_error=True, duration_ms=case["duration_ms"])
+        assert ("error_rate" in emitted) is expected["error_rate_delivered"]
+        assert ("avg_latency_ms" in emitted) is expected["latency_delivered"]
 
     elif action == "usage_stats":
         collector = UsageCollector()

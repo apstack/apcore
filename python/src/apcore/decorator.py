@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import dataclasses
 import functools
 import inspect
-import logging
 import re
 import typing
 from collections.abc import Awaitable, Mapping
@@ -23,7 +21,6 @@ from apcore.errors import ErrorCodes, FuncMissingReturnTypeError, FuncMissingTyp
 from apcore.module import ModuleAnnotations, ModuleExample, PreviewResult
 from apcore.utils.module_output import normalize_module_output
 
-_logger = logging.getLogger(__name__)
 
 
 def _has_explicit_field_description(annotation: Any) -> bool:
@@ -299,12 +296,8 @@ class FunctionModule(typing.Generic[_Execution]):
         self.tags = tags
         self.version = version
         self.annotations: ModuleAnnotations | None
-        if annotations is not None and isinstance(annotations, dict):
-            known_fields = {f.name for f in dataclasses.fields(ModuleAnnotations)}
-            unknown = [k for k in annotations if k not in known_fields]
-            if unknown:
-                _logger.warning("Unknown annotation keys ignored for '%s': %s", module_id, unknown)
-            self.annotations = ModuleAnnotations(**{k: v for k, v in annotations.items() if k in known_fields})
+        if isinstance(annotations, dict):
+            self.annotations = ModuleAnnotations.from_dict(annotations)
         else:
             self.annotations = annotations
         self.metadata = metadata

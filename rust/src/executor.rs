@@ -1073,10 +1073,7 @@ impl Executor {
                     output: None,
                     module_error_code: mod_err_code,
                     error_code: Some(err_code.clone()),
-                    error_message: Some(crate::governed::sanitize_error_message(
-                        &err_code,
-                        &err.message,
-                    )),
+                    error_message: Some(crate::governed::sanitize_error_message(&err_code)),
                     approval,
                     transient_retryable: err.retryable == Some(true),
                     pending_audit_activation_failed: activation_failed,

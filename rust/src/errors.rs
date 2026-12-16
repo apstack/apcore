@@ -118,6 +118,8 @@ pub const CORE_035_RESERVED_CODES: &[&str] = &[
     "TRANSACTION_COMMIT_FAILED",
     "TRANSACTION_COMMIT_UNKNOWN",
     "TRANSACTION_ROLLBACK_FAILED",
+    "INPUT_REQUIRED",
+    "INPUT_RESUME_UNAVAILABLE",
 ];
 
 impl ErrorCode {
@@ -655,6 +657,13 @@ pub fn retryable_for_code(code: ErrorCode) -> Option<bool> {
         | ErrorCode::CircularDependency
         | ErrorCode::ErrorCodeCollision
         | ErrorCode::MiddlewareChainError
+        | ErrorCode::ErrorFormatterDuplicate
+        | ErrorCode::ModuleIdConflict
+        | ErrorCode::InvalidSegment
+        | ErrorCode::IdTooLong
+        | ErrorCode::ModuleReloadConflict
+        | ErrorCode::StreamingInterfaceMismatch
+        | ErrorCode::ContextBindingError
         // Schema definition faults: the schema is wrong, not the moment.
         | ErrorCode::SchemaNotFound
         | ErrorCode::SchemaParseError
@@ -917,12 +926,14 @@ impl ModuleError {
         message: impl Into<String>,
     ) -> Result<Self, ModuleError> {
         let layer = token.layer_id();
-        if !official_layer_reserved_codes(layer).is_some_and(|codes| codes.contains(&code)) {
+        let Some(reserved_code) = official_layer_reserved_codes(layer)
+            .and_then(|codes| codes.iter().copied().find(|candidate| *candidate == code))
+        else {
             return Err(Self::new(
                 ErrorCode::ErrorCodeCollision,
                 format!("Error code '{code}' is not reserved for official layer '{layer}'"),
             ));
-        }
+        };
 
         let deserializer = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(code);
         if let Ok(typed_code) = ErrorCode::deserialize(deserializer) {
@@ -931,7 +942,10 @@ impl ModuleError {
             }
         }
         let mut error = Self::new(ErrorCode::ModuleExecuteError, message);
-        error.store_wire_code(Some(code.to_owned()));
+        error.store_wire_code(Some(reserved_code.to_owned()));
+        let classification = ErrorCode::Official(reserved_code);
+        error.retryable = retryable_for_code(classification);
+        error.user_fixable = user_fixable_for_code(classification);
         Ok(error)
     }
 
@@ -1518,10 +1532,7 @@ impl ModuleError {
 
 impl std::fmt::Display for ModuleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(code) = self.custom_code() {
-            return write!(f, "[{code}] {}", self.message);
-        }
-        write!(f, "[{:?}] {}", self.code, self.message)
+        write!(f, "[{}] {}", self.wire_code(), self.message)
     }
 }
 
@@ -1647,7 +1658,7 @@ impl ErrorCodeCollisionError {
     pub fn to_module_error(&self) -> ModuleError {
         let mut details = HashMap::new();
         details.insert(
-            "code".to_string(),
+            "error_code".to_string(),
             serde_json::Value::String(self.code.clone()),
         );
         details.insert(
@@ -1805,7 +1816,8 @@ impl ErrorCodeRegistry {
     ///
     /// Returns `Err(ModuleError)` with `ErrorCode::ErrorCodeCollision` if any
     /// code uses a reserved framework prefix or is already owned by a different
-    /// module. Re-registering the same code for the same module is idempotent.
+    /// module. A successful registration replaces the module's complete set.
+    /// An empty set clears the registration.
     pub fn register(
         &mut self,
         module_id: &str,
@@ -1836,8 +1848,12 @@ impl ErrorCodeRegistry {
             }
         }
 
-        let existing = self.module_codes.entry(module_id.to_string()).or_default();
-        existing.extend(codes.iter().cloned());
+        if codes.is_empty() {
+            self.module_codes.remove(module_id);
+        } else {
+            self.module_codes
+                .insert(module_id.to_string(), codes.clone());
+        }
 
         self.rebuild_all_codes();
         Ok(())

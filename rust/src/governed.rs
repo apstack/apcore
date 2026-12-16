@@ -1574,14 +1574,14 @@ where
     }
 }
 
-pub(crate) fn sanitize_error_message(error_code: &str, raw_message: &str) -> String {
+pub(crate) fn sanitize_error_message(error_code: &str) -> String {
     match error_code {
         "MODULE_EXECUTE_ERROR" => "Module execution failed".to_string(),
         "RESOURCE_ACQUISITION_FAILED" => "Resource acquisition failed".to_string(),
         "TRANSACTION_BEGIN_FAILED" => "Transaction begin failed".to_string(),
         "GENERAL_INTERNAL_ERROR" => "Internal execution error".to_string(),
         "POLICY_EVALUATION_ERROR" => "Policy evaluation error".to_string(),
-        _ => raw_message.to_string(),
+        _ => "Execution failed".to_string(),
     }
 }
 
@@ -3639,7 +3639,7 @@ async fn settle_outcome(
         let obs_err_code = final_error.as_ref().map(|e| e.wire_code().into_owned());
         let obs_err_msg = final_error
             .as_ref()
-            .map(|e| sanitize_error_message(&e.wire_code(), &e.message));
+            .map(|e| sanitize_error_message(&e.wire_code()));
         let redacted_snap = serde_json::json!({
             "attempt_id": attempt_id,
             "trace_id": context.trace_id,

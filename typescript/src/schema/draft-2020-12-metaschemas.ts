@@ -160,6 +160,7 @@ export const DRAFT_2020_12_METASCHEMAS: Record<string, unknown> = {
         "if": {
           "$dynamicRef": "#meta"
         },
+        // biome-ignore lint/suspicious/noThenProperty: `then` is a JSON Schema keyword.
         "then": {
           "$dynamicRef": "#meta"
         },

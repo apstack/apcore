@@ -154,6 +154,11 @@ fn run_case(tc: &Value) {
     let tc_extracted = extracted
         .unwrap_or_else(|| panic!("[{id}] extract_context returned None for headers {headers:?}"));
     let tp = &tc_extracted.traceparent;
+    let direct = TraceContext::extract(&headers).expect("traceparent is valid");
+    assert_eq!(
+        direct.tracestate, tp.tracestate,
+        "[{id}] direct extraction preserves tracestate"
+    );
     let flags_hex = format!("{:02x}", tp.trace_flags);
 
     // The declared entry count, used to derive the dropped count exactly as

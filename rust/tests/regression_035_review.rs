@@ -253,7 +253,7 @@ impl ApprovalHandler for RecordingApprovalHandler {
 }
 
 // ---------------------------------------------------------------------------
-// AC-3.6-1 / Finding #4: six new 0.35 codes are framework-reserved
+// Core 0.35 and durable-input error codes are framework-reserved.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -265,6 +265,8 @@ fn error_codes_035_reserved_roundtrip_and_collision_guard() {
         "TRANSACTION_COMMIT_FAILED",
         "TRANSACTION_COMMIT_UNKNOWN",
         "TRANSACTION_ROLLBACK_FAILED",
+        "INPUT_REQUIRED",
+        "INPUT_RESUME_UNAVAILABLE",
     ];
     assert_eq!(CORE_035_RESERVED_CODES, expected);
     for code in expected {
@@ -3580,4 +3582,102 @@ async fn explicit_top_level_caller_is_preserved_for_visibility() {
         .call("demo.caller", json!({}), Some(&context), None)
         .await
         .is_ok());
+}
+
+#[test]
+fn core_public_surface_conformance() {
+    let path = crate::conformance_env::find_fixtures_root().join("core_public_surface.json");
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for case in fixture["test_cases"].as_array().unwrap() {
+        let available = match (
+            case["surface"].as_str().unwrap(),
+            case["rust"].as_str().unwrap(),
+        ) {
+            ("experimental", "read_artifact") => {
+                let _ = apcore::experimental::read_artifact;
+                true
+            }
+            ("experimental", "InputRequiredError") => {
+                !std::any::type_name::<apcore::experimental::InputRequiredError>().is_empty()
+            }
+            ("contract", "CallBudget") => {
+                !std::any::type_name::<apcore::contract::CallBudget>().is_empty()
+            }
+            ("contract", "executed_from_state") => {
+                let _ = apcore::contract::executed_from_state;
+                true
+            }
+            ("runtime", "compile_bound_entry") => {
+                let _ = apcore::runtime::compile_bound_entry;
+                true
+            }
+            ("runtime", "PublicEntryAuthorizer") => {
+                !std::any::type_name::<apcore::runtime::PublicEntryAuthorizer>().is_empty()
+            }
+            ("runtime", "ScopedAuthorizer") => {
+                !std::any::type_name::<apcore::runtime::ScopedAuthorizer>().is_empty()
+            }
+            ("root", "BoundEntry") => !std::any::type_name::<apcore::BoundEntry>().is_empty(),
+            ("root", "project_safe_outcome_for_model") => {
+                let _ = apcore::project_safe_outcome_for_model;
+                true
+            }
+            _ => false,
+        };
+        assert_eq!(
+            json!(available),
+            case["expected"]["available"],
+            "{}",
+            case["id"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn conformance_invocation_error_projection() {
+    let path =
+        crate::conformance_env::find_fixtures_root().join("invocation_error_projection.json");
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for case in fixture["test_cases"].as_array().unwrap() {
+        let code = case["error_code"].as_str().unwrap().to_owned();
+        let raw = case["raw_message"].as_str().unwrap().to_owned();
+        let outcome = if case["mode"] == "resolve" {
+            let mut input = base_outcome_input();
+            input.audit_id = None;
+            input.audit_status = AuditStatus::Disabled;
+            input.execution_state = ExecutionState::NotExecuted;
+            input.module_outcome = ModuleOutcome::Unknown;
+            input.output = None;
+            input.error_code = Some(code);
+            input.error_message = Some(raw);
+            resolve_invocation_outcome(input)
+        } else {
+            assert_eq!(case["mode"], "invoke");
+            let registry = Arc::new(Registry::new());
+            registry
+                .register_module(
+                    "demo.error",
+                    Box::new(TestModule::new(
+                        ModuleAnnotations::default(),
+                        move |_, _| {
+                            let error = if code == "MODULE_EXECUTE_ERROR" {
+                                ModuleError::new(ErrorCode::ModuleExecuteError, &raw)
+                            } else {
+                                ModuleError::new_custom(&code, &raw).unwrap()
+                            };
+                            async { Err(error) }
+                        },
+                    )),
+                )
+                .unwrap();
+            let mut cfg = plain_gov();
+            cfg.audit_disabled = true;
+            let executor = Executor::in_memory_governed(registry, cfg);
+            executor.invoke("demo.error", json!({}), None, None).await
+        };
+        let err = outcome.error.unwrap();
+        let expected = &case["expected"];
+        assert_eq!(json!(err.code), expected["code"], "{}", case["id"]);
+        assert_eq!(json!(err.message), expected["message"], "{}", case["id"]);
+    }
 }

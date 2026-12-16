@@ -47,7 +47,6 @@ describe('instance-scoped assembly extensions', () => {
     const first = new FullAPCore({ plugins: [lifecycle] });
     const second = new FullAPCore({ plugins: [lifecycle] });
     expect(first.registry.lifecycleCallbacks).not.toBe(second.registry.lifecycleCallbacks);
-    let shutdown: LifecycleOperation;
     let inside: unknown;
     await first.register('letter.send', {
       description: 'Return a sample result',
@@ -59,7 +58,7 @@ describe('instance-scoped assembly extensions', () => {
         inside = await shutdown.wait(100).catch(error => error);
       },
     });
-    shutdown = first.startShutdown();
+    const shutdown: LifecycleOperation = first.startShutdown();
     await expect(shutdown.wait(500)).resolves.toMatchObject({ status: 'completed' });
     expect(inside).toMatchObject({ message: 'A lifecycle callback cannot wait for its own operation' });
   });

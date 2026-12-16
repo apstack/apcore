@@ -3,6 +3,30 @@
   "description": "Error code collision detection (Algorithm A17, spec \u00a78.4). Locks the canonical reserved-prefix set of 14 (sync findings A-D-006) and the exact-framework-code rejection that protects one-off codes outside those prefixes (A-D-007). A custom code under a dropped/non-reserved prefix registers OK unless it exactly equals a framework code.",
   "test_cases": [
     {
+      "id": "durable_input_required_is_framework_reserved",
+      "action": "register",
+      "module_id": "my_module",
+      "error_code": "INPUT_REQUIRED",
+      "expected_error": "ERROR_CODE_COLLISION"
+    },
+    {
+      "id": "durable_input_unavailable_is_framework_reserved",
+      "action": "register",
+      "module_id": "my_module",
+      "error_code": "INPUT_RESUME_UNAVAILABLE",
+      "expected_error": "ERROR_CODE_COLLISION"
+    },
+    {
+      "id": "reregister_releases_previously_owned_code",
+      "action": "register_sequence",
+      "steps": [
+        {"module_id": "mod_a", "error_code": "FIXTURE_OLD"},
+        {"module_id": "mod_a", "error_code": "FIXTURE_NEW"},
+        {"module_id": "mod_b", "error_code": "FIXTURE_OLD"}
+      ],
+      "expected": "ok"
+    },
+    {
       "id": "register_custom_code",
       "action": "register",
       "module_id": "my_module",

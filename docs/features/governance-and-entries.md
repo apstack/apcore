@@ -13,7 +13,7 @@ Core `0.35` separates the **Policy Enforcement Point (PEP)** in `apcore` from ho
 |---|---|---|
 | [`Authorizer`](#1-two-phase-authorizer) | Steps 3 & 6 (+ discovery) | Two-phase access control (`pre_execute` before input disclosure, `post_validation` against frozen inputs) |
 | [`AuditSink`](#2-two-phase-auditsink) | Steps 8 & 11 | Pre-dispatch `intent` reservation and post-dispatch `outcome` settlement with `AuditAck` |
-| [`EntrySpec` / `EntryScope` / `BoundEntry`](#3-entry-trust-binding-entryspec--boundentry) | Host entry boundary | Compiles an explicit access mode (`local`, `public`, `host_managed`, `authorized`) and audit posture |
+| [`EntrySpec` / `EntryScope` / `BoundEntry`](#3-entry-trust-binding-entryspec-boundentry) | Host entry boundary | Compiles an explicit access mode (`local`, `public`, `host_managed`, `authorized`) and audit posture |
 | [`InvocationOutcome`](#4-five-dimension-invocationoutcome) | Step 11 (settlement) | Authoritative execution state, audit status, retryability, and `RecoveryAction` for callers and AI agents |
 | [`CallBudget` & `InputResume`](#5-callbudget-and-durable-inputresume) | Steps 1–6 | Per-tree call budgets and snapshot verification on resumption after `InputRequiredError` |
 

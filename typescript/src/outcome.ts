@@ -279,7 +279,7 @@ export function resolveInvocationOutcome<T = Record<string, unknown>>(
   }
 
   const finalCode = effErrorCode ?? 'GENERAL_INTERNAL_ERROR';
-  const finalMsg = effErrorMsg ?? finalCode;
+  const finalMsg = effErrorMsg || finalCode;
   const status = statusForError(finalCode);
 
   const retryable = Boolean(

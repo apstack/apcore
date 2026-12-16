@@ -8,6 +8,7 @@ import {
   CancelToken,
   Context,
   ErrorHistory,
+  ErrorHistoryObserver,
   ExecutionPolicy,
   Executor,
   FakeClock,
@@ -1130,6 +1131,16 @@ describe('cancel_reason_and_clock.json', () => {
         const child = parent.derive();
         expect(child.isCancelled).toBe(expected['child_cancelled']);
         expect(child.reason).toBe(expected['child_reason']);
+      } else if (action === 'ancestor_reset_preserves_descendant') {
+        const parent = new CancelToken();
+        const child = parent.derive();
+        const grandchild = child.derive();
+        for (const reason of tc['reasons'] as CancelReason[]) parent.cancel(reason);
+        parent.reset();
+        expect(parent.isCancelled).toBe(expected['parent_cancelled']);
+        expect(child.reason).toBe(expected['existing_child_reason']);
+        expect(grandchild.reason).toBe(expected['existing_grandchild_reason']);
+        expect(parent.derive().isCancelled).toBe(expected['new_child_cancelled']);
       } else if (action === 'cancel_child_only') {
         const parent = new CancelToken();
         const child = parent.derive();
@@ -1191,6 +1202,41 @@ describe('perception_pure_memory.json', () => {
         expect(entries.length).toBe(expected['unique_entries']);
         expect(entries[0].count).toBe(expected['top_count']);
         expect(entries[0].fingerprint).toBe(expected['fingerprint']);
+      } else if (action === 'observe_outcomes') {
+        const collector = new UsageCollector();
+        const history = new ErrorHistory();
+        const usageObserver = new UsageObserver(collector);
+        const historyObserver = new ErrorHistoryObserver(history);
+        for (const outcome of tc['outcomes'] as string[]) {
+          const record = { moduleId: 'demo.mod', moduleOutcome: outcome };
+          usageObserver.observe(record);
+          historyObserver.observe(record);
+        }
+        expect(collector.getStats('demo.mod').errorCount).toBe(expected['non_ok_count']);
+        expect(history.listEntries().map((entry) => entry.errorCode)).toEqual([expected['history_error_code']]);
+      } else if (action === 'usage_fake_clock') {
+        const clock = new FakeClock(100);
+        const collector = new UsageCollector({ windowMs: Number(tc['window_ms']), clock });
+        collector.recordCall('demo.mod');
+        expect(collector.getStats('demo.mod').callCount).toBe(expected['calls_before_advance']);
+        clock.advance(Number(tc['advance_ms']));
+        expect(collector.getStats('demo.mod').callCount).toBe(expected['calls_after_advance']);
+      } else if (action === 'alert_callback_isolation') {
+        const emitted: string[] = [];
+        const observer = new ThresholdAlertObserver({
+          threshold: {
+            errorRateThreshold: Number(tc['error_rate_threshold']),
+            latencyMsThreshold: Number(tc['latency_threshold_ms']),
+            minSamples: 1,
+          },
+          onAlert: (event) => {
+            emitted.push(event.metric);
+            if (event.metric === 'error_rate') throw new Error('probe callback failed');
+          },
+        });
+        observer.recordOutcome('demo.mod', { isError: true, durationMs: Number(tc['duration_ms']) });
+        expect(emitted.includes('error_rate')).toBe(expected['error_rate_delivered']);
+        expect(emitted.includes('latency_ms')).toBe(expected['latency_delivered']);
       } else if (action === 'usage_stats') {
         const clk = new FakeClock(0);
         const collector = new UsageCollector({ windowMs: 60_000, clock: clk });

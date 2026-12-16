@@ -31,11 +31,7 @@ conformance:
   known_deviations:
     - feature: full-fixture-verification
       spec: conformance §6.2
-      reason: Only six fixtures (29 issue-123 cases and 32 canonical-name cases) have individually verified case counts in this assessment. No claim is made that all 1107 canonical cases pass; Level 1 or 2 certification requires a complete case-level report.
-      severity: major
-    - feature: storage-backend-scalar-values
-      spec: StorageBackend.save
-      reason: Five existing canonical scalar-value cases remain expected failures because Python storage accepts dictionary records. Record-valued storage paths pass.
+      reason: This assessment counts five issue-123 fixtures and one canonical-name fixture. Level 1 or 2 certification requires a complete case-level report.
       severity: major
     - feature: schema-migration
       spec: §13.4

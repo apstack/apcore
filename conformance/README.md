@@ -36,6 +36,7 @@ profiles during setup. Adapter wire projections are verified in [APCore Kit](htt
 | `error_codes.json` | A17 | Error code registry collision detection; canonical 14 reserved prefixes + exact-framework-code rejection for one-off codes (sync A-D-006/A-D-007) |
 | `version_negotiation.json` | A14 | SDK/module version compatibility |
 | `error_serialization.json` | — | ModuleError serialization uses snake_case wire keys (sync A-D-008) |
+| `invocation_error_projection.json` | 0.35 Core Contracts §3 | Nonempty, sanitized structured error messages with stable wire codes |
 | `error_recovery_metadata.json` | — | Default AI error-recovery metadata (retryable, user_fixable) resolved per error code; user_fixable=true when caller can fix by changing input/config |
 | `executor_trace_cancellation.json` | — | call_with_trace cancellation bypasses on_error chain (sync A-D-001, D-19/D-20) |
 | `module_output_normalization.json` | §5.6 / §5.15.1 | Class and wrapped module results, streaming fallback, and native chunks expose plain JSON object data. Typed results preserve their serialized field names and values. |
@@ -59,6 +60,7 @@ profiles during setup. Adapter wire projections are verified in [APCore Kit](htt
 | `stream_completion.json` | SDK streaming completion | One invocation reports its canonical output, individual post-processing outcomes, and termination through the opt-in stream handle |
 | `approval_gate.json` | A05 | Approval gate Step 5: explicit compatibility policy, result-status outcomes, and scoped resumption |
 | `execution_policy_flags.json` | §7.9 | Boolean execution policy switches, defaults and invalid values |
+| `core_public_surface.json` | API Surface and Naming Conventions | Compatible public symbols in Core contract, runtime, experimental and root surfaces |
 | `core_profile_governance.json` | §7.4, §7.9 | Core Profile defaults and explicit overrides through public preflight and execution, including an injected Executor |
 | `post_validation_policy.json` | §7.4.1 | Opt-in policy evaluation, validated input approval binding, preflight, scoped resumption and zero stream starts on rejection |
 | `static_allowlist_authorizer.json` | 0.35 Core Contracts §2.2 | Exact caller and module pair checks for authorization and visibility |
@@ -68,6 +70,8 @@ profiles during setup. Adapter wire projections are verified in [APCore Kit](htt
 | `identity_system.json` | — | Identity construction, field access, and context propagation (AC-014, AC-015) |
 | `identity_delegation.json` | — | Trusted context restoration, scope attenuation, active delegation depth, and ordered ACL authorization (D-155) |
 | `context_trace_parent.json` | §10.5 | Context.create trace_parent strict validation: 32-hex only, W3C-invalid rejection, no auto-normalization |
+| `function_module_defaults.json` | Module metadata | A function module uses the canonical version when the version is omitted |
+| `context_key_ownership.json` | Context data | Typed keys see only stored data entries and remove them on deletion |
 | `context_create.json` | Issue #66 | Context.create unified-signature contract: 6-param input list, executor/caller_id NOT inputs, Executor binding (local + deserialize + hot-reload), idempotent same-executor rebind, cross-executor conflict, child() propagation of executor + cancel_token, distributed cancel_token/global_deadline semantics, TraceParent embeds tracestate |
 | `trace_context.json` | Issue #35 | TraceContext W3C alignment: ordered tracestate roundtrip, 32-entry cap, malformed-entry tolerance, case-insensitive header lookup, propagation of `trace_flags`, a validated `parent_id` override, and linkage of exported invocation spans to the remote parent |
 | `error_fingerprinting.json` | Issue #43 §4 | Error fingerprint = SHA-256(`error_code:module_id:normalize_message(message)`); the call site is not an input. UUID/timestamp/numeric-ID dedup, distinct error codes never collapse, distinct modules never collapse |

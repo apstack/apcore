@@ -101,7 +101,7 @@ describe('Conformance: error recovery metadata (retryable + user_fixable)', () =
     // The fixture's code->user_fixable map (excluding the intentionally-unset
     // null entries) must equal the single source of truth in errors.ts.
     const fixtureMap: Record<string, boolean> = {};
-    for (const tc of coreCases) {
+    for (const tc of fixture.test_cases) {
       if (tc.expected.user_fixable !== null) {
         fixtureMap[tc.code] = tc.expected.user_fixable;
       }

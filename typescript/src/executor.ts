@@ -330,7 +330,7 @@ export class Executor {
   private readonly _settings: ExecutorSettings;
   private readonly _settingsProvider?: () => ExecutorSettings;
   private _capabilitySearchProvider: CapabilitySearchProvider | null = null;
-  private readonly _capabilityCursors = new CapabilityCursorStore();
+  private readonly _capabilityCursors: CapabilityCursorStore;
   private readonly _coreObservers = new ObserverRegistry();
   private readonly _governedConfig: GovernedConfig;
   private readonly _activeAttempts = new Set<Promise<unknown>>();
@@ -418,6 +418,7 @@ export class Executor {
       approvalAuditCoordinator: options.approvalAuditCoordinator ?? null,
       entryScope: options.entryScope ?? null,
     };
+    this._capabilityCursors = new CapabilityCursorStore(options.clock ?? undefined);
     this._assemblyOutcomeObservers = this._governedConfig.outcomeObservers ?? [];
     this.setCapabilitySearchProvider(options.capabilitySearchProvider ?? null);
   }

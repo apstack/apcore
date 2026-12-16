@@ -1231,3 +1231,27 @@ class TestAutoIdFromMain:
         registry = Registry()
         module(handler, id="app.handler", registry=registry)
         assert registry.has("app.handler")
+
+def test_function_module_defaults_fixture() -> None:
+    from conformance.canonical_fixtures import load_fixture
+
+    def echo(value: int) -> int:
+        return value
+
+    for case in load_fixture("function_module_defaults.json")["test_cases"]:
+        mod = FunctionModule(echo, case["module_id"], annotations=case["annotations"])
+        assert mod.version == case["expected"]["version"]
+        assert mod.annotations is not None
+        assert mod.annotations.cache_ttl == case["expected"]["cache_ttl"]
+        assert mod.annotations.extra == case["expected"]["extra"]
+
+
+def test_function_module_preserves_annotation_overflow() -> None:
+    def echo(value: int) -> int:
+        return value
+
+    mod = FunctionModule(echo, "fixture.echo", annotations={
+        "vendor.mode": "legacy", "vendor.source": "legacy-source", "extra": {"vendor.mode": "nested"},
+    })
+    assert mod.annotations is not None
+    assert mod.annotations.extra == {"vendor.mode": "nested", "vendor.source": "legacy-source"}

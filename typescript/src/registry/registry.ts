@@ -483,7 +483,7 @@ export class Registry {
     const publish = () => {
       this._assertOpen();
       this._assertNoIdConflict(moduleId);
-      return this._registerWithOnLoad(moduleId, module, version, metadata, options, ephemeral);
+      return this._registerWithOnLoad(moduleId, module, version, metadata, options);
     };
     return validated ? validated.then(publish) : publish();
   }
@@ -561,7 +561,6 @@ export class Registry {
       mergedMetadata?: Record<string, unknown>;
       beforePublish?: BeforePublish;
     },
-    ephemeral?: boolean,
   ): Promise<void> {
     this._assertOpen();
     for (const removal of this._removals.get(moduleId) ?? []) {
@@ -1362,7 +1361,7 @@ export class Registry {
       sourceFile,
       mergedMetadata: metadata,
       beforePublish,
-    }, isEphemeralModuleId(moduleId));
+    });
   }
 
   private async _runManagedDrain(

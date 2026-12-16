@@ -100,23 +100,33 @@ export const DEFAULT_ANNOTATIONS: ModuleAnnotations = Object.freeze({
   extra: Object.freeze({}),
 });
 
-/**
- * Factory to create a frozen ModuleAnnotations with defaults for unspecified fields.
- * Negative cacheTtl is clamped to 0 with a console warning.
- */
+function normalizeCacheTtl(value: unknown): number {
+  if (value == null) return 0;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    console.warn('[apcore:annotations] cache_ttl must be a non-negative integer; using 0 (D-115).');
+    return 0;
+  }
+  return value;
+}
+
+function normalizeAnnotationExtra(value: unknown): Record<string, unknown> {
+  if (value == null) return {};
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    console.warn('[apcore:annotations] ModuleAnnotations.extra must be an object; dropping it (D-115).');
+    return {};
+  }
+  return value as Record<string, unknown>;
+}
+
+/** Create frozen annotations, using defaults for absent or malformed cache and extension metadata. */
 export function createAnnotations(
   overrides?: Partial<ModuleAnnotations>,
 ): ModuleAnnotations {
-  let cacheTtl = overrides?.cacheTtl ?? DEFAULT_ANNOTATIONS.cacheTtl;
-  if (cacheTtl < 0) {
-    console.warn(`[apcore:annotations] cacheTtl ${cacheTtl} is negative, clamping to 0`);
-    cacheTtl = 0;
-  }
   return Object.freeze({
     ...DEFAULT_ANNOTATIONS,
     ...overrides,
-    cacheTtl,
-    extra: Object.freeze({ ...(overrides?.extra ?? {}) }),
+    cacheTtl: normalizeCacheTtl(overrides?.cacheTtl),
+    extra: Object.freeze({ ...normalizeAnnotationExtra(overrides?.extra) }),
   });
 }
 
@@ -165,37 +175,13 @@ export function annotationsFromJSON(data: Record<string, unknown>): ModuleAnnota
   // was recorded from: apcore-python's `from_dict` coerced while its merge path
   // raised, which is why the status quo said "coerced" and the registration
   // path rejected.
-  const rawExtra = data['extra'];
-  if (rawExtra !== undefined && rawExtra !== null &&
-      (typeof rawExtra !== 'object' || Array.isArray(rawExtra))) {
-    console.warn(
-      `[apcore:annotations] ModuleAnnotations.extra must be an object, got ` +
-        `${Array.isArray(rawExtra) ? 'array' : typeof rawExtra}; dropping it (D-115).`,
-    );
-  }
-  const explicitExtra =
-    rawExtra !== undefined && rawExtra !== null && typeof rawExtra === 'object' &&
-    !Array.isArray(rawExtra)
-      ? (rawExtra as Record<string, unknown>)
-      : {};
+  const explicitExtra = normalizeAnnotationExtra(data['extra']);
   const overflow: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(data)) {
     if (!KNOWN_WIRE_KEYS.has(k)) overflow[k] = v;
   }
 
-  let cacheTtl = (data['cache_ttl'] as number) ?? 0;
-  if (typeof cacheTtl !== 'number' || !Number.isInteger(cacheTtl)) {
-    // D-115: dropped rather than rejected — one bad value must not remove an
-    // entire module.
-    console.warn(
-      `[apcore:annotations] cache_ttl must be an integer, got ${typeof cacheTtl}; ` +
-        `dropping it (D-115).`,
-    );
-    cacheTtl = 0;
-  } else if (cacheTtl < 0) {
-    console.warn(`[apcore:annotations] cache_ttl ${cacheTtl} is negative, clamping to 0`);
-    cacheTtl = 0;
-  }
+  const cacheTtl = normalizeCacheTtl(data['cache_ttl']);
 
   return Object.freeze({
     readonly: (data['readonly'] as boolean) ?? false,

@@ -16,15 +16,23 @@ from apcore.client import APCore, APCoreOptions
 from apcore.clock import FakeClock, SystemClock
 from apcore.entry import (
     AssemblyConfigError,
+    AuditDeclaration,
+    EffectiveAccessSource,
+    EffectiveAuditMode,
     BoundEntry,
     EntryAccessMode,
     EntryScope,
     EntrySpec,
+    PublicEntryAuthorizer,
     PublicOpenWorldGrant,
+    ScopedAuthorizer,
+    compile_bound_entry,
     compile_entry_scope,
+    evaluate_assembly_matrix_case,
     project_safe_outcome_for_model,
 )
 from apcore.executor import Executor, ExecutorSettings
+from apcore.pipeline import GovernanceState
 from apcore.governed import GovernedConfig, InvocationSnapshot
 from apcore.lifecycle import (
     DrainAbortedContext,
@@ -59,6 +67,14 @@ __all__ = [
     "EntrySpec",
     "PublicOpenWorldGrant",
     "AssemblyConfigError",
+    "AuditDeclaration",
+    "EffectiveAccessSource",
+    "EffectiveAuditMode",
+    "GovernanceState",
+    "PublicEntryAuthorizer",
+    "ScopedAuthorizer",
+    "compile_bound_entry",
+    "evaluate_assembly_matrix_case",
     "BoundEntry",
     "compile_entry_scope",
     "project_safe_outcome_for_model",
