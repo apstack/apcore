@@ -15,7 +15,7 @@ from typing import Annotated, Any, Callable, TypeVar, get_args, get_origin
 from pydantic import BaseModel, ConfigDict, Field, GetJsonSchemaHandler, RootModel, create_model
 from pydantic.fields import FieldInfo
 from pydantic_core import CoreSchema
-from typing_extensions import is_typeddict
+from typing_extensions import TypeVar as TypeVarWithDefault, is_typeddict
 
 from apcore._docstrings import parse_docstring
 from apcore.context import Context
@@ -194,13 +194,61 @@ def _normalize_result(result: Any, *, wrap_result: bool) -> dict[str, Any]:
     return {"result": result}
 
 
-class FunctionModule:
+_Output = dict[str, Any]
+_Execution = TypeVarWithDefault("_Execution", covariant=True, default=_Output | Awaitable[_Output])
+
+
+class _Execute(typing.Protocol[_Execution]):
+    def __call__(self, inputs: dict[str, Any], context: Context[Any]) -> _Execution: ...
+
+
+class FunctionModule(typing.Generic[_Execution]):
     """Wrapper that adapts a Python function to the apcore module interface.
 
     Provides input_schema, output_schema, and execute() so the wrapped
     function can participate in the full executor pipeline (ACL, middleware,
     timeout, validation, async support).
     """
+
+    @typing.overload
+    def __init__(
+        self: FunctionModule[Awaitable[_Output]],
+        func: Callable[..., Awaitable[Any]],
+        module_id: str,
+        description: str | None = None,
+        documentation: str | None = None,
+        tags: list[str] | None = None,
+        version: str = "1.0.0",
+        annotations: ModuleAnnotations | dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        display: dict[str, Any] | None = None,
+        examples: list[ModuleExample] | None = None,
+        input_schema: type[BaseModel] | None = None,
+        output_schema: type[BaseModel] | None = None,
+        resources: dict[str, Any] | None = None,
+        *,
+        preview: Callable[[dict[str, Any], Context[Any]], PreviewResult | Awaitable[PreviewResult]] | None = None,
+    ) -> None: ...
+
+    @typing.overload
+    def __init__(
+        self: FunctionModule[_Output],
+        func: Callable[..., Any],
+        module_id: str,
+        description: str | None = None,
+        documentation: str | None = None,
+        tags: list[str] | None = None,
+        version: str = "1.0.0",
+        annotations: ModuleAnnotations | dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        display: dict[str, Any] | None = None,
+        examples: list[ModuleExample] | None = None,
+        input_schema: type[BaseModel] | None = None,
+        output_schema: type[BaseModel] | None = None,
+        resources: dict[str, Any] | None = None,
+        *,
+        preview: Callable[[dict[str, Any], Context[Any]], PreviewResult | Awaitable[PreviewResult]] | None = None,
+    ) -> None: ...
 
     def __init__(
         self,
@@ -289,7 +337,7 @@ class FunctionModule:
 
         # Create execute closures — two separate defs required so that
         # inspect.iscoroutinefunction returns the correct value.
-        self.execute: Callable[[dict[str, Any], Context[Any]], dict[str, Any] | Awaitable[dict[str, Any]]]
+        execute: _Execute[_Output | Awaitable[_Output]]
         if inspect.iscoroutinefunction(func):
 
             async def _async_execute(inputs: dict[str, Any], context: Context[Any]) -> dict[str, Any]:
@@ -297,7 +345,7 @@ class FunctionModule:
                 result = await func(*args, **kwargs)
                 return _normalize_result(result, wrap_result=wrap_result)
 
-            self.execute = _async_execute
+            execute = _async_execute
         else:
 
             def _sync_execute(inputs: dict[str, Any], context: Context[Any]) -> dict[str, Any]:
@@ -305,7 +353,11 @@ class FunctionModule:
                 result = func(*args, **kwargs)
                 return _normalize_result(result, wrap_result=wrap_result)
 
-            self.execute = _sync_execute
+            execute = _sync_execute
+
+        # The constructor overloads associate the wrapped function with the
+        # corresponding closure while preserving its keyword argument names.
+        self.execute = typing.cast(_Execute[_Execution], execute)
 
     def _validated_call_inputs(self, inputs: dict[str, Any], validated: BaseModel) -> dict[str, Any]:
         """Use the native values produced by validation for supplied function fields."""

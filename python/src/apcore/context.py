@@ -656,7 +656,7 @@ class Context(Generic[T]):
         return result
 
     @classmethod
-    def deserialize(cls, data: dict[str, Any]) -> Context[T]:
+    def deserialize(cls: type[Context[Any]], data: dict[str, Any]) -> Context[None]:
         """Reconstruct a Context from its :meth:`serialize` output.
 
         Non-serializable fields (``executor``, ``services``, ``cancel_token``,
@@ -680,7 +680,7 @@ class Context(Generic[T]):
             redacted_inputs=data.get("redacted_inputs"),
             redacted_output=data.get("redacted_output"),
             data=dict(data.get("data", {})),
-            services=None,  # type: ignore[arg-type]
+            services=None,
             cancel_token=None,
         )
 
