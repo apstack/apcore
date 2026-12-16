@@ -236,10 +236,40 @@ _error_recovery_data = _load("error_recovery_metadata")
     _error_recovery_data["test_cases"],
     ids=[c["id"] for c in _error_recovery_data["test_cases"]],
 )
-def test_error_recovery_user_fixable(case: dict[str, Any]) -> None:
-    from apcore.errors import ModuleError
+def test_error_recovery_defaults(case: dict[str, Any]) -> None:
+    from apcore import errors
+    from apcore.cancel import ExecutionCancelledError
 
-    err = ModuleError(code=case["code"], message="conformance check")
+    constructors = {
+        "SCHEMA_VALIDATION_ERROR": errors.SchemaValidationError,
+        "GENERAL_INVALID_INPUT": errors.InvalidInputError,
+        "MODULE_NOT_FOUND": lambda: errors.ModuleNotFoundError("m.x"),
+        "VERSION_CONSTRAINT_INVALID": lambda: errors.VersionConstraintError("bad", "invalid"),
+        "DEPENDENCY_NOT_FOUND": lambda: errors.DependencyNotFoundError("m.x", "m.y"),
+        "DEPENDENCY_VERSION_MISMATCH": lambda: errors.DependencyVersionMismatchError("m.x", "m.y", "1", "2"),
+        "ACL_DENIED": lambda: errors.ACLDeniedError("caller", "m.x"),
+        "APPROVAL_DENIED": lambda: errors.ApprovalDeniedError(None),
+        "APPROVAL_TIMEOUT": lambda: errors.ApprovalTimeoutError(None),
+        "MODULE_TIMEOUT": lambda: errors.ModuleTimeoutError("m.x", 1),
+        "MODULE_DISABLED": lambda: errors.ModuleDisabledError("m.x"),
+        "CALL_DEPTH_EXCEEDED": lambda: errors.CallDepthExceededError(2, 1, []),
+        "CIRCULAR_CALL": lambda: errors.CircularCallError("m.x", ["m.x"]),
+        "CALL_FREQUENCY_EXCEEDED": lambda: errors.CallFrequencyExceededError("m.x", 2, 1, []),
+        "GENERAL_INTERNAL_ERROR": errors.InternalError,
+        "MODULE_EXECUTE_ERROR": errors.ModuleExecuteError,
+        "EXECUTION_CANCELLED": ExecutionCancelledError,
+    }
+    code = case["code"]
+    if code in {
+        "BINDING_SCHEMA_INFERENCE_FAILED", "BINDING_SCHEMA_MODE_CONFLICT",
+        "BINDING_STRICT_SCHEMA_INCOMPATIBLE", "CIRCUIT_BREAKER_OPEN", "PIPELINE_CONFIGURATION_ERROR",
+    }:
+        # These constructors moved to Kit or retired. Core still maps user_fixable.
+        err = errors.ModuleError(code=code, message="conformance check")
+    else:
+        err = constructors[code]()
+        assert err.code == code
+        assert err.retryable is case["expected"]["retryable"]
     assert (
         err.user_fixable == case["expected"]["user_fixable"]
     ), f"{case['code']}: user_fixable={err.user_fixable}, expected {case['expected']['user_fixable']}"

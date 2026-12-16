@@ -154,6 +154,13 @@ fn conformance_schema_hardening_formats() {
             result.valid, result.errors
         );
 
+        assert_eq!(
+            result.error_code,
+            tc["expected"]["error_code"]
+                .as_str()
+                .map(parse_expected_code),
+            "FAIL [{id}] error_code"
+        );
         let warnings = format_warnings(input, schema);
         let warn_logged = !warnings.is_empty();
         assert_eq!(

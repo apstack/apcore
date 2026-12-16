@@ -445,13 +445,8 @@ async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
         assert consume_calls == expected["consume_attempts"]
         return
 
-    err_code: str | None = None
-    try:
-        await exe.call_async(module_id, call_inputs, Context.create(clock=clock))
-    except ModuleError as exc:
-        err_code = exc.code
-
-    assert err_code == expected["error_code"]
+    outcome = await exe.invoke(module_id, call_inputs, Context.create(clock=clock))
+    assert (outcome.error.code if outcome.error else None) == expected["error_code"]
     assert starts == expected["module_starts"]
     if "approval_requests" in expected:
         assert approval_requests == expected["approval_requests"]
@@ -464,11 +459,11 @@ async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
     if "grant_consumed" in expected and supply_cred:
         assert inner_handler.is_consumed(supply_cred) is expected["grant_consumed"]
     if "execution_state" in expected:
-        # Async consume failure happened before Step 9, so execution_state is not_executed.
-        outcome_recs = [r for r in sink.records if r.phase == "outcome"]
-        assert outcome_recs[-1].execution_state == expected["execution_state"]
+        assert outcome.execution_state == expected["execution_state"]
+        records = [r for r in sink.records if r.phase == "outcome" and r.attempt_id == outcome.attempt_id]
+        assert [r.execution_state for r in records] == [expected["execution_state"]]
     if "executed" in expected:
-        assert (starts > 0) is expected["executed"]
+        assert outcome.executed is expected["executed"]
     if "active_leases_after" in expected:
         assert reg.active_leases(handle) == expected["active_leases_after"]
 

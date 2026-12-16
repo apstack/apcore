@@ -930,7 +930,7 @@ async fn test_final_snapshot_approval_binding_fixture() {
             let records = sink.records();
             let outcome = records
                 .iter()
-                .find(|r| r.phase == AuditPhase::Outcome)
+                .find(|r| r.phase == AuditPhase::Outcome && r.attempt_id == result.attempt_id)
                 .unwrap();
             assert_eq!(
                 outcome.execution_state.as_str(),

@@ -524,15 +524,8 @@ describe('final_snapshot_approval_binding.json', () => {
         return;
       }
 
-      let errCode: string | null = null;
-      try {
-        await exe.call(moduleId, callInputs, Context.create().withClock(clock));
-      } catch (err) {
-        if (err instanceof ModuleError) errCode = err.code;
-        else throw err;
-      }
-
-      expect(errCode).toBe(expected['error_code']);
+      const outcome = await exe.invoke(moduleId, callInputs, Context.create().withClock(clock));
+      expect(outcome.error?.code ?? null).toBe(expected['error_code']);
       expect(starts).toBe(expected['module_starts']);
       if ('approval_requests' in expected) expect(approvalRequests).toBe(expected['approval_requests']);
       if ('verify_calls' in expected) expect(verifyCalls).toBe(expected['verify_calls']);
@@ -545,9 +538,11 @@ describe('final_snapshot_approval_binding.json', () => {
         expect(grant.status === 'consumed').toBe(expected['grant_consumed']);
       }
       if ('execution_state' in expected) {
-        expect(sink.records.at(-1)?.executionState).toBe(expected['execution_state']);
+        expect(outcome.executionState).toBe(expected['execution_state']);
+        const records = sink.records.filter((r) => r.phase === 'outcome' && r.attemptId === outcome.attemptId);
+        expect(records.map((r) => r.executionState)).toEqual([expected['execution_state']]);
       }
-      if ('executed' in expected) expect(starts > 0).toBe(expected['executed']);
+      if ('executed' in expected) expect(outcome.executed).toBe(expected['executed']);
       if ('active_leases_after' in expected) {
         expect(reg.activeLeases(handle)).toBe(expected['active_leases_after']);
       }

@@ -692,6 +692,11 @@ fn conformance_context_serialization() {
 
         if id == "deserialization_round_trip" {
             let ctx: Context<Value> = Context::deserialize(input.clone()).unwrap();
+            let key = expected["data_contains"].as_str().unwrap();
+            assert!(
+                ctx.data.read().contains_key(key),
+                "FAIL [{id}] missing {key}"
+            );
             assert_eq!(
                 ctx.trace_id,
                 expected["trace_id"].as_str().unwrap(),
@@ -715,7 +720,13 @@ fn conformance_context_serialization() {
         }
 
         if id == "unknown_context_version_warns_but_proceeds" {
-            let ctx: Context<Value> = Context::deserialize(input.clone()).unwrap();
+            let result = Context::<Value>::deserialize(input.clone());
+            assert_eq!(
+                result.is_ok(),
+                expected["should_succeed"].as_bool().unwrap(),
+                "FAIL [{id}]"
+            );
+            let ctx = result.unwrap();
             assert_eq!(
                 ctx.trace_id,
                 expected["trace_id"].as_str().unwrap(),

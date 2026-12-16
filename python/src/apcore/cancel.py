@@ -63,6 +63,9 @@ def deadline_race_error_code(reason: CancelReason | None) -> str:
 class ExecutionCancelledError(ModuleError):
     """Raised when a module execution is cancelled via CancelToken."""
 
+    # Class default only. InvocationOutcome controls retries for a settled attempt.
+    _default_retryable = True
+
     def __init__(
         self,
         message: str = "Execution was cancelled",

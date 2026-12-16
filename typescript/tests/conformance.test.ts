@@ -933,9 +933,7 @@ describe('apcore Conformance Suite (TypeScript)', () => {
         const validator = new SchemaValidator(false);
         const result = validator.validate(tc.input, moduleSchema(tc.schema));
         expect(result.valid).toBe(tc.expected.valid);
-        if (tc.expected.error_code !== null) {
-          expect(result.errorCode).toBe(tc.expected.error_code);
-        }
+        expect(result.errorCode ?? null).toBe(tc.expected.error_code);
       });
     });
   });
@@ -950,6 +948,7 @@ describe('apcore Conformance Suite (TypeScript)', () => {
         const validator = new SchemaValidator(false);
         const result = validator.validate(tc.input, typeboxSchema);
         expect(result.valid).toBe(tc.expected.valid);
+        expect(result.errorCode ?? null).toBe(tc.expected.error_code);
       });
     });
   });
@@ -964,6 +963,7 @@ describe('apcore Conformance Suite (TypeScript)', () => {
         const validator = new SchemaValidator(false);
         const result = validator.validate(tc.input, typeboxSchema);
         expect(result.valid).toBe(tc.expected.valid);
+        expect(result.errorCode ?? null).toBe(tc.expected.error_code);
       });
     });
   });
@@ -981,6 +981,7 @@ describe('apcore Conformance Suite (TypeScript)', () => {
         const warnLogged = warnSpy.mock.calls.length > 0;
         warnSpy.mockRestore();
         expect(result.valid).toBe(tc.expected.valid);
+        expect(result.errorCode ?? null).toBe(tc.expected.error_code);
         expect(warnLogged).toBe(tc.expected.warn_logged);
       });
     });

@@ -32,6 +32,7 @@ only on NEW ones, which is the useful setting while the backlog is worked down.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import sys
@@ -90,7 +91,55 @@ def _fixture_pattern(fixture_stem: str) -> re.Pattern[str]:
     Same rule as `check_driver_coverage.py`: quotes only, never backticks, so a
     fixture named in a docstring does not read as a load.
     """
-    return re.compile(r"""["']{re}(?:\.json)?["']""".format(re=re.escape(fixture_stem)))
+    return re.compile(rf"""["']{re.escape(fixture_stem)}(?:\.json)?["']""")
+
+
+def fixture_blocks(sdk: str, source: str, stem: str) -> str:
+    """Keep the tests loading this fixture, including references via local aliases.
+
+    For a shared loader outside a recognizable test, retain the file as before.
+    This is a source heuristic, not proof that an assertion ran.
+    """
+    literal = _fixture_pattern(stem)
+    aliases = re.findall(
+        r"(?m)^(?:[ \t]*const )?(\w+)\s*=\s*(?:\w+\()?" + literal.pattern, source
+    )
+
+    blocks = []
+    if sdk == "python":
+        lines = source.splitlines(keepends=True)
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+                start = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+                blocks.append("".join(lines[start - 1:node.end_lineno]))
+    elif sdk == "rust":
+        blocks = re.findall(r"^(?:async )?fn \w+\(.*?^\}", source, re.MULTILINE | re.DOTALL)
+    else:
+        # Start at each describe independently so nested suites can be isolated.
+        for match in re.finditer(r"^([ \t]*)describe\(", source, re.MULTILINE):
+            end = re.compile(r"^" + match[1] + r"\}\);", re.MULTILINE).search(source, match.end())
+            if end:
+                blocks.append(source[match.start():end.end()])
+    matched = [b for b in blocks if literal.search(b)]
+    if not matched:
+        # Resolve file-level constants only. Local names like "fixture" are
+        # routinely reused in independent describe blocks.
+        refs = [re.compile(rf"\b{alias}\b") for alias in aliases]
+        matched = [b for b in blocks if any(ref.search(b) for ref in refs)]
+    if sdk == "rust":
+        # Follow calls to per-case helpers. Only follow callers in the reverse
+        # direction for loaders that name this fixture, never for shared utilities.
+        names = {re.search(r"fn (\w+)\(", b)[1]: b for b in blocks}
+        loaders = {name for name, b in names.items() if literal.search(b) and "expected" not in b}
+        for block in names.values():
+            calls = set(re.findall(r"\b(\w+)\(", block))
+            if calls & loaders and block not in matched:
+                matched.append(block)
+        calls = set(re.findall(r"\b(\w+)\(", "\n".join(matched)))
+        matched.extend(b for name, b in names.items() if name in calls and b not in matched)
+    if sdk == "typescript":
+        matched = [b for b in matched if not any(inner != b and inner in b for inner in matched)]
+    return "\n".join(matched) or source
 
 
 def drivers_for(sdk_root: Path, fixture_stem: str) -> dict[str, str]:
@@ -118,7 +167,7 @@ def drivers_for(sdk_root: Path, fixture_stem: str) -> dict[str, str]:
             except (UnicodeDecodeError, OSError):
                 continue
             if pattern.search(text):
-                chunks.append(text)
+                chunks.append(fixture_blocks(sdk, text, fixture_stem))
         out[sdk] = "\n".join(chunks)
     return out
 
@@ -138,16 +187,18 @@ def available_sdks(sdk_root: Path) -> list[str]:
 #: reported as leaving five keys unasserted (sync finding B-004).
 WHOLESALE_PATTERNS = [
     # Python
+    r"==\s*expected(?=\s*[,)]|[ \t]*\n)",
     r"\bexpected(?:\[[^\]]+\])?\.items\(\)",
     r'\bcase\["expected"\]\.items\(\)',
     r"==\s*\w+\[.expected.\](?!\s*\[)",
     # TypeScript
+    r"toEqual\(\s*expected\s*\)",
     r"toEqual\(\s*\w+\.expected\s*\)",
     r"toMatchObject\(\s*\w+\.expected\s*\)",
     r"Object\.entries\(\s*\w+\.expected",
     r"Object\.entries\(\s*expected",
     # Rust whole-value assertions, including a separately bound expected value.
-    r'assert_eq!\(\s*[^;]+?,\s*case\["expected"\]\s*[,)]',
+    r'assert_eq!\(\s*[^;]+?,\s*(?:tc|case)\["expected"\]\s*[,)]',
     r'let expected = &case\["expected"\];[^{}]*assert_eq!\(\s*&?\w+,\s*expected\s*[,)]',
     r"for\s*\(\s*\w+\s*,\s*\w+\s*\)\s*in\s*(?:&)?expected",
     r"for\s*\(\s*\w+\s*,\s*\w+\s*\)\s*in\s*case\[.expected.\]",
@@ -167,8 +218,8 @@ def is_read(key: str, text: dict[str, str]) -> bool:
     — the same reason `check_driver_coverage.py` excludes backticks. `text` must
     already be scoped to the fixture's own drivers; see `drivers_for`.
     """
-    pattern = re.compile(r"""["'\[]{k}["'\]]""".format(k=re.escape(key)))
-    dot = re.compile(r"\bexpected\." + re.escape(key) + r"\b")
+    pattern = re.compile(rf"""["'\[]{re.escape(key)}["'\]]""")
+    dot = re.compile(r"\b(?:expected|want)\." + re.escape(key) + r"\b")
     return any(pattern.search(t) or dot.search(t) for t in text.values())
 
 
