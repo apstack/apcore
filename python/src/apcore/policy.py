@@ -250,7 +250,7 @@ class ExecutionPolicy:
         annotations: Any = None,
         *,
         arguments: dict[str, Any] | None = None,
-        context: Context | None = None,
+        context: Context[Any] | None = None,
     ) -> PolicyDecision:
         """Compute the effective governance decision for a module.
 

@@ -45,7 +45,7 @@ class InMemoryRefResolver:
         visited: set[tuple[str, str]] = {(root_doc_id, "")}
         if root_doc_id:
             visited.add(("", ""))
-        return self._resolve_node(
+        resolved: dict[str, Any] | bool = self._resolve_node(
             root,
             root,
             root_doc_id,
@@ -53,6 +53,7 @@ class InMemoryRefResolver:
             visited_refs=visited,
             depth=0,
         )
+        return resolved
 
     def _resolve_node(
         self,

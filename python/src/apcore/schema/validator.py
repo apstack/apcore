@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from functools import lru_cache
 from inspect import signature
 from typing import Any, NamedTuple, cast
@@ -208,7 +209,7 @@ def _native_artifact_schema(model: type[BaseModel], _revision: object) -> dict[s
     return lower_artifact_assertions(schema)
 
 
-def _raw_alias_value(data: Any, path: list[str | int]) -> Any:
+def _raw_alias_value(data: Any, path: Sequence[str | int]) -> Any:
     for key in path:
         if isinstance(data, str):
             return PydanticUndefined
@@ -335,7 +336,7 @@ def _validate_native_model(model: type[BaseModel], data: Any, *, json_mode: bool
                 for item in error.errors(include_context=False, include_url=False)
             ):
                 raise
-    return adjusted(data, strict=True)
+    return cast(BaseModel, adjusted(data, strict=True))
 
 
 class SchemaValidator:

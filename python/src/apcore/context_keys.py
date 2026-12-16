@@ -5,11 +5,11 @@ from typing import Any
 from apcore.context_key import ContextKey
 
 # Direct keys -- used as-is by middleware
-TRACING_SPANS: ContextKey[list] = ContextKey("_apcore.mw.tracing.spans")
+TRACING_SPANS: ContextKey[list[Any]] = ContextKey("_apcore.mw.tracing.spans")
 TRACING_SAMPLED: ContextKey[bool] = ContextKey("_apcore.mw.tracing.sampled")
-METRICS_STARTS: ContextKey[list] = ContextKey("_apcore.mw.metrics.starts")
-USAGE_STARTS: ContextKey[list] = ContextKey("_apcore.mw.usage.starts")
-REDACTED_OUTPUT: ContextKey[dict] = ContextKey("_apcore.executor.redacted_output")
+METRICS_STARTS: ContextKey[list[Any]] = ContextKey("_apcore.mw.metrics.starts")
+USAGE_STARTS: ContextKey[list[Any]] = ContextKey("_apcore.mw.usage.starts")
+REDACTED_OUTPUT: ContextKey[dict[str, Any]] = ContextKey("_apcore.executor.redacted_output")
 
 
 def invocation_middleware_data(context: Any) -> dict[str, Any]:

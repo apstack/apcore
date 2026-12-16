@@ -10,7 +10,7 @@ import re
 import typing
 from collections.abc import Awaitable, Mapping
 from types import UnionType
-from typing import Annotated, Any, Callable, get_args, get_origin
+from typing import Annotated, Any, Callable, TypeVar, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, Field, GetJsonSchemaHandler, RootModel, create_model
 from pydantic.fields import FieldInfo
@@ -104,7 +104,7 @@ def generate_input_model(
     return create_model("InputModel", **field_dict)
 
 
-def _output_annotation(func: Callable) -> Any:
+def _output_annotation(func: Callable[..., Any]) -> Any:
     try:
         hints = typing.get_type_hints(func, include_extras=True)
     except NameError:
@@ -132,7 +132,10 @@ def _has_object_output(annotation: Any, *, root: bool = False) -> bool:
     return issubclass(cls, BaseModel) or (issubclass(cls, Mapping) if root else cls is dict)
 
 
-class _ObjectRootOutput(RootModel):
+_Root = TypeVar("_Root")
+
+
+class _ObjectRootOutput(RootModel[_Root]):
     @classmethod
     def __get_pydantic_json_schema__(cls, schema: CoreSchema, handler: GetJsonSchemaHandler) -> dict[str, Any]:
         # Protocol adapters consume an explicit object-shaped root schema.
@@ -154,7 +157,7 @@ def _infer_output(return_type: Any) -> tuple[type[BaseModel], bool]:
     return create_model("OutputModel", result=(return_type, ...)), True
 
 
-def generate_output_model(func: Callable) -> type[BaseModel]:
+def generate_output_model(func: Callable[..., Any]) -> type[BaseModel]:
     """Generate an object schema for a function's declared return type."""
     schema, _ = _infer_output(_output_annotation(func))
     return schema
@@ -201,7 +204,7 @@ class FunctionModule:
 
     def __init__(
         self,
-        func: Callable,
+        func: Callable[..., Any],
         module_id: str,
         description: str | None = None,
         documentation: str | None = None,
@@ -247,6 +250,7 @@ class FunctionModule:
         self.documentation = documentation if documentation is not None else doc_body
         self.tags = tags
         self.version = version
+        self.annotations: ModuleAnnotations | None
         if annotations is not None and isinstance(annotations, dict):
             known_fields = {f.name for f in dataclasses.fields(ModuleAnnotations)}
             unknown = [k for k in annotations if k not in known_fields]
@@ -265,7 +269,7 @@ class FunctionModule:
         if preview is not None:
             self.preview = preview
 
-        def call_arguments(inputs: dict[str, Any], context: Context) -> tuple[list[Any], dict[str, Any]]:
+        def call_arguments(inputs: dict[str, Any], context: Context[Any]) -> tuple[list[Any], dict[str, Any]]:
             kwargs = dict(inputs)
             if context_param_name is not None:
                 kwargs[context_param_name] = context
@@ -285,9 +289,10 @@ class FunctionModule:
 
         # Create execute closures — two separate defs required so that
         # inspect.iscoroutinefunction returns the correct value.
+        self.execute: Callable[[dict[str, Any], Context[Any]], dict[str, Any] | Awaitable[dict[str, Any]]]
         if inspect.iscoroutinefunction(func):
 
-            async def _async_execute(inputs: dict[str, Any], context: Context) -> dict[str, Any]:
+            async def _async_execute(inputs: dict[str, Any], context: Context[Any]) -> dict[str, Any]:
                 args, kwargs = call_arguments(inputs, context)
                 result = await func(*args, **kwargs)
                 return _normalize_result(result, wrap_result=wrap_result)
@@ -295,7 +300,7 @@ class FunctionModule:
             self.execute = _async_execute
         else:
 
-            def _sync_execute(inputs: dict[str, Any], context: Context) -> dict[str, Any]:
+            def _sync_execute(inputs: dict[str, Any], context: Context[Any]) -> dict[str, Any]:
                 args, kwargs = call_arguments(inputs, context)
                 result = func(*args, **kwargs)
                 return _normalize_result(result, wrap_result=wrap_result)
@@ -310,7 +315,7 @@ class FunctionModule:
         return {key: getattr(validated, key) if key in supplied_fields else value for key, value in inputs.items()}
 
 
-def _attribute_host(func: Callable) -> Callable:
+def _attribute_host(func: Callable[..., Any]) -> Callable[..., Any]:
     """Return the callable that carries ``apcore_module`` and is handed back to the caller.
 
     A plain function is its own host. A bound method rejects attribute
@@ -338,7 +343,7 @@ def _forward_function(func: Callable[..., Any]) -> Callable[..., Any]:
     return _forward
 
 
-def _make_auto_id(func: Callable) -> str:
+def _make_auto_id(func: Callable[..., Any]) -> str:
     """Generate a module ID from a function's module path and qualified name."""
     if func.__module__ == "__main__":
         # `__main__` names the entry script, not a location: it is not a legal ID
@@ -358,7 +363,7 @@ def _make_auto_id(func: Callable) -> str:
 
 
 def module(
-    func_or_none: Callable | None = None,
+    func_or_none: Callable[..., Any] | None = None,
     /,
     *,
     id: str | None = None,  # noqa: A002
@@ -378,7 +383,7 @@ def module(
     Dual-purpose: works as a decorator and as a function call.
     """
 
-    def _wrap(func: Callable, *, return_module: bool = False) -> Any:
+    def _wrap(func: Callable[..., Any], *, return_module: bool = False) -> Any:
         module_id = id if id is not None else _make_auto_id(func)
         fm = FunctionModule(
             func=func,
@@ -413,7 +418,7 @@ def module(
         return _wrap(func_or_none, return_module=False)
 
     # Decorator with arguments: @module(id="x", ...)
-    def decorator(func: Callable) -> Callable:
-        return _wrap(func, return_module=False)
+    def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
+        return typing.cast(Callable[..., Any], _wrap(func, return_module=False))
 
     return decorator

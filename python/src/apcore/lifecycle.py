@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
-from typing import Literal
+from typing import Literal, TypedDict, Unpack
 from uuid import uuid4
 
 from apcore.errors import ErrorCodes, InvalidInputError, ModuleError
@@ -71,6 +71,18 @@ class LifecycleError:
     def _from_exception(cls, error: BaseException, phase: str) -> LifecycleError:
         code = error.code if isinstance(error, ModuleError) else ErrorCodes.GENERAL_INTERNAL_ERROR
         return cls(code=code, phase=phase)
+
+
+class _ModuleUpdates(TypedDict, total=False):
+    phase: _Phase
+    outcome: _Outcome | None
+    active_hook: Literal["on_drain", "on_drain_aborted", "on_suspend", "on_unload", "on_load", "on_resume"] | None
+    drain_timed_out: bool
+    active_at_unload: int | None
+    cleanup_pending: bool
+    abort_reason: _AbortReason | None
+    compensation: Literal["not_required", "restored", "failed"] | None
+    error: LifecycleError | None
 
 
 @dataclass(frozen=True)
@@ -342,7 +354,7 @@ class LifecycleOperation:
             self._modules.append(LifecycleModuleReport(module_id))
             return index
 
-    def _update_module(self, index: int, **updates: object) -> None:
+    def _update_module(self, index: int, **updates: Unpack[_ModuleUpdates]) -> None:
         with self._lock:
             row = replace(self._modules[index], **updates)
             self._modules[index] = row

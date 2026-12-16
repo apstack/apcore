@@ -14,7 +14,7 @@ import weakref
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, TypeGuard
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard, cast
 
 if TYPE_CHECKING:
     from apcore.audit import CommitState, ExecutionState
@@ -202,12 +202,12 @@ class ACLDeniedError(ModuleError):
     @property
     def caller_id(self) -> str | None:
         """The caller ID that was denied."""
-        return self.details["caller_id"]
+        return cast(str | None, self.details["caller_id"])
 
     @property
     def target_id(self) -> str:
         """The target module ID that was denied access to."""
-        return self.details["target_id"]
+        return cast(str, self.details["target_id"])
 
 
 class PolicyDeniedError(ModuleError):
@@ -405,12 +405,12 @@ class ModuleTimeoutError(ModuleError):
     @property
     def module_id(self) -> str:
         """The module ID that timed out."""
-        return self.details["module_id"]
+        return cast(str, self.details["module_id"])
 
     @property
     def timeout_ms(self) -> int:
         """The timeout value in milliseconds."""
-        return self.details["timeout_ms"]
+        return cast(int, self.details["timeout_ms"])
 
 
 class SchemaValidationError(ModuleError):
@@ -511,12 +511,12 @@ class CallDepthExceededError(ModuleError):
     @property
     def current_depth(self) -> int:
         """The current call chain depth that exceeded the limit."""
-        return self.details["depth"]
+        return cast(int, self.details["depth"])
 
     @property
     def max_depth(self) -> int:
         """The configured maximum call depth."""
-        return self.details["max_depth"]
+        return cast(int, self.details["max_depth"])
 
 
 class CircularCallError(ModuleError):
@@ -541,7 +541,7 @@ class CircularCallError(ModuleError):
     @property
     def module_id(self) -> str:
         """The module ID that formed the circular call."""
-        return self.details["module_id"]
+        return cast(str, self.details["module_id"])
 
 
 class CallFrequencyExceededError(ModuleError):
@@ -578,17 +578,17 @@ class CallFrequencyExceededError(ModuleError):
     @property
     def module_id(self) -> str:
         """The module ID that exceeded the frequency limit."""
-        return self.details["module_id"]
+        return cast(str, self.details["module_id"])
 
     @property
     def count(self) -> int:
         """The current invocation count."""
-        return self.details["count"]
+        return cast(int, self.details["count"])
 
     @property
     def max_repeat(self) -> int:
         """The configured maximum repeat count."""
-        return self.details["max_repeat"]
+        return cast(int, self.details["max_repeat"])
 
 
 class InvalidInputError(ModuleError):

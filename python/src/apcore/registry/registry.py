@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import inspect
 import json
 import logging
@@ -13,7 +14,7 @@ from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator, Literal, Protocol, runtime_checkable
+from typing import Any, Callable, Iterator, Literal, Protocol, Unpack, runtime_checkable
 
 from apcore.cancel import CancelReason, CancelToken
 from apcore.clock import Clock, SystemClock
@@ -33,6 +34,8 @@ from apcore.lifecycle import (
     LifecycleOperation,
     UnregisterOptions,
     _HostDrainAction,
+    _ModuleUpdates,
+    _Outcome,
     _lifecycle_callback,
     _require_lifecycle_loop,
     _validate_drain_options,
@@ -1052,7 +1055,7 @@ class Registry:
             return len(self._modules)
 
     @property
-    def module_ids(self) -> list[str]:
+    def module_ids(self) -> builtins.list[str]:
         """Sorted list of registered module IDs (excludes ``discoverable=False`` modules).
 
         Modules annotated ``discoverable=False`` (per the apcore RFC pilot)
@@ -1602,7 +1605,7 @@ class Registry:
         self, pending: _PendingUnload, operation: LifecycleOperation | None = None, index: int = 0
     ) -> LifecycleError | None:
         def report_hook(active: bool) -> None:
-            hook = "on_unload" if active else None
+            hook: Literal["on_unload"] | None = "on_unload" if active else None
             with self._lock:
                 pending.active_hook = active
                 self._report_shutdown_unload(pending, active_hook=hook)
@@ -1634,7 +1637,7 @@ class Registry:
         pending.finished.set()
 
     def _report_joined_removal(self, pending: _PendingUnload) -> None:
-        outcome = None
+        outcome: _Outcome | None = None
         if pending.unload_finished:
             outcome = "failed" if pending.error else "forced_removed" if pending.active_at_unload else "removed"
         self._report_shutdown_unload(
@@ -1648,7 +1651,7 @@ class Registry:
             error=pending.error,
         )
 
-    def _report_shutdown_unload(self, pending: _PendingUnload, **updates: object) -> None:
+    def _report_shutdown_unload(self, pending: _PendingUnload, **updates: Unpack[_ModuleUpdates]) -> None:
         """Mirror a generation's existing removal into the shutdown report under the Registry lock."""
         operation = self._shutdown_operation
         if operation is not None and not operation._finished.is_set():
@@ -1700,7 +1703,7 @@ class Registry:
         """Drain and unload without blocking the caller's event loop."""
         return await asyncio.to_thread(self.safe_unregister, module_id, timeout_ms=timeout_ms)
 
-    async def unregister_many(self, module_ids: Iterable[str], *, timeout_ms: int = 5000) -> list[bool]:
+    async def unregister_many(self, module_ids: Iterable[str], *, timeout_ms: int = 5000) -> builtins.list[bool]:
         """Drain and unload modules in input order, with one result per ID."""
         return [await self.safe_unregister_async(module_id, timeout_ms=timeout_ms) for module_id in module_ids]
 
@@ -1850,7 +1853,7 @@ class Registry:
         operation._update_module(index, phase="unloading", active_at_unload=pending.active_at_unload)
         unload_error = self._finish_unload(pending, operation, index)
         error = drain_error or unload_error
-        outcome = "failed" if error is not None else "forced_removed" if forced else "removed"
+        outcome: _Outcome = "failed" if error is not None else "forced_removed" if forced else "removed"
         if pending.residuals is not None:
             operation._update_module(index, phase="done", outcome=outcome, error=error, cleanup_pending=True)
             pending.residuals.wait()

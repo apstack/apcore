@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from apcore.context import Context, GovernanceProjection
 
@@ -29,7 +29,7 @@ class AclProvider(Protocol):
         self,
         caller_id: str | None,
         target_id: str,
-        context: Context | None = None,
+        context: Context[Any] | None = None,
         *,
         projection: GovernanceProjection | None = None,
     ) -> AccessDecision: ...

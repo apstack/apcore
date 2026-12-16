@@ -1671,11 +1671,12 @@ async def _admit_steps_7_and_8(
                     confirm: Callable[[str, str, str, str | None], Awaitable[AuditGateConfirmResult]] | None = (
                         getattr(coordinator, "confirm_approval_audit", None)
                     )
-                    if approval_correlation_id is not None and callable(confirm):
+                    correlation_id = approval_correlation_id
+                    if correlation_id is not None and callable(confirm):
                         try:
                             coord_res = await _await_with_cancellation(
                                 lambda: confirm(
-                                    approval_correlation_id,
+                                    correlation_id,
                                     attempt_id,
                                     pending_rec.audit_id,
                                     pending_receipt,
@@ -1817,7 +1818,7 @@ async def _admit_steps_7_and_8(
     if config.admission_guards:
         from apcore.resources import AdmissionView, PermitOutcomeFacts
 
-        rem_ms = (
+        admission_remaining_ms = (
             max(0, context._governed_deadline_ms - clock.monotonic_ms())
             if context._governed_deadline_ms is not None
             else None
@@ -1828,7 +1829,7 @@ async def _admit_steps_7_and_8(
             caller_id=context.caller_id,
             attempt_id=attempt_id,
             generation=handle.generation,
-            remaining_ms=rem_ms,
+            remaining_ms=admission_remaining_ms,
         )
         for guard in config.admission_guards:
             try:
@@ -2896,7 +2897,7 @@ async def _acquire_step9_resources(
             exc._step9_commit_state = initial_commit_state
             exc._step9_execution_state = "unknown" if opened else "not_executed"
             raise
-        err = ExecutionCancelledError(reason=r_scope.cancel_token.reason)
+        err: ModuleError = ExecutionCancelledError(reason=r_scope.cancel_token.reason)
         err._step9_commit_state = initial_commit_state
         err._step9_execution_state = "unknown" if opened else "not_executed"
         raise err from exc
@@ -3269,11 +3270,13 @@ async def run_governed_call(
                         try:
                             _raise_for_deadline_race(module_id, exec_ctx, effective_timeout_ms)
                         except ModuleError as reason:
-                            exc = reason
+                            interruption = reason
+                    else:
+                        interruption = exc
                     if module_error is None:
-                        module_error = exc
+                        module_error = interruption
                         module_error.retryable = False
-                        module_outcome = "cancelled" if isinstance(exc, ExecutionCancelledError) else "error"
+                        module_outcome = "cancelled" if isinstance(interruption, ExecutionCancelledError) else "error"
                     execution_state = "unknown"
                     defer_cleanup = True
 

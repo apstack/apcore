@@ -999,7 +999,10 @@ class BoundEntry:
         if self._executor_enforces_scope() or self._target_allowed_by_scope(
             module_id, version_hint=version_hint
         ):
-            return await self._executor.call_async(module_id, inputs, context=context, version_hint=version_hint)
+            output: dict[str, Any] = await self._executor.call_async(
+                module_id, inputs, context=context, version_hint=version_hint
+            )
+            return output
         if self._scope.audit_mode != "disabled":
             await self._emit_scope_denial_audit(
                 module_id=module_id,

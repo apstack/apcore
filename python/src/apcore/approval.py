@@ -37,7 +37,7 @@ class ApprovalRequest:
 
     module_id: str
     arguments: dict[str, Any]
-    context: Context
+    context: Context[Any]
     annotations: ModuleAnnotations
     description: str | None = None
     tags: list[str] = field(default_factory=list)

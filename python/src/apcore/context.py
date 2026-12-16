@@ -57,7 +57,7 @@ def _normalize_scopes(scopes: Sequence[str]) -> tuple[str, ...]:
     return tuple(sorted(set(scopes)))
 
 
-def _identity_audit_fields(context: Context) -> dict[str, Any]:
+def _identity_audit_fields(context: Context[Any]) -> dict[str, Any]:
     identity = getattr(context, "identity", None)
     if not isinstance(identity, Identity) or identity.scopes is None:
         return {}
@@ -490,7 +490,7 @@ class Context(Generic[T]):
             executor=None,
             identity=identity,
             data=ctx_data,
-            services=services,  # type: ignore[arg-type]
+            services=services,
             cancel_token=cancel_token,
             global_deadline=global_deadline,
             idempotency_key=idempotency_key,
@@ -656,7 +656,7 @@ class Context(Generic[T]):
         return result
 
     @classmethod
-    def deserialize(cls, data: dict[str, Any]) -> Context:
+    def deserialize(cls, data: dict[str, Any]) -> Context[T]:
         """Reconstruct a Context from its :meth:`serialize` output.
 
         Non-serializable fields (``executor``, ``services``, ``cancel_token``,
@@ -733,4 +733,4 @@ class ContextFactory(Protocol):
                 return Context.create(identity=identity)
     """
 
-    def create_context(self, request: Any) -> Context: ...
+    def create_context(self, request: Any) -> Context[Any]: ...

@@ -38,6 +38,7 @@ __all__ = [
 ]
 
 T = TypeVar("T")
+T_co = TypeVar("T_co", covariant=True)
 
 CloseReason = Literal["completed", "error", "cancelled", "timeout", "acquisition_failed"]
 CommitResultState = Literal["committed", "rolled_back", "unknown"]
@@ -142,11 +143,11 @@ class ResourceScope:
 
 
 @runtime_checkable
-class ResourceLease(Protocol[T]):
+class ResourceLease(Protocol[T_co]):
     """Attempt-owned lease returned by ResourceFactory.open()."""
 
     @property
-    def value(self) -> T: ...
+    def value(self) -> T_co: ...
 
     async def close(self, reason: CloseReason) -> None: ...
 
@@ -181,7 +182,7 @@ class RollbackResult:
 
 
 @runtime_checkable
-class UnitOfWork(Protocol[T]):
+class UnitOfWork(Protocol[T_co]):
     """Single-owner Step 9/10 transaction handle owned exclusively by the runtime.
 
     `value` MUST be a scoped business view (e.g., repository/session) that never
@@ -191,7 +192,7 @@ class UnitOfWork(Protocol[T]):
     """
 
     @property
-    def value(self) -> T: ...
+    def value(self) -> T_co: ...
 
     async def commit(self) -> CommitResult: ...
 

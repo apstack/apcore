@@ -312,6 +312,6 @@ class StreamingModule(Protocol):
 
     async def stream(
         self,
-        inputs: dict,
-        context: Context,
-    ) -> AsyncIterator[dict]: ...
+        inputs: dict[str, Any],
+        context: Context[Any],
+    ) -> AsyncIterator[dict[str, Any]]: ...

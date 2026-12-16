@@ -67,7 +67,7 @@ class Module(Protocol):
     output_schema: type[BaseModel]
     description: str
 
-    def execute(self, inputs: dict[str, Any], context: Context) -> dict[str, Any]: ...
+    def execute(self, inputs: dict[str, Any], context: Context[Any]) -> dict[str, Any]: ...
 
 
 _CANONICAL_FIELDS = {
