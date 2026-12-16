@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Report `expected` keys that no SDK driver reads.
+"""Report unread `expected` keys per Core SDK and across paired Kit drivers.
 
 A fixture is a contract only to the extent that a driver asserts it. A key sitting
 in `expected` that every driver ignores is worse than no key: it reads as covered
@@ -140,13 +140,15 @@ WHOLESALE_PATTERNS = [
     # Python
     r"\bexpected(?:\[[^\]]+\])?\.items\(\)",
     r'\bcase\["expected"\]\.items\(\)',
-    r"==\s*case\[.expected.\]",
+    r"==\s*\w+\[.expected.\](?!\s*\[)",
     # TypeScript
-    r"toEqual\(\s*\w+\.expected",
-    r"toMatchObject\(\s*\w+\.expected",
+    r"toEqual\(\s*\w+\.expected\s*\)",
+    r"toMatchObject\(\s*\w+\.expected\s*\)",
     r"Object\.entries\(\s*\w+\.expected",
     r"Object\.entries\(\s*expected",
-    # Rust
+    # Rust whole-value assertions, including a separately bound expected value.
+    r'assert_eq!\(\s*[^;]+?,\s*case\["expected"\]\s*[,)]',
+    r'let expected = &case\["expected"\];[^{}]*assert_eq!\(\s*&?\w+,\s*expected\s*[,)]',
     r"for\s*\(\s*\w+\s*,\s*\w+\s*\)\s*in\s*(?:&)?expected",
     r"for\s*\(\s*\w+\s*,\s*\w+\s*\)\s*in\s*case\[.expected.\]",
 ]
@@ -166,7 +168,20 @@ def is_read(key: str, text: dict[str, str]) -> bool:
     already be scoped to the fixture's own drivers; see `drivers_for`.
     """
     pattern = re.compile(r"""["'\[]{k}["'\]]""".format(k=re.escape(key)))
-    return any(pattern.search(t) for t in text.values())
+    dot = re.compile(r"\bexpected\." + re.escape(key) + r"\b")
+    return any(pattern.search(t) or dot.search(t) for t in text.values())
+
+
+def missing_by_sdk(keys: set[str], sources: dict[str, str]) -> dict[str, list[str]]:
+    """Check each SDK independently so a sibling cannot mask an unread key."""
+    gaps = {}
+    for sdk, source in sources.items():
+        driver = {sdk: source}
+        if not asserts_wholesale(driver):
+            missing = sorted(key for key in keys if not is_read(key, driver))
+            if missing:
+                gaps[sdk] = missing
+    return gaps
 
 
 def top_level_expected_keys(fixture: dict) -> set[str]:
@@ -287,10 +302,15 @@ def main() -> int:
     for path in fixtures:
         try:
             for stem, keys, text in expectation_groups(path, args.sdk_root, args.kit_root):
-                wholesale = asserts_wholesale(text)
                 total_keys += len(keys)
                 total_fixtures += 1
                 allowed = allow.get(stem, set())
+                if path.parent == REPO / "conformance" / "fixtures" and not stem.startswith("kit/"):
+                    for sdk, missing_keys in missing_by_sdk(keys - allowed, text).items():
+                        unread[f"{stem} ({sdk})"] = missing_keys
+                    continue
+                # Migrated fixtures are maintained by the paired Kit checkout.
+                wholesale = asserts_wholesale(text)
                 missing = [] if wholesale else sorted(k for k in keys if not is_read(k, text))
                 for k in sorted(allowed & keys):
                     if wholesale or is_read(k, text):
@@ -305,7 +325,7 @@ def main() -> int:
     flagged_total = sum(len(v) for v in unread.values())
     print(f"{total_keys} top-level `expected` keys across "
           f"{total_fixtures} fixtures — "
-          f"{flagged_total} read by no driver, in {len(unread)} fixtures")
+          f"{flagged_total} unread across {len(unread)} driver groups")
 
     if args.write_baseline:
         BASELINE.write_text(json.dumps(
@@ -330,7 +350,7 @@ def main() -> int:
             print(f"    {line}")
 
     if args.strict and flagged_total:
-        print(f"\n{flagged_total} `expected` keys are asserted by no driver.", file=sys.stderr)
+        print(f"\n{flagged_total} `expected` keys are missing driver coverage.", file=sys.stderr)
         return 1
 
     if args.baseline:

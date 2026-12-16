@@ -344,7 +344,7 @@ jobs:
         run: python3 conformance/check_config_key_consumers.py --self-test
 
       - name: Run fixture ownership checker regressions
-        run: python3 -m unittest conformance.test_check_driver_coverage conformance.test_check_decision_coverage
+        run: python3 -m unittest conformance.test_check_expected_keys_read conformance.test_check_driver_coverage conformance.test_check_decision_coverage
 
       - name: Every fixture has its required SDK drivers
         # --strict, because the backlog is closed: all 60 fixtures are driven by
