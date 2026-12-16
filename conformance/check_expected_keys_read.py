@@ -120,7 +120,13 @@ def fixture_blocks(sdk: str, source: str, stem: str) -> str:
             end = re.compile(r"^" + match[1] + r"\}\);", re.MULTILINE).search(source, match.end())
             if end:
                 blocks.append(source[match.start():end.end()])
-    matched = [b for b in blocks if literal.search(b)]
+    reference_pattern = literal
+    if sdk == "typescript":
+        # Prefer actual loads over quoted fields such as expected['call_chain'].
+        load = re.compile(r"\bload(?:Fixture)?\(\s*" + literal.pattern)
+        if load.search(source):
+            reference_pattern = load
+    matched = [b for b in blocks if reference_pattern.search(b)]
     if not matched:
         # Resolve file-level constants only. Local names like "fixture" are
         # routinely reused in independent describe blocks.
@@ -139,6 +145,21 @@ def fixture_blocks(sdk: str, source: str, stem: str) -> str:
         matched.extend(b for name, b in names.items() if name in calls and b not in matched)
     if sdk == "typescript":
         matched = [b for b in matched if not any(inner != b and inner in b for inner in matched)]
+        # A fixture declared in an enclosing describe can be consumed in a
+        # nested suite. Scope to that suite before looking for whole-map
+        # assertions, or a sibling's toEqual(tc.expected) covers every key.
+        scoped = []
+        for suite in matched:
+            consumers = []
+            for alias in aliases:
+                reference = re.compile(rf"\b{alias}\b")
+                shadow = re.compile(rf"\b(?:const|let|var)\s+{alias}\b")
+                consumers.extend(
+                    child for child in blocks if child != suite and child in suite
+                    and reference.search(child) and not shadow.search(child)
+                )
+            scoped.extend(consumers or [suite])
+        matched = [b for b in scoped if not any(inner != b and inner in b for inner in scoped)]
     return "\n".join(matched) or source
 
 

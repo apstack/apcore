@@ -69,3 +69,37 @@ fn test_other() {
         scoped = {sdk: fixture_blocks(sdk, source, "target") for sdk, source in sources.items()}
         self.assertEqual(missing_by_sdk({"executed", "executeed"}, scoped),
                          {sdk: ["executed"] for sdk in sources})
+
+    def test_nested_suite_uses_fixture_alias_without_sibling_wholesale_assertion(self):
+        source = """describe('suite', () => {
+  const target = loadFixture('target');
+  describe('first', () => {
+    target.test_cases.forEach(tc => {
+      expect(actual).toBe(tc.expected.executeed);
+    });
+  });
+  const other = loadFixture('other');
+  describe('second', () => {
+    other.test_cases.forEach(tc => {
+      expect(actual).toEqual(tc.expected);
+    });
+  });
+});
+"""
+        scoped = {"typescript": fixture_blocks("typescript", source, "target")}
+        self.assertEqual(missing_by_sdk({"executed", "executeed"}, scoped), {"typescript": ["executed"]})
+
+    def test_real_typescript_drivers_isolate_nested_fixture_consumers(self):
+        from pathlib import Path
+
+        driver = Path(__file__).resolve().parents[1] / "typescript/tests/conformance.test.ts"
+        source = driver.read_text(encoding="utf-8")
+        # The same string is also an expected field in context_create.
+        chain = fixture_blocks("typescript", source, "call_chain")
+        self.assertIn("callChainFixture.test_cases", chain)
+        self.assertNotIn("expected['call_chain']", chain)
+        stem = "error_fingerprinting"
+        key = "first_entry_count"
+        self.assertIn(key, fixture_blocks("typescript", source, stem))
+        mutant = fixture_blocks("typescript", source.replace(key, key + "_typo"), stem)
+        self.assertEqual(missing_by_sdk({key}, {"typescript": mutant}), {"typescript": [key]})
