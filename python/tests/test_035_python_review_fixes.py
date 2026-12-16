@@ -42,6 +42,7 @@ from apcore.errors import (
     ErrorCodeCollisionError,
     ErrorCodeRegistry,
     ErrorCodes,
+    InvalidInputError,
     ModuleError,
     ModuleTimeoutError,
     PolicyEvaluationError,
@@ -1210,3 +1211,137 @@ def test_replace_uses_registered_approval_override_even_after_descriptor_edits()
     registry.replace("demo.approve", _EchoModule())
     updated = registry.get_definition("demo.approve")
     assert updated and updated.annotations and updated.annotations.requires_approval
+
+
+def test_replace_validates_candidates_before_publication() -> None:
+    class MissingSchemas:
+        def execute(self, inputs: Any, context: Any) -> Any:
+            return inputs
+
+    class Validator:
+        def validate(self, module: Any) -> list[str]:
+            return ["rejected"] if module.description == "blocked" else []
+
+    registry = Registry()
+    registry.set_validator(Validator())
+    original = _EchoModule()
+    registry.register("demo.swap", original)
+    handle = registry.current_generation_handle("demo.swap")
+    invalid = _EchoModule()
+    invalid.output_schema = {"type": "invalid"}
+    for candidate in (MissingSchemas(), invalid, _EchoModule(description="blocked")):
+        with pytest.raises(InvalidInputError):
+            registry.register("demo.other", candidate)
+        with pytest.raises(InvalidInputError):
+            registry.replace("demo.swap", candidate)
+        assert registry.current_generation_handle("demo.swap") == handle
+        assert registry.get("demo.swap") is original
+    registry.replace("demo.swap", _EchoModule())
+
+
+def test_nested_registration_overrides_are_isolated_across_replacements() -> None:
+    registry = Registry()
+    example = {"title": "first", "inputs": {"a": [1]}, "output": {}}
+    registry.register("demo.swap", _EchoModule(), metadata={"examples": [example]})
+    example.pop("title")
+    descriptor = registry.get_definition("demo.swap")
+    assert descriptor and descriptor.metadata["examples"][0].pop("title") == "first"
+    descriptor.examples[0].inputs["a"].append(2)
+    for _ in range(2):
+        descriptor = registry.get_definition("demo.swap")
+        assert descriptor and descriptor.examples[0].inputs == {"a": [1]}
+        assert descriptor.metadata["examples"][0]["title"] == "first"
+        registry.replace("demo.swap", _EchoModule())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["call", "stream", "begin", "before_begin"])
+@pytest.mark.parametrize("timeout", [True, False])
+async def test_pending_acquisition_retains_capacity_until_cleanup(kind: str, timeout: bool) -> None:
+    clock = FakeClock(0)
+    token = CancelToken()
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+    events: list[str] = []
+
+    class Permit:
+        def record_outcome(self, facts: Any) -> None:
+            events.append(facts.execution_state)
+
+        def release_capacity(self) -> None:
+            events.append("release")
+
+    class Guard:
+        def acquire(self, view: Any) -> Permit:
+            return Permit()
+
+    class Lease:
+        value = {}
+
+        async def close(self, reason: str) -> None:
+            events.append(reason)
+
+    class Factory:
+        inject_key = InjectKey("res", dict)
+        depends_on = ()
+
+        async def open(self, scope: ResourceScope, resources: Mapping[Any, Any]) -> Lease:
+            if kind != "begin":
+                entered.set()
+                await resume.wait()
+            return Lease()
+
+    class Transaction:
+        inject_key = InjectKey("tx", dict)
+        depends_on = ()
+
+        async def begin(self, scope: ResourceScope, resources: Mapping[Any, Any]) -> Any:
+            entered.set()
+            await resume.wait()
+            return await _events_uow_factory(events).begin(scope, resources)
+
+    registry = Registry()
+    module = _StreamModule()
+    registry.register("demo.pending", module)
+    handle = registry.current_generation_handle("demo.pending")
+    executor = Executor(
+        registry, clock=clock, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(),
+        admission_guards=[Guard()], resource_factories=[Factory()],
+        unit_of_work_factory=Transaction() if kind in {"begin", "before_begin"} else None,
+        settings=ExecutorSettings(default_timeout_ms=50),
+    )
+    context = Context.create(clock=clock, cancel_token=token)
+    expected = "MODULE_TIMEOUT" if timeout else "EXECUTION_CANCELLED"
+
+    async def invoke() -> Any:
+        if kind == "stream":
+            stream = executor.stream_with_completion("demo.pending", {}, context)
+            with pytest.raises(ModuleError) as caught:
+                await anext(stream.chunks)
+            assert caught.value.code == expected
+            return await stream.completion()
+        result = await executor.invoke("demo.pending", {}, context)
+        assert result.error and result.error.code == expected
+        assert result.recovery and result.recovery.action == "reconcile"
+        return result
+
+    task = asyncio.create_task(invoke())
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        if timeout:
+            clock.advance(50)
+        else:
+            token.cancel("caller_cancelled")
+        result = await asyncio.wait_for(asyncio.shield(task), 1)
+        assert result.execution_state == "unknown" and result.retryable is False
+        assert result.commit_state == {"begin": "unknown", "before_begin": "not_started"}.get(kind, "not_applicable")
+        assert registry.active_leases(handle) == 1
+        assert events == ["unknown"]
+    finally:
+        resume.set()
+        await asyncio.wait_for(executor.wait_for_active_attempts(), 1)
+    assert registry.active_leases(handle) == 0
+    assert module.calls == 0
+    assert events == ["unknown"] + (["begin", "rollback"] if kind == "begin" else []) + [
+        "timeout" if timeout else "cancelled", "release",
+    ]

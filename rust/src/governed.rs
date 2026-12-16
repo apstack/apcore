@@ -1662,6 +1662,57 @@ fn step9_open_error(error: ModuleError, commit_state: CommitState) -> Step9OpenE
     }
 }
 
+/// Keep the normal acquisition inline. On interruption, let a cooperative factory
+/// finish cleanup under the same attempt guard as the module would have held.
+async fn await_acquisition<T, F>(
+    scope: &ResourceScope,
+    clock: &dyn Clock,
+    guard: &Arc<AttemptReleaseGuard>,
+    budget: Option<&Arc<crate::call_budget::ActiveBudget>>,
+    acquire: impl FnOnce(ResourceScope) -> F,
+    retain_late: fn(&AttemptReleaseGuard, T),
+) -> Option<Result<T, ModuleError>>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, ModuleError>> + Send + 'static,
+{
+    let token = &scope.cancel_token;
+    let (cancel_token, observed) = token.observe_cancellation();
+    let mut pending = Box::pin(acquire(ResourceScope {
+        cancel_token,
+        ..scope.clone()
+    }));
+    let mut started = false;
+    tokio::select! {
+        biased;
+        () = token.cancelled() => {},
+        () = wait_for_execution_deadline(clock, scope.deadline_ms) => {
+            token.cancel_with_reason(CancelReason::Timeout);
+        }
+        result = async {
+            started = true;
+            (&mut pending).await
+        } => return Some(result),
+    }
+    // Never start a factory in the cleanup task if the deadline won the first poll.
+    if !started {
+        return None;
+    }
+    let guard = Arc::clone(guard);
+    let budget = budget.cloned();
+    let task_token = token.clone();
+    token.spawn_tracked(async move {
+        let _budget = budget;
+        if let Some(Ok(resource)) =
+            poll_until_cancelled_or_cleaned(pending, &task_token, &observed).await
+        {
+            retain_late(&guard, resource);
+        }
+        guard.release_async().await;
+    });
+    None
+}
+
 // Keep resource acquisition together with each failure path that unwinds it.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn open_step9_resources(
@@ -1674,7 +1725,8 @@ async fn open_step9_resources(
     deadline_ms: Option<i64>,
     timeout_ms: u64,
     is_stream: bool,
-    release_guard: &AttemptReleaseGuard,
+    release_guard: &Arc<AttemptReleaseGuard>,
+    budget: Option<&Arc<crate::call_budget::ActiveBudget>>,
 ) -> Result<(Option<Box<dyn UnitOfWork>>, CommitState), Step9OpenError> {
     if is_stream && config.unit_of_work_factory.is_some() {
         return Err(Step9OpenError {
@@ -1740,7 +1792,20 @@ async fn open_step9_resources(
             }
         }
         let ro_map = ReadonlyResourceMap::from_filtered(&injected, factory.depends_on());
-        match factory.open(&scope, &ro_map).await {
+        let opener = Arc::clone(factory);
+        let Some(acquired) = await_acquisition(
+            &scope,
+            clock,
+            release_guard,
+            budget,
+            move |scope| async move { opener.open(&scope, &ro_map).await },
+            AttemptReleaseGuard::push_resource,
+        )
+        .await
+        else {
+            return Err(interrupted(true).expect("acquisition cancelled"));
+        };
+        match acquired {
             Ok(r_lease) => {
                 injected.insert(key_name.to_string(), r_lease.value());
                 // Register ownership immediately so Drop/release_async closes this lease
@@ -1751,6 +1816,9 @@ async fn open_step9_resources(
                 }
             }
             Err(_open_err) => {
+                if let Some(failure) = interrupted(true) {
+                    return Err(failure);
+                }
                 release_guard.set_close_reason(CloseReason::AcquisitionFailed);
                 let mut err = ModuleError::new(
                     ErrorCode::Official("RESOURCE_ACQUISITION_FAILED"),
@@ -1785,7 +1853,22 @@ async fn open_step9_resources(
             }
         }
         let ro_map = ReadonlyResourceMap::from_filtered(&injected, uow_factory.depends_on());
-        match uow_factory.begin(&scope, &ro_map).await {
+        let opener = Arc::clone(uow_factory);
+        let Some(begun) = await_acquisition(
+            &scope,
+            clock,
+            release_guard,
+            budget,
+            move |scope| async move { opener.begin(&scope, &ro_map).await },
+            AttemptReleaseGuard::set_deferred_uow,
+        )
+        .await
+        else {
+            let mut failure = interrupted(true).expect("transaction begin cancelled");
+            failure.commit_state = CommitState::Unknown;
+            return Err(failure);
+        };
+        match begun {
             Ok(tx) => {
                 if let Some(mut failure) = interrupted(true) {
                     if let Some(guard) = tx.borrow_guard() {
@@ -1810,6 +1893,9 @@ async fn open_step9_resources(
                 Some(tx)
             }
             Err(_begin_err) => {
+                if let Some(failure) = interrupted(true) {
+                    return Err(failure);
+                }
                 release_guard.set_close_reason(CloseReason::AcquisitionFailed);
                 let mut err = ModuleError::new(
                     ErrorCode::Official("TRANSACTION_BEGIN_FAILED"),
@@ -3772,7 +3858,8 @@ pub(crate) async fn run_governed_call_with_trace_managed(
             deadline_ms,
             timeout_ms,
             false,
-            release_guard.as_ref(),
+            &release_guard,
+            active_budget.as_ref(),
         )
         .await
         {
@@ -4136,7 +4223,7 @@ pub(crate) struct GovernedStreamCloseState {
     exec_ctx: Context<Value>,
     attempt_id: String,
     start_ms: i64,
-    exec_start_ms: i64,
+    exec_start_ms: Option<i64>,
     clock: Arc<dyn Clock>,
     lease: Option<Arc<GenerationLease>>,
     release_guard: Option<Arc<AttemptReleaseGuard>>,
@@ -4167,14 +4254,17 @@ fn spawn_close_settlement(mut state: GovernedStreamCloseState, recorder: Option<
         }
         return;
     };
+    // Measure at drop, excluding any delay scheduling the settlement task.
+    #[allow(clippy::cast_precision_loss)]
+    let duration = state
+        .exec_start_ms
+        .map(|start| (state.clock.monotonic_ms() - start).max(0) as f64);
+    state.exec_ctx.runtime.governed_duration_ms = duration;
     handle.spawn(async move {
         // Hold the slot GenerationLease across close outcome audit settlement so drain
         // never completes before audit settles.
         let _lease = state.lease;
         let release_guard = state.release_guard;
-        #[allow(clippy::cast_precision_loss)]
-        let exec_duration_ms = (state.clock.monotonic_ms() - state.exec_start_ms).max(0) as f64;
-        state.exec_ctx.runtime.governed_duration_ms = Some(exec_duration_ms);
         let cancel_err = ExecutionCancelledError::new(
             &state.module_id,
             format!("Stream '{}' closed by consumer", state.module_id),
@@ -4494,7 +4584,6 @@ pub(crate) fn run_governed_stream<'a>(
 
         // Install the close-settlement slot BEFORE resource acquisition so a stream
         // dropped while awaiting factory.open() still emits its terminal outcome audit.
-        let exec_start_ms = clock.monotonic_ms();
         if let Some(slot) = &close_slot {
             *slot
                 .lock()
@@ -4510,7 +4599,7 @@ pub(crate) fn run_governed_stream<'a>(
                     exec_ctx: exec_ctx.clone(),
                     attempt_id: attempt_id.clone(),
                     start_ms,
-                    exec_start_ms,
+                    exec_start_ms: None,
                     clock: Arc::clone(&clock),
                     lease: stream_lease.take(),
                     release_guard: Some(Arc::clone(&stream_release_guard)),
@@ -4528,7 +4617,8 @@ pub(crate) fn run_governed_stream<'a>(
             deadline_ms,
             timeout_ms,
             true,
-            stream_release_guard.as_ref(),
+            &stream_release_guard,
+            active_budget.as_ref(),
         )
         .await
         {
@@ -4585,6 +4675,7 @@ pub(crate) fn run_governed_stream<'a>(
         let (module_token, cancellation_observed) = token.observe_cancellation();
         let mut stream_context = exec_ctx.clone();
         stream_context.cancel_token = Some(module_token);
+        let mut exec_start_ms = None;
         let stream = if let Some(error) =
             execution_interruption(&module_id, &exec_ctx, clock.as_ref(), deadline_ms, timeout_ms)
         {
@@ -4599,13 +4690,21 @@ pub(crate) fn run_governed_stream<'a>(
             module_error = Some(error);
             None
         } else {
+            // Resource acquisition is outside the module duration, including on early close.
+            exec_start_ms = Some(clock.monotonic_ms());
+            if let Some(slot) = &close_slot {
+                let mut guard = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(CloseSlotState::Active(state)) = guard.as_mut() {
+                    state.exec_start_ms = exec_start_ms;
+                }
+            }
             s16.module
                 .as_streaming()
                 .map(|streaming| streaming.stream_typed(s16.snapshot.inputs.clone(), &stream_context))
                 .or_else(|| s16.module.stream(s16.snapshot.inputs.clone(), &stream_context))
         };
         let streamed = stream.is_some();
-        if let Some(producer) = stream {
+        if let (Some(producer), Some(exec_start_ms)) = (stream, exec_start_ms) {
             let mut inner = track_native_producer(
                 producer,
                 token,
@@ -4707,7 +4806,7 @@ pub(crate) fn run_governed_stream<'a>(
                 execution_state = ExecutionState::Executed;
                 module_outcome = ModuleOutcome::Ok;
             }
-        } else if module_error.is_none() {
+        } else if let Some(exec_start_ms) = exec_start_ms {
             if let Some(rec) = recorder.as_ref() {
                 rec.mark_governed_fallback();
             }
@@ -4764,8 +4863,8 @@ pub(crate) fn run_governed_stream<'a>(
         }
 
         #[allow(clippy::cast_precision_loss)]
-        let exec_duration_ms = (clock.monotonic_ms() - exec_start_ms).max(0) as f64;
-        exec_ctx.runtime.governed_duration_ms = Some(exec_duration_ms);
+        let exec_duration_ms = exec_start_ms.map(|start| (clock.monotonic_ms() - start).max(0) as f64);
+        exec_ctx.runtime.governed_duration_ms = exec_duration_ms;
 
         let final_output = module_error.is_none().then_some(accumulated);
         let close_reason = match &module_error {

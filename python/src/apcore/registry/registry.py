@@ -69,11 +69,7 @@ def _has_running_loop() -> bool:
 
 def _copy_registration_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     """Keep explicit governance overrides private across registration and discovery."""
-    copied = metadata.copy()
-    annotations = copied.get("annotations")
-    if isinstance(annotations, dict):
-        copied["annotations"] = annotations.copy()
-    return copied
+    return deepcopy(metadata)
 
 
 @dataclass(frozen=True)
@@ -677,6 +673,33 @@ class Registry:
 
     # ----- Manual Registration -----
 
+    def _validate_candidate(self, module_id: str, module: Any, metadata: dict[str, Any] | None) -> None:
+        """Apply the same programmatic contract before initial publication and replacement."""
+        errors = validate_module(module, programmatic=True)
+        if errors:
+            raise InvalidInputError(message=f"Invalid module '{module_id}': {'; '.join(errors)}")
+        for label in ("input_schema", "output_schema"):
+            raw = getattr(module, label)
+            if isinstance(raw, dict):
+                self._validate_json_schema_dict(raw, label=label, module_id=module_id)
+        _ensure_schema_adapter(module, normalize_legacy_none=True)
+
+        # D-86: structure/streaming BEFORE the custom validator, and both
+        # before the duplicate check further down. Intrinsic-then-extrinsic —
+        # what is wrong with the module itself is reported before what is
+        # wrong about where it is being put. Matches apcore-rust and
+        # apcore-typescript; Python previously ran the validator first, so a
+        # module that was both streaming-malformed and validator-rejected
+        # reported a different error here than in the other two SDKs.
+        _validate_streaming_annotation(module_id, module, getattr(module, "annotations", None))
+        if metadata:
+            _validate_streaming_annotation(module_id, module, metadata.get("annotations"))
+
+        if self._custom_validator is not None:
+            errors = self._custom_validator.validate(module)
+            if errors:
+                raise InvalidInputError(message=f"Custom validator rejected module '{module_id}': {'; '.join(errors)}")
+
     def register(
         self,
         module_id: str,
@@ -731,26 +754,7 @@ class Registry:
         if ephemeral:
             self._warn_if_missing_approval(module_id, module, metadata)
 
-        errors = validate_module(module, programmatic=True)
-        if errors:
-            raise InvalidInputError(message=f"Invalid module '{module_id}': {'; '.join(errors)}")
-        _ensure_schema_adapter(module, normalize_legacy_none=True)
-
-        # D-86: structure/streaming BEFORE the custom validator, and both
-        # before the duplicate check further down. Intrinsic-then-extrinsic —
-        # what is wrong with the module itself is reported before what is
-        # wrong about where it is being put. Matches apcore-rust and
-        # apcore-typescript; Python previously ran the validator first, so a
-        # module that was both streaming-malformed and validator-rejected
-        # reported a different error here than in the other two SDKs.
-        _validate_streaming_annotation(module_id, module, getattr(module, "annotations", None))
-        if metadata:
-            _validate_streaming_annotation(module_id, module, metadata.get("annotations"))
-
-        if self._custom_validator is not None:
-            errors = self._custom_validator.validate(module)
-            if errors:
-                raise InvalidInputError(message=f"Custom validator rejected module '{module_id}': {'; '.join(errors)}")
+        self._validate_candidate(module_id, module, metadata)
 
         effective_version = version or getattr(module, "version", None) or DEFAULT_MODULE_VERSION
 
@@ -772,7 +776,7 @@ class Registry:
         # `register(module_id, module, version="2.0.0")` while apcore-typescript
         # and apcore-rust both reported "2.0.0" (sync finding A-D-002).
         descriptor_metadata = _copy_registration_metadata(metadata or {})
-        merge_input = descriptor_metadata.copy()
+        merge_input = _copy_registration_metadata(descriptor_metadata)
         if version is not None:
             merge_input["version"] = version
         merged_meta = merge_module_metadata(module, merge_input)
@@ -1164,7 +1168,7 @@ class Registry:
         )
 
         effective_metadata = {
-            **meta.get("metadata", {}),
+            **deepcopy(meta.get("metadata", {})),
             **_copy_registration_metadata(registration.descriptor_metadata),
         }
 
@@ -1193,8 +1197,8 @@ class Registry:
             output_schema=deepcopy(output_json),
             version=meta.get("version") or DEFAULT_MODULE_VERSION,
             tags=list(meta.get("tags") or []),
-            annotations=meta.get("annotations"),
-            examples=list(meta.get("examples") or []),
+            annotations=deepcopy(meta.get("annotations")),
+            examples=deepcopy(list(meta.get("examples") or [])),
             metadata=effective_metadata,
             sunset_date=sunset_date,
             # Parsed once here so consumers get typed DependencyInfo rather than
@@ -2582,80 +2586,80 @@ class Registry:
 
         def _check_node(node: Any, path: str, depth: int = 0) -> None:
             if depth > 64:
-                raise InvalidInputError(message=f"Replacement module '{module_id}' {label} exceeds max depth")
+                raise InvalidInputError(message=f"Module '{module_id}' {label} exceeds max depth")
             if isinstance(node, bool):
                 return
             if not isinstance(node, dict):
                 raise InvalidInputError(
-                    message=f"Replacement module '{module_id}' has non-object schema node at {path}"
+                    message=f"Module '{module_id}' has non-object schema node at {path}"
                 )
             if "type" in node:
                 schema_type = node["type"]
                 if isinstance(schema_type, str):
                     if schema_type not in valid_types:
                         raise InvalidInputError(
-                            message=f"Replacement module '{module_id}' has invalid {path}.type: {schema_type!r}"
+                            message=f"Module '{module_id}' has invalid {path}.type: {schema_type!r}"
                         )
                 elif isinstance(schema_type, list):
                     if not schema_type or not all(isinstance(t, str) and t in valid_types for t in schema_type):
                         raise InvalidInputError(
-                            message=f"Replacement module '{module_id}' has invalid {path}.type list"
+                            message=f"Module '{module_id}' has invalid {path}.type list"
                         )
                 else:
                     raise InvalidInputError(
-                        message=f"Replacement module '{module_id}' has invalid {path}.type"
+                        message=f"Module '{module_id}' has invalid {path}.type"
                     )
             for nk in numeric_keys:
                 if nk in node:
                     val = node[nk]
                     if isinstance(val, bool) or not isinstance(val, (int, float)) or not _math.isfinite(val):
                         raise InvalidInputError(
-                            message=f"Replacement module '{module_id}' has invalid {path}.{nk}: {val!r}"
+                            message=f"Module '{module_id}' has invalid {path}.{nk}: {val!r}"
                         )
                     if nk == "multipleOf" and val <= 0:
                         raise InvalidInputError(
-                            message=f"Replacement module '{module_id}' has non-positive {path}.multipleOf"
+                            message=f"Module '{module_id}' has non-positive {path}.multipleOf"
                         )
             for ik in nonneg_int_keys:
                 if ik in node:
                     val = node[ik]
                     if isinstance(val, bool) or not isinstance(val, int) or val < 0:
                         raise InvalidInputError(
-                            message=f"Replacement module '{module_id}' has invalid {path}.{ik}: {val!r}"
+                            message=f"Module '{module_id}' has invalid {path}.{ik}: {val!r}"
                         )
             if "pattern" in node:
                 pat = node["pattern"]
                 if not isinstance(pat, str):
                     raise InvalidInputError(
-                        message=f"Replacement module '{module_id}' has non-string {path}.pattern"
+                        message=f"Module '{module_id}' has non-string {path}.pattern"
                     )
                 try:
                     _re.compile(pat)
                 except _re.error as exc:
                     raise InvalidInputError(
-                        message=f"Replacement module '{module_id}' has invalid regex at {path}.pattern: {exc}"
+                        message=f"Module '{module_id}' has invalid regex at {path}.pattern: {exc}"
                     ) from exc
             if "enum" in node:
                 ev = node["enum"]
                 if not isinstance(ev, list) or len(ev) == 0:
                     raise InvalidInputError(
-                        message=f"Replacement module '{module_id}' has invalid {path}.enum"
+                        message=f"Module '{module_id}' has invalid {path}.enum"
                     )
             if "uniqueItems" in node and not isinstance(node["uniqueItems"], bool):
                 raise InvalidInputError(
-                    message=f"Replacement module '{module_id}' has non-boolean {path}.uniqueItems"
+                    message=f"Module '{module_id}' has non-boolean {path}.uniqueItems"
                 )
             if "required" in node:
                 req = node["required"]
                 if not isinstance(req, list) or not all(isinstance(r, str) for r in req):
                     raise InvalidInputError(
-                        message=f"Replacement module '{module_id}' has invalid {path}.required"
+                        message=f"Module '{module_id}' has invalid {path}.required"
                     )
             if "properties" in node:
                 props = node["properties"]
                 if not isinstance(props, dict):
                     raise InvalidInputError(
-                        message=f"Replacement module '{module_id}' has non-object {path}.properties"
+                        message=f"Module '{module_id}' has non-object {path}.properties"
                     )
                 for k, v in props.items():
                     _check_node(v, f"{path}.properties.{k}", depth + 1)
@@ -2663,21 +2667,21 @@ class Registry:
                 pprops = node["patternProperties"]
                 if not isinstance(pprops, dict):
                     raise InvalidInputError(
-                        message=f"Replacement module '{module_id}' has non-object {path}.patternProperties"
+                        message=f"Module '{module_id}' has non-object {path}.patternProperties"
                     )
                 for pat_key, v in pprops.items():
                     try:
                         _re.compile(pat_key)
                     except _re.error as exc:
                         raise InvalidInputError(
-                            message=f"Replacement module '{module_id}' has invalid regex key in {path}.patternProperties: {exc}"
+                            message=f"Module '{module_id}' has invalid regex key in {path}.patternProperties: {exc}"
                         ) from exc
                     _check_node(v, f"{path}.patternProperties.{pat_key}", depth + 1)
             if "dependentSchemas" in node:
                 dschemas = node["dependentSchemas"]
                 if not isinstance(dschemas, dict):
                     raise InvalidInputError(
-                        message=f"Replacement module '{module_id}' has non-object {path}.dependentSchemas"
+                        message=f"Module '{module_id}' has non-object {path}.dependentSchemas"
                     )
                 for k, v in dschemas.items():
                     _check_node(v, f"{path}.dependentSchemas.{k}", depth + 1)
@@ -2705,7 +2709,7 @@ class Registry:
                     arr = node[comb]
                     if not isinstance(arr, list) or not arr:
                         raise InvalidInputError(
-                            message=f"Replacement module '{module_id}' has invalid {path}.{comb}"
+                            message=f"Module '{module_id}' has invalid {path}.{comb}"
                         )
                     for idx, sub in enumerate(arr):
                         _check_node(sub, f"{path}.{comb}[{idx}]", depth + 1)
@@ -2716,7 +2720,7 @@ class Registry:
                     defs = node[defs_key]
                     if not isinstance(defs, dict):
                         raise InvalidInputError(
-                            message=f"Replacement module '{module_id}' has non-object {path}.{defs_key}"
+                            message=f"Module '{module_id}' has non-object {path}.{defs_key}"
                         )
                     for k, v in defs.items():
                         _check_node(v, f"{path}.{defs_key}.{k}", depth + 1)
@@ -2728,42 +2732,18 @@ class Registry:
             Draft202012Validator.check_schema(schema)
         except SchemaError as exc:
             raise InvalidInputError(
-                message=f"Replacement module '{module_id}' has invalid {label}: {exc.message}"
+                message=f"Module '{module_id}' has invalid {label}: {exc.message}"
             ) from exc
 
     def commit_replace(self, reservation: ReloadReservation, new_module: Any) -> GenerationHandle:
         """Validate and atomically publish *new_module* if *reservation* still owns the current generation."""
-        # Validate replacement candidate before acquiring the commit lock / mutating state.
-        if not callable(getattr(new_module, "execute", None)):
-            raise InvalidInputError(
-                message=f"Replacement module for '{reservation.handle.module_id}' must define a callable 'execute'"
-            )
-        raw_in = getattr(new_module, "input_schema", None)
-        if isinstance(raw_in, dict):
-            self._validate_json_schema_dict(raw_in, label="input_schema", module_id=reservation.handle.module_id)
-            new_module.input_schema = _DictSchemaAdapter(raw_in)
-        elif raw_in is not None and not hasattr(raw_in, "model_validate") and not hasattr(raw_in, "model_json_schema"):
-            raise InvalidInputError(
-                message=f"Replacement module for '{reservation.handle.module_id}' has invalid input_schema"
-            )
-        raw_out = getattr(new_module, "output_schema", None)
-        if isinstance(raw_out, dict):
-            self._validate_json_schema_dict(raw_out, label="output_schema", module_id=reservation.handle.module_id)
-            new_module.output_schema = _DictSchemaAdapter(raw_out)
-        elif raw_out is not None and not hasattr(raw_out, "model_validate") and not hasattr(raw_out, "model_json_schema"):
-            raise InvalidInputError(
-                message=f"Replacement module for '{reservation.handle.module_id}' has invalid output_schema"
-            )
-
         module_id, version_slot = reservation.handle.module_id, reservation.handle.version_slot
         with self._lock:
             registration = self._versioned_modules.get(module_id, version_slot)
-            # Only explicit registration overrides survive a replacement. Reading
-            # candidate properties may run user code, so merge outside the lock.
-            overrides = dict(registration.descriptor_metadata) if registration is not None else {}
+        # Copy and validate outside the lock since both can run user code.
+        overrides = _copy_registration_metadata(registration.descriptor_metadata) if registration else {}
         overrides["version"] = version_slot
-        _validate_streaming_annotation(module_id, new_module, getattr(new_module, "annotations", None))
-        _validate_streaming_annotation(module_id, new_module, overrides.get("annotations"))
+        self._validate_candidate(module_id, new_module, overrides)
         updated_meta = merge_module_metadata(new_module, overrides)
 
         with self._lock:

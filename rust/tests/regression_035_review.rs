@@ -1704,6 +1704,10 @@ async fn dropping_stream_during_resource_acquisition_still_emits_outcome_audit()
     .unwrap();
     let sink = Arc::new(InMemoryAuditSink::default());
     let mut gov = plain_gov();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    gov.outcome_observers.push(Arc::new(RecordingObserver {
+        observed: observed.clone(),
+    }));
     gov.audit_sink = Some(Arc::clone(&sink) as Arc<dyn AuditSink>);
     gov.resource_factories = vec![Arc::new(HangingFactory {
         entered: Arc::clone(&entered),
@@ -1716,17 +1720,17 @@ async fn dropping_stream_during_resource_acquisition_still_emits_outcome_audit()
         () = wait_entered => {}
     }
     drop(stream);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while tokio::time::Instant::now() < deadline {
-        let records = sink.records();
-        if records
-            .iter()
-            .any(|r| r.phase == apcore::AuditPhase::Outcome)
-        {
-            break;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while observed.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        observed.lock().unwrap()[0].get("duration_ms"),
+        Some(&Value::Null)
+    );
     let records = sink.records();
     assert!(records
         .iter()
@@ -2221,6 +2225,59 @@ impl ResourceLease for DeadlineResource {
 }
 
 #[tokio::test]
+async fn stream_duration_excludes_resource_open_on_completion_and_close() {
+    let registry = Arc::new(Registry::new());
+    let clock = Arc::new(FakeClock::new(0, None));
+    let unary_clock = clock.clone();
+    let stream_clock = clock.clone();
+    let module = TestModule::new(ModuleAnnotations::default(), move |_, _| {
+        unary_clock.advance(7);
+        async { Ok(json!({})) }
+    })
+    .with_stream(move |_, _| {
+        stream_clock.advance(7);
+        Box::pin(futures_util::stream::once(async { Ok(json!({})) }))
+    });
+    registry
+        .register_module("demo.timed", Box::new(module))
+        .unwrap();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let mut gov = plain_gov();
+    gov.clock = Some(clock.clone());
+    gov.outcome_observers.push(Arc::new(RecordingObserver {
+        observed: observed.clone(),
+    }));
+    gov.resource_factories.push(Arc::new(DeadlineResource {
+        clock,
+        advance_ms: 100,
+        closed: Arc::new(tokio::sync::Notify::new()),
+        finish_close: None,
+    }));
+    let executor = Executor::in_memory_governed(registry, gov);
+    let unary = executor.invoke("demo.timed", json!({}), None, None).await;
+    assert!(unary.error.is_none());
+    for close in [false, true] {
+        let (mut stream, completion) =
+            executor.stream_with_completion("demo.timed", json!({}), None, None);
+        stream.next().await.unwrap().unwrap();
+        if close {
+            drop(stream);
+            assert_eq!(completion.await.reason, StreamEndReason::ConsumerClosed);
+        } else {
+            assert!(stream.next().await.is_none());
+            assert_eq!(completion.await.reason, StreamEndReason::Completed);
+        }
+    }
+    let durations: Vec<_> = observed
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|outcome| outcome["duration_ms"].as_f64())
+        .collect();
+    assert_eq!(durations, [Some(7.0); 3]);
+}
+
+#[tokio::test]
 async fn test_resource_open_at_deadline_skips_native_stream_setup() {
     let registry = Arc::new(Registry::new());
     let stream_entered = Arc::new(AtomicBool::new(false));
@@ -2259,6 +2316,132 @@ async fn test_resource_open_at_deadline_skips_native_stream_setup() {
     tokio::time::timeout(Duration::from_secs(2), closed.notified())
         .await
         .unwrap();
+}
+
+#[derive(Debug, Clone, Default)]
+struct LateAcquisition {
+    entered: Arc<tokio::sync::Notify>,
+    finish: Arc<tokio::sync::Notify>,
+    cleaned: Arc<AtomicBool>,
+}
+
+impl LateAcquisition {
+    async fn wait(&self, scope: &ResourceScope) {
+        self.entered.notify_one();
+        scope.cancel_token.cancelled().await;
+        self.finish.notified().await;
+    }
+}
+
+#[async_trait]
+impl ResourceFactory for LateAcquisition {
+    fn inject_key_name(&self) -> &str {
+        "late.resource"
+    }
+
+    async fn open(
+        &self,
+        scope: &ResourceScope,
+        _: &ReadonlyResourceMap,
+    ) -> Result<Box<dyn ResourceLease>, ModuleError> {
+        self.wait(scope).await;
+        Ok(Box::new(self.clone()))
+    }
+}
+
+#[async_trait]
+impl ResourceLease for LateAcquisition {
+    fn value(&self) -> Arc<dyn Any + Send + Sync> {
+        Arc::new(())
+    }
+
+    async fn close(self: Box<Self>, reason: apcore::CloseReason) -> Result<(), ModuleError> {
+        assert_eq!(reason, apcore::CloseReason::Timeout);
+        self.cleaned.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl UnitOfWorkFactory for LateAcquisition {
+    fn inject_key_name(&self) -> &str {
+        "late.tx"
+    }
+
+    async fn begin(
+        &self,
+        scope: &ResourceScope,
+        _: &ReadonlyResourceMap,
+    ) -> Result<Box<dyn UnitOfWork>, ModuleError> {
+        self.wait(scope).await;
+        Ok(Box::new(self.clone()))
+    }
+}
+
+#[async_trait]
+impl UnitOfWork for LateAcquisition {
+    fn value(&self) -> Arc<dyn Any + Send + Sync> {
+        Arc::new(())
+    }
+    async fn commit(self: Box<Self>) -> CommitResult {
+        panic!("unexpected commit")
+    }
+    async fn rollback(self: Box<Self>) -> RollbackResult {
+        self.cleaned.store(true, Ordering::SeqCst);
+        RollbackResult {
+            state: RollbackResultState::RolledBack,
+            diagnostic: None,
+        }
+    }
+}
+
+#[tokio::test]
+async fn acquisition_timeout_pins_generation_until_late_close_or_rollback() {
+    for transaction in [false, true] {
+        let registry = Arc::new(Registry::new());
+        let module = TestModule::new(ModuleAnnotations::default(), |_, _| async {
+            panic!("unexpected dispatch")
+        });
+        registry
+            .register_module("demo.late", Box::new(module))
+            .unwrap();
+        let generation = registry
+            .current_generation_handle("demo.late", None)
+            .unwrap();
+        let clock = Arc::new(FakeClock::new(0, None));
+        let late = Arc::new(LateAcquisition::default());
+        let mut gov = plain_gov();
+        gov.clock = Some(clock.clone());
+        if transaction {
+            gov.unit_of_work_factory = Some(late.clone());
+        } else {
+            gov.resource_factories.push(late.clone());
+        }
+        let settings = apcore::executor::ExecutorSettings {
+            global_timeout: 10,
+            ..Default::default()
+        };
+        let executor = Executor::in_memory_governed_with_settings(registry.clone(), gov, settings);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (result, ()) =
+                tokio::join!(executor.invoke("demo.late", json!({}), None, None), async {
+                    late.entered.notified().await;
+                    clock.advance(10);
+                });
+            assert_eq!(result.status, InvocationStatus::TimedOut);
+            assert_eq!(result.execution_state, ExecutionState::Unknown);
+            if transaction {
+                assert_eq!(result.commit_state, CommitState::Unknown);
+            }
+            assert_eq!(registry.active_leases(&generation), 1);
+            late.finish.notify_one();
+            executor.wait_for_active_attempts().await;
+            assert!(late.cleaned.load(Ordering::SeqCst));
+            assert_eq!(registry.active_leases(&generation), 0);
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[tokio::test]

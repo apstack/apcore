@@ -2503,6 +2503,13 @@ export class Registry {
     );
     const { moduleId, versionSlot, generation } = reservation.handle;
     const slotKey = this._slotKey(moduleId, versionSlot);
+    // Candidate metadata getters can re-enter the registry. Finish reading them
+    // before the final ownership and generation checks.
+    const updatedMeta = mergeModuleMetadata(newModule as Record<string, unknown>, {
+      ...snapshotRegistryData(this._slotOverrides.get(slotKey)),
+      version: versionSlot,
+    });
+    if (this._shutdown) throw new ModuleReloadConflictError('The module registry is shut down');
     const active = this._slotReservations.get(slotKey);
     if (!active || active.reservationId !== reservation.reservationId) {
       throw new ModuleReloadConflictError(`Reservation '${reservation.reservationId}' no longer owns '${slotKey}'`);
@@ -2519,10 +2526,6 @@ export class Registry {
       slots = new Map();
       this._versionSlots.set(moduleId, slots);
     }
-    const updatedMeta = mergeModuleMetadata(newModule as Record<string, unknown>, {
-      ...snapshotRegistryData(this._slotOverrides.get(slotKey)),
-      version: versionSlot,
-    });
     slots.set(versionSlot, newModule);
     const slotMeta = this._versionSlotMeta.get(moduleId);
     if (slotMeta?.has(versionSlot)) slotMeta.set(versionSlot, updatedMeta);

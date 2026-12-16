@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
 from functools import partial
-from typing import Any, NoReturn, get_args, get_origin
+from typing import Any, NoReturn, TypeVar, get_args, get_origin
 
 from pydantic import AliasPath, BaseModel
 from pydantic_core import PydanticUndefined
@@ -2716,6 +2716,28 @@ async def _close_resource_leases(leases: list[Any], reason: str = "completed") -
             pass
 
 
+async def _rollback_acquisition(uow: Any) -> str:
+    try:
+        guard = getattr(uow, "borrow_guard", None)
+        if guard is not None:
+            await guard.seal_and_wait()
+        rb = uow.rollback()
+        if inspect.isawaitable(rb):
+            rb = await rb
+        state = getattr(rb, "state", "unknown")
+        return state if state == "rolled_back" else "unknown"
+    except Exception:
+        return "unknown"
+
+
+@dataclass
+class _Acquisition:
+    """Track the boundary crossed by acquisition and any work left after delivery."""
+
+    begin_started: bool = False
+    pending: asyncio.Task[tuple[list[Any], Any, CommitState]] | None = None
+
+
 async def _open_step9_resources(
     *,
     config: GovernedConfig,
@@ -2726,6 +2748,99 @@ async def _open_step9_resources(
     deadline_ms: int | None,
     check_boundary: Callable[[], None],
     is_stream: bool,
+    clock: Clock,
+    timeout_ms: int,
+    acquisition: _Acquisition,
+) -> tuple[list[Any], Any, CommitState]:
+    """Race acquisition against the caller boundary without abandoning late handles."""
+    if not config.resource_factories and config.unit_of_work_factory is None:
+        return [], None, "not_applicable"
+
+    task = asyncio.create_task(
+        _acquire_step9_resources(
+            config=config, context=context, module_id=module_id, attempt_id=attempt_id, generation=generation,
+            deadline_ms=deadline_ms, check_boundary=check_boundary, is_stream=is_stream, acquisition=acquisition,
+        )
+    )
+    try:
+        return await _await_stream_step(
+            asyncio.shield(task), module_id=module_id, context=context, clock=clock,
+            deadline_ms=deadline_ms, timeout_ms=timeout_ms,
+        )
+    except (ModuleTimeoutError, ExecutionCancelledError, CallBudgetExceededError, asyncio.CancelledError) as exc:
+        if isinstance(exc, asyncio.CancelledError):
+            if context.cancel_token is not None:
+                context.cancel_token.cancel("caller_cancelled")
+            exc = ExecutionCancelledError(reason=context.cancel_token.reason if context.cancel_token else None)
+        # If acquisition itself observed the boundary, retain its confirmed
+        # rollback state. Otherwise the still-running task owns all handles.
+        if task.done() and not task.cancelled() and task.exception() is not None:
+            return task.result()
+        acquisition.pending = task
+        exc._step9_execution_state = "unknown"
+        exc._step9_commit_state = "not_applicable"
+        if config.unit_of_work_factory is not None:
+            exc._step9_commit_state = "unknown" if acquisition.begin_started else "not_started"
+        raise exc
+
+
+def _finish_failed_acquisition(
+    acquisition: _Acquisition,
+    config: GovernedConfig,
+    context: Context[Any],
+    lease: _EnteredLease,
+    permits: list[Any],
+    budget: Any,
+    error: ModuleError,
+    stream_observation: _StreamObservation | None = None,
+) -> None:
+    def release() -> None:
+        _release_permits_capacity(permits)
+        if budget is not None:
+            budget.release()
+            budget.finish()
+            context._budget_reservation = None
+
+    pending = acquisition.pending
+    if pending is None:
+        release()
+        return
+
+    async def drain() -> None:
+        try:
+            try:
+                opened, uow, _ = await pending
+            except ModuleError:
+                # The acquisition path already rolled back and closed its leases.
+                return
+            # Acquisition completed just before the caller observed cancellation.
+            try:
+                if uow is not None:
+                    await _rollback_acquisition(uow)
+            finally:
+                reason = "timeout" if isinstance(error, ModuleTimeoutError) else "cancelled"
+                await _close_resource_leases(opened, reason)
+        finally:
+            context._injected_resources = {}
+            release()
+
+    cleanup = lease.release_after(drain)
+    _track_execution_cleanup(config, cleanup)
+    if stream_observation is not None:
+        stream_observation.deferred_cleanup = cleanup
+
+
+async def _acquire_step9_resources(
+    *,
+    config: GovernedConfig,
+    context: Context[Any],
+    module_id: str,
+    attempt_id: str,
+    generation: int,
+    deadline_ms: int | None,
+    check_boundary: Callable[[], None],
+    is_stream: bool,
+    acquisition: _Acquisition,
 ) -> tuple[list[Any], Any, CommitState]:
     """Open Step 9 ResourceFactories and optional UnitOfWorkFactory, binding scoped views to context."""
     from apcore.cancel import CancelToken
@@ -2754,6 +2869,7 @@ async def _open_step9_resources(
     initial_commit_state: CommitState = "not_started" if has_uow else "not_applicable"
 
     try:
+        check_boundary()
         for factory in config.resource_factories:
             check_boundary()
             key = factory.inject_key
@@ -2806,6 +2922,7 @@ async def _open_step9_resources(
             for dep in declared_deps:
                 if dep not in injected:
                     raise ValueError(f"Missing dependency InjectKey {dep!r} for UnitOfWork {key!r}")
+            acquisition.begin_started = True
             res = uow_factory.begin(r_scope, make_readonly_resource_map(injected, declared_deps))
             uow = await res if inspect.isawaitable(res) else res
         except (ExecutionCancelledError, asyncio.CancelledError) as exc:
@@ -2831,26 +2948,13 @@ async def _open_step9_resources(
             err._step9_execution_state = "unknown"
             raise err from exc
 
-        async def rollback_uow() -> str:
-            try:
-                guard = getattr(uow, "borrow_guard", None)
-                if guard is not None:
-                    await guard.seal_and_wait()
-                rb = uow.rollback()
-                if inspect.isawaitable(rb):
-                    rb = await rb
-                state = getattr(rb, "state", "unknown")
-                return state if state == "rolled_back" else "unknown"
-            except Exception:
-                return "unknown"
-
         try:
             check_boundary()
             # Bind ONLY the restricted business view (uow.value), never the UnitOfWork controller.
             injected[key] = uow.value
             check_boundary()
         except (ModuleTimeoutError, ExecutionCancelledError, asyncio.CancelledError) as exc:
-            rb_state = await rollback_uow()
+            rb_state = await _rollback_acquisition(uow)
             await _close_resource_leases(opened, reason="timeout" if isinstance(exc, ModuleTimeoutError) else "cancelled")
             context._injected_resources = {}
             if rb_state != "rolled_back":
@@ -2873,7 +2977,7 @@ async def _open_step9_resources(
                 raise cancel_err
             raise cancel_err from exc
         except Exception as exc:
-            rb_state = await rollback_uow()
+            rb_state = await _rollback_acquisition(uow)
             await _close_resource_leases(opened, reason="acquisition_failed")
             context._injected_resources = {}
             if rb_state != "rolled_back":
@@ -3020,6 +3124,7 @@ async def run_governed_call(
     module_error: Exception | None = None
     step8_permits = list(exec_ctx._governed_permits)
     opened_resources: list[Any] = []
+    acquisition = _Acquisition()
     uow: Any = None
     initial_commit_state: Any = "not_started" if config.unit_of_work_factory is not None else "not_applicable"
 
@@ -3041,13 +3146,12 @@ async def run_governed_call(
                 generation=handle.generation,
                 deadline_ms=deadline_ms,
                 check_boundary=check_boundary,
+                clock=clock,
+                timeout_ms=effective_timeout_ms,
+                acquisition=acquisition,
                 is_stream=False,
             )
         except ModuleError as res_exc:
-            if budget_res is not None:
-                budget_res.release()
-                budget_res.finish()
-                exec_ctx._budget_reservation = None
             res_code = getattr(res_exc, "code", None)
             res_commit_state = getattr(res_exc, "_step9_commit_state", initial_commit_state)
             explicit_exec_state = getattr(res_exc, "_step9_execution_state", None)
@@ -3085,7 +3189,9 @@ async def run_governed_call(
                     initial_commit_state=res_commit_state,
                 )
             finally:
-                _release_permits_capacity(step8_permits)
+                _finish_failed_acquisition(
+                    acquisition, config, exec_ctx, lease, step8_permits, budget_res, res_exc,
+                )
             assert final_err is not None
             raise final_err from res_exc
 
@@ -3371,8 +3477,11 @@ async def run_governed_preflight(
         return PreflightResult(valid=False, checks=checks)
 
 
+_StepResult = TypeVar("_StepResult")
+
+
 async def _await_stream_step(
-    awaitable: Awaitable[Any],
+    awaitable: Awaitable[_StepResult],
     *,
     module_id: str,
     context: Context[Any],
@@ -3380,7 +3489,7 @@ async def _await_stream_step(
     deadline_ms: int | None,
     timeout_ms: int,
     deferred_cleanup: list[asyncio.Future[Any]] | None = None,
-) -> Any:
+) -> _StepResult:
     """Wait for one streaming operation and keep cleanup within its invocation."""
     task = asyncio.ensure_future(awaitable)
     waiting: set[asyncio.Future[Any]] = {task}
@@ -3571,6 +3680,7 @@ async def run_governed_stream(
     final_err: Exception | None = None
     step8_permits = list(exec_ctx._governed_permits)
     opened_resources: list[Any] = []
+    acquisition = _Acquisition()
 
     with lease:
         deadline_ms, effective_timeout_ms = _execution_deadline(exec_ctx, clock, timeout_ms)
@@ -3590,13 +3700,12 @@ async def run_governed_stream(
                 generation=handle.generation,
                 deadline_ms=deadline_ms,
                 check_boundary=check_boundary,
+                clock=clock,
+                timeout_ms=effective_timeout_ms,
+                acquisition=acquisition,
                 is_stream=True,
             )
         except ModuleError as res_exc:
-            if budget_res is not None:
-                budget_res.release()
-                budget_res.finish()
-                exec_ctx._budget_reservation = None
             if getattr(res_exc, "_step9_execution_state", None) is not None:
                 stream_res_exec: ExecutionState = res_exc._step9_execution_state
             elif getattr(res_exc, "code", None) in {"RESOURCE_ACQUISITION_FAILED", "TRANSACTION_BEGIN_FAILED"}:
@@ -3629,7 +3738,9 @@ async def run_governed_stream(
                     initial_commit_state=getattr(res_exc, "_step9_commit_state", "not_applicable"),
                 )
             finally:
-                _release_permits_capacity(step8_permits)
+                _finish_failed_acquisition(
+                    acquisition, config, exec_ctx, lease, step8_permits, budget_res, res_exc, stream_observation,
+                )
             assert final_err is not None
             raise final_err from res_exc
 

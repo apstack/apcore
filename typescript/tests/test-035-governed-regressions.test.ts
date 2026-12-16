@@ -330,6 +330,102 @@ describe('Step 9 deadline recheck and UnitOfWork rollback semantics', () => {
     }
   });
 
+  for (const stage of ['open', 'stream', 'begin'] as const) {
+    it.each(['timeout', 'cancelled'] as const)(
+      `delivers %s while ${stage} is pending and retains ownership through cleanup`,
+      async (reason) => {
+        const moduleId = 'mod.pending';
+        const registry = new Registry();
+        const dispatch = vi.fn(() => ({}));
+        await registry.register(moduleId, {
+          ...streamingModule(async function* () { yield dispatch(); }),
+          execute: dispatch,
+        });
+        const handle = registry.currentGenerationHandle(moduleId)!;
+        const clock = new FakeClock(0);
+        const token = new CancelToken();
+        const context = Context.create(null, null, token);
+        const entered = latch();
+        const resume = latch();
+        const closing = latch();
+        const finish = latch();
+        const events: string[] = [];
+        const releaseCapacity = vi.fn();
+        const block = async () => {
+          entered.release();
+          await resume.promise;
+        };
+        const executor = new Executor({
+          registry,
+          authorizer: allow,
+          auditSink: new InMemoryAuditSink(),
+          clock,
+          settings: { globalTimeoutMs: 10 },
+          admissionGuards: [{ acquire: () => ({ recordOutcome() {}, releaseCapacity }) }],
+          resourceFactories: [
+            {
+              injectKey: createInjectKey('first'),
+              open: () => ({
+                value: {},
+                async close(r: string) {
+                  events.push('first:' + r);
+                  closing.release();
+                  await finish.promise;
+                },
+              }),
+            },
+            {
+              injectKey: createInjectKey('second'),
+              async open() {
+                if (stage !== 'begin') await block();
+                return { value: {}, close(r: string) { events.push('second:' + r); } };
+              },
+            },
+          ],
+          unitOfWorkFactory: stage === 'begin' ? uowFactory(async () => {
+            await block();
+            return simpleUow(async () => {
+              events.push('rollback');
+              return { state: 'rolled_back' };
+            });
+          }) : undefined,
+        });
+        const code = reason === 'timeout' ? 'MODULE_TIMEOUT' : 'EXECUTION_CANCELLED';
+        const call = async () => {
+          if (stage === 'stream') {
+            const stream = executor.streamWithCompletion(moduleId, {}, context);
+            await expect(stream.chunks.next()).rejects.toMatchObject({ code });
+            await expect(stream.completion).resolves.toMatchObject({ executionState: 'unknown', errorCode: code });
+          } else {
+            await expect(executor.invoke(moduleId, {}, context)).resolves.toMatchObject({
+              executionState: 'unknown', retryable: false, recovery: { action: 'reconcile' },
+              commitState: stage === 'begin' ? 'unknown' : 'not_applicable', error: { code },
+            });
+          }
+        };
+        const result = call();
+        await entered.promise;
+        if (reason === 'timeout') clock.advance(10);
+        else token.cancel('caller_cancelled');
+        await result;
+        expect(events).toEqual([]);
+        expect(registry.activeLeases(handle)).toBe(1);
+        expect(releaseCapacity).not.toHaveBeenCalled();
+        resume.release();
+        await closing.promise;
+        expect(events).toEqual([
+          ...(stage === 'begin' ? ['rollback'] : []), 'second:' + reason, 'first:' + reason,
+        ]);
+        expect(registry.activeLeases(handle)).toBe(1);
+        expect(releaseCapacity).not.toHaveBeenCalled();
+        finish.release();
+        await vi.waitFor(() => expect(registry.activeLeases(handle)).toBe(0));
+        expect(releaseCapacity).toHaveBeenCalledOnce();
+        expect(dispatch).not.toHaveBeenCalled();
+      },
+    );
+  }
+
   it.each(['invoke', 'stream'])('stops %s between resource acquisitions on timeout', async (mode) => {
     const second = vi.fn();
     const close = vi.fn();
@@ -921,4 +1017,22 @@ it('reports only dispatch time to observers and zero duration on intent', async 
   await executor.call('demo.timing', {});
   expect(sink.records.map((record) => record.durationMs)).toEqual([0, 30]);
   expect(observe).toHaveBeenCalledWith(expect.objectContaining({ durationMs: 20 }));
+});
+
+it('rejects a replacement whose metadata getter changes the generation', async () => {
+  const registry = new Registry();
+  const id = 'mod.reentrant';
+  const original = streamingModule(async function* () { yield {}; });
+  await registry.register(id, original);
+  const reservation = registry.beginReload(id);
+  expect(() => registry.commitReplace(reservation, {
+    ...original,
+    get tags() {
+      registry.disable(id);
+      registry.enable(id);
+      return [];
+    },
+  })).toThrowError(expect.objectContaining({ code: 'MODULE_RELOAD_CONFLICT' }));
+  expect(registry.currentGenerationHandle(id)?.generation).toBe(reservation.handle.generation + 2);
+  expect(registry.get(id)).toBe(original);
 });

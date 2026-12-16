@@ -2487,6 +2487,12 @@ async function closeResourceLeases(
 
 // Track the first potentially side-effecting operation, even if it never returns.
 interface Step9Boundary {
+  pendingDrain: Promise<void> | null;
+  pendingBegin: boolean;
+  acquire<T extends ResourceLease | UnitOfWork>(
+    start: () => T | Promise<T>,
+    late: (value: T) => void | Promise<void>,
+  ): Promise<T>;
   started: boolean;
   check(): void;
 }
@@ -2496,6 +2502,31 @@ function step9Boundary(
 ): Step9Boundary {
   return {
     started: false,
+    pendingDrain: null,
+    pendingBegin: false,
+    async acquire<T extends ResourceLease | UnitOfWork>(
+      start: () => T | Promise<T>,
+      late: (value: T) => void | Promise<void>,
+    ): Promise<T> {
+      let operation: Promise<T> | undefined;
+      const result = await waitForOperation(() => {
+        this.started = true;
+        operation = Promise.resolve(start());
+        return operation;
+      }, clock, deadlineMs, context.cancelToken);
+      if (result !== undefined) return result;
+      // Cancellation can coincide with an already resolved acquisition. Prefer
+      // normal settlement then, so the caller sees the real rollback result.
+      if (operation) {
+        const value = await Promise.race([operation, undefined]).catch(() => undefined);
+        if (value !== undefined) return value;
+        this.pendingDrain = operation.then(late).catch(() => {
+          // A late rejection or rollback failure cannot amend a delivered outcome.
+        });
+      }
+      this.check();
+      throw buildDeadlineRaceError(moduleId, context, budgetMs);
+    },
     check() {
       const token = context.cancelToken;
       if (deadlineMs !== null && clock.monotonicMs() >= deadlineMs) token?.cancel('timeout');
@@ -2557,8 +2588,10 @@ async function openStep9Resources(params: {
         }
       }
       const roMap = createReadonlyResourceMap(injected, deps);
-      params.boundary.started = true;
-      const rLease = await factory.open(scope, roMap);
+      const rLease = await params.boundary.acquire(
+        () => factory.open(scope, roMap),
+        (lease) => { opened.push(lease); },
+      );
       opened.push(rLease);
       injected.set(key.name, rLease.value);
       params.boundary.check();
@@ -2579,15 +2612,26 @@ async function openStep9Resources(params: {
         }
       }
       const roMap = createReadonlyResourceMap(injected, deps);
-      params.boundary.started = true;
-      uow = await uowFactory.begin(scope, roMap);
+      uow = await params.boundary.acquire(
+        () => uowFactory.begin(scope, roMap),
+        async (transaction) => {
+          await sealTransactionView(transaction);
+          await transaction.rollback();
+        },
+      );
       // Bind ONLY the restricted business view (uow.value), never the UnitOfWork controller.
       injected.set(key.name, uow.value);
     }
   } catch (err) {
     const interrupted = err instanceof ExecutionCancelledError || err instanceof CallBudgetExceededError;
     const reason = err instanceof ModuleTimeoutError ? 'timeout' : interrupted ? 'cancelled' : 'acquisition_failed';
-    await closeResourceLeases(opened, reason);
+    if (params.boundary.pendingDrain) {
+      params.boundary.pendingBegin = beginningTransaction;
+      // Earlier acquisitions can still be in use by the interrupted factory.
+      params.boundary.pendingDrain = params.boundary.pendingDrain.then(() => closeResourceLeases(opened, reason));
+    } else {
+      await closeResourceLeases(opened, reason);
+    }
     context._setInjectedResources(new Map());
     if (reason !== 'acquisition_failed') throw err;
     throw new ModuleError(
@@ -3211,6 +3255,8 @@ export async function runGovernedCall(params: {
         boundary.check();
       } catch (resErr) {
         budget?.release();
+        pendingDrain = boundary.pendingDrain;
+        if (boundary.pendingBegin) initialCommitState = 'unknown';
         const errObj = resErr instanceof Error ? resErr : new Error(String(resErr));
         moduleError = errObj;
         executionState = boundary.started ? 'unknown' : 'not_executed';
@@ -3711,6 +3757,7 @@ export async function* runGovernedStream(params: {
         boundary.check();
       } catch (resErr) {
         budget?.release();
+        pendingReturnCleanup = boundary.pendingDrain;
         moduleError = resErr instanceof Error ? resErr : new Error(String(resErr));
         executionState = boundary.started ? 'unknown' : 'not_executed';
         moduleOutcome = moduleError instanceof ExecutionCancelledError ? 'cancelled' : 'unknown';
