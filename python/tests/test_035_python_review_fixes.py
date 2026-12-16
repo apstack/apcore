@@ -1119,3 +1119,94 @@ async def test_context_idempotency_key_is_audited_and_not_inherited_by_children(
     assert child.idempotency_key is None
     explicit = parent.child("target.mod", idempotency_key="idem-child")
     assert explicit.idempotency_key == "idem-child"
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_replace_refreshes_descriptor_from_candidate_and_explicit_overrides(explicit: bool) -> None:
+    class Tagged(_EchoModule):
+        def __init__(self, name: str, approval: bool) -> None:
+            super().__init__(ModuleAnnotations(requires_approval=approval), description=name)
+            self.tags = [name]
+
+    registry = Registry()
+    metadata = {"description": "host", "tags": [], "annotations": {"requires_approval": True}} if explicit else {}
+    registry.register("demo.swap", Tagged("old", True), version="2.0.0", metadata=metadata)
+    registry.replace("demo.swap", Tagged("new", False))
+    descriptor = registry.get_definition("demo.swap")
+    assert descriptor is not None
+    assert descriptor.version == "2.0.0"
+    assert descriptor.description == ("host" if explicit else "new")
+    assert descriptor.tags == ([] if explicit else ["new"])
+    assert descriptor.annotations is not None
+    assert descriptor.annotations.requires_approval is explicit
+    executor = Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink())
+    result = await executor.invoke("demo.swap", {})
+    if explicit:
+        assert result.error and result.error.code == "APPROVAL_DENIED"
+    else:
+        assert result.output == {"ok": True, "inputs": {}}
+
+
+def test_threshold_capacity_counts_modules_across_metrics() -> None:
+    from apcore.perception import AlertEvent, ThresholdAlertObserver
+
+    alerts: list[AlertEvent] = []
+    observer = ThresholdAlertObserver(on_alert=alerts.append, min_calls=1, latency_threshold_ms=10, max_modules=1)
+    for mid in ("demo.one", "demo.one", "demo.two", "demo.one"):
+        observer.record_outcome(mid, is_error=True, duration_ms=20)
+    assert [(a.module_id, a.metric) for a in alerts] == [
+        (mid, metric)
+        for mid in ("demo.one", "demo.two", "demo.one")
+        for metric in ("error_rate", "avg_latency_ms")
+    ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_observer_measures_only_execution_and_intent_is_zero(stream: bool) -> None:
+    clock = FakeClock(0)
+    audit: list[tuple[str, int]] = []
+    durations: list[float] = []
+
+    class Timed(_EchoModule):
+        async def execute(self, inputs: dict[str, Any], context: Context[Any]) -> dict[str, Any]:
+            clock.advance(20)
+            return {"ok": True}
+
+    def authorize(request: Any) -> AccessDecision:
+        clock.advance(5)
+        return AccessDecision(verdict="allow")
+
+    class Probe:
+        async def record(self, entry: AuditRecord) -> AuditAck:
+            audit.append((entry.phase, entry.duration_ms))
+            if entry.phase == "outcome":
+                clock.advance(50)
+            return AuditAck(acknowledged=True)
+
+        def observe(self, snapshot: dict[str, Any]) -> None:
+            durations.append(snapshot["duration_ms"])
+
+    registry = Registry()
+    registry.register("demo.timed", Timed())
+    executor = Executor(
+        registry, clock=clock, authorizer=CallbackAuthorizer(authorize), audit_sink=Probe(), outcome_observers=[Probe()]
+    )
+    if stream:
+        assert [chunk async for chunk in executor.stream("demo.timed", {})] == [{"ok": True}]
+    else:
+        assert await executor.call_async("demo.timed", {}) == {"ok": True}
+    assert durations == [20]
+    assert audit == [("intent", 0), ("outcome", 30)]
+
+
+def test_replace_uses_registered_approval_override_even_after_descriptor_edits() -> None:
+    registry = Registry()
+    overrides = {"annotations": {"requires_approval": True}}
+    registry.register("demo.approve", _EchoModule(), metadata=overrides)
+    overrides["annotations"]["requires_approval"] = False
+    old = registry.get_definition("demo.approve")
+    assert old is not None
+    old.metadata["annotations"]["requires_approval"] = False
+    registry.replace("demo.approve", _EchoModule())
+    updated = registry.get_definition("demo.approve")
+    assert updated and updated.annotations and updated.annotations.requires_approval

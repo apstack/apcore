@@ -67,6 +67,15 @@ def _has_running_loop() -> bool:
     return True
 
 
+def _copy_registration_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Keep explicit governance overrides private across registration and discovery."""
+    copied = metadata.copy()
+    annotations = copied.get("annotations")
+    if isinstance(annotations, dict):
+        copied["annotations"] = annotations.copy()
+    return copied
+
+
 @dataclass(frozen=True)
 class _ModuleRegistration:
     module: Any
@@ -762,7 +771,8 @@ class Registry:
         # here made `get_definition(module_id).version` report "1.0.0" for
         # `register(module_id, module, version="2.0.0")` while apcore-typescript
         # and apcore-rust both reported "2.0.0" (sync finding A-D-002).
-        merge_input = dict(metadata or {})
+        descriptor_metadata = _copy_registration_metadata(metadata or {})
+        merge_input = descriptor_metadata.copy()
         if version is not None:
             merge_input["version"] = version
         merged_meta = merge_module_metadata(module, merge_input)
@@ -819,7 +829,7 @@ class Registry:
                 raise InvalidInputError(message="The module registry is shut down")
 
             # Store in versioned store
-            registration = _ModuleRegistration(module, merged_meta, dict(metadata or {}), hook_loop)
+            registration = _ModuleRegistration(module, merged_meta, descriptor_metadata, hook_loop)
             self._versioned_modules.add(module_id, effective_version, registration)
             slot_key = (module_id, effective_version)
             # Advance generation monotonically on every publication (including re-registration after unregister).
@@ -1153,7 +1163,10 @@ class Registry:
             else {}
         )
 
-        effective_metadata = {**meta.get("metadata", {}), **registration.descriptor_metadata}
+        effective_metadata = {
+            **meta.get("metadata", {}),
+            **_copy_registration_metadata(registration.descriptor_metadata),
+        }
 
         # Log deprecation warning if x-deprecation is present
         deprecation = effective_metadata.get("x-deprecation")
@@ -2742,6 +2755,17 @@ class Registry:
                 message=f"Replacement module for '{reservation.handle.module_id}' has invalid output_schema"
             )
 
+        module_id, version_slot = reservation.handle.module_id, reservation.handle.version_slot
+        with self._lock:
+            registration = self._versioned_modules.get(module_id, version_slot)
+            # Only explicit registration overrides survive a replacement. Reading
+            # candidate properties may run user code, so merge outside the lock.
+            overrides = dict(registration.descriptor_metadata) if registration is not None else {}
+        overrides["version"] = version_slot
+        _validate_streaming_annotation(module_id, new_module, getattr(new_module, "annotations", None))
+        _validate_streaming_annotation(module_id, new_module, overrides.get("annotations"))
+        updated_meta = merge_module_metadata(new_module, overrides)
+
         with self._lock:
             if self._closed:
                 raise ModuleReloadConflictError("The module registry is shut down")
@@ -2754,24 +2778,15 @@ class Registry:
                 raise ModuleReloadConflictError(
                     f"Generation mismatch for {slot_key}: expected {reservation.handle.generation}, got {cur_gen}"
                 )
-            module_id, version_slot = slot_key
             new_gen = cur_gen + 1
-            # Update visible module & descriptor metadata atomically BEFORE re-opening admissions.
-            existing_reg = self._versioned_modules.get(module_id, version_slot)
-            if existing_reg is not None:
+            if registration is not None:
                 from dataclasses import replace as _dc_replace
 
-                updated_meta = dict(existing_reg.metadata)
-                desc_text = getattr(new_module, "description", None)
-                if isinstance(desc_text, str):
-                    updated_meta["description"] = desc_text
-                updated_reg = _dc_replace(existing_reg, module=new_module, metadata=updated_meta)
+                updated_reg = _dc_replace(registration, module=new_module, metadata=updated_meta)
                 self._versioned_modules.add(module_id, version_slot, updated_reg)
-                if self._module_meta.get(module_id, {}).get("version", DEFAULT_MODULE_VERSION) == version_slot:
-                    self._modules[module_id] = new_module
-                    self._module_meta[module_id] = updated_meta
-            elif self._module_meta.get(module_id, {}).get("version", DEFAULT_MODULE_VERSION) == version_slot:
+            if self._module_meta.get(module_id, {}).get("version", DEFAULT_MODULE_VERSION) == version_slot:
                 self._modules[module_id] = new_module
+                self._module_meta[module_id] = updated_meta
             self._schema_cache.pop(module_id, None)
             self._slot_generations[slot_key] = new_gen
             self._slot_reservations.pop(slot_key, None)

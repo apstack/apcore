@@ -740,7 +740,7 @@ def _make_audit_record(
         execution_state=execution_state,
         outcome=outcome,
         error_code=error_code,
-        duration_ms=max(0, now_ms - start_ms),
+        duration_ms=0 if phase == "intent" else max(0, now_ms - start_ms),
         monotonic_ms=now_ms,
         wall_utc_ms=clock.wall_utc_ms(),
         commit_state=commit_state,
@@ -2642,7 +2642,7 @@ async def _settle_outcome(
             "audit_status": audit_status_str,
             "error_code": obs_err_code,
             "error_message": sanitize_error_message(obs_err_code, str(final_error)) if final_error is not None else None,
-            "duration_ms": float(max(0, clock.monotonic_ms() - start_ms)),
+            "duration_ms": context.execution_duration_ms,
             "redacted_inputs": deepcopy(snapshot.redacted_inputs),
             "redacted_output": deepcopy(redacted_out),
         }
