@@ -1,42 +1,65 @@
-# apcore
+# apcore — AI-Perceivable Core (0.35)
 
-apcore is an embeddable microframework for application capabilities that agents and code can call. It pairs a language-agnostic module standard with a protocol-neutral runtime.
+> Define once. Govern every call.
+>
+> `apcore` is a pure-memory, zero-I/O, protocol-neutral **application-layer capability standard library with a reference governance runtime** across Python (`apcore`), TypeScript (`apcore-js`), and Rust (`apcore`).
 
-## Canonical sources
+## Core vs. APCore Kit Boundary
 
-- Protocol: https://github.com/apstack/apcore/blob/main/docs/spec/protocol-spec.md
-- Scope: https://github.com/apstack/apcore/blob/main/SCOPE.md
-- Roadmap: https://github.com/apstack/apcore/blob/main/ROADMAP.md
-- Adopters: https://github.com/apstack/apcore/blob/main/ADOPTERS.md
-- Documentation: https://apcore.apstack.org/
+- **`apcore` (Core SDK — pure memory, zero I/O, zero network, zero env reads)**:
+  - Python: `pip install apcore` (`from apcore import ...`)
+  - TypeScript: `npm install apcore-js` (`import { ... } from 'apcore-js'`) — browser/edge isomorphic
+  - Rust: `cargo add apcore` (`default = []`, optional `macros` feature only)
+- **`apcore-kit` (Host / Application Engineering Suite)**:
+  - Re-exports the exact same Core SDK as `core` (`apcore_kit.core`, `apcore-kit/core`, `apcore_kit::core`)
+  - Adds opt-in host layers: `config` (YAML/ENV Config Bus + official YAML ACL rule engine), `runtime` (`AsyncTaskManager`, resilience middleware, in-memory `EventEmitter`, managed hot-reload drain), `ops` (`system.*` control modules, metrics/Prometheus, `ContextLogger`), `toolkit` (filesystem discovery, YAML bindings, file schema loader, OpenAPI scanner), `app` (`create_app` / `createApp`), and surface adapters (`mcp`, `a2a`, `cli`).
 
-## Versions
+## Fixed 11-Step Governed PEP Pipeline
 
-Current protocol and SDK versions: https://apcore.apstack.org/ (documentation home).
+Core enforces one unbypassable 11-step Policy Enforcement Point (PEP) sequence across all three SDKs:
 
-## Runtime contract
+1. `context_creation` — derive `Context` (`trace_id`, `identity`, `call_chain`), enforce call-chain guards, strip resume credentials
+2. `module_lookup` — resolve `(module, descriptor, generation handle)` and OR-merged governance annotations
+3. `pre_execute_authorization` — Phase 1 `Authorizer.authorize(phase="pre_execute", inputs=None)` before input disclosure
+4. `input_normalization` — pure `Normalizer` hooks on detached business inputs
+5. `input_validation` — JSON Schema Draft 2020-12 validation, freeze `InvocationSnapshot`, compute `apcore-canon-v1` `canonical_args_digest`, redact `x-sensitive`
+6. `post_validation_authorization` — Phase 2 `Authorizer.authorize(phase="post_validation", inputs=snapshot)`
+7. `approval_verification` — merge approval requirements; read-only `ApprovalHandler.verify_approval`
+8. `dispatch_admission` — reversible `AdmissionGuard` permits, pre-dispatch `AuditSink` `intent` reservation (`fail_closed` blocks dispatch on missing `AuditAck`), atomic single-use `ApprovalHandler.consume_approval`, acquire execution lease
+9. `execute` — open `ResourceFactory` leases, optional `UnitOfWork`, dispatch module body once under timeout/cancel token
+10. `output_validation` — validate `output_schema`, redact `x-sensitive`, commit or roll back `UnitOfWork`
+11. `audit_outcome` — settle terminal `AuditSink` `outcome`, notify read-only `Observer`s, release resources/leases, publish `InvocationOutcome`
 
-- required description, input schema, and output schema;
-- behavioral annotations;
-- identity, ACL, approval, and call-chain guards;
-- input/output validation and middleware;
-- structured errors, trace context, events, and usage hooks; and
-- one registry and execution pipeline across supported surfaces.
+## Key 0.35 Core APIs
 
-Schemas make capability contracts machine-readable and validatable. They do not guarantee model understanding, tool selection, or autonomous recovery.
+- **Entry & Runtime**: `APCore`, `APCoreOptions` (`GovernedClientOptions` in Rust), `Registry`, `Executor`, `ExecutorSettings`, `Context`, `Identity`, `TraceContext`, `CancelToken`, `CancelReason`, `Clock`
+- **Contracts & Schemas**: `Module`, `ModuleAnnotations`, `capability` / `@client.module`, `SchemaValidator`, `InMemoryRefResolver`, `to_strict_schema`, `SchemaExporter`, `ArtifactRef`, `redact_sensitive`
+- **Governance & Outcomes**: `Authorizer` (`AllowAllAuthorizer`, `DenyAllAuthorizer`, `StaticAllowlistAuthorizer`, `CallbackAuthorizer`), `ApprovalHandler` (`InMemoryApprovalHandler`), `ExecutionPolicy`, `AuditSink` (`InMemoryAuditSink`, `AuditFailurePolicy`), `EntrySpec`, `EntryScope`, `BoundEntry`, `compile_entry_scope`, `InvocationOutcome`, `RecoveryAction`, `CallBudget`, `InputResume`, `prepare_input_resume`
+- **Typed Execution Hooks**: `Normalizer`, `AdmissionGuard`, `ResourceFactory`, `UnitOfWorkFactory`, `InjectKey`, `Observer` / `ObserverRegistry`
+- **Pure-Memory Perception Observers**: `ErrorHistory`, `UsageCollector`, `ThresholdAlertObserver`
 
-## Surface adapters
+## Retired / Moved APIs (DO NOT import from `apcore` Core 0.35)
 
-- apcore-mcp: MCP tool projection
-- apcore-a2a: A2A skill and Agent Card projection
-- apcore-cli: command and argument projection
-- framework integrations: HTTP endpoint bindings
-- native SDK: direct code invocation
+- **Removed (no replacement in Core)**: `Middleware`, `MiddlewareManager`, `StepMiddleware`, `ExtensionManager`, `ExtensionPoint`, `ExecutionStrategy`, `PipelineEngine`, `builtin_steps`, `FileWatcher`, `OverridesStore`
+- **Moved to `apcore-kit`**: `Config` and YAML `ACL` (`apcore-kit/config`), `AsyncTaskManager` and `EventEmitter` (`apcore-kit/runtime`), `system.*` modules and `MetricsCollector` (`apcore-kit/ops`), `BindingLoader` and filesystem discovery (`apcore-kit/toolkit`)
 
-MCP and A2A define communication surfaces. apcore defines and governs the application capability behind those surfaces.
+## Canonical Sources
+
+- Documentation Home: https://apcore.apstack.org/
+- Getting Started (3 languages): https://apcore.apstack.org/getting-started/
+- Governance, Entries & Outcomes: https://apcore.apstack.org/features/governance-and-entries/
+- Fixed Execution Pipeline: https://apcore.apstack.org/features/execution-pipeline/
+- Typed Execution Hooks: https://apcore.apstack.org/features/middleware-system/
+- 0.35 Core Contracts (Normative): https://apcore.apstack.org/spec/0.35-core-contracts/
+- 0.35 Migration Ledger: https://apcore.apstack.org/spec/0.35-migration-ledger/
+- Protocol Specification: https://apcore.apstack.org/spec/protocol-spec/
+- Scope & Constitution: https://github.com/apstack/apcore/blob/main/SCOPE.md
+- Canonical JSON Schemas: https://github.com/apstack/apcore/tree/main/schemas
+- Full Documentation Bundle (LLM ingestion): https://apcore.apstack.org/llms-full.txt
+- APCore Kit Docs: https://apcore-kit.apstack.org/
 
 ## Boundaries
 
-apcore is not a model, agent framework, orchestration engine, hosted control plane, marketplace, or autonomous code-generation system. Adjacent projects may consume apcore without becoming part of the normative protocol.
+`apcore` is not an LLM wrapper, agent framework, workflow orchestrator, hosted control plane, OS sandbox, or transport protocol. Schemas make capability contracts machine-readable and validatable; they do not guarantee model understanding or autonomous recovery.
 
 License: Apache-2.0

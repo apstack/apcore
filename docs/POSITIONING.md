@@ -23,7 +23,7 @@ Agents and operators can rely on application capabilities only when four concern
 
 Transport servers can publish tools, and client frameworks can prompt for approvals, but each surface still has to enforce or re-implement runtime rules. Application teams need one capability definition to behave identically when called from direct code, a native CLI, an HTTP endpoint, MCP, or A2A.
 
-`apcore` owns that **app-inside execution boundary**: define a capability once, validate its contract, enforce authorization and approval, run middleware, execute the implementation, validate and redact the output, and emit traceable evidence.
+`apcore` owns that **app-inside execution boundary**: define a capability once, validate its contract, enforce two-phase authorization and approval, run typed execution hooks, execute the implementation, validate and redact the output, and emit traceable audit evidence.
 
 ## Where apcore Sits
 
@@ -37,7 +37,7 @@ Application domain logic, libraries, plugins, and edge application nodes
 │ apcore (pure-memory, zero-I/O governance standard library + reference runtime)    │
 │                                                          │
 │ schema · annotations · identity · two-phase Authorizer   │
-│ approval · middleware · redaction · unified audit        │
+│ approval · typed hooks · redaction · unified audit       │
 └─────────────────────────────┬────────────────────────────┘
                               │
              ┌────────────────┴────────────────┐
@@ -58,7 +58,7 @@ Diverse host archetypes build on this execution boundary: subprocess and CLI gov
 
 ### Required capability contract
 
-Every module defines a description plus Draft 2020-12 JSON `input_schema` and `output_schema`. The standard execution strategy validates inputs and outputs against those schemas, giving callers and tests a machine-readable contract.
+Every module defines a description plus Draft 2020-12 JSON `input_schema` and `output_schema`. The governed executor validates inputs and outputs against those schemas, giving callers and tests a machine-readable contract.
 
 <span id="runtime-governance"></span>
 

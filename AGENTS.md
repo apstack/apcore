@@ -27,13 +27,13 @@ Every addition to `apcore` must pass all five gates; a "No" on any gate routes i
 4. **Zero-Heavy-Dependency Gate** — preserves the minimal dependency floor (`pydantic`/`jsonschema`/`referencing`/`typing-extensions` in Python; browser-isomorphic zero-`node:*` zero-`js-yaml` in TS; zero network/YAML/watcher/`tokio/fs` in Rust default crate)?
 5. **Three-Language Sustainability Gate** — committed to long-term Python/TS/Rust parity and conformance fixtures?
 
-### `0.34.1` vs. `0.35.0` Bridge Discipline (CRITICAL for AI Agents)
-- **Current released code is `0.34.1`** (`apcore 0.34.1` + `apcore-kit 0.2.1`). Outgoing subsystems (`Config`, `ACL` rule engine, `AsyncTaskManager`, `EventEmitter`, `sys_modules`, `BindingLoader`, file `SchemaLoader`, etc.) still exist in `0.34.1` until Phase 2 migration into `apcore-kit 0.3.0` is complete.
-- **Target `0.35.0` contracts and dispositions** are specified in [docs/spec/0.35-core-contracts.md](docs/spec/0.35-core-contracts.md) and [docs/spec/0.35-migration-ledger.md](docs/spec/0.35-migration-ledger.md).
-- **Never conflate current vs. target state**:
-  - Do **NOT** document unimplemented `0.35` APIs as existing behavior in `docs/features/*.md`. Keep `docs/features/*.md` truthful to the current code in this branch and use uniform `0.35 Architecture Transition` banners pointing to `docs/spec/0.35-migration-ledger.md`.
-  - Do **NOT** delete outgoing `0.34.1` code before its `apcore-kit 0.3.0` counterpart and compatibility bridge are landed and verified (bridge first, remove last).
-  - Pay special attention to single-language traps documented in [0.35-migration-ledger.md §3](docs/spec/0.35-migration-ledger.md#3-three-language-source-file-disposition) (e.g., Rust `observability/redaction.rs` must move to `utils/redaction.rs`, not be deleted; `schema/ref_resolver` splits in-memory vs file I/O; `pipeline_config` migrates to `apcore-kit/config`, not deleted; `registry/conflicts` duplicate/reserved-word checks stay in Core).
+### `0.35.0` Core Architecture Status (CRITICAL for AI Agents)
+- **Current codebase in this repository is `0.35.0`** (`apcore` pure-memory Core). Outgoing `0.34.1` subsystems (`Config`, YAML `ACL` rule engine, `AsyncTaskManager`, `EventEmitter`, `sys_modules`, `BindingLoader`, file `SchemaLoader`, `Middleware` / `MiddlewareManager` / `StepMiddleware`, `ExtensionManager`, and editable `ExecutionStrategy` / `PipelineEngine`) have been **removed from Core** and migrated to `apcore-kit` (or retired).
+- **Normative `0.35.0` contracts and dispositions** are specified in [docs/spec/0.35-core-contracts.md](docs/spec/0.35-core-contracts.md) and [docs/spec/0.35-migration-ledger.md](docs/spec/0.35-migration-ledger.md).
+- **Do NOT reintroduce retired `0.34.1` APIs into Core**:
+  - Use Core's fixed 11-step governed PEP pipeline, two-phase `Authorizer`, two-phase `AuditSink`, `BoundEntry` / `EntrySpec`, `InvocationOutcome`, `CallBudget`, `InputResume`, and typed execution hooks (`Normalizer`, `AdmissionGuard`, `ResourceFactory`, `UnitOfWorkFactory`, `Observer`).
+  - Keep `docs/features/*.md` truthful to the current `0.35.0` Core code; migrated Kit pages live under the `Migrated to APCore Kit` nav section with `0.35 Architecture Transition` banners pointing to `apcore-kit` and `docs/spec/0.35-migration-ledger.md`.
+  - Keep [SCOPE.md](SCOPE.md) and [docs/SCOPE.md](docs/SCOPE.md) in sync, and regenerate `docs/llms-full.txt` via `python3 scripts/gen_llms_full.py` after documentation updates.
 
 ## Development Guidelines
 
@@ -212,6 +212,6 @@ These are the five pillars — read the linked docs before modifying related con
 
 1. **Module ID = Canonical Dot-Separated Identifier** — `executor.email.send_email` (derived from directory path in filesystem discovery, or registered explicitly in Core). See `docs/spec/protocol-spec.md` §"Module ID Specification"
 2. **Three-Layer Metadata** — Core (required: `input_schema`/`output_schema`/`description`) → Annotation → Extension (`x-` prefix). See `docs/features/schema-system.md`
-3. **Execution Pipeline** — 11 ordered steps (`0.34.1` baseline in `docs/features/core-executor.md` and `docs/features/execution-pipeline.md`; `0.35.0` target two-phase PEP in `docs/spec/0.35-core-contracts.md`)
-4. **Fail-Closed Governance** — Two-phase `Authorizer` + snapshot-bound `Approval` + unified `AuditSink` (official YAML ACL engine moves to `apcore-kit/config` in `0.35.0`). See `docs/features/acl-system.md` and `docs/spec/0.35-core-contracts.md`
+3. **Execution Pipeline** — Fixed 11-step governed PEP sequence (`docs/features/core-executor.md`, `docs/features/execution-pipeline.md`, and `docs/spec/0.35-core-contracts.md`)
+4. **Fail-Closed Governance** — Two-phase `Authorizer` + snapshot-bound single-use `ApprovalHandler` + two-phase `AuditSink` + `BoundEntry` / `InvocationOutcome` (official YAML ACL engine lives in `apcore-kit/config`). See `docs/features/governance-and-entries.md` and `docs/spec/0.35-core-contracts.md`
 5. **Layer Hierarchy** — `api.*` → `orchestrator.*` → `executor.*` → `common.*`. Downward only.

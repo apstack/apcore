@@ -65,10 +65,10 @@ Deep dive: [Module Interface](./features/module-interface.md) · [Creating Modul
 
 A **Schema** defines the exact shape and constraints of inputs and outputs (types, required fields, ranges, enums, patterns).
 
-In the standard strategy:
+In the fixed governed execution pipeline:
 
-- **Inputs** are validated after `before()` middleware and before the module executes. Invalid inputs raise `SCHEMA_VALIDATION_ERROR`.
-- **Module outputs** are validated before `after()` middleware runs. An `after()` hook that replaces the output is responsible for its shape.
+- **Inputs** are validated in Step 5 (after pure `Normalizer` hooks in Step 4) and frozen into an immutable `InvocationSnapshot` before post-validation authorization and dispatch. Invalid inputs raise `SCHEMA_VALIDATION_ERROR`.
+- **Module outputs** are validated in Step 10 before any active `UnitOfWork` commits and before the settled `InvocationOutcome` is published.
 - **AI-friendly hints** can be added with `x-*` extension fields (such as `x-sensitive: true` to redact secrets/PII from logs and traces, or `x-when-to-use` for agent guidance).
 
 Deep dive: [Schema Definition Guide](./guides/schema-definition.md) · [Schema System](./features/schema-system.md)
@@ -106,24 +106,25 @@ Deep dive: [Context Object](./features/context-object.md) · [Identity System](.
 
 <span id="211-acl-access-control"></span>
 
-### 2.5 Governance: ACL & Approval
+### 2.5 Governance: Two-Phase Authorization, Approval & Audit
 
-The Executor can check access and approval before your code runs.
+The Executor enforces access, approval, and audit before and after your code runs.
 
-1. **ACL ("May this caller run this module at all?")** — Attach an ACL and use a strategy with `acl_check` to enforce access rules. The first matching rule wins, and a ruleset with **`default_effect: deny`** denies unmatched calls. Rules can match roles, identity types, and call depth, and emit structured audit entries.
-2. **Approval ("Should *this specific call* proceed right now?")** — In the standard strategy, the approval gate asks a pluggable `ApprovalHandler` when a call requires approval. Under the default policy this includes calls marked `destructive`. The handler can decide immediately or return `pending` so a human can approve later and resume with `_approval_token`. With no handler configured, the gate fails closed (`APPROVAL_DENIED`).
+1. **Two-Phase Authorization ("May this caller run this module with these inputs?")** — Core calls the configured `Authorizer` twice: **Phase 1 (`pre_execute`, Step 3)** checks caller and target before revealing input validation or disabled state; **Phase 2 (`post_validation`, Step 6)** evaluates policies that depend on the validated, frozen `InvocationSnapshot` and its canonical argument digest. Core ships in-memory stubs (`AllowAllAuthorizer`, `DenyAllAuthorizer`, `StaticAllowlistAuthorizer`, `CallbackAuthorizer`), while `apcore-kit/config` provides the official YAML ACL rule engine (`default_effect: deny`).
+2. **Approval ("Should *this specific call* proceed right now?")** — In Step 7, the approval gate merges requirements from module annotations (`requires_approval`, `destructive` under the default `ExecutionPolicy`), registry metadata, and both authorization phases. An `ApprovalHandler` can approve immediately or return `pending` so a human can approve later and resume with a single-use, snapshot-bound `_approval_token` (consumed atomically at Step 8). With no handler configured, the gate fails closed (`APPROVAL_DENIED`).
+3. **Two-Phase Audit ("What was attempted and what actually happened?")** — An `AuditSink` records pre-dispatch `intent` at Step 8 (blocking dispatch under `fail_closed` if unacknowledged) and settles the final `outcome` at Step 11.
 
-Deep dive: [ACL Configuration Guide](./guides/acl-configuration.md) · [Cookbook — Approval Flow](./guides/cookbook-approval-flow.md)
+Deep dive: [Governance & Entry Binding](./features/governance-and-entries.md) · [ACL Configuration Guide](./guides/acl-configuration.md) · [Cookbook — Approval Flow](./guides/cookbook-approval-flow.md)
 
-### 2.6 Registry, Executor, Middleware & Observability
+### 2.6 Registry, Executor, Typed Hooks & Observability
 
-- <span id="28-registry"></span>**Registry** — The in-memory catalog of registered or auto-discovered modules.
-- <span id="29-executor"></span>**Executor** — Runs the steps selected by the execution strategy. The standard order is context creation → call-chain guard → module lookup → ACL check → approval gate → middleware `before` → input validation → execute → output validation → middleware `after` → return.
-- <span id="212-middleware"></span>**Middleware** — Onion-model `before` / `after` / `on_error` hooks wrapped around calls for logging, tracing, metrics, or custom cross-cutting logic.
-- **Structured Errors** — `ModuleError` carries a machine-readable `code`, `retryable`, `user_fixable`, `suggestion`, and `ai_guidance` so callers and agents know how to recover instead of parsing stack traces.
-- **`APCore` Client** — The high-level facade that wires `Registry`, `Executor`, optional `Config`, middleware, and events together so you rarely have to assemble them by hand.
+- <span id="28-registry"></span>**Registry** — The pure in-memory catalog of registered modules, version slots, and monotonic registration generations.
+- <span id="29-executor"></span>**Executor** — Runs every invocation through the fixed 11-step governed PEP pipeline (no editable strategies or bypassable steps).
+- <span id="212-middleware"></span>**Typed Execution Hooks** — Replaces legacy onion middleware with explicit, stage-bound contracts: pure `Normalizer` (Step 4), reversible in-memory `AdmissionGuard` (Step 8), `ResourceFactory` and `UnitOfWorkFactory` (Steps 9–10), and read-only `Observer`s (Step 11).
+- **Structured Errors & `InvocationOutcome`** — `ModuleError` carries a machine-readable `code`, `retryable`, `user_fixable`, `suggestion`, and `ai_guidance`; `InvocationOutcome` normalizes settled execution state, audit status, and recovery actions for callers and agents.
+- **`APCore` Client** — The high-level facade that wires `Registry`, `Executor`, `Authorizer`, `ApprovalHandler`, `AuditSink`, and typed hooks together in memory.
 
-Deep dive: [APCore Client](./features/apcore-client.md) · [Execution Pipeline](./features/execution-pipeline.md) · [Error System](./features/error-system.md) · [Observability](./features/observability.md){ #213-observability }
+Deep dive: [APCore Client](./features/apcore-client.md) · [Execution Pipeline](./features/execution-pipeline.md) · [Typed Execution Hooks](./features/middleware-system.md) · [Error System](./features/error-system.md) · [Observability](./features/observability.md){ #213-observability }
 
 [Tracing](./features/observability.md#tracing){ #tracing } · [Logging](./features/observability.md#logging){ #logging } · [Metrics](./features/metrics-and-usage.md){ #metrics }
 
@@ -133,29 +134,30 @@ Deep dive: [APCore Client](./features/apcore-client.md) · [Execution Pipeline](
 
 ## 3. How the Pieces Fit Together
 
-The standard pipeline includes these stages.
+The fixed 11-step governed pipeline runs in this order across Python, TypeScript, and Rust:
 
 ```text
 Caller (direct code · HTTP · CLI · MCP · A2A)
                     │
                     ▼
-┌──────────────────────────────────────────────────────────┐
-│ APCore Client / Executor                                 │
-│                                                          │
-│  1. Build Context (trace_id, identity, call_chain)       │
-│  2. Check Call Chain Guard (depth & cycle protection)    │
-│  3. Look up Module in Registry                           │
-│  4. Check the attached ACL                               │
-│  5. Enforce Approval Gate (fail closed if required)      │
-│  6. Run Middleware before() hooks                        │
-│  7. Validate inputs against input_schema                 │
-│  8. Run Module.execute() (or stream())                   │
-│  9. Validate the module output against output_schema     │
-│ 10. Run Middleware after() hooks                         │
-└──────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────┐
+│ APCore Client / Executor (Fixed 11-Step PEP Pipeline)              │
+│                                                                    │
+│  1. Context Creation        (trace_id, identity, call-chain guard) │
+│  2. Module Lookup           (version slot, generation, annotations)│
+│  3. Pre-Execute Authz       (Authorizer Phase 1: caller + target)  │
+│  4. Input Normalization     (pure Normalizer hooks, detached copy) │
+│  5. Input Validation        (JSON Schema + frozen snapshot/digest) │
+│  6. Post-Validation Authz   (Authorizer Phase 2: validated inputs) │
+│  7. Approval Verification   (OR-merged gate; read-only verify)     │
+│  8. Dispatch Admission      (AdmissionGuard, intent audit, consume)│
+│  9. Execution               (ResourceFactory, UnitOfWork, execute) │
+│ 10. Output Validation       (output_schema, redact, commit/rollback│
+│ 11. Settlement              (outcome audit, Observers, cleanup)    │
+└────────────────────────────────────────────────────────────────────┘
                     │
                     ▼
-   Return the result (after() may replace the module output)
+   Return validated output (or typed ModuleError / InvocationOutcome)
 ```
 
 ---
@@ -167,8 +169,8 @@ Caller (direct code · HTTP · CLI · MCP · A2A)
 | Principle | What it means in practice |
 |---|---|
 | **Schema mandatory** | Every module has an explicit input/output contract — callers never guess parameter shapes. |
-| **Governance** | An attached ACL can deny unmatched calls. Under the default approval policy, the approval gate denies calls that need approval when no handler is configured. |
-| **Zero-config to start, config-driven to scale** | Start in memory with `APCore()` and zero YAML files; add `apcore.yaml`, ACL files, and directory discovery when your app grows. |
+| **Governance** | Two-phase `Authorizer` checks caller and validated inputs, `ApprovalHandler` fails closed when approval is required with no handler configured, and `AuditSink` records pre-dispatch intent and terminal outcomes. |
+| **Pure-memory Core, modular Kit** | Start in memory with `APCore()` and zero I/O; add `apcore-kit` when you need `apcore.yaml`, YAML ACL files, filesystem discovery, `system.*` ops, or MCP/A2A/CLI adapters. |
 | **Protocol-neutral** | Direct code, HTTP, CLI, MCP, and A2A can use the same Executor for shared runtime governance. |
 | **Cross-language consistency** | Python, TypeScript, and Rust follow one specification and shared conformance fixtures. |
 

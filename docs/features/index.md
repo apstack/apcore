@@ -22,7 +22,7 @@ The subsystems most application teams use directly.
 ### Core API & Modules
 *Primary interfaces for defining, binding, and calling modules.*
 
-- [APCore Client](./apcore-client.md) — The recommended unified entry point (`call`, `validate`, `stream`, `use`, `discover`).
+- [APCore Client](./apcore-client.md) — The recommended unified entry point (`call`, `validate`, `stream`, `register`, `@client.module`).
 - [Module Interface](./module-interface.md) — The module contract, behavioral annotations, lifecycle hooks, `preflight()`, and `preview()`.
 - [Context Object](./context-object.md) — Per-invocation `trace_id`, `identity`, `call_chain`, `cancel_token`, and shared `data`.
 - [Bindings (Decorator/YAML)](./decorator-bindings.md) — Function decorators and zero-code YAML bindings.
@@ -31,33 +31,32 @@ The subsystems most application teams use directly.
 ### Security & Governance
 *Guardrails, caller identity, permissions, and human-in-the-loop approval.*
 
-- [ACL System](./acl-system.md) — Default-deny pattern rules (`caller_id → target_id`), conditions, and audit logging.
-- [Approval System](./approval-system.md) — Human-in-the-loop approval gate, sync/async resume, and `ExecutionPolicy`.
-- [Identity System](./identity-system.md) — Caller representation (`id`, `type`, `roles`, `attrs`).
+- [Governance, Entries & Outcomes](./governance-and-entries.md) — Two-phase `Authorizer`, two-phase `AuditSink`, `BoundEntry` / `EntryScope`, `InvocationOutcome`, `CallBudget`, and `InputResume`.
+- [Approval System](./approval-system.md) — Human-in-the-loop approval gate, snapshot-bound single-use resume, and `ExecutionPolicy`.
+- [Identity System](./identity-system.md) — Caller representation (`id`, `type`, `roles`, `attrs`) and trusted delegation.
 - [Call Chain Guard](./call-chain-guard.md) — Depth limits, circular-call detection, and repeat-frequency protection.
 - [ACL-aware Capability Discovery](./capability-discovery.md) — Caller-scoped module summaries and schema lookup.
+- [ACL System (APCore Kit)](./acl-system.md) — Official YAML rule engine (`caller_id → target_id`) migrated to `apcore-kit/config`.
 
 ### Execution & Workflow
 *How calls run, stream, execute in the background, or cancel.*
 
-- [Core Executor](./core-executor.md) — The 11-step execution pipeline mechanics.
-- [Execution Pipeline](./execution-pipeline.md) — The Step protocol, preset strategies, and custom pipeline steps.
+- [Core Executor](./core-executor.md) — The fixed 11-step governed PEP pipeline mechanics.
+- [Execution Pipeline](./execution-pipeline.md) — Fixed step order, `validate()` preflight, streaming admission, and `PipelineTrace`.
+- [Typed Execution Hooks](./middleware-system.md) — `Normalizer`, `AdmissionGuard`, `ResourceFactory`, `UnitOfWorkFactory`, and read-only `Observer`s (replaces legacy middleware).
 - [Streaming Pipeline](./streaming.md) — Incremental output chunks and deep-merge completion.
-- [Async Task Management](./async-tasks.md) — Background execution, concurrency limits, and pluggable `TaskStore`.
-- [Cancellation Mechanism](./cancellation.md) — Cooperative cancellation via cancel tokens.
+- [Cancellation Mechanism](./cancellation.md) — Cooperative cancellation via `CancelToken` and `CancelReason`.
 
 <span id="reliability-ops"></span>
 
 ### Reliability & Observability
 *Tracing, metrics, redaction, structured errors, events, and runtime introspection.*
 
-- [Observability](./observability.md) — W3C tracing, spans, sampling, exporters, and `ContextLogger`.
-- [Redaction](./redaction.md) — Automatic redaction of `x-sensitive` fields and configured secret patterns.
-- [Error & AI Guidance](./error-system.md) — Error codes and recovery fields (`retryable`, `user_fixable`, `ai_guidance`).
-- [Metrics & Usage](./metrics-and-usage.md) — Call counters, latency histograms, Prometheus rendering, and usage tracking.
-- [Error History](./error-history.md) — Recent-error aggregation for introspection.
-- [Event System](./event-system.md) — Framework-wide async event bus and subscribers.
-- [System Modules (system.*)](./system-modules.md) — Built-in health, manifest, usage, and runtime control modules.
+- [Observability](./observability.md) — W3C `trace_id` propagation and Core-to-host telemetry boundaries.
+- [Redaction](./redaction.md) — Automatic redaction of `x-sensitive` fields and canonical sensitive key patterns.
+- [Error & AI Guidance](./error-system.md) — Error codes, `ErrorCodeRegistry`, and recovery fields (`retryable`, `user_fixable`, `ai_guidance`).
+- [Metrics & Usage](./metrics-and-usage.md) — Opt-in pure-memory `UsageCollector` / `UsageObserver` and `ThresholdAlertObserver`.
+- [Error History](./error-history.md) — Bounded in-memory `ErrorHistory` / `ErrorHistoryObserver` for agent introspection.
 
 ---
 
@@ -67,13 +66,21 @@ The subsystems most application teams use directly.
 
 *Lower-level infrastructure for custom extensions, multi-package hosting, and SDK authors.*
 
-- [Registry System](./registry-system.md) — Discovery, registration, dependency ordering, and hot-reload draining.
-- [Schema System](./schema-system.md) — JSON Schema Draft 2020-12 loading, `$ref` resolution, and validation.
-- [Middleware System](./middleware-system.md) — Onion execution model, built-in middleware, and step middleware.
-- [Extension Points](./extension-system.md) — Replacing discoverers, validators, ACL, and approval handlers.
-- [Config Bus](./config-bus.md) — Unified multi-package YAML configuration and env-var binding.
-- [Multi-Module Discovery](./multi-module-discovery.md) — Opt-in multi-class file scanning.
+- [Registry System](./registry-system.md) — Explicit in-memory registration, version slots, monotonic generations, and conditional `commit_replace()`.
+- [Schema System](./schema-system.md) — JSON Schema Draft 2020-12 in-memory validation, `InMemoryRefResolver`, `to_strict_schema()`, and `SchemaExporter`.
+- [Extension Points](./extension-system.md) — Direct typed Core interfaces and retirement map for `ExtensionManager`.
 - [Artifact References](./artifact-references.md) — Opaque artifact metadata and bounded host reads.
+
+## Part 3 — Migrated to APCore Kit (Transition References)
+
+*Host-level subsystems moved out of pure-memory Core into [`apcore-kit`](https://apcore-kit.apstack.org/) in `0.35.0`.*
+
+- [Config Bus](./config-bus.md) — `apcore-kit/config` YAML/ENV configuration bus.
+- [ACL System](./acl-system.md) — `apcore-kit/config` YAML ACL rule engine implementing Core's `Authorizer`.
+- [Async Task Management](./async-tasks.md) — `apcore-kit/runtime` background execution and `TaskStore`.
+- [Event System](./event-system.md) — `apcore-kit/runtime` in-memory `EventEmitter` (Core uses `Observer`).
+- [System Modules (system.*)](./system-modules.md) — `apcore-kit/ops` health, manifest, usage, and control modules.
+- [Multi-Module Discovery](./multi-module-discovery.md) — `apcore-kit/toolkit` filesystem discovery and bindings.
 
 ---
 

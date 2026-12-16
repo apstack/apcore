@@ -11,7 +11,7 @@ description: "Choose the in-memory or full APCore runtime and migrate approval, 
 | Your situation | Use this profile | What you install / import |
 |---|---|---|
 | Learning apcore, writing unit tests, registering modules in code, or running in a browser / edge / WASM runtime | **In-memory (default)** | `apcore` / `apcore-js` / default Rust features |
-| Running a service that loads `apcore.yaml`, scans `extensions/` or `acl/` files, exports OTLP traces, or enables `system.*` control modules | **Host assembly** | Python `apcore-kit[app]` · TypeScript `apcore-kit/app` · Rust `features = ["full"]` |
+| Running a service that loads `apcore.yaml`, scans `extensions/` or `acl/` files, exports OTLP traces, or enables `system.*` control modules | **Host assembly** | Python `apcore-kit[app]` · TypeScript `apcore-kit/app` · Rust `apcore-kit` (`features = ["app"]`) |
 
 The default Core Profile registers and runs modules in memory — including preflight, approval, cancellation, managed lifecycle, and streaming completion. Choose explicit extras or the full assembly when your application reads configuration or discovers modules from disk.
 
@@ -56,9 +56,11 @@ The default Core Profile registers and runs modules in memory — including pref
     ```
 
 === "Rust"
-    Use the crate with its default features for in-memory execution.
-    Enable `observability` for OTLP span export, or `full` for the configured
-    assembly. In-memory observability is available in the default profile.
+    Use `apcore` with its default features for pure-memory execution (add
+    `features = ["macros"]` for `#[module]`). Add `apcore-kit` (for example
+    `features = ["app"]` or individual `config`/`runtime`/`ops` features) when
+    your host loads `apcore.yaml`, discovers modules from disk, or exports
+    external telemetry. In-memory perception observers are available in Core.
 
     On `wasm32-wasip1`, run the in-memory profile inside a current-thread Tokio
     runtime with timers enabled. Keep synchronous stream factories and lifecycle
