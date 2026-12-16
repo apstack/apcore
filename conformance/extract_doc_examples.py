@@ -42,6 +42,10 @@ def main() -> None:
     )
     try:
         files = [(args.destination / target, example(source, label, lang)) for source, label, lang, target in sources]
+        readme = f"{args.language}/README.md"
+        quick_start = example("docs/getting-started.md", "quick-start", args.language)
+        if example(readme, "quick-start", args.language) != quick_start:
+            raise ValueError(f"{readme}: sync the quick start with docs/getting-started.md")
     except ValueError as exc:
         parser.error(str(exc))
     for path, code in files:
