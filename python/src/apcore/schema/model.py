@@ -754,7 +754,11 @@ class SchemaModelCompiler:
             return Literal[prop_schema["const"]], ("const",), False
 
         if "enum" in prop_schema:
-            return Literal[tuple(prop_schema["enum"])], ("enum",), False
+            values = prop_schema["enum"]
+            if not values:
+                # Keep the empty enumeration as a JSON Schema assertion.
+                return Any, (), False
+            return Literal[tuple(values)], ("enum",), False
 
         for keyword in ("oneOf", "anyOf"):
             if keyword in prop_schema:

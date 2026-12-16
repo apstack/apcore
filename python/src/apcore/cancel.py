@@ -126,7 +126,7 @@ class CancelToken:
         """Request cancellation with deterministic severity escalation."""
         if reason not in _CANCEL_REASON_SEVERITY:
             raise ValueError(f"Unknown CancelReason: {reason!r}")
-        pending = [self]
+        pending: list[CancelToken] = [self]
         listeners: set[Callable[[], None]] = set()
         while pending:
             token = pending.pop()

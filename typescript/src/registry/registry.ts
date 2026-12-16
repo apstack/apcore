@@ -2349,7 +2349,7 @@ export class Registry {
         }
       }
       if ('enum' in rec && rec['enum'] !== undefined) {
-        if (!Array.isArray(rec['enum']) || rec['enum'].length === 0) {
+        if (!Array.isArray(rec['enum'])) {
           throw new InvalidInputError(`Module '${moduleId}' has invalid ${path}.enum`);
         }
       }

@@ -2877,8 +2877,9 @@ async def _acquire_step9_resources(
     opened: list[Any] = []
     injected: dict[Any, Any] = {}
     uow: Any = None
-    has_uow = config.unit_of_work_factory is not None
-    initial_commit_state: CommitState = "not_started" if has_uow else "not_applicable"
+    uow_factory = config.unit_of_work_factory
+    uow_key = None
+    initial_commit_state: CommitState = "not_started" if uow_factory is not None else "not_applicable"
     beginning_transaction = False
 
     try:
@@ -2900,16 +2901,15 @@ async def _acquire_step9_resources(
             injected[key] = r_lease.value
             check_boundary()
 
-        if config.unit_of_work_factory is not None:
+        if uow_factory is not None:
             beginning_transaction = True
-            uow_factory = config.unit_of_work_factory
-            key = uow_factory.inject_key
-            if key in injected:
-                raise ValueError(f"Duplicate InjectKey for UnitOfWork: {key!r}")
+            uow_key = uow_factory.inject_key
+            if uow_key in injected:
+                raise ValueError(f"Duplicate InjectKey for UnitOfWork: {uow_key!r}")
             declared_deps = tuple(getattr(uow_factory, "depends_on", ()))
             for dep in declared_deps:
                 if dep not in injected:
-                    raise ValueError(f"Missing dependency InjectKey {dep!r} for UnitOfWork {key!r}")
+                    raise ValueError(f"Missing dependency InjectKey {dep!r} for UnitOfWork {uow_key!r}")
             dependencies = make_readonly_resource_map(injected, declared_deps)
             check_boundary()
             acquisition.started = acquisition.begin_started = True
@@ -2939,11 +2939,11 @@ async def _acquire_step9_resources(
         err._step9_execution_state = "unknown" if acquisition.started else "not_executed"
         raise err from exc
 
-    if config.unit_of_work_factory is not None:
+    if uow_key is not None:
         try:
             check_boundary()
             # Bind ONLY the restricted business view (uow.value), never the UnitOfWork controller.
-            injected[key] = uow.value
+            injected[uow_key] = uow.value
             check_boundary()
         except (ModuleTimeoutError, ExecutionCancelledError, CallBudgetExceededError, asyncio.CancelledError) as exc:
             rb_state = await _rollback_acquisition(uow)

@@ -2634,13 +2634,14 @@ class Registry:
             for ik in nonneg_int_keys:
                 if ik in node:
                     val = node[ik]
-                    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                    is_integer = type(val) is int or (isinstance(val, float) and val.is_integer())
+                    if not is_integer or val < 0:
                         raise InvalidInputError(
                             message=f"Module '{module_id}' has invalid {path}.{ik}: {val!r}"
                         )
             if "enum" in node:
                 ev = node["enum"]
-                if not isinstance(ev, list) or len(ev) == 0:
+                if not isinstance(ev, list):
                     raise InvalidInputError(
                         message=f"Module '{module_id}' has invalid {path}.enum"
                     )
