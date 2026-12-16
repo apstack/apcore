@@ -157,7 +157,12 @@ def main() -> int:
                     help="exit 1 while any behavioural decision is unpinned")
     ap.add_argument("--write-ratchet", action="store_true",
                     help="record a new, lower ratchet value")
+    ap.add_argument("--core-only", action="store_true", help="verify Core-owned coverage without Kit")
     args = ap.parse_args()
+    if args.core_only and args.kit_root is not None:
+        ap.error("--core-only cannot be combined with --kit-root")
+    if args.core_only and args.write_ratchet:
+        ap.error("--write-ratchet requires validating all decision references")
 
     doc = json.loads(MAP.read_text())
     decisions = doc["decisions"]
@@ -180,7 +185,7 @@ def main() -> int:
     unmeasurable = unmeasurable_cases()
     for key, entry in sorted(decisions.items(), key=lambda kv: int(kv[0][2:])):
         cases = [(ref, FIXTURES, False) for ref in entry.get("cases", [])]
-        if entry.get("kit_cases"):
+        if entry.get("kit_cases") and not args.core_only:
             if args.kit_root is None:
                 rot.append(f"{key}: pass --kit-root to resolve Kit cases")
             else:
@@ -236,6 +241,8 @@ def main() -> int:
         for sdk, files in (entry.get("kit_tests") or {}).items():
             if sdk not in SDK_DIRS:
                 rot.append(f"{key}: unknown SDK {sdk!r} in kit_tests")
+                continue
+            if args.core_only:
                 continue
             if args.kit_root is None:
                 rot.append(f"{key}: pass --kit-root to resolve {sdk} Kit tests")
@@ -308,6 +315,8 @@ def main() -> int:
     for v in decisions.values():
         kinds[v["kind"]] = kinds.get(v["kind"], 0) + 1
 
+    if args.core_only:
+        print("Kit decision references are verified by the Kit conformance workflow.")
     print(f"decisions tracked: {len(decisions)}  " +
           "  ".join(f"{k}={n}" for k, n in sorted(kinds.items())))
     print(f"behavioural pinned by a conformance case: {by_case}")

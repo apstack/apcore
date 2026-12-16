@@ -29,17 +29,21 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("language", choices=EXTENSIONS)
     parser.add_argument("destination", type=Path)
+    parser.add_argument("--core-only", action="store_true", help="extract standalone Core examples")
     args = parser.parse_args()
     ext = EXTENSIONS[args.language]
     # Keep these source paths in sync with the three package-*.yml workflow filters.
     sources = (
         ("docs/getting-started.md", "quick-start", args.language, f"quick-start/example.{ext}"),
-        (STREAM_GUIDE, "governed-stream", args.language, f"governed-stream/example.{ext}"),
-        (STREAM_GUIDE, "stream-config", "yaml", "governed-stream/apcore.yaml"),
-        (STREAM_GUIDE, "stream-acl", "yaml", "governed-stream/acl/global_acl.yaml"),
         ("docs/features/module-interface.md", "typed-module", args.language, f"typed-module/example.{ext}"),
         ("docs/features/context-object.md", "invocation-budget", args.language, f"invocation-budget/example.{ext}"),
     )
+    if not args.core_only:
+        sources += (
+            (STREAM_GUIDE, "governed-stream", args.language, f"governed-stream/example.{ext}"),
+            (STREAM_GUIDE, "stream-config", "yaml", "governed-stream/apcore.yaml"),
+            (STREAM_GUIDE, "stream-acl", "yaml", "governed-stream/acl/global_acl.yaml"),
+        )
     try:
         files = [(args.destination / target, example(source, label, lang)) for source, label, lang, target in sources]
         readme = f"{args.language}/README.md"

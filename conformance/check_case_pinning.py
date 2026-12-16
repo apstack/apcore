@@ -62,13 +62,15 @@ from pathlib import Path
 
 if __package__:
     from .check_driver_coverage import (
-        KIT_DRIVERS, RETIRED_DRIVERS, KitDriver, fixture_inventory, paired_driver, rewritten_fixture_target,
+        KIT_DRIVERS, RETIRED_DRIVERS, KitDriver, core_fixture_inventory,
+        fixture_inventory, paired_driver, rewritten_fixture_target,
     )
     from .check_expected_keys_read import KIT_COMPANIONS, companion_expectations
     from .sdk_layout import sdk_dir
 else:
     from check_driver_coverage import (
-        KIT_DRIVERS, RETIRED_DRIVERS, KitDriver, fixture_inventory, paired_driver, rewritten_fixture_target,
+        KIT_DRIVERS, RETIRED_DRIVERS, KitDriver, core_fixture_inventory,
+        fixture_inventory, paired_driver, rewritten_fixture_target,
     )
     from check_expected_keys_read import KIT_COMPANIONS, companion_expectations
     from sdk_layout import sdk_dir
@@ -582,13 +584,21 @@ def main() -> int:
                          "cannot be attributed, and this flag forces it everywhere.")
     ap.add_argument("--strict", action="store_true", help="exit 1 on any unpinned case")
     ap.add_argument("--write-baseline", action="store_true")
+    ap.add_argument("--core-only", action="store_true", help="verify Core-owned coverage without Kit")
     args = ap.parse_args()
+    if args.core_only and (args.kit_root is not None or args.archive_root is not None):
+        ap.error("--core-only cannot be combined with --kit-root or --archive-root")
 
     sdks = [t for t in SDKS if not args.sdk or t[0] == args.sdk]
     allow = load_allowlist()
     drivers = driver_files(args.sdk_root)
     try:
-        paths = fixture_inventory(args.archive_root) if args.archive_root else sorted(FIXTURES.glob("*.json"))
+        if args.core_only:
+            paths = core_fixture_inventory()
+        elif args.archive_root:
+            paths = fixture_inventory(args.archive_root)
+        else:
+            paths = sorted(FIXTURES.glob("*.json"))
     except (OSError, UnicodeError, ValueError, KeyError, TypeError) as exc:
         print(exc, file=sys.stderr)
         return 2
@@ -638,14 +648,14 @@ def main() -> int:
             companion_missing: set[str] = set()
             try:
                 for sdk, *_ in active_sdks:
-                    if owner := KIT_DRIVERS.get((path.stem, sdk)):
+                    if not args.core_only and (owner := KIT_DRIVERS.get((path.stem, sdk))):
                         if args.kit_root is None:
                             raise Unattributable(f"pass --kit-root to measure {owner.test}")
                         by_sdk.pop(sdk, None)
                         paired_pinned.update(pin_paired_driver(
                             path, sdk, args.kit_root.resolve(), owner, scratch, per_case=args.per_case,
                         ))
-                if path.stem in KIT_COMPANIONS:
+                if not args.core_only and path.stem in KIT_COMPANIONS:
                     if args.kit_root is None:
                         raise Unattributable("pass --kit-root to measure companion expectations")
                     companion_missing = unpinned_companion(
@@ -721,7 +731,7 @@ def main() -> int:
 
             for case in cases:
                 cid = case["id"]
-                if all(
+                if not args.core_only and all(
                     (owner := KIT_DRIVERS.get((path.stem, sdk))) is not None
                     and (cid in owner.retired_cases or archived and cid in owner.retained_core_cases)
                     for sdk, *_ in active_sdks

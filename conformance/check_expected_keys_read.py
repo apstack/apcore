@@ -43,6 +43,7 @@ if __package__:
     from .check_driver_coverage import (
         KIT_DRIVERS,
         RETIRED_DRIVERS,
+        core_fixture_inventory,
         fixture_inventory,
         fixture_reference,
         loads_fixtures,
@@ -54,6 +55,7 @@ else:
     from check_driver_coverage import (
         KIT_DRIVERS,
         RETIRED_DRIVERS,
+        core_fixture_inventory,
         fixture_inventory,
         fixture_reference,
         loads_fixtures,
@@ -291,6 +293,8 @@ def expectation_groups(
     core_text = drivers_for(sdk_root, path.stem)
     core_keys = top_level_expected_keys(archive)
     if kit_root is None:
+        if companion := KIT_COMPANIONS.get(path.stem):
+            core_keys -= companion[1]
         yield path.name, core_keys, core_text
         return
 
@@ -351,13 +355,16 @@ def main() -> int:
     ap.add_argument("--baseline", action="store_true",
                     help="exit 1 only on keys not in expected_keys_baseline.json")
     ap.add_argument("--write-baseline", action="store_true")
+    ap.add_argument("--core-only", action="store_true", help="verify Core-owned coverage without Kit")
     args = ap.parse_args()
+    if args.core_only and (args.kit_root is not None or args.archive_root is not None):
+        ap.error("--core-only cannot be combined with --kit-root or --archive-root")
 
     present = available_sdks(args.sdk_root)
     if len(present) < 3:
         print(f"Need all three SDK checkouts under {args.sdk_root} "
               f"(found: {', '.join(present) or 'none'}) — skipping.")
-        return 0
+        return 1 if args.core_only else 0
 
     allow = load_allowlist()
     unread: dict[str, list[str]] = {}
@@ -366,7 +373,7 @@ def main() -> int:
     total_fixtures = 0
 
     try:
-        fixtures = fixture_inventory(args.archive_root)
+        fixtures = core_fixture_inventory() if args.core_only else fixture_inventory(args.archive_root)
     except (OSError, UnicodeError, ValueError, KeyError, TypeError) as exc:
         print(exc, file=sys.stderr)
         return 1

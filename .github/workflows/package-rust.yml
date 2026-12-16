@@ -5,7 +5,6 @@ on:
     paths: &package-paths
       - 'rust/**'
       - 'docs/getting-started.md'
-      - 'docs/features/streaming.md'
       - 'docs/features/module-interface.md'
       - 'docs/features/context-object.md'
       - 'conformance/extract_doc_examples.py'
@@ -15,10 +14,6 @@ on:
     paths: *package-paths
   workflow_call:
     inputs:
-      core_only:
-        description: Build and verify reusable Core candidate artifacts without pairing Kit
-        type: boolean
-        default: false
       release_commit:
         type: string
         default: ''
@@ -112,7 +107,6 @@ jobs:
               assert sha256(archive.read_bytes()).hexdigest() == macro["checksum"]
           PYTHON
       - name: Run downstream Core examples against the packaged crate
-        id: core_consumer
         shell: bash
         env:
           CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
@@ -136,7 +130,7 @@ jobs:
           fi
           cargo +1.100.0 tree --manifest-path sdk/Cargo.toml --locked --features macros --edges normal
           cp sdk/Cargo.lock Cargo.lock
-          python3 "$GITHUB_WORKSPACE/conformance/extract_doc_examples.py" rust "$temporary"
+          python3 "$GITHUB_WORKSPACE/conformance/extract_doc_examples.py" --core-only rust "$temporary"
           cat > Cargo.toml <<'EOF'
           [package]
           name = "apcore-doc-examples"
@@ -171,36 +165,6 @@ jobs:
           (cd quick-start && cargo run --quiet --manifest-path ../Cargo.toml --bin quick-start)
           (cd typed-module && cargo run --locked --quiet --manifest-path ../Cargo.toml --bin typed-module)
           (cd invocation-budget && cargo run --locked --quiet --manifest-path ../Cargo.toml --bin invocation-budget)
-          printf 'consumer=%s\n' "$temporary" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        if: inputs.core_only != true || inputs.release_commit != ''
-        with:
-          repository: apstack/apcore-kit
-          ref: ${{ vars.APCORE_KIT_CONFORMANCE_REF || 'main' }}
-          path: apcore-kit-source
-          persist-credentials: false
-      - name: Verify governed streaming with Kit
-        if: inputs.core_only != true || inputs.release_commit != ''
-        shell: bash
-        env:
-          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
-          CORE_CONSUMER: ${{ steps.core_consumer.outputs.consumer }}
-        run: |
-          cd "$CORE_CONSUMER"
-          python3 "$GITHUB_WORKSPACE/apcore-kit-source/scripts/stage-rust-release.py" "$CORE_CONSUMER/kit"
-          python3 - <<'PY'
-          from pathlib import Path
-
-          manifest = Path("Cargo.toml")
-          text = manifest.read_text().replace(
-              "[dependencies]\n",
-              '[dependencies]\napcore-kit = { path = "kit", default-features = false, features = ["config"] }\n',
-          )
-          manifest.write_text(text + '\n[[bin]]\nname = "governed-stream"\npath = "governed-stream/example.rs"\n')
-          PY
-          # Add Kit to the consumer lockfile seeded from the packaged SDK.
-          cargo +1.100.0 tree --edges normal >/dev/null
-          (cd governed-stream && cargo +1.100.0 run --locked --quiet --manifest-path ../Cargo.toml --bin governed-stream)
       - name: Name the prepared artifact
         id: archive
         env:

@@ -89,10 +89,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kit-root", type=Path, help="use Kit's host schemas")
     args = parser.parse_args()
-    host_root = args.kit_root or REPO
+    host_bindings = BINDINGS if args.kit_root is not None else []
     checked, failures = validate_module_schema_examples()
-    for schema_rel, patterns in BINDINGS:
-        schema_path = host_root / schema_rel
+    for schema_rel, patterns in host_bindings:
+        schema_path = args.kit_root / schema_rel
         if not schema_path.is_file():
             print(f"{schema_rel}: schema not found", file=sys.stderr)
             failures += 1
@@ -129,7 +129,7 @@ def main() -> int:
                 print(f"{rel}: {location}: {err.message}", file=sys.stderr)
                 failures += 1
 
-    print(f"{checked} examples validated against {len(BINDINGS) + 1} schemas")
+    print(f"{checked} examples validated against {len(host_bindings) + 1} schemas")
     return 1 if failures else 0
 
 
