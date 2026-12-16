@@ -2057,8 +2057,7 @@ impl Registry {
         self.register_core(name, module, descriptor, true, false)
     }
 
-    /// The checks every registration path runs before `on_load`: the ID,
-    /// deprecation metadata, the streaming marker and the custom validator.
+    /// Validate a registration or replacement before any publication locks are held.
     fn check_registration(
         &self,
         name: &str,
@@ -2068,6 +2067,24 @@ impl Registry {
         run_validator: bool,
     ) -> Result<(), ModuleError> {
         validate_module_id(name, allow_reserved)?;
+
+        for (label, schema) in [
+            ("input_schema", &descriptor.input_schema),
+            ("output_schema", &descriptor.output_schema),
+        ] {
+            // The executor treats explicit null and {} as legacy, unconstrained schemas.
+            if !crate::executor::has_schema(schema) {
+                continue;
+            }
+            if !schema.is_object() {
+                return Err(ModuleError::invalid_input(format!(
+                    "Module '{name}' must declare a JSON object {label}"
+                )));
+            }
+            crate::schema::validator::build_validator(schema).map_err(|err| {
+                ModuleError::invalid_input(format!("Invalid {label} for '{name}': {err}"))
+            })?;
+        }
 
         Self::apply_deprecation_metadata(descriptor);
 
@@ -3403,30 +3420,17 @@ impl Registry {
         reservation: SlotReloadReservation,
         new_module: Arc<dyn Module>,
     ) -> Result<GenerationHandle, ModuleError> {
-        let input_schema = new_module.input_schema();
-        let output_schema = new_module.output_schema();
-        if !input_schema.is_object() || !output_schema.is_object() {
-            return Err(ModuleError::invalid_input(format!(
-                "Replacement module for '{}' must declare JSON object input_schema and output_schema",
-                reservation.handle.module_id
-            )));
-        }
-        if let Err(err) = crate::schema::validator::build_validator(&input_schema) {
-            return Err(ModuleError::invalid_input(format!(
-                "Invalid replacement input_schema for '{}': {err}",
-                reservation.handle.module_id
-            )));
-        }
-        if let Err(err) = crate::schema::validator::build_validator(&output_schema) {
-            return Err(ModuleError::invalid_input(format!(
-                "Invalid replacement output_schema for '{}': {err}",
-                reservation.handle.module_id
-            )));
-        }
         let key = (
             reservation.handle.module_id.clone(),
             reservation.handle.version_slot.clone(),
         );
+        // Descriptor getters and custom validators may re-enter this registry.
+        // Validate the exact snapshot we will publish, then re-check ownership
+        // and generation under both locks before changing any slot state.
+        let mut new_descriptor = Self::descriptor_from_module(&key.0, new_module.as_ref());
+        new_descriptor.version.clone_from(&key.1);
+        self.check_registration(&key.0, &new_module, &mut new_descriptor, true, true)?;
+
         let mut core = self.core.write();
         if core.closed {
             return Err(Self::reload_closed_error());
@@ -3453,8 +3457,6 @@ impl Registry {
             ));
         }
 
-        let mut new_descriptor = Self::descriptor_from_module(&key.0, new_module.as_ref());
-        new_descriptor.version.clone_from(&key.1);
         let existing_disabled = core
             .descriptors
             .get(&key.0)

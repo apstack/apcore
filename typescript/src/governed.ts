@@ -2488,7 +2488,7 @@ async function closeResourceLeases(
 // Track the first potentially side-effecting operation, even if it never returns.
 interface Step9Boundary {
   pendingDrain: Promise<void> | null;
-  pendingBegin: boolean;
+  beginStarted: boolean;
   acquire<T extends ResourceLease | UnitOfWork>(
     start: () => T | Promise<T>,
     late: (value: T) => void | Promise<void>,
@@ -2503,7 +2503,7 @@ function step9Boundary(
   return {
     started: false,
     pendingDrain: null,
-    pendingBegin: false,
+    beginStarted: false,
     async acquire<T extends ResourceLease | UnitOfWork>(
       start: () => T | Promise<T>,
       late: (value: T) => void | Promise<void>,
@@ -2613,7 +2613,11 @@ async function openStep9Resources(params: {
       }
       const roMap = createReadonlyResourceMap(injected, deps);
       uow = await params.boundary.acquire(
-        () => uowFactory.begin(scope, roMap),
+        () => {
+          // Entering begin can have side effects even if no handle ever arrives.
+          params.boundary.beginStarted = true;
+          return uowFactory.begin(scope, roMap);
+        },
         async (transaction) => {
           await sealTransactionView(transaction);
           await transaction.rollback();
@@ -2626,7 +2630,6 @@ async function openStep9Resources(params: {
     const interrupted = err instanceof ExecutionCancelledError || err instanceof CallBudgetExceededError;
     const reason = err instanceof ModuleTimeoutError ? 'timeout' : interrupted ? 'cancelled' : 'acquisition_failed';
     if (params.boundary.pendingDrain) {
-      params.boundary.pendingBegin = beginningTransaction;
       // Earlier acquisitions can still be in use by the interrupted factory.
       params.boundary.pendingDrain = params.boundary.pendingDrain.then(() => closeResourceLeases(opened, reason));
     } else {
@@ -3256,7 +3259,7 @@ export async function runGovernedCall(params: {
       } catch (resErr) {
         budget?.release();
         pendingDrain = boundary.pendingDrain;
-        if (boundary.pendingBegin) initialCommitState = 'unknown';
+        if (boundary.beginStarted && uow === null) initialCommitState = 'unknown';
         const errObj = resErr instanceof Error ? resErr : new Error(String(resErr));
         moduleError = errObj;
         executionState = boundary.started ? 'unknown' : 'not_executed';

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import json
 import logging
@@ -1289,7 +1290,9 @@ class _EnteredLease:
     def __enter__(self) -> Any:
         return self.handle
 
-    def release_after(self, cleanup: Callable[[], Awaitable[None]]) -> asyncio.Task[None]:
+    def release_after(
+        self, cleanup: Callable[[], Awaitable[None]], *, task_context: contextvars.Context | None = None
+    ) -> asyncio.Task[None]:
         async def finish() -> None:
             try:
                 await cleanup()
@@ -1298,7 +1301,7 @@ class _EnteredLease:
             finally:
                 self.release()
 
-        task = asyncio.create_task(finish())
+        task = asyncio.create_task(finish(), context=task_context)
         self._deferred = True
         return task
 
@@ -2345,6 +2348,7 @@ async def _settle_outcome(
     redaction_config: Any = None,
     record_step: Callable[[str], None] | None = None,
     uow: Any = None,
+    uow_context: contextvars.Context | None = None,
     initial_commit_state: Any = "not_applicable",
     outcome_observers: tuple[Any, ...] | None = None,
 ) -> tuple[dict[str, Any] | None, Exception | None]:
@@ -2371,7 +2375,7 @@ async def _settle_outcome(
         cancelled_before_commit = bool(context.cancel_token is not None and context.cancel_token.is_cancelled)
         if module_error is None and not cancelled_before_commit:
             try:
-                c_res = await uow.commit()
+                c_res = await asyncio.create_task(uow.commit(), context=uow_context)
                 c_state = getattr(c_res, "state", "unknown")
             except Exception:
                 c_state = "unknown"
@@ -2406,7 +2410,7 @@ async def _settle_outcome(
                 module_outcome = "cancelled"
                 validated_output = None
             try:
-                rb_res = await uow.rollback()
+                rb_res = await asyncio.create_task(uow.rollback(), context=uow_context)
                 rb_state = getattr(rb_res, "state", "unknown")
             except Exception:
                 rb_state = "unknown"
@@ -2735,8 +2739,21 @@ async def _rollback_acquisition(uow: Any) -> str:
 class _Acquisition:
     """Track the boundary crossed by acquisition and any work left after delivery."""
 
+    # Each acquisition task owns a private Context. Resource close and UoW
+    # finalization must re-enter that exact Context to reset ContextVar tokens.
+    task_context: contextvars.Context | None = None
+    started: bool = False
     begin_started: bool = False
     pending: asyncio.Task[tuple[list[Any], Any, CommitState]] | None = None
+
+    async def close(self, leases: list[Any], reason: str) -> None:
+        if leases:
+            await asyncio.create_task(_close_resource_leases(leases, reason), context=self.task_context)
+
+    def execute(self, module: Any, inputs: dict[str, Any], context: Context[Any]) -> asyncio.Task[Any]:
+        # Module-local ContextVar writes stay local to its execution task.
+        inherited = self.task_context.copy() if self.task_context is not None else None
+        return asyncio.create_task(_execute_module(module, inputs, context), context=inherited)
 
 
 async def _open_step9_resources(
@@ -2757,11 +2774,13 @@ async def _open_step9_resources(
     if not config.resource_factories and config.unit_of_work_factory is None:
         return [], None, "not_applicable"
 
+    acquisition.task_context = contextvars.copy_context()
     task = asyncio.create_task(
         _acquire_step9_resources(
             config=config, context=context, module_id=module_id, attempt_id=attempt_id, generation=generation,
             deadline_ms=deadline_ms, check_boundary=check_boundary, is_stream=is_stream, acquisition=acquisition,
-        )
+        ),
+        context=acquisition.task_context,
     )
     try:
         return await _await_stream_step(
@@ -2778,7 +2797,7 @@ async def _open_step9_resources(
         if task.done() and not task.cancelled() and task.exception() is not None:
             return task.result()
         acquisition.pending = task
-        exc._step9_execution_state = "unknown"
+        exc._step9_execution_state = "unknown" if acquisition.started else "not_executed"
         exc._step9_commit_state = "not_applicable"
         if config.unit_of_work_factory is not None:
             exc._step9_commit_state = "unknown" if acquisition.begin_started else "not_started"
@@ -2825,7 +2844,7 @@ def _finish_failed_acquisition(
             context._injected_resources = {}
             release()
 
-    cleanup = lease.release_after(drain)
+    cleanup = lease.release_after(drain, task_context=acquisition.task_context)
     _track_execution_cleanup(config, cleanup)
     if stream_observation is not None:
         stream_observation.deferred_cleanup = cleanup
@@ -2868,6 +2887,7 @@ async def _acquire_step9_resources(
     uow: Any = None
     has_uow = config.unit_of_work_factory is not None
     initial_commit_state: CommitState = "not_started" if has_uow else "not_applicable"
+    beginning_transaction = False
 
     try:
         check_boundary()
@@ -2880,41 +2900,16 @@ async def _acquire_step9_resources(
             for dep in declared_deps:
                 if dep not in injected:
                     raise ValueError(f"Missing dependency InjectKey {dep!r} for {key!r}")
-            res = factory.open(r_scope, make_readonly_resource_map(injected, declared_deps))
+            dependencies = make_readonly_resource_map(injected, declared_deps)
+            acquisition.started = True
+            res = factory.open(r_scope, dependencies)
             r_lease = await res if inspect.isawaitable(res) else res
             opened.append(r_lease)
             injected[key] = r_lease.value
             check_boundary()
-    except ModuleTimeoutError as exc:
-        await _close_resource_leases(opened, reason="timeout")
-        exc._step9_commit_state = initial_commit_state
-        exc._step9_execution_state = "unknown" if opened else "not_executed"
-        raise
-    except (ExecutionCancelledError, asyncio.CancelledError) as exc:
-        await _close_resource_leases(opened, reason="cancelled")
-        context._injected_resources = {}
-        if isinstance(exc, ExecutionCancelledError):
-            exc._step9_commit_state = initial_commit_state
-            exc._step9_execution_state = "unknown" if opened else "not_executed"
-            raise
-        err: ModuleError = ExecutionCancelledError(reason=r_scope.cancel_token.reason)
-        err._step9_commit_state = initial_commit_state
-        err._step9_execution_state = "unknown" if opened else "not_executed"
-        raise err from exc
-    except Exception as exc:
-        await _close_resource_leases(opened, reason="acquisition_failed")
-        context._injected_resources = {}
-        err = ModuleError(
-            code="RESOURCE_ACQUISITION_FAILED",
-            message="ResourceFactory acquisition failed",
-            retryable=False,
-        )
-        err._step9_commit_state = initial_commit_state
-        err._step9_execution_state = "unknown"
-        raise err from exc
 
-    if config.unit_of_work_factory is not None:
-        try:
+        if config.unit_of_work_factory is not None:
+            beginning_transaction = True
             uow_factory = config.unit_of_work_factory
             key = uow_factory.inject_key
             if key in injected:
@@ -2923,38 +2918,42 @@ async def _acquire_step9_resources(
             for dep in declared_deps:
                 if dep not in injected:
                     raise ValueError(f"Missing dependency InjectKey {dep!r} for UnitOfWork {key!r}")
-            acquisition.begin_started = True
-            res = uow_factory.begin(r_scope, make_readonly_resource_map(injected, declared_deps))
+            dependencies = make_readonly_resource_map(injected, declared_deps)
+            check_boundary()
+            acquisition.started = acquisition.begin_started = True
+            res = uow_factory.begin(r_scope, dependencies)
             uow = await res if inspect.isawaitable(res) else res
-        except (ExecutionCancelledError, asyncio.CancelledError) as exc:
-            await _close_resource_leases(opened, reason="cancelled")
-            context._injected_resources = {}
-            if isinstance(exc, ExecutionCancelledError):
-                exc._step9_commit_state = "not_started"
-                exc._step9_execution_state = "not_executed"
-                raise
-            err = ExecutionCancelledError(reason=r_scope.cancel_token.reason)
-            err._step9_commit_state = "not_started"
-            err._step9_execution_state = "not_executed"
-            raise err from exc
-        except Exception as exc:
-            await _close_resource_leases(opened, reason="acquisition_failed")
-            context._injected_resources = {}
-            err = ModuleError(
-                code="TRANSACTION_BEGIN_FAILED",
-                message="UnitOfWork begin failed",
-                retryable=False,
-            )
-            err._step9_commit_state = "unknown"
-            err._step9_execution_state = "unknown"
-            raise err from exc
+    except (ModuleTimeoutError, ExecutionCancelledError, CallBudgetExceededError, asyncio.CancelledError) as exc:
+        reason = "timeout" if isinstance(exc, ModuleTimeoutError) else "cancelled"
+        await _close_resource_leases(opened, reason=reason)
+        context._injected_resources = {}
+        err: ModuleError = (
+            ExecutionCancelledError(reason=r_scope.cancel_token.reason) if isinstance(exc, asyncio.CancelledError) else exc
+        )
+        err._step9_commit_state = "unknown" if acquisition.begin_started else initial_commit_state
+        err._step9_execution_state = "unknown" if acquisition.started else "not_executed"
+        if err is exc:
+            raise
+        raise err from exc
+    except Exception as exc:
+        await _close_resource_leases(opened, reason="acquisition_failed")
+        context._injected_resources = {}
+        err = ModuleError(
+            code="TRANSACTION_BEGIN_FAILED" if beginning_transaction else "RESOURCE_ACQUISITION_FAILED",
+            message="UnitOfWork begin failed" if beginning_transaction else "ResourceFactory acquisition failed",
+            retryable=False,
+        )
+        err._step9_commit_state = "unknown" if acquisition.begin_started else initial_commit_state
+        err._step9_execution_state = "unknown" if acquisition.started else "not_executed"
+        raise err from exc
 
+    if config.unit_of_work_factory is not None:
         try:
             check_boundary()
             # Bind ONLY the restricted business view (uow.value), never the UnitOfWork controller.
             injected[key] = uow.value
             check_boundary()
-        except (ModuleTimeoutError, ExecutionCancelledError, asyncio.CancelledError) as exc:
+        except (ModuleTimeoutError, ExecutionCancelledError, CallBudgetExceededError, asyncio.CancelledError) as exc:
             rb_state = await _rollback_acquisition(uow)
             await _close_resource_leases(opened, reason="timeout" if isinstance(exc, ModuleTimeoutError) else "cancelled")
             context._injected_resources = {}
@@ -2969,12 +2968,12 @@ async def _acquire_step9_resources(
                 raise err from exc
             cancel_err = (
                 exc
-                if isinstance(exc, (ModuleTimeoutError, ExecutionCancelledError))
+                if not isinstance(exc, asyncio.CancelledError)
                 else ExecutionCancelledError(reason=r_scope.cancel_token.reason)
             )
             cancel_err._step9_commit_state = "rolled_back"
             cancel_err._step9_execution_state = "unknown"
-            if isinstance(exc, (ModuleTimeoutError, ExecutionCancelledError)):
+            if not isinstance(exc, asyncio.CancelledError):
                 raise cancel_err
             raise cancel_err from exc
         except Exception as exc:
@@ -3204,7 +3203,7 @@ async def run_governed_call(
 
         work: asyncio.Task[Any] | None = None
         if exec_ctx.cancel_token is not None and exec_ctx.cancel_token.is_cancelled:
-            execution_state = "not_executed"
+            execution_state = "unknown" if acquisition.started else "not_executed"
             module_outcome = "cancelled"
             module_error = ExecutionCancelledError(reason=exec_ctx.cancel_token.reason)
             defer_cleanup = False
@@ -3212,7 +3211,7 @@ async def run_governed_call(
             exec_ctx._governed_duration_ms = 0
         else:
             execution_state = "unknown"
-            work = asyncio.create_task(_execute_module(module, snapshot._inputs_for_dispatch(), exec_ctx))
+            work = acquisition.execute(module, snapshot._inputs_for_dispatch(), exec_ctx)
 
             try:
                 module_output = await _await_stream_step(
@@ -3338,14 +3337,15 @@ async def run_governed_call(
                 redaction_config=redaction_config,
                 record_step=recorder,
                 uow=settle_uow,
+                uow_context=acquisition.task_context,
                 initial_commit_state=settle_initial_commit_state,
             )
         finally:
             if defer_cleanup:
-                _track_execution_cleanup(config, lease.release_after(finish_work))
+                _track_execution_cleanup(config, lease.release_after(finish_work, task_context=acquisition.task_context))
             else:
                 try:
-                    await _close_resource_leases(opened_resources, reason=close_reason)
+                    await acquisition.close(opened_resources, close_reason)
                 finally:
                     exec_ctx._injected_resources = {}
                     _release_permits_capacity(step8_permits)
@@ -3492,9 +3492,13 @@ async def _await_stream_step(
     deadline_ms: int | None,
     timeout_ms: int,
     deferred_cleanup: list[asyncio.Future[Any]] | None = None,
+    producer_context: contextvars.Context | None = None,
 ) -> _StepResult:
     """Wait for one streaming operation and keep cleanup within its invocation."""
-    task = asyncio.ensure_future(awaitable)
+    if producer_context is not None and asyncio.iscoroutine(awaitable):
+        task: asyncio.Future[_StepResult] = asyncio.create_task(awaitable, context=producer_context)
+    else:
+        task = asyncio.ensure_future(awaitable)
     waiting: set[asyncio.Future[Any]] = {task}
     timer = asyncio.create_task(clock.sleep_until_ms(deadline_ms)) if deadline_ms is not None else None
     if timer is not None:
@@ -3785,10 +3789,14 @@ async def run_governed_stream(
             wait_for_step = partial(
                 _await_stream_step, module_id=module_id, context=exec_ctx, clock=clock,
                 deadline_ms=deadline_ms, timeout_ms=effective_timeout_ms,
-                deferred_cleanup=pending_producer_steps,
+                deferred_cleanup=pending_producer_steps, producer_context=acquisition.task_context,
             )
             if callable(stream_fn):
-                source = stream_fn(snapshot._inputs_for_dispatch(), exec_ctx)
+                source = (
+                    acquisition.task_context.run(stream_fn, snapshot._inputs_for_dispatch(), exec_ctx)
+                    if acquisition.task_context is not None
+                    else stream_fn(snapshot._inputs_for_dispatch(), exec_ctx)
+                )
                 agen = await wait_for_step(source) if inspect.isawaitable(source) else source
                 aiter = agen.__aiter__()
                 chunk_idx = 0
@@ -3814,7 +3822,7 @@ async def run_governed_stream(
                     chunk_idx += 1
                     yield deepcopy(chunk)
             else:
-                work = asyncio.create_task(_execute_module(module, snapshot._inputs_for_dispatch(), exec_ctx))
+                work = acquisition.execute(module, snapshot._inputs_for_dispatch(), exec_ctx)
                 try:
                     out = await wait_for_step(asyncio.shield(work))
                 finally:
@@ -3860,7 +3868,10 @@ async def run_governed_stream(
             )
             if not deferred:
                 try:
-                    await close_producer()
+                    if acquisition.task_context is not None:
+                        await asyncio.create_task(close_producer(), context=acquisition.task_context)
+                    else:
+                        await close_producer()
                 except asyncio.CancelledError:
                     if module_error is None:
                         module_error = ExecutionCancelledError(
@@ -3911,13 +3922,13 @@ async def run_governed_stream(
                 )
             finally:
                 if deferred:
-                    cleanup = lease.release_after(deferred_producer_cleanup)
+                    cleanup = lease.release_after(deferred_producer_cleanup, task_context=acquisition.task_context)
                     _track_execution_cleanup(config, cleanup)
                     if stream_observation is not None:
                         stream_observation.deferred_cleanup = cleanup
                 else:
                     try:
-                        await _close_resource_leases(opened_resources, reason=close_reason)
+                        await acquisition.close(opened_resources, close_reason)
                     finally:
                         exec_ctx._injected_resources = {}
                         _release_permits_capacity(step8_permits)

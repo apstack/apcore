@@ -320,19 +320,21 @@ fn apply_global_timeout(context: &mut Context<Value>, clock: &Arc<dyn Clock>, ti
     }
 }
 
-fn execution_deadline_ms(
+/// Freeze the Step 9 timeout reported to callers before opening resources.
+/// Only module duration starts later, immediately before dispatch.
+fn execution_deadline(
     context: &Context<Value>,
     clock: &dyn Clock,
     timeout_ms: u64,
-) -> Option<i64> {
-    let global_deadline = context.runtime.governed_deadline_ms;
-    if timeout_ms == 0 {
-        return global_deadline;
+) -> (Option<i64>, u64) {
+    let now = clock.monotonic_ms();
+    let mut deadline = context.runtime.governed_deadline_ms;
+    if timeout_ms > 0 {
+        let module_deadline = now.saturating_add(i64::try_from(timeout_ms).unwrap_or(i64::MAX));
+        deadline = Some(deadline.map_or(module_deadline, |global| global.min(module_deadline)));
     }
-    let module_deadline = clock
-        .monotonic_ms()
-        .saturating_add(i64::try_from(timeout_ms).unwrap_or(i64::MAX));
-    Some(global_deadline.map_or(module_deadline, |global| global.min(module_deadline)))
+    let budget = deadline.map_or(0, |dl| u64::try_from(dl.saturating_sub(now)).unwrap_or(0));
+    (deadline, budget)
 }
 
 fn extract_credential(raw_inputs: Value) -> Result<(Value, Option<String>), ModuleError> {
@@ -1662,6 +1664,12 @@ fn step9_open_error(error: ModuleError, commit_state: CommitState) -> Step9OpenE
     }
 }
 
+enum Acquisition<T> {
+    Ready(T),
+    Failed(Box<ModuleError>),
+    Interrupted { started: bool },
+}
+
 /// Keep the normal acquisition inline. On interruption, let a cooperative factory
 /// finish cleanup under the same attempt guard as the module would have held.
 async fn await_acquisition<T, F>(
@@ -1671,7 +1679,7 @@ async fn await_acquisition<T, F>(
     budget: Option<&Arc<crate::call_budget::ActiveBudget>>,
     acquire: impl FnOnce(ResourceScope) -> F,
     retain_late: fn(&AttemptReleaseGuard, T),
-) -> Option<Result<T, ModuleError>>
+) -> Acquisition<T>
 where
     T: Send + 'static,
     F: Future<Output = Result<T, ModuleError>> + Send + 'static,
@@ -1692,11 +1700,14 @@ where
         result = async {
             started = true;
             (&mut pending).await
-        } => return Some(result),
+        } => return match result {
+            Ok(resource) => Acquisition::Ready(resource),
+            Err(error) => Acquisition::Failed(Box::new(error)),
+        },
     }
     // Never start a factory in the cleanup task if the deadline won the first poll.
     if !started {
-        return None;
+        return Acquisition::Interrupted { started };
     }
     let guard = Arc::clone(guard);
     let budget = budget.cloned();
@@ -1710,7 +1721,7 @@ where
         }
         guard.release_async().await;
     });
-    None
+    Acquisition::Interrupted { started }
 }
 
 // Keep resource acquisition together with each failure path that unwinds it.
@@ -1764,6 +1775,43 @@ async fn open_step9_resources(
         }
         Some(failure)
     };
+    // Once a factory has been polled, a lost response cannot establish that
+    // it performed no work. In particular, a failed begin may have opened a
+    // transaction even though no handle was returned to the runtime.
+    let failed = |error: ModuleError, beginning: bool| {
+        let commit_state = if beginning {
+            CommitState::Unknown
+        } else {
+            initial_commit_state
+        };
+        if let Some(mut failure) = interrupted(true) {
+            failure.commit_state = commit_state;
+            return failure;
+        }
+        let error = if matches!(
+            error.code,
+            ErrorCode::ModuleTimeout
+                | ErrorCode::ExecutionCancelled
+                | ErrorCode::CallBudgetExceeded
+        ) {
+            release_guard.set_close_reason(interruption_close_reason(&error));
+            error
+        } else {
+            release_guard.set_close_reason(CloseReason::AcquisitionFailed);
+            let (code, message) = if beginning {
+                ("TRANSACTION_BEGIN_FAILED", "UnitOfWork begin failed")
+            } else {
+                (
+                    "RESOURCE_ACQUISITION_FAILED",
+                    "ResourceFactory acquisition failed",
+                )
+            };
+            ModuleError::new(ErrorCode::Official(code), message)
+        };
+        let mut failure = step9_open_error(error.with_retryable(false), commit_state);
+        failure.execution_state = ExecutionState::Unknown;
+        failure
+    };
     let mut injected: HashMap<String, Arc<dyn std::any::Any + Send + Sync>> = HashMap::new();
     if let Some(failure) = interrupted(false) {
         return Err(failure);
@@ -1793,7 +1841,7 @@ async fn open_step9_resources(
         }
         let ro_map = ReadonlyResourceMap::from_filtered(&injected, factory.depends_on());
         let opener = Arc::clone(factory);
-        let Some(acquired) = await_acquisition(
+        match await_acquisition(
             &scope,
             clock,
             release_guard,
@@ -1802,11 +1850,13 @@ async fn open_step9_resources(
             AttemptReleaseGuard::push_resource,
         )
         .await
-        else {
-            return Err(interrupted(true).expect("acquisition cancelled"));
-        };
-        match acquired {
-            Ok(r_lease) => {
+        {
+            Acquisition::Interrupted { started } => {
+                return Err(
+                    interrupted(started || !injected.is_empty()).expect("acquisition cancelled")
+                );
+            }
+            Acquisition::Ready(r_lease) => {
                 injected.insert(key_name.to_string(), r_lease.value());
                 // Register ownership immediately so Drop/release_async closes this lease
                 // even if a subsequent factory open or stream pull is cancelled/dropped.
@@ -1815,18 +1865,7 @@ async fn open_step9_resources(
                     return Err(failure);
                 }
             }
-            Err(_open_err) => {
-                if let Some(failure) = interrupted(true) {
-                    return Err(failure);
-                }
-                release_guard.set_close_reason(CloseReason::AcquisitionFailed);
-                let mut err = ModuleError::new(
-                    ErrorCode::Official("RESOURCE_ACQUISITION_FAILED"),
-                    "ResourceFactory acquisition failed",
-                );
-                err.retryable = Some(false);
-                return Err(step9_open_error(err, initial_commit_state));
-            }
+            Acquisition::Failed(error) => return Err(failed(*error, false)),
         }
     }
 
@@ -1854,7 +1893,7 @@ async fn open_step9_resources(
         }
         let ro_map = ReadonlyResourceMap::from_filtered(&injected, uow_factory.depends_on());
         let opener = Arc::clone(uow_factory);
-        let Some(begun) = await_acquisition(
+        match await_acquisition(
             &scope,
             clock,
             release_guard,
@@ -1863,13 +1902,16 @@ async fn open_step9_resources(
             AttemptReleaseGuard::set_deferred_uow,
         )
         .await
-        else {
-            let mut failure = interrupted(true).expect("transaction begin cancelled");
-            failure.commit_state = CommitState::Unknown;
-            return Err(failure);
-        };
-        match begun {
-            Ok(tx) => {
+        {
+            Acquisition::Interrupted { started } => {
+                let mut failure = interrupted(started || !injected.is_empty())
+                    .expect("transaction begin cancelled");
+                if started {
+                    failure.commit_state = CommitState::Unknown;
+                }
+                return Err(failure);
+            }
+            Acquisition::Ready(tx) => {
                 if let Some(mut failure) = interrupted(true) {
                     if let Some(guard) = tx.borrow_guard() {
                         guard.seal_and_wait().await;
@@ -1892,18 +1934,7 @@ async fn open_step9_resources(
                 injected.insert(key_name.to_string(), tx.value());
                 Some(tx)
             }
-            Err(_begin_err) => {
-                if let Some(failure) = interrupted(true) {
-                    return Err(failure);
-                }
-                release_guard.set_close_reason(CloseReason::AcquisitionFailed);
-                let mut err = ModuleError::new(
-                    ErrorCode::Official("TRANSACTION_BEGIN_FAILED"),
-                    "UnitOfWork begin failed",
-                );
-                err.retryable = Some(false);
-                return Err(step9_open_error(err, initial_commit_state));
-            }
+            Acquisition::Failed(error) => return Err(failed(*error, true)),
         }
     } else {
         None
@@ -2003,7 +2034,7 @@ async fn execute_tracked_unary(
     budget: Option<Arc<crate::call_budget::ActiveBudget>>,
     clock: &Arc<dyn Clock>,
     deadline_ms: Option<i64>,
-    start_ms: i64,
+    timeout_ms: u64,
 ) -> Result<Value, ModuleError> {
     let module_id = &admission.handle.module_id;
     let token = context
@@ -2011,9 +2042,6 @@ async fn execute_tracked_unary(
         .as_ref()
         .expect("governed invocation has a token");
     token.check_for(module_id)?;
-    let timeout_ms = deadline_ms.map_or(0, |deadline| {
-        u64::try_from(deadline.saturating_sub(start_ms)).unwrap_or(0)
-    });
     let task_module_id = module_id.clone();
     let task_token = token.clone();
     let module = Arc::clone(&admission.module);
@@ -3768,7 +3796,7 @@ pub(crate) async fn run_governed_call_with_trace_managed(
         };
 
         // Pre-dispatch deadline check before entering Step 9 (never dispatches an expired call).
-        let deadline_ms = execution_deadline_ms(&exec_ctx, clock.as_ref(), timeout_ms);
+        let (deadline_ms, timeout_ms) = execution_deadline(&exec_ctx, clock.as_ref(), timeout_ms);
         if let Some(dl) = deadline_ms {
             if clock.monotonic_ms() >= dl {
                 if let Some(tok) = &exec_ctx.cancel_token {
@@ -3909,7 +3937,7 @@ pub(crate) async fn run_governed_call_with_trace_managed(
             active_budget,
             &clock,
             deadline_ms,
-            exec_start_ms,
+            timeout_ms,
         )
         .await;
         #[allow(clippy::cast_precision_loss)]
@@ -4544,7 +4572,7 @@ pub(crate) fn run_governed_stream<'a>(
         };
 
         // Pre-dispatch deadline check before entering Step 9.
-        let deadline_ms = execution_deadline_ms(&exec_ctx, clock.as_ref(), timeout_ms);
+        let (deadline_ms, timeout_ms) = execution_deadline(&exec_ctx, clock.as_ref(), timeout_ms);
         if let Some(dl) = deadline_ms {
             if clock.monotonic_ms() >= dl {
                 if let Some(tok) = &exec_ctx.cancel_token {
@@ -4704,7 +4732,7 @@ pub(crate) fn run_governed_stream<'a>(
                 .or_else(|| s16.module.stream(s16.snapshot.inputs.clone(), &stream_context))
         };
         let streamed = stream.is_some();
-        if let (Some(producer), Some(exec_start_ms)) = (stream, exec_start_ms) {
+        if let Some(producer) = stream {
             let mut inner = track_native_producer(
                 producer,
                 token,
@@ -4728,7 +4756,6 @@ pub(crate) fn run_governed_stream<'a>(
                         if let Some(tok) = &exec_ctx.cancel_token {
                             tok.cancel_with_reason(CancelReason::Timeout);
                         }
-                        let timeout_ms = u64::try_from((dl - exec_start_ms).max(0)).unwrap_or(0);
                         let err = deadline_race_error(&module_id, &exec_ctx, timeout_ms);
                         module_outcome = if err.code == ErrorCode::ExecutionCancelled {
                             ModuleOutcome::Cancelled
@@ -4740,9 +4767,6 @@ pub(crate) fn run_governed_stream<'a>(
                         break;
                     }
                 }
-                let timeout_ms = deadline_ms.map_or(0, |dl| {
-                    u64::try_from(dl.saturating_sub(exec_start_ms)).unwrap_or(0)
-                });
                 let next_item = tokio::select! {
                     biased;
                     () = token.cancelled() => Err(deadline_race_error(&module_id, &exec_ctx, timeout_ms)),
@@ -4806,7 +4830,7 @@ pub(crate) fn run_governed_stream<'a>(
                 execution_state = ExecutionState::Executed;
                 module_outcome = ModuleOutcome::Ok;
             }
-        } else if let Some(exec_start_ms) = exec_start_ms {
+        } else if exec_start_ms.is_some() {
             if let Some(rec) = recorder.as_ref() {
                 rec.mark_governed_fallback();
             }
@@ -4818,7 +4842,7 @@ pub(crate) fn run_governed_stream<'a>(
                 active_budget,
                 &clock,
                 deadline_ms,
-                exec_start_ms,
+                timeout_ms,
             ).await;
             match exec_res {
                 Ok(out) => {

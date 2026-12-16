@@ -196,7 +196,9 @@ class Executor:
             snapshot = list(self._active_attempts) + list(cleanup_tasks)
             if not snapshot:
                 break
-            await asyncio.gather(*snapshot, return_exceptions=True)
+            # This is a join, not ownership. Cancelling a host's wait must never
+            # cancel an invocation or its outstanding rollback/close tasks.
+            await asyncio.wait(snapshot)
             await asyncio.sleep(0)
 
     @property

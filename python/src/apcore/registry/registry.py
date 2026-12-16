@@ -2113,7 +2113,8 @@ class Registry:
     def get_module_metadata(self, module_id: str) -> dict[str, Any]:
         """Return metadata dict for a module, or empty dict if not found."""
         with self._lock:
-            return dict(self._module_meta.get(module_id, {}))
+            metadata = dict(self._module_meta.get(module_id, {}))
+        return _copy_registration_metadata(metadata)
 
     def get_declared_annotations(self, module_id: str) -> Any | None:
         """Return the merged (descriptor) annotations for a module, or ``None``.
@@ -2130,15 +2131,15 @@ class Registry:
         and the manifest, and reached no gate — the module executed ungated with
         an approval handler configured.
 
-        Cheap by design: one dict read under the lock, because the approval
-        gate consults it on every call. Callers union it with the instance's
+        Copy the snapshot outside the lock. Callers union it with the instance's
         annotations via :func:`apcore.schema.governance_union`; they MUST NOT
         use it alone, since the merge's YAML > code precedence would let a
         metadata ``false`` cancel a module that asks to be gated.
         """
         with self._lock:
             meta = self._module_meta.get(module_id)
-            return meta.get("annotations") if meta is not None else None
+            annotations = meta.get("annotations") if meta is not None else None
+        return deepcopy(annotations)
 
     def register_internal(self, module_id: str, module: Any) -> None:
         """Register a sys/internal module that bypasses **only** the reserved
@@ -2581,7 +2582,6 @@ class Registry:
     @staticmethod
     def _validate_json_schema_dict(schema: dict[str, Any], *, label: str, module_id: str) -> None:
         import math as _math
-        import re as _re
 
         valid_types = {"object", "array", "string", "integer", "number", "boolean", "null"}
         numeric_keys = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf")
@@ -2630,18 +2630,6 @@ class Registry:
                         raise InvalidInputError(
                             message=f"Module '{module_id}' has invalid {path}.{ik}: {val!r}"
                         )
-            if "pattern" in node:
-                pat = node["pattern"]
-                if not isinstance(pat, str):
-                    raise InvalidInputError(
-                        message=f"Module '{module_id}' has non-string {path}.pattern"
-                    )
-                try:
-                    _re.compile(pat)
-                except _re.error as exc:
-                    raise InvalidInputError(
-                        message=f"Module '{module_id}' has invalid regex at {path}.pattern: {exc}"
-                    ) from exc
             if "enum" in node:
                 ev = node["enum"]
                 if not isinstance(ev, list) or len(ev) == 0:
@@ -2673,12 +2661,6 @@ class Registry:
                         message=f"Module '{module_id}' has non-object {path}.patternProperties"
                     )
                 for pat_key, v in pprops.items():
-                    try:
-                        _re.compile(pat_key)
-                    except _re.error as exc:
-                        raise InvalidInputError(
-                            message=f"Module '{module_id}' has invalid regex key in {path}.patternProperties: {exc}"
-                        ) from exc
                     _check_node(v, f"{path}.patternProperties.{pat_key}", depth + 1)
             if "dependentSchemas" in node:
                 dschemas = node["dependentSchemas"]
@@ -2729,10 +2711,12 @@ class Registry:
                         _check_node(v, f"{path}.{defs_key}.{k}", depth + 1)
 
         _check_node(schema, label)
-        from jsonschema import Draft202012Validator, SchemaError
+        from jsonschema import SchemaError
+
+        from apcore.schema._ecmascript import check_schema
 
         try:
-            Draft202012Validator.check_schema(schema)
+            check_schema(schema)
         except SchemaError as exc:
             raise InvalidInputError(
                 message=f"Module '{module_id}' has invalid {label}: {exc.message}"

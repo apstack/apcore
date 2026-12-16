@@ -2841,3 +2841,231 @@ async fn test_tenant_partition_is_shared_by_approval_admission_and_resources() {
         "test-tenant"
     );
 }
+
+#[test]
+fn replacement_reads_one_snapshot_before_taking_registry_locks() {
+    struct Reentrant {
+        registry: std::sync::Weak<Registry>,
+        read: AtomicBool,
+    }
+
+    #[async_trait]
+    impl Module for Reentrant {
+        fn description(&self) -> &str {
+            assert!(self.registry.upgrade().unwrap().has("review.reentrant"));
+            "replacement"
+        }
+        fn input_schema(&self) -> Value {
+            assert!(!self.read.swap(true, Ordering::SeqCst), "read twice");
+            json!({"type":"object"})
+        }
+        fn output_schema(&self) -> Value {
+            json!({"type":"object"})
+        }
+        async fn execute(&self, args: Value, _: &Context<Value>) -> Result<Value, ModuleError> {
+            Ok(args)
+        }
+    }
+
+    let reg = Arc::new(Registry::new());
+    reg.register_module(
+        "review.reentrant",
+        Box::new(TestModule::new(
+            ModuleAnnotations::default(),
+            |_, _| async { Ok(json!({})) },
+        )),
+    )
+    .unwrap();
+    let candidate = Reentrant {
+        registry: Arc::downgrade(&reg),
+        read: AtomicBool::new(false),
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = reg.clone();
+    std::thread::spawn(move || {
+        tx.send(worker.replace("review.reentrant", candidate, None))
+            .unwrap();
+    });
+    let handle = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("replacement deadlocked")
+        .unwrap();
+    assert_eq!(handle.generation, 2);
+    assert_eq!(
+        reg.get_definition("review.reentrant")
+            .unwrap()
+            .unwrap()
+            .description,
+        "replacement"
+    );
+}
+
+#[test]
+fn registration_and_replacement_enforce_the_same_candidate_checks() {
+    struct Reject;
+    impl apcore::registry::ModuleValidator for Reject {
+        fn validate(
+            &self,
+            _: &dyn Module,
+            _: Option<&ModuleDescriptor>,
+        ) -> apcore::module::ValidationResult {
+            apcore::module::ValidationResult::default()
+        }
+    }
+    let candidate = |schema| {
+        TestModule::new(ModuleAnnotations::default(), |_, _| async { Ok(json!({})) })
+            .with_schemas(schema, json!({"type":"object"}))
+    };
+    let registry = Registry::new();
+    let valid =
+        json!({"type":"object","properties":{"name":{"type":"string","pattern":r"^\p{L}+$"}}});
+    let invalid = json!({"type":"invalid"});
+    registry
+        .register_module("review.slot", Box::new(candidate(valid.clone())))
+        .unwrap();
+    let handle = registry
+        .replace("review.slot", candidate(valid.clone()), None)
+        .unwrap();
+    for schema in [invalid, valid.clone()] {
+        if schema == valid {
+            registry.set_validator(Box::new(Reject));
+        }
+        assert_eq!(
+            registry
+                .register_module("review.second", Box::new(candidate(schema.clone())))
+                .unwrap_err()
+                .code,
+            ErrorCode::GeneralInvalidInput
+        );
+        assert_eq!(
+            registry
+                .replace("review.slot", candidate(schema), None)
+                .unwrap_err()
+                .code,
+            ErrorCode::GeneralInvalidInput
+        );
+        assert_eq!(
+            registry
+                .current_generation_handle("review.slot", None)
+                .unwrap()
+                .generation,
+            handle.generation
+        );
+        assert!(!registry.has("review.second"));
+    }
+}
+
+#[derive(Debug)]
+struct AcquisitionError(ErrorCode);
+#[async_trait]
+impl ResourceFactory for AcquisitionError {
+    fn inject_key_name(&self) -> &str {
+        "resource"
+    }
+    async fn open(
+        &self,
+        _: &ResourceScope,
+        _: &ReadonlyResourceMap,
+    ) -> Result<Box<dyn ResourceLease>, ModuleError> {
+        Err(ModuleError::new(self.0, "resource response lost"))
+    }
+}
+#[async_trait]
+impl UnitOfWorkFactory for AcquisitionError {
+    fn inject_key_name(&self) -> &str {
+        "transaction"
+    }
+    async fn begin(
+        &self,
+        _: &ResourceScope,
+        _: &ReadonlyResourceMap,
+    ) -> Result<Box<dyn UnitOfWork>, ModuleError> {
+        Err(ModuleError::new(self.0, "transaction response lost"))
+    }
+}
+
+#[tokio::test]
+async fn acquisition_error_distinguishes_unconfirmed_begin_from_preceding_resource() {
+    let registry = Arc::new(Registry::new());
+    registry
+        .register_module(
+            "review.fail",
+            Box::new(TestModule::new(
+                ModuleAnnotations::default(),
+                |_, _| async { panic!("unexpected dispatch") },
+            )),
+        )
+        .unwrap();
+    for (stage, code, expected) in [
+        (
+            "begin",
+            ErrorCode::GeneralInternalError,
+            "TRANSACTION_BEGIN_FAILED",
+        ),
+        (
+            "begin",
+            ErrorCode::ExecutionCancelled,
+            "EXECUTION_CANCELLED",
+        ),
+        ("begin", ErrorCode::ModuleTimeout, "MODULE_TIMEOUT"),
+        ("open", ErrorCode::ModuleTimeout, "MODULE_TIMEOUT"),
+        ("open", ErrorCode::ExecutionCancelled, "EXECUTION_CANCELLED"),
+    ] {
+        let mut gov = plain_gov();
+        gov.unit_of_work_factory = Some(Arc::new(AcquisitionError(code)));
+        if stage == "open" {
+            gov.resource_factories
+                .push(Arc::new(AcquisitionError(code)));
+        }
+        let executor = Executor::in_memory_governed(registry.clone(), gov);
+        let out = executor.invoke("review.fail", json!({}), None, None).await;
+        assert_eq!(out.error.unwrap().code, expected);
+        assert_eq!(out.execution_state, ExecutionState::Unknown);
+        assert_eq!(
+            out.commit_state,
+            if stage == "begin" {
+                CommitState::Unknown
+            } else {
+                CommitState::NotStarted
+            }
+        );
+        assert!(!out.retryable);
+        assert_eq!(out.recovery.unwrap().action, RecoveryAction::Reconcile);
+    }
+}
+
+#[tokio::test]
+async fn fallback_timeout_reports_the_step9_budget_including_resource_open() {
+    let reg = Arc::new(Registry::new());
+    let clock = Arc::new(FakeClock::new(0, None));
+    let module_clock = clock.clone();
+    let module = TestModule::new(ModuleAnnotations::default(), move |_, _| {
+        module_clock.advance(18);
+        std::future::pending()
+    });
+    reg.register_module("review.fallback", Box::new(module))
+        .unwrap();
+    let mut gov = plain_gov();
+    gov.clock = Some(clock.clone());
+    gov.resource_factories.push(Arc::new(DeadlineResource {
+        clock,
+        advance_ms: 7,
+        closed: Arc::new(tokio::sync::Notify::new()),
+        finish_close: None,
+    }));
+    let settings = apcore::executor::ExecutorSettings {
+        default_timeout: 25,
+        ..Default::default()
+    };
+    let ex = Executor::in_memory_governed_with_settings(reg, gov, settings);
+    let (mut chunks, completion) =
+        ex.stream_with_completion("review.fallback", json!({}), None, None);
+    let error = tokio::time::timeout(Duration::from_secs(2), chunks.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ModuleTimeout);
+    assert_eq!(error.details.get("timeout_ms"), Some(&json!(25)));
+    assert_eq!(completion.await.reason, StreamEndReason::TimedOut);
+}

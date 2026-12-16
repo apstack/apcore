@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterator
 from functools import lru_cache
 from typing import Any
 
+from jsonschema import Draft202012Validator, FormatChecker
 from jsonschema.exceptions import ValidationError as JsonSchemaError
 from pydantic_core import SchemaError, SchemaValidator, ValidationError, core_schema
 from referencing.jsonschema import DRAFT202012
@@ -102,6 +103,22 @@ def _compile(pattern: str) -> Callable[[str], bool]:
         return compiled.search(value) is not None
 
     return matches
+
+
+# Preserve the draft's other format checks without changing jsonschema globally.
+_schema_formats = FormatChecker(formats=Draft202012Validator.FORMAT_CHECKER.checkers)
+
+
+@_schema_formats.checks("regex", raises=SchemaParseError)
+def _valid_regex(value: object) -> bool:
+    if isinstance(value, str):
+        _compile(value)
+    return True
+
+
+def check_schema(schema: dict[str, Any]) -> None:
+    """Use the runtime regex dialect for pattern and patternProperties at publication."""
+    Draft202012Validator.check_schema(schema, format_checker=_schema_formats)
 
 
 def validate_pattern(validator: Any, pattern: str, instance: Any, schema: Any) -> Iterator[JsonSchemaError]:

@@ -7,7 +7,6 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from typing import Annotated, Any, ClassVar, Literal, Union, cast
 
-from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError as JsonSchemaError
 from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 from pydantic.fields import FieldInfo
@@ -19,6 +18,7 @@ from referencing.jsonschema import DRAFT202012
 
 from apcore.errors import SchemaParseError
 from apcore.schema._artifact_assertions import lower_artifact_assertions
+from apcore.schema._ecmascript import check_schema
 from apcore.schema.hardening import _Draft202012CoreValidator, _inherit_core_dialect
 from apcore.schema.types import _validation_failure_message
 from apcore.schema.validator import _to_jsonable
@@ -345,7 +345,7 @@ def _make_schema_assertion(
     bare `AttributeError` out of `iter_errors` on the first real call.
     """
     try:
-        Draft202012Validator.check_schema(sub_schema)
+        check_schema(sub_schema)
     except JsonSchemaError as exc:
         raise SchemaParseError(message=f"Invalid schema for keyword(s) {sorted(sub_schema)}: {exc.message}") from exc
 
