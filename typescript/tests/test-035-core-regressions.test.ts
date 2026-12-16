@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { findFixturesRoot } from './spec-repo.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
   APCore,
@@ -143,6 +146,31 @@ describe('Public entry authorizer / EntryScope', () => {
     publicOpenWorld: false,
     allowedTargets: ['pub.read'],
     ...overrides,
+  });
+
+  const publicTargets = JSON.parse(
+    readFileSync(join(findFixturesRoot(), 'public_entry_targets.json'), 'utf8'),
+  ) as { test_cases: {
+    id: string; allowed_targets: string[];
+    descriptor_annotations?: { readonly: boolean; open_world: boolean };
+    expected: { allowed: boolean };
+  }[] };
+
+  it.each(publicTargets.test_cases)('$id', async (entryCase) => {
+    const registry = new Registry();
+    await registry.register('pub.read', {
+      description: 'Public read',
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      annotations: createAnnotations({ readonly: true, openWorld: false }),
+      execute: () => ({ ok: true }),
+    }, undefined, entryCase.descriptor_annotations ? { annotations: entryCase.descriptor_annotations } : undefined);
+    const entry = compileBoundEntry(registry, publicSpec({ allowedTargets: entryCase.allowed_targets }), Executor, {
+      auditSink: new InMemoryAuditSink(),
+    });
+    expect(entry.discover().items.length > 0).toBe(entryCase.expected.allowed);
+    const outcome = await entry.invoke('pub.read', {});
+    expect(outcome).toMatchObject({ status: entryCase.expected.allowed ? 'succeeded' : 'denied' });
   });
 
   it('confirms the exact remote scope and registry while the bound entry is open', async () => {
@@ -797,5 +825,65 @@ describe('slot metadata and drain timers', () => {
     lease.release();
     expect(await drained).toBe(true);
     expect(timer.mock.calls[0][1]?.aborted).toBe(true);
+  });
+});
+
+
+describe('governed invocation input and context ownership', () => {
+  const schema = { type: 'object' };
+
+  it('hands the normalizer a detached copy before validation', async () => {
+    const registry = new Registry();
+    await registry.register('mod.normalize', {
+      description: 'Echo normalized input', inputSchema: schema, outputSchema: schema,
+      execute: (inputs: Record<string, unknown>) => inputs,
+    });
+    const executor = new Executor({
+      registry, auditSink: new InMemoryAuditSink(),
+      authorizer: new CallbackAuthorizer(() => ({ verdict: 'allow' })),
+      normalizers: [(_id, inputs) => {
+        (inputs.nested as { label: string }).label = 'normalized';
+        return inputs;
+      }],
+    });
+    const input = { nested: { label: 'original' } };
+    await expect(executor.call('mod.normalize', input)).resolves.toEqual({ nested: { label: 'normalized' } });
+    expect(input.nested.label).toBe('original');
+  });
+
+  const fixture = JSON.parse(
+    readFileSync(join(findFixturesRoot(), 'idempotency_key_ownership.json'), 'utf8'),
+  ) as {
+    test_cases: {
+      id: string;
+      parent_key: string;
+      child_key: string;
+      expected: { outer: string; implicit: null; explicit: string };
+    }[];
+  };
+
+  it.each(fixture.test_cases)('$id', async (testCase) => {
+    const registry = new Registry();
+    const sink = new InMemoryAuditSink();
+    const executor = new Executor({
+      registry, auditSink: sink, authorizer: new CallbackAuthorizer(() => ({ verdict: 'allow' })),
+    });
+    await registry.register('mod.inner', {
+      description: 'Return current key', inputSchema: schema, outputSchema: schema,
+      execute: (_inputs: unknown, context: Context) => ({ key: context.idempotencyKey }),
+    });
+    await registry.register('mod.outer', {
+      description: 'Invoke a child twice', inputSchema: schema, outputSchema: schema,
+      async execute(_inputs: unknown, context: Context) {
+        const implicit = await executor.invoke('mod.inner', {}, context);
+        const explicit = await executor.invoke('mod.inner', {}, context.withIdempotencyKey(testCase.child_key));
+        return { outer: context.idempotencyKey, implicit: implicit.idempotencyKey, explicit: explicit.idempotencyKey };
+      },
+    });
+    const output = await executor.call('mod.outer', {}, Context.create().withIdempotencyKey(testCase.parent_key));
+    const expected = testCase.expected;
+    expect(output).toEqual(expected);
+    expect(sink.records.filter((r) => r.moduleId === 'mod.inner').map((r) => r.idempotencyKey))
+      .toEqual([expected.implicit, expected.implicit, expected.explicit, expected.explicit]);
   });
 });

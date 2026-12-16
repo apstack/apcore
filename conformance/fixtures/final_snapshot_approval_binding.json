@@ -17,6 +17,30 @@
   },
   "test_cases": [
     {
+      "id": "pending_audit_confirmation_requires_matching_attempt_and_receipt",
+      "audit_confirmations": [
+        {"grant_attempt_id": "", "attempt_id": "", "receipt": null},
+        {"grant_attempt_id": "attempt-1", "attempt_id": "attempt-1", "receipt": "receipt-1"},
+        {"grant_attempt_id": "attempt-1", "attempt_id": "attempt-1", "receipt": "receipt-1"},
+        {"grant_attempt_id": "attempt-1", "attempt_id": "attempt-1", "receipt": "receipt-2"}
+      ],
+      "expected": {"confirmations": [false, true, true, false]}
+    },
+    {
+      "id": "approval_scope_uses_trusted_delegation_and_effective_scopes",
+      "live_requires_approval": true,
+      "handler_mode": "approve",
+      "identity_chain": ["alice", "service", "agent"],
+      "identity_attrs_scopes": ["orders:write"],
+      "expected": {
+        "delegation_chain": ["alice", "service", "agent"],
+        "authority_scopes": ["orders:read"],
+        "error_code": null,
+        "approval_requests": 1,
+        "module_starts": 1
+      }
+    },
+    {
       "id": "live_or_registry_merge_live_true_meta_false_requires_approval",
       "live_requires_approval": true,
       "registry_requires_approval": false,

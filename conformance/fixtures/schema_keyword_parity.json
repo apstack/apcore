@@ -8,6 +8,36 @@
   },
   "test_cases": [
     {
+      "id": "nested_closed_object_without_declared_properties",
+      "schema": {"type": "object", "properties": {"v": {"type": "object", "additionalProperties": false}}, "required": ["v"]},
+      "input": {"v": {"unexpected": 1}},
+      "expected_valid": false
+    },
+    {
+      "id": "nested_map_preserves_value_constraints",
+      "schema": {"type": "object", "properties": {"v": {"type": "object", "additionalProperties": {"type": "string", "minLength": 2}}}, "required": ["v"]},
+      "input": {"v": {"label": "x"}},
+      "expected_valid": false
+    },
+    {
+      "id": "nested_map_accepts_union_values",
+      "schema": {"type": "object", "properties": {"v": {"type": "object", "additionalProperties": {"type": ["string", "integer"]}}}, "required": ["v"]},
+      "input": {"v": {"label": "two", "count": 2}},
+      "expected_valid": true
+    },
+    {
+      "id": "type_array_preserves_multiple_of_for_numeric_member",
+      "description": "A numeric value must satisfy multipleOf when type also permits null.",
+      "schema": {
+        "type": "object",
+        "properties": {"v": {"type": ["number", "null"], "multipleOf": 2}},
+        "required": ["v"]
+      },
+      "input": {"v": 3},
+      "expected_valid": false,
+      "expected_keyword": "multipleOf"
+    },
+    {
       "id": "type_array_accepts_first_member",
       "description": "A `type` array is a union of all its members, not just the first.",
       "schema": {

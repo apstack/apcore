@@ -65,12 +65,11 @@ export function containsNeedsEvaluator(schema: Record<string, unknown>): boolean
 /** True when *schema* carries at least one keyword this module enforces. */
 export function hasApplicatorKeyword(schema: Record<string, unknown>): boolean {
   const properties = schema['properties'];
-  const type = schema['type'];
   return (
     APPLICATOR_KEYWORDS.some((keyword) => keyword in schema) || containsNeedsEvaluator(schema) ||
     ['minLength', 'maxLength', 'pattern'].some((keyword) => keyword in schema) ||
     needsOwnProperties(schema) ||
-    (typeof schema['multipleOf'] === 'number' && (type === undefined || type === 'integer' || type === 'number')) ||
+    typeof schema['multipleOf'] === 'number' ||
     (Array.isArray(schema.required) && schema.required.some((key) =>
       !isPlainObject(properties) || !Object.hasOwn(properties, key) || Object.hasOwn(Object.prototype, key)))
   );

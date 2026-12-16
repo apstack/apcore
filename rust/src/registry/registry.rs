@@ -658,12 +658,16 @@ impl DrainGuard<'_> {
             .is_some_and(|current| Arc::ptr_eq(current, &self.references))
     }
 
-    fn detach(&self) -> Option<(RemovedRegistration, RemovalCompletion)> {
+    fn detach(
+        &self,
+        slots: &ParkingLotMutex<SlotReloadState>,
+    ) -> Option<(RemovedRegistration, RemovalCompletion)> {
         let mut core = self.core.write();
         if !self.refers_to_current_registration(&core) {
             return None;
         }
         let removed = core.remove_module(self.name)?;
+        slots.lock().detach_registration(self.name);
         core.pending_removals
             .entry(self.name.to_owned())
             .or_default()
@@ -1016,6 +1020,23 @@ struct SlotReloadState {
     tokens: HashMap<GenerationHandle, HashMap<u64, crate::cancel::CancelToken>>,
     commit_tokens: HashMap<GenerationHandle, HashMap<u64, crate::cancel::CancelToken>>,
     drain_notifiers: HashMap<GenerationHandle, Arc<tokio::sync::Notify>>,
+}
+
+impl SlotReloadState {
+    // Called while the registration is detached under the core write lock.
+    // Existing handle-qualified leases keep their own state until release.
+    fn detach_registration(&mut self, module_id: &str) {
+        for ((module, _), generation) in &mut self.generations {
+            if module == module_id {
+                *generation += 1;
+            }
+        }
+        self.disabled.retain(|(module, _)| module != module_id);
+        self.closed_admissions
+            .retain(|(module, _)| module != module_id);
+        self.reservations
+            .retain(|(module, _), _| module != module_id);
+    }
 }
 
 /// RAII guard for an in-flight Step 8 admission commit (NOT an execution lease).
@@ -1614,7 +1635,7 @@ impl Registry {
             let Some(registration) = core.remove_module(name) else {
                 return Ok(false);
             };
-            self.bump_all_slot_generations(name);
+            self.slot_state.lock().detach_registration(name);
             references.state.lock().removal = Some(PendingRemoval {
                 core: Arc::downgrade(&self.core),
                 name: name.to_string(),
@@ -2552,8 +2573,7 @@ impl Registry {
                 "Force-unloading module after timeout"
             );
         }
-        let (removed, completion) = guard.detach()?;
-        self.bump_all_slot_generations(name);
+        let (removed, completion) = guard.detach(&self.slot_state)?;
         Some((removed, clean, completion))
     }
 
@@ -3163,20 +3183,6 @@ impl Registry {
         st.generations.insert(key, next);
     }
 
-    fn bump_all_slot_generations(&self, module_id: &str) {
-        let mut st = self.slot_state.lock();
-        let keys: Vec<(String, String)> = st
-            .generations
-            .keys()
-            .filter(|(m, _)| m == module_id)
-            .cloned()
-            .collect();
-        for key in keys {
-            let next = st.generations.get(&key).copied().unwrap_or(0) + 1;
-            st.generations.insert(key, next);
-        }
-    }
-
     /// Atomically resolve `(module, descriptor, handle)` for a single slot under lock.
     pub fn resolve_slot_snapshot(
         &self,
@@ -3765,6 +3771,7 @@ pub(super) struct RegistryShutdown {
 #[derive(Clone)]
 struct RemovalResources {
     core: Arc<RwLock<RegistryCore>>,
+    slot_state: Arc<ParkingLotMutex<SlotReloadState>>,
     callbacks: Arc<RwLock<CallbackMap>>,
     observers: ObserverRegistry,
 }
@@ -3799,6 +3806,7 @@ impl Registry {
     fn removal_resources(&self) -> RemovalResources {
         RemovalResources {
             core: Arc::clone(&self.core),
+            slot_state: Arc::clone(&self.slot_state),
             callbacks: Arc::clone(&self.callbacks),
             observers: self.core_observers.clone(),
         }
@@ -4121,7 +4129,7 @@ impl RemovalResources {
         plan: DrainPlan,
     ) {
         let drained = self.drain(operation, index, &guard, plan).await;
-        let Some((removed, _completion)) = guard.detach() else {
+        let Some((removed, _completion)) = guard.detach(&self.slot_state) else {
             finish_module(operation, index, LifecycleOutcome::Absent);
             return;
         };

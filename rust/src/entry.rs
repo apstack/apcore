@@ -124,7 +124,7 @@ pub struct EntrySpec {
     pub public_open_world: Option<bool>,
     pub public_allow_open_world: bool,
     pub public_resource_scope: Option<String>,
-    pub allowed_targets: Vec<String>,
+    pub allowed_targets: Option<Vec<String>>,
     pub policy_revision: String,
     pub revocation_epoch: u64,
     pub partition_revocation_epochs: HashMap<String, u64>,
@@ -155,7 +155,7 @@ impl Default for EntrySpec {
             public_open_world: None,
             public_allow_open_world: false,
             public_resource_scope: None,
-            allowed_targets: Vec::new(),
+            allowed_targets: None,
             policy_revision: "0".to_string(),
             revocation_epoch: 0,
             partition_revocation_epochs: HashMap::new(),
@@ -445,11 +445,10 @@ pub fn compile_entry_scope(spec: &EntrySpec) -> Result<EntryScope, ModuleError> 
         multi_tenant: spec.multi_tenant,
         access_source,
         audit_mode: effective_audit,
-        allowed_targets: if spec.allowed_targets.is_empty() {
-            None
-        } else {
-            Some(spec.allowed_targets.iter().cloned().collect())
-        },
+        allowed_targets: spec
+            .allowed_targets
+            .as_ref()
+            .map(|targets| targets.iter().cloned().collect()),
         policy_revision: spec.policy_revision.clone(),
         revocation_epoch: spec.revocation_epoch,
         partition_revocation_epochs: spec.partition_revocation_epochs.clone(),
@@ -646,17 +645,20 @@ fn public_target_allowed(
     if scope.mode != EntryAccessMode::Public {
         return true;
     }
-    let (Some(live_ann), Some(desc_ann)) = (live, descriptor) else {
+    let Some(live_ann) = live else {
         return false;
     };
-    let merged = crate::module::ModuleAnnotations::governance_union(Some(live_ann), Some(desc_ann));
+    let merged = crate::module::ModuleAnnotations::governance_union(Some(live_ann), descriptor);
     let requires_approval = merged.as_ref().is_some_and(|a| a.requires_approval)
         || request.is_some_and(|a| a.requires_approval);
     let destructive =
         merged.as_ref().is_some_and(|a| a.destructive) || request.is_some_and(|a| a.destructive);
-    let readonly = live_ann.readonly && desc_ann.readonly && request.is_none_or(|a| a.readonly);
-    let open_world =
-        live_ann.open_world || desc_ann.open_world || request.is_some_and(|a| a.open_world);
+    let readonly = live_ann.readonly
+        && descriptor.is_none_or(|a| a.readonly)
+        && request.is_none_or(|a| a.readonly);
+    let open_world = live_ann.open_world
+        || descriptor.is_some_and(|a| a.open_world)
+        || request.is_some_and(|a| a.open_world);
     if !readonly || destructive || requires_approval {
         return false;
     }

@@ -557,7 +557,7 @@ impl ApprovalAuditCoordinator for ScopedApprovalStore {
                 reason: Some("Unknown approval record".to_string()),
             });
         };
-        if rec.attempt_id != attempt_id {
+        if attempt_id.is_empty() || rec.attempt_id != attempt_id {
             return Ok(AuditGateConfirmResult {
                 confirmed: false,
                 gate_state: rec.audit_gate,
@@ -584,7 +584,9 @@ impl ApprovalAuditCoordinator for ScopedApprovalStore {
         }
         match rec.audit_gate {
             ApprovalAuditGateState::Confirmed => {
-                if rec.confirmed_audit_id.as_deref() == Some(audit_id) {
+                if rec.confirmed_audit_id.as_deref() == Some(audit_id)
+                    && rec.confirmed_receipt.as_deref() == receipt
+                {
                     Ok(AuditGateConfirmResult {
                         confirmed: true,
                         gate_state: ApprovalAuditGateState::Confirmed,
@@ -594,7 +596,7 @@ impl ApprovalAuditCoordinator for ScopedApprovalStore {
                     Ok(AuditGateConfirmResult {
                         confirmed: false,
                         gate_state: ApprovalAuditGateState::Confirmed,
-                        reason: Some("Conflicting audit_id for already-confirmed gate".to_string()),
+                        reason: Some("Conflicting audit acknowledgment".to_string()),
                     })
                 }
             }

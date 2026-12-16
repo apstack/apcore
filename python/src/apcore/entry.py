@@ -9,7 +9,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any, Literal, Mapping
 
@@ -90,7 +90,7 @@ class EntrySpec:
     public_open_world: bool | None = None
     public_allow_open_world: bool = False
     public_resource_scope: str | None = None
-    allowed_targets: tuple[str, ...] = ()
+    allowed_targets: tuple[str, ...] | None = None
     open_world_grants: tuple[PublicOpenWorldGrant, ...] = ()
     policy_revision: str = "0"
     revocation_epoch: int = 0
@@ -304,7 +304,7 @@ def compile_entry_scope(spec: EntrySpec) -> EntryScope:
         multi_tenant=spec.multi_tenant,
         access_source=access_source,
         audit_mode=effective_audit,
-        allowed_targets=frozenset(spec.allowed_targets) if spec.allowed_targets else None,
+        allowed_targets=frozenset(spec.allowed_targets) if spec.allowed_targets is not None else None,
         open_world_grants=grants_map,
         policy_revision=spec.policy_revision,
         revocation_epoch=spec.revocation_epoch,
@@ -450,18 +450,32 @@ def _public_target_allowed(
     return True
 
 
+def _merge_public_annotations(live: Any, declared: Any) -> Any:
+    from apcore.schema.annotations import governance_union
+
+    live_annotations = governance_union(live, None)
+    declared_annotations = governance_union(declared, None)
+    merged = governance_union(live_annotations, declared_annotations)
+    if merged is None or live_annotations is None or declared_annotations is None:
+        return merged
+    return replace(
+        merged,
+        readonly=live_annotations.readonly and declared_annotations.readonly,
+        open_world=live_annotations.open_world or declared_annotations.open_world,
+    )
+
+
 def _resolve_effective_annotations(
     registry: Any, module_id: str, version_hint: str | None = None
 ) -> tuple[Any, str] | None:
     from apcore.module import ModuleAnnotations
-    from apcore.schema.annotations import governance_union
 
     try:
         module, desc, handle = registry.resolve_slot_snapshot(module_id, version_hint=version_hint)
     except Exception:
         return None
     declared = getattr(desc, "annotations", None) if desc is not None else None
-    merged = governance_union(getattr(module, "annotations", None), declared)
+    merged = _merge_public_annotations(getattr(module, "annotations", None), declared)
     if not isinstance(merged, ModuleAnnotations):
         merged = ModuleAnnotations()
     version = (
@@ -480,15 +494,9 @@ def _merge_live_annotations(
 ) -> tuple[Any, str | None]:
     resolved = _resolve_effective_annotations(registry, module_id, version)
     if resolved is None:
-        return annotations, version
+        return None, version
     live_ann, resolved_version = resolved
-    from apcore.module import ModuleAnnotations
-    from apcore.schema.annotations import governance_union
-
-    merged = governance_union(live_ann, annotations) if annotations is not None else live_ann
-    if not isinstance(merged, ModuleAnnotations):
-        merged = ModuleAnnotations()
-    return merged, (version or resolved_version)
+    return _merge_public_annotations(live_ann, annotations), resolved_version
 
 
 def _target_allowed_by_scope(

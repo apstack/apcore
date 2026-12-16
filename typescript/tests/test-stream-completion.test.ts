@@ -297,6 +297,24 @@ describe('streamWithCompletion', () => {
     });
   });
 
+  it('reports an unacknowledged outcome audit when a consumer closes after a chunk', async () => {
+    const client = GovernedAPCore.inMemory({
+      authorizer: new AllowAllAuthorizer(),
+      auditSink: { record: entry => ({ acknowledged: entry.phase === 'intent' }) },
+    });
+    await client.register(moduleId, {
+      ...moduleDefinition,
+      async *stream() { yield { nested: { a: 1 } }; },
+    });
+    const stream = client.streamWithCompletion(moduleId);
+    await expect(stream.chunks.next()).resolves.toMatchObject({ done: false });
+    await expect(stream.close()).rejects.toMatchObject({ code: 'AUDIT_POST_COMMIT_FAILED' });
+    await expect(stream.completion).resolves.toMatchObject({
+      reason: 'failed', auditStatus: 'post_commit_failed', errorCode: 'AUDIT_POST_COMMIT_FAILED',
+      retryable: false,
+    });
+  });
+
   it('does not start validation or produce output when the audit reservation fails', async () => {
     const client = GovernedAPCore.inMemory({
       authorizer: new AllowAllAuthorizer(),
@@ -411,6 +429,7 @@ interface CompletionCase {
       'timeout_during_after' | 'cancel_during_after';
     chunks: Chunk[];
     max_merge_depth?: number;
+    retryable_error?: boolean;
   };
   expected: {
     reason: StreamCompletionReason;
@@ -418,6 +437,9 @@ interface CompletionCase {
     output_validation: StreamStepOutcome;
     middleware_after: StreamStepOutcome;
     error_code: string | null;
+    retryable?: boolean;
+    execution_state?: string;
+    audit_status?: string;
     execution_count: number;
     chunks: Chunk[];
   };
@@ -480,7 +502,7 @@ describe('conformance: governed stream_completion', () => {
           yield* chunks;
           if (input.action === 'timeout_after_first') await blocked;
           if (input.action === 'fail_after_first' || input.action === 'recover_after_first') {
-            throw new ModuleExecuteError(moduleId, 'stream failure');
+            throw new ModuleExecuteError(moduleId, 'stream failure', { retryable: input.retryable_error });
           }
         },
       });
@@ -512,6 +534,11 @@ describe('conformance: governed stream_completion', () => {
       expect(completion.outputValidation).toEqual(expected.output_validation);
       expect(completion.middlewareAfter).toEqual(expected.middleware_after);
       expect(completion.errorCode).toEqual(expected.error_code);
+      if ('retryable' in expected) {
+        expect(completion.retryable).toBe(expected.retryable);
+        expect(completion.executionState).toBe(expected.execution_state);
+        expect(completion.auditStatus).toBe(expected.audit_status);
+      }
       expect(executionCount).toEqual(expected.execution_count);
       expect(actualChunks).toEqual(expected.chunks);
     } finally {

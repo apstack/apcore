@@ -69,8 +69,8 @@ pub struct RedactionConfig {
     /// pattern that matched nothing, redacting in Python and TypeScript and
     /// leaving PLAINTEXT here, with no warning (#117 section 1).
     field_patterns: Vec<String>,
-    /// Plain substring patterns, pre-normalized via [`normalize_key_for_match`].
-    field_substrings: Vec<String>,
+    /// Plain substring patterns in normalized and separator-free forms.
+    field_substrings: Vec<(String, String)>,
     value_patterns: Vec<Regex>,
     max_regex_scan_length: Option<usize>,
     replacement: String,
@@ -152,7 +152,9 @@ impl RedactionConfig {
         if key.contains(['*', '?']) {
             self.field_patterns.push(key.to_lowercase());
         } else {
-            self.field_substrings.push(normalize_key_for_match(key));
+            let normalized = normalize_key_for_match(key);
+            let compact = normalized.replace('_', "");
+            self.field_substrings.push((normalized, compact));
         }
     }
 
@@ -226,7 +228,7 @@ impl RedactionConfig {
     /// to both sides (PROTOCOL_SPEC 10.6.1 clause 1). Bare substrings are
     /// evaluated against the normalized form (lower-cased, `-`/whitespace
     /// mapped to `_`, and an `_` inserted at every `lowercase->uppercase`
-    /// boundary so `AccessKey` matches `access_key`).
+    /// boundary), or the separator-free form so `ACCESSKEY` matches `access_key`.
     #[must_use]
     pub fn field_matches(&self, name: &str) -> bool {
         // Both sides are folded: the patterns at construction, the name here.
@@ -240,9 +242,13 @@ impl RedactionConfig {
             return false;
         }
         let normalized = normalize_key_for_match(name);
+        let compact = normalized.replace('_', "");
         self.field_substrings
             .iter()
-            .any(|sub| normalized.contains(sub))
+            .any(|(pattern, compact_pattern)| {
+                normalized.contains(pattern)
+                    || (!compact_pattern.is_empty() && compact.contains(compact_pattern))
+            })
     }
 
     /// Check whether a string must be redacted by the regex rules.

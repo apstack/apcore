@@ -491,7 +491,7 @@ class TestGovernanceRecords:
         assert record.caller_id is None
         assert record.trace_id
 
-    def test_acl_denial_audits_only_the_outcome_in_preflight(self, registry: Registry) -> None:
+    def test_acl_denial_does_not_audit_preflight(self, registry: Registry) -> None:
         audit = InMemoryAuditSink()
         events = []
         executor = Executor(registry, authorizer=DenyAllAuthorizer(), audit_sink=audit)
@@ -499,10 +499,7 @@ class TestGovernanceRecords:
         report = executor.validate("orders.list_orders", {})
         assert not report.valid
         assert [error["code"] for error in report.errors] == ["ACL_DENIED"]
-        [record] = audit.records
-        assert record.phase == "outcome"
-        assert record.approval_status == "not_required"
-        assert record.redacted_inputs is None
+        assert not audit.records
         assert not events
 
 

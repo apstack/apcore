@@ -26,6 +26,7 @@ from apcore import (
     Executor,
     ExecutorSettings,
     FakeClock,
+    Identity,
     InMemoryAuditSink,
     InMemoryApprovalHandler,
     ModuleAnnotations,
@@ -36,7 +37,7 @@ from apcore import (
     safe_check_visibility,
 )
 from apcore import governed
-from apcore.approval_scope import ApprovalScope, canonicalize_authority_scope
+from apcore.approval_scope import ApprovalScope, ScopedApprovalStore, canonicalize_authority_scope
 from apcore.authorizer import AccessDecision, VisibilityDecision
 from apcore._post_validation_policy import _argument_digest
 from apcore.perception import (
@@ -304,6 +305,22 @@ async def test_approval_gate(case: dict[str, Any]) -> None:
 @pytest.mark.parametrize("case", load_fixture(APPROVAL_FIXTURE)["test_cases"], ids=case_ids(APPROVAL_FIXTURE))
 async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
     expected = case["expected"]
+    if "audit_confirmations" in case:
+        store = ScopedApprovalStore()
+        correlations: dict[str, str] = {}
+        confirmed = []
+        for attempt in case["audit_confirmations"]:
+            key = attempt["grant_attempt_id"]
+            if key not in correlations:
+                _, correlations[key] = store.create_pending_grant(
+                    binding=None, attempt_id=key, required_audit=True
+                )
+            result = await store.confirm_approval_audit(
+                correlations[key], attempt["attempt_id"], "audit-1", attempt["receipt"]
+            )
+            confirmed.append(result.confirmed)
+        assert confirmed == expected["confirmations"]
+        return
     contract = load_fixture(APPROVAL_FIXTURE)["driver_contract"]
     module_id = contract["module_id"]
     module_version = contract["module_version"]
@@ -377,6 +394,11 @@ async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
         async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
             nonlocal approval_requests
             approval_requests += 1
+            if "delegation_chain" in expected:
+                assert request.binding.scope is not None
+                authority = request.binding.scope.authority_scope
+                assert list(authority.delegation_chain) == expected["delegation_chain"]
+                assert list(authority.scopes) == expected["authority_scopes"]
             return await inner_handler.request_approval(request)
 
         async def verify_approval(
@@ -445,7 +467,15 @@ async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
         assert consume_calls == expected["consume_attempts"]
         return
 
-    outcome = await exe.invoke(module_id, call_inputs, Context.create(clock=clock))
+    identity = None
+    if chain := case.get("identity_chain"):
+        identity = Identity(chain[0], scopes=("orders:read", "orders:write"))
+        for actor in chain[1:]:
+            identity = identity.delegate(
+                Identity(actor, attrs={"scopes": case["identity_attrs_scopes"]}),
+                ("orders:read",),
+            )
+    outcome = await exe.invoke(module_id, call_inputs, Context.create(identity, clock=clock))
     assert (outcome.error.code if outcome.error else None) == expected["error_code"]
     assert starts == expected["module_starts"]
     if "approval_requests" in expected:
@@ -608,7 +638,31 @@ async def test_registry_generation_replace(case: dict[str, Any]) -> None:
     reg = Registry()
     action = case["action"]
 
-    if action == "same_version_replace":
+    if action == "reregister_disabled":
+        reg.register(module_id, DummyMod(), version=case["version"])
+        reg.disable(module_id)
+        assert reg.unregister(module_id)
+        reg.register(module_id, DummyMod(), version=case["version"])
+        handle = reg.current_generation_handle(module_id)
+        assert reg.is_enabled(module_id) is expected["enabled"]
+        try:
+            with reg.acquire_generation_lease(handle):
+                admitted = True
+        except ModuleError:
+            admitted = False
+        assert admitted is expected["admitted"]
+
+    elif action == "drain_with_additional_lease":
+        reg.register(module_id, DummyMod(), version=case["version"])
+        handle = reg.current_generation_handle(module_id)
+        with reg.acquire_generation_lease(handle):
+            drain = asyncio.create_task(reg.wait_for_drain(handle))
+            await asyncio.sleep(0)
+            with reg.acquire_generation_lease(handle):
+                assert not drain.done()
+        assert await asyncio.wait_for(drain, timeout=1) is expected["drained"]
+
+    elif action == "same_version_replace":
         reg.register(module_id, DummyMod("a"), metadata={"version": case["version"]})
         res = reg.begin_reload(module_id)
         new_handle = reg.commit_replace(res, DummyMod("b"))
@@ -889,8 +943,7 @@ async def test_governed_public_paths_preflight_discovery_stream_and_hardening() 
     assert preview_called is False
     assert exe_deny.list_callable(Context.create()).items == ()
     assert exe_deny.get_callable_descriptor("demo.public", Context.create()) is None
-    # Pre-admission denial emits terminal outcome audit without unvalidated inputs
-    assert any(r.phase == "outcome" and r.auth_phase == "pre_execute" and r.redacted_inputs is None for r in deny_sink.records)
+    assert deny_sink.records == []
 
     # 2. Stream blocked by governed Authorizer
     with pytest.raises(ModuleError) as s_err:
@@ -898,6 +951,8 @@ async def test_governed_public_paths_preflight_discovery_stream_and_hardening() 
             pass
     assert s_err.value.code == "ACL_DENIED"
     assert stream_started is False
+    # Actual invocations still audit pre-admission denial without unvalidated inputs.
+    assert any(r.phase == "outcome" and r.auth_phase == "pre_execute" and r.redacted_inputs is None for r in deny_sink.records)
 
     # 3. Phase 2 allow_conditional rejected with POLICY_EVALUATION_ERROR
     exe_bad_p2 = Executor(

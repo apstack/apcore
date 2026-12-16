@@ -58,7 +58,7 @@ class _NativeModule(_FallbackModule):
             yield dict(item)
         action = self.case["action"]
         if action in {"fail_after_first", "recover_after_first"}:
-            raise ModuleExecuteError("fixture.stream")
+            raise ModuleExecuteError("fixture.stream", retryable=self.case.get("retryable_error"))
         if action == "timeout_after_first":
             await asyncio.Event().wait()
 
@@ -144,6 +144,10 @@ async def test_stream_completion_shared_contract(case: dict[str, Any]) -> None:
         "middleware_after"
     ]
     assert completion.error_code == expected["error_code"]
+    if "retryable" in expected:
+        assert completion.retryable is expected["retryable"]
+        assert completion.execution_state == expected["execution_state"]
+        assert completion.audit_status == expected["audit_status"]
     assert module.execution_count == expected["execution_count"]
     assert chunks == expected["chunks"]
     if action not in {"cancel_after_first", "cancel_during_after"}:

@@ -272,7 +272,7 @@ export class ScopedApprovalStore implements ApprovalAuditCoordinator {
   ): Promise<AuditGateConfirmResult> {
     const rec = this._byCorrelation.get(correlationId);
     if (!rec) return { confirmed: false, gateState: 'failed', reason: 'Unknown correlationId' };
-    if (rec.attemptId !== attemptId) {
+    if (!attemptId || rec.attemptId !== attemptId) {
       return { confirmed: false, gateState: rec.auditGate, reason: 'Mismatched attemptId' };
     }
     if (!auditId) {
@@ -286,8 +286,10 @@ export class ScopedApprovalStore implements ApprovalAuditCoordinator {
       };
     }
     if (rec.auditGate === 'confirmed') {
-      if (rec.confirmedAuditId === auditId) return { confirmed: true, gateState: 'confirmed' };
-      return { confirmed: false, gateState: 'confirmed', reason: 'Conflicting auditId' };
+      if (rec.confirmedAuditId === auditId && rec.confirmedReceipt === receipt) {
+        return { confirmed: true, gateState: 'confirmed' };
+      }
+      return { confirmed: false, gateState: 'confirmed', reason: 'Conflicting audit acknowledgment' };
     }
     if (rec.auditGate === 'not_required') return { confirmed: true, gateState: 'not_required' };
     if (rec.auditGate === 'failed') {

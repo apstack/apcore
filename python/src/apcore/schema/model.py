@@ -850,9 +850,15 @@ class SchemaModelCompiler:
             return self.generate_model(prop_schema, f"{parent_name}_{prop_name}", root=root)
         annotation: Any = dict[str, Any]
         additional = prop_schema.get("additionalProperties")
-        if isinstance(additional, dict) and "type" in additional:
-            value_type = _scalar_annotation(additional["type"])
-            annotation = dict[str, value_type]  # type: ignore[valid-type]
+        # The enclosing applicator already checks additional properties when
+        # pattern properties or unevaluated properties participate.
+        if (additional is False or additional) and not any(
+            keyword in prop_schema for keyword in ("patternProperties", "unevaluatedProperties")
+        ):
+            assertion = _make_schema_assertion(
+                {"additionalProperties": additional}, plain_data=True
+            )
+            annotation = Annotated[annotation, BeforeValidator(assertion)]
         return _with_property_count(annotation, prop_schema)
 
     def _handle_array(self, prop_schema: dict[str, Any], prop_name: str, parent_name: str, root: dict[str, Any]) -> Any:

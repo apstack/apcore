@@ -2054,7 +2054,10 @@ class Registry:
         # Advance all slot generations for mid and cancel in-flight commit tokens so
         # no stale Step 8 admission can lease or dispatch a removed registration.
         for sk in [k for k in self._slot_generations if k[0] == mid]:
-            self._slot_generations[sk] = self._slot_generations[sk] + 1
+            self._slot_generations[sk] += 1
+            self._slot_disabled.discard(sk)
+            self._slot_closed_admissions.discard(sk)
+            self._slot_reservations.pop(sk, None)
         for gh in [h for h in self._gen_commit_tokens if h.module_id == mid]:
             for tok in self._gen_commit_tokens.pop(gh, ()):
                 tok.cancel("host_shutdown")
@@ -2498,7 +2501,6 @@ class Registry:
             if cancel_token is not None:
                 self._gen_tokens.setdefault(handle, set()).add(cancel_token)
                 self._invocation_tokens.setdefault(lease_gen, set()).add(cancel_token)
-            self._gen_drain_events.pop(handle, None)
         try:
             yield handle
         finally:

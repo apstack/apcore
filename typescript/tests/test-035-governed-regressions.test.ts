@@ -188,7 +188,7 @@ describe('governed stream acknowledgement and cancellation', () => {
     });
     const stream = executor.streamWithCompletion('mod.resfail', {});
     await expect(stream.chunks.next()).rejects.toMatchObject({
-      code: 'RESOURCE_ACQUISITION_FAILED',
+      code: 'RESOURCE_ACQUISITION_FAILED', retryable: false,
     });
     const completion = await stream.completion;
     expect(completion).toMatchObject({
@@ -288,10 +288,11 @@ describe('Step 9 deadline recheck and UnitOfWork rollback semantics', () => {
         return {};
       },
     });
+    const audit = new InMemoryAuditSink();
     const executor = new Executor({
       registry,
       authorizer: allow,
-      auditSink: new InMemoryAuditSink(),
+      auditSink: audit,
       clock,
       settings: { globalTimeoutMs: 10 },
       resourceFactories: [{
@@ -313,7 +314,10 @@ describe('Step 9 deadline recheck and UnitOfWork rollback semantics', () => {
     if (timeout) {
       clock.advance(10);
       await expect(call).resolves.toMatchObject({
-        commitState: 'unknown', error: { code: 'MODULE_TIMEOUT' },
+        executionState: 'unknown', commitState: 'unknown', error: { code: 'MODULE_TIMEOUT' },
+      });
+      expect(audit.records.find(({ phase }) => phase === 'outcome')).toMatchObject({
+        executionState: 'unknown', errorCode: 'MODULE_TIMEOUT',
       });
       expect(rollback).not.toHaveBeenCalled();
       expect(registry.activeLeases(registry.currentGenerationHandle(moduleId)!)).toBe(1);

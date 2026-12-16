@@ -150,8 +150,9 @@
     },
     {
       "id": "producer_fails_after_partial_chunk",
-      "input": {"mode":"native","validation":"pass","after":"pass","action":"fail_after_first","chunks":[{"value":1}]},
-      "expected": {"reason":"failed","output":null,"output_validation":{"status":"skipped","reason":"not_reached"},"middleware_after":{"status":"skipped","reason":"not_reached"},"error_code":"MODULE_EXECUTE_ERROR","execution_count":1,"chunks":[{"value":1}]}
+      "input": {"mode":"native","validation":"pass","after":"pass","action":"fail_after_first","retryable_error":true,"chunks":[{"value":1}]},
+      "expected": {"reason":"failed","output":null,"output_validation":{"status":"skipped","reason":"not_reached"},"middleware_after":{"status":"skipped","reason":"not_reached"},"error_code":"MODULE_EXECUTE_ERROR","execution_count":1,"chunks":[{"value":1}]},
+      "governed_expected": {"execution_state":"executed","audit_status":"recorded","retryable":false}
     },
     {
       "id": "producer_recovery_chunk_keeps_failure",

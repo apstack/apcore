@@ -575,14 +575,9 @@ fn derive_invocation_context(parent: &Context<Value>, module_id: &str) -> Contex
     if exec_ctx.caller_id.is_none() {
         exec_ctx.caller_id.clone_from(&parent.caller_id);
     }
-    if let Some(key) = parent.idempotency_key() {
-        // §5.3: only inherit an idempotency key explicitly supplied for the
-        // incoming invocation; a nested module call must not silently reuse
-        // its parent's key.
-        if parent.runtime.idempotency_key_depth == Some(parent.call_chain.len()) {
-            exec_ctx.runtime.idempotency_key = Some(key.to_string());
-            exec_ctx.runtime.idempotency_key_depth = Some(parent.call_chain.len());
-        }
+    if let Some(key) = parent.idempotency_key_for_invocation() {
+        exec_ctx.runtime.idempotency_key = Some(key.to_string());
+        exec_ctx.runtime.idempotency_key_depth = Some(parent.call_chain.len());
     }
     let derived_token = parent
         .cancel_token
@@ -2230,25 +2225,12 @@ async fn admit_steps_7_and_8(
                         .collect()
                 })
                 .unwrap_or_default();
-            let mut scopes: Vec<String> = ident
-                .attrs()
-                .get("scopes")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if let Some(verified_scopes) = ident.scopes() {
-                scopes.extend(verified_scopes.iter().cloned());
-            }
-            let mut delegation_chain: Vec<String> = Vec::new();
-            let mut cur_parent = ident.on_behalf_of();
-            while let Some(parent) = cur_parent {
-                delegation_chain.push(parent.id().to_string());
-                cur_parent = parent.on_behalf_of();
-            }
+            let scopes = ident.scopes().unwrap_or_default().iter().cloned();
+            let mut delegation_chain: Vec<String> = ident
+                .lineage()
+                .map(|actor| actor.id().to_string())
+                .collect();
+            delegation_chain.reverse();
             let mut constraints = std::collections::BTreeMap::new();
             if let Some(issuer) = ident.issuer().filter(|s| !s.is_empty()) {
                 constraints.insert("issuer".to_string(), Value::String(issuer.to_string()));
@@ -3535,8 +3517,15 @@ async fn settle_outcome(
     }
 
     if let Some(rec) = recorder {
-        let effective_retryable = if audit_status != AuditStatus::Recorded
-            && execution_state != ExecutionState::NotExecuted
+        let effective_retryable = if execution_state != ExecutionState::NotExecuted
+            || !matches!(audit_status, AuditStatus::Recorded | AuditStatus::Disabled)
+            || !matches!(
+                commit_state,
+                CommitState::NotApplicable | CommitState::NotStarted
+            )
+            || !err_code
+                .as_deref()
+                .is_some_and(|code| crate::outcome::RETRYABLE_CANDIDATE_CODES.contains(&code))
         {
             Some(false)
         } else {
@@ -3947,7 +3936,7 @@ pub(crate) async fn run_governed_call_with_trace_managed(
 
         let (
             mut execution_state,
-            module_outcome,
+            mut module_outcome,
             mut module_output,
             mut module_error,
             close_reason,
@@ -4005,6 +3994,11 @@ pub(crate) async fn run_governed_call_with_trace_managed(
                     timeout_ms,
                 ) {
                     release_guard.set_close_reason(interruption_close_reason(&error));
+                    module_outcome = if error.code == ErrorCode::ExecutionCancelled {
+                        ModuleOutcome::Cancelled
+                    } else {
+                        ModuleOutcome::Error
+                    };
                     module_error = Some(error.with_retryable(false));
                     module_output = None;
                 }
@@ -4120,7 +4114,11 @@ pub async fn run_governed_preflight(
         .unwrap_or_else(|| Arc::new(SystemClock::new()));
     let start_ms = clock.monotonic_ms();
     let attempt_id = format!("att-{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
-    let mut exec_ctx = derive_invocation_context(context, module_id);
+    let mut validation_context = context.clone();
+    validation_context.runtime.audit_capture = None;
+    let mut exec_ctx = derive_invocation_context(&validation_context, module_id);
+    let mut validation_config = config.clone();
+    validation_config.audit_disabled = true;
     apply_global_timeout(&mut exec_ctx, &clock, settings.global_timeout);
     let mut checks = vec![PreflightCheckResult {
         check: "module_id".to_string(),
@@ -4132,7 +4130,7 @@ pub async fn run_governed_preflight(
     let mut pre_admission_granted = false;
     match admit_steps_1_to_6(
         registry,
-        config,
+        &validation_config,
         settings,
         module_id,
         inputs,
@@ -4215,22 +4213,20 @@ pub async fn run_governed_preflight(
                 })),
                 warnings: vec![],
             });
-            // `requires_approval` is a module property, not an outcome of the
-            // denial: a caller must still learn that the module is gated even
-            // though this admission was refused. Preflight therefore projects
-            // the same OR-merged annotations (live + descriptor) and policy
-            // requirement as the accepted path, without running the module.
-            let merged_ann = registry.governance_annotations(module_id);
-            let module_requires_approval = merged_ann
-                .as_ref()
-                .is_some_and(|annotations| annotations.requires_approval);
-            let policy_requires_approval = ExecutionPolicy::effective(config.policy.as_deref())
-                .resolve(module_id, merged_ann.as_ref())
-                .needs_approval;
+            // Preserve the advisory requirement on schema failure only after
+            // unconditional pre-admission has allowed access to this target.
+            let requires_approval =
+                pre_admission_granted && err.code == ErrorCode::SchemaValidationError && {
+                    let merged_ann = registry.governance_annotations(module_id);
+                    merged_ann.as_ref().is_some_and(|ann| ann.requires_approval)
+                        || ExecutionPolicy::effective(config.policy.as_deref())
+                            .resolve(module_id, merged_ann.as_ref())
+                            .needs_approval
+                };
             PreflightResult {
                 valid: false,
                 checks,
-                requires_approval: module_requires_approval || policy_requires_approval,
+                requires_approval,
                 predicted_changes: vec![],
             }
         }

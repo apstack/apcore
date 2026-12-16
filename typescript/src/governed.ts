@@ -74,7 +74,8 @@ import {
   SchemaValidationError,
 } from './errors.js';
 import { finishCall, setGovernedDuration, trackExecution } from './execution-lifetime.js';
-import { authorityKeyOf } from './identity.js';
+import { authorityKeyOf, identityLineage } from './identity.js';
+import { RETRYABLE_CANDIDATE_CODES } from './outcome.js';
 import {
   type Change,
   DEFAULT_ANNOTATIONS,
@@ -1114,7 +1115,7 @@ async function admitSteps1To6(params: {
   let normalized = businessInputs;
   try {
     for (const normalizer of config.normalizers) {
-      normalized = normalizer(moduleId, normalized, context);
+      normalized = normalizer(moduleId, structuredClone(normalized), context);
     }
     if (
       context.callerId !== initialCallerId ||
@@ -1459,14 +1460,8 @@ async function admitSteps7And8(params: {
   const rawPermissions = Array.isArray(identAttrs['permissions'])
     ? identAttrs['permissions'].map(String)
     : [];
-  const rawScopes = Array.isArray(identAttrs['scopes']) ? identAttrs['scopes'].map(String) : [];
-  const rawChain = Array.isArray((ident as { delegationChain?: unknown[] } | null)?.delegationChain)
-    ? ((ident as { delegationChain?: unknown[] }).delegationChain ?? []).map((hop) =>
-        typeof hop === 'object' && hop !== null && 'subject' in hop
-          ? String((hop as { subject: unknown }).subject)
-          : String(hop),
-      )
-    : [];
+  const rawScopes = ident?.scopes ?? [];
+  const rawChain = identityLineage(ident).reverse().map((actor) => actor.id);
   const authConstraints: Record<string, unknown> = {};
   if (
     ident &&
@@ -2643,7 +2638,7 @@ async function openStep9Resources(params: {
       undefined,
       err instanceof Error ? err : undefined,
       context.traceId,
-      true,
+      false,
     );
   }
 
@@ -2987,7 +2982,10 @@ async function settleOutcome(params: {
 
   if (params.stream?.observation) {
     const effRetryable =
-      auditStatus !== 'recorded' && executionState !== 'not_executed'
+      executionState !== 'not_executed' ||
+      (auditStatus !== 'recorded' && auditStatus !== 'disabled') ||
+      (commitState !== 'not_applicable' && commitState !== 'not_started') ||
+      errCode === null || !RETRYABLE_CANDIDATE_CODES.includes(errCode)
         ? false
         : finalError instanceof ModuleError && typeof finalError.retryable === 'boolean'
           ? finalError.retryable
@@ -3128,7 +3126,7 @@ export async function runGovernedCall(params: {
 
   const derivedToken = new CancelToken(context.cancelToken);
   const execCtx = applyGlobalTimeout(
-    context.child(moduleId, derivedToken).withIdempotencyKey(context.idempotencyKey),
+    context._governedChild(moduleId, derivedToken),
     clock,
     params.globalTimeoutMs ?? 0,
   );
@@ -3445,7 +3443,7 @@ export async function runGovernedPreflight(params: {
   const attemptId = `att-${uuidV4().replace(/-/g, '').slice(0, 16)}`;
   const derivedToken = new CancelToken(context.cancelToken);
   const execCtx = applyGlobalTimeout(
-    context.child(moduleId, derivedToken).withIdempotencyKey(context.idempotencyKey),
+    context._governedChild(moduleId, derivedToken),
     clock,
     params.globalTimeoutMs ?? 0,
   );
@@ -3587,7 +3585,7 @@ export async function* runGovernedStream(params: {
   const attemptId = `att-${uuidV4().replace(/-/g, '').slice(0, 16)}`;
   const derivedToken = new CancelToken(context.cancelToken);
   const execCtx = applyGlobalTimeout(
-    context.child(moduleId, derivedToken).withIdempotencyKey(context.idempotencyKey),
+    context._governedChild(moduleId, derivedToken),
     clock,
     params.globalTimeoutMs ?? 0,
   );

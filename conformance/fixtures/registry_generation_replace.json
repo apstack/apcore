@@ -7,6 +7,18 @@
   },
   "test_cases": [
     {
+      "id": "reregister_after_disabled_registration_starts_enabled",
+      "action": "reregister_disabled",
+      "version": "1.0.0",
+      "expected": {"enabled": true, "admitted": true}
+    },
+    {
+      "id": "drain_observes_additional_lease_before_zero",
+      "action": "drain_with_additional_lease",
+      "version": "1.0.0",
+      "expected": {"drained": true}
+    },
+    {
       "id": "same_version_replace_increments_generation",
       "action": "same_version_replace",
       "version": "1.0.0",

@@ -464,6 +464,18 @@ interface TargetGovernanceOverride {
   readonly version?: string | null;
 }
 
+function mergePublicAnnotations(live: unknown, declared: unknown): ScopeGovernanceAnnotations {
+  const liveAnnotations = governanceUnion(live, null);
+  const declaredAnnotations = governanceUnion(declared, null);
+  const merged = governanceUnion(liveAnnotations, declaredAnnotations);
+  if (merged === null || liveAnnotations === null || declaredAnnotations === null) return merged;
+  return {
+    ...merged,
+    readonly: liveAnnotations.readonly && declaredAnnotations.readonly,
+    openWorld: liveAnnotations.openWorld || declaredAnnotations.openWorld,
+  };
+}
+
 function resolveTargetGovernance(
   registry: BoundEntryRegistryLike,
   moduleId: string,
@@ -498,20 +510,17 @@ function resolveTargetGovernance(
     }
   }
 
-  const hasOverrideAnnotations =
-    override !== undefined && Object.prototype.hasOwnProperty.call(override, 'annotations');
-  if (descriptor === null && liveAnnotations === null && !hasOverrideAnnotations) {
-    return null;
-  }
-  const declared = hasOverrideAnnotations
-    ? override.annotations
-    : slotVersion === null && typeof registry.getDeclaredAnnotations === 'function'
-      ? registry.getDeclaredAnnotations(moduleId)
-      : (descriptor?.annotations ?? null);
-  const annotations = governanceUnion(liveAnnotations, declared) as ScopeGovernanceAnnotations;
+  if (descriptor === null && liveAnnotations === null) return null;
+  const declared = slotVersion === null && typeof registry.getDeclaredAnnotations === 'function'
+    ? registry.getDeclaredAnnotations(moduleId)
+    : descriptor?.annotations;
+  const annotations = mergePublicAnnotations(
+    mergePublicAnnotations(liveAnnotations, declared),
+    override?.annotations,
+  );
   return {
     annotations,
-    version: override?.version ?? slotVersion ?? descriptor?.version ?? '1.0.0',
+    version: slotVersion ?? descriptor?.version ?? override?.version ?? '1.0.0',
   };
 }
 

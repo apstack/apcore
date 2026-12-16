@@ -397,6 +397,7 @@ class Context(Generic[T]):
     _execution_scope: AsyncExitStack | None = field(default=None, init=False, repr=False, compare=False)
     _invocation_data: dict[str, Any] | None = field(default=None, init=False, repr=False, compare=False)
     _governed_duration_ms: int | None = field(default=None, init=False, repr=False, compare=False)
+    _idempotency_key_depth: int | None = field(default=None, init=False, repr=False, compare=False)
     _governed_deadline_ms: int | None = field(default=None, init=False, repr=False, compare=False)
     _local_parent_span: Any = field(default=None, init=False, repr=False, compare=False)
     _parent_sampled: bool | None = field(default=None, init=False, repr=False, compare=False)
@@ -683,6 +684,17 @@ class Context(Generic[T]):
             services=None,
             cancel_token=None,
         )
+
+    def _idempotency_key_for_invocation(self) -> str | None:
+        # An invocation can expose its own key without passing it to the next call.
+        if self._idempotency_key_depth in (None, len(self.call_chain)):
+            return self.idempotency_key
+        return None
+
+    def _governed_child(self, module_id: str) -> Context[T]:
+        child = self.child(module_id, idempotency_key=self._idempotency_key_for_invocation())
+        child._idempotency_key_depth = len(self.call_chain)
+        return child
 
     def child(self, target_module_id: str, *, idempotency_key: str | None = None) -> Context[T]:
         """Create a child Context for calling a target module.

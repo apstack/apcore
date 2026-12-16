@@ -748,6 +748,9 @@ export class Registry {
     for (const key of [...this._slotGenerations.keys()]) {
       if (key.startsWith(prefix)) {
         this._slotOverrides.delete(key);
+        this._slotDisabled.delete(key);
+        this._slotClosedAdmissions.delete(key);
+        this._slotReservations.delete(key);
         this._slotGenerations.set(key, (this._slotGenerations.get(key) ?? 0) + 1);
       }
     }

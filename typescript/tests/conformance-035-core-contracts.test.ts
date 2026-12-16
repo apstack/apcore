@@ -38,7 +38,8 @@ import {
   type CancelReason,
   type ApprovalHandler,
 } from '../src/index.js';
-import { canonicalizeAuthorityScope, createApprovalScope } from '../src/approval-scope.js';
+import { canonicalizeAuthorityScope, createApprovalScope, ScopedApprovalStore } from '../src/approval-scope.js';
+import { Identity } from '../src/identity.js';
 import { sha256Hex } from '../src/utils/sha256.js';
 import { SchemaValidator } from '../src/schema/validator.js';
 import type { OutcomeObserver } from '../src/resources.js';
@@ -377,6 +378,27 @@ describe('final_snapshot_approval_binding.json', () => {
     it(String(tc['id']), async () => {
       const expected = tc['expected'] as Record<string, unknown>;
 
+      if (Array.isArray(tc['audit_confirmations'])) {
+        const store = new ScopedApprovalStore();
+        const correlations = new Map<string, string>();
+        const confirmed: boolean[] = [];
+        const confirmations = tc['audit_confirmations'] as {
+          grant_attempt_id: string; attempt_id: string; receipt: string | null;
+        }[];
+        for (const attempt of confirmations) {
+          const key = attempt.grant_attempt_id;
+          let correlation = correlations.get(key);
+          if (correlation === undefined) {
+            correlation = store.createPendingGrant({ binding: null, attemptId: key, requiredAudit: true }).correlationId;
+            correlations.set(key, correlation);
+          }
+          const result = await store.confirmApprovalAudit(correlation, attempt.attempt_id, 'audit-1', attempt.receipt);
+          confirmed.push(result.confirmed);
+        }
+        expect(confirmed).toEqual(expected['confirmations']);
+        return;
+      }
+
       let starts = 0;
       let credentialLeaked = false;
       let verifyCalls = 0;
@@ -443,6 +465,10 @@ describe('final_snapshot_approval_binding.json', () => {
       const spyHandler: ApprovalHandler = {
         async requestApproval(request: ApprovalRequest): Promise<ApprovalResult> {
           approvalRequests += 1;
+          if ('delegation_chain' in expected) {
+            expect(request.binding?.scope?.authorityScope.delegationChain).toEqual(expected['delegation_chain']);
+            expect(request.binding?.scope?.authorityScope.scopes).toEqual(expected['authority_scopes']);
+          }
           return await innerHandler.requestApproval(request);
         },
         async verifyApproval(
@@ -524,7 +550,15 @@ describe('final_snapshot_approval_binding.json', () => {
         return;
       }
 
-      const outcome = await exe.invoke(moduleId, callInputs, Context.create().withClock(clock));
+      const chain = tc['identity_chain'] as string[] | undefined;
+      let identity: Identity | null = null;
+      if (chain) {
+        identity = new Identity(chain[0]!, 'user', [], {}, { scopes: ['orders:read', 'orders:write'] });
+        for (const id of chain.slice(1)) {
+          identity = identity.delegate(new Identity(id, 'user', [], { scopes: tc['identity_attrs_scopes'] }), ['orders:read']);
+        }
+      }
+      const outcome = await exe.invoke(moduleId, callInputs, Context.create(identity).withClock(clock));
       expect(outcome.error?.code ?? null).toBe(expected['error_code']);
       expect(starts).toBe(expected['module_starts']);
       if ('approval_requests' in expected) expect(approvalRequests).toBe(expected['approval_requests']);
@@ -887,7 +921,31 @@ describe('registry_generation_replace.json', () => {
       const reg = new Registry();
       const action = String(tc['action']);
 
-      if (action === 'same_version_replace') {
+      if (action === 'reregister_disabled') {
+        await reg.register(moduleId, makeMod('a'), String(tc['version']));
+        reg.disable(moduleId);
+        expect(reg.unregister(moduleId)).toBe(true);
+        await reg.register(moduleId, makeMod('b'), String(tc['version']));
+        expect(reg.isEnabled(moduleId)).toBe(expected['enabled']);
+        let admitted = false;
+        try {
+          const lease = reg.acquireGenerationLease(reg.currentGenerationHandle(moduleId));
+          admitted = true;
+          lease.release();
+        } catch (error) {
+          if (!(error instanceof ModuleError)) throw error;
+        }
+        expect(admitted).toBe(expected['admitted']);
+      } else if (action === 'drain_with_additional_lease') {
+        await reg.register(moduleId, makeMod('a'), String(tc['version']));
+        const handle = reg.currentGenerationHandle(moduleId);
+        const first = reg.acquireGenerationLease(handle);
+        const drain = reg.waitForDrain(handle);
+        const second = reg.acquireGenerationLease(handle);
+        second.release();
+        first.release();
+        expect(await drain).toBe(expected['drained']);
+      } else if (action === 'same_version_replace') {
         await reg.register(moduleId, makeMod('a'), String(tc['version']));
         const res = reg.beginReload(moduleId);
         const newHandle = reg.commitReplace(res, makeMod('b'));

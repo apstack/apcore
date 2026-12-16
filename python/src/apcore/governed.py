@@ -10,7 +10,7 @@ import logging
 import threading
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -80,6 +80,7 @@ from apcore.errors import (
     SchemaValidationError,
 )
 from apcore.module import ModuleAnnotations, PreflightCheckResult, PreflightResult, PreviewResult
+from apcore.outcome import RETRYABLE_CANDIDATE_CODES
 from apcore.pipeline import PipelineTrace, StepResult, StepTrace
 from apcore.policy import ExecutionPolicy, strip_approval_token
 from apcore.registry.registry import GenerationHandle, Registry
@@ -1355,25 +1356,8 @@ async def _admit_steps_7_and_8(
 
     raw_roles = tuple(getattr(ident, "roles", ()) or ()) if ident is not None else ()
     raw_perms = ident_attrs.get("permissions") or ()
-    ident_scopes = getattr(ident, "scopes", None) if ident is not None else None
-    raw_scopes = ident_scopes if ident_scopes is not None else (ident_attrs.get("scopes") or ())
-    raw_chain = getattr(ident, "delegation_chain", None)
-    if raw_chain is None and ident is not None and callable(getattr(ident, "_lineage", None)):
-        try:
-            raw_chain = tuple(reversed(ident._lineage()))
-        except Exception:
-            raw_chain = ()
-    if isinstance(raw_chain, (list, tuple)):
-        def _hop_id(hop: Any) -> str:
-            if hasattr(hop, "id"):
-                return str(hop.id)
-            if isinstance(hop, Mapping) and "id" in hop:
-                return str(hop["id"])
-            return str(getattr(hop, "subject", hop))
-
-        delegation_chain = tuple(_hop_id(hop) for hop in raw_chain)
-    else:
-        delegation_chain = ()
+    raw_scopes = ident.scopes or () if ident is not None else ()
+    delegation_chain = tuple(hop.id for hop in reversed(ident._lineage())) if ident is not None else ()
     auth_constraints: dict[str, Any] = {}
     issuer = getattr(ident, "issuer", None)
     if issuer:
@@ -1385,7 +1369,7 @@ async def _admit_steps_7_and_8(
     authority_scope = canonicalize_authority_scope(
         permissions=[str(p) for p in raw_perms] if isinstance(raw_perms, (list, tuple, set, frozenset)) else (),
         roles=[str(r) for r in raw_roles],
-        scopes=[str(s) for s in raw_scopes] if isinstance(raw_scopes, (list, tuple, set, frozenset)) else (),
+        scopes=raw_scopes,
         delegation_chain=delegation_chain,
         constraints=auth_constraints,
     )
@@ -2593,7 +2577,12 @@ async def _settle_outcome(
     if audit_observer is not None:
         eff_retryable: bool | None = (
             False
-            if (audit_status_str != "recorded" and execution_state != "not_executed")
+            if (
+                execution_state != "not_executed"
+                or audit_status_str not in {"recorded", "disabled"}
+                or commit_state not in {"not_applicable", "not_started"}
+                or err_code not in RETRYABLE_CANDIDATE_CODES
+            )
             else (getattr(final_error, "retryable", None) if isinstance(final_error, ModuleError) else None)
         )
         audit_observer(
@@ -3034,7 +3023,7 @@ async def run_governed_call(
     recorder = record_step if trace is not None else None
     attempt_id = f"att-{uuid.uuid4().hex[:16]}"
     derived_token = context.cancel_token.child() if context.cancel_token is not None else CancelToken()
-    exec_ctx = context.child(module_id, idempotency_key=context.idempotency_key)
+    exec_ctx = context._governed_child(module_id)
     context._claim_audit_capture(exec_ctx)
     if exec_ctx.caller_id is None and context.caller_id is not None:
         exec_ctx.caller_id = context.caller_id
@@ -3380,7 +3369,7 @@ async def run_governed_preflight(
     start_ms = clock.monotonic_ms()
     attempt_id = f"att-{uuid.uuid4().hex[:16]}"
     derived_token = context.cancel_token.child() if context.cancel_token is not None else CancelToken()
-    exec_ctx = context.child(module_id, idempotency_key=context.idempotency_key)
+    exec_ctx = context._governed_child(module_id)
     if exec_ctx.caller_id is None and context.caller_id is not None:
         exec_ctx.caller_id = context.caller_id
     exec_ctx.cancel_token = derived_token
@@ -3390,7 +3379,7 @@ async def run_governed_preflight(
     try:
         module, merged_ann, _handle, snapshot, p1_dec, p2_dec, _cred = await _admit_steps_1_to_6(
             registry=registry,
-            config=config,
+            config=replace(config, audit_disabled=True, audit_sink=None),
             module_id=module_id,
             inputs=inputs,
             context=exec_ctx,
@@ -3584,7 +3573,7 @@ async def run_governed_stream(
     stream_outcome_observers = tuple(config.outcome_observers)
     attempt_id = f"att-{uuid.uuid4().hex[:16]}"
     derived_token = context.cancel_token.child() if context.cancel_token is not None else CancelToken()
-    exec_ctx = context.child(module_id, idempotency_key=context.idempotency_key)
+    exec_ctx = context._governed_child(module_id)
     context._claim_audit_capture(exec_ctx)
     if exec_ctx.caller_id is None and context.caller_id is not None:
         exec_ctx.caller_id = context.caller_id

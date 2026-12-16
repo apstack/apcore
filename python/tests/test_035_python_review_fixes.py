@@ -60,6 +60,23 @@ from apcore.resources import (
 )
 
 
+from conformance.canonical_fixtures import load_fixture
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", load_fixture("public_entry_targets.json")["test_cases"], ids=lambda case: case["id"])
+async def test_public_entry_target_contract(case: dict[str, Any]) -> None:
+    registry = Registry()
+    module = _EchoModule(ModuleAnnotations(readonly=True, open_world=False))
+    declared = case.get("descriptor_annotations")
+    registry.register("pub.read", module, metadata={"annotations": declared} if declared else None)
+    entry = _public_bound(registry, tuple(case["allowed_targets"]))
+    expected = case["expected"]
+    assert bool(entry.discover().items) is expected["allowed"]
+    outcome = await entry.invoke("pub.read", {})
+    assert (outcome.status == "succeeded") is expected["allowed"]
+
+
 class _EchoModule:
     description = "echo"
     input_schema = {"type": "object"}
@@ -1344,4 +1361,36 @@ async def test_pending_acquisition_retains_capacity_until_cleanup(kind: str, tim
     assert module.calls == 0
     assert events == ["unknown"] + (["begin", "rollback"] if kind == "begin" else []) + [
         "timeout" if timeout else "cancelled", "release",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", load_fixture("idempotency_key_ownership.json")["test_cases"], ids=lambda case: case["id"]
+)
+async def test_nested_invocation_uses_only_its_explicit_idempotency_key(case: dict[str, Any]) -> None:
+    class Inner(_EchoModule):
+        async def execute(self, inputs: dict[str, Any], context: Context[Any]) -> dict[str, Any]:
+            return {"key": context.idempotency_key}
+
+    class Outer(_EchoModule):
+        async def execute(self, inputs: dict[str, Any], context: Context[Any]) -> dict[str, Any]:
+            return {
+                "outer": context.idempotency_key,
+                "implicit": (await ex.invoke("mod.inner", {}, context)).idempotency_key,
+                "explicit": (await ex.invoke(
+                    "mod.inner", {}, context.child("mod.inner", idempotency_key=case["child_key"])
+                )).idempotency_key,
+            }
+
+    sink = InMemoryAuditSink()
+    reg = Registry()
+    reg.register("mod.outer", Outer())
+    reg.register("mod.inner", Inner())
+    ex = Executor(reg, authorizer=AllowAllAuthorizer(), audit_sink=sink)
+    output = await ex.call_async("mod.outer", {}, Context.create(idempotency_key=case["parent_key"]))
+    expected = case["expected"]
+    assert output == expected
+    assert [record.idempotency_key for record in sink.records if record.module_id == "mod.inner"] == [
+        expected["implicit"], expected["implicit"], expected["explicit"], expected["explicit"],
     ]

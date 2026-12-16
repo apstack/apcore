@@ -810,7 +810,9 @@ impl Executor {
             .unwrap_or_else(Context::<serde_json::Value>::anonymous);
         let (cap_ctx, capture) = base_ctx.with_audit_diagnostic_capture();
         let trace_id = cap_ctx.trace_id.clone();
-        let idem = cap_ctx.idempotency_key().map(ToOwned::to_owned);
+        let idem = cap_ctx
+            .idempotency_key_for_invocation()
+            .map(ToOwned::to_owned);
         let audit_disabled = self.governed_config.audit_disabled;
         let default_pre_commit = if self.governed_config.unit_of_work_factory.is_some() {
             crate::audit::CommitState::NotStarted

@@ -23,6 +23,7 @@ mod durable_input_spec;
 mod governed_client;
 mod post_validation_policy;
 mod realtime_context;
+mod static_allowlist_authorizer;
 
 #[derive(Default)]
 struct Report {

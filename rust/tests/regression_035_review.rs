@@ -451,8 +451,74 @@ fn public_spec(allowed: Vec<&str>, open_world: bool) -> EntrySpec {
         public_open_world: Some(open_world),
         public_allow_open_world: open_world,
         public_resource_scope: open_world.then(|| "public-scope".to_string()),
-        allowed_targets: allowed.into_iter().map(str::to_string).collect(),
+        allowed_targets: Some(allowed.into_iter().map(str::to_string).collect()),
         ..EntrySpec::default()
+    }
+}
+
+#[tokio::test]
+async fn public_entry_target_contract() {
+    let path = crate::conformance_env::find_fixtures_root().join("public_entry_targets.json");
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for case in fixture["test_cases"].as_array().unwrap() {
+        let registry = Arc::new(Registry::new());
+        let module_id = "pub.read";
+        let live = ModuleAnnotations {
+            readonly: true,
+            open_world: false,
+            ..Default::default()
+        };
+        let mut descriptor = descriptor(module_id, live.clone());
+        descriptor.annotations =
+            case.get("descriptor_annotations")
+                .map(|flags| ModuleAnnotations {
+                    readonly: flags["readonly"].as_bool().unwrap(),
+                    open_world: flags["open_world"].as_bool().unwrap(),
+                    ..Default::default()
+                });
+        registry
+            .register(
+                module_id,
+                Box::new(TestModule::new(live, |inputs, _| async move { Ok(inputs) })),
+                descriptor,
+            )
+            .unwrap();
+        let allowed = case["allowed_targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| id.as_str().unwrap())
+            .collect();
+        let entry = compile_bound_entry(
+            registry,
+            &public_spec(allowed, false),
+            None,
+            Some(Arc::new(InMemoryAuditSink::default())),
+            HashMap::new(),
+        )
+        .unwrap();
+        let expected = &case["expected"];
+        let observed = !entry
+            .discover(None, CapabilityQuery::default())
+            .unwrap()
+            .items
+            .is_empty();
+        assert_eq!(
+            json!(observed),
+            expected["allowed"],
+            "visibility for {}",
+            case["id"]
+        );
+        let outcome = entry
+            .invoke(module_id, json!({}), None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            json!(outcome.status == InvocationStatus::Succeeded),
+            expected["allowed"],
+            "invocation for {}",
+            case["id"]
+        );
     }
 }
 
@@ -719,7 +785,7 @@ fn inspect_scope_for_local_best_effort() -> EntryScope {
         mode: EntryAccessMode::Local,
         audit: AuditDeclaration::BestEffort,
         sink_present: true,
-        allowed_targets: vec!["other.module".to_string()],
+        allowed_targets: Some(vec!["other.module".to_string()]),
         ..EntrySpec::default()
     };
     compile_entry_scope(&spec).unwrap()
@@ -1552,7 +1618,18 @@ async fn streaming_chunks_validate_against_ref_defs_with_required_stripped() {
 
 #[tokio::test]
 async fn nested_child_calls_do_not_inherit_idempotency_key() {
-    let key = "root-key";
+    let path = crate::conformance_env::find_fixtures_root().join("idempotency_key_ownership.json");
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for case in fixture["test_cases"].as_array().unwrap() {
+        check_nested_idempotency_key(case).await;
+    }
+}
+
+async fn check_nested_idempotency_key(case: &Value) {
+    let key = case["parent_key"].as_str().unwrap();
+    let child_key = case["child_key"].as_str().unwrap().to_owned();
+    let expected = &case["expected"];
+    let seen_outcomes = Arc::new(Mutex::new(Vec::new()));
     let parent_child = Context::<Value>::anonymous().with_idempotency_key(key);
     assert!(parent_child.clone().child("x").idempotency_key().is_none());
 
@@ -1578,22 +1655,31 @@ async fn nested_child_calls_do_not_inherit_idempotency_key() {
     )
     .unwrap();
     let caller_seen = Arc::clone(&seen_caller);
+    let outcome_seen = Arc::clone(&seen_outcomes);
     reg.register_module(
         "demo.caller",
         Box::new(TestModule::new(
             ModuleAnnotations::default(),
             move |_, ctx| {
                 let seen = Arc::clone(&caller_seen);
+                let outcomes = Arc::clone(&outcome_seen);
+                let child_key = child_key.clone();
                 async move {
                     *seen.lock().unwrap() = ctx.idempotency_key().map(str::to_owned);
                     let executor = ctx.executor().unwrap();
-                    executor
-                        .call("demo.target", json!({"slot": 1}), Some(&ctx), None)
-                        .await?;
-                    let nested_ctx = ctx.clone().with_idempotency_key("nested-key");
-                    executor
-                        .call("demo.target", json!({"slot": 2}), Some(&nested_ctx), None)
-                        .await?;
+                    let implicit = executor
+                        .invoke("demo.target", json!({"slot": 1}), Some(&ctx), None)
+                        .await;
+                    assert!(implicit.error.is_none());
+                    let nested_ctx = ctx.clone().with_idempotency_key(child_key);
+                    let explicit = executor
+                        .invoke("demo.target", json!({"slot": 2}), Some(&nested_ctx), None)
+                        .await;
+                    assert!(explicit.error.is_none());
+                    outcomes
+                        .lock()
+                        .unwrap()
+                        .extend([implicit.idempotency_key, explicit.idempotency_key]);
                     Ok(json!({"ok": true}))
                 }
             },
@@ -1607,11 +1693,15 @@ async fn nested_child_calls_do_not_inherit_idempotency_key() {
         .call("demo.caller", json!({}), Some(&ctx), None)
         .await
         .unwrap();
-    assert_eq!(*seen_caller.lock().unwrap(), Some(key.to_string()));
+    assert_eq!(json!(*seen_caller.lock().unwrap()), expected["outer"]);
     let seen = seen_target.lock().unwrap().clone();
     assert_eq!(seen.len(), 2);
-    assert_eq!(seen[0], (1, None));
-    assert_eq!(seen[1], (2, Some("nested-key".to_string())));
+    assert_eq!(json!(seen[0]), json!([1, expected["implicit"]]));
+    assert_eq!(json!(seen[1]), json!([2, expected["explicit"]]));
+    let outcomes = seen_outcomes.lock().unwrap();
+    assert_eq!(outcomes.len(), 2);
+    assert_eq!(json!(outcomes[0]), expected["implicit"]);
+    assert_eq!(json!(outcomes[1]), expected["explicit"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1857,7 +1947,7 @@ fn entry_scope_compilation_enforces_mode_surface_rules() {
         sink_present: true,
         public_catalogue_state: PublicCatalogueState::ExactPublicReadonly,
         public_open_world: Some(false),
-        allowed_targets: vec!["pub.a".into()],
+        allowed_targets: Some(vec!["pub.a".into()]),
         ..EntrySpec::default()
     })
     .unwrap();
@@ -2574,6 +2664,15 @@ impl UnitOfWork for BorrowTrackedTransaction {
 
 #[tokio::test]
 async fn test_dispatch_seals_transaction_before_completing() {
+    check_transaction_borrow_settlement(false).await;
+}
+
+#[tokio::test]
+async fn interrupted_transaction_borrow_records_cancelled_outcome() {
+    check_transaction_borrow_settlement(true).await;
+}
+
+async fn check_transaction_borrow_settlement(cancel: bool) {
     let registry = Arc::new(Registry::new());
     let guard = apcore::ScopedBorrowGuard::new();
     let committed = Arc::new(AtomicBool::new(false));
@@ -2601,9 +2700,17 @@ async fn test_dispatch_seals_transaction_before_completing() {
         guard: guard.clone(),
         committed: committed.clone(),
     }));
+    let audit = Arc::new(InMemoryAuditSink::default());
+    governance.audit_sink = Some(audit.clone());
     let executor = Executor::in_memory_governed(registry, governance);
-    let running =
-        tokio::spawn(async move { executor.invoke("test.borrow", json!({}), None, None).await });
+    let token = apcore::CancelToken::new();
+    let mut context = Context::anonymous();
+    context.cancel_token = Some(token.clone());
+    let running = tokio::spawn(async move {
+        executor
+            .invoke("test.borrow", json!({}), Some(&context), None)
+            .await
+    });
     tokio::time::timeout(Duration::from_secs(2), async {
         while !guard.is_sealed() {
             assert!(
@@ -2617,6 +2724,21 @@ async fn test_dispatch_seals_transaction_before_completing() {
     .unwrap();
     assert!(!committed.load(Ordering::SeqCst));
     assert!(guard.try_borrow().is_err());
+    if cancel {
+        token.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), running)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(borrowed.lock().unwrap().take());
+        assert_eq!(result.commit_state, CommitState::Unknown);
+        assert!(!committed.load(Ordering::SeqCst));
+        let records = audit.records();
+        let terminal = records.last().unwrap();
+        assert_eq!(terminal.outcome, apcore::AuditOutcome::Cancelled);
+        assert_eq!(terminal.error_code.as_deref(), Some("EXECUTION_CANCELLED"));
+        return;
+    }
     drop(
         borrowed
             .lock()
@@ -3068,4 +3190,32 @@ async fn fallback_timeout_reports_the_step9_budget_including_resource_open() {
     assert_eq!(error.code, ErrorCode::ModuleTimeout);
     assert_eq!(error.details.get("timeout_ms"), Some(&json!(25)));
     assert_eq!(completion.await.reason, StreamEndReason::TimedOut);
+}
+
+#[tokio::test]
+async fn denied_preflight_neither_discloses_approval_nor_audits() {
+    let reg = Arc::new(Registry::new());
+    reg.register_module(
+        "mod.preflight",
+        Box::new(TestModule::new(
+            ModuleAnnotations {
+                requires_approval: true,
+                ..ModuleAnnotations::default()
+            },
+            |_, _| async { Ok(json!({})) },
+        )),
+    )
+    .unwrap();
+    let sink = Arc::new(InMemoryAuditSink::default());
+    let mut config = plain_gov();
+    config.audit_sink = Some(sink.clone());
+    config.authorizer = Some(Arc::new(apcore::authorizer::DenyAllAuthorizer::default()));
+    let executor = Executor::in_memory_governed(reg, config);
+    let result = executor
+        .validate("mod.preflight", &json!({}), None)
+        .await
+        .unwrap();
+    assert!(!result.valid);
+    assert!(!result.requires_approval);
+    assert!(sink.records().is_empty());
 }

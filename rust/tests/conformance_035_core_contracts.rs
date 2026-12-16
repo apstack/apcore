@@ -457,6 +457,7 @@ async fn test_two_phase_authorization_fixture() {
             verify_calls: Arc::default(),
             consume_calls: Arc::default(),
             barrier: None,
+            expected_authority: None,
         }));
 
         // Discard registration-time schema reads. Step 5 requests the input schema again.
@@ -578,6 +579,7 @@ struct SpyApprovalHandler {
     verify_calls: Arc<AtomicUsize>,
     consume_calls: Arc<AtomicUsize>,
     barrier: Option<Arc<tokio::sync::Barrier>>,
+    expected_authority: Option<(Value, Value)>,
 }
 
 #[async_trait]
@@ -594,6 +596,12 @@ impl ApprovalHandler for SpyApprovalHandler {
             assert_eq!(request.tags, ["reports"]);
         }
         assert!(request.annotations.requires_approval);
+        if let Some((chain, scopes)) = &self.expected_authority {
+            let binding = request.binding.as_ref().unwrap();
+            let authority = &binding.scope.as_ref().unwrap().authority_scope;
+            assert_eq!(json!(authority.delegation_chain), *chain);
+            assert_eq!(json!(authority.scopes), *scopes);
+        }
         self.approval_requests.fetch_add(1, Ordering::SeqCst);
         self.inner.request_approval(request).await
     }
@@ -668,6 +676,32 @@ async fn test_final_snapshot_approval_binding_fixture() {
     for case in fixture["test_cases"].as_array().unwrap() {
         let case_id = case["id"].as_str().unwrap();
         let expected = &case["expected"];
+
+        if let Some(confirmations) = case["audit_confirmations"].as_array() {
+            use apcore::approval_scope::{ApprovalAuditCoordinator, ScopedApprovalStore};
+
+            let store = ScopedApprovalStore::default();
+            let mut correlations = std::collections::HashMap::new();
+            let mut confirmed = Vec::new();
+            for attempt in confirmations {
+                let key = attempt["grant_attempt_id"].as_str().unwrap();
+                let correlation = correlations
+                    .entry(key)
+                    .or_insert_with(|| store.create_pending_grant(None, key, true, None, None).1);
+                let result = store
+                    .confirm_approval_audit(
+                        correlation,
+                        attempt["attempt_id"].as_str().unwrap(),
+                        "audit-1",
+                        attempt["receipt"].as_str(),
+                    )
+                    .await
+                    .unwrap();
+                confirmed.push(result.confirmed);
+            }
+            assert_eq!(json!(confirmed), expected["confirmations"], "{case_id}");
+            continue;
+        }
 
         let starts = Arc::new(AtomicUsize::new(0));
         let leaked = Arc::new(AtomicBool::new(false));
@@ -790,6 +824,9 @@ async fn test_final_snapshot_approval_binding_fixture() {
             verify_calls: verify_calls.clone(),
             consume_calls: consume_calls.clone(),
             barrier,
+            expected_authority: expected
+                .get("delegation_chain")
+                .map(|chain| (chain.clone(), expected["authority_scopes"].clone())),
         });
 
         let sink = Arc::new(InMemoryAuditSink::new(
@@ -873,7 +910,31 @@ async fn test_final_snapshot_approval_binding_fixture() {
             continue;
         }
 
-        let ctx = Context::anonymous().with_clock(clock.clone());
+        let ctx = if let Some(chain) = case["identity_chain"].as_array() {
+            let actor = |id: &Value| {
+                apcore::context::Identity::new(
+                    id.as_str().unwrap().into(),
+                    "user".into(),
+                    vec![],
+                    [("scopes".into(), case["identity_attrs_scopes"].clone())].into(),
+                )
+            };
+            let mut identity = actor(&chain[0])
+                .with_authority(
+                    Some(vec!["orders:read".into(), "orders:write".into()]),
+                    None,
+                )
+                .unwrap();
+            for id in &chain[1..] {
+                identity = identity
+                    .delegate(actor(id), vec!["orders:read".into()])
+                    .unwrap();
+            }
+            Context::new(identity)
+        } else {
+            Context::anonymous()
+        }
+        .with_clock(clock.clone());
         let result = exe.invoke(module_id, call_inputs, Some(&ctx), None).await;
         let err_code = result.error.as_ref().map(|e| e.code.as_str());
 
@@ -1341,6 +1402,58 @@ async fn test_registry_generation_replace_fixture() {
         let reg = Arc::new(Registry::new());
 
         match action {
+            "reregister_disabled" => {
+                let version = case["version"].as_str();
+                reg.register_versioned(
+                    module_id,
+                    Box::new(DummyGenMod { tag: "a".into() }),
+                    version,
+                    None,
+                )
+                .unwrap();
+                reg.disable(module_id).unwrap();
+                assert!(reg.unregister(module_id).unwrap());
+                reg.register_versioned(
+                    module_id,
+                    Box::new(DummyGenMod { tag: "b".into() }),
+                    version,
+                    None,
+                )
+                .unwrap();
+                let handle = reg.current_generation_handle(module_id, None).unwrap();
+                assert_eq!(
+                    json!(reg.is_slot_enabled(module_id, version).unwrap()),
+                    expected["enabled"],
+                    "{case_id}"
+                );
+                assert_eq!(
+                    json!(reg.acquire_generation_lease(&handle, None).is_ok()),
+                    expected["admitted"],
+                    "{case_id}"
+                );
+            }
+            "drain_with_additional_lease" => {
+                reg.register_versioned(
+                    module_id,
+                    Box::new(DummyGenMod { tag: "a".into() }),
+                    case["version"].as_str(),
+                    None,
+                )
+                .unwrap();
+                let handle = reg.current_generation_handle(module_id, None).unwrap();
+                let first = reg.acquire_generation_lease(&handle, None).unwrap();
+                let drain = reg.wait_for_drain(&handle, None, None);
+                tokio::pin!(drain);
+                assert!(futures_util::poll!(&mut drain).is_pending());
+                let second = reg.acquire_generation_lease(&handle, None).unwrap();
+                drop(second);
+                assert!(futures_util::poll!(&mut drain).is_pending());
+                drop(first);
+                let drained = tokio::time::timeout(std::time::Duration::from_secs(1), drain)
+                    .await
+                    .expect("drain must finish when both leases are released");
+                assert_eq!(json!(drained), expected["drained"], "{case_id}");
+            }
             "same_version_replace" => {
                 let ver = case["version"].as_str().unwrap();
                 reg.register_versioned(
