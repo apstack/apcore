@@ -93,6 +93,7 @@
       "concurrent_resumes": 2,
       "expected": {
         "successful_dispatches": 1,
+        "module_starts": 1,
         "denied_resumes": 1,
         "consume_attempts": 2
       }

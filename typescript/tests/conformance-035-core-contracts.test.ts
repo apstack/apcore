@@ -38,10 +38,33 @@ import {
   type CancelReason,
   type ApprovalHandler,
 } from '../src/index.js';
+import { canonicalizeAuthorityScope, createApprovalScope } from '../src/approval-scope.js';
+import { sha256Hex } from '../src/utils/sha256.js';
+import { SchemaValidator } from '../src/schema/validator.js';
 import type { OutcomeObserver } from '../src/resources.js';
 import { compileEntryScope } from '../src/entry.js';
 import type { ModuleDescriptor } from '../src/registry/types.js';
 import { findFixturesRoot } from './spec-repo.js';
+
+async function approvalScope(required: boolean, strict = true, revocationEpoch = 0) {
+  const approvalRequirementDigest = await sha256Hex(JSON.stringify({
+    ann_destructive: false,
+    ann_requires_approval: required,
+    needs_approval: required,
+    p1_metadata: null,
+    p1_requires: false,
+    p2_metadata: null,
+    p2_requires: false,
+    policy_requires: strict && required,
+  }));
+  return createApprovalScope({
+    entryId: 'default',
+    partitionId: 'default',
+    authorityScope: canonicalizeAuthorityScope({}),
+    approvalRequirementDigest,
+    revocationEpoch,
+  });
+}
 
 describe('governed authorization deadline', () => {
   async function setup(clock: FakeClock, authorizer: CallbackAuthorizer): Promise<Executor> {
@@ -181,8 +204,8 @@ describe('two_phase_authorization.json', () => {
       let starts = 0;
       let previewRan = false;
       let phase2Called = false;
-      let validationRan = false;
-      const approvalPrompted = false;
+      const approvalHandler = new InMemoryApprovalHandler('approved');
+      const prompt = vi.spyOn(approvalHandler, 'requestApproval');
 
       const mod = {
         description: 'Two-phase authz module',
@@ -219,14 +242,10 @@ describe('two_phase_authorization.json', () => {
         registry: reg,
         authorizer: auth,
         auditSink: new InMemoryAuditSink(),
-        normalizers: [
-          (_mid, inp) => {
-            validationRan = true;
-            return inp;
-          },
-        ],
+        approvalHandler,
       });
 
+      using validate = vi.spyOn(SchemaValidator.prototype, 'validate');
       let errCode: string | null = null;
       if (tc['entry'] === 'preview') {
         const pre = await exe.validate(
@@ -252,10 +271,10 @@ describe('two_phase_authorization.json', () => {
 
       expect(errCode).toBe(expected['error_code']);
       if ('module_starts' in expected) expect(starts).toBe(expected['module_starts']);
-      if ('validation_ran' in expected) expect(validationRan).toBe(expected['validation_ran']);
+      if ('validation_ran' in expected) expect(validate.mock.calls.some(([data]) => Object.hasOwn(data as object, 'amount'))).toBe(expected['validation_ran']);
       if ('preview_ran' in expected) expect(previewRan).toBe(expected['preview_ran']);
       if ('phase2_called' in expected) expect(phase2Called).toBe(expected['phase2_called']);
-      if ('approval_prompted' in expected) expect(approvalPrompted).toBe(expected['approval_prompted']);
+      if ('approval_prompted' in expected) expect(prompt.mock.calls.length > 0).toBe(expected['approval_prompted']);
     });
   }
 });
@@ -386,23 +405,6 @@ describe('final_snapshot_approval_binding.json', () => {
       const clock = new FakeClock(1000);
       const baseInputs: Record<string, unknown> = { amount: 42, secret: 's3cr3t' };
       const handle = reg.currentGenerationHandle(moduleId);
-      const { canonicalizeAuthorityScope, createApprovalScope } = await import('../src/approval-scope.js');
-      const { sha256Hex } = await import('../src/utils/sha256.js');
-      const liveReq = Boolean(tc['live_requires_approval']);
-      const regReq = Boolean(tc['registry_requires_approval']);
-      const strictPol = tc['execution_policy_strict'] !== false;
-      const reqDigest = await sha256Hex(
-        JSON.stringify({
-          ann_destructive: false,
-          ann_requires_approval: liveReq || regReq,
-          needs_approval: liveReq || regReq,
-          p1_metadata: null,
-          p1_requires: false,
-          p2_metadata: null,
-          p2_requires: false,
-          policy_requires: Boolean(strictPol && (liveReq || regReq)),
-        }),
-      );
       const innerHandler = new InMemoryApprovalHandler('approved');
       const supplyCred = tc['supply_credential'] as string | undefined;
       const mode = String(tc['handler_mode']);
@@ -416,13 +418,11 @@ describe('final_snapshot_approval_binding.json', () => {
         callerId: null,
         identityProjection: null,
         canonicalArgsDigest: await canonicalArgsDigest(baseInputs),
-        scope: createApprovalScope({
-          entryId: 'default',
-          partitionId: 'default',
-          authorityScope: canonicalizeAuthorityScope({}),
-          approvalRequirementDigest: reqDigest,
+        scope: await approvalScope(
+          Boolean(tc['live_requires_approval'] || tc['registry_requires_approval']),
+          tc['execution_policy_strict'] !== false,
           revocationEpoch,
-        }),
+        ),
       };
 
       if (supplyCred && [
@@ -517,6 +517,7 @@ describe('final_snapshot_approval_binding.json', () => {
         const results = await Promise.all(attempts);
         const successful = results.filter((r) => r === null).length;
         const denied = results.filter((r) => r === 'APPROVAL_DENIED').length;
+        expect(starts).toBe(expected['module_starts']);
         expect(successful).toBe(expected['successful_dispatches']);
         expect(denied).toBe(expected['denied_resumes']);
         expect(consumeCalls).toBe(expected['consume_attempts']);
@@ -536,9 +537,17 @@ describe('final_snapshot_approval_binding.json', () => {
       if ('approval_requests' in expected) expect(approvalRequests).toBe(expected['approval_requests']);
       if ('verify_calls' in expected) expect(verifyCalls).toBe(expected['verify_calls']);
       if ('consume_calls' in expected) expect(consumeCalls).toBe(expected['consume_calls']);
-      if ('credential_leaked_to_module' in expected) {
-        expect(credentialLeaked).toBe(expected['credential_leaked_to_module']);
+      if ('credential_leaked' in expected) {
+        expect(credentialLeaked).toBe(expected['credential_leaked']);
       }
+      if ('grant_consumed' in expected) {
+        const grant = await innerHandler.verifyApproval(supplyCred!, binding, clock.monotonicMs());
+        expect(grant.status === 'consumed').toBe(expected['grant_consumed']);
+      }
+      if ('execution_state' in expected) {
+        expect(sink.records.at(-1)?.executionState).toBe(expected['execution_state']);
+      }
+      if ('executed' in expected) expect(starts > 0).toBe(expected['executed']);
       if ('active_leases_after' in expected) {
         expect(reg.activeLeases(handle)).toBe(expected['active_leases_after']);
       }
@@ -711,6 +720,7 @@ describe('audit_side_effect_semantics.json', () => {
           callerId: null,
           identityProjection: null,
           canonicalArgsDigest: await canonicalArgsDigest(callInputs),
+          scope: await approvalScope(false),
         };
         handler.issueGrant('secret-resume-cred', binding, {
           status: 'approved',
@@ -790,10 +800,10 @@ describe('audit_side_effect_semantics.json', () => {
         expect(outcomeRec.redactedInputs?.['api_key']).toBe('***REDACTED***');
         expect(expected['sensitive_redacted']).toBe(true);
       }
-      if ('has_approval_correlation_id' in expected) {
+      if ('has_correlation_id' in expected) {
         const outcomes = recorded.filter((r) => r.phase === 'outcome');
         const outcomeRec = outcomes[outcomes.length - 1];
-        expect(Boolean(outcomeRec.approvalCorrelationId)).toBe(expected['has_approval_correlation_id']);
+        expect(outcomeRec.approvalCorrelationId === 'corr-public-123').toBe(expected['has_correlation_id']);
       }
     });
   }

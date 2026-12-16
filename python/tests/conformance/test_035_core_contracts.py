@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -32,6 +35,8 @@ from apcore import (
     deadline_race_error_code,
     safe_check_visibility,
 )
+from apcore import governed
+from apcore.approval_scope import ApprovalScope, canonicalize_authority_scope
 from apcore.authorizer import AccessDecision, VisibilityDecision
 from apcore._post_validation_policy import _argument_digest
 from apcore.perception import (
@@ -49,6 +54,31 @@ AUDIT_FIXTURE = "audit_side_effect_semantics.json"
 REGISTRY_FIXTURE = "registry_generation_replace.json"
 CANCEL_CLOCK_FIXTURE = "cancel_reason_and_clock.json"
 PERCEPTION_FIXTURE = "perception_pure_memory.json"
+
+
+def _approval_scope(required: bool, strict_pol: bool = True, revocation_epoch: int = 0) -> ApprovalScope:
+    req_payload = json.dumps(
+        {
+            "needs_approval": required,
+            "ann_requires_approval": required,
+            "ann_destructive": False,
+            "policy_requires": bool(strict_pol and required),
+            "p1_requires": False,
+            "p2_requires": False,
+            "p1_metadata": None,
+            "p2_metadata": None,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return ApprovalScope(
+        entry_id="default",
+        partition_id="default",
+        authority_scope=canonicalize_authority_scope(),
+        approval_requirement_digest=hashlib.sha256(req_payload.encode("utf-8")).hexdigest(),
+        revocation_epoch=revocation_epoch,
+    )
 
 
 @pytest.mark.asyncio
@@ -132,8 +162,7 @@ async def test_two_phase_authorization(case: dict[str, Any]) -> None:
     starts = 0
     preview_ran = False
     phase2_called = False
-    approval_prompted = False
-    validation_ran = False
+    approval = InMemoryApprovalHandler()
 
     class Mod:
         description = "Two-phase authz module"
@@ -152,11 +181,6 @@ async def test_two_phase_authorization(case: dict[str, Any]) -> None:
             del inputs, context
             preview_ran = True
             return {}
-
-    def normalizer(_mid: str, inp: dict[str, Any], _ctx: Context[Any]) -> dict[str, Any]:
-        nonlocal validation_ran
-        validation_ran = True
-        return inp
 
     async def auth_fn(req: Any) -> AccessDecision:
         nonlocal phase2_called
@@ -177,15 +201,21 @@ async def test_two_phase_authorization(case: dict[str, Any]) -> None:
         reg,
         authorizer=CallbackAuthorizer(auth_fn),
         audit_sink=InMemoryAuditSink(),
-        normalizers=[normalizer],
+        approval_handler=approval,
     )
 
     err_code: str | None = None
-    try:
-        await exe.call_async(module_id, case.get("inputs", {}), Context.create())
-    except ModuleError as exc:
-        err_code = exc.code
+    with (
+        patch.object(approval, "request_approval", wraps=approval.request_approval) as prompt,
+        patch.object(governed, "_validate_against_schema", wraps=governed._validate_against_schema) as validate,
+    ):
+        try:
+            await exe.call_async(module_id, case.get("inputs", {}), Context.create())
+        except ModuleError as exc:
+            err_code = exc.code
 
+    validation_ran = any(call.kwargs["label"] == "Input" for call in validate.call_args_list)
+    approval_prompted = prompt.called
     assert err_code == expected["error_code"]
     assert starts == expected["module_starts"]
     if "validation_ran" in expected:
@@ -307,39 +337,16 @@ async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
     clock = FakeClock(initial_monotonic_ms=1000)
     base_inputs = {"amount": 42, "secret": "s3cr3t"}
     handle = reg.current_generation_handle(module_id)
-    import hashlib
-    import json
-    from apcore.approval_scope import ApprovalScope, canonicalize_authority_scope
     from apcore.entry import EntrySpec, compile_entry_scope
 
     mode = case["handler_mode"]
     inner_handler = InMemoryApprovalHandler(default_decision="approved")
     revocation_epoch = inner_handler.bump_revocation_epoch("default") if mode == "rebind_partition_epoch" else 0
 
-    live_req = bool(case.get("live_requires_approval", False))
-    reg_req = bool(case.get("registry_requires_approval", False))
-    strict_pol = bool(case.get("execution_policy_strict", True))
-    req_payload = json.dumps(
-        {
-            "needs_approval": live_req or reg_req,
-            "ann_requires_approval": live_req or reg_req,
-            "ann_destructive": False,
-            "policy_requires": bool(strict_pol and (live_req or reg_req)),
-            "p1_requires": False,
-            "p2_requires": False,
-            "p1_metadata": None,
-            "p2_metadata": None,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    )
-    default_scope = ApprovalScope(
-        entry_id="default",
-        partition_id="default",
-        authority_scope=canonicalize_authority_scope(),
-        approval_requirement_digest=hashlib.sha256(req_payload.encode("utf-8")).hexdigest(),
-        revocation_epoch=revocation_epoch,
+    default_scope = _approval_scope(
+        bool(case.get("live_requires_approval") or case.get("registry_requires_approval")),
+        bool(case.get("execution_policy_strict", True)),
+        revocation_epoch,
     )
     binding = ApprovalBinding(
         registry_namespace=reg.registry_namespace,
@@ -432,6 +439,7 @@ async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
         results = await asyncio.gather(*(_attempt() for _ in range(int(case["concurrent_resumes"]))))
         successful = sum(1 for r in results if r is None)
         denied = sum(1 for r in results if r == "APPROVAL_DENIED")
+        assert starts == expected["module_starts"]
         assert successful == expected["successful_dispatches"]
         assert denied == expected["denied_resumes"]
         assert consume_calls == expected["consume_attempts"]
@@ -521,6 +529,7 @@ async def test_audit_side_effect_semantics(case: dict[str, Any]) -> None:
             caller_id=None,
             identity_projection=None,
             canonical_args_digest=_argument_digest(call_inputs),
+            scope=_approval_scope(False),
         )
         handler.issue_grant("secret-resume-cred", binding, status="approved", correlation_id="corr-public-123")
         call_inputs["_approval_token"] = "secret-resume-cred"

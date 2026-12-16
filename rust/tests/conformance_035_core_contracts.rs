@@ -42,6 +42,7 @@ fn load_fixture(name: &str) -> Value {
 // ---------------------------------------------------------------------------
 
 struct AuthzMod {
+    validation_ran: Arc<AtomicBool>,
     input_schema: Value,
     starts: Arc<AtomicUsize>,
     preview_ran: Arc<AtomicBool>,
@@ -53,6 +54,7 @@ impl Module for AuthzMod {
         "Two-phase authz module"
     }
     fn input_schema(&self) -> Value {
+        self.validation_ran.store(true, Ordering::SeqCst);
         self.input_schema.clone()
     }
     fn output_schema(&self) -> Value {
@@ -72,9 +74,13 @@ impl Module for AuthzMod {
     }
 }
 
-fn deadline_probe(clock: Arc<FakeClock>, authorizer: CallbackAuthorizer) -> Executor {
+fn deadline_probe(
+    clock: Arc<FakeClock>,
+    authorizer: CallbackAuthorizer,
+) -> (Executor, Arc<InMemoryAuditSink>) {
     let registry = Registry::new();
     let module = AuthzMod {
+        validation_ran: Arc::default(),
         input_schema: json!({"type": "object"}),
         starts: Arc::default(),
         preview_ran: Arc::default(),
@@ -85,15 +91,17 @@ fn deadline_probe(clock: Arc<FakeClock>, authorizer: CallbackAuthorizer) -> Exec
     let mut config = GovernedConfig::default();
     config.clock = Some(clock);
     config.authorizer = Some(Arc::new(authorizer));
-    config.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
-    Executor::in_memory_governed_with_settings(
+    let sink = Arc::new(InMemoryAuditSink::default());
+    config.audit_sink = Some(sink.clone());
+    let executor = Executor::in_memory_governed_with_settings(
         registry,
         config,
         ExecutorSettings {
             global_timeout: 100,
             ..Default::default()
         },
-    )
+    );
+    (executor, sink)
 }
 
 #[tokio::test]
@@ -216,7 +224,7 @@ async fn test_governed_timeout_is_independent_of_wall_clock() {
             async { Ok(AccessDecision::allow()) }
         }
     });
-    let executor = deadline_probe(clock, authorizer);
+    let (executor, _) = deadline_probe(clock, authorizer);
 
     assert_eq!(
         executor
@@ -238,7 +246,7 @@ async fn test_governed_timeout_bounds_pending_authorization() {
             std::future::pending::<Result<AccessDecision, ModuleError>>()
         }
     });
-    let executor = deadline_probe(Arc::clone(&clock), authorizer);
+    let (executor, _) = deadline_probe(Arc::clone(&clock), authorizer);
     let err = tokio::time::timeout(std::time::Duration::from_secs(1), async {
         let (result, ()) = tokio::join!(
             executor.call("demo.deadline", json!({}), None, None),
@@ -252,6 +260,50 @@ async fn test_governed_timeout_bounds_pending_authorization() {
     .await
     .unwrap();
     assert_eq!(err.code, ErrorCode::ModuleTimeout);
+}
+
+#[tokio::test]
+async fn authorization_shutdown_at_deadline_preserves_wire_reason() {
+    let clock = Arc::new(FakeClock::new(0, None));
+    let token = CancelToken::new();
+    let mut context = Context::anonymous();
+    context.cancel_token = Some(token.clone());
+    let (executor, _) = deadline_probe(
+        clock.clone(),
+        CallbackAuthorizer::new(move |_| {
+            token.cancel_with_reason(CancelReason::HostShutdown);
+            clock.advance(100);
+            async { Ok(AccessDecision::allow()) }
+        }),
+    );
+    let err = executor
+        .call("demo.deadline", json!({}), Some(&context), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ExecutionCancelled);
+    let wire = err.to_dict();
+    assert_eq!(wire["details"]["cancel_reason"], "host_shutdown");
+    assert_eq!(wire["details"]["reason"], "host_shutdown");
+}
+
+#[tokio::test]
+async fn audit_intent_excludes_authorization_elapsed_time() {
+    let clock = Arc::new(FakeClock::new(0, None));
+    let (executor, sink) = deadline_probe(
+        clock.clone(),
+        CallbackAuthorizer::new(move |_| {
+            clock.advance(5);
+            async { Ok(AccessDecision::allow()) }
+        }),
+    );
+    executor
+        .call("demo.deadline", json!({}), None, None)
+        .await
+        .unwrap();
+    let records = sink.records();
+    assert_eq!(records[0].phase, AuditPhase::Intent);
+    assert_eq!(records[0].duration_ms, 0);
+    assert_eq!(records[1].duration_ms, 10);
 }
 
 fn parse_verdict(s: &str) -> DecisionVerdict {
@@ -289,6 +341,7 @@ async fn test_two_phase_authorization_fixture() {
         if case["entry"].as_str() == Some("visibility") {
             let reg = Arc::new(Registry::new());
             let mod_inst = Box::new(AuthzMod {
+                validation_ran: Arc::default(),
                 input_schema: input_schema.clone(),
                 starts: Arc::new(AtomicUsize::new(0)),
                 preview_ran: Arc::new(AtomicBool::new(false)),
@@ -344,12 +397,13 @@ async fn test_two_phase_authorization_fixture() {
 
         let starts = Arc::new(AtomicUsize::new(0));
         let preview_ran = Arc::new(AtomicBool::new(false));
-        let approval_prompted = false;
+        let approval_requests = Arc::new(AtomicUsize::new(0));
         let phase2_called = Arc::new(AtomicBool::new(false));
         let validation_ran = Arc::new(AtomicBool::new(false));
 
         let reg = Arc::new(Registry::new());
         let mod_inst = Box::new(AuthzMod {
+            validation_ran: validation_ran.clone(),
             input_schema: input_schema.clone(),
             starts: starts.clone(),
             preview_ran: preview_ran.clone(),
@@ -392,17 +446,21 @@ async fn test_two_phase_authorization_fixture() {
             },
         ));
 
-        let val_flag = validation_ran.clone();
-        let normalizer: apcore::InputNormalizer = Arc::new(move |_mid, inp, _ctx| {
-            val_flag.store(true, Ordering::SeqCst);
-            inp
-        });
-
         let mut gov = GovernedConfig::default();
         gov.authorizer = Some(auth);
         gov.audit_sink = Some(Arc::new(InMemoryAuditSink::default()));
-        gov.normalizers.push(normalizer);
+        gov.approval_handler = Some(Arc::new(SpyApprovalHandler {
+            inner: Arc::new(InMemoryApprovalHandler::new("approved")),
+            mode: "authorization".into(),
+            clock: Arc::new(FakeClock::new(0, None)),
+            approval_requests: approval_requests.clone(),
+            verify_calls: Arc::default(),
+            consume_calls: Arc::default(),
+            barrier: None,
+        }));
 
+        // Discard registration-time schema reads. Step 5 requests the input schema again.
+        validation_ran.store(false, Ordering::SeqCst);
         let exe = Executor::in_memory_governed(reg, gov);
         let inputs = case.get("inputs").cloned().unwrap_or_else(|| json!({}));
         let err_code = if case["entry"].as_str() == Some("preview") {
@@ -462,7 +520,11 @@ async fn test_two_phase_authorization_fixture() {
             );
         }
         if let Some(v) = expected.get("approval_prompted").and_then(Value::as_bool) {
-            assert_eq!(approval_prompted, v, "case {case_id}: approval_prompted");
+            assert_eq!(
+                approval_requests.load(Ordering::SeqCst) > 0,
+                v,
+                "case {case_id}: approval_prompted"
+            );
         }
     }
 }
@@ -524,11 +586,13 @@ impl ApprovalHandler for SpyApprovalHandler {
         &self,
         request: &ApprovalRequest,
     ) -> Result<ApprovalResult, ModuleError> {
-        assert_eq!(
-            request.description.as_deref(),
-            Some("Approval binding module")
-        );
-        assert_eq!(request.tags, ["reports"]);
+        if self.mode != "authorization" {
+            assert_eq!(
+                request.description.as_deref(),
+                Some("Approval binding module")
+            );
+            assert_eq!(request.tags, ["reports"]);
+        }
         assert!(request.annotations.requires_approval);
         self.approval_requests.fetch_add(1, Ordering::SeqCst);
         self.inner.request_approval(request).await
@@ -704,7 +768,7 @@ async fn test_final_snapshot_approval_binding_fixture() {
                 } else {
                     Some(5000)
                 };
-                inner.issue_grant(cred, binding, "approved", exp, None);
+                inner.issue_grant(cred, binding.clone(), "approved", exp, None);
             }
         }
 
@@ -719,7 +783,7 @@ async fn test_final_snapshot_approval_binding_fixture() {
         };
 
         let spy = Arc::new(SpyApprovalHandler {
-            inner,
+            inner: inner.clone(),
             mode: mode.clone(),
             clock: clock.clone(),
             approval_requests: approval_requests.clone(),
@@ -801,15 +865,20 @@ async fn test_final_snapshot_approval_binding_fixture() {
                 expected["consume_attempts"].as_u64().unwrap(),
                 "case {case_id}: consume_attempts"
             );
+            assert_eq!(
+                starts.load(Ordering::SeqCst) as u64,
+                expected["module_starts"].as_u64().unwrap(),
+                "case {case_id}: module_starts"
+            );
             continue;
         }
 
         let ctx = Context::anonymous().with_clock(clock.clone());
-        let res = exe.call(module_id, call_inputs, Some(&ctx), None).await;
-        let err_code = res.as_ref().err().map(|e| e.wire_code().into_owned());
+        let result = exe.invoke(module_id, call_inputs, Some(&ctx), None).await;
+        let err_code = result.error.as_ref().map(|e| e.code.as_str());
 
         assert_eq!(
-            err_code.as_deref(),
+            err_code,
             expected["error_code"].as_str(),
             "case {case_id}: error_code"
         );
@@ -839,10 +908,40 @@ async fn test_final_snapshot_approval_binding_fixture() {
                 "case {case_id}"
             );
         }
-        if let Some(v) = expected
-            .get("credential_leaked_to_module")
-            .and_then(Value::as_bool)
-        {
+        if let Some(v) = expected.get("grant_consumed").and_then(Value::as_bool) {
+            // Inspect the original grant at issuance time so expiry cannot mask consumption.
+            let grant = inner
+                .verify_approval(supply_cred.unwrap(), &binding, 1000)
+                .await
+                .unwrap();
+            assert_eq!(
+                grant.status == "consumed",
+                v,
+                "case {case_id}: grant_consumed"
+            );
+            assert_eq!(grant.valid, !v, "case {case_id}: original grant");
+        }
+        if let Some(v) = expected.get("execution_state").and_then(Value::as_str) {
+            assert_eq!(
+                result.execution_state.as_str(),
+                v,
+                "case {case_id}: execution_state"
+            );
+            let records = sink.records();
+            let outcome = records
+                .iter()
+                .find(|r| r.phase == AuditPhase::Outcome)
+                .unwrap();
+            assert_eq!(
+                outcome.execution_state.as_str(),
+                v,
+                "case {case_id}: execution_state"
+            );
+        }
+        if let Some(v) = expected.get("executed").and_then(Value::as_bool) {
+            assert_eq!(result.executed, Some(v), "case {case_id}: executed");
+        }
+        if let Some(v) = expected.get("credential_leaked").and_then(Value::as_bool) {
             assert_eq!(leaked.load(Ordering::SeqCst), v, "case {case_id}");
         }
         if let Some(v) = expected.get("active_leases_after").and_then(Value::as_u64) {
@@ -1030,13 +1129,13 @@ async fn test_audit_side_effect_semantics_fixture() {
             let handle = reg.current_generation_handle(module_id, None).unwrap();
             let req_val = json!({
                 "ann_destructive": false,
-                "ann_requires_approval": true,
-                "needs_approval": true,
+                "ann_requires_approval": false,
+                "needs_approval": false,
                 "p1_metadata": Value::Null,
                 "p1_requires": false,
                 "p2_metadata": Value::Null,
                 "p2_requires": false,
-                "policy_requires": true,
+                "policy_requires": false,
             });
             let binding = ApprovalBinding {
                 registry_namespace: reg.registry_namespace().to_string(),
@@ -1191,17 +1290,14 @@ async fn test_audit_side_effect_semantics_fixture() {
                 .and_then(Value::as_str);
             assert_eq!(redacted == Some("***REDACTED***"), v, "case {case_id}");
         }
-        if let Some(v) = expected
-            .get("has_approval_correlation_id")
-            .and_then(Value::as_bool)
-        {
+        if let Some(v) = expected.get("has_correlation_id").and_then(Value::as_bool) {
             let recs = recorded.lock().unwrap();
             let outcome = recs
                 .iter()
                 .rfind(|r| r.phase == AuditPhase::Outcome)
                 .unwrap();
             assert_eq!(
-                outcome.approval_correlation_id.is_some(),
+                outcome.approval_correlation_id.as_deref() == Some("corr-public-123"),
                 v,
                 "case {case_id}"
             );

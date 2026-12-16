@@ -195,10 +195,10 @@ impl ExecutionCancelledError {
             );
         }
         if let Some(reason) = self.reason {
-            err.details.insert(
-                "reason".to_string(),
-                serde_json::Value::String(reason.as_str().to_string()),
-            );
+            // Retain the original Rust spelling alongside the cross-SDK detail.
+            for key in ["cancel_reason", "reason"] {
+                err.details.insert(key.to_string(), reason.as_str().into());
+            }
         }
         err
     }

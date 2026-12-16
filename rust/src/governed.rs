@@ -22,7 +22,10 @@ use crate::audit::{
 use crate::authorizer::{
     AccessDecision, AuthorizationPhase, AuthorizationRequest, Authorizer, DecisionVerdict,
 };
-use crate::cancel::{deadline_race_error_code, wait_for_cancellation, CancelReason, CancelToken};
+use crate::cancel::{
+    deadline_race_error_code, wait_for_cancellation, CancelReason, CancelToken,
+    ExecutionCancelledError,
+};
 use crate::clock::{Clock, SystemClock};
 use crate::context::Context;
 use crate::errors::{ErrorCode, ModuleError};
@@ -545,7 +548,11 @@ fn make_audit_record(
         commit_state: CommitState::NotApplicable,
         outcome,
         error_code,
-        duration_ms: (now_ms - start_ms).max(0),
+        duration_ms: if phase == AuditPhase::Intent {
+            0
+        } else {
+            (now_ms - start_ms).max(0)
+        },
         monotonic_ms: now_ms,
         wall_utc_ms: clock.wall_utc_ms(),
     }
@@ -591,10 +598,12 @@ fn deadline_race_error(module_id: &str, context: &Context<Value>, timeout_ms: u6
             format!("Call budget exceeded for '{module_id}'"),
         ),
         "MODULE_TIMEOUT" => ModuleError::module_timeout(module_id, timeout_ms),
-        _ => ModuleError::new(
-            ErrorCode::ExecutionCancelled,
+        _ => ExecutionCancelledError::new(
+            module_id,
             format!("Execution of '{module_id}' was cancelled"),
-        ),
+        )
+        .with_reason(reason)
+        .into(),
     }
 }
 
@@ -3186,10 +3195,7 @@ async fn settle_outcome(
             }
         } else {
             if cancelled_before_commit && module_error.is_none() {
-                module_error = Some(ModuleError::new(
-                    ErrorCode::ExecutionCancelled,
-                    "Execution cancelled before transaction commit",
-                ));
+                module_error = Some(deadline_race_error(module_id, context, 0));
                 execution_state = ExecutionState::Unknown;
                 module_outcome = ModuleOutcome::Cancelled;
                 module_output = None;
@@ -3458,11 +3464,7 @@ async fn settle_outcome(
     let all_observers = config.snapshot_outcome_observers();
     let mut observer_failed = false;
     if !all_observers.is_empty() {
-        #[allow(clippy::cast_precision_loss)]
-        let duration_ms = context
-            .runtime
-            .governed_duration_ms
-            .unwrap_or_else(|| (clock.monotonic_ms() - start_ms).max(0) as f64);
+        let duration_ms = context.runtime.governed_duration_ms;
         let obs_err_code = final_error.as_ref().map(|e| e.wire_code().into_owned());
         let obs_err_msg = final_error
             .as_ref()
@@ -4173,10 +4175,19 @@ fn spawn_close_settlement(mut state: GovernedStreamCloseState, recorder: Option<
         #[allow(clippy::cast_precision_loss)]
         let exec_duration_ms = (state.clock.monotonic_ms() - state.exec_start_ms).max(0) as f64;
         state.exec_ctx.runtime.governed_duration_ms = Some(exec_duration_ms);
-        let cancel_err = ModuleError::new(
-            ErrorCode::ExecutionCancelled,
+        let cancel_err = ExecutionCancelledError::new(
+            &state.module_id,
             format!("Stream '{}' closed by consumer", state.module_id),
-        );
+        )
+        .with_reason(
+            state
+                .exec_ctx
+                .cancel_token
+                .as_ref()
+                .and_then(CancelToken::reason)
+                .or(Some(CancelReason::CallerCancelled)),
+        )
+        .into();
         let res = settle_outcome(
             &state.config,
             state.redaction.as_ref(),

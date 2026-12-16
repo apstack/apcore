@@ -29,6 +29,20 @@
       }
     },
     {
+      "id": "approval_request_follows_validation",
+      "entry": "call",
+      "phase1_verdict": "require_approval",
+      "phase2_verdict": "allow",
+      "inputs": {"amount": 10},
+      "expected": {
+        "error_code": null,
+        "validation_ran": true,
+        "phase2_called": true,
+        "approval_prompted": true,
+        "module_starts": 1
+      }
+    },
+    {
       "id": "disabled_module_masked_for_unauthorized_caller",
       "entry": "call",
       "module_disabled": true,
