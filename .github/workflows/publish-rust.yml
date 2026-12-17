@@ -84,9 +84,12 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           source="$RUNNER_TEMP/release-source/rust"
-          version=$(python - <<PY
+          version=$(python - "$source/apcore-macros/Cargo.toml" <<'PY'
+          import sys
           import tomllib
-          print(tomllib.loads(open("$source/apcore-macros/Cargo.toml", "rb").read())["package"]["version"])
+
+          with open(sys.argv[1], "rb") as manifest:
+              print(tomllib.load(manifest)["package"]["version"])
           PY
           )
           url="https://crates.io/api/v1/crates/apcore-macros/$version"
