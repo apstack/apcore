@@ -240,7 +240,7 @@ Each SDK keeps its fixture drivers in its own test suite and runs them in CI aga
 
 A driver loads a fixture, drives each case through the SDK's public API (or the entry point its `driver_contract` names), and asserts the expected outcome — the wire error code, never an SDK-local class name.
 
-This repository's CI guards the seam between fixtures and drivers: every fixture is driven by all three SDKs, every `expected` key is read by some driver, and a clause one SDK skips while another exercises it is recorded. A scheduled mutation sweep checks that each case can actually fail. See [`conformance/README.md` § Guards](https://github.com/apstack/apcore/blob/main/conformance/README.md#guards).
+This repository's CI guards the seam between fixtures and drivers: every fixture is driven by all three SDKs, every `expected` key is read by some driver, and a clause one SDK skips while another exercises it is recorded. A mutation sweep checks that each case can actually fail. It runs after the applicable PR checks pass when fixture, driver, or mutation-check inputs change, and it can be run manually. See [`conformance/README.md` § Guards](https://github.com/apstack/apcore/blob/main/conformance/README.md#guards).
 
 ### 5.3 Passing standard
 
