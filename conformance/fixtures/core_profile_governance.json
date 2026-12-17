@@ -33,10 +33,9 @@
       "expected": {"requires_approval": false, "error_code": null, "executions": 1}
     },
     {
-      "id": "explicit_warn_and_continue",
+      "id": "non_strict_policy_keeps_approval_gate",
       "input": {"approval_source": "annotation", "client": "default", "execution_policy": {"strict": false}},
-      "expected": {"requires_approval": true, "error_code": null, "executions": 1},
-      "governed_expected": {"requires_approval": true, "error_code": "APPROVAL_DENIED", "executions": 0}
+      "expected": {"requires_approval": true, "error_code": "APPROVAL_DENIED", "executions": 0}
     },
     {
       "id": "injected_executor_uses_default_gate",

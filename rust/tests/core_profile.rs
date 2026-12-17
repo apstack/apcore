@@ -106,7 +106,7 @@ async fn core_profile_governance_matches_shared_fixture() {
     for case in fixture["test_cases"].as_array().unwrap() {
         let id = case["id"].as_str().unwrap();
         let input = &case["input"];
-        let expected = case.get("governed_expected").unwrap_or(&case["expected"]);
+        let expected = &case["expected"];
         let client = governance_client(input);
         let executions = Arc::new(AtomicUsize::new(0));
         client

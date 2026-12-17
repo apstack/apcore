@@ -796,7 +796,7 @@ describe('apcore Conformance Suite (TypeScript)', () => {
     const governanceFixture = loadFixture('core_profile_governance');
     const moduleId = 'governance.review';
 
-    for (const { id, input, expected, governed_expected } of governanceFixture.test_cases) {
+    for (const { id, input, expected: want } of governanceFixture.test_cases) {
       it(id, async () => {
         const source = input.approval_source;
         const authorizer =
@@ -804,7 +804,6 @@ describe('apcore Conformance Suite (TypeScript)', () => {
             ? new CallbackAuthorizer(() => ({ verdict: 'require_approval' }))
             : new AllowAllAuthorizer();
         const auditSink = new InMemoryAuditSink();
-        const want = governed_expected ?? expected;
         const rules =
           source === 'policy_rule' ? [new PolicyRule(moduleId, { requiresApproval: true })] : [];
         const policy = input.execution_policy

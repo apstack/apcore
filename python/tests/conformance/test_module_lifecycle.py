@@ -24,19 +24,7 @@ from apcore.errors import ModuleError, ModuleNotFoundError, ModuleReloadConflict
 
 from .canonical_fixtures import load_fixture
 
-# Control-plane reload and shutdown event delivery are executed in Kit.
-_CORE_OPERATIONS = {
-    "unregister",
-    "shutdown",
-    "batch",
-    "batch_drain",
-    "managed_shutdown_waiter",
-    "managed_shutdown_shared",
-    "managed_batch_budget",
-    "managed_batch_stale_generation",
-    "managed_force_scope",
-}
-CASES = [case for case in load_fixture("module_lifecycle.json")["test_cases"] if case["operation"] in _CORE_OPERATIONS]
+CASES = load_fixture("module_lifecycle.json")["test_cases"]
 
 
 def _client(registry: Registry | None = None) -> APCore:

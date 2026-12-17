@@ -335,7 +335,7 @@ The following requirements are not met by the SDK implementations in this reposi
 
 ## 8. Conformance Test Fixtures
 
-The repository ships **70 cross-language fixture files** under `conformance/fixtures/` covering **869 test cases**. `conformance-integrity` checks these two numbers, §8.1's per-fixture counts and its Total row against the fixtures themselves. Each fixture is consumed by all three SDK test runners (§5.2). An SDK declaring a conformance level **MUST** pass every fixture whose tested feature is required at that level (§5.3).
+The repository ships **70 cross-language fixture files** under `conformance/fixtures/` covering **855 test cases**. `conformance-integrity` checks these two numbers, §8.1's per-fixture counts and its Total row against the fixtures themselves. Each fixture is consumed by all three SDK test runners (§5.2). An SDK declaring a conformance level **MUST** pass every fixture whose tested feature is required at that level (§5.3).
 
 The closed JSON `InvocationOutcome` projection validated by SDK outcome tests is defined by [`schemas/invocation-outcome.schema.json`](https://github.com/apstack/apcore/blob/main/schemas/invocation-outcome.schema.json).
 
@@ -376,7 +376,7 @@ The closed JSON `InvocationOutcome` projection validated by SDK outcome tests is
 | [`glob_matching`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/glob_matching.json) | 32 | Portable glob matching for pattern-valued values (Algorithm A25, §9.2.3) |
 | [`preflight_disclosure`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/preflight_disclosure.json) | 4 | `validate()` withholds `preflight()` / `preview()` from an ACL-denied caller (spec §12.8.5.1) |
 | [`preflight_check_reporting`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/preflight_check_reporting.json) | 7 | `validate()` reports every check, passed and failed; preview() returning null adds no check; `predicted_changes` is always present (spec §12.8, D-134, D-141) |
-| [`module_lifecycle`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/module_lifecycle.json) | 23 | Generation-scoped shutdown and removal, isolated wait budgets, stream drain and reload state transfer, approval denial, readiness recovery, compensation, invocation-scoped cancellation, and shutdown events |
+| [`module_lifecycle`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/module_lifecycle.json) | 9 | Generation-scoped shutdown and removal, isolated wait budgets, and invocation-scoped cancellation |
 | [`schema_content_hash`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_content_hash.json) | 5 | Schema content-hash cache key — key-order invariant (spec §4) |
 | [`schema_export_envelope`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_export_envelope.json) | 5 | `Registry.export_schema` envelope parity (§4.16) |
 | [`schema_hardening_cache`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/schema_hardening_cache.json) | 5 | Content-addressable schema cache (SHA-256 of canonical JSON) |
@@ -413,7 +413,7 @@ The closed JSON `InvocationOutcome` projection validated by SDK outcome tests is
 | [`public_entry_targets`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/public_entry_targets.json) | 6 | Public entry checks live and registry-declared restrictions on discovery and invocation |
 | [`registry_replacement_overrides`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/registry_replacement_overrides.json) | 1 | Slot replacement keeps the original registration overrides and uses the replacement module schema |
 | [`static_allowlist_authorizer`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/static_allowlist_authorizer.json) | 6 | The static authorizer grants the exact caller and module pairs supplied by the host for authorization and visibility |
-| **Total** | **869** | **70 fixtures** |
+| **Total** | **855** | **70 fixtures** |
 
 ### 8.2 Loading Fixtures from a Test Runner
 

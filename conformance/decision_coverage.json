@@ -1019,17 +1019,18 @@
       "title": "managed lifecycle binds admission, cancellation, and recovery to a generation",
       "kind": "behavioural",
       "cases": [
-        "module_lifecycle.json#module_lifecycle.phase_b.drain_finishes_call",
-        "module_lifecycle.json#module_lifecycle.phase_b.abort_retains_generation",
-        "module_lifecycle.json#module_lifecycle.phase_b.drain_error_recovers",
-        "module_lifecycle.json#module_lifecycle.phase_b.replacement_failure_compensates",
-        "module_lifecycle.json#module_lifecycle.phase_b.no_match_has_report",
-        "module_lifecycle.json#module_lifecycle.phase_b.cancel_scopes",
-        "module_lifecycle.json#module_lifecycle.phase_b.shutdown_event",
-        "module_lifecycle.json#module_lifecycle.phase_b.drain_finishes_stream",
-        "module_lifecycle.json#module_lifecycle.phase_b.approval_denied_preserves_generation"
+        "module_lifecycle.json#module_lifecycle.phase_b.cancel_scopes"
       ],
-      "discriminates": "Requires a drain signal and native stream completion before state capture, bars calls during recovery and replacement, distinguishes retention from compensation and an empty selector match, limits forced cancellation to the retiring invocation, correlates the shutdown event with its operation, and preserves callable state without lifecycle events on approval denial."
+      "kit_tests": {
+        "python": [
+          "tests/ops/test_module_lifecycle.py::test_control_reload_transfers_drained_state",
+          "tests/ops/test_module_lifecycle.py::test_control_managed_reload_reports_terminal_status",
+          "tests/ops/test_module_lifecycle.py::test_managed_reload_drains_stream_before_transferring_state",
+          "tests/ops/test_module_lifecycle.py::test_reload_approval_denial_preserves_generation_without_lifecycle_events",
+          "tests/app/test_app_layer.py::test_app_shutdown_shares_operation_and_finishes_event_delivery"
+        ]
+      },
+      "discriminates": "Limits forced cancellation to the retiring invocation. Kit requires a drain signal and native stream completion before state capture, distinguishes retention from compensation and an empty selector match, correlates the shutdown event with its operation, and preserves callable state without lifecycle events on approval denial."
     },
     "D-154": {
       "title": "capability discovery proves ACL visibility",

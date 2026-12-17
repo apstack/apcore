@@ -91,12 +91,15 @@ jobs:
         shell: bash
         run: |
           : > pinning.txt
+          sweep_failed=0
           for scope in any python typescript rust; do
             [ -n "$ONLY" ] && [ "$scope" != "$ONLY" ] && continue
             echo "===== scope: $scope" | tee -a pinning.txt
-            python3 conformance/check_case_pinning.py --sdk-root . --core-only \
+            if ! python3 conformance/check_case_pinning.py --sdk-root . --core-only \
               ${FIXTURE:+--fixture "$FIXTURE"} \
-              $([ "$scope" != any ] && echo "--sdk $scope") | tee -a pinning.txt
+              $([ "$scope" != any ] && echo "--sdk $scope") 2>&1 | tee -a pinning.txt; then
+              sweep_failed=1
+            fi
           done
           python3 - <<'PY'
           import json, re, sys
@@ -132,6 +135,7 @@ jobs:
                     "conformance/case_pinning_allowlist.json with the reason.", file=sys.stderr)
               sys.exit(1)
           PY
+          exit "$sweep_failed"
 
       - name: Publish the sweep
         if: always()

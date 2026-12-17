@@ -28,6 +28,7 @@ mod call_chain_guard_spec;
 mod cancellation_spec;
 #[path = "checkpoint_a.rs"]
 mod checkpoint_a;
+mod conformance_035_core_contracts;
 #[path = "conformance_env.rs"]
 mod conformance_env;
 #[path = "conformance_high_drift.rs"]
