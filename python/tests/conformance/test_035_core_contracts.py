@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -23,6 +26,7 @@ from apcore import (
     Executor,
     ExecutorSettings,
     FakeClock,
+    Identity,
     InMemoryAuditSink,
     InMemoryApprovalHandler,
     ModuleAnnotations,
@@ -32,13 +36,17 @@ from apcore import (
     deadline_race_error_code,
     safe_check_visibility,
 )
+from apcore import governed
+from apcore.approval_scope import ApprovalScope, ScopedApprovalStore, canonicalize_authority_scope
 from apcore.authorizer import AccessDecision, VisibilityDecision
 from apcore._post_validation_policy import _argument_digest
 from apcore.perception import (
     AlertEvent,
     ErrorHistory,
+    ErrorHistoryObserver,
     ThresholdAlertObserver,
     UsageCollector,
+    UsageObserver,
 )
 from conformance.canonical_fixtures import case_ids, load_fixture
 
@@ -49,6 +57,31 @@ AUDIT_FIXTURE = "audit_side_effect_semantics.json"
 REGISTRY_FIXTURE = "registry_generation_replace.json"
 CANCEL_CLOCK_FIXTURE = "cancel_reason_and_clock.json"
 PERCEPTION_FIXTURE = "perception_pure_memory.json"
+
+
+def _approval_scope(required: bool, strict_pol: bool = True, revocation_epoch: int = 0) -> ApprovalScope:
+    req_payload = json.dumps(
+        {
+            "needs_approval": required,
+            "ann_requires_approval": required,
+            "ann_destructive": False,
+            "policy_requires": bool(strict_pol and required),
+            "p1_requires": False,
+            "p2_requires": False,
+            "p1_metadata": None,
+            "p2_metadata": None,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return ApprovalScope(
+        entry_id="default",
+        partition_id="default",
+        authority_scope=canonicalize_authority_scope(),
+        approval_requirement_digest=hashlib.sha256(req_payload.encode("utf-8")).hexdigest(),
+        revocation_epoch=revocation_epoch,
+    )
 
 
 @pytest.mark.asyncio
@@ -132,8 +165,7 @@ async def test_two_phase_authorization(case: dict[str, Any]) -> None:
     starts = 0
     preview_ran = False
     phase2_called = False
-    approval_prompted = False
-    validation_ran = False
+    approval = InMemoryApprovalHandler(default_decision="approved")
 
     class Mod:
         description = "Two-phase authz module"
@@ -152,11 +184,6 @@ async def test_two_phase_authorization(case: dict[str, Any]) -> None:
             del inputs, context
             preview_ran = True
             return {}
-
-    def normalizer(_mid: str, inp: dict[str, Any], _ctx: Context[Any]) -> dict[str, Any]:
-        nonlocal validation_ran
-        validation_ran = True
-        return inp
 
     async def auth_fn(req: Any) -> AccessDecision:
         nonlocal phase2_called
@@ -177,15 +204,21 @@ async def test_two_phase_authorization(case: dict[str, Any]) -> None:
         reg,
         authorizer=CallbackAuthorizer(auth_fn),
         audit_sink=InMemoryAuditSink(),
-        normalizers=[normalizer],
+        approval_handler=approval,
     )
 
     err_code: str | None = None
-    try:
-        await exe.call_async(module_id, case.get("inputs", {}), Context.create())
-    except ModuleError as exc:
-        err_code = exc.code
+    with (
+        patch.object(approval, "request_approval", wraps=approval.request_approval) as prompt,
+        patch.object(governed, "_validate_against_schema", wraps=governed._validate_against_schema) as validate,
+    ):
+        try:
+            await exe.call_async(module_id, case.get("inputs", {}), Context.create())
+        except ModuleError as exc:
+            err_code = exc.code
 
+    validation_ran = any(call.kwargs["label"] == "Input" for call in validate.call_args_list)
+    approval_prompted = prompt.called
     assert err_code == expected["error_code"]
     assert starts == expected["module_starts"]
     if "validation_ran" in expected:
@@ -241,10 +274,11 @@ async def test_approval_gate(case: dict[str, Any]) -> None:
     registry = Registry()
     registry.register(module_id, Mod(), metadata={"annotations": {"requires_approval": sources["descriptor"]}})
     required_audit = case.get("required_audit", False)
+    sink = InMemoryAuditSink() if required_audit or case.get("optional_audit") else None
     executor = Executor(
-        registry, authorizer=AllowAllAuthorizer(), audit_disabled=not required_audit,
-        audit_sink=InMemoryAuditSink() if required_audit else None,
-        audit_failure_policy="fail_closed",
+        registry, authorizer=AllowAllAuthorizer(), audit_disabled=sink is None,
+        audit_sink=sink,
+        audit_failure_policy="fail_closed" if required_audit else "fail_open",
         approval_handler=Handler() if case["approval_handler_configured"] else None,
         policy=ExecutionPolicy(strict=case.get("execution_policy", {}).get("strict", True)),
     )
@@ -265,6 +299,13 @@ async def test_approval_gate(case: dict[str, Any]) -> None:
             assert outcome.recovery is not None and outcome.recovery.action == expected["recovery_action"]
             assert outcome.approval is None
 
+    if "audit_record" in expected:
+        assert sink is not None
+        records = [record for record in sink.records if record.phase == "outcome"]
+        assert len(records) == 1
+        assert {key: getattr(records[0], key) for key in expected["audit_record"]} == expected["audit_record"]
+        assert outcome.status == expected["invocation_status"]
+
     assert requests == int(resume is None and expected["gate_invoked"])
     assert verifies == int(resume is not None and case["approval_handler_configured"])
     assert consumes == int(resume is not None and bool(resume.get("scoped_handler")))
@@ -274,6 +315,32 @@ async def test_approval_gate(case: dict[str, Any]) -> None:
 @pytest.mark.parametrize("case", load_fixture(APPROVAL_FIXTURE)["test_cases"], ids=case_ids(APPROVAL_FIXTURE))
 async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
     expected = case["expected"]
+    if "human_decisions" in case:
+        results = []
+        for scenario in case["human_decisions"]:
+            store = ScopedApprovalStore(authoritative_now_ms=lambda: scenario["now_ms"])
+            _, correlation = store.create_pending_grant(
+                binding=None, attempt_id="attempt", required_audit=False, expires_at_ms=scenario["expires_at_ms"],
+            )
+            results.append([store.record_human_decision(correlation, decision) for decision in scenario["decisions"]])
+        assert results == expected["decision_results"]
+        return
+    if "audit_confirmations" in case:
+        store = ScopedApprovalStore()
+        correlations: dict[str, str] = {}
+        confirmed = []
+        for attempt in case["audit_confirmations"]:
+            key = attempt["grant_attempt_id"]
+            if key not in correlations:
+                _, correlations[key] = store.create_pending_grant(
+                    binding=None, attempt_id=key, required_audit=True
+                )
+            result = await store.confirm_approval_audit(
+                correlations[key], attempt["attempt_id"], "audit-1", attempt["receipt"]
+            )
+            confirmed.append(result.confirmed)
+        assert confirmed == expected["confirmations"]
+        return
     contract = load_fixture(APPROVAL_FIXTURE)["driver_contract"]
     module_id = contract["module_id"]
     module_version = contract["module_version"]
@@ -307,39 +374,21 @@ async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
     clock = FakeClock(initial_monotonic_ms=1000)
     base_inputs = {"amount": 42, "secret": "s3cr3t"}
     handle = reg.current_generation_handle(module_id)
-    import hashlib
-    import json
-    from apcore.approval_scope import ApprovalScope, canonicalize_authority_scope
     from apcore.entry import EntrySpec, compile_entry_scope
 
     mode = case["handler_mode"]
-    inner_handler = InMemoryApprovalHandler(default_decision="approved")
+    if mode == "reference_default":
+        inner_handler = InMemoryApprovalHandler()
+    elif mode == "timeout":
+        inner_handler = InMemoryApprovalHandler(default_decision="timeout")
+    else:
+        inner_handler = InMemoryApprovalHandler(default_decision="approved")
     revocation_epoch = inner_handler.bump_revocation_epoch("default") if mode == "rebind_partition_epoch" else 0
 
-    live_req = bool(case.get("live_requires_approval", False))
-    reg_req = bool(case.get("registry_requires_approval", False))
-    strict_pol = bool(case.get("execution_policy_strict", True))
-    req_payload = json.dumps(
-        {
-            "needs_approval": live_req or reg_req,
-            "ann_requires_approval": live_req or reg_req,
-            "ann_destructive": False,
-            "policy_requires": bool(strict_pol and (live_req or reg_req)),
-            "p1_requires": False,
-            "p2_requires": False,
-            "p1_metadata": None,
-            "p2_metadata": None,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    )
-    default_scope = ApprovalScope(
-        entry_id="default",
-        partition_id="default",
-        authority_scope=canonicalize_authority_scope(),
-        approval_requirement_digest=hashlib.sha256(req_payload.encode("utf-8")).hexdigest(),
-        revocation_epoch=revocation_epoch,
+    default_scope = _approval_scope(
+        bool(case.get("live_requires_approval") or case.get("registry_requires_approval")),
+        bool(case.get("execution_policy_strict", True)),
+        revocation_epoch,
     )
     binding = ApprovalBinding(
         registry_namespace=reg.registry_namespace,
@@ -370,6 +419,12 @@ async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
         async def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
             nonlocal approval_requests
             approval_requests += 1
+            if "delegation_chain" in expected:
+                assert request.binding.scope is not None
+                authority = request.binding.scope.authority_scope
+                assert request.binding.scope.partition_id == expected["partition_id"]
+                assert list(authority.delegation_chain) == expected["delegation_chain"]
+                assert list(authority.scopes) == expected["authority_scopes"]
             return await inner_handler.request_approval(request)
 
         async def verify_approval(
@@ -401,14 +456,19 @@ async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
                 raise TimeoutError("approval store timed out")
             return await inner_handler.consume_approval(credential, req_binding, now_ms)
 
+    store = ScopedApprovalStore() if mode == "scoped_store_round_trip" else None
     sink = InMemoryAuditSink(acknowledge=not bool(case.get("audit_intent_fail")))
     policy = ExecutionPolicy(strict=bool(case.get("execution_policy_strict", True)))
+    authorizer = (
+        CallbackAuthorizer(lambda _request: AccessDecision("allow", approval_metadata=case["approval_metadata"]))
+        if "approval_metadata" in case else AllowAllAuthorizer()
+    )
     exe = Executor(
         reg,
-        authorizer=AllowAllAuthorizer(),
+        authorizer=authorizer,
         audit_sink=sink,
         audit_failure_policy="fail_closed",
-        approval_handler=None if mode == "none" else SpyHandler(),
+        approval_handler=store if store is not None else None if mode == "none" else SpyHandler(),
         policy=policy,
         clock=clock,
         entry_scope=compile_entry_scope(EntrySpec(
@@ -416,6 +476,20 @@ async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
             partition_revocation_epochs={"default": revocation_epoch},
         )) if mode == "rebind_partition_epoch" else None,
     )
+
+    if store is not None:
+        first = await exe.invoke(module_id, base_inputs)
+        assert first.status == expected["first_status"]
+        assert first.approval is not None and first.approval.approval_correlation_id is not None
+        credential = store.last_issued_credential
+        assert credential and credential not in str(first.to_conformance_projection())
+        assert store.record_human_decision(first.approval.approval_correlation_id, "approved")
+        resume_inputs = {**base_inputs, "_approval_token": credential}
+        assert (await exe.invoke(module_id, resume_inputs)).status == expected["resume_status"]
+        replay = await exe.invoke(module_id, resume_inputs)
+        assert replay.error is not None and replay.error.code == expected["replay_error"]
+        assert starts == expected["module_starts"]
+        return
 
     call_inputs = dict(base_inputs)
     if supply_cred:
@@ -432,18 +506,22 @@ async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
         results = await asyncio.gather(*(_attempt() for _ in range(int(case["concurrent_resumes"]))))
         successful = sum(1 for r in results if r is None)
         denied = sum(1 for r in results if r == "APPROVAL_DENIED")
+        assert starts == expected["module_starts"]
         assert successful == expected["successful_dispatches"]
         assert denied == expected["denied_resumes"]
         assert consume_calls == expected["consume_attempts"]
         return
 
-    err_code: str | None = None
-    try:
-        await exe.call_async(module_id, call_inputs, Context.create(clock=clock))
-    except ModuleError as exc:
-        err_code = exc.code
-
-    assert err_code == expected["error_code"]
+    identity = None
+    if chain := case.get("identity_chain"):
+        identity = Identity(chain[0], scopes=("orders:read", "orders:write"))
+        for actor in chain[1:]:
+            identity = identity.delegate(
+                Identity(actor, attrs=case["identity_attrs"]),
+                ("orders:read",),
+            )
+    outcome = await exe.invoke(module_id, call_inputs, Context.create(identity, clock=clock))
+    assert (outcome.error.code if outcome.error else None) == expected["error_code"]
     assert starts == expected["module_starts"]
     if "approval_requests" in expected:
         assert approval_requests == expected["approval_requests"]
@@ -456,11 +534,11 @@ async def test_final_snapshot_approval_binding(case: dict[str, Any]) -> None:
     if "grant_consumed" in expected and supply_cred:
         assert inner_handler.is_consumed(supply_cred) is expected["grant_consumed"]
     if "execution_state" in expected:
-        # Async consume failure happened before Step 9, so execution_state is not_executed.
-        outcome_recs = [r for r in sink.records if r.phase == "outcome"]
-        assert outcome_recs[-1].execution_state == expected["execution_state"]
+        assert outcome.execution_state == expected["execution_state"]
+        records = [r for r in sink.records if r.phase == "outcome" and r.attempt_id == outcome.attempt_id]
+        assert [r.execution_state for r in records] == [expected["execution_state"]]
     if "executed" in expected:
-        assert (starts > 0) is expected["executed"]
+        assert outcome.executed is expected["executed"]
     if "active_leases_after" in expected:
         assert reg.active_leases(handle) == expected["active_leases_after"]
 
@@ -521,6 +599,7 @@ async def test_audit_side_effect_semantics(case: dict[str, Any]) -> None:
             caller_id=None,
             identity_projection=None,
             canonical_args_digest=_argument_digest(call_inputs),
+            scope=_approval_scope(False),
         )
         handler.issue_grant("secret-resume-cred", binding, status="approved", correlation_id="corr-public-123")
         call_inputs["_approval_token"] = "secret-resume-cred"
@@ -604,7 +683,31 @@ async def test_registry_generation_replace(case: dict[str, Any]) -> None:
     reg = Registry()
     action = case["action"]
 
-    if action == "same_version_replace":
+    if action == "reregister_disabled":
+        reg.register(module_id, DummyMod(), version=case["version"])
+        reg.disable(module_id)
+        assert reg.unregister(module_id)
+        reg.register(module_id, DummyMod(), version=case["version"])
+        handle = reg.current_generation_handle(module_id)
+        assert reg.is_enabled(module_id) is expected["enabled"]
+        try:
+            with reg.acquire_generation_lease(handle):
+                admitted = True
+        except ModuleError:
+            admitted = False
+        assert admitted is expected["admitted"]
+
+    elif action == "drain_with_additional_lease":
+        reg.register(module_id, DummyMod(), version=case["version"])
+        handle = reg.current_generation_handle(module_id)
+        with reg.acquire_generation_lease(handle):
+            drain = asyncio.create_task(reg.wait_for_drain(handle))
+            await asyncio.sleep(0)
+            with reg.acquire_generation_lease(handle):
+                assert not drain.done()
+        assert await asyncio.wait_for(drain, timeout=1) is expected["drained"]
+
+    elif action == "same_version_replace":
         reg.register(module_id, DummyMod("a"), metadata={"version": case["version"]})
         res = reg.begin_reload(module_id)
         new_handle = reg.commit_replace(res, DummyMod("b"))
@@ -685,11 +788,22 @@ async def test_registry_generation_replace(case: dict[str, Any]) -> None:
     elif action == "abort_reload":
         reg.register(module_id, DummyMod("a"), metadata={"version": case["version"]})
         res = reg.begin_reload(module_id)
-        reg.close_admissions(res.handle)
+        reg.close_admissions(res)
         assert reg.admissions_open(res.handle) is False
         reg.abort_reload(res)
         assert reg.admissions_open(res.handle) is expected["admissions_open_after_abort"]
         assert reg.current_generation_handle(module_id).generation == expected["generation_after_abort"]
+        successor = reg.begin_reload(module_id)
+        try:
+            stale_error = None
+            try:
+                reg.close_admissions(res)
+            except ModuleError as exc:
+                stale_error = exc.code
+            assert stale_error == expected["expired_reservation_error"]
+            assert reg.admissions_open(successor.handle) is expected["admissions_open_after_expired_reservation"]
+        finally:
+            reg.abort_reload(successor)
 
 
 @pytest.mark.asyncio
@@ -720,6 +834,18 @@ async def test_cancel_reason_and_clock(case: dict[str, Any]) -> None:
         child = parent.child()
         assert child.is_cancelled is expected["child_cancelled"]
         assert child.reason == expected["child_reason"]
+
+    elif action == "ancestor_reset_preserves_descendant":
+        parent = CancelToken()
+        child = parent.child()
+        grandchild = child.child()
+        for reason in case["reasons"]:
+            parent.cancel(reason)
+        parent.reset()
+        assert parent.is_cancelled is expected["parent_cancelled"]
+        assert child.reason == expected["existing_child_reason"]
+        assert grandchild.reason == expected["existing_grandchild_reason"]
+        assert parent.child().is_cancelled is expected["new_child_cancelled"]
 
     elif action == "cancel_child_only":
         parent = CancelToken()
@@ -774,6 +900,44 @@ def test_perception_pure_memory(case: dict[str, Any]) -> None:
         assert len(hist) == expected["unique_entries"]
         assert hist.top(1)[0].count == expected["top_count"]
         assert hist.top(1)[0].fingerprint == expected["fingerprint"]
+
+    elif action == "observe_outcomes":
+        collector = UsageCollector()
+        history = ErrorHistory()
+        usage_observer = UsageObserver(collector)
+        history_observer = ErrorHistoryObserver(history)
+        for outcome in case["outcomes"]:
+            record = {"module_id": "demo.mod", "module_outcome": outcome}
+            usage_observer.observe(record)
+            history_observer.observe(record)
+        assert collector.summary("demo.mod").error_count == expected["non_ok_count"]
+        assert [entry.error_code for entry in history.entries()] == [expected["history_error_code"]]
+
+    elif action == "usage_fake_clock":
+        clock = FakeClock(initial_monotonic_ms=100)
+        collector = UsageCollector(window_ms=case["window_ms"], clock=clock)
+        collector.record_call("demo.mod")
+        assert collector.summary("demo.mod").total_calls == expected["calls_before_advance"]
+        clock.advance(case["advance_ms"])
+        assert collector.summary("demo.mod").total_calls == expected["calls_after_advance"]
+
+    elif action == "alert_callback_isolation":
+        emitted: list[str] = []
+
+        def observe(event: AlertEvent) -> None:
+            emitted.append(event.metric)
+            if event.metric == "error_rate":
+                raise RuntimeError("probe callback failed")
+
+        observer = ThresholdAlertObserver(
+            on_alert=observe,
+            error_rate_threshold=case["error_rate_threshold"],
+            latency_threshold_ms=case["latency_threshold_ms"],
+            min_calls=1,
+        )
+        observer.record_outcome("demo.mod", is_error=True, duration_ms=case["duration_ms"])
+        assert ("error_rate" in emitted) is expected["error_rate_delivered"]
+        assert ("avg_latency_ms" in emitted) is expected["latency_delivered"]
 
     elif action == "usage_stats":
         collector = UsageCollector()
@@ -885,8 +1049,7 @@ async def test_governed_public_paths_preflight_discovery_stream_and_hardening() 
     assert preview_called is False
     assert exe_deny.list_callable(Context.create()).items == ()
     assert exe_deny.get_callable_descriptor("demo.public", Context.create()) is None
-    # Pre-admission denial emits terminal outcome audit without unvalidated inputs
-    assert any(r.phase == "outcome" and r.auth_phase == "pre_execute" and r.redacted_inputs is None for r in deny_sink.records)
+    assert deny_sink.records == []
 
     # 2. Stream blocked by governed Authorizer
     with pytest.raises(ModuleError) as s_err:
@@ -894,6 +1057,8 @@ async def test_governed_public_paths_preflight_discovery_stream_and_hardening() 
             pass
     assert s_err.value.code == "ACL_DENIED"
     assert stream_started is False
+    # Actual invocations still audit pre-admission denial without unvalidated inputs.
+    assert any(r.phase == "outcome" and r.auth_phase == "pre_execute" and r.redacted_inputs is None for r in deny_sink.records)
 
     # 3. Phase 2 allow_conditional rejected with POLICY_EVALUATION_ERROR
     exe_bad_p2 = Executor(

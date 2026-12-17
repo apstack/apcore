@@ -337,7 +337,7 @@ See [Async Tasks](./async-tasks.md).
 |---|---|---|
 | `PIPELINE_CONFIGURATION_ERROR` | `ConfigurationError` | The `pipeline:` config section names a step or anchor that does not exist, in `remove`, `configure`, or a `steps[].after` / `steps[].before` anchor. Raised at parse time |
 | `PIPELINE_DEPENDENCY_ERROR` | `PipelineDependencyError` | Step `requires` not satisfied by preceding `provides` declarations |
-| `PIPELINE_STEP_ERROR` | `PipelineStepError` | Generic step-level execution failure raised by `StepMiddleware.on_step_error` |
+| `PIPELINE_STEP_ERROR` | `PipelineStepError` | *(Legacy 0.34)* Step-level failure raised by retired `StepMiddleware.on_step_error`; not emitted by the Core 0.35 fixed pipeline |
 | `PIPELINE_ABORT` | `PipelineAbortError` | A step aborted the pipeline |
 | `PIPELINE_STEP_NOT_FOUND` | `PipelineStepNotFoundError` | `configure_step()` called directly on a strategy with an unknown step name |
 | `STEP_NOT_FOUND` | `StepNotFoundError` | Any other direct strategy-API lookup miss: `remove()`, `insert_after()` / `insert_before()` anchor resolution |

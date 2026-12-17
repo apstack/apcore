@@ -11,7 +11,7 @@ import {
   DuplicateModuleIdError,
   ErrorCodes,
   InvalidInputError,
-  ModuleError,
+  ModuleDisabledError,
   ModuleNotFoundError,
   ModuleReloadConflictError,
   StreamingInterfaceError,
@@ -37,9 +37,8 @@ import { governanceUnion } from '../schema/annotations.js';
 import { jsonSchemaToTypeBox, sortedKeysStringify, sourceSchemaFor } from '../schema/loader-pure.js';
 import { getSchema } from './schema-query.js';
 import { toStrictSchema } from '../schema/strict.js';
-import type { DependencyInfo, ModuleDescriptor, OutputDeclaration } from './types.js';
+import type { ModuleDescriptor, OutputDeclaration } from './types.js';
 import { detectIdConflicts, validateModule } from './validation.js';
-import { matchesVersionHint } from './version.js';
 
 /** @internal Opt-in policy for one generation. */
 export interface ManagedDrainPolicy {
@@ -162,6 +161,7 @@ function outputSchemaDigest(schema: Record<string, unknown>): string {
 
 /** @internal Registration state used to compensate for a failed reload. */
 export interface RegistrationSnapshot {
+  readonly overrides?: Record<string, unknown>;
   readonly moduleId: string;
   readonly module: unknown;
   readonly metadata: Record<string, unknown>;
@@ -413,6 +413,8 @@ export class Registry {
 
   // 0.35 slot-qualified generation / reload / enable-disable state
   private readonly _versionSlots = new Map<string, Map<string, unknown>>();
+  // Keep host overrides separate from the old module defaults across replacements.
+  private readonly _slotOverrides = new Map<string, Record<string, unknown>>();
   private readonly _versionSlotMeta = new Map<string, Map<string, Record<string, unknown>>>();
   private readonly _slotGenerations = new Map<string, number>();
   private readonly _slotDisabled = new Set<string>();
@@ -476,51 +478,31 @@ export class Registry {
       this._warnIfMissingApproval(moduleId, module, metadata);
     }
 
-    // 2. Module-structure validation (sync — preserves .toThrow() compat).
-    // Runs BEFORE duplicate detection: registry-system.md "Side Effects
-    // (ordered)" puts "validate module_id and module structure" at step 2 and
-    // the duplicate check at step 3, and apcore-python validates the streaming
-    // signature before entering the lock. With the order inverted, a module
-    // declaring `streaming: true` without `stream()` reported
-    // DuplicateModuleIdError in TypeScript where Python and Rust report
-    // StreamingInterfaceError.
+    // Keep synchronous failures synchronous unless the validator itself is async.
+    const validated = this._validateCandidate(moduleId, module);
+    const publish = () => {
+      this._assertOpen();
+      this._assertNoIdConflict(moduleId);
+      return this._registerWithOnLoad(moduleId, module, version, metadata, options);
+    };
+    return validated ? validated.then(publish) : publish();
+  }
+
+  /** D-86: check intrinsic structure and schemas, then host policy, before duplicate detection. */
+  private _validateCandidate(moduleId: string, module: unknown): void | Promise<void> {
     this._assertModuleStructure(moduleId, module);
+    const candidate = module as Record<string, unknown>;
+    this._validateSchema(moduleId, candidate['inputSchema'], 'inputSchema');
+    this._validateSchema(moduleId, candidate['outputSchema'], 'outputSchema');
 
-    // 3. Custom validator (may be async).
-    //
-    // Runs BEFORE duplicate detection, matching apcore-python
-    // (registry.py:1305) and apcore-rust (registry.rs:1094). With the order
-    // inverted, `setValidator(v)` rejecting a module and then
-    // `register(existingId, module)` reported DuplicateModuleIdError here
-    // where Python reported InvalidInputError and Rust ModuleLoadError —
-    // three codes for one call — and a stateful validator was invoked on
-    // Python/Rust but skipped here.
-    //
-    // The duplicate check below stays SYNCHRONOUS for the no-validator and
-    // sync-validator cases, which is what the `.toThrow()` callers depend on.
-    // Only an async validator defers it into the returned Promise, and that
-    // path already deferred everything after it (including onLoad failures),
-    // so no caller that throws synchronously today stops doing so.
-    if (this._customValidator !== null) {
-      const result = this._customValidator.validate(module);
-      if (result instanceof Promise) {
-        return result.then((errors) => {
-          if (errors.length > 0) {
-            throw new InvalidInputError(`Custom validator rejected module '${moduleId}': ${errors.join('; ')}`);
-          }
-          this._assertNoIdConflict(moduleId);
-          return this._registerWithOnLoad(moduleId, module, version, metadata, options, ephemeral);
-        });
+    if (this._customValidator === null) return;
+    const checkErrors = (errors: string[]): void => {
+      if (errors.length > 0) {
+        throw new InvalidInputError(`Custom validator rejected module '${moduleId}': ${errors.join('; ')}`);
       }
-      if (result.length > 0) {
-        throw new InvalidInputError(`Custom validator rejected module '${moduleId}': ${result.join('; ')}`);
-      }
-    }
-
-    // 4. Duplicate detection (sync — preserves backward compat with `.toThrow()` tests)
-    this._assertNoIdConflict(moduleId);
-
-    return this._registerWithOnLoad(moduleId, module, version, metadata, options, ephemeral);
+    };
+    const result = this._customValidator.validate(module);
+    return Array.isArray(result) ? checkErrors(result) : result.then(checkErrors);
   }
 
   /** Register modules in input order, retaining the successful prefix if a registration fails. */
@@ -579,13 +561,12 @@ export class Registry {
       mergedMetadata?: Record<string, unknown>;
       beforePublish?: BeforePublish;
     },
-    ephemeral?: boolean,
   ): Promise<void> {
     this._assertOpen();
     for (const removal of this._removals.get(moduleId) ?? []) {
       if (removal.module === module && removal.progress.phase !== 'done') throw new DuplicateModuleIdError(moduleId);
     }
-    const overrides: Record<string, unknown> = { ...(metadata ?? {}) };
+    const overrides = snapshotRegistryData({ ...(metadata ?? {}) });
     if (version != null) overrides['version'] = version;
     const mod = module as Record<string, unknown>;
     const merged = options?.mergedMetadata ?? mergeModuleMetadata(mod, overrides);
@@ -614,6 +595,7 @@ export class Registry {
       }
       slots.set(slotVersion, module);
       const slotKey = this._slotKey(moduleId, slotVersion);
+      this._slotOverrides.set(slotKey, snapshotRegistryData(overrides));
       // Advance generation monotonically on every publication (including re-registration after unregister).
       this._slotGenerations.set(slotKey, (this._slotGenerations.get(slotKey) ?? 0) + 1);
       this._lowercaseMap.set(moduleId.toLowerCase(), moduleId);
@@ -763,6 +745,10 @@ export class Registry {
     const prefix = `${moduleId}@`;
     for (const key of [...this._slotGenerations.keys()]) {
       if (key.startsWith(prefix)) {
+        this._slotOverrides.delete(key);
+        this._slotDisabled.delete(key);
+        this._slotClosedAdmissions.delete(key);
+        this._slotReservations.delete(key);
         this._slotGenerations.set(key, (this._slotGenerations.get(key) ?? 0) + 1);
       }
     }
@@ -987,10 +973,10 @@ export class Registry {
    * This is the post-registration view of `mergeModuleMetadata` — the only
    * public surface carrying fields `ModuleDescriptor` does not model, notably
    * `dependencies`, which `ReloadModule` reads to order a bulk reload.
-   * A shallow copy is returned so callers cannot mutate registry state.
+   * Snapshot nested descriptor fields too, including dependencies and tags.
    */
   getModuleMetadata(moduleId: string): Record<string, unknown> {
-    return { ...(this._moduleMeta.get(moduleId) ?? {}) };
+    return snapshotRegistryData(this._moduleMeta.get(moduleId) ?? {});
   }
 
   /**
@@ -1016,7 +1002,7 @@ export class Registry {
   getDeclaredAnnotations(moduleId: string): ModuleAnnotations | null {
     const meta = this._moduleMeta.get(moduleId);
     if (meta === undefined) return null;
-    return (meta['annotations'] as ModuleAnnotations | null) ?? null;
+    return snapshotRegistryData((meta['annotations'] as ModuleAnnotations | null) ?? null);
   }
 
   /** @internal Read the generation eligible for public discovery without acquiring it. */
@@ -1353,10 +1339,13 @@ export class Registry {
   snapshotRegistration(moduleId: string): RegistrationSnapshot | null {
     const generation = this._executionGenerations.get(moduleId);
     if (!generation) return null;
+    const metadata = this.getModuleMetadata(moduleId);
+    const key = this._slotKey(moduleId, String(metadata['version'] ?? '1.0.0'));
     return {
       moduleId,
       module: this._modules.get(moduleId),
-      metadata: this.getModuleMetadata(moduleId),
+      metadata,
+      overrides: snapshotRegistryData(this._slotOverrides.get(key)),
       sourceFile: this._sourceFiles.get(moduleId),
       generation,
     };
@@ -1368,11 +1357,11 @@ export class Registry {
     validateModuleId(moduleId, true);
     this._assertModuleStructure(moduleId, module, false);
     this._assertNoIdConflict(moduleId, new Set());
-    await this._registerWithOnLoad(moduleId, module, null, null, {
+    await this._registerWithOnLoad(moduleId, module, null, snapshot.overrides, {
       sourceFile,
       mergedMetadata: metadata,
       beforePublish,
-    }, isEphemeralModuleId(moduleId));
+    });
   }
 
   private async _runManagedDrain(
@@ -1977,11 +1966,14 @@ export class Registry {
   ): Promise<GenerationHandle> {
     this._assertOpen();
     validateModuleId(moduleId, false);
-    this._assertModuleStructure(moduleId, module);
     if (!this._modules.has(moduleId)) {
       await this.register(moduleId, module, versionSlot, metadata);
       return this.currentGenerationHandle(moduleId, versionSlot);
     }
+    const validated = this._validateCandidate(moduleId, module);
+    if (validated) await validated;
+    this._assertOpen();
+    if (!this._modules.has(moduleId)) throw new ModuleNotFoundError(moduleId);
     let slots = this._versionSlots.get(moduleId);
     if (!slots) {
       slots = new Map();
@@ -1992,18 +1984,17 @@ export class Registry {
     if (slots.has(versionSlot)) {
       throw new DuplicateModuleIdError(moduleId);
     }
+    const overrides = snapshotRegistryData({ ...(metadata ?? {}), version: versionSlot });
+    const mergedSlotMeta = mergeModuleMetadata(module as Record<string, unknown>, overrides);
     slots.set(versionSlot, module);
     let slotMetas = this._versionSlotMeta.get(moduleId);
     if (!slotMetas) {
       slotMetas = new Map();
       this._versionSlotMeta.set(moduleId, slotMetas);
     }
-    const mergedSlotMeta = mergeModuleMetadata(module as Record<string, unknown>, {
-      ...(metadata ?? {}),
-      version: versionSlot,
-    });
-    slotMetas.set(versionSlot, mergedSlotMeta);
     const key = this._slotKey(moduleId, versionSlot);
+    this._slotOverrides.set(key, snapshotRegistryData(overrides));
+    slotMetas.set(versionSlot, mergedSlotMeta);
     // Advance monotonically across unregister + re-register (never reset back to 1).
     const nextGen = (this._slotGenerations.get(key) ?? 0) + 1;
     this._slotGenerations.set(key, nextGen);
@@ -2063,6 +2054,7 @@ export class Registry {
     return this._coreObservers.remove(observer);
   }
 
+  /** Synchronous replacement requires a synchronous custom validator. */
   replace(moduleId: string, newModule: unknown, versionSlot?: string | null): GenerationHandle {
     const reservation = this.beginReload(moduleId, versionSlot);
     try {
@@ -2109,11 +2101,15 @@ export class Registry {
     }
   }
 
-  closeAdmissions(handle: GenerationHandle): void {
+  closeAdmissions(reservation: SlotReloadReservation): void {
     if (this._shutdown) throw new ModuleReloadConflictError('The module registry is shut down');
+    const handle = reservation?.handle;
+    if (!handle) throw new ModuleReloadConflictError('Closing admissions requires an active reload reservation');
     const key = this._slotKey(handle.moduleId, handle.versionSlot);
-    if (this._slotGeneration(key) !== handle.generation) {
-      throw new ModuleReloadConflictError(`Stale GenerationHandle for '${handle.moduleId}'`);
+    const active = this._slotReservations.get(key);
+    if (!active || active.reservationId !== reservation.reservationId ||
+        active.handle.generation !== handle.generation || this._slotGenerations.get(key) !== handle.generation) {
+      throw new ModuleReloadConflictError(`Reload reservation no longer owns '${handle.moduleId}' slot '${handle.versionSlot}'`);
     }
     this._slotClosedAdmissions.add(key);
   }
@@ -2149,12 +2145,12 @@ export class Registry {
     cancelToken?: CancelToken | null,
   ): { release: () => void } {
     const slotKey = this._slotKey(handle.moduleId, handle.versionSlot);
+    if (this._slotDisabled.has(slotKey)) throw new ModuleDisabledError(handle.moduleId);
     if (
       this._shutdown != null ||
       !this._slotStillRegistered(handle) ||
       this._draining.has(handle.moduleId) ||
       this._slotClosedAdmissions.has(slotKey) ||
-      this._slotDisabled.has(slotKey) ||
       this._slotGeneration(slotKey) !== handle.generation
     ) {
       throw new ModuleReloadConflictError(`Admissions closed or generation stale for '${handle.moduleId}'`);
@@ -2189,12 +2185,12 @@ export class Registry {
     cancelToken?: CancelToken | null,
   ): GenerationLease {
     const slotKey = this._slotKey(handle.moduleId, handle.versionSlot);
+    if (this._slotDisabled.has(slotKey)) throw new ModuleDisabledError(handle.moduleId);
     if (
       this._shutdown != null ||
       !this._slotStillRegistered(handle) ||
       this._draining.has(handle.moduleId) ||
       this._slotClosedAdmissions.has(slotKey) ||
-      this._slotDisabled.has(slotKey) ||
       this._slotGeneration(slotKey) !== handle.generation
     ) {
       throw new ModuleReloadConflictError(`Admissions closed or generation stale for '${handle.moduleId}'`);
@@ -2252,25 +2248,29 @@ export class Registry {
     const deadline = timeoutMs != null ? clk.monotonicMs() + timeoutMs : null;
     if (deadline !== null && clk.monotonicMs() >= deadline) return false;
 
-    const drainPromise = new Promise<boolean>((resolve) => {
-      let waiters = this._genDrainWaiters.get(hKey);
-      if (!waiters) {
-        waiters = new Set();
-        this._genDrainWaiters.set(hKey, waiters);
-      }
-      const onDrain = () => {
-        waiters?.delete(onDrain);
-        resolve(true);
-      };
-      waiters.add(onDrain);
-    });
-
-    if (deadline === null) {
-      return await drainPromise;
+    let waiters = this._genDrainWaiters.get(hKey);
+    if (!waiters) {
+      waiters = new Set();
+      this._genDrainWaiters.set(hKey, waiters);
     }
-
-    const timerPromise = clk.sleepUntilMs(deadline).then(() => (this._genLeases.get(hKey) ?? 0) === 0);
-    return await Promise.race([drainPromise, timerPromise]);
+    let onDrain!: () => void;
+    const drained = new Promise<boolean>((resolve) => {
+      onDrain = () => resolve(true);
+    });
+    waiters.add(onDrain);
+    const timer = new AbortController();
+    try {
+      if (deadline === null) return await drained;
+      const expired = clk.sleepUntilMs(deadline, timer.signal)
+        .then(() => (this._genLeases.get(hKey) ?? 0) === 0);
+      return await Promise.race([drained, expired]);
+    } finally {
+      timer.abort();
+      waiters.delete(onDrain);
+      if (waiters.size === 0 && this._genDrainWaiters.get(hKey) === waiters) {
+        this._genDrainWaiters.delete(hKey);
+      }
+    }
   }
 
   cancelGeneration(handle: GenerationHandle, reason: CancelReason = 'host_shutdown'): number {
@@ -2286,25 +2286,25 @@ export class Registry {
     return tokens.length;
   }
 
-  private _validateReplacementSchema(moduleId: string, schema: unknown, label: string): void {
+  private _validateSchema(moduleId: string, schema: unknown, label: string): void {
     const validTypes = new Set(['object', 'array', 'string', 'integer', 'number', 'boolean', 'null']);
     const numericKeys = ['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf'] as const;
     const nonnegIntKeys = ['minLength', 'maxLength', 'minItems', 'maxItems', 'minProperties', 'maxProperties'] as const;
 
     const checkNode = (node: unknown, path: string, depth: number): void => {
       if (depth > 64) {
-        throw new InvalidInputError(`Replacement module '${moduleId}' ${label} exceeds max depth`);
+        throw new InvalidInputError(`Module '${moduleId}' ${label} exceeds max depth`);
       }
       if (typeof node === 'boolean') return;
       if (node == null || typeof node !== 'object' || Array.isArray(node)) {
-        throw new InvalidInputError(`Replacement module '${moduleId}' has non-object schema node at ${path}`);
+        throw new InvalidInputError(`Module '${moduleId}' has non-object schema node at ${path}`);
       }
       const rec = node as Record<string, unknown>;
       if ('type' in rec) {
         const t = rec['type'];
         if (typeof t === 'string') {
           if (!validTypes.has(t)) {
-            throw new InvalidInputError(`Replacement module '${moduleId}' has invalid ${path}.type: ${t}`);
+            throw new InvalidInputError(`Module '${moduleId}' has invalid ${path}.type: ${t}`);
           }
         } else if (Array.isArray(t)) {
           if (
@@ -2312,20 +2312,20 @@ export class Registry {
             !t.every((item) => typeof item === 'string' && validTypes.has(item)) ||
             new Set(t).size !== t.length
           ) {
-            throw new InvalidInputError(`Replacement module '${moduleId}' has invalid ${path}.type list`);
+            throw new InvalidInputError(`Module '${moduleId}' has invalid ${path}.type list`);
           }
         } else {
-          throw new InvalidInputError(`Replacement module '${moduleId}' has invalid ${path}.type`);
+          throw new InvalidInputError(`Module '${moduleId}' has invalid ${path}.type`);
         }
       }
       for (const nk of numericKeys) {
         if (nk in rec && rec[nk] !== undefined) {
           const val = rec[nk];
           if (typeof val !== 'number' || !Number.isFinite(val)) {
-            throw new InvalidInputError(`Replacement module '${moduleId}' has invalid ${path}.${nk}`);
+            throw new InvalidInputError(`Module '${moduleId}' has invalid ${path}.${nk}`);
           }
           if (nk === 'multipleOf' && val <= 0) {
-            throw new InvalidInputError(`Replacement module '${moduleId}' has non-positive ${path}.multipleOf`);
+            throw new InvalidInputError(`Module '${moduleId}' has non-positive ${path}.multipleOf`);
           }
         }
       }
@@ -2333,28 +2333,28 @@ export class Registry {
         if (ik in rec && rec[ik] !== undefined) {
           const val = rec[ik];
           if (typeof val !== 'number' || !Number.isInteger(val) || val < 0) {
-            throw new InvalidInputError(`Replacement module '${moduleId}' has invalid ${path}.${ik}`);
+            throw new InvalidInputError(`Module '${moduleId}' has invalid ${path}.${ik}`);
           }
         }
       }
       if ('pattern' in rec && rec['pattern'] !== undefined) {
         const pat = rec['pattern'];
         if (typeof pat !== 'string') {
-          throw new InvalidInputError(`Replacement module '${moduleId}' has non-string ${path}.pattern`);
+          throw new InvalidInputError(`Module '${moduleId}' has non-string ${path}.pattern`);
         }
         try {
-          new RegExp(pat);
+          new RegExp(pat, 'u');
         } catch {
-          throw new InvalidInputError(`Replacement module '${moduleId}' has invalid regex at ${path}.pattern`);
+          throw new InvalidInputError(`Module '${moduleId}' has invalid regex at ${path}.pattern`);
         }
       }
       if ('enum' in rec && rec['enum'] !== undefined) {
-        if (!Array.isArray(rec['enum']) || rec['enum'].length === 0) {
-          throw new InvalidInputError(`Replacement module '${moduleId}' has invalid ${path}.enum`);
+        if (!Array.isArray(rec['enum'])) {
+          throw new InvalidInputError(`Module '${moduleId}' has invalid ${path}.enum`);
         }
       }
       if ('uniqueItems' in rec && rec['uniqueItems'] !== undefined && typeof rec['uniqueItems'] !== 'boolean') {
-        throw new InvalidInputError(`Replacement module '${moduleId}' has non-boolean ${path}.uniqueItems`);
+        throw new InvalidInputError(`Module '${moduleId}' has non-boolean ${path}.uniqueItems`);
       }
       if ('required' in rec) {
         const req = rec['required'];
@@ -2363,13 +2363,13 @@ export class Registry {
           !req.every((r) => typeof r === 'string') ||
           new Set(req).size !== req.length
         ) {
-          throw new InvalidInputError(`Replacement module '${moduleId}' has invalid ${path}.required`);
+          throw new InvalidInputError(`Module '${moduleId}' has invalid ${path}.required`);
         }
       }
       if ('dependentRequired' in rec) {
         const dreq = rec['dependentRequired'];
         if (dreq === null || typeof dreq !== 'object' || Array.isArray(dreq)) {
-          throw new InvalidInputError(`Replacement module '${moduleId}' has non-object ${path}.dependentRequired`);
+          throw new InvalidInputError(`Module '${moduleId}' has non-object ${path}.dependentRequired`);
         }
         for (const [k, v] of Object.entries(dreq as Record<string, unknown>)) {
           if (
@@ -2378,7 +2378,7 @@ export class Registry {
             new Set(v).size !== v.length
           ) {
             throw new InvalidInputError(
-              `Replacement module '${moduleId}' has invalid ${path}.dependentRequired.${k}`,
+              `Module '${moduleId}' has invalid ${path}.dependentRequired.${k}`,
             );
           }
         }
@@ -2387,14 +2387,14 @@ export class Registry {
         if (ik in rec) {
           const val = rec[ik];
           if (typeof val !== 'number' || !Number.isInteger(val) || val < 0) {
-            throw new InvalidInputError(`Replacement module '${moduleId}' has invalid ${path}.${ik}`);
+            throw new InvalidInputError(`Module '${moduleId}' has invalid ${path}.${ik}`);
           }
         }
       }
       if ('properties' in rec && rec['properties'] !== undefined) {
         const props = rec['properties'];
         if (props === null || typeof props !== 'object' || Array.isArray(props)) {
-          throw new InvalidInputError(`Replacement module '${moduleId}' has non-object ${path}.properties`);
+          throw new InvalidInputError(`Module '${moduleId}' has non-object ${path}.properties`);
         }
         for (const [k, v] of Object.entries(props as Record<string, unknown>)) {
           checkNode(v, `${path}.properties.${k}`, depth + 1);
@@ -2403,13 +2403,13 @@ export class Registry {
       if ('patternProperties' in rec && rec['patternProperties'] !== undefined) {
         const pprops = rec['patternProperties'];
         if (pprops === null || typeof pprops !== 'object' || Array.isArray(pprops)) {
-          throw new InvalidInputError(`Replacement module '${moduleId}' has non-object ${path}.patternProperties`);
+          throw new InvalidInputError(`Module '${moduleId}' has non-object ${path}.patternProperties`);
         }
         for (const [patKey, v] of Object.entries(pprops as Record<string, unknown>)) {
           try {
-            new RegExp(patKey);
+            new RegExp(patKey, 'u');
           } catch {
-            throw new InvalidInputError(`Replacement module '${moduleId}' has invalid regex key in ${path}.patternProperties`);
+            throw new InvalidInputError(`Module '${moduleId}' has invalid regex key in ${path}.patternProperties`);
           }
           checkNode(v, `${path}.patternProperties.${patKey}`, depth + 1);
         }
@@ -2417,7 +2417,7 @@ export class Registry {
       if ('dependentSchemas' in rec && rec['dependentSchemas'] !== undefined) {
         const dschemas = rec['dependentSchemas'];
         if (dschemas === null || typeof dschemas !== 'object' || Array.isArray(dschemas)) {
-          throw new InvalidInputError(`Replacement module '${moduleId}' has non-object ${path}.dependentSchemas`);
+          throw new InvalidInputError(`Module '${moduleId}' has non-object ${path}.dependentSchemas`);
         }
         for (const [k, v] of Object.entries(dschemas as Record<string, unknown>)) {
           checkNode(v, `${path}.dependentSchemas.${k}`, depth + 1);
@@ -2448,7 +2448,7 @@ export class Registry {
         if (comb in rec && rec[comb] !== undefined) {
           const arr = rec[comb];
           if (!Array.isArray(arr) || arr.length === 0) {
-            throw new InvalidInputError(`Replacement module '${moduleId}' has invalid ${path}.${comb}`);
+            throw new InvalidInputError(`Module '${moduleId}' has invalid ${path}.${comb}`);
           }
           arr.forEach((sub, idx) => checkNode(sub, `${path}.${comb}[${idx}]`, depth + 1));
         }
@@ -2460,7 +2460,7 @@ export class Registry {
         if (defsKey in rec && rec[defsKey] !== undefined) {
           const defs = rec[defsKey];
           if (defs === null || typeof defs !== 'object' || Array.isArray(defs)) {
-            throw new InvalidInputError(`Replacement module '${moduleId}' has non-object ${path}.${defsKey}`);
+            throw new InvalidInputError(`Module '${moduleId}' has non-object ${path}.${defsKey}`);
           }
           for (const [k, v] of Object.entries(defs as Record<string, unknown>)) {
             checkNode(v, `${path}.${defsKey}.${k}`, depth + 1);
@@ -2470,28 +2470,29 @@ export class Registry {
     };
 
     if (schema == null || typeof schema !== 'object' || Array.isArray(schema)) {
-      throw new InvalidInputError(`Replacement module '${moduleId}' has invalid ${label}: must be an object`);
+      throw new InvalidInputError(`Module '${moduleId}' has invalid ${label}: must be an object`);
     }
     checkNode(schema, label, 0);
   }
 
   commitReplace(reservation: SlotReloadReservation, newModule: unknown): GenerationHandle {
     if (this._shutdown) throw new ModuleReloadConflictError('The module registry is shut down');
-    // Validate candidate module structure and schemas before publishing.
-    this._assertModuleStructure(reservation.handle.moduleId, newModule);
-    const modRec = newModule as Record<string, unknown>;
-    this._validateReplacementSchema(
-      reservation.handle.moduleId,
-      modRec['inputSchema'] ?? modRec['input_schema'],
-      'inputSchema',
-    );
-    this._validateReplacementSchema(
-      reservation.handle.moduleId,
-      modRec['outputSchema'] ?? modRec['output_schema'],
-      'outputSchema',
-    );
+    const validated = this._validateCandidate(reservation.handle.moduleId, newModule);
+    if (validated) {
+      // A synchronous commit cannot safely publish before async validation settles.
+      // Observe any eventual rejection; this candidate is already rejected here.
+      void validated.catch(() => {});
+      throw new InvalidInputError('Synchronous module replacement requires a synchronous custom validator');
+    }
     const { moduleId, versionSlot, generation } = reservation.handle;
     const slotKey = this._slotKey(moduleId, versionSlot);
+    // Candidate metadata getters can re-enter the registry. Finish reading them
+    // before the final ownership and generation checks.
+    const updatedMeta = mergeModuleMetadata(newModule as Record<string, unknown>, {
+      ...snapshotRegistryData(this._slotOverrides.get(slotKey)),
+      version: versionSlot,
+    });
+    if (this._shutdown) throw new ModuleReloadConflictError('The module registry is shut down');
     const active = this._slotReservations.get(slotKey);
     if (!active || active.reservationId !== reservation.reservationId) {
       throw new ModuleReloadConflictError(`Reservation '${reservation.reservationId}' no longer owns '${slotKey}'`);
@@ -2509,24 +2510,10 @@ export class Registry {
       this._versionSlots.set(moduleId, slots);
     }
     slots.set(versionSlot, newModule);
-    const existingSlotMeta = this._versionSlotMeta.get(moduleId)?.get(versionSlot);
-    if (existingSlotMeta !== undefined) {
-      this._versionSlotMeta.get(moduleId)!.set(
-        versionSlot,
-        mergeModuleMetadata(newModule as Record<string, unknown>, {
-          ...existingSlotMeta,
-          version: versionSlot,
-        }),
-      );
-    }
-    const currentMeta = this._moduleMeta.get(moduleId);
-    const currentMetaVersion = String(currentMeta?.['version'] ?? '1.0.0');
-    if (currentMetaVersion === versionSlot) {
+    const slotMeta = this._versionSlotMeta.get(moduleId);
+    if (slotMeta?.has(versionSlot)) slotMeta.set(versionSlot, updatedMeta);
+    if (String(this._moduleMeta.get(moduleId)?.['version'] ?? '1.0.0') === versionSlot) {
       this._modules.set(moduleId, newModule);
-      const updatedMeta = mergeModuleMetadata(newModule as Record<string, unknown>, {
-        ...(currentMeta ?? {}),
-        version: versionSlot,
-      });
       this._moduleMeta.set(moduleId, updatedMeta);
     }
     this._schemaCache.delete(moduleId);

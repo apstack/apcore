@@ -16,7 +16,7 @@
  */
 
 import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
-import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { describe, it, expect, afterAll } from 'vitest';
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';

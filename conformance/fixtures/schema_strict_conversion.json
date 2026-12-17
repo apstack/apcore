@@ -12,6 +12,33 @@
   },
   "test_cases": [
     {
+      "id": "preserves_data_literals_when_stripping_schema_keywords",
+      "description": "Keyword stripping only changes schema positions.",
+      "schema": {
+        "const": {"x-label": "keep", "default": "keep"},
+        "enum": [{"x-label": "keep", "default": "keep"}],
+        "examples": [{"x-label": "keep", "default": "keep"}],
+        "default": {"x-label": "remove"},
+        "x-label": "remove"
+      },
+      "expected": {
+        "const": {"x-label": "keep", "default": "keep"},
+        "enum": [{"x-label": "keep", "default": "keep"}],
+        "examples": [{"x-label": "keep", "default": "keep"}]
+      }
+    },
+    {
+      "id": "optional_boolean_schema_is_nullable",
+      "description": "An optional false schema permits null as the omission placeholder in strict output.",
+      "schema": {"type": "object", "properties": {"value": false}},
+      "expected": {
+        "type": "object",
+        "properties": {"value": {"anyOf": [false, {"type": "null"}]}},
+        "required": ["value"],
+        "additionalProperties": false
+      }
+    },
+    {
       "id": "optional_typed_enum_accepts_null",
       "description": "Preserve non-null constraints while representing optional values with null.",
       "schema": {

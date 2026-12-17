@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::approval::{ApprovalBinding, ApprovalConsumeResult, ApprovalVerification};
+use crate::approval::{
+    ApprovalBinding, ApprovalConsumeResult, ApprovalHandler, ApprovalRequest, ApprovalResult,
+    ApprovalVerification,
+};
 use crate::errors::ModuleError;
 
 pub const APPROVAL_BINDING_FORMAT_V2: &str = "apcore-approval-v2";
@@ -194,6 +197,7 @@ struct StoreInner {
     by_correlation: HashMap<String, String>,
     by_op_key: HashMap<String, String>,
     revocation_epochs: HashMap<String, u64>,
+    last_issued_credential: Option<String>,
 }
 
 pub struct ScopedApprovalStore {
@@ -228,6 +232,16 @@ impl ScopedApprovalStore {
             inner: Mutex::new(StoreInner::default()),
             authoritative_now_ms: Some(clock),
         }
+    }
+
+    /// Most recently issued credential for the trusted host's out-of-band channel.
+    #[must_use]
+    pub fn last_issued_credential(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_issued_credential
+            .clone()
     }
 
     fn store_now_ms(&self, fallback_ms: i64) -> i64 {
@@ -531,6 +545,66 @@ impl ScopedApprovalStore {
 }
 
 #[async_trait]
+impl ApprovalHandler for ScopedApprovalStore {
+    async fn request_approval(
+        &self,
+        request: &ApprovalRequest,
+    ) -> Result<ApprovalResult, ModuleError> {
+        let binding = request.binding.as_ref().and_then(|core| {
+            core.scope
+                .clone()
+                .map(|scope| ScopedApprovalBinding::new(core.clone(), scope))
+        });
+        let (credential, correlation_id) = self.create_pending_grant(
+            binding,
+            request.attempt_id.as_deref().unwrap_or_default(),
+            request.audit_required,
+            None,
+            None,
+        );
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_issued_credential = Some(credential);
+        Ok(ApprovalResult {
+            status: "pending".to_owned(),
+            audit_id: Some(correlation_id),
+            ..ApprovalResult::default()
+        })
+    }
+
+    async fn verify_approval(
+        &self,
+        credential: &str,
+        binding: &ApprovalBinding,
+        now_ms: i64,
+    ) -> Result<ApprovalVerification, ModuleError> {
+        let scoped = binding
+            .scope
+            .clone()
+            .map(|scope| ScopedApprovalBinding::new(binding.clone(), scope));
+        Ok(self
+            .verify_scoped(credential, scoped.as_ref(), now_ms, None)
+            .await)
+    }
+
+    async fn consume_approval(
+        &self,
+        credential: &str,
+        binding: &ApprovalBinding,
+        now_ms: i64,
+    ) -> Result<ApprovalConsumeResult, ModuleError> {
+        let scoped = binding
+            .scope
+            .clone()
+            .map(|scope| ScopedApprovalBinding::new(binding.clone(), scope));
+        Ok(self
+            .consume_scoped(credential, scoped.as_ref(), now_ms, None)
+            .await)
+    }
+}
+
+#[async_trait]
 impl ApprovalAuditCoordinator for ScopedApprovalStore {
     async fn confirm_approval_audit(
         &self,
@@ -557,7 +631,7 @@ impl ApprovalAuditCoordinator for ScopedApprovalStore {
                 reason: Some("Unknown approval record".to_string()),
             });
         };
-        if rec.attempt_id != attempt_id {
+        if attempt_id.is_empty() || rec.attempt_id != attempt_id {
             return Ok(AuditGateConfirmResult {
                 confirmed: false,
                 gate_state: rec.audit_gate,
@@ -584,7 +658,9 @@ impl ApprovalAuditCoordinator for ScopedApprovalStore {
         }
         match rec.audit_gate {
             ApprovalAuditGateState::Confirmed => {
-                if rec.confirmed_audit_id.as_deref() == Some(audit_id) {
+                if rec.confirmed_audit_id.as_deref() == Some(audit_id)
+                    && rec.confirmed_receipt.as_deref() == receipt
+                {
                     Ok(AuditGateConfirmResult {
                         confirmed: true,
                         gate_state: ApprovalAuditGateState::Confirmed,
@@ -594,7 +670,7 @@ impl ApprovalAuditCoordinator for ScopedApprovalStore {
                     Ok(AuditGateConfirmResult {
                         confirmed: false,
                         gate_state: ApprovalAuditGateState::Confirmed,
-                        reason: Some("Conflicting audit_id for already-confirmed gate".to_string()),
+                        reason: Some("Conflicting audit acknowledgment".to_string()),
                     })
                 }
             }

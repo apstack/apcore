@@ -5,7 +5,6 @@ on:
     paths: &package-paths
       - 'python/**'
       - 'docs/getting-started.md'
-      - 'docs/features/streaming.md'
       - 'docs/features/module-interface.md'
       - 'docs/features/context-object.md'
       - 'conformance/extract_doc_examples.py'
@@ -47,7 +46,6 @@ jobs:
           export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
           python -m build
       - name: Verify installed Core wheel
-        id: core_consumer
         shell: bash
         run: |
           wheel=( "$PWD"/dist/*.whl )
@@ -80,35 +78,18 @@ jobs:
               assert not hasattr(apcore, name), f"installed Core wheel includes retired export {name}"
           for name in ("watch", "unwatch", "discover", "discover_async", "discover_multi_class", "set_discoverer"):
               assert not hasattr(Registry, name), f"installed Core wheel includes retired API Registry.{name}"
-          assert not hasattr(apcore, "ReloadOptions")
+          from apcore.runtime import ReloadOptions
+          assert apcore.ReloadOptions is ReloadOptions
           assert not hasattr(apcore, "RefResolver")
           assert "config" not in signature(Executor).parameters
           from apcore.schema import InMemoryRefResolver, SchemaModelCompiler
           assert InMemoryRefResolver().resolve({"type": "string"}) == {"type": "string"}
           assert SchemaModelCompiler().generate_model({"type": "object"}, "Example").model_validate({})
           PY
-          python3 "$GITHUB_WORKSPACE/conformance/extract_doc_examples.py" python "$temporary"
+          python3 "$GITHUB_WORKSPACE/conformance/extract_doc_examples.py" --core-only python "$temporary"
           (cd quick-start && "$temporary/venv/bin/python" -I example.py)
           (cd typed-module && "$temporary/venv/bin/python" -I example.py)
           (cd invocation-budget && "$temporary/venv/bin/python" -I example.py)
-          printf 'consumer=%s\n' "$temporary" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          repository: apstack/apcore-kit
-          ref: ${{ vars.APCORE_KIT_CONFORMANCE_REF || 'main' }}
-          path: apcore-kit-source
-          persist-credentials: false
-      - name: Verify governed streaming with Kit
-        shell: bash
-        env:
-          CORE_CONSUMER: ${{ steps.core_consumer.outputs.consumer }}
-        run: |
-          wheel=( "$PWD"/dist/*.whl )
-          cd "$CORE_CONSUMER"
-          python -m venv "$CORE_CONSUMER/host"
-          "$CORE_CONSUMER/host/bin/python" -m pip install "${wheel[0]}" "$GITHUB_WORKSPACE/apcore-kit-source/python[config]"
-          "$CORE_CONSUMER/host/bin/python" -m pip check
-          (cd governed-stream && "$CORE_CONSUMER/host/bin/python" -I example.py)
       - name: Name the prepared artifact
         id: archive
         env:

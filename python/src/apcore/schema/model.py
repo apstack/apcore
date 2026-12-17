@@ -7,7 +7,6 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from typing import Annotated, Any, ClassVar, Literal, Union, cast
 
-from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError as JsonSchemaError
 from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 from pydantic.fields import FieldInfo
@@ -19,6 +18,7 @@ from referencing.jsonschema import DRAFT202012
 
 from apcore.errors import SchemaParseError
 from apcore.schema._artifact_assertions import lower_artifact_assertions
+from apcore.schema._ecmascript import check_schema
 from apcore.schema.hardening import _Draft202012CoreValidator, _inherit_core_dialect
 from apcore.schema.types import _validation_failure_message
 from apcore.schema.validator import _to_jsonable
@@ -345,7 +345,7 @@ def _make_schema_assertion(
     bare `AttributeError` out of `iter_errors` on the first real call.
     """
     try:
-        Draft202012Validator.check_schema(sub_schema)
+        check_schema(sub_schema)
     except JsonSchemaError as exc:
         raise SchemaParseError(message=f"Invalid schema for keyword(s) {sorted(sub_schema)}: {exc.message}") from exc
 
@@ -393,11 +393,18 @@ class _ArtifactSourceSchemaModel(_SourceSchemaModel):
     model_config = ConfigDict(hide_input_in_errors=True)
 
 
-def _uses_dynamic_references(schema: Mapping[str, Any] | bool) -> bool:
-    if isinstance(schema, bool):
+def _requires_source_reference_validation(schema: object) -> bool:
+    # Let the compiler's metaschema checks report malformed child values.
+    if not isinstance(schema, Mapping):
         return False
+    ref = schema.get("$ref")
+    if isinstance(ref, str):
+        # A naked pointer can use the existing lazy annotation. Plain-name
+        # anchors and sibling assertions require the surrounding schema.
+        if (ref.startswith("#") and ref != "#" and not ref.startswith("#/")) or len(schema) > 1:
+            return True
     return "$dynamicRef" in schema or any(
-        _uses_dynamic_references(child) for child in DRAFT202012.subresources_of(schema)
+        _requires_source_reference_validation(child) for child in DRAFT202012.subresources_of(schema)
     )
 
 
@@ -419,13 +426,13 @@ def _generate_source_model(
         for name in schema.get("properties", {})
         if not name.startswith("_") and not hasattr(_SourceSchemaModel, name)
     }
-    model = create_model(  # type: ignore[call-overload]
+    model = create_model(
         model_name,
         __base__=_ArtifactSourceSchemaModel if artifact else _SourceSchemaModel,
         __validators__={"_apcore_source_contract": validate},
         **fields,
     )
-    model.__apcore_source_schema__ = schema  # type: ignore[attr-defined]
+    model.__apcore_source_schema__ = schema
     model.__apcore_has_assertions__ = True  # type: ignore[attr-defined]
     if artifact:
         model.__apcore_artifact_validation_schema__ = lowered_artifacts  # type: ignore[attr-defined]
@@ -561,9 +568,12 @@ class SchemaModelCompiler:
         if validate_source:
             json_schema = deepcopy(json_schema)
         lowered = lower_artifact_assertions(json_schema) if root is None or validate_source else None
-        # Dynamic anchors depend on the whole document's evaluation scope.
-        # Independent field validators cannot preserve that scope.
-        if validate_source or lowered is not None or (root is None and _uses_dynamic_references(json_schema)):
+        # Anchored and sibling references need the original document's
+        # evaluation scope. A root reference also has no field to carry it.
+        needs_reference_context = root is None and (
+            "$ref" in json_schema or _requires_source_reference_validation(json_schema)
+        )
+        if validate_source or lowered is not None or needs_reference_context:
             return _generate_source_model(json_schema, model_name, lowered_artifacts=lowered)
         if root is None:
             root = json_schema
@@ -590,7 +600,7 @@ class SchemaModelCompiler:
             # or a combinator, and a shallow type mapping silently widens all of
             # those to Any.
             extra_type = Annotated[Any, AfterValidator(_make_schema_assertion(additional))]
-            field_definitions["__pydantic_extra__"] = (dict[str, extra_type], ...)  # type: ignore[valid-type]
+            field_definitions["__pydantic_extra__"] = (dict[str, extra_type], ...)
         for prop_name, prop_schema in properties.items():
             python_type, field_info = self._schema_to_field_info(prop_schema, prop_name, model_name, root)
             if prop_name not in required and field_info.default is PydanticUndefined:
@@ -648,7 +658,7 @@ class SchemaModelCompiler:
                     _make_schema_assertion(ref_schema, plain_data=True, registry=registry)
                 )
 
-        model = create_model(  # type: ignore[call-overload]
+        model: type[BaseModel] = create_model(
             model_name,
             __config__=config,
             __validators__=validators or None,
@@ -744,7 +754,11 @@ class SchemaModelCompiler:
             return Literal[prop_schema["const"]], ("const",), False
 
         if "enum" in prop_schema:
-            return Literal[tuple(prop_schema["enum"])], ("enum",), False
+            values = prop_schema["enum"]
+            if not values:
+                # Keep the empty enumeration as a JSON Schema assertion.
+                return Any, (), False
+            return Literal[tuple(values)], ("enum",), False
 
         for keyword in ("oneOf", "anyOf"):
             if keyword in prop_schema:
@@ -850,9 +864,15 @@ class SchemaModelCompiler:
             return self.generate_model(prop_schema, f"{parent_name}_{prop_name}", root=root)
         annotation: Any = dict[str, Any]
         additional = prop_schema.get("additionalProperties")
-        if isinstance(additional, dict) and "type" in additional:
-            value_type = _scalar_annotation(additional["type"])
-            annotation = dict[str, value_type]  # type: ignore[valid-type]
+        # The enclosing applicator already checks additional properties when
+        # pattern properties or unevaluated properties participate.
+        if (additional is False or additional) and not any(
+            keyword in prop_schema for keyword in ("patternProperties", "unevaluatedProperties")
+        ):
+            assertion = _make_schema_assertion(
+                {"additionalProperties": additional}, plain_data=True
+            )
+            annotation = Annotated[annotation, BeforeValidator(assertion)]
         return _with_property_count(annotation, prop_schema)
 
     def _handle_array(self, prop_schema: dict[str, Any], prop_name: str, parent_name: str, root: dict[str, Any]) -> Any:

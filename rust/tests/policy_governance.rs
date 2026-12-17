@@ -513,7 +513,7 @@ async fn authorization_denial_preserves_error_metadata_and_audits_the_attempt() 
 }
 
 #[tokio::test]
-async fn preflight_denial_audits_without_an_intent_or_approval() {
+async fn preflight_denial_does_not_audit() {
     let mut config = config();
     config.authorizer = Some(Arc::new(DenyAllAuthorizer::default()));
     let (exec, sink) = audited_executor(config);
@@ -522,13 +522,7 @@ async fn preflight_denial_audits_without_an_intent_or_approval() {
         .await
         .unwrap();
     assert!(!result.valid);
-    let records = sink.records();
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].phase, AuditPhase::Outcome);
-    assert_eq!(records[0].outcome, AuditOutcome::Denied);
-    assert_eq!(records[0].approval_status, AuditApprovalStatus::NotRequired);
-    assert!(records[0].approval_correlation_id.is_none());
-    assert!(records[0].redacted_inputs.is_none());
+    assert!(sink.records().is_empty());
 }
 
 // ---------------------------------------------------------------------------

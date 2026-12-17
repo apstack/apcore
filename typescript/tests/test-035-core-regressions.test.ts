@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { findFixturesRoot } from './spec-repo.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
   APCore,
@@ -145,6 +148,95 @@ describe('Public entry authorizer / EntryScope', () => {
     ...overrides,
   });
 
+  const publicTargets = JSON.parse(
+    readFileSync(join(findFixturesRoot(), 'public_entry_targets.json'), 'utf8'),
+  ) as { test_cases: {
+    id: string; allowed_targets: string[];
+    descriptor_annotations?: { readonly: boolean; open_world: boolean };
+    live_open_world?: boolean;
+    grant_version?: string;
+    expected: { allowed: boolean };
+  }[] };
+
+  it.each(publicTargets.test_cases)('$id', async (entryCase) => {
+    const registry = new Registry();
+    await registry.register('pub.read', {
+      description: 'Public read',
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      annotations: createAnnotations({ readonly: true, openWorld: entryCase.live_open_world ?? false }),
+      execute: () => ({ ok: true }),
+    }, undefined, entryCase.descriptor_annotations ? { annotations: entryCase.descriptor_annotations } : undefined);
+    const entry = compileBoundEntry(registry, publicSpec({
+      allowedTargets: entryCase.allowed_targets,
+      openWorldGrants: entryCase.grant_version ? [
+        { moduleId: 'pub.read', moduleVersion: entryCase.grant_version, resourceScope: 'read-api' },
+      ] : [],
+    }), Executor, { auditSink: new InMemoryAuditSink() });
+    expect(entry.discover().items.length > 0).toBe(entryCase.expected.allowed);
+    const outcome = await entry.invoke('pub.read', {});
+    expect(outcome).toMatchObject({ status: entryCase.expected.allowed ? 'succeeded' : 'denied' });
+  });
+
+  it('confirms the exact remote scope and registry while the bound entry is open', async () => {
+    const registry = new Registry();
+    await registry.register('pub.read', {
+      description: 'public read',
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      annotations: createAnnotations({ readonly: true, openWorld: false }),
+      execute: () => ({ ok: true }),
+    });
+    const bound = compileBoundEntry(registry, publicSpec(), Executor, {
+      auditSink: new InMemoryAuditSink(),
+    });
+    expect(bound.remoteGovernanceReady).toBe(true);
+    const targets = bound.scope.allowedTargets!;
+    expect([...targets]).toEqual(['pub.read']);
+    expect([...targets.entries()]).toEqual([['pub.read', 'pub.read']]);
+    expect([...targets.keys()]).toEqual(['pub.read']);
+    expect([...targets.values()]).toEqual(['pub.read']);
+    targets.forEach((value, key, owner) => {
+      expect(value).toBe(key);
+      expect(owner).toBe(targets);
+    });
+    expect('add' in targets).toBe(false);
+
+    const mismatched = new BoundEntry({
+      registry: new Registry(),
+      executor: bound.executor,
+      scope: bound.scope,
+    });
+    expect(mismatched.remoteGovernanceReady).toBe(false);
+    bound.close();
+    expect(bound.remoteGovernanceReady).toBe(false);
+  });
+
+  it('configures extensions during assembly and preserves separately attached observers', async () => {
+    const registry = new Registry();
+    const executor = new Executor({ registry });
+    const firstObserver = { observe: vi.fn() };
+    const additionalObserver = { observe: vi.fn() };
+    const normalizer = vi.fn((_id: string, inputs: Record<string, unknown>) => inputs);
+    const normalizers = [normalizer];
+    executor.configureExecutionExtensions({
+      normalizers,
+      admissionGuards: [],
+      resourceFactories: [],
+      unitOfWorkFactory: null,
+      outcomeObservers: [firstObserver],
+    });
+    normalizers.length = 0;
+    executor.addOutcomeObserver(additionalObserver);
+    executor.configureExecutionExtensions({ outcomeObservers: [] });
+    expect(executor.executionExtensions.normalizers).toEqual([normalizer]);
+    expect(executor.executionExtensions.outcomeObservers).toEqual([additionalObserver]);
+
+    await executor.validate('demo.missing', {});
+    expect(() => executor.configureExecutionExtensions({ normalizers: [] }))
+      .toThrow(expect.objectContaining({ code: 'CONFIG_INVALID' }));
+  });
+
   it('enforces OR-merged live annotations instead of metadata overrides', async () => {
     const registry = new Registry();
     const execute = vi.fn(() => ({ ok: true }));
@@ -173,7 +265,7 @@ describe('Public entry authorizer / EntryScope', () => {
       },
     );
     const sink = new InMemoryAuditSink();
-    const bound = compileBoundEntry(registry, publicSpec(), Executor as never, { auditSink: sink });
+    const bound = compileBoundEntry(registry, publicSpec(), Executor, { auditSink: sink });
     await expect(bound.call('pub.read', {})).rejects.toMatchObject({ code: 'ACL_DENIED' });
     expect(execute).not.toHaveBeenCalled();
   });
@@ -214,15 +306,30 @@ describe('Public entry authorizer / EntryScope', () => {
           { moduleId: 'pub.versioned', moduleVersion: '1.0.0', resourceScope: 'scope-1' },
         ],
       }),
-      Executor as never,
+      Executor,
       { auditSink: new InMemoryAuditSink() },
     );
+    expect(Reflect.get(bound.scope, 'openWorldGrants')).toBeDefined();
+    vi.spyOn(bound.executor, 'listCallable').mockReturnValue({
+      items: [{ moduleId: 'pub.versioned', version: '1.0.0' }, { moduleId: 'pub.versioned', version: '2.0.0' }],
+    } as ReturnType<typeof bound.executor.listCallable>);
+    expect(bound.discover().items).toEqual([{ moduleId: 'pub.versioned', version: '1.0.0' }]);
+    await expect(bound.preflight('pub.versioned', {}, undefined, '2.0.0')).resolves.toMatchObject({ valid: false });
+    const allowed = bound.streamWithCompletion('pub.versioned', {}, undefined, '1.0.0');
+    await expect(allowed.chunks.next()).resolves.toMatchObject({ value: { v: '1.0.0' } });
+    await allowed.chunks.next();
+    expect((await allowed.completion).reason).toBe('completed');
+    const denied = bound.streamWithCompletion('pub.versioned', {}, undefined, '2.0.0');
+    await expect(denied.chunks.next()).rejects.toMatchObject({ code: 'ACL_DENIED' });
+    expect((await denied.completion).executionState).toBe('not_executed');
     await expect(bound.call('pub.versioned', {}, undefined, '2.0.0')).rejects.toMatchObject({
       code: 'ACL_DENIED',
     });
     await expect(bound.call('pub.versioned', {}, undefined, '1.0.0')).resolves.toEqual({
       v: '1.0.0',
     });
+    await bound.close();
+    expect(() => bound.streamWithCompletion('pub.versioned')).toThrow(/closed/);
   });
 
   it('denies destructive modules that merely hide behind metadata on a public entry', async () => {
@@ -240,7 +347,7 @@ describe('Public entry authorizer / EntryScope', () => {
       undefined,
       { annotations: { destructive: false } },
     );
-    const bound = compileBoundEntry(registry, publicSpec(), Executor as never, {
+    const bound = compileBoundEntry(registry, publicSpec(), Executor, {
       auditSink: new InMemoryAuditSink(),
     });
     await expect(bound.call('pub.read', {})).rejects.toMatchObject({ code: 'ACL_DENIED' });
@@ -266,7 +373,7 @@ describe('Public entry authorizer / EntryScope', () => {
     const bound = compileBoundEntry(
       registry,
       publicSpec({ allowedTargets: ['pub.read', 'pub.hidden'] }),
-      Executor as never,
+      Executor,
       { auditSink: new InMemoryAuditSink() },
     );
     const page = bound.discover();
@@ -295,7 +402,7 @@ describe('Public entry authorizer / EntryScope', () => {
     };
     const bound = new BoundEntry({
       registry,
-      executor: fakeExecutor as never,
+      executor: fakeExecutor,
       scope,
     });
     const identity = createIdentity('u1', 'user', ['r']);
@@ -340,7 +447,7 @@ describe('Public entry authorizer / EntryScope', () => {
         clock: new FakeClock(10),
       },
     };
-    const bound = new BoundEntry({ registry, executor: fakeExecutor as never, scope });
+    const bound = new BoundEntry({ registry, executor: fakeExecutor, scope });
     const ctx = Context.create(createIdentity('u1', 'user')).withIdempotencyKey('idem-be');
     const outcome = (await bound.invoke('pub.denied', {}, ctx)) as Record<string, unknown>;
     expect(outcome['error']).toMatchObject({ code: 'ACL_DENIED' });
@@ -687,4 +794,138 @@ describe('Standard Schema validation uses the injected Clock and timeout reason'
     expect(outcome).toMatchObject({ code: 'MODULE_TIMEOUT' });
     expect((capturedToken as CancelToken | null)?.reason).toBe('timeout');
   }, 2000);
+});
+
+describe('slot metadata and drain timers', () => {
+  const mod = (name: string, requiresApproval = false) => ({
+    description: name, tags: [name], annotations: createAnnotations({ requiresApproval }),
+    inputSchema: { type: 'object' }, outputSchema: { type: 'object' }, execute: () => ({}),
+  });
+
+  it('recomputes module declarations and retains only explicit overrides', async () => {
+    const registry = new Registry();
+    await registry.register('demo.meta', mod('old', true));
+    const overrides = { tags: ['host'], annotations: { requires_approval: true } };
+    await registry.registerVersionSlot('demo.meta', mod('old'), '2.0.0', overrides);
+    overrides.annotations.requires_approval = false;
+    overrides.tags.length = 0;
+    registry.replace('demo.meta', mod('new'));
+    registry.replace('demo.meta', mod('new'), '2.0.0');
+    const executor = new Executor({
+      registry, authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink(),
+    });
+    expect((await executor.validate('demo.meta', {})).requiresApproval).toBe(false);
+    expect((await executor.validate('demo.meta', {}, null, '2.0.0')).requiresApproval).toBe(true);
+    expect(registry.getDefinition('demo.meta')).toMatchObject({
+      description: 'new', tags: ['new'], annotations: { requiresApproval: false },
+    });
+    expect(registry.resolveSlotSnapshot('demo.meta', '2.0.0').descriptor).toMatchObject({
+      description: 'new', tags: ['host'], annotations: { requiresApproval: true },
+    });
+  });
+
+  it('cancels the timer when the last lease drains first', async () => {
+    const registry = new Registry();
+    await registry.register('demo.drain', mod('sample'));
+    const handle = registry.currentGenerationHandle('demo.drain');
+    const lease = registry.acquireGenerationLease(handle);
+    const clock = new FakeClock();
+    const timer = vi.spyOn(clock, 'sleepUntilMs');
+    const drained = registry.waitForDrain(handle, 100, clock);
+    lease.release();
+    expect(await drained).toBe(true);
+    expect(timer.mock.calls[0][1]?.aborted).toBe(true);
+  });
+});
+
+
+describe('governed invocation input and context ownership', () => {
+  const schema = { type: 'object' };
+
+  it('hands the normalizer a detached copy before validation', async () => {
+    const registry = new Registry();
+    await registry.register('mod.normalize', {
+      description: 'Echo normalized input', inputSchema: schema, outputSchema: schema,
+      execute: (inputs: Record<string, unknown>) => inputs,
+    });
+    const executor = new Executor({
+      registry, auditSink: new InMemoryAuditSink(),
+      authorizer: new CallbackAuthorizer(() => ({ verdict: 'allow' })),
+      normalizers: [(_id, inputs) => {
+        (inputs.nested as { label: string }).label = 'normalized';
+        return inputs;
+      }],
+    });
+    const input = { nested: { label: 'original' } };
+    await expect(executor.call('mod.normalize', input)).resolves.toEqual({ nested: { label: 'normalized' } });
+    expect(input.nested.label).toBe('original');
+  });
+
+  const fixture = JSON.parse(
+    readFileSync(join(findFixturesRoot(), 'idempotency_key_ownership.json'), 'utf8'),
+  ) as {
+    test_cases: {
+      id: string;
+      parent_key: string;
+      child_key: string;
+      expected: { outer: string; implicit: null; explicit: string };
+    }[];
+  };
+
+  it.each(fixture.test_cases)('$id', async (testCase) => {
+    const registry = new Registry();
+    const sink = new InMemoryAuditSink();
+    const executor = new Executor({
+      registry, auditSink: sink, authorizer: new CallbackAuthorizer(() => ({ verdict: 'allow' })),
+    });
+    await registry.register('mod.inner', {
+      description: 'Return current key', inputSchema: schema, outputSchema: schema,
+      execute: (_inputs: unknown, context: Context) => ({ key: context.idempotencyKey }),
+    });
+    await registry.register('mod.outer', {
+      description: 'Invoke a child twice', inputSchema: schema, outputSchema: schema,
+      async execute(_inputs: unknown, context: Context) {
+        const implicit = await executor.invoke('mod.inner', {}, context);
+        const explicit = await executor.invoke('mod.inner', {}, context.withIdempotencyKey(testCase.child_key));
+        return { outer: context.idempotencyKey, implicit: implicit.idempotencyKey, explicit: explicit.idempotencyKey };
+      },
+    });
+    const output = await executor.call('mod.outer', {}, Context.create().withIdempotencyKey(testCase.parent_key));
+    const expected = testCase.expected;
+    expect(output).toEqual(expected);
+    expect(sink.records.filter((r) => r.moduleId === 'mod.inner').map((r) => r.idempotencyKey))
+      .toEqual([expected.implicit, expected.implicit, expected.explicit, expected.explicit]);
+  });
+});
+
+
+describe('registry replacement preserves slot overrides', () => {
+  const fixture = JSON.parse(readFileSync(join(findFixturesRoot(), 'registry_replacement_overrides.json'), 'utf8')) as {
+    test_cases: {
+      id: string;
+      registration_overrides: Record<string, unknown>;
+      replacement_schema: Record<string, unknown>;
+      expected: { requires_approval: boolean; labels: string[]; uses_replacement_schema: boolean };
+    }[];
+  };
+
+  it.each(fixture.test_cases)('$id', async (entryCase) => {
+    const registry = new Registry();
+    const id = 'demo.reload';
+    const initial = {
+      description: 'Reload test',
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      execute: () => ({}),
+    };
+    await registry.register(id, initial, undefined, entryCase.registration_overrides);
+    for (let i = 0; i < 2; i++) {
+      registry.commitReplace(registry.beginReload(id), { ...initial, inputSchema: entryCase.replacement_schema });
+      const result = registry.getDefinition(id)!;
+      expect(result.annotations?.requiresApproval).toBe(entryCase.expected.requires_approval);
+      expect(result.metadata?.['labels']).toEqual(entryCase.expected.labels);
+      expect(JSON.stringify(result.inputSchema) === JSON.stringify(entryCase.replacement_schema))
+        .toBe(entryCase.expected.uses_replacement_schema);
+    }
+  });
 });

@@ -6,6 +6,27 @@
   },
   "test_cases": [
     {
+      "id": "perception_projects_non_ok_outcomes_and_fallback_error_code",
+      "action": "observe_outcomes",
+      "outcomes": ["ok", "cancelled", "unknown", "error"],
+      "expected": {"non_ok_count": 3, "history_error_code": "MODULE_EXECUTE_ERROR"}
+    },
+    {
+      "id": "usage_window_uses_injected_monotonic_clock",
+      "action": "usage_fake_clock",
+      "window_ms": 100,
+      "advance_ms": 101,
+      "expected": {"calls_before_advance": 1, "calls_after_advance": 0}
+    },
+    {
+      "id": "first_alert_callback_failure_keeps_later_alert",
+      "action": "alert_callback_isolation",
+      "error_rate_threshold": 0.5,
+      "latency_threshold_ms": 5,
+      "duration_ms": 10,
+      "expected": {"error_rate_delivered": true, "latency_delivered": true}
+    },
+    {
       "id": "error_history_bounded_eviction_oldest_first",
       "action": "error_history_evict",
       "max_entries": 2,

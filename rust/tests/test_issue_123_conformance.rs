@@ -71,7 +71,7 @@ fn test_conformance_declaration_matches_current_version_and_fixture_scope() {
     assert!(names.iter().any(|name| name == "canonicalize_name"));
     assert_eq!(json!(names.len()), results["fixtures"]);
     let count: usize = names.iter().map(|name| cases(&fixture(name)).len()).sum();
-    assert_eq!(count, 61);
+    assert_eq!(count, 60);
     assert_eq!(json!(count), results["cases"]);
     assert_eq!(results["passed"], results["cases"]);
     assert_eq!(results["failed"], 0);
@@ -573,10 +573,6 @@ async fn conformance_ephemeral_modules() {
     let fx = fixture("ephemeral_modules");
     let mut failures = Vec::new();
     for case in cases(&fx) {
-        // The filesystem discovery case runs in Kit toolkit.
-        if case["id"] == "discovery_that_derives_an_ephemeral_id_fails" {
-            continue;
-        }
         keys(
             &case["expected"],
             &["events", "secret_absent", "error_code"],

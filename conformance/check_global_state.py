@@ -95,7 +95,6 @@ RUST_ALLOWED: set[tuple[str, str]] = {
     ("rust/src/clock.rs", "PROCESS_MONOTONIC_ORIGIN"),
     ("rust/src/trace_context.rs", "TRACEPARENT_RE"),
     ("rust/src/trace_context.rs", "PARENT_ID_RE"),
-    ("rust/src/observer.rs", "MONOTONIC_EPOCH"),
     ("rust/src/executor.rs", "VALIDATOR"),
     ("rust/src/module.rs", "DEFAULT_ANNOTATIONS"),
     ("rust/src/errors.rs", "FRAMEWORK_CODES"),

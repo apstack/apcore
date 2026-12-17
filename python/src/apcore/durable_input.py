@@ -9,6 +9,7 @@ from typing import Any, TypeGuard
 from apcore._post_validation_policy import _argument_digest
 from apcore.context import Identity, _APPROVAL_TOKEN_KEY
 from apcore.errors import (
+    ErrorCodes,
     InvalidInputError,
     ModuleError,
     PolicyEvaluationError,
@@ -47,7 +48,7 @@ def _matches_owner(owner: Any, principal: tuple[str, str, str]) -> bool:
 
 
 def _unavailable() -> ModuleError:
-    return ModuleError("INPUT_RESUME_UNAVAILABLE", "Input request is unavailable", retryable=False)
+    return ModuleError(ErrorCodes.INPUT_RESUME_UNAVAILABLE, "Input request is unavailable", retryable=False)
 
 
 @dataclass(frozen=True, slots=True)

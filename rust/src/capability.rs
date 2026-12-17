@@ -463,7 +463,7 @@ impl Executor {
     }
 
     /// Whether effective merged annotations plus `ExecutionPolicy` require approval.
-    fn effective_requires_approval(
+    pub(crate) fn effective_requires_approval(
         &self,
         module_id: &str,
         annotations: Option<&crate::module::ModuleAnnotations>,

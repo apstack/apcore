@@ -7,7 +7,9 @@
 use serde_json::{json, Value};
 
 use apcore::errors::ErrorCode;
-use apcore::schema::{content_hash, format_warnings, FormatWarning, SchemaValidator};
+use apcore::schema::{
+    content_hash, format_warnings, FormatWarning, InMemoryRefResolver, SchemaValidator,
+};
 
 use crate::conformance_env::find_fixtures_root;
 
@@ -77,7 +79,10 @@ fn conformance_schema_hardening_recursive() {
         let expected_valid = tc["expected"]["valid"].as_bool().unwrap();
         let expected_code = tc["expected"]["error_code"].as_str();
 
-        let result = validator.validate_detailed(input, schema);
+        let resolved = InMemoryRefResolver::default()
+            .resolve(tc.get("schema").unwrap_or(schema))
+            .unwrap_or_else(|error| panic!("FAIL [{id}]: {error}"));
+        let result = validator.validate_detailed(input, &resolved);
         assert_eq!(
             result.valid, expected_valid,
             "FAIL [{id}]: expected valid={expected_valid}, got valid={} errors={:?}",
@@ -154,6 +159,13 @@ fn conformance_schema_hardening_formats() {
             result.valid, result.errors
         );
 
+        assert_eq!(
+            result.error_code,
+            tc["expected"]["error_code"]
+                .as_str()
+                .map(parse_expected_code),
+            "FAIL [{id}] error_code"
+        );
         let warnings = format_warnings(input, schema);
         let warn_logged = !warnings.is_empty();
         assert_eq!(

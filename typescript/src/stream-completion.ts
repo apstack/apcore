@@ -184,8 +184,12 @@ export function createStreamExecution(
     token.cancel();
     try {
       await source.return(undefined);
-    } catch {
-      // Explicit close does not surface the producer's cleanup error.
+    } catch (error) {
+      const postCommit = postCommitErrorFrom(error);
+      if (postCommit !== null) {
+        settle('failed', errorCodeOf(postCommit));
+        throw postCommit;
+      }
     }
     settle('consumer_closed');
   }

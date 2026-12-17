@@ -291,7 +291,14 @@ class ScopedApprovalStore:
         """Record a human/approver decision without touching audit_gate or consumption."""
         with self._lock:
             rec = self._by_correlation.get(correlation_id)
-            if rec is None or rec.consumption == "consumed" or rec.decision in {"expired", "rejected"}:
+            if rec is None or rec.consumption == "consumed" or rec.decision != "pending":
+                return False
+            if (
+                rec.expires_at_ms is not None
+                and self._authoritative_now_ms is not None
+                and self._authoritative_now_ms() >= rec.expires_at_ms
+            ):
+                rec.decision = "expired"
                 return False
             rec.decision = decision
             return True
@@ -308,9 +315,7 @@ class ScopedApprovalStore:
             rec = self._by_correlation.get(correlation_id)
             if rec is None:
                 return AuditGateConfirmResult(False, "failed", "Unknown approval correlation_id")
-            if rec.attempt_id == "":
-                rec.attempt_id = attempt_id
-            elif rec.attempt_id != attempt_id:
+            if not attempt_id or rec.attempt_id != attempt_id:
                 return AuditGateConfirmResult(False, rec.audit_gate, "Mismatched attempt_id")
             if not audit_id:
                 return AuditGateConfirmResult(False, rec.audit_gate, "Missing audit_id")
@@ -319,9 +324,9 @@ class ScopedApprovalStore:
                     False, rec.audit_gate, "Cannot activate expired, rejected, or consumed grant"
                 )
             if rec.audit_gate == "confirmed":
-                if rec.confirmed_audit_id == audit_id:
+                if rec.confirmed_audit_id == audit_id and rec.confirmed_receipt == receipt:
                     return AuditGateConfirmResult(True, "confirmed")
-                return AuditGateConfirmResult(False, "confirmed", "Conflicting audit_id for already-confirmed gate")
+                return AuditGateConfirmResult(False, "confirmed", "Conflicting audit acknowledgment")
             if rec.audit_gate == "not_required":
                 return AuditGateConfirmResult(True, "not_required")
             if rec.audit_gate == "failed":

@@ -70,6 +70,7 @@ dev = [
     "mypy>=1.0",
     "apdev[dev]>=0.2.10",
     "twine>=6.1.0",
+    "types-jsonschema>=4.26.0.20261006",
 ]
 
 [tool.setuptools.packages.find]

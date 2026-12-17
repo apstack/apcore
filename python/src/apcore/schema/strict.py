@@ -85,6 +85,9 @@ def _convert_to_strict(node: Any) -> None:
 
         for name in optional_names:
             prop = node["properties"][name]
+            if isinstance(prop, bool):
+                node["properties"][name] = {"anyOf": [prop, {"type": "null"}]}
+                continue
             constrained = any(key in prop for key in ("enum", "const", "$ref", "allOf", "anyOf", "oneOf", "not", "if"))
             if "type" not in prop or constrained:
                 # Constraints can reject null independently of the type keyword.

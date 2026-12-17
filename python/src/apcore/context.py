@@ -57,7 +57,7 @@ def _normalize_scopes(scopes: Sequence[str]) -> tuple[str, ...]:
     return tuple(sorted(set(scopes)))
 
 
-def _identity_audit_fields(context: Context) -> dict[str, Any]:
+def _identity_audit_fields(context: Context[Any]) -> dict[str, Any]:
     identity = getattr(context, "identity", None)
     if not isinstance(identity, Identity) or identity.scopes is None:
         return {}
@@ -397,6 +397,7 @@ class Context(Generic[T]):
     _execution_scope: AsyncExitStack | None = field(default=None, init=False, repr=False, compare=False)
     _invocation_data: dict[str, Any] | None = field(default=None, init=False, repr=False, compare=False)
     _governed_duration_ms: int | None = field(default=None, init=False, repr=False, compare=False)
+    _idempotency_key_depth: int | None = field(default=None, init=False, repr=False, compare=False)
     _governed_deadline_ms: int | None = field(default=None, init=False, repr=False, compare=False)
     _local_parent_span: Any = field(default=None, init=False, repr=False, compare=False)
     _parent_sampled: bool | None = field(default=None, init=False, repr=False, compare=False)
@@ -490,7 +491,7 @@ class Context(Generic[T]):
             executor=None,
             identity=identity,
             data=ctx_data,
-            services=services,  # type: ignore[arg-type]
+            services=services,
             cancel_token=cancel_token,
             global_deadline=global_deadline,
             idempotency_key=idempotency_key,
@@ -656,7 +657,7 @@ class Context(Generic[T]):
         return result
 
     @classmethod
-    def deserialize(cls, data: dict[str, Any]) -> Context:
+    def deserialize(cls: type[Context[Any]], data: dict[str, Any]) -> Context[None]:
         """Reconstruct a Context from its :meth:`serialize` output.
 
         Non-serializable fields (``executor``, ``services``, ``cancel_token``,
@@ -680,9 +681,20 @@ class Context(Generic[T]):
             redacted_inputs=data.get("redacted_inputs"),
             redacted_output=data.get("redacted_output"),
             data=dict(data.get("data", {})),
-            services=None,  # type: ignore[arg-type]
+            services=None,
             cancel_token=None,
         )
+
+    def _idempotency_key_for_invocation(self) -> str | None:
+        # An invocation can expose its own key without passing it to the next call.
+        if self._idempotency_key_depth in (None, len(self.call_chain)):
+            return self.idempotency_key
+        return None
+
+    def _governed_child(self, module_id: str) -> Context[T]:
+        child = self.child(module_id, idempotency_key=self._idempotency_key_for_invocation())
+        child._idempotency_key_depth = len(self.call_chain)
+        return child
 
     def child(self, target_module_id: str, *, idempotency_key: str | None = None) -> Context[T]:
         """Create a child Context for calling a target module.
@@ -733,4 +745,4 @@ class ContextFactory(Protocol):
                 return Context.create(identity=identity)
     """
 
-    def create_context(self, request: Any) -> Context: ...
+    def create_context(self, request: Any) -> Context[Any]: ...

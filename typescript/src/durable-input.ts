@@ -1,5 +1,5 @@
 /** Prepare a fresh governed call from a host-owned input request. */
-import { InvalidInputError, ModuleError } from './errors.js';
+import { ErrorCodes, InvalidInputError, ModuleError } from './errors.js';
 import { isTrustedIdentity, type Identity } from './identity.js';
 import { snapshotJsonObject, type PolicyEvaluationRequest } from './policy-evaluation.js';
 
@@ -16,7 +16,7 @@ export class InputRequiredError extends ModuleError {
     if (!validRequestId(requestId) || !validClock(expiresAtMs) || expiresAtMs === 0) {
       throw new InvalidInputError('Invalid input request metadata');
     }
-    super('INPUT_REQUIRED', 'Additional input is required',
+    super(ErrorCodes.INPUT_REQUIRED, 'Additional input is required',
       Object.freeze({ request_id: requestId, expires_at_ms: expiresAtMs }));
     this.name = 'InputRequiredError';
   }
@@ -56,7 +56,7 @@ function matchesOwner(identity: Identity | null, owner: Record<string, unknown>)
 }
 
 function unavailable(): ModuleError {
-  return new ModuleError('INPUT_RESUME_UNAVAILABLE', 'The input request is unavailable',
+  return new ModuleError(ErrorCodes.INPUT_RESUME_UNAVAILABLE, 'The input request is unavailable',
     undefined, undefined, undefined, false);
 }
 

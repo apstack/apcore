@@ -1,0 +1,43 @@
+{
+  "profile": "core",
+  "description": "Public entry checks live and registry-declared restrictions on discovery and invocation.",
+  "test_cases": [
+    {
+      "id": "public_readonly_live_annotation",
+      "allowed_targets": ["pub.read"],
+      "expected": {"allowed": true}
+    },
+    {
+      "id": "public_descriptor_declares_writable",
+      "allowed_targets": ["pub.read"],
+      "descriptor_annotations": {"readonly": false, "open_world": false},
+      "expected": {"allowed": false}
+    },
+    {
+      "id": "public_descriptor_requires_open_world_grant",
+      "allowed_targets": ["pub.read"],
+      "descriptor_annotations": {"readonly": true, "open_world": true},
+      "expected": {"allowed": false}
+    },
+    {
+      "id": "public_explicit_empty_allowlist_denies_all",
+      "allowed_targets": [],
+      "descriptor_annotations": {"readonly": true, "open_world": false},
+      "expected": {"allowed": false}
+    },
+    {
+      "id": "public_open_world_grant_matches_slot",
+      "allowed_targets": ["pub.read"],
+      "live_open_world": true,
+      "grant_version": "1.0.0",
+      "expected": {"allowed": true}
+    },
+    {
+      "id": "public_open_world_grant_rejects_other_slot",
+      "allowed_targets": ["pub.read"],
+      "live_open_world": true,
+      "grant_version": "2.0.0",
+      "expected": {"allowed": false}
+    }
+  ]
+}

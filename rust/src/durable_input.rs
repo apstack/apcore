@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value};
 
 use crate::policy::{final_arguments_digest, PolicyEvaluationRequest, APPROVAL_TOKEN_KEY};
 use crate::utils::helpers::{safe_json_u64, MAX_SAFE_JSON_INTEGER};
-use crate::{Identity, ModuleError};
+use crate::{ErrorCode, Identity, ModuleError};
 
 const REQUEST_ID_KEY: &str = "input_request_id";
 const ANSWER_KEY: &str = "answer";
@@ -54,16 +54,18 @@ impl InputRequiredError {
 
 impl From<InputRequiredError> for ModuleError {
     fn from(error: InputRequiredError) -> Self {
-        Self::new_custom(INPUT_REQUIRED_CODE, INPUT_REQUIRED_MESSAGE)
-            .expect("the durable input error code is reserved by this extension")
-            .with_details(
-                [
-                    ("request_id".to_owned(), Value::String(error.request_id)),
-                    ("expires_at_ms".to_owned(), json!(error.expires_at_ms)),
-                ]
-                .into(),
-            )
-            .with_retryable(false)
+        Self::new(
+            ErrorCode::Official(INPUT_REQUIRED_CODE),
+            INPUT_REQUIRED_MESSAGE,
+        )
+        .with_details(
+            [
+                ("request_id".to_owned(), Value::String(error.request_id)),
+                ("expires_at_ms".to_owned(), json!(error.expires_at_ms)),
+            ]
+            .into(),
+        )
+        .with_retryable(false)
     }
 }
 
@@ -140,9 +142,11 @@ fn valid_expiry(expires_at_ms: u64) -> bool {
 }
 
 fn unavailable() -> ModuleError {
-    ModuleError::new_custom(INPUT_UNAVAILABLE_CODE, "The input request is unavailable")
-        .expect("the durable input error code is reserved by this extension")
-        .with_retryable(false)
+    ModuleError::new(
+        ErrorCode::Official(INPUT_UNAVAILABLE_CODE),
+        "The input request is unavailable",
+    )
+    .with_retryable(false)
 }
 
 /// Detached arguments and binding for a fresh, ordinarily governed Core call.

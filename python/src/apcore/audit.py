@@ -13,6 +13,7 @@ __all__ = [
     "AuditStatus",
     "ModuleOutcome",
     "AuditOutcome",
+    "AuditApprovalStatus",
     "AuditFailurePolicy",
     "AuditAck",
     "AuditRecord",
@@ -35,7 +36,8 @@ AuditStatus = Literal[
     "dropped_fail_open",
 ]
 ModuleOutcome = Literal["ok", "error", "cancelled", "unknown"]
-AuditOutcome = Literal["ok", "error", "cancelled", "denied", "approval_pending", "unknown"]
+AuditOutcome = Literal["ok", "error", "cancelled", "denied", "unknown"]
+AuditApprovalStatus = Literal["not_required", "approved", "rejected", "timeout", "pending", "expired"]
 AuditFailurePolicy = Literal["fail_closed", "fail_open"]
 
 
@@ -67,7 +69,7 @@ class AuditRecord:
     redacted_output: dict[str, Any] | None
     auth_verdict: Literal["allow", "allow_conditional", "deny", "require_approval", "not_evaluated"]
     auth_rule_id: str | None
-    approval_status: Literal["not_required", "approved", "rejected", "timeout", "pending", "expired"]
+    approval_status: AuditApprovalStatus
     approval_correlation_id: str | None
     execution_state: ExecutionState
     outcome: AuditOutcome
@@ -171,6 +173,14 @@ class NoopAuditSink:
 
     async def record(self, entry: AuditRecord) -> AuditAck:
         return AuditAck(acknowledged=True, record_id=entry.audit_id)
+
+
+def _safe_audit_rule_id(value: str | None) -> str | None:
+    if value and len(value) <= 64 and value.isascii() and value[0].isalnum() and all(
+        char.isalnum() or char in "_.:-" for char in value
+    ):
+        return value
+    return None
 
 
 def is_discarding_audit_sink(sink: Any) -> bool:

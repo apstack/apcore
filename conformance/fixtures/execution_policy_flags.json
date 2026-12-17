@@ -1,0 +1,31 @@
+{
+  "profile": "core",
+  "description": "Execution policy preserves boolean switches, defaults null or omitted switches, and rejects other types.",
+  "test_cases": [
+    {
+      "id": "omitted_policy_switches_default_true",
+      "input": {},
+      "expected": {"gate_destructive": true, "strict": true}
+    },
+    {
+      "id": "null_policy_switches_default_true",
+      "input": {"gate_destructive": null, "strict": null},
+      "expected": {"gate_destructive": true, "strict": true}
+    },
+    {
+      "id": "explicit_false_switches_preserved",
+      "input": {"gate_destructive": false, "strict": false},
+      "expected": {"gate_destructive": false, "strict": false}
+    },
+    {
+      "id": "string_gate_destructive_rejected",
+      "input": {"gate_destructive": "false"},
+      "expected": {"rejected": true}
+    },
+    {
+      "id": "numeric_strict_rejected",
+      "input": {"strict": 0},
+      "expected": {"rejected": true}
+    }
+  ]
+}

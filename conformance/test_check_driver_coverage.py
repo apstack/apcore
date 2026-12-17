@@ -10,6 +10,7 @@ from conformance.check_driver_coverage import (
     KitDriver,
     RETIRED_DRIVERS,
     SDKS,
+    core_fixture_inventory,
     fixture_inventory,
     paired_driver,
     rewritten_fixture_target,
@@ -82,6 +83,19 @@ class PairedDriverTests(unittest.TestCase):
                             {("archive", "python"): self.owner}, clear=True):
                 with self.assertRaisesRegex(ValueError, "Core still owns"):
                     fixture_inventory(self.root)
+
+    def test_core_inventory_excludes_only_fixtures_wholly_owned_by_kit(self):
+        host = self.root / "host.json"
+        shared = self.root / "shared.json"
+        core = self.root / "new_core.json"
+        for path in (host, shared, core):
+            self.write_cases(path, "sample")
+        owners = {(host.stem, sdk): self.owner for sdk in SDKS}
+        owners[shared.stem, "python"] = self.owner
+        with patch("conformance.check_driver_coverage.FIXTURES", self.root), patch.dict(
+            "conformance.check_driver_coverage.KIT_DRIVERS", owners, clear=True,
+        ):
+            self.assertEqual(core_fixture_inventory(), [self.core_fixture, core, shared])
 
     def test_rewritten_fixture_preserves_case_coverage_after_archive(self):
         core = self.root / "core"

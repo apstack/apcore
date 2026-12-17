@@ -50,7 +50,7 @@ An approval provider failure blocks dispatch. Exceptions raised by the request o
 
 ### In-memory handlers
 
-`InMemoryApprovalHandler` implements the three operations and stores grants in the process. Pass an explicit default decision when using it in tests. APCore Kit's protocol adapters can supply their own human approval providers. A service that issues grants across processes or needs to recover them after a restart requires a durable approval store.
+`InMemoryApprovalHandler` implements the three operations and stores grants in the process. The default decision is rejection. Pass an explicit decision to exercise approval, pending review, or timeout in tests. APCore Kit's protocol adapters can supply their own human approval providers. A service that issues grants across processes or needs to recover them after a restart requires a durable approval store.
 
 ## Execution Policy
 

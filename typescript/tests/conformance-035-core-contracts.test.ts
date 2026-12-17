@@ -8,6 +8,7 @@ import {
   CancelToken,
   Context,
   ErrorHistory,
+  ErrorHistoryObserver,
   ExecutionPolicy,
   Executor,
   FakeClock,
@@ -38,10 +39,34 @@ import {
   type CancelReason,
   type ApprovalHandler,
 } from '../src/index.js';
+import { canonicalizeAuthorityScope, createApprovalScope, ScopedApprovalStore } from '../src/approval-scope.js';
+import { Identity } from '../src/identity.js';
+import { sha256Hex } from '../src/utils/sha256.js';
+import { SchemaValidator } from '../src/schema/validator.js';
 import type { OutcomeObserver } from '../src/resources.js';
 import { compileEntryScope } from '../src/entry.js';
 import type { ModuleDescriptor } from '../src/registry/types.js';
 import { findFixturesRoot } from './spec-repo.js';
+
+async function approvalScope(required: boolean, strict = true, revocationEpoch = 0) {
+  const approvalRequirementDigest = await sha256Hex(JSON.stringify({
+    ann_destructive: false,
+    ann_requires_approval: required,
+    needs_approval: required,
+    p1_metadata: null,
+    p1_requires: false,
+    p2_metadata: null,
+    p2_requires: false,
+    policy_requires: strict && required,
+  }));
+  return createApprovalScope({
+    entryId: 'default',
+    partitionId: 'default',
+    authorityScope: canonicalizeAuthorityScope({}),
+    approvalRequirementDigest,
+    revocationEpoch,
+  });
+}
 
 describe('governed authorization deadline', () => {
   async function setup(clock: FakeClock, authorizer: CallbackAuthorizer): Promise<Executor> {
@@ -181,8 +206,8 @@ describe('two_phase_authorization.json', () => {
       let starts = 0;
       let previewRan = false;
       let phase2Called = false;
-      let validationRan = false;
-      const approvalPrompted = false;
+      const approvalHandler = new InMemoryApprovalHandler('approved');
+      const prompt = vi.spyOn(approvalHandler, 'requestApproval');
 
       const mod = {
         description: 'Two-phase authz module',
@@ -219,14 +244,10 @@ describe('two_phase_authorization.json', () => {
         registry: reg,
         authorizer: auth,
         auditSink: new InMemoryAuditSink(),
-        normalizers: [
-          (_mid, inp) => {
-            validationRan = true;
-            return inp;
-          },
-        ],
+        approvalHandler,
       });
 
+      using validate = vi.spyOn(SchemaValidator.prototype, 'validate');
       let errCode: string | null = null;
       if (tc['entry'] === 'preview') {
         const pre = await exe.validate(
@@ -252,10 +273,10 @@ describe('two_phase_authorization.json', () => {
 
       expect(errCode).toBe(expected['error_code']);
       if ('module_starts' in expected) expect(starts).toBe(expected['module_starts']);
-      if ('validation_ran' in expected) expect(validationRan).toBe(expected['validation_ran']);
+      if ('validation_ran' in expected) expect(validate.mock.calls.some(([data]) => Object.hasOwn(data as object, 'amount'))).toBe(expected['validation_ran']);
       if ('preview_ran' in expected) expect(previewRan).toBe(expected['preview_ran']);
       if ('phase2_called' in expected) expect(phase2Called).toBe(expected['phase2_called']);
-      if ('approval_prompted' in expected) expect(approvalPrompted).toBe(expected['approval_prompted']);
+      if ('approval_prompted' in expected) expect(prompt.mock.calls.length > 0).toBe(expected['approval_prompted']);
     });
   }
 });
@@ -316,10 +337,11 @@ describe('approval_gate.json', () => {
         },
       };
       const requiredAudit = Boolean(tc['required_audit']);
+      const sink = requiredAudit || tc['optional_audit'] ? new InMemoryAuditSink() : null;
       const executor = new Executor({
-        registry, authorizer: new AllowAllAuthorizer(), auditDisabled: !requiredAudit,
-        auditSink: requiredAudit ? new InMemoryAuditSink() : null,
-        auditFailurePolicy: 'fail_closed',
+        registry, authorizer: new AllowAllAuthorizer(), auditDisabled: sink === null,
+        auditSink: sink,
+        auditFailurePolicy: requiredAudit ? 'fail_closed' : 'fail_open',
         approvalHandler: tc['approval_handler_configured'] ? handler : null,
         policy: new ExecutionPolicy([], { strict: policy?.strict ?? true }),
       });
@@ -340,6 +362,13 @@ describe('approval_gate.json', () => {
           expect(outcome.approval).toBeUndefined();
         }
       }
+      if ('audit_record' in expected) {
+        const records = sink?.records.filter((record) => record.phase === 'outcome');
+        expect(records?.map(({ outcome, errorCode, approvalStatus, executionState }) => ({
+          outcome, error_code: errorCode, approval_status: approvalStatus, execution_state: executionState,
+        }))).toEqual([expected['audit_record']]);
+        expect(outcome.status).toBe(expected['invocation_status']);
+      }
       expect(requests).toBe(Number(!resume && Boolean(expected['gate_invoked'])));
       expect(verifies).toBe(Number(Boolean(resume && tc['approval_handler_configured'])));
       expect(consumes).toBe(Number(Boolean(resume?.scoped_handler)));
@@ -357,6 +386,41 @@ describe('final_snapshot_approval_binding.json', () => {
   for (const tc of fixture.test_cases) {
     it(String(tc['id']), async () => {
       const expected = tc['expected'] as Record<string, unknown>;
+
+      if (Array.isArray(tc['human_decisions'])) {
+        const scenarios = tc['human_decisions'] as {
+          now_ms: number; expires_at_ms: number; decisions: Array<'approved' | 'rejected'>;
+        }[];
+        const results = scenarios.map(({ now_ms, expires_at_ms, decisions }) => {
+          const store = new ScopedApprovalStore({ authoritativeNowMs: () => now_ms });
+          const { correlationId } = store.createPendingGrant({
+            binding: null, attemptId: 'attempt', requiredAudit: false, expiresAtMs: expires_at_ms,
+          });
+          return decisions.map((decision) => store.recordHumanDecision(correlationId, decision));
+        });
+        expect(results).toEqual(expected['decision_results']);
+        return;
+      }
+      if (Array.isArray(tc['audit_confirmations'])) {
+        const store = new ScopedApprovalStore();
+        const correlations = new Map<string, string>();
+        const confirmed: boolean[] = [];
+        const confirmations = tc['audit_confirmations'] as {
+          grant_attempt_id: string; attempt_id: string; receipt: string | null;
+        }[];
+        for (const attempt of confirmations) {
+          const key = attempt.grant_attempt_id;
+          let correlation = correlations.get(key);
+          if (correlation === undefined) {
+            correlation = store.createPendingGrant({ binding: null, attemptId: key, requiredAudit: true }).correlationId;
+            correlations.set(key, correlation);
+          }
+          const result = await store.confirmApprovalAudit(correlation, attempt.attempt_id, 'audit-1', attempt.receipt);
+          confirmed.push(result.confirmed);
+        }
+        expect(confirmed).toEqual(expected['confirmations']);
+        return;
+      }
 
       let starts = 0;
       let credentialLeaked = false;
@@ -386,26 +450,10 @@ describe('final_snapshot_approval_binding.json', () => {
       const clock = new FakeClock(1000);
       const baseInputs: Record<string, unknown> = { amount: 42, secret: 's3cr3t' };
       const handle = reg.currentGenerationHandle(moduleId);
-      const { canonicalizeAuthorityScope, createApprovalScope } = await import('../src/approval-scope.js');
-      const { sha256Hex } = await import('../src/utils/sha256.js');
-      const liveReq = Boolean(tc['live_requires_approval']);
-      const regReq = Boolean(tc['registry_requires_approval']);
-      const strictPol = tc['execution_policy_strict'] !== false;
-      const reqDigest = await sha256Hex(
-        JSON.stringify({
-          ann_destructive: false,
-          ann_requires_approval: liveReq || regReq,
-          needs_approval: liveReq || regReq,
-          p1_metadata: null,
-          p1_requires: false,
-          p2_metadata: null,
-          p2_requires: false,
-          policy_requires: Boolean(strictPol && (liveReq || regReq)),
-        }),
-      );
-      const innerHandler = new InMemoryApprovalHandler('approved');
-      const supplyCred = tc['supply_credential'] as string | undefined;
       const mode = String(tc['handler_mode']);
+      const innerHandler = mode === 'reference_default' ? new InMemoryApprovalHandler()
+        : new InMemoryApprovalHandler(mode === 'timeout' ? 'timeout' : 'approved');
+      const supplyCred = tc['supply_credential'] as string | undefined;
       const revocationEpoch = mode === 'rebind_partition_epoch' ? innerHandler.bumpRevocationEpoch('default') : 0;
       const binding: ApprovalBinding = {
         registryNamespace: reg.registryNamespace,
@@ -416,13 +464,11 @@ describe('final_snapshot_approval_binding.json', () => {
         callerId: null,
         identityProjection: null,
         canonicalArgsDigest: await canonicalArgsDigest(baseInputs),
-        scope: createApprovalScope({
-          entryId: 'default',
-          partitionId: 'default',
-          authorityScope: canonicalizeAuthorityScope({}),
-          approvalRequirementDigest: reqDigest,
+        scope: await approvalScope(
+          Boolean(tc['live_requires_approval'] || tc['registry_requires_approval']),
+          tc['execution_policy_strict'] !== false,
           revocationEpoch,
-        }),
+        ),
       };
 
       if (supplyCred && [
@@ -443,6 +489,11 @@ describe('final_snapshot_approval_binding.json', () => {
       const spyHandler: ApprovalHandler = {
         async requestApproval(request: ApprovalRequest): Promise<ApprovalResult> {
           approvalRequests += 1;
+          if ('delegation_chain' in expected) {
+            expect(request.binding?.scope?.partitionId).toBe(expected['partition_id']);
+            expect(request.binding?.scope?.authorityScope.delegationChain).toEqual(expected['delegation_chain']);
+            expect(request.binding?.scope?.authorityScope.scopes).toEqual(expected['authority_scopes']);
+          }
           return await innerHandler.requestApproval(request);
         },
         async verifyApproval(
@@ -482,16 +533,21 @@ describe('final_snapshot_approval_binding.json', () => {
         },
       };
 
-      const sink = new InMemoryAuditSink({ acknowledge: !Boolean(tc['audit_intent_fail']) });
+      const store = mode === 'scoped_store_round_trip' ? new ScopedApprovalStore() : null;
+      const sink = new InMemoryAuditSink({ acknowledge: !tc['audit_intent_fail'] });
       const policy = new ExecutionPolicy([], {
         strict: tc['execution_policy_strict'] === undefined ? true : Boolean(tc['execution_policy_strict']),
       });
+      const metadata = tc['approval_metadata'] as Record<string, unknown> | undefined;
+      const authorizer = metadata
+        ? new CallbackAuthorizer(() => ({ verdict: 'allow', approvalMetadata: metadata }))
+        : new AllowAllAuthorizer();
       const exe = new Executor({
         registry: reg,
-        authorizer: new AllowAllAuthorizer(),
+        authorizer,
         auditSink: sink,
         auditFailurePolicy: 'fail_closed',
-        approvalHandler: mode === 'none' ? null : spyHandler,
+        approvalHandler: store ?? (mode === 'none' ? null : spyHandler),
         policy,
         clock,
         entryScope: mode === 'rebind_partition_epoch'
@@ -499,6 +555,20 @@ describe('final_snapshot_approval_binding.json', () => {
               partitionRevocationEpochs: { default: revocationEpoch } })
           : undefined,
       });
+
+      if (store !== null) {
+        const first = await exe.invoke(moduleId, baseInputs);
+        expect(first.status).toBe(expected['first_status']);
+        const credential = store.lastIssuedCredential;
+        expect(credential).toBeTruthy();
+        expect(JSON.stringify(first)).not.toContain(credential);
+        expect(store.recordHumanDecision(first.approval!.approvalCorrelationId!, 'approved')).toBe(true);
+        const resumeInputs = { ...baseInputs, _approval_token: credential };
+        expect((await exe.invoke(moduleId, resumeInputs)).status).toBe(expected['resume_status']);
+        expect((await exe.invoke(moduleId, resumeInputs)).error?.code).toBe(expected['replay_error']);
+        expect(starts).toBe(expected['module_starts']);
+        return;
+      }
 
       const callInputs: Record<string, unknown> = { ...baseInputs };
       if (supplyCred) {
@@ -517,28 +587,41 @@ describe('final_snapshot_approval_binding.json', () => {
         const results = await Promise.all(attempts);
         const successful = results.filter((r) => r === null).length;
         const denied = results.filter((r) => r === 'APPROVAL_DENIED').length;
+        expect(starts).toBe(expected['module_starts']);
         expect(successful).toBe(expected['successful_dispatches']);
         expect(denied).toBe(expected['denied_resumes']);
         expect(consumeCalls).toBe(expected['consume_attempts']);
         return;
       }
 
-      let errCode: string | null = null;
-      try {
-        await exe.call(moduleId, callInputs, Context.create().withClock(clock));
-      } catch (err) {
-        if (err instanceof ModuleError) errCode = err.code;
-        else throw err;
+      const chain = tc['identity_chain'] as string[] | undefined;
+      let identity: Identity | null = null;
+      if (chain) {
+        identity = new Identity(chain[0]!, 'user', [], {}, { scopes: ['orders:read', 'orders:write'] });
+        for (const id of chain.slice(1)) {
+          const attrs = tc['identity_attrs'] as Record<string, unknown>;
+          identity = identity.delegate(new Identity(id, 'user', [], attrs), ['orders:read']);
+        }
       }
-
-      expect(errCode).toBe(expected['error_code']);
+      const outcome = await exe.invoke(moduleId, callInputs, Context.create(identity).withClock(clock));
+      expect(outcome.error?.code ?? null).toBe(expected['error_code']);
       expect(starts).toBe(expected['module_starts']);
       if ('approval_requests' in expected) expect(approvalRequests).toBe(expected['approval_requests']);
       if ('verify_calls' in expected) expect(verifyCalls).toBe(expected['verify_calls']);
       if ('consume_calls' in expected) expect(consumeCalls).toBe(expected['consume_calls']);
-      if ('credential_leaked_to_module' in expected) {
-        expect(credentialLeaked).toBe(expected['credential_leaked_to_module']);
+      if ('credential_leaked' in expected) {
+        expect(credentialLeaked).toBe(expected['credential_leaked']);
       }
+      if ('grant_consumed' in expected) {
+        const grant = await innerHandler.verifyApproval(supplyCred!, binding, clock.monotonicMs());
+        expect(grant.status === 'consumed').toBe(expected['grant_consumed']);
+      }
+      if ('execution_state' in expected) {
+        expect(outcome.executionState).toBe(expected['execution_state']);
+        const records = sink.records.filter((r) => r.phase === 'outcome' && r.attemptId === outcome.attemptId);
+        expect(records.map((r) => r.executionState)).toEqual([expected['execution_state']]);
+      }
+      if ('executed' in expected) expect(outcome.executed).toBe(expected['executed']);
       if ('active_leases_after' in expected) {
         expect(reg.activeLeases(handle)).toBe(expected['active_leases_after']);
       }
@@ -711,6 +794,7 @@ describe('audit_side_effect_semantics.json', () => {
           callerId: null,
           identityProjection: null,
           canonicalArgsDigest: await canonicalArgsDigest(callInputs),
+          scope: await approvalScope(false),
         };
         handler.issueGrant('secret-resume-cred', binding, {
           status: 'approved',
@@ -790,10 +874,10 @@ describe('audit_side_effect_semantics.json', () => {
         expect(outcomeRec.redactedInputs?.['api_key']).toBe('***REDACTED***');
         expect(expected['sensitive_redacted']).toBe(true);
       }
-      if ('has_approval_correlation_id' in expected) {
+      if ('has_correlation_id' in expected) {
         const outcomes = recorded.filter((r) => r.phase === 'outcome');
         const outcomeRec = outcomes[outcomes.length - 1];
-        expect(Boolean(outcomeRec.approvalCorrelationId)).toBe(expected['has_approval_correlation_id']);
+        expect(outcomeRec.approvalCorrelationId === 'corr-public-123').toBe(expected['has_correlation_id']);
       }
     });
   }
@@ -882,7 +966,31 @@ describe('registry_generation_replace.json', () => {
       const reg = new Registry();
       const action = String(tc['action']);
 
-      if (action === 'same_version_replace') {
+      if (action === 'reregister_disabled') {
+        await reg.register(moduleId, makeMod('a'), String(tc['version']));
+        reg.disable(moduleId);
+        expect(reg.unregister(moduleId)).toBe(true);
+        await reg.register(moduleId, makeMod('b'), String(tc['version']));
+        expect(reg.isEnabled(moduleId)).toBe(expected['enabled']);
+        let admitted = false;
+        try {
+          const lease = reg.acquireGenerationLease(reg.currentGenerationHandle(moduleId));
+          admitted = true;
+          lease.release();
+        } catch (error) {
+          if (!(error instanceof ModuleError)) throw error;
+        }
+        expect(admitted).toBe(expected['admitted']);
+      } else if (action === 'drain_with_additional_lease') {
+        await reg.register(moduleId, makeMod('a'), String(tc['version']));
+        const handle = reg.currentGenerationHandle(moduleId);
+        const first = reg.acquireGenerationLease(handle);
+        const drain = reg.waitForDrain(handle);
+        const second = reg.acquireGenerationLease(handle);
+        second.release();
+        first.release();
+        expect(await drain).toBe(expected['drained']);
+      } else if (action === 'same_version_replace') {
         await reg.register(moduleId, makeMod('a'), String(tc['version']));
         const res = reg.beginReload(moduleId);
         const newHandle = reg.commitReplace(res, makeMod('b'));
@@ -972,11 +1080,20 @@ describe('registry_generation_replace.json', () => {
       } else if (action === 'abort_reload') {
         await reg.register(moduleId, makeMod('a'), String(tc['version']));
         const res = reg.beginReload(moduleId);
-        reg.closeAdmissions(res.handle);
+        reg.closeAdmissions(res);
         expect(reg.admissionsOpen(res.handle)).toBe(false);
         reg.abortReload(res);
         expect(reg.admissionsOpen(res.handle)).toBe(expected['admissions_open_after_abort']);
         expect(reg.currentGenerationHandle(moduleId).generation).toBe(expected['generation_after_abort']);
+        const successor = reg.beginReload(moduleId);
+        try {
+          expect(() => reg.closeAdmissions(res)).toThrow(expect.objectContaining({
+            code: expected['expired_reservation_error'],
+          }));
+          expect(reg.admissionsOpen(successor.handle)).toBe(expected['admissions_open_after_expired_reservation']);
+        } finally {
+          reg.abortReload(successor);
+        }
       }
     });
   }
@@ -1014,6 +1131,16 @@ describe('cancel_reason_and_clock.json', () => {
         const child = parent.derive();
         expect(child.isCancelled).toBe(expected['child_cancelled']);
         expect(child.reason).toBe(expected['child_reason']);
+      } else if (action === 'ancestor_reset_preserves_descendant') {
+        const parent = new CancelToken();
+        const child = parent.derive();
+        const grandchild = child.derive();
+        for (const reason of tc['reasons'] as CancelReason[]) parent.cancel(reason);
+        parent.reset();
+        expect(parent.isCancelled).toBe(expected['parent_cancelled']);
+        expect(child.reason).toBe(expected['existing_child_reason']);
+        expect(grandchild.reason).toBe(expected['existing_grandchild_reason']);
+        expect(parent.derive().isCancelled).toBe(expected['new_child_cancelled']);
       } else if (action === 'cancel_child_only') {
         const parent = new CancelToken();
         const child = parent.derive();
@@ -1075,6 +1202,41 @@ describe('perception_pure_memory.json', () => {
         expect(entries.length).toBe(expected['unique_entries']);
         expect(entries[0].count).toBe(expected['top_count']);
         expect(entries[0].fingerprint).toBe(expected['fingerprint']);
+      } else if (action === 'observe_outcomes') {
+        const collector = new UsageCollector();
+        const history = new ErrorHistory();
+        const usageObserver = new UsageObserver(collector);
+        const historyObserver = new ErrorHistoryObserver(history);
+        for (const outcome of tc['outcomes'] as string[]) {
+          const record = { moduleId: 'demo.mod', moduleOutcome: outcome };
+          usageObserver.observe(record);
+          historyObserver.observe(record);
+        }
+        expect(collector.getStats('demo.mod').errorCount).toBe(expected['non_ok_count']);
+        expect(history.listEntries().map((entry) => entry.errorCode)).toEqual([expected['history_error_code']]);
+      } else if (action === 'usage_fake_clock') {
+        const clock = new FakeClock(100);
+        const collector = new UsageCollector({ windowMs: Number(tc['window_ms']), clock });
+        collector.recordCall('demo.mod');
+        expect(collector.getStats('demo.mod').callCount).toBe(expected['calls_before_advance']);
+        clock.advance(Number(tc['advance_ms']));
+        expect(collector.getStats('demo.mod').callCount).toBe(expected['calls_after_advance']);
+      } else if (action === 'alert_callback_isolation') {
+        const emitted: string[] = [];
+        const observer = new ThresholdAlertObserver({
+          threshold: {
+            errorRateThreshold: Number(tc['error_rate_threshold']),
+            latencyMsThreshold: Number(tc['latency_threshold_ms']),
+            minSamples: 1,
+          },
+          onAlert: (event) => {
+            emitted.push(event.metric);
+            if (event.metric === 'error_rate') throw new Error('probe callback failed');
+          },
+        });
+        observer.recordOutcome('demo.mod', { isError: true, durationMs: Number(tc['duration_ms']) });
+        expect(emitted.includes('error_rate')).toBe(expected['error_rate_delivered']);
+        expect(emitted.includes('latency_ms')).toBe(expected['latency_delivered']);
       } else if (action === 'usage_stats') {
         const clk = new FakeClock(0);
         const collector = new UsageCollector({ windowMs: 60_000, clock: clk });
@@ -1284,7 +1446,7 @@ describe('governed public paths and hardening', () => {
     const result = (caught as ApprovalPendingError).result;
     expect(JSON.stringify(result)).not.toContain(handler.lastIssuedCredential);
     expect(result).toHaveProperty('auditId', expect.any(String));
-    expect(sink.records.some((r) => r.phase === 'outcome' && r.outcome === 'approval_pending')).toBe(true);
+    expect(sink.records.some((r) => r.phase === 'outcome' && r.outcome === 'error' && r.errorCode === 'APPROVAL_PENDING')).toBe(true);
   });
 
   it('rejects empty _approval_token and unsafe canonical numbers', async () => {

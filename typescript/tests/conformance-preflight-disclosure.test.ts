@@ -17,7 +17,7 @@
 import { describe, it, expect } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { NoopAuditSink } from '../src/audit.js';
+import { InMemoryAuditSink } from '../src/audit.js';
 import { AllowAllAuthorizer, CallbackAuthorizer, DenyAllAuthorizer } from '../src/authorizer.js';
 import { Context, Identity } from '../src/context.js';
 import { Executor } from '../src/executor.js';
@@ -132,7 +132,7 @@ describe('Conformance: validate() withholds module introspection from a denied c
       const executor = new Executor({
         registry,
         authorizer: effect === 'allow' ? new AllowAllAuthorizer() : new DenyAllAuthorizer(),
-        auditSink: new NoopAuditSink(),
+        auditSink: new InMemoryAuditSink(),
       });
       const context = Context.create(new Identity(tc.input.caller_id, 'module'));
 
@@ -203,7 +203,7 @@ describe('Conformance: validate() withholds module introspection from a denied c
       authorizer: new CallbackAuthorizer((request) => ({
         verdict: request.phase === 'pre_execute' ? 'allow_conditional' : 'deny',
       })),
-      auditSink: new NoopAuditSink(),
+      auditSink: new InMemoryAuditSink(),
     });
     const result = await executor.validate(contract.module_id, { confirm: true });
 

@@ -89,3 +89,22 @@ fn test_scoped_key_is_independent() {
     assert_eq!(base.get(&ctx), Some(1));
     assert_eq!(scoped.get(&ctx), Some(2));
 }
+
+#[test]
+fn context_key_ownership_fixture() {
+    let path = crate::conformance_env::find_fixtures_root().join("context_key_ownership.json");
+    let fixture: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for case in fixture["test_cases"].as_array().unwrap() {
+        let mut key: ContextKey<i64> = ContextKey::new("");
+        key.name = case["key"].as_str().unwrap().to_owned().into();
+        let ctx = make_ctx();
+        let expected = &case["expected"];
+        assert_eq!(json!(key.exists(&ctx)), expected["exists_before"]);
+        assert_eq!(json!(key.get(&ctx)), expected["value_before"]);
+        key.set(&ctx, case["value"].as_i64().unwrap());
+        assert_eq!(json!(key.get(&ctx)), expected["value_after_set"]);
+        key.delete(&ctx);
+        assert_eq!(json!(key.exists(&ctx)), expected["exists_after_delete"]);
+    }
+}

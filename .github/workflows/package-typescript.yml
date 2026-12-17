@@ -5,7 +5,6 @@ on:
     paths: &package-paths
       - 'typescript/**'
       - 'docs/getting-started.md'
-      - 'docs/features/streaming.md'
       - 'docs/features/module-interface.md'
       - 'docs/features/context-object.md'
       - 'conformance/extract_doc_examples.py'
@@ -69,7 +68,6 @@ jobs:
         with:
           node-version: '20.0.0'
       - name: Run installed Core checks on its Node floor
-        id: core_floor
         shell: bash
         run: |
           temporary=$(mktemp -d)
@@ -154,62 +152,12 @@ jobs:
             --virtual-time-budget=5000 --dump-dom "file://$temporary/core-browser.html" > core-browser-result.html
           cat core-browser-result.html
           grep -F 'data-core="passed"' core-browser-result.html
-          python3 "$GITHUB_WORKSPACE/conformance/extract_doc_examples.py" typescript "$temporary"
+          python3 "$GITHUB_WORKSPACE/conformance/extract_doc_examples.py" --core-only typescript "$temporary"
           ./node_modules/.bin/tsc --strict --module NodeNext --target ES2022 --rootDir . --outDir compiled \
             quick-start/example.ts typed-module/example.ts invocation-budget/example.ts
           (cd quick-start && node ../compiled/quick-start/example.js)
           (cd typed-module && node ../compiled/typed-module/example.js)
           (cd invocation-budget && node ../compiled/invocation-budget/example.js)
-          printf 'consumer=%s\n' "$temporary" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '22'
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          repository: apstack/apcore-kit
-          ref: ${{ vars.APCORE_KIT_CONFORMANCE_REF || 'main' }}
-          path: apcore-kit-source
-          persist-credentials: false
-      - name: Build Kit against the candidate Core tarball
-        shell: bash
-        run: |
-          archive=( "$GITHUB_WORKSPACE"/dist-archives/*.tgz )
-          cd "$GITHUB_WORKSPACE/apcore-kit-source/typescript"
-          CORE_TARBALL="${archive[0]}" node --input-type=module <<'EOF'
-          import { appendFileSync } from 'node:fs';
-          appendFileSync('pnpm-workspace.yaml', '\noverrides:\n  apcore-js: ' + JSON.stringify('file:' + process.env.CORE_TARBALL) + '\n');
-          EOF
-          pnpm install --no-frozen-lockfile
-          pnpm build
-          mkdir -p "$RUNNER_TEMP/kit-npm"
-          pnpm pack --pack-destination "$RUNNER_TEMP/kit-npm"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '20.10.0'
-      - name: Run paired checks on the Kit Node floor
-        shell: bash
-        env:
-          CORE_CONSUMER: ${{ steps.core_floor.outputs.consumer }}
-        run: |
-          kit=( "$RUNNER_TEMP"/kit-npm/*.tgz )
-          cd "$CORE_CONSUMER"
-          npm install --ignore-scripts "${kit[0]}"
-          node verify-no-yaml.mjs
-          node --input-type=module -e 'import assert from "node:assert/strict"; import { createDiscoveryRegistry, inferModuleSchemas } from "apcore-kit/toolkit"; assert.equal(typeof createDiscoveryRegistry, "function"); assert.equal(typeof inferModuleSchemas, "function");'
-          node --input-type=module -e 'import assert from "node:assert/strict"; import { MetricsCollector, renderPrometheusMetrics } from "apcore-kit/ops"; const metrics = new MetricsCollector(); metrics.recordCall("demo.run"); assert.match(renderPrometheusMetrics(metrics), /apcore_module_calls_total\{module_id="demo.run",status="success"\} 1/);'
-          node --input-type=module -e 'import assert from "node:assert/strict"; import { EventEmitter } from "apcore-kit/runtime"; const emitter = new EventEmitter(); const received = []; emitter.subscribe({ onEvent: event => { received.push(event.eventType); } }); emitter.emit({ eventType: "test.ready", moduleId: null, timestamp: new Date().toISOString(), severity: "info", data: {} }); await emitter.shutdown(); assert.deepEqual(received, ["test.ready"]);'
-          node --input-type=module -e 'import assert from "node:assert/strict"; import { Registry } from "apcore-js"; import { Registry as KitRegistry } from "apcore-kit/core"; assert.equal(KitRegistry, Registry);'
-          npm install --ignore-scripts js-yaml@^4.3.2
-          node --input-type=module <<'EOF'
-          import assert from 'node:assert/strict';
-          import { writeFileSync } from 'node:fs';
-          import { Config } from 'apcore-kit/config';
-          writeFileSync('apcore.yaml', 'apcore:\n  project: { name: package-check }\n');
-          const config = Config.load({ filePath: 'apcore.yaml', env: { APCORE_PROJECT_NAME: 'override' } });
-          assert.equal(config.get('apcore.project.name'), 'override');
-          EOF
-          ./node_modules/.bin/tsc --strict --module NodeNext --target ES2022 --rootDir . --outDir compiled governed-stream/example.ts
-          (cd governed-stream && node ../compiled/governed-stream/example.js)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ steps.pack.outputs.artifact }}

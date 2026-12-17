@@ -1,6 +1,7 @@
 import { AllowAllAuthorizer, CallbackAuthorizer, DenyAllAuthorizer } from '../src/authorizer.js';
 import { InMemoryApprovalHandler } from '../src/approval.js';
 import { InMemoryAuditSink } from '../src/audit.js';
+import { FakeClock } from '../src/clock.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -121,6 +122,21 @@ describe('capability_discovery.json', () => {
 });
 
 describe('capability discovery lifecycle and identity', () => {
+  it('expires cursors on monotonic time across wall clock changes', async () => {
+    const { registry } = await fixtureRegistry();
+    const clock = new FakeClock(0, 1_000);
+    const executor = new Executor({ registry, clock, authorizer: new AllowAllAuthorizer() });
+    const context = requester();
+    const first = executor.listCallable(context, { limit: 1 });
+    expect(first.nextCursor).not.toBeNull();
+    const options = { limit: 1, cursor: first.nextCursor! };
+
+    clock.setWallUtcMs(1_000_000);
+    expect(executor.listCallable(context, options).items).toHaveLength(1);
+    clock.advance(60 * 60 * 1000);
+    expect(() => executor.listCallable(context, options)).toThrow();
+  });
+
   it('reports and enforces declared approval independently of the legacy strict setting', async () => {
     const { registry } = await fixtureRegistry();
     const policy = new ExecutionPolicy(null, { strict: false });
@@ -199,21 +215,19 @@ describe('capability discovery lifecycle and identity', () => {
 
   it('rejects a continuation at its expiry boundary', async () => {
     const { registry } = await fixtureRegistry();
-    const executor = new Executor({ registry, authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
+    const clock = new FakeClock(1_000);
+    const executor = new Executor({
+      registry, authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink(), clock,
+    });
     const context = requester();
-    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000);
-    try {
-      const { nextCursor } = executor.listCallable(context, { limit: 1 });
-      expect(nextCursor).toEqual(expect.any(String));
-      now.mockReturnValue(301_000 - 1);
-      expect(executor.listCallable(context, { limit: 1, cursor: nextCursor }).items.map(item => item.moduleId))
-        .toEqual(['demo.review']);
-      now.mockReturnValue(301_000);
-      expect(() => executor.listCallable(context, { limit: 1, cursor: nextCursor }))
-        .toThrow(/expired capability cursor/i);
-    } finally {
-      now.mockRestore();
-    }
+    const { nextCursor } = executor.listCallable(context, { limit: 1 });
+    expect(nextCursor).toEqual(expect.any(String));
+    clock.advance(299_999);
+    expect(executor.listCallable(context, { limit: 1, cursor: nextCursor }).items.map(item => item.moduleId))
+      .toEqual(['demo.review']);
+    clock.advance(1);
+    expect(() => executor.listCallable(context, { limit: 1, cursor: nextCursor }))
+      .toThrow(/expired capability cursor/i);
   });
 
   it.each([

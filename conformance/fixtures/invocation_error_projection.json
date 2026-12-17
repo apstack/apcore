@@ -1,0 +1,27 @@
+{
+  "profile": "core",
+  "description": "The structured invocation boundary emits a nonempty safe message and preserves the error code.",
+  "test_cases": [
+    {
+      "id": "empty_message_falls_back_to_wire_code",
+      "mode": "resolve",
+      "error_code": "FIXTURE_ERROR",
+      "raw_message": "",
+      "expected": {"code": "FIXTURE_ERROR", "message": "FIXTURE_ERROR"}
+    },
+    {
+      "id": "custom_module_message_is_filtered",
+      "mode": "invoke",
+      "error_code": "FIXTURE_ERROR",
+      "raw_message": "fixture-private-message",
+      "expected": {"code": "FIXTURE_ERROR", "message": "Execution failed"}
+    },
+    {
+      "id": "known_module_error_has_a_fixed_message",
+      "mode": "invoke",
+      "error_code": "MODULE_EXECUTE_ERROR",
+      "raw_message": "fixture-private-message",
+      "expected": {"code": "MODULE_EXECUTE_ERROR", "message": "Module execution failed"}
+    }
+  ]
+}

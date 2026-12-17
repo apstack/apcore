@@ -14,14 +14,11 @@ name: Case pinning
 # all measured their own pattern rather than the code — recorded in the tool's
 # module docstring so they are not retried.
 #
-# SCHEDULED, not per-PR: four scopes x 651 mutated cases, each running real
-# driver processes — roughly 80 minutes. Putting that on the
-# PR path would make it the slowest gate in the repo for a property that changes
-# only when a fixture case or a driver changes.
+# Start a lightweight gate for every PR update so even an update that skips
+# mutation testing can cancel an older scan.
 on:
-  schedule:
-    # 04:00 UTC daily — after the SDK repos' own nightly runs.
-    - cron: "0 4 * * *"
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       fixture:
@@ -34,21 +31,49 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: case-pinning-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  pinning:
+  pr-gate:
+    name: Check Case pinning scope and prerequisites
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          repository: apstack/apcore-kit
-          ref: ${{ vars.APCORE_KIT_CONFORMANCE_REF || 'main' }}
-          path: apcore-kit-source
           persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+      - name: Install workflow reader
+        run: python -m pip install --quiet 'pyyaml>=6,<7'
+      - name: Test Case pinning gating
+        run: python -m unittest discover -s .github/scripts -p test_case_pinning_ci.py
+      - name: Wait for applicable PR workflows
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/scripts/case_pinning_ci.py
 
+  pinning:
+    needs: pr-gate
+    if: >-
+      !cancelled() &&
+      (github.event_name == 'workflow_dispatch' ||
+       (needs.pr-gate.result == 'success' && needs.pr-gate.outputs.run == 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
@@ -70,16 +95,9 @@ jobs:
       - name: Install SDKs
         run: |
           python3 -m pip install --upgrade "pip>=25.1"
-          python3 -m pip install --quiet --group "./python/pyproject.toml:dev" -e ./python -e "./apcore-kit-source/python[app]"
+          python3 -m pip install --quiet --group "./python/pyproject.toml:dev" -e ./python
           pnpm --dir typescript install --frozen-lockfile
           pnpm --dir typescript build
-          pnpm --dir apcore-kit-source/typescript install --frozen-lockfile
-          mkdir -p apcore-kit-source/rust/.cargo
-          cat > apcore-kit-source/rust/.cargo/config.toml <<EOF
-          [patch.crates-io]
-          apcore = { path = "$GITHUB_WORKSPACE/rust" }
-          apcore-macros = { path = "$GITHUB_WORKSPACE/rust/apcore-macros" }
-          EOF
           cargo build --manifest-path rust/Cargo.toml --tests --all-features
 
       # Warm the Rust build so the first mutated case is not charged for a full
@@ -104,20 +122,18 @@ jobs:
         env:
           FIXTURE: ${{ inputs.fixture }}
           ONLY: ${{ inputs.sdk }}
-          APCORE_JS_LOCAL_DIR: ${{ github.workspace }}/typescript
         shell: bash
         run: |
-          archive="$RUNNER_TEMP/apcore-fixture-baseline"
-          mkdir -p "$archive"
-          git archive v0.34.1 conformance/fixtures | tar -xf - -C "$archive"
           : > pinning.txt
+          sweep_failed=0
           for scope in any python typescript rust; do
             [ -n "$ONLY" ] && [ "$scope" != "$ONLY" ] && continue
             echo "===== scope: $scope" | tee -a pinning.txt
-            python3 conformance/check_case_pinning.py --sdk-root . --kit-root apcore-kit-source \
-              --archive-root "$archive/conformance/fixtures" \
+            if ! python3 conformance/check_case_pinning.py --sdk-root . --core-only \
               ${FIXTURE:+--fixture "$FIXTURE"} \
-              $([ "$scope" != any ] && echo "--sdk $scope") | tee -a pinning.txt
+              $([ "$scope" != any ] && echo "--sdk $scope") 2>&1 | tee -a pinning.txt; then
+              sweep_failed=1
+            fi
           done
           python3 - <<'PY'
           import json, re, sys
@@ -153,6 +169,7 @@ jobs:
                     "conformance/case_pinning_allowlist.json with the reason.", file=sys.stderr)
               sys.exit(1)
           PY
+          exit "$sweep_failed"
 
       - name: Publish the sweep
         if: always()

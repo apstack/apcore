@@ -391,7 +391,7 @@ class TestApprovalGateSync:
         with pytest.raises(ApprovalDeniedError):
             executor.call("test.approval_required")
 
-        executor.bind_approval_handler(InMemoryApprovalHandler())
+        executor.bind_approval_handler(InMemoryApprovalHandler(default_decision="approved"))
         assert executor.call("test.approval_required")["status"] == "executed"
 
         with pytest.raises(ValueError, match="already has an approval handler"):

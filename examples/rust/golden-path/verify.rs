@@ -10,8 +10,9 @@ use apcore::authorizer::{
     AccessDecision, AuthorizationPhase, CallbackAuthorizer, DecisionVerdict, VisibilityDecision,
     VisibilityHint,
 };
+use apcore::entry::{compile_entry_scope, AuditDeclaration, BoundEntry, EntryAccessMode, EntrySpec};
 use apcore::{APCore, GovernedClientOptions, ModuleError, ModulePack};
-use apcore_kit::mcp::{async_serve, AsyncServeConfig, Authenticator, Identity};
+use apcore_kit::mcp::{async_serve, AsyncServeConfig, Authenticator, BackendSource, Identity};
 use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
 use axum::http::Request;
@@ -140,6 +141,17 @@ async fn typed_pack_and_mcp_use_the_same_governed_executor() {
     ));
     options.governed_config.approval_handler = Some(review.clone());
     options.governed_config.audit_sink = Some(audit.clone());
+    let scope = compile_entry_scope(&EntrySpec {
+        mode: EntryAccessMode::Authorized,
+        remote: true,
+        has_provider: true,
+        has_identity_source: true,
+        audit: AuditDeclaration::Required,
+        sink_present: true,
+        ..EntrySpec::default()
+    })
+    .unwrap();
+    options.governed_config.entry_scope = Some(scope.clone());
     let core = APCore::in_memory_governed(options);
     NOTES.register(&core).unwrap();
 
@@ -162,8 +174,9 @@ async fn typed_pack_and_mcp_use_the_same_governed_executor() {
     };
     assert!(lookup::HANDLE.invoke(&core, private, None).await.is_err());
 
+    let entry = BoundEntry::new(core.registry_arc(), core.executor_arc(), scope, HashMap::new());
     let app = async_serve(
-        core.executor_arc(),
+        BackendSource::BoundEntry(Arc::new(entry)),
         AsyncServeConfig {
             authenticator: Some(Arc::new(FixtureAuthenticator)),
             require_auth: Some(true),

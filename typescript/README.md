@@ -16,45 +16,84 @@
 
 **MCP tells an agent what it *can* call. apcore decides whether *this* call — with these arguments, by this identity — should run at all, and leaves evidence that it did.**
 
-Think of `apcore-js` as a shared safety and validation checkpoint between callers (AI agents, Express/NestJS/Hono routes, CLIs, browser or Node code) and the real actions inside your TypeScript app:
-
-- **SaaS & support copilots** — Validate inputs/outputs with TypeBox or Standard Schema and block `destructive` / `requiresApproval` actions until approved.
-- **Existing TypeScript backends → MCP / CLI / A2A** — Register existing functions or use zero-code YAML bindings so HTTP, MCP, CLI, and direct code share identical ACL, approval, and trace rules.
-- **Portable Core + Kit host assembly** — Run the default in-memory runtime in Node, browsers, and edge runtimes. Use `apcore-kit` for YAML configuration, directory discovery, and `system.*` modules.
-
 ```bash
-npm install apcore-js @sinclair/typebox
+npm install apcore-js
 ```
+
+## Quick start
+
+Register a refund capability, check that it requires approval, then run it with
+an in-memory approval handler. The final call verifies that validation rejects
+a zero amount. Use automatic approval only for local demonstrations.
+
+<!-- executable-example: quick-start -->
 
 ```typescript
-import { Type } from '@sinclair/typebox';
-import { APCore, AllowAllAuthorizer, NoopAuditSink, createAnnotations } from 'apcore-js';
+import assert from 'node:assert/strict';
+import {
+  APCore,
+  AllowAllAuthorizer,
+  ApprovalDeniedError,
+  InMemoryApprovalHandler,
+  InMemoryAuditSink,
+  SchemaValidationError,
+  createAnnotations,
+} from 'apcore-js';
 
-// Use an explicit local authorizer and audit sink for this example.
-const client = new APCore({ authorizer: new AllowAllAuthorizer(), auditSink: new NoopAuditSink() });
+const authorizer = new AllowAllAuthorizer();
+const auditSink = new InMemoryAuditSink();
+const client = new APCore({ authorizer, auditSink });
 
-const refund = client.module({
-  id: 'billing.refund',
+await client.register('billing.refund', {
   description: 'Issue a refund for an order',
   annotations: createAnnotations({ destructive: true }),
-  inputSchema: Type.Object({ order_id: Type.String(), amount_cents: Type.Integer({ minimum: 1 }) }),
-  outputSchema: Type.Object({ refunded: Type.String(), amount_cents: Type.Integer() }),
-  execute: (inputs) => ({ refunded: inputs.order_id as string, amount_cents: inputs.amount_cents as number }),
+  inputSchema: {
+    type: 'object',
+    properties: {
+      order_id: { type: 'string' },
+      amount_cents: { type: 'integer', minimum: 1 },
+    },
+    required: ['order_id', 'amount_cents'],
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      refunded: { type: 'string' },
+      amount_cents: { type: 'integer' },
+    },
+    required: ['refunded', 'amount_cents'],
+  },
+  execute: (inputs: Record<string, unknown>) => ({
+    refunded: inputs.order_id as string,
+    amount_cents: inputs.amount_cents as number,
+  }),
 });
 
-await refund.registration;
-// Fails closed with ApprovalDeniedError until a governed approval handler is configured.
-await client.call('billing.refund', { order_id: 'ord-1', amount_cents: 2500 });
+// 1. Destructive modules fail closed until an approval handler is attached.
+await assert.rejects(
+  () => client.call('billing.refund', { order_id: 'ord-1', amount_cents: 2500 }),
+  ApprovalDeniedError,
+);
+
+// 2. Configure approval for calls through the same registry.
+const reviewed = new APCore({
+  registry: client.registry,
+  authorizer,
+  auditSink,
+  approvalHandler: new InMemoryApprovalHandler('approved'),
+});
+
+// 3. Valid calls run and return validated output.
+const result = await reviewed.call('billing.refund', { order_id: 'ord-1', amount_cents: 2500 });
+assert.deepEqual(result, { refunded: 'ord-1', amount_cents: 2500 });
+console.log(result);
+
+// 4. Invalid inputs are rejected before your function ever executes.
+await assert.rejects(
+  () => reviewed.call('billing.refund', { order_id: 'ord-1', amount_cents: 0 }),
+  SchemaValidationError,
+);
 ```
-
-## Highlights
-
-- **Enforced contracts** — TypeBox / JSON Schema Draft 2020-12 runtime validation, `client.module()`, directory auto-discovery, and zero-code YAML bindings.
-- **Runtime governance** — Behavioral annotations (`readonly`, `destructive`, `requiresApproval`, `idempotent`, `cacheable`, `paginated`), default-deny pattern ACLs, fail-closed sync/async approval gates, and call-depth / cycle guards.
-- **Middleware & observability** — Onion-model middleware and W3C Trace Context. Kit provides event delivery, Prometheus metrics, and `system.*` controls.
-- **Streaming and host services** — Core supports in-memory streaming. Kit supplies background tasks and namespaced configuration with environment overrides.
-
-See the [TypeScript changelog](./CHANGELOG.md) for release history.
 
 ## Documentation
 
@@ -132,9 +171,11 @@ is a valid segment. This is not full module-ID normalization:
 `normalizeToCanonicalId(localId, language)` retains its strict Algorithm A02
 behavior and language-specific path separators.
 
-## Quick Start
+## More examples
 
-### Simplified Client (Recommended)
+### Typed schemas
+
+Install `@sinclair/typebox` for the following TypeBox examples.
 
 The `APCore` client provides a unified entry point that manages Registry and Executor for you:
 
@@ -200,241 +241,29 @@ const result = await executor.call('example.greet', { name: 'World' });
 // => { greeting: 'Hello, World!' }
 ```
 
-## API Overview
+## Core API
 
-| Class | Description |
-|-------|-------------|
-| `APCore` | High-level client for registering, calling, streaming, validating, listing, and describing modules |
-| `Registry` | Module registration, lookup, listing, and lifecycle |
-| `Executor` | Execution engine — call with middleware pipeline, ACL, approval |
-| `Context` | Request context — trace ID, identity, call chain, cancel token |
-| `Config` from `apcore-kit/config` | YAML and environment configuration with namespace registration |
-| `ACL` from `apcore-kit/config` | Caller and target rules that plug into Core through `ACLAuthorizer` |
-| `ExecutionPolicy` / `PolicyRule` | Execution-time governance overrides (#76) — force/exempt approval by ID pattern, `gateDestructive`, `strict` fail-closed |
-| `Middleware` | Pipeline hooks — before/after/onError interception |
-| `CircuitBreakerMiddleware` from `apcore-kit/runtime` | Per-module and caller circuit breaker with a configurable threshold and recovery window |
-| `Observer` | In-memory registry and executor notifications. Use `EventEmitter` from `apcore-kit/runtime` for event delivery. |
-| `AsyncTaskManager` from `apcore-kit/runtime` | Background tasks with asynchronous storage, retry with backoff, and opt-in retention cleanup |
-| `renderPrometheusMetrics` from `apcore-kit/ops` | Prometheus text output from metrics and optional usage data |
-| `InMemoryAuditStore` from `apcore-kit/ops` | Audit log for control calls with actor, action, and before/after values |
+| Component | Responsibility |
+|---|---|
+| `APCore` | Register and invoke capabilities in an explicit application instance |
+| `Registry` | Resolve module versions, replace registrations and track active generations |
+| `Executor` | Validate inputs, authorize calls, enforce approval and settle outcomes |
+| `Context` | Carry identity, cancellation, trace information and call scope |
+| `Authorizer` | Evaluate access before and after input validation |
+| `ApprovalHandler` | Request approval, verify a grant and consume it once |
+| `AuditSink` | Acknowledge intent and outcome records |
 
-## Configuration
+Use [APCore Kit](https://github.com/apstack/apcore-kit) for configuration files,
+discovery, ACL rules, background tasks and exporters. See the
+[runtime profiles](https://apcore.apstack.org/guides/runtime-profiles/) for host assembly.
 
-### Config Bus
-
-`apcore-kit/config` loads YAML and environment overrides. Host packages can register namespaces with a prefix and defaults.
-
-```typescript
-import { Config } from 'apcore-kit/config';
-
-// Register a namespace (class-level, shared across all Config instances).
-// registerNamespace takes a single options object; `name` is a field on it.
-Config.registerNamespace({
-  name: 'myPlugin',
-  envPrefix: 'MY_PLUGIN',
-  defaults: { timeout: 5000, retries: 3 },
-});
-
-const config = Config.load('apcore.yaml');
-
-// Dot-path access with namespace resolution
-const timeout = config.get<number>('myPlugin.timeout');
-
-// Full namespace subtree
-const pluginConfig = config.namespace('myPlugin');
-
-// Introspect registered namespaces
-// => Array<{ name: string; envPrefix: string | null; hasSchema: boolean }>
-const namespaces = Config.registeredNamespaces();
-```
-
-### Environment Variable Overrides
-
-Merge priority (highest wins): **environment variables > config file > namespace defaults**.
-
-Two prefix conventions are supported:
-
-| Convention | Applies to | Example |
-|------------|------------|---------|
-| `APCORE_` + `KEY_PATH` | Legacy flat keys | `APCORE_EXECUTOR_DEFAULT__TIMEOUT=5000` |
-| `APCORE_` + namespace prefix | apcore sub-package namespaces | `APCORE_OBS_REDACTION_REPLACEMENT='[hidden]'` |
-
-Within the suffix, a single `_` maps to `.` (a path separator) and `__` maps to a
-literal `_`. So `APCORE_EXECUTOR_DEFAULT__TIMEOUT` sets `executor.default_timeout`
-— writing `APCORE_EXECUTOR_DEFAULT_TIMEOUT` would instead target the key
-`executor.default.timeout`, which does not exist. This matches apcore-python and
-apcore-rust.
-
-Legacy `APCORE_*` overrides apply in namespace mode too: they are merged into the
-`apcore` namespace (PROTOCOL_SPEC §9.6.2), so the example above also resolves via
-`config.get('apcore.executor.default_timeout')`.
-
-apcore pre-registers the following namespaces and env prefixes:
-
-| Namespace | Env prefix | Wraps |
-|-----------|-----------|-------|
-| `observability` | `APCORE_OBSERVABILITY` | `observability.*` — tracing, metrics, logging, error_history, platform_notify |
-| `obs` | `APCORE_OBS` | `obs.redaction.*` — `sensitive_keys`, `regex_patterns`, `replacement` |
-| `sys_modules` | `APCORE_SYS` | `sys_modules.*` — health, manifest, usage, control, events |
-
-> Namespace names are **snake_case**, matching apcore-python and the YAML config
-> keys: use `config.namespace('sys_modules')`, not `'sysModules'`.
-
-Sub-packages use their own `APCORE_` prefixed name (e.g. `APCORE_MCP` for apcore-mcp). The longest-prefix-match dispatch algorithm disambiguates correctly (`APCORE_OBS_*` vs `APCORE_OBSERVABILITY_*`).
-
-### Hot Reload
-
-`config.reload()` re-reads the source YAML, re-detects legacy/namespace mode, re-applies all namespace defaults and env overrides, re-validates, and re-reads any mounted files.
-
-```typescript
-const config = Config.load('apcore.yaml');
-// ... runtime config change on disk ...
-config.reload(); // picks up all changes
-```
-
-### YAML File Format
-
-Configuration files support two modes. **Legacy mode** (no `apcore:` key) is fully backward compatible. **Namespace mode** is activated when an `apcore:` top-level key is present; each namespace occupies its own top-level section. The `_config` reserved namespace controls validation behavior.
-
-```yaml
-# Namespace mode
-apcore:
-  version: "1.0.0"
-
-_config:
-  strict: true
-
-obs:
-  redaction:
-    sensitive_keys: ["*password*", "*token*"]
-    replacement: "***REDACTED***"
-
-myPlugin:
-  timeout: 10000
-  retries: 5
-```
-
-### Configuration keys that do nothing
-
-Several deprecated keys remain accepted in `apcore.yaml` for compatibility (see `conformance/config_key_consumers.json` for the authoritative list) and emit deprecation warnings without taking effect:
-
-```yaml
-# None of the following keys in apcore.yaml has any effect.
-logging:
-  level: "info"              # inert — configure your host application's logger
-  format: "json"             # inert
-
-observability:
-  metrics:
-    enabled: true            # inert — construct MetricsCollector / MetricsMiddleware directly
-    exporter: "prometheus"   # inert — use renderPrometheusMetrics + createPrometheusServer from apcore-kit
-
-acl:
-  default_effect: "deny"     # inert in apcore.yaml — declare default_effect in the ACL YAML file
-  audit:
-    enabled: true            # inert in apcore.yaml — configure audit in the ACL YAML file (spec §6.3.2)
-    include_denied: true     # inert in apcore.yaml
-    log_level: "info"        # inert in apcore.yaml
-```
-
-Tracing (`observability.tracing.*` — `enabled`, `strategy`, `sampling_rate`, `exporter`, `otlp_endpoint`) **is** live from `apcore.yaml` (PROTOCOL_SPEC §10.1.1), and ACL audit configuration **is** live in the `audit:` block of the ACL YAML file (PROTOCOL_SPEC §6.3.2). See [PROTOCOL_SPEC §9.2.4](https://apcore.apstack.org/spec/protocol-spec/#924-deprecated-configuration-keys).
-
-There is a second, opposite trap. These keys are **not declared anywhere and read by nothing**,
-so a configuration carrying them is *rejected* under `_config.strict: true` rather than merely
-ignored:
-
-| Not a key | Notes |
-|-----------|-------|
-| `observability.prometheus.*` | Configure HTTP listener options with `createPrometheusServer` from `apcore-kit`. |
-| `observability.health.*` | Toolkit's Prometheus listener serves `/healthz` and `/readyz`. |
-| `observability.redaction.*` | The **legacy** spelling. This SDK still reads `field_patterns` / `value_patterns` / `replacement` under it as a fallback, with a deprecation warning — but the key is undeclared, so strict mode rejects the document before the fallback can run. Write the canonical `obs.redaction.sensitive_keys` / `regex_patterns` / `replacement` instead; apcore-python does not honour the legacy spelling at all. |
-
-### System Modules
-
-`registerSysModules()` auto-registers the built-in `system.*` modules that let AI agents query, monitor, and control the apcore runtime. Enable them via `sys_modules.enabled: true` in config, and pass the optional hardening options for production use:
-
-```typescript
-import { InMemoryAuditStore, registerSysModules } from 'apcore-kit/ops';
-
-const auditStore = new InMemoryAuditStore();
-
-await registerSysModules(registry, { config, auditStore, failOnError: true });
-
-// Available system modules:
-// system.health.summary / system.health.module     — health status + error rates
-// system.manifest.module / system.manifest.full    — module introspection
-// system.usage.summary / system.usage.module       — call counts + latency trends
-// system.control.update_config                     — hot-patch config values
-// system.control.toggle_feature                    — disable/enable modules at runtime
-
-// Query the audit log after control calls:
-const entries = auditStore.query({ moduleId: 'system.control.update_config' });
-// entries[0] = { timestamp, action, targetModuleId, actorId, actorType, traceId, change }
-```
-
-**Prometheus usage metrics** — use the Kit renderer for text output or `createPrometheusServer` from `apcore-kit/toolkit` for HTTP metrics and health endpoints.
-
-```typescript
-import { MetricsCollector, UsageCollector, renderPrometheusMetrics } from 'apcore-kit/ops';
-
-const collector = new MetricsCollector();
-const usageCollector = new UsageCollector();
-const prometheusText = renderPrometheusMetrics(collector, usageCollector);
-```
-
-An app can subscribe directly to its Kit event emitter. A2A subscribers use `createA2AEventSubscriber` from `apcore-kit/a2a`.
-
-### Bindings
-
-`BindingLoader` registers modules from a YAML file instead of code — the
-no-code integration path.
-
-```yaml
-# format-date.binding.yaml
-spec_version: "1.0"
-bindings:
-  - module_id: "utils.format_date"
-    # "<module path>:<exported symbol>". The module path goes to Node's
-    # `import()` verbatim, so it must be a package specifier or an absolute
-    # path — a bare relative name is NOT resolved against the YAML file.
-    target: "/abs/path/to/format-date.ts:formatDateString"
-    description: "Format a date string into a specified format"
-    version: "1.0.0"
-    auto_schema: true
-```
-
-```typescript
-import { Executor, Registry } from 'apcore-js';
-import { BindingLoader } from 'apcore-kit/toolkit';
-
-const registry = new Registry();
-const loader = new BindingLoader();
-await loader.loadBindings('./format-date.binding.yaml', registry);
-// Or every *.binding.yaml in a directory:
-// await loader.loadBindingDir('./bindings', registry);
-
-const executor = new Executor({ registry });
-await executor.call('utils.format_date', {
-  dateString: '2024-01-15',
-  outputFormat: '%B %d, %Y',
-});
-```
-
-The target is invoked as `func(inputs, context)`. Schemas come from one of four
-mutually exclusive modes: inline `input_schema` / `output_schema`, an external
-`schema_ref`, `auto_schema` (infers from the target module's exported
-`inputSchema` / `outputSchema`), or — with none specified — a permissive
-fallback. Pass `new BindingLoader({ trustedPackagePrefixes: [...] })` to refuse
-importing any target outside an allowlist.
-
-See [the Kit format-date example](https://github.com/apstack/apcore-kit/tree/main/typescript/examples/bindings/format-date) for a
-runnable end-to-end binding.
+## Governance
 
 ### Execution policy
 
 `ExecutionPolicy` (with `PolicyRule`) applies governance to **already-registered**
 modules at execution time, without touching their code or annotations. It is
-consulted by the approval gate (pipeline step 5).
+consulted by the approval gate (pipeline step 7).
 
 ```typescript
 import { APCore, ExecutionPolicy, PolicyRule } from 'apcore-js';
@@ -445,20 +274,19 @@ const policy = new ExecutionPolicy(
       requiresApproval: true,
       reason: 'destructive order ops need human sign-off',
     }),
-    // A rule can also exempt: requiresApproval: false.
+    // This rule adds no approval requirement of its own.
     new PolicyRule('orders.read_*', { requiresApproval: false }),
   ],
   {
     // Defaults to true: any module annotated destructive: true needs approval.
     gateDestructive: true,
     // Defaults to true: fails CLOSED (ApprovalDeniedError) when approval is
-    // required and no ApprovalHandler is configured. Set false to opt out.
+    // required and no ApprovalHandler is configured.
     strict: true,
   },
 );
 
-const client = new APCore({ policy, approvalHandler });
-// Runtime swap: executor.setPolicy(otherPolicy)
+const client = new APCore({ policy });
 ```
 
 Pattern matching reuses the ACL wildcard semantics (Algorithm A08) and
@@ -484,46 +312,13 @@ control.
 See [`examples/execution-policy.ts`](./examples/execution-policy.ts) for a
 runnable end-to-end demo of all three behaviours.
 
-### Error Codes
+### Versioned calls and streams
 
-New error codes added in v0.15.0:
-
-| Code | Description |
-|------|-------------|
-| `CONFIG_NAMESPACE_DUPLICATE` | `Config.registerNamespace()` called with an already-registered name |
-| `CONFIG_NAMESPACE_RESERVED` | `Config.registerNamespace()` called with a reserved name (e.g. `_config`) |
-| `CONFIG_ENV_PREFIX_CONFLICT` | Two namespaces declare the same `envPrefix` |
-| `CONFIG_MOUNT_ERROR` | `config.mount()` cannot read or parse the external source |
-| `CONFIG_BIND_ERROR` | `config.bind<T>()` or `config.getTyped<T>()` type guard fails |
-| `ERROR_FORMATTER_DUPLICATE` | `ErrorFormatterRegistry.register()` called for an already-registered surface |
-
-New error codes added in v0.20.0:
-
-| Code | Description |
-|------|-------------|
-| `CIRCUIT_BREAKER_OPEN` | `CircuitBreakerMiddleware` short-circuited a call because the circuit is OPEN |
-| `MODULE_RELOAD_CONFLICT` | Both `module_id` and `path_filter` supplied to `system.control.reload_module` |
-| `SYS_MODULE_REGISTRATION_FAILED` | `registerSysModules()` with `failOnError: true` and a module failed to register |
-| `MODULE_ID_CONFLICT` | Two classes in the same file produce the same module ID segment (`discoverMultiClass`) |
-| `INVALID_SEGMENT` | A derived class segment does not match `^[a-z][a-z0-9_]*$` |
-| `ID_TOO_LONG` | A derived module ID exceeds 192 characters |
-
-### Event Type Canonical Names
-
-apcore 0.15.0 resolved two event-type collisions in favor of dot-namespaced canonical
-names. The legacy short-form aliases (`module_health_changed`, `config_changed`) were
-emitted during the 0.15.x transition and have been removed as of 0.18.0.
-
-| Event name | Meaning |
-|------------|---------|
-| `"apcore.module.toggled"` | Module enabled/disabled toggle |
-| `"apcore.health.recovered"` | Error-rate recovery after spike |
-| `"apcore.config.updated"` | Config key updated at runtime |
-| `"apcore.module.reloaded"` | Module reloaded from disk |
-
-Naming convention: `apcore.*` is reserved for core events. Adapter packages use their own prefix (`apcore-mcp.*`, `apcore-a2a.*`, `apcore-cli.*`).
-
----
+Pass the same fourth argument to `entry.preflight(moduleId, inputs, context, version)`
+and `entry.call(moduleId, inputs, context, version)` to check and execute the
+same version. Execution evaluates authorization again. A bound entry created
+with the Core `Executor` also supports `streamWithCompletion`. Read its
+`chunks` iterator and await `completion` for the terminal outcome.
 
 ## Examples
 
@@ -729,20 +524,14 @@ npm run build
 
 - Core executor pipeline
 - Schema validation (strict mode, type coercion)
-- Middleware chain (ordering, transforms, error recovery, circuit breaker)
-- ACL enforcement (patterns, conditions, identity types)
-- Registry system (scanner, metadata, entry points, dependencies, multi-class discovery)
-- Binding loader (YAML loading, target resolution, schema modes)
-- Observability (tracing, BatchSpanProcessor, metrics, Prometheus export, structured logging with redaction)
+- Authorization, approval, audit and cancellation
+- Registry generation changes, version selection and active leases
 - Sensitive-field redaction resolves local JSON Schema `$ref` pointers, anchors,
   and in-document embedded `$id` resources with scoped anchors, including recursive
   object/array schemas, positional items, declared legacy tuples and
   combinator branches. It preserves sibling `x-sensitive` markers, never fetches
   external schemas or files, and leaves the original values and schema unchanged.
-- Event system (circuit breaker wrapper, subscriber types, filter/file/stdout)
-- System modules (health, manifest, usage, control, audit trail, overrides persistence, Prometheus usage metrics)
-- Async tasks (pluggable store, retry backoff, reaper)
-- Cross-language conformance suite (`tests/conformance.test.ts`) — canonical JSON fixtures from `apcore/conformance/fixtures/` run identically across Python, TypeScript, and Rust SDKs
+- Cross-language conformance against shared fixtures in `conformance/fixtures/`
 
 ## Links
 

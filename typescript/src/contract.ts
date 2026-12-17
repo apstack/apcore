@@ -52,6 +52,7 @@ export type {
   VisibilityDecision as AuthorizerVisibilityDecision,
   VisibilityHint,
 } from './authorizer.js';
+export { CallBudget, type CallBudgetSnapshot } from './call-budget.js';
 export { CancelToken, ExecutionCancelledError, type CancelReason } from './cancel.js';
 export type { Clock } from './clock.js';
 export { Context } from './context.js';

@@ -796,7 +796,7 @@ describe('apcore Conformance Suite (TypeScript)', () => {
     const governanceFixture = loadFixture('core_profile_governance');
     const moduleId = 'governance.review';
 
-    for (const { id, input, expected, governed_expected } of governanceFixture.test_cases) {
+    for (const { id, input, expected: want } of governanceFixture.test_cases) {
       it(id, async () => {
         const source = input.approval_source;
         const authorizer =
@@ -804,7 +804,6 @@ describe('apcore Conformance Suite (TypeScript)', () => {
             ? new CallbackAuthorizer(() => ({ verdict: 'require_approval' }))
             : new AllowAllAuthorizer();
         const auditSink = new InMemoryAuditSink();
-        const want = governed_expected ?? expected;
         const rules =
           source === 'policy_rule' ? [new PolicyRule(moduleId, { requiresApproval: true })] : [];
         const policy = input.execution_policy
@@ -933,9 +932,7 @@ describe('apcore Conformance Suite (TypeScript)', () => {
         const validator = new SchemaValidator(false);
         const result = validator.validate(tc.input, moduleSchema(tc.schema));
         expect(result.valid).toBe(tc.expected.valid);
-        if (tc.expected.error_code !== null) {
-          expect(result.errorCode).toBe(tc.expected.error_code);
-        }
+        expect(result.errorCode ?? null).toBe(tc.expected.error_code);
       });
     });
   });
@@ -948,8 +945,9 @@ describe('apcore Conformance Suite (TypeScript)', () => {
     fixture.test_cases.forEach((tc: any) => {
       it(tc.id, () => {
         const validator = new SchemaValidator(false);
-        const result = validator.validate(tc.input, typeboxSchema);
+        const result = validator.validate(tc.input, tc.schema ? moduleSchema(tc.schema) : typeboxSchema);
         expect(result.valid).toBe(tc.expected.valid);
+        expect(result.errorCode ?? null).toBe(tc.expected.error_code);
       });
     });
   });
@@ -964,6 +962,7 @@ describe('apcore Conformance Suite (TypeScript)', () => {
         const validator = new SchemaValidator(false);
         const result = validator.validate(tc.input, typeboxSchema);
         expect(result.valid).toBe(tc.expected.valid);
+        expect(result.errorCode ?? null).toBe(tc.expected.error_code);
       });
     });
   });
@@ -981,6 +980,7 @@ describe('apcore Conformance Suite (TypeScript)', () => {
         const warnLogged = warnSpy.mock.calls.length > 0;
         warnSpy.mockRestore();
         expect(result.valid).toBe(tc.expected.valid);
+        expect(result.errorCode ?? null).toBe(tc.expected.error_code);
         expect(warnLogged).toBe(tc.expected.warn_logged);
       });
     });

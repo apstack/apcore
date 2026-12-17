@@ -214,7 +214,9 @@ impl OutcomeObserver for ErrorHistoryObserver {
         let Some(module_id) = redacted_outcome.get("module_id").and_then(Value::as_str) else {
             return;
         };
-        let code = error_code.unwrap_or("MODULE_ERROR");
+        let code = error_code
+            .filter(|code| !code.is_empty())
+            .unwrap_or("MODULE_EXECUTE_ERROR");
         let message = redacted_outcome
             .get("error_message")
             .and_then(Value::as_str)

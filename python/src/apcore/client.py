@@ -236,7 +236,11 @@ class APCore:
             if not flags:
                 merged_annotations = annotations
             elif isinstance(annotations, ModuleAnnotations):
-                merged_annotations = dataclasses.replace(annotations, **flags)
+                merged_annotations = dataclasses.replace(
+                    annotations,
+                    destructive=flags.get("destructive", annotations.destructive),
+                    requires_approval=flags.get("requires_approval", annotations.requires_approval),
+                )
             else:
                 merged_annotations = {**(annotations or {}), **flags}
             module_id = id if id is not None else _make_auto_id(func)

@@ -231,12 +231,20 @@ export class InMemoryRefResolver {
     refString: string,
   ): unknown {
     if (!pointer) return document;
-    const rawSegments = pointer.split('/');
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(pointer);
+    } catch {
+      throw new SchemaNotFoundError(refString);
+    }
+    const rawSegments = decoded.split('/');
     const segments = rawSegments[0] === '' ? rawSegments.slice(1) : rawSegments;
     let current: unknown = document;
     for (const rawSeg of segments) {
       const seg = rawSeg.replace(/~1/g, '/').replace(/~0/g, '~');
-      if (current !== null && typeof current === 'object' && !Array.isArray(current) && Object.prototype.hasOwnProperty.call(current, seg)) {
+      if (Array.isArray(current) && /^(?:0|[1-9][0-9]*)$/.test(seg) && Object.hasOwn(current, seg)) {
+        current = current[Number(seg)];
+      } else if (current !== null && typeof current === 'object' && !Array.isArray(current) && Object.hasOwn(current, seg)) {
         current = (current as Record<string, unknown>)[seg];
       } else {
         throw new SchemaNotFoundError(`${refString} (segment '${seg}' not found)`);

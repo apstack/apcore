@@ -45,9 +45,12 @@ fn strip_extensions(node: &mut Value, names: bool) {
         obj.remove(&k);
     }
 
-    // Recurse into all nested values.
+    // Literal instance data can contain keys that look like schema keywords.
     let values: Vec<String> = obj.keys().cloned().collect();
     for key in values {
+        if !names && matches!(key.as_str(), "const" | "enum" | "default" | "examples") {
+            continue;
+        }
         if let Some(val) = obj.get_mut(&key) {
             match val {
                 Value::Object(_) => {
@@ -136,6 +139,10 @@ fn declares_object_type(type_value: Option<&Value>) -> bool {
 
 /// Make a property nullable without weakening its non-null constraints.
 fn make_nullable(prop: &mut Value) {
+    if prop.is_boolean() {
+        *prop = serde_json::json!({"anyOf": [*prop, {"type": "null"}]});
+        return;
+    }
     let Some(prop_obj) = prop.as_object_mut() else {
         return;
     };

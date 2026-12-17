@@ -23,8 +23,8 @@ flowchart TD
     Executor --> Module["Business module"]
 ```
 
-- [Registry and module discovery](./features/registry-system.md#discovery-pipeline){ #23-registry } <span id="31-module-discovery-flow"></span>
-- [Executor](./features/core-executor.md){ #24-executor } · [Context](./features/context-object.md){ #25-context } · [ACL](./features/acl-system.md){ #26-acl-access-control } · [Typed execution hooks](./features/middleware-system.md){ #27-middleware }
+- [Registry](./features/registry-system.md#discovery-pipeline){ #23-registry } <span id="31-module-discovery-flow"></span>
+- [Executor](./features/core-executor.md){ #24-executor } · [Context](./features/context-object.md){ #25-context } · [Governance & Entries](./features/governance-and-entries.md){ #26-acl-access-control } · [Typed execution hooks](./features/middleware-system.md){ #27-middleware }
 
 ### 1.2 Suggested Business Layers (Horizontal)
 
@@ -86,9 +86,9 @@ Non-apcore exceptions raised inside `execute()` are wrapped into `MODULE_EXECUTE
 
 <span id="4-project-layout"></span> <span id="41-application-project-structure"></span> <span id="62-zero-configuration-priority"></span>
 
-## 4. Recommended Project Layout
+## 4. Recommended Project Layout (with APCore Kit)
 
-For a full, config-driven service (see [Runtime Profiles](./guides/runtime-profiles.md) for in-memory vs. full setup):
+Core (`apcore`) is pure-memory and requires no files on disk. When you compose a config-driven host service with `apcore-kit` (see [Runtime Profiles](./guides/runtime-profiles.md) for Core in-memory vs. Kit host assembly), use this layout:
 
 ```text
 my-service/
@@ -117,7 +117,7 @@ In `0.35.0`, `ExtensionManager` and `ExtensionPoint` are retired. Hosts inject b
 | **Discoverer** | Load modules from custom sources (databases, packages, remote manifests) | [Registry System](./features/registry-system.md) · [Kit Toolkit](https://apcore-kit.apstack.org/spec/toolkit-discovery/) |
 | **Module validator** | Enforce deployment-specific module constraints | [Module Interface](./features/module-interface.md) |
 | **ApprovalHandler** | Connect approvals to Slack, tickets, UI prompts, or policy engines | [Approval System](./features/approval-system.md) · [Approval Cookbook](./guides/cookbook-approval-flow.md) |
-| **ACL / Condition Handlers** | Enforce static YAML rules, dynamic rules, or custom condition evaluators | [ACL System](./features/acl-system.md){ #54-custom-acl } |
+| **Authorizer / ACL** | Two-phase access control (`pre_execute` + `post_validation`); YAML rule engine lives in `apcore-kit/config` | [Governance & Entries](./features/governance-and-entries.md) · [ACL System](./features/acl-system.md){ #54-custom-acl } |
 | **Typed execution hooks** | Normalize inputs, enforce admission, scope resources, and collect settled telemetry | [Hook reference](./features/middleware-system.md) · [Migration guide](./guides/middleware.md) |
 | **Exporters & Subscribers** | Send traces, metrics, and framework events to OTLP, Prometheus, or webhooks | [Observability](./features/observability.md){ #64-observable } · [Event System](./features/event-system.md) |
 
@@ -202,6 +202,6 @@ See [protocol-spec §12.7.2](./spec/protocol-spec.md#1272-contextdata-sharing-se
 ## Next Steps
 
 - [Core Concepts](./concepts.md#4-core-design-principles) — Design principles and core building blocks
-- [Execution Pipeline](./features/execution-pipeline.md) — Step protocol, strategies, and custom steps
-- [Extension Points](./features/extension-system.md) — Retirement map for the typed Core interfaces
+- [Execution Pipeline](./features/execution-pipeline.md) — Fixed 11-step governed sequence, `validate()`, and pipeline traces
+- [Extension Points](./features/extension-system.md) — Direct typed Core interfaces and 0.35 retirement map
 - [Security Considerations](./spec/security-considerations.md) — Threat model and production hardening

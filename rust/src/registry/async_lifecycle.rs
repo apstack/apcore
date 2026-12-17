@@ -15,8 +15,8 @@ use crate::lifecycle::{
 use crate::module::Module;
 
 use super::{
-    ModuleDescriptor, ModuleReferences, RegistrationOptions, Registry, RemovalCompletion,
-    RemovedRegistration,
+    DescriptorOverrides, ModuleDescriptor, ModuleReferences, RegistrationOptions, Registry,
+    RemovalCompletion, RemovedRegistration,
 };
 
 #[derive(Clone)]
@@ -208,6 +208,7 @@ impl Registry {
                         descriptor,
                         None,
                         RegistrationOptions {
+                            descriptor_overrides: DescriptorOverrides::default(),
                             allow_reserved: false,
                             run_validator: true,
                             context: None,

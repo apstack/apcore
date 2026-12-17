@@ -1,8 +1,12 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { findFixturesRoot } from './spec-repo.js';
 import { describe, it, expect, vi } from 'vitest';
 import { Type } from '@sinclair/typebox';
 import { FunctionModule, module, normalizeResult, makeAutoId } from '../src/decorator.js';
 import { Context, createIdentity } from '../src/context.js';
 import { Registry } from '../src/registry/registry.js';
+import { createAnnotations } from '../src/module.js';
 
 const inputSchema = Type.Object({ name: Type.String() });
 const outputSchema = Type.Object({ greeting: Type.String() });
@@ -204,4 +208,23 @@ describe('makeAutoId', () => {
   it('handles valid IDs unchanged', () => {
     expect(makeAutoId('valid_id')).toBe('valid_id');
   });
+});
+
+it('uses the default version in function_module_defaults.json', () => {
+  const fixture = JSON.parse(readFileSync(join(findFixturesRoot(), 'function_module_defaults.json'), 'utf8')) as {
+    test_cases: Array<{
+      module_id: string;
+      annotations: { cache_ttl: number; extra: unknown };
+      expected: { version: string; cache_ttl: number; extra: Record<string, unknown> };
+    }>;
+  };
+  for (const { module_id: moduleId, annotations, expected } of fixture.test_cases) {
+    const mod = new FunctionModule({
+      moduleId, inputSchema, outputSchema, execute: (inputs) => inputs,
+      annotations: createAnnotations({ cacheTtl: annotations.cache_ttl, extra: annotations.extra as Record<string, unknown> }),
+    });
+    expect(mod.version).toBe(expected.version);
+    expect(mod.annotations?.cacheTtl).toBe(expected.cache_ttl);
+    expect(mod.annotations?.extra).toEqual(expected.extra);
+  }
 });

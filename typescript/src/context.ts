@@ -46,6 +46,7 @@ export class Context<T = null> {
   readonly clock: Clock | null;
   /** @internal Fixed in the clock domain of the active governed invocation. */
   private _governedDeadlineMs: number | null = null;
+  private _idempotencyKeyDepth: number | null = null;
   private _progressReporter: ProgressReporter | null = null;
   private _elicitationHandler: ElicitationHandler | null = null;
   /** @internal Step 9 injected resources bound for the current attempt only. */
@@ -347,7 +348,23 @@ export class Context<T = null> {
 
   /** Derive a context carrying an opaque per-invocation idempotency key. */
   withIdempotencyKey(idempotencyKey: string | null): Context<T> {
-    return this._derive({ idempotencyKey });
+    const bound = this._derive({ idempotencyKey });
+    bound._idempotencyKeyDepth = this.callChain.length;
+    return bound;
+  }
+
+  /** @internal Read the key explicitly supplied for the next invocation. */
+  _idempotencyKeyForInvocation(): string | null {
+    return this._idempotencyKeyDepth === null || this._idempotencyKeyDepth === this.callChain.length
+      ? this.idempotencyKey
+      : null;
+  }
+
+  /** @internal Bind an invocation's key to the caller frame that supplied it. */
+  _governedChild(moduleId: string, token: CancelToken): Context<T> {
+    const child = this.child(moduleId, token).withIdempotencyKey(this._idempotencyKeyForInvocation());
+    child._idempotencyKeyDepth = this.callChain.length;
+    return child;
   }
 
   /** Derive a context with a read-only diagnostic for its next governed invocation. */
@@ -402,6 +419,7 @@ export class Context<T = null> {
       clock,
     );
     bound._governedDeadlineMs = this._governedDeadlineMs;
+    bound._idempotencyKeyDepth = this._idempotencyKeyDepth;
     this._inheritCapabilities(bound);
     inheritBudget(this, bound, true);
     copyObservationState(this, bound);
@@ -548,7 +566,7 @@ export class Context<T = null> {
   child(targetModuleId: string, cancelToken: CancelToken | null = this.cancelToken): Context<T> {
     const child = new Context<T>(
       this.traceId,
-      this.callChain.length > 0 ? this.callChain[this.callChain.length - 1] : null,
+      this.callChain.at(-1) ?? this.callerId,
       [...this.callChain, targetModuleId],
       this.executor,
       this.identity,

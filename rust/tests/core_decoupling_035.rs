@@ -554,11 +554,12 @@ async fn shutdown_rejects_new_slot_reload_reservations() {
     let previous = registry.current_generation_handle(module_id, None).unwrap();
 
     let lease = registry.acquire_generation_lease(&previous, None).unwrap();
+    let reservation = registry.begin_reload(module_id, None).unwrap();
     let operation = client.start_shutdown(None).unwrap();
     let error = registry.begin_reload(module_id, None).unwrap_err();
     assert_eq!(error.code, ErrorCode::ModuleReloadConflict);
     assert_eq!(
-        registry.close_admissions(&previous).unwrap_err().code,
+        registry.close_admissions(&reservation).unwrap_err().code,
         ErrorCode::ModuleReloadConflict
     );
     assert!(!registry.admissions_open(&previous));
@@ -603,7 +604,7 @@ async fn shutdown_rejects_late_slot_replacement_without_publication() {
     let (original, _, previous) = registry.resolve_slot_snapshot(module_id, None).unwrap();
     let lease = registry.acquire_generation_lease(&previous, None).unwrap();
     let reservation = registry.begin_reload(module_id, None).unwrap();
-    registry.close_admissions(&reservation.handle).unwrap();
+    registry.close_admissions(&reservation).unwrap();
     let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let observer_published = Arc::clone(&published);
     registry.add_observer(Arc::new(move |event: &ObservationEvent| {

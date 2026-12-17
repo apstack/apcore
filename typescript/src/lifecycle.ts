@@ -1,6 +1,17 @@
 import { uuidV4 as uuidv4 } from './utils/uuid.js';
 import { ErrorCodes, InvalidInputError, ModuleError } from './errors.js';
 
+/** Drain settings for a governed reload. */
+export interface ReloadOptions {
+  readonly drainTimeoutMs?: number;
+  readonly onDrainTimeout?: 'abort_reload' | 'continue_waiting';
+}
+
+/** Pure lifecycle contract implemented by a host's managed reloader. */
+export interface ModuleReloader {
+  reload(moduleId: string, options?: ReloadOptions | null): Promise<LifecycleReport>;
+}
+
 /** Options for the registry drain and this client's event shutdown. */
 export interface ShutdownOptions {
   drainTimeoutMs?: number;

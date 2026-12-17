@@ -155,10 +155,10 @@ Python and Rust's synchronous `register` methods accept synchronous load hooks. 
 §5.4 allows the same `module_id` to be registered with several versions and resolved with a version hint:
 
 - **Python** — `register(module_id, module, version=...)` keeps each version; `get(module_id, version_hint=...)` resolves by semantic-version range, and a malformed hint raises `VERSION_CONSTRAINT_INVALID`.
-- **TypeScript** — `version` is stored in the module's metadata; a second registration of the same ID is rejected with `DUPLICATE_MODULE_ID`. `get(moduleId, versionHint)` ignores the hint and warns once per module ID that it is deprecated (D-126).
-- **Rust** — `register_versioned` keeps distinct versions of each ID. Registry lookup returns the highest version, and `get` takes no hint. The execution APIs that accept a hint emit a deprecation warning once per module ID per registry instance and use the highest version.
+- **TypeScript** — `registerVersionSlot` adds a version to an existing ID. Governed execution accepts an exact version slot. `get(moduleId, versionHint)` returns the primary registration and warns once per module ID when a hint is supplied (D-126).
+- **Rust** — `register_versioned` keeps distinct versions of each ID. `get` returns the highest version and has no hint argument. Governed execution accepts an exact version slot.
 
-Portable code should register one version per ID. `metadata.dependencies` works in all three.
+Use exact registered versions for portable version selection through governed execution. TypeScript and Rust reject range expressions when used as version slots. `metadata.dependencies` works in all three.
 
 ## Batch registration and unregistration
 

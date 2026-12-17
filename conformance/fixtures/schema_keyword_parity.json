@@ -7,6 +7,39 @@
     "coercion": "The module-invocation boundary performs NO type coercion, in any SDK, under any host configuration (TYPE_MAPPING §17.3): a contract that declares `integer` receives an integer, and `\"42\"` is a type error. Drivers MUST run the boundary in that mode — apcore-python `model_validate(strict=True)`, apcore-typescript `new SchemaValidator(false)`, apcore-rust `validate_against_schema()`. \"No coercion\" is about instance TYPES, not renderings: `4.0` still satisfies `integer` (§6.1.1 — any number with a zero fractional part) and `42` still satisfies `number`. An SDK that exposes a `coerce_types` library knob may keep it, but it MUST NOT reach this path, and it is NOT a configuration-file setting. Cases that deliberately exercise the opt-in coercing mode live in schema_validation.json."
   },
   "test_cases": [
+    {"id": "root_reference_enforces_referenced_object_shape", "schema": {"$ref": "#/$defs/value", "$defs": {"value": {"type": "object", "required": ["item"]}}}, "input": {}, "expected_valid": false, "exercise_module_boundary": true},
+    {"id": "local_anchor_validates_property", "schema": {"type": "object", "properties": {"value": {"$ref": "#entry"}}, "$defs": {"number": {"$anchor": "entry", "type": "integer"}}}, "input": {"value": "word"}, "expected_valid": false, "exercise_module_boundary": true},
+    {"id": "reference_preserves_type_sibling", "schema": {"type": "object", "properties": {"value": {"$ref": "#/$defs/open", "type": "integer"}}, "$defs": {"open": {}}}, "input": {"value": "word"}, "expected_valid": false, "exercise_module_boundary": true},
+    {
+      "id": "nested_closed_object_without_declared_properties",
+      "schema": {"type": "object", "properties": {"v": {"type": "object", "additionalProperties": false}}, "required": ["v"]},
+      "input": {"v": {"unexpected": 1}},
+      "expected_valid": false
+    },
+    {
+      "id": "nested_map_preserves_value_constraints",
+      "schema": {"type": "object", "properties": {"v": {"type": "object", "additionalProperties": {"type": "string", "minLength": 2}}}, "required": ["v"]},
+      "input": {"v": {"label": "x"}},
+      "expected_valid": false
+    },
+    {
+      "id": "nested_map_accepts_union_values",
+      "schema": {"type": "object", "properties": {"v": {"type": "object", "additionalProperties": {"type": ["string", "integer"]}}}, "required": ["v"]},
+      "input": {"v": {"label": "two", "count": 2}},
+      "expected_valid": true
+    },
+    {
+      "id": "type_array_preserves_multiple_of_for_numeric_member",
+      "description": "A numeric value must satisfy multipleOf when type also permits null.",
+      "schema": {
+        "type": "object",
+        "properties": {"v": {"type": ["number", "null"], "multipleOf": 2}},
+        "required": ["v"]
+      },
+      "input": {"v": 3},
+      "expected_valid": false,
+      "expected_keyword": "multipleOf"
+    },
     {
       "id": "type_array_accepts_first_member",
       "description": "A `type` array is a union of all its members, not just the first.",

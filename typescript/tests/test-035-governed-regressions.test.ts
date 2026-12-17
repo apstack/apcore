@@ -188,7 +188,7 @@ describe('governed stream acknowledgement and cancellation', () => {
     });
     const stream = executor.streamWithCompletion('mod.resfail', {});
     await expect(stream.chunks.next()).rejects.toMatchObject({
-      code: 'RESOURCE_ACQUISITION_FAILED',
+      code: 'RESOURCE_ACQUISITION_FAILED', retryable: false,
     });
     const completion = await stream.completion;
     expect(completion).toMatchObject({
@@ -288,10 +288,11 @@ describe('Step 9 deadline recheck and UnitOfWork rollback semantics', () => {
         return {};
       },
     });
+    const audit = new InMemoryAuditSink();
     const executor = new Executor({
       registry,
       authorizer: allow,
-      auditSink: new InMemoryAuditSink(),
+      auditSink: audit,
       clock,
       settings: { globalTimeoutMs: 10 },
       resourceFactories: [{
@@ -313,7 +314,10 @@ describe('Step 9 deadline recheck and UnitOfWork rollback semantics', () => {
     if (timeout) {
       clock.advance(10);
       await expect(call).resolves.toMatchObject({
-        commitState: 'unknown', error: { code: 'MODULE_TIMEOUT' },
+        executionState: 'unknown', commitState: 'unknown', error: { code: 'MODULE_TIMEOUT' },
+      });
+      expect(audit.records.find(({ phase }) => phase === 'outcome')).toMatchObject({
+        executionState: 'unknown', errorCode: 'MODULE_TIMEOUT',
       });
       expect(rollback).not.toHaveBeenCalled();
       expect(registry.activeLeases(registry.currentGenerationHandle(moduleId)!)).toBe(1);
@@ -330,7 +334,105 @@ describe('Step 9 deadline recheck and UnitOfWork rollback semantics', () => {
     }
   });
 
-  it('rechecks the governed deadline after resource acquisition and never executes', async () => {
+  for (const stage of ['open', 'stream', 'begin'] as const) {
+    it.each(['timeout', 'cancelled'] as const)(
+      `delivers %s while ${stage} is pending and retains ownership through cleanup`,
+      async (reason) => {
+        const moduleId = 'mod.pending';
+        const registry = new Registry();
+        const dispatch = vi.fn(() => ({}));
+        await registry.register(moduleId, {
+          ...streamingModule(async function* () { yield dispatch(); }),
+          execute: dispatch,
+        });
+        const handle = registry.currentGenerationHandle(moduleId)!;
+        const clock = new FakeClock(0);
+        const token = new CancelToken();
+        const context = Context.create(null, null, token);
+        const entered = latch();
+        const resume = latch();
+        const closing = latch();
+        const finish = latch();
+        const events: string[] = [];
+        const releaseCapacity = vi.fn();
+        const block = async () => {
+          entered.release();
+          await resume.promise;
+        };
+        const executor = new Executor({
+          registry,
+          authorizer: allow,
+          auditSink: new InMemoryAuditSink(),
+          clock,
+          settings: { globalTimeoutMs: 10 },
+          admissionGuards: [{ acquire: () => ({ recordOutcome() {}, releaseCapacity }) }],
+          resourceFactories: [
+            {
+              injectKey: createInjectKey('first'),
+              open: () => ({
+                value: {},
+                async close(r: string) {
+                  events.push('first:' + r);
+                  closing.release();
+                  await finish.promise;
+                },
+              }),
+            },
+            {
+              injectKey: createInjectKey('second'),
+              async open() {
+                if (stage !== 'begin') await block();
+                return { value: {}, close(r: string) { events.push('second:' + r); } };
+              },
+            },
+          ],
+          unitOfWorkFactory: stage === 'begin' ? uowFactory(async () => {
+            await block();
+            return simpleUow(async () => {
+              events.push('rollback');
+              return { state: 'rolled_back' };
+            });
+          }) : undefined,
+        });
+        const code = reason === 'timeout' ? 'MODULE_TIMEOUT' : 'EXECUTION_CANCELLED';
+        const call = async () => {
+          if (stage === 'stream') {
+            const stream = executor.streamWithCompletion(moduleId, {}, context);
+            await expect(stream.chunks.next()).rejects.toMatchObject({ code });
+            await expect(stream.completion).resolves.toMatchObject({ executionState: 'unknown', errorCode: code });
+          } else {
+            await expect(executor.invoke(moduleId, {}, context)).resolves.toMatchObject({
+              executionState: 'unknown', retryable: false, recovery: { action: 'reconcile' },
+              commitState: stage === 'begin' ? 'unknown' : 'not_applicable', error: { code },
+            });
+          }
+        };
+        const result = call();
+        await entered.promise;
+        if (reason === 'timeout') clock.advance(10);
+        else token.cancel('caller_cancelled');
+        await result;
+        expect(events).toEqual([]);
+        expect(registry.activeLeases(handle)).toBe(1);
+        expect(releaseCapacity).not.toHaveBeenCalled();
+        resume.release();
+        await closing.promise;
+        expect(events).toEqual([
+          ...(stage === 'begin' ? ['rollback'] : []), 'second:' + reason, 'first:' + reason,
+        ]);
+        expect(registry.activeLeases(handle)).toBe(1);
+        expect(releaseCapacity).not.toHaveBeenCalled();
+        finish.release();
+        await vi.waitFor(() => expect(registry.activeLeases(handle)).toBe(0));
+        expect(releaseCapacity).toHaveBeenCalledOnce();
+        expect(dispatch).not.toHaveBeenCalled();
+      },
+    );
+  }
+
+  it.each(['invoke', 'stream'])('stops %s between resource acquisitions on timeout', async (mode) => {
+    const second = vi.fn();
+    const close = vi.fn();
     const registry = new Registry();
     const execute = vi.fn(() => ({ ok: true }));
     await registry.register('mod.r05', {
@@ -352,20 +454,29 @@ describe('Step 9 deadline recheck and UnitOfWork rollback semantics', () => {
           injectKey: createInjectKey('res'),
           open: async () => {
             clock.advance(20);
-            return { value: 1, close: async () => {} };
+            return { value: 1, close };
           },
         },
+        { injectKey: createInjectKey('second'), open: second },
       ],
     });
-    const outcome = await executor.invoke('mod.r05', {});
+    if (mode === 'stream') {
+      const stream = executor.streamWithCompletion('mod.r05', {});
+      await expect(stream.chunks.next()).rejects.toMatchObject({ code: 'MODULE_TIMEOUT' });
+      expect(await stream.completion).toMatchObject({ executionState: 'unknown' });
+    } else {
+      expect(await executor.invoke('mod.r05', {})).toMatchObject({
+        status: 'timed_out', executionState: 'unknown', retryable: false,
+        recovery: { action: 'reconcile' }, error: { code: 'MODULE_TIMEOUT' },
+      });
+    }
+    expect(second).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledExactlyOnceWith('timeout');
     expect(execute).not.toHaveBeenCalled();
-    expect(outcome.status).toBe('timed_out');
-    expect(outcome.error?.code).toBe('MODULE_TIMEOUT');
-    expect(outcome.executionState).toBe('not_executed');
     expect(sink.records.at(-1)).toMatchObject({
       phase: 'outcome',
       errorCode: 'MODULE_TIMEOUT',
-      executionState: 'not_executed',
+      executionState: 'unknown',
     });
   });
 
@@ -393,14 +504,14 @@ describe('Step 9 deadline recheck and UnitOfWork rollback semantics', () => {
     expect(execute).not.toHaveBeenCalled();
     expect(outcome).toMatchObject({
       status: 'cancelled',
-      executionState: 'not_executed',
+      executionState: 'unknown',
       commitState: 'rolled_back',
       retryable: false,
     });
     expect(sink.records.at(-1)).toMatchObject({
       phase: 'outcome',
       commitState: 'rolled_back',
-      executionState: 'not_executed',
+      executionState: 'unknown',
     });
   });
 
@@ -892,4 +1003,71 @@ describe('streaming internals, pipeline introspection, and executor lifetime', (
     await stream.completion;
     expect(captured?.executionDurationMs).toBeTypeOf('number');
   });
+});
+
+it('reports only dispatch time to observers and zero duration on intent', async () => {
+  const registry = new Registry();
+  const clock = new FakeClock();
+  const observe = vi.fn();
+  const sink = new InMemoryAuditSink();
+  await registry.register('demo.timing', {
+    description: 'timing', inputSchema: { type: 'object' }, outputSchema: { type: 'object' },
+    execute() { clock.advance(20); return {}; },
+  });
+  const executor = new Executor({
+    registry, clock, auditSink: sink, outcomeObservers: [{ observe }],
+    authorizer: new CallbackAuthorizer(() => { clock.advance(5); return { verdict: 'allow' }; }),
+  });
+  await executor.call('demo.timing', {});
+  expect(sink.records.map((record) => record.durationMs)).toEqual([0, 30]);
+  expect(observe).toHaveBeenCalledWith(expect.objectContaining({ durationMs: 20 }));
+});
+
+it('rejects a replacement whose metadata getter changes the generation', async () => {
+  const registry = new Registry();
+  const id = 'mod.reentrant';
+  const original = streamingModule(async function* () { yield {}; });
+  await registry.register(id, original);
+  const reservation = registry.beginReload(id);
+  expect(() => registry.commitReplace(reservation, {
+    ...original,
+    get tags() {
+      registry.disable(id);
+      registry.enable(id);
+      return [];
+    },
+  })).toThrowError(expect.objectContaining({ code: 'MODULE_RELOAD_CONFLICT' }));
+  expect(registry.currentGenerationHandle(id)?.generation).toBe(reservation.handle.generation + 2);
+  expect(registry.get(id)).toBe(original);
+});
+
+
+it('rolls back when the execution deadline expires after the module returns and before commit', async () => {
+  const registry = new Registry();
+  const clock = new FakeClock(0);
+  let returned = false;
+  const commit = vi.fn(async () => ({ state: 'committed' as const }));
+  const rollback = vi.fn(async () => ({ state: 'rolled_back' as const }));
+  await registry.register('mod.commit_deadline', {
+    description: 'Advance time on output schema access after execution',
+    inputSchema: { type: 'object' },
+    get outputSchema() {
+      if (returned) clock.advance(10);
+      return { type: 'object' };
+    },
+    execute: () => { returned = true; return {}; },
+  });
+  const executor = new Executor({
+    registry, clock, authorizer: allow, auditSink: new InMemoryAuditSink(),
+    settings: { globalTimeoutMs: 10 },
+    unitOfWorkFactory: {
+      injectKey: createInjectKey('deadline-db'),
+      begin: async () => ({ value: {}, commit, rollback }),
+    },
+  });
+  await expect(executor.invoke('mod.commit_deadline', {})).resolves.toMatchObject({
+    commitState: 'rolled_back', error: { code: 'MODULE_TIMEOUT' },
+  });
+  expect(commit).not.toHaveBeenCalled();
+  expect(rollback).toHaveBeenCalledOnce();
 });

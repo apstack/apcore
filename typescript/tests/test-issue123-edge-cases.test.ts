@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { Type } from '@sinclair/typebox';
 import yaml from 'js-yaml';
 import { describe, expect, it, vi } from 'vitest';
-import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../src/audit.js';
 /** Issue #123 regression guards beyond the shared fixture cases. */
 import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
 import { CancelToken, ExecutionCancelledError } from '../src/cancel.js';
@@ -40,8 +40,8 @@ describe('D-151 conformance declaration', () => {
     expect(declaration.conformance.level).toBe(0);
     expect(declaration.conformance.fixture_results).toMatchObject({
       fixtures: 6,
-      cases: 61,
-      passed: 61,
+      cases: 60,
+      passed: 60,
       failed: 0,
       skipped: 0,
     });

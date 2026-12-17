@@ -456,6 +456,17 @@ def retained_core_targets(stem: str, cases: frozenset[str]) -> dict[str, frozens
     return targets
 
 
+def core_fixture_inventory() -> list[Path]:
+    """Return active fixtures with Core drivers, including shared fixtures."""
+    return sorted(
+        path for path in FIXTURES.glob("*.json")
+        if not all(
+            (owner := KIT_DRIVERS.get((path.stem, sdk))) is not None and not owner.retained_core_cases
+            for sdk in SDKS
+        )
+    )
+
+
 def fixture_inventory(archive_root: Path | None) -> list[Path]:
     """Include archived inputs for moved or rewritten fixtures."""
     current = {path.stem: path for path in FIXTURES.glob("*.json")}
@@ -558,10 +569,13 @@ def main() -> int:
     ap.add_argument("--baseline", action="store_true",
                     help="exit 1 only on gaps not in driver_coverage_baseline.json")
     ap.add_argument("--write-baseline", action="store_true")
+    ap.add_argument("--core-only", action="store_true", help="verify Core-owned coverage without Kit")
     args = ap.parse_args()
+    if args.core_only and (args.kit_root is not None or args.archive_root is not None):
+        ap.error("--core-only cannot be combined with --kit-root or --archive-root")
 
     try:
-        fixtures = fixture_inventory(args.archive_root)
+        fixtures = core_fixture_inventory() if args.core_only else fixture_inventory(args.archive_root)
     except (OSError, UnicodeError, ValueError, KeyError, TypeError) as exc:
         print(exc, file=sys.stderr)
         return 1
@@ -579,7 +593,7 @@ def main() -> int:
     if len(present) < 3:
         print(f"Need all three SDK checkouts under {args.sdk_root} "
               f"(found: {', '.join(present) or 'none'}) — skipping.")
-        return 0
+        return 1 if args.core_only else 0
 
     gaps: dict[str, list[str]] = {}
     dispositions: list[str] = []
@@ -604,7 +618,7 @@ def main() -> int:
             if reason := RETIRED_DRIVERS.get(identity):
                 dispositions.append(f"{stem} / {sdk}: retired — {reason}")
                 continue
-            if owner := KIT_DRIVERS.get(identity):
+            if not args.core_only and (owner := KIT_DRIVERS.get(identity)):
                 if args.kit_root is None:
                     missing.append(sdk)
                     dispositions.append(f"{stem} / {sdk}: pass --kit-root to verify {owner.test}")

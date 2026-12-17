@@ -96,7 +96,7 @@ class TestRecursiveFixture:
         ids=lambda tc: tc["id"],
     )
     def test_validate_recursive(self, tc: dict[str, Any]) -> None:
-        schema: dict[str, Any] = self._fixture["schema"]
+        schema: dict[str, Any] = tc.get("schema", self._fixture["schema"])
         data = tc["input"]
         expected = tc["expected"]
         result = _validate_via_module_path(data, schema)

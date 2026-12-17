@@ -18,7 +18,7 @@ from typing import Any, Callable
 
 from apcore._sync_bridge import _SyncBridge
 from apcore.approval import ApprovalHandler
-from apcore.audit import AuditFailurePolicy, AuditSink
+from apcore.audit import AuditFailurePolicy, AuditSink, is_discarding_audit_sink
 from apcore.authorizer import AllowAllAuthorizer, Authorizer
 from apcore._invocation_support import _requires_approval
 from apcore.capabilities import (
@@ -140,6 +140,10 @@ class Executor:
         entry_scope: Any = None,
     ) -> None:
         """Assemble the fixed governed pipeline with explicit providers."""
+        if is_discarding_audit_sink(audit_sink):
+            from apcore.entry import AssemblyConfigError
+
+            raise AssemblyConfigError("Discarding audit sinks are rejected", field_name="audit_sink")
         if audit_failure_policy not in ("fail_closed", "fail_open"):
             raise InvalidInputError("audit_failure_policy must be fail_closed or fail_open")
         if settings is not None and settings_provider is not None:
@@ -196,7 +200,9 @@ class Executor:
             snapshot = list(self._active_attempts) + list(cleanup_tasks)
             if not snapshot:
                 break
-            await asyncio.gather(*snapshot, return_exceptions=True)
+            # This is a join, not ownership. Cancelling a host's wait must never
+            # cancel an invocation or its outstanding rollback/close tasks.
+            await asyncio.wait(snapshot)
             await asyncio.sleep(0)
 
     @property
@@ -576,7 +582,7 @@ class Executor:
                 invocation_id=inv_id,
                 attempt_id=(facts["attempt_id"] if facts is not None else (diag.attempt_id if diag is not None else att_id)),
                 trace_id=cap_ctx.trace_id,
-                idempotency_key=cap_ctx.idempotency_key,
+                idempotency_key=cap_ctx._idempotency_key_for_invocation(),
                 audit_id=a_id,
                 execution_state="executed",
                 module_outcome="ok",
@@ -603,7 +609,8 @@ class Executor:
                     a_status = "dropped_fail_open"
             else:
                 exec_state = diag.execution_state if diag is not None else (
-                    "unknown" if err_code in {"MODULE_TIMEOUT", "EXECUTION_CANCELLED"} else "not_executed"
+                    "unknown" if not audit_disabled and err_code in {"MODULE_TIMEOUT", "EXECUTION_CANCELLED"}
+                    else "not_executed"
                 )
                 mod_out = diag.module_outcome if diag is not None else (
                     "cancelled" if err_code == "EXECUTION_CANCELLED" else "unknown"
@@ -649,7 +656,7 @@ class Executor:
                 invocation_id=inv_id,
                 attempt_id=settled_att_id,
                 trace_id=cap_ctx.trace_id,
-                idempotency_key=cap_ctx.idempotency_key,
+                idempotency_key=cap_ctx._idempotency_key_for_invocation(),
                 audit_id=a_id,
                 execution_state=exec_state,
                 module_outcome=mod_out,
@@ -975,6 +982,10 @@ class Executor:
         """Return an empty list because every approval requirement is enforced."""
         return []
 
+    def _effective_requires_approval(self, module_id: str, annotations: ModuleAnnotations | None) -> bool:
+        policy = self._governed_config.policy or ExecutionPolicy()
+        return _requires_approval(annotations) or policy.resolve(module_id, annotations).needs_approval
+
     def governance_state(self) -> GovernanceState:
         """Return what is actually gating this executor (PROTOCOL_SPEC 6.6.5).
 
@@ -994,7 +1005,7 @@ class Executor:
             mid.startswith(("system.health.", "system.usage.", "system.manifest.")) for mid in all_ids
         )
         all_control_require_approval = bool(control_ids) and all(
-            _requires_approval(self._module_governance_annotations(mid)) for mid in control_ids
+            self._effective_requires_approval(mid, self._module_governance_annotations(mid)) for mid in control_ids
         )
         acl_configured = self._governed_config.authorizer is not None
         handler_configured = self._governed_config.approval_handler is not None

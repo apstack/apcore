@@ -1,5 +1,5 @@
 import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
-import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Kind, Type, TypeRegistry } from '@sinclair/typebox';
@@ -156,6 +156,7 @@ describe('artifact reference invocation', () => {
       next: Type.Optional(self),
     }, {
       if: { required: ['next'] },
+      // biome-ignore lint/suspicious/noThenProperty: exercise the JSON Schema conditional keyword.
       then: { properties: { reference: artifact } },
     }), { $id: 'ArtifactChain' });
     const validator = new SchemaValidator();

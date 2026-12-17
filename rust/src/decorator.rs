@@ -122,7 +122,7 @@ impl FunctionModule {
             description: String::new(),
             documentation: None,
             tags: vec![],
-            version: "0.1.0".to_string(),
+            version: crate::registry::DEFAULT_MODULE_VERSION.to_owned(),
             metadata: HashMap::new(),
             examples: vec![],
             handler: Box::new(handler),

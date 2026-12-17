@@ -1,0 +1,96 @@
+{
+  "profile": "core",
+  "description": "Confirm compatible public functions and values are available from their Core surface.",
+  "test_cases": [
+    {
+      "id": "experimental_artifact_retrieval",
+      "surface": "experimental",
+      "python": "read_artifact",
+      "typescript": "readArtifact",
+      "rust": "read_artifact",
+      "expected": {
+        "available": true
+      }
+    },
+    {
+      "id": "experimental_input_required",
+      "surface": "experimental",
+      "python": "InputRequiredError",
+      "typescript": "InputRequiredError",
+      "rust": "InputRequiredError",
+      "expected": {
+        "available": true
+      }
+    },
+    {
+      "id": "contract_call_budget",
+      "surface": "contract",
+      "python": "CallBudget",
+      "typescript": "CallBudget",
+      "rust": "CallBudget",
+      "expected": {
+        "available": true
+      }
+    },
+    {
+      "id": "contract_execution_projection",
+      "surface": "contract",
+      "python": "executed_from_state",
+      "typescript": "executedFromState",
+      "rust": "executed_from_state",
+      "expected": {
+        "available": true
+      }
+    },
+    {
+      "id": "runtime_compile_bound_entry",
+      "surface": "runtime",
+      "python": "compile_bound_entry",
+      "typescript": "compileBoundEntry",
+      "rust": "compile_bound_entry",
+      "expected": {
+        "available": true
+      }
+    },
+    {
+      "id": "runtime_public_authorizer",
+      "surface": "runtime",
+      "python": "PublicEntryAuthorizer",
+      "typescript": "PublicEntryAuthorizer",
+      "rust": "PublicEntryAuthorizer",
+      "expected": {
+        "available": true
+      }
+    },
+    {
+      "id": "runtime_scoped_authorizer",
+      "surface": "runtime",
+      "python": "ScopedAuthorizer",
+      "typescript": "ScopedAuthorizer",
+      "rust": "ScopedAuthorizer",
+      "expected": {
+        "available": true
+      }
+    },
+    {
+      "id": "root_bound_entry",
+      "surface": "root",
+      "python": "BoundEntry",
+      "typescript": "BoundEntry",
+      "rust": "BoundEntry",
+      "expected": {
+        "available": true
+      }
+    },
+    {
+      "id": "root_safe_outcome_projection",
+      "surface": "root",
+      "python": "project_safe_outcome_for_model",
+      "typescript": "projectSafeOutcomeForModel",
+      "rust": "project_safe_outcome_for_model",
+      "expected": {
+        "available": true
+      }
+    }
+  ]
+}

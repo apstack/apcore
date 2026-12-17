@@ -51,7 +51,7 @@ async def test_approval_defaults_follow_preflight(case: dict[str, Any]) -> None:
         calls += 1
         return calls
 
-    expected = case.get("governed_expected", case["expected"])
+    expected = case["expected"]
     try:
         preflight = await client.validate_async(module_id)
         assert preflight.valid

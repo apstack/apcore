@@ -129,6 +129,6 @@ describe('Conformance: JSON Schema keyword parity at the validation boundary', (
   });
 
   it('drives every fixture case', () => {
-    expect(fixture.test_cases.length).toBe(148);
+    expect(fixture.test_cases.length).toBe(155);
   });
 });

@@ -377,7 +377,7 @@ pub fn validate_against_schema(
 #[must_use]
 pub fn redact_sensitive(data: &Value, schema: &Value) -> Value {
     let mut redacted = data.clone();
-    schema_redaction::redact(&mut redacted, schema);
+    schema_redaction::redact(&mut redacted, schema, REDACTED_VALUE);
     match &mut redacted {
         Value::Object(object) => redact_secret_prefix(object),
         Value::Array(items) => redact_secret_prefix_in_list(items),
@@ -407,7 +407,11 @@ pub fn redact_sensitive_with(
     rules: Option<&RedactionConfig>,
 ) -> Value {
     let mut redacted = data.clone();
-    schema_redaction::redact(&mut redacted, schema);
+    schema_redaction::redact(
+        &mut redacted,
+        schema,
+        rules.map_or(REDACTED_VALUE, RedactionConfig::replacement),
+    );
     match rules {
         Some(cfg) => cfg.redact(&mut redacted),
         None => RedactionConfig::defaults().redact(&mut redacted),
@@ -810,7 +814,9 @@ impl Executor {
             .unwrap_or_else(Context::<serde_json::Value>::anonymous);
         let (cap_ctx, capture) = base_ctx.with_audit_diagnostic_capture();
         let trace_id = cap_ctx.trace_id.clone();
-        let idem = cap_ctx.idempotency_key().map(ToOwned::to_owned);
+        let idem = cap_ctx
+            .idempotency_key_for_invocation()
+            .map(ToOwned::to_owned);
         let audit_disabled = self.governed_config.audit_disabled;
         let default_pre_commit = if self.governed_config.unit_of_work_factory.is_some() {
             crate::audit::CommitState::NotStarted
@@ -929,7 +935,10 @@ impl Executor {
                                 })
                         })
                         .unwrap_or_else(|| {
-                            if err_code == "MODULE_TIMEOUT" || err_code == "EXECUTION_CANCELLED" {
+                            if !audit_disabled
+                                && (err_code == "MODULE_TIMEOUT"
+                                    || err_code == "EXECUTION_CANCELLED")
+                            {
                                 crate::audit::ExecutionState::Unknown
                             } else {
                                 crate::audit::ExecutionState::NotExecuted
@@ -973,12 +982,17 @@ impl Executor {
                     let audit_id = if audit_disabled {
                         None
                     } else {
-                        diag.as_ref().map(|d| d.audit_id.clone()).or_else(|| {
-                            details
-                                .get("audit_id")
-                                .and_then(|v| v.as_str())
-                                .map(ToOwned::to_owned)
-                        })
+                        Some(
+                            diag.as_ref()
+                                .map(|d| d.audit_id.clone())
+                                .or_else(|| {
+                                    details
+                                        .get("audit_id")
+                                        .and_then(|v| v.as_str())
+                                        .map(ToOwned::to_owned)
+                                })
+                                .unwrap_or_else(|| format!("aud-{}", uuid::Uuid::new_v4())),
+                        )
                     };
                     let attempt_id = diag
                         .as_ref()
@@ -1059,10 +1073,7 @@ impl Executor {
                     output: None,
                     module_error_code: mod_err_code,
                     error_code: Some(err_code.clone()),
-                    error_message: Some(crate::governed::sanitize_error_message(
-                        &err_code,
-                        &err.message,
-                    )),
+                    error_message: Some(crate::governed::sanitize_error_message(&err_code)),
                     approval,
                     transient_retryable: err.retryable == Some(true),
                     pending_audit_activation_failed: activation_failed,
@@ -1390,9 +1401,10 @@ impl Executor {
         });
         let all_control_modules_require_approval = !control_ids.is_empty()
             && control_ids.iter().all(|id| {
-                self.registry
-                    .governance_annotations(id)
-                    .is_some_and(|a| a.requires_approval)
+                self.effective_requires_approval(
+                    id,
+                    self.registry.governance_annotations(id).as_ref(),
+                )
             });
         let acl_configured = governed.authorizer.is_some();
         let approval_handler_configured = governed.approval_handler.is_some();

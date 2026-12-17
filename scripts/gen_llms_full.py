@@ -26,6 +26,26 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs"
 
+# Exclude Kit-migrated transition stubs and historical decision logs from
+# docs/llms-full.txt so AI agents ingest only current 0.35 Core documentation.
+EXCLUDED_PATHS: frozenset[str] = frozenset(
+    {
+        "features/config-bus.md",
+        "features/acl-system.md",
+        "features/async-tasks.md",
+        "features/event-system.md",
+        "features/system-modules.md",
+        "features/multi-module-discovery.md",
+        "guides/acl-configuration.md",
+        "spec/rfc-config-include.md",
+    }
+)
+EXCLUDED_PREFIXES: tuple[str, ...] = ("spec/2026-",)
+
+
+def is_excluded(rel: str) -> bool:
+    return rel in EXCLUDED_PATHS or rel.startswith(EXCLUDED_PREFIXES)
+
 
 class _MkDocsLoader(yaml.SafeLoader):
     """SafeLoader that tolerates MkDocs !!python/ tags without executing them."""
@@ -107,10 +127,14 @@ def main() -> int:
 
     seen: set[str] = set()
     missing = 0
+    excluded = 0
     for title, rel in pages:
         if rel in seen:
             continue
         seen.add(rel)
+        if is_excluded(rel):
+            excluded += 1
+            continue
         fp = DOCS / rel
         if not fp.exists():
             print(f"warning: nav references missing file {rel}", file=sys.stderr)
@@ -124,9 +148,11 @@ def main() -> int:
 
     out = DOCS / "llms-full.txt"
     out.write_text("".join(parts), encoding="utf-8")
+    included = len(seen) - missing - excluded
     print(
         f"wrote {out.relative_to(ROOT)} "
-        f"({len(seen) - missing} pages, {out.stat().st_size} bytes, base {canonical})"
+        f"({included} pages, {excluded} legacy/migrated excluded, "
+        f"{out.stat().st_size} bytes, base {canonical})"
     )
     return 0
 

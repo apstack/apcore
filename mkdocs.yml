@@ -105,8 +105,8 @@ nav:
           - Schema Definition: guides/schema-definition.md
           - Testing Modules: guides/testing-modules.md
       - Governance & Extension:
-          - ACL Configuration: guides/acl-configuration.md
-          - Writing Middleware: guides/middleware.md
+          - ACL Configuration (APCore Kit): guides/acl-configuration.md
+          - Migrate Middleware to Typed Hooks: guides/middleware.md
       - Integration:
           - Runtime Profiles: guides/runtime-profiles.md
           - Multi-Language Development: guides/multi-language.md
@@ -129,36 +129,38 @@ nav:
       - Execution & Workflow:
           - Core Executor: features/core-executor.md
           - Execution Pipeline: features/execution-pipeline.md
+          - Typed Execution Hooks: features/middleware-system.md
           - Streaming: features/streaming.md
-          - Async Tasks: features/async-tasks.md
           - Cancellation: features/cancellation.md
       - Security & Governance:
-          - ACL System: features/acl-system.md
-          - ACL-aware Capability Discovery: features/capability-discovery.md
-          - Identity System: features/identity-system.md
+          - Governance, Entries & Outcomes: features/governance-and-entries.md
           - Approval System: features/approval-system.md
+          - Identity System: features/identity-system.md
           - Call Chain Guard: features/call-chain-guard.md
-      - Reliability & Ops:
+          - ACL-aware Capability Discovery: features/capability-discovery.md
+      - Reliability & Perception:
           - Observability & Tracing: features/observability.md
           - Metrics & Usage: features/metrics-and-usage.md
           - Error History: features/error-history.md
           - Redaction: features/redaction.md
           - Errors & AI Guidance: features/error-system.md
-          - Event System: features/event-system.md
-          - System Modules (system.*): features/system-modules.md
       - Framework Internals:
           - Registry System: features/registry-system.md
           - Schema System: features/schema-system.md
           - Artifact References: features/artifact-references.md
-          - Config Bus: features/config-bus.md
           - Extension Points: features/extension-system.md
-          - Middleware System: features/middleware-system.md
+      - Migrated to APCore Kit:
+          - Config Bus: features/config-bus.md
+          - ACL System: features/acl-system.md
+          - Async Tasks: features/async-tasks.md
+          - Event System: features/event-system.md
+          - System Modules (system.*): features/system-modules.md
           - Multi-Module Discovery: features/multi-module-discovery.md
   - Specification:
       - spec/index.md
       - Normative:
           - Protocol Specification: spec/protocol-spec.md
-          - "0.35 Core Contracts (Draft)": spec/0.35-core-contracts.md
+          - "0.35 Core Contracts": spec/0.35-core-contracts.md
           - "0.35 Migration Ledger": spec/0.35-migration-ledger.md
           - Conformance: spec/conformance.md
           - Type Mapping: spec/type-mapping.md

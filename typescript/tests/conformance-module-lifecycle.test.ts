@@ -31,7 +31,7 @@ interface LifecycleCase {
 // Kit runs the control-plane reloads and reports resource-shutdown events.
 const cases = (JSON.parse(
   readFileSync(join(findFixturesRoot(), 'module_lifecycle.json'), 'utf-8'),
-).test_cases as LifecycleCase[]).filter((testCase) => Object.hasOwn(exercises, testCase.operation));
+).test_cases as LifecycleCase[]);
 
 function governedClient(registry?: Registry): APCore {
   return new APCore({ registry, authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });

@@ -109,7 +109,7 @@ def test_approval_request_fields(case: dict[str, Any]) -> None:
         registry=registry,
         authorizer=AllowAllAuthorizer(),
         audit_sink=InMemoryAuditSink(),
-        approval_handler=RecordingHandler(),
+        approval_handler=RecordingHandler(default_decision="approved"),
     )
 
     if caller_id is None:

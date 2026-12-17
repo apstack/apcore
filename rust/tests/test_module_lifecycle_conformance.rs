@@ -114,7 +114,7 @@ async fn admission_closed(client: &APCore, module_id: &str) -> String {
                     return error.wire_code().into_owned();
                 }
                 Err(error)
-                    if error.code == ErrorCode::ApprovalDenied
+                    if error.code == ErrorCode::ModuleReloadConflict
                         && error.details.get("execution_state") == Some(&json!("not_executed")) => {
                 }
                 outcome => assert!(outcome.is_ok(), "unexpected error: {outcome:?}"),
@@ -566,13 +566,6 @@ async fn conformance_module_lifecycle() {
     for case in fixture["test_cases"].as_array().unwrap() {
         let module_id = case["module_id"].as_str().unwrap();
         let operation = case["operation"].as_str().unwrap();
-        if matches!(
-            operation,
-            "reload" | "reload_bulk" | "toggle_self" | "reload_self" | "managed_shutdown_event"
-        ) || operation.starts_with("managed_reload_")
-        {
-            continue;
-        }
         let events = Arc::new(Mutex::new(Vec::new()));
         let client = Arc::new(governed_client::governed_client());
         let mut actual = match operation {

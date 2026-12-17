@@ -15,7 +15,6 @@ from apcore._post_validation_policy import _argument_digest
 from apcore.acl_provider import VisibilityDecision
 from apcore.context import Context, Identity
 from apcore.errors import InvalidInputError, ModuleNotFoundError, PolicyEvaluationError
-from apcore.policy import ExecutionPolicy
 from apcore.schema.annotations import governance_union
 
 if TYPE_CHECKING:
@@ -120,10 +119,10 @@ class _Caller:
     call_chain: tuple[str, ...]
 
     @classmethod
-    def capture(cls, context: Context) -> _Caller:
+    def capture(cls, context: Context[Any]) -> _Caller:
         return cls(deepcopy(context.identity), context.caller_id, tuple(context.call_chain))
 
-    def snapshot_context(self, context: Context) -> Context:
+    def snapshot_context(self, context: Context[Any]) -> Context[Any]:
         snapshot = copy(context)
         snapshot.identity = self.identity
         snapshot.caller_id = self.caller_id
@@ -197,7 +196,7 @@ class _CapabilityDiscovery:
                 self._cursors.popitem(last=False)
         return token
 
-    def list(self, executor: Executor, context: Context, filters: _Filters, cursor: str | None) -> CapabilityPage:
+    def list(self, executor: Executor, context: Context[Any], filters: _Filters, cursor: str | None) -> CapabilityPage:
         caller = _Caller.capture(context)
         context = caller.snapshot_context(context)
         provider = self.provider
@@ -243,12 +242,12 @@ class _CapabilityDiscovery:
         emitted = tuple(item.summary for item in items if self._summary_is_current(executor, context, item))
         return CapabilityPage(emitted, next_cursor)
 
-    def _summary_is_current(self, executor: Executor, context: Context, item: _SummaryCandidate) -> bool:
+    def _summary_is_current(self, executor: Executor, context: Context[Any], item: _SummaryCandidate) -> bool:
         current = self._visible(executor, item.summary.module_id, context, None)
         return current is not None and _same_registration(item.registration, current[0]) and item.access == current[1]
 
     def _summaries(
-        self, executor: Executor, context: Context, filters: _Filters, candidates: tuple[str, ...], *, lexical: bool
+        self, executor: Executor, context: Context[Any], filters: _Filters, candidates: tuple[str, ...], *, lexical: bool
     ) -> Iterable[_SummaryCandidate]:
         for index, module_id in enumerate(candidates):
             selected = self._visible(executor, module_id, context, None)
@@ -282,7 +281,7 @@ class _CapabilityDiscovery:
                 yield _SummaryCandidate(index, item, selected[0], access)
 
     def descriptor(
-        self, executor: Executor, module_id: str, context: Context, version_hint: str | None
+        self, executor: Executor, module_id: str, context: Context[Any], version_hint: str | None
     ) -> ModuleDescriptor | None:
         if not isinstance(module_id, str) or not module_id:
             return None
@@ -304,7 +303,7 @@ class _CapabilityDiscovery:
 
     @staticmethod
     def _visible(
-        executor: Executor, module_id: str, context: Context, version_hint: str | None
+        executor: Executor, module_id: str, context: Context[Any], version_hint: str | None
     ) -> tuple[_Registration, VisibilityDecision] | None:
         from apcore.authorizer import safe_check_visibility
         from apcore.module import ModuleAnnotations
@@ -381,11 +380,7 @@ def _access_hint(executor: Executor, module_id: str, annotations: Any, access: V
         if access.approval_required
         else ("conditional" if access.approval_conditional else "allowed")
     )
-    effective_policy = executor._governed_config.policy or ExecutionPolicy()
-    needs_approval = bool(
-        (annotations is not None and annotations.requires_approval)
-        or effective_policy.resolve(module_id, annotations).needs_approval
-    )
+    needs_approval = executor._effective_requires_approval(module_id, annotations)
     if needs_approval and base_hint == "allowed":
         return "requires_approval"
     return base_hint

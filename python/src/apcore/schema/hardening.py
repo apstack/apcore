@@ -22,6 +22,7 @@ from uuid import UUID
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from jsonschema.protocols import Validator
     from referencing._core import Resolver
     from referencing.jsonschema import Schema
 
@@ -75,9 +76,14 @@ def _validate_multiple_of(validator: Any, divisor: Any, instance: Any, schema: A
         yield from Draft202012Validator.VALIDATORS["multipleOf"](validator, divisor, instance, schema)
 
 
-_Draft202012CoreValidator = extend(
+# types-jsonschema leaves extend untyped. Describe the positional overload used here.
+_extend: Callable[
+    [type[Validator], dict[str, Callable[[Any, Any, Any, Any], Iterator[JsonschemaError]]]],
+    Callable[..., Validator],
+] = extend
+_Draft202012CoreValidator = _extend(
     Draft202012Validator,
-    validators={
+    {
         "multipleOf": _validate_multiple_of,
         "pattern": validate_pattern,
         "patternProperties": validate_pattern_properties,

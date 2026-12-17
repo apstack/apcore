@@ -187,7 +187,7 @@ impl OutcomeObserver for UsageObserver {
         let module_outcome = redacted_outcome
             .get("module_outcome")
             .and_then(Value::as_str);
-        let is_error = module_outcome == Some("error")
+        let is_error = module_outcome != Some("ok")
             || redacted_outcome
                 .get("error_code")
                 .and_then(Value::as_str)

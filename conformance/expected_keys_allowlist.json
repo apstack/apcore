@@ -2,6 +2,18 @@
   "description": "Top-level `expected` keys that are DATA under test, not assertion names, so no driver names them as a literal. Each entry needs a reason. check_expected_keys_read.py reports an entry as STALE once a driver does read the key, so a real assertion landing here surfaces its own cleanup rather than leaving a permanent exemption.\n\nTwo entries were removed once the checker learned to recognise a driver that iterates or deep-equals the WHOLE `expected` map \u2014 the well-written form, which names no key and so read as asserting nothing. `sensitive_keys_default.json` and `redaction_config.json` were exempted for exactly that reason, which is now detected rather than allowlisted (sync finding B-004).",
   "allow": [
     {
+      "fixture": "error_fingerprinting.json",
+      "keys": ["_note"],
+      "reason": "This is explanatory prose about why the fingerprints match or differ.",
+      "removable_when": "The notes move outside expected."
+    },
+    {
+      "fixture": "kit/conformance/runtime/middleware_hardening.json",
+      "keys": ["error_class_name_is_not_the_contract"],
+      "reason": "This field is prose explaining why SDK exception class names differ. Drivers assert the portable error_code.",
+      "removable_when": "Kit moves the explanation outside expected."
+    },
+    {
       "fixture": "kit/conformance/config/pipeline_section_wiring.json",
       "keys": [
         "error_code",

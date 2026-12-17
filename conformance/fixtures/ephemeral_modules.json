@@ -229,21 +229,6 @@
         "error_code": "INVALID_MODULE_ID",
         "events": []
       }
-    },
-    {
-      "id": "discovery_that_derives_an_ephemeral_id_fails",
-      "input": {
-        "operations": [
-          {
-            "op": "discover",
-            "file": "ephemeral/tool"
-          }
-        ]
-      },
-      "expected": {
-        "error_code": "INVALID_MODULE_ID",
-        "events": []
-      }
     }
   ]
 }

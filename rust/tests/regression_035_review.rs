@@ -253,7 +253,7 @@ impl ApprovalHandler for RecordingApprovalHandler {
 }
 
 // ---------------------------------------------------------------------------
-// AC-3.6-1 / Finding #4: six new 0.35 codes are framework-reserved
+// Core 0.35 and durable-input error codes are framework-reserved.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -265,6 +265,8 @@ fn error_codes_035_reserved_roundtrip_and_collision_guard() {
         "TRANSACTION_COMMIT_FAILED",
         "TRANSACTION_COMMIT_UNKNOWN",
         "TRANSACTION_ROLLBACK_FAILED",
+        "INPUT_REQUIRED",
+        "INPUT_RESUME_UNAVAILABLE",
     ];
     assert_eq!(CORE_035_RESERVED_CODES, expected);
     for code in expected {
@@ -451,9 +453,130 @@ fn public_spec(allowed: Vec<&str>, open_world: bool) -> EntrySpec {
         public_open_world: Some(open_world),
         public_allow_open_world: open_world,
         public_resource_scope: open_world.then(|| "public-scope".to_string()),
-        allowed_targets: allowed.into_iter().map(str::to_string).collect(),
+        allowed_targets: Some(allowed.into_iter().map(str::to_string).collect()),
         ..EntrySpec::default()
     }
+}
+
+#[tokio::test]
+async fn public_entry_target_contract() {
+    let path = crate::conformance_env::find_fixtures_root().join("public_entry_targets.json");
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for case in fixture["test_cases"].as_array().unwrap() {
+        let registry = Arc::new(Registry::new());
+        let module_id = "pub.read";
+        let live = ModuleAnnotations {
+            readonly: true,
+            open_world: case["live_open_world"].as_bool().unwrap_or(false),
+            ..Default::default()
+        };
+        let mut descriptor = descriptor(module_id, live.clone());
+        descriptor.annotations =
+            case.get("descriptor_annotations")
+                .map(|flags| ModuleAnnotations {
+                    readonly: flags["readonly"].as_bool().unwrap(),
+                    open_world: flags["open_world"].as_bool().unwrap(),
+                    ..Default::default()
+                });
+        registry
+            .register(
+                module_id,
+                Box::new(TestModule::new(live, |inputs, _| async move { Ok(inputs) })),
+                descriptor,
+            )
+            .unwrap();
+        let allowed = case["allowed_targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| id.as_str().unwrap())
+            .collect();
+        let mut spec = public_spec(allowed, false);
+        if let Some(version) = case["grant_version"].as_str() {
+            spec.open_world_grants
+                .push(apcore::entry::PublicOpenWorldGrant {
+                    module_id: module_id.into(),
+                    module_version: version.into(),
+                    resource_scope: "read-api".into(),
+                });
+        }
+        let entry = compile_bound_entry(
+            registry,
+            &spec,
+            None,
+            Some(Arc::new(InMemoryAuditSink::default())),
+            HashMap::new(),
+        )
+        .unwrap();
+        let expected = &case["expected"];
+        let observed = !entry
+            .discover(None, CapabilityQuery::default())
+            .unwrap()
+            .items
+            .is_empty();
+        assert_eq!(
+            json!(observed),
+            expected["allowed"],
+            "visibility for {}",
+            case["id"]
+        );
+        let outcome = entry
+            .invoke(module_id, json!({}), None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            json!(outcome.status == InvocationStatus::Succeeded),
+            expected["allowed"],
+            "invocation for {}",
+            case["id"]
+        );
+    }
+}
+
+#[test]
+fn remote_readiness_checks_the_entire_scope_and_registry() {
+    let registry = Arc::new(Registry::new());
+    registry
+        .register_module(
+            "demo.read",
+            Box::new(TestModule::new(
+                ModuleAnnotations {
+                    readonly: true,
+                    open_world: false,
+                    ..Default::default()
+                },
+                |inputs, _| async move { Ok(inputs) },
+            )),
+        )
+        .unwrap();
+    let entry = compile_bound_entry(
+        Arc::clone(&registry),
+        &public_spec(vec!["demo.read"], false),
+        None,
+        Some(Arc::new(InMemoryAuditSink::default())),
+        HashMap::new(),
+    )
+    .unwrap();
+    assert!(entry.remote_governance_ready());
+
+    let mut different_scope = entry.scope().clone();
+    different_scope.policy_revision = "different-policy".to_string();
+    let mismatched = BoundEntry::new(
+        registry,
+        Arc::clone(entry.executor()),
+        different_scope,
+        HashMap::new(),
+    );
+    assert!(!mismatched.remote_governance_ready());
+    let other_registry = BoundEntry::new(
+        Arc::new(Registry::new()),
+        Arc::clone(entry.executor()),
+        entry.scope().clone(),
+        HashMap::new(),
+    );
+    assert!(!other_registry.remote_governance_ready());
+    entry.close();
+    assert!(!entry.remote_governance_ready());
 }
 
 #[tokio::test]
@@ -673,7 +796,7 @@ fn inspect_scope_for_local_best_effort() -> EntryScope {
         mode: EntryAccessMode::Local,
         audit: AuditDeclaration::BestEffort,
         sink_present: true,
-        allowed_targets: vec!["other.module".to_string()],
+        allowed_targets: Some(vec!["other.module".to_string()]),
         ..EntrySpec::default()
     };
     compile_entry_scope(&spec).unwrap()
@@ -1506,7 +1629,18 @@ async fn streaming_chunks_validate_against_ref_defs_with_required_stripped() {
 
 #[tokio::test]
 async fn nested_child_calls_do_not_inherit_idempotency_key() {
-    let key = "root-key";
+    let path = crate::conformance_env::find_fixtures_root().join("idempotency_key_ownership.json");
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for case in fixture["test_cases"].as_array().unwrap() {
+        check_nested_idempotency_key(case).await;
+    }
+}
+
+async fn check_nested_idempotency_key(case: &Value) {
+    let key = case["parent_key"].as_str().unwrap();
+    let child_key = case["child_key"].as_str().unwrap().to_owned();
+    let expected = &case["expected"];
+    let seen_outcomes = Arc::new(Mutex::new(Vec::new()));
     let parent_child = Context::<Value>::anonymous().with_idempotency_key(key);
     assert!(parent_child.clone().child("x").idempotency_key().is_none());
 
@@ -1532,22 +1666,31 @@ async fn nested_child_calls_do_not_inherit_idempotency_key() {
     )
     .unwrap();
     let caller_seen = Arc::clone(&seen_caller);
+    let outcome_seen = Arc::clone(&seen_outcomes);
     reg.register_module(
         "demo.caller",
         Box::new(TestModule::new(
             ModuleAnnotations::default(),
             move |_, ctx| {
                 let seen = Arc::clone(&caller_seen);
+                let outcomes = Arc::clone(&outcome_seen);
+                let child_key = child_key.clone();
                 async move {
                     *seen.lock().unwrap() = ctx.idempotency_key().map(str::to_owned);
                     let executor = ctx.executor().unwrap();
-                    executor
-                        .call("demo.target", json!({"slot": 1}), Some(&ctx), None)
-                        .await?;
-                    let nested_ctx = ctx.clone().with_idempotency_key("nested-key");
-                    executor
-                        .call("demo.target", json!({"slot": 2}), Some(&nested_ctx), None)
-                        .await?;
+                    let implicit = executor
+                        .invoke("demo.target", json!({"slot": 1}), Some(&ctx), None)
+                        .await;
+                    assert!(implicit.error.is_none());
+                    let nested_ctx = ctx.clone().with_idempotency_key(child_key);
+                    let explicit = executor
+                        .invoke("demo.target", json!({"slot": 2}), Some(&nested_ctx), None)
+                        .await;
+                    assert!(explicit.error.is_none());
+                    outcomes
+                        .lock()
+                        .unwrap()
+                        .extend([implicit.idempotency_key, explicit.idempotency_key]);
                     Ok(json!({"ok": true}))
                 }
             },
@@ -1561,11 +1704,15 @@ async fn nested_child_calls_do_not_inherit_idempotency_key() {
         .call("demo.caller", json!({}), Some(&ctx), None)
         .await
         .unwrap();
-    assert_eq!(*seen_caller.lock().unwrap(), Some(key.to_string()));
+    assert_eq!(json!(*seen_caller.lock().unwrap()), expected["outer"]);
     let seen = seen_target.lock().unwrap().clone();
     assert_eq!(seen.len(), 2);
-    assert_eq!(seen[0], (1, None));
-    assert_eq!(seen[1], (2, Some("nested-key".to_string())));
+    assert_eq!(json!(seen[0]), json!([1, expected["implicit"]]));
+    assert_eq!(json!(seen[1]), json!([2, expected["explicit"]]));
+    let outcomes = seen_outcomes.lock().unwrap();
+    assert_eq!(outcomes.len(), 2);
+    assert_eq!(json!(outcomes[0]), expected["implicit"]);
+    assert_eq!(json!(outcomes[1]), expected["explicit"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1658,6 +1805,10 @@ async fn dropping_stream_during_resource_acquisition_still_emits_outcome_audit()
     .unwrap();
     let sink = Arc::new(InMemoryAuditSink::default());
     let mut gov = plain_gov();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    gov.outcome_observers.push(Arc::new(RecordingObserver {
+        observed: observed.clone(),
+    }));
     gov.audit_sink = Some(Arc::clone(&sink) as Arc<dyn AuditSink>);
     gov.resource_factories = vec![Arc::new(HangingFactory {
         entered: Arc::clone(&entered),
@@ -1670,17 +1821,17 @@ async fn dropping_stream_during_resource_acquisition_still_emits_outcome_audit()
         () = wait_entered => {}
     }
     drop(stream);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while tokio::time::Instant::now() < deadline {
-        let records = sink.records();
-        if records
-            .iter()
-            .any(|r| r.phase == apcore::AuditPhase::Outcome)
-        {
-            break;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while observed.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        observed.lock().unwrap()[0].get("duration_ms"),
+        Some(&Value::Null)
+    );
     let records = sink.records();
     assert!(records
         .iter()
@@ -1807,7 +1958,7 @@ fn entry_scope_compilation_enforces_mode_surface_rules() {
         sink_present: true,
         public_catalogue_state: PublicCatalogueState::ExactPublicReadonly,
         public_open_world: Some(false),
-        allowed_targets: vec!["pub.a".into()],
+        allowed_targets: Some(vec!["pub.a".into()]),
         ..EntrySpec::default()
     })
     .unwrap();
@@ -2175,6 +2326,59 @@ impl ResourceLease for DeadlineResource {
 }
 
 #[tokio::test]
+async fn stream_duration_excludes_resource_open_on_completion_and_close() {
+    let registry = Arc::new(Registry::new());
+    let clock = Arc::new(FakeClock::new(0, None));
+    let unary_clock = clock.clone();
+    let stream_clock = clock.clone();
+    let module = TestModule::new(ModuleAnnotations::default(), move |_, _| {
+        unary_clock.advance(7);
+        async { Ok(json!({})) }
+    })
+    .with_stream(move |_, _| {
+        stream_clock.advance(7);
+        Box::pin(futures_util::stream::once(async { Ok(json!({})) }))
+    });
+    registry
+        .register_module("demo.timed", Box::new(module))
+        .unwrap();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let mut gov = plain_gov();
+    gov.clock = Some(clock.clone());
+    gov.outcome_observers.push(Arc::new(RecordingObserver {
+        observed: observed.clone(),
+    }));
+    gov.resource_factories.push(Arc::new(DeadlineResource {
+        clock,
+        advance_ms: 100,
+        closed: Arc::new(tokio::sync::Notify::new()),
+        finish_close: None,
+    }));
+    let executor = Executor::in_memory_governed(registry, gov);
+    let unary = executor.invoke("demo.timed", json!({}), None, None).await;
+    assert!(unary.error.is_none());
+    for close in [false, true] {
+        let (mut stream, completion) =
+            executor.stream_with_completion("demo.timed", json!({}), None, None);
+        stream.next().await.unwrap().unwrap();
+        if close {
+            drop(stream);
+            assert_eq!(completion.await.reason, StreamEndReason::ConsumerClosed);
+        } else {
+            assert!(stream.next().await.is_none());
+            assert_eq!(completion.await.reason, StreamEndReason::Completed);
+        }
+    }
+    let durations: Vec<_> = observed
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|outcome| outcome["duration_ms"].as_f64())
+        .collect();
+    assert_eq!(durations, [Some(7.0); 3]);
+}
+
+#[tokio::test]
 async fn test_resource_open_at_deadline_skips_native_stream_setup() {
     let registry = Arc::new(Registry::new());
     let stream_entered = Arc::new(AtomicBool::new(false));
@@ -2213,6 +2417,132 @@ async fn test_resource_open_at_deadline_skips_native_stream_setup() {
     tokio::time::timeout(Duration::from_secs(2), closed.notified())
         .await
         .unwrap();
+}
+
+#[derive(Debug, Clone, Default)]
+struct LateAcquisition {
+    entered: Arc<tokio::sync::Notify>,
+    finish: Arc<tokio::sync::Notify>,
+    cleaned: Arc<AtomicBool>,
+}
+
+impl LateAcquisition {
+    async fn wait(&self, scope: &ResourceScope) {
+        self.entered.notify_one();
+        scope.cancel_token.cancelled().await;
+        self.finish.notified().await;
+    }
+}
+
+#[async_trait]
+impl ResourceFactory for LateAcquisition {
+    fn inject_key_name(&self) -> &str {
+        "late.resource"
+    }
+
+    async fn open(
+        &self,
+        scope: &ResourceScope,
+        _: &ReadonlyResourceMap,
+    ) -> Result<Box<dyn ResourceLease>, ModuleError> {
+        self.wait(scope).await;
+        Ok(Box::new(self.clone()))
+    }
+}
+
+#[async_trait]
+impl ResourceLease for LateAcquisition {
+    fn value(&self) -> Arc<dyn Any + Send + Sync> {
+        Arc::new(())
+    }
+
+    async fn close(self: Box<Self>, reason: apcore::CloseReason) -> Result<(), ModuleError> {
+        assert_eq!(reason, apcore::CloseReason::Timeout);
+        self.cleaned.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl UnitOfWorkFactory for LateAcquisition {
+    fn inject_key_name(&self) -> &str {
+        "late.tx"
+    }
+
+    async fn begin(
+        &self,
+        scope: &ResourceScope,
+        _: &ReadonlyResourceMap,
+    ) -> Result<Box<dyn UnitOfWork>, ModuleError> {
+        self.wait(scope).await;
+        Ok(Box::new(self.clone()))
+    }
+}
+
+#[async_trait]
+impl UnitOfWork for LateAcquisition {
+    fn value(&self) -> Arc<dyn Any + Send + Sync> {
+        Arc::new(())
+    }
+    async fn commit(self: Box<Self>) -> CommitResult {
+        panic!("unexpected commit")
+    }
+    async fn rollback(self: Box<Self>) -> RollbackResult {
+        self.cleaned.store(true, Ordering::SeqCst);
+        RollbackResult {
+            state: RollbackResultState::RolledBack,
+            diagnostic: None,
+        }
+    }
+}
+
+#[tokio::test]
+async fn acquisition_timeout_pins_generation_until_late_close_or_rollback() {
+    for transaction in [false, true] {
+        let registry = Arc::new(Registry::new());
+        let module = TestModule::new(ModuleAnnotations::default(), |_, _| async {
+            panic!("unexpected dispatch")
+        });
+        registry
+            .register_module("demo.late", Box::new(module))
+            .unwrap();
+        let generation = registry
+            .current_generation_handle("demo.late", None)
+            .unwrap();
+        let clock = Arc::new(FakeClock::new(0, None));
+        let late = Arc::new(LateAcquisition::default());
+        let mut gov = plain_gov();
+        gov.clock = Some(clock.clone());
+        if transaction {
+            gov.unit_of_work_factory = Some(late.clone());
+        } else {
+            gov.resource_factories.push(late.clone());
+        }
+        let settings = apcore::executor::ExecutorSettings {
+            global_timeout: 10,
+            ..Default::default()
+        };
+        let executor = Executor::in_memory_governed_with_settings(registry.clone(), gov, settings);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (result, ()) =
+                tokio::join!(executor.invoke("demo.late", json!({}), None, None), async {
+                    late.entered.notified().await;
+                    clock.advance(10);
+                });
+            assert_eq!(result.status, InvocationStatus::TimedOut);
+            assert_eq!(result.execution_state, ExecutionState::Unknown);
+            if transaction {
+                assert_eq!(result.commit_state, CommitState::Unknown);
+            }
+            assert_eq!(registry.active_leases(&generation), 1);
+            late.finish.notify_one();
+            executor.wait_for_active_attempts().await;
+            assert!(late.cleaned.load(Ordering::SeqCst));
+            assert_eq!(registry.active_leases(&generation), 0);
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -2345,6 +2675,15 @@ impl UnitOfWork for BorrowTrackedTransaction {
 
 #[tokio::test]
 async fn test_dispatch_seals_transaction_before_completing() {
+    check_transaction_borrow_settlement(false).await;
+}
+
+#[tokio::test]
+async fn interrupted_transaction_borrow_records_cancelled_outcome() {
+    check_transaction_borrow_settlement(true).await;
+}
+
+async fn check_transaction_borrow_settlement(cancel: bool) {
     let registry = Arc::new(Registry::new());
     let guard = apcore::ScopedBorrowGuard::new();
     let committed = Arc::new(AtomicBool::new(false));
@@ -2372,9 +2711,17 @@ async fn test_dispatch_seals_transaction_before_completing() {
         guard: guard.clone(),
         committed: committed.clone(),
     }));
+    let audit = Arc::new(InMemoryAuditSink::default());
+    governance.audit_sink = Some(audit.clone());
     let executor = Executor::in_memory_governed(registry, governance);
-    let running =
-        tokio::spawn(async move { executor.invoke("test.borrow", json!({}), None, None).await });
+    let token = apcore::CancelToken::new();
+    let mut context = Context::anonymous();
+    context.cancel_token = Some(token.clone());
+    let running = tokio::spawn(async move {
+        executor
+            .invoke("test.borrow", json!({}), Some(&context), None)
+            .await
+    });
     tokio::time::timeout(Duration::from_secs(2), async {
         while !guard.is_sealed() {
             assert!(
@@ -2388,6 +2735,21 @@ async fn test_dispatch_seals_transaction_before_completing() {
     .unwrap();
     assert!(!committed.load(Ordering::SeqCst));
     assert!(guard.try_borrow().is_err());
+    if cancel {
+        token.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), running)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(borrowed.lock().unwrap().take());
+        assert_eq!(result.commit_state, CommitState::Unknown);
+        assert!(!committed.load(Ordering::SeqCst));
+        let records = audit.records();
+        let terminal = records.last().unwrap();
+        assert_eq!(terminal.outcome, apcore::AuditOutcome::Cancelled);
+        assert_eq!(terminal.error_code.as_deref(), Some("EXECUTION_CANCELLED"));
+        return;
+    }
     drop(
         borrowed
             .lock()
@@ -2611,4 +2973,711 @@ async fn test_tenant_partition_is_shared_by_approval_admission_and_resources() {
             .partition_id,
         "test-tenant"
     );
+}
+
+#[test]
+fn replacement_reads_one_snapshot_before_taking_registry_locks() {
+    struct Reentrant {
+        registry: std::sync::Weak<Registry>,
+        read: AtomicBool,
+    }
+
+    #[async_trait]
+    impl Module for Reentrant {
+        fn description(&self) -> &str {
+            assert!(self.registry.upgrade().unwrap().has("review.reentrant"));
+            "replacement"
+        }
+        fn input_schema(&self) -> Value {
+            assert!(!self.read.swap(true, Ordering::SeqCst), "read twice");
+            json!({"type":"object"})
+        }
+        fn output_schema(&self) -> Value {
+            json!({"type":"object"})
+        }
+        async fn execute(&self, args: Value, _: &Context<Value>) -> Result<Value, ModuleError> {
+            Ok(args)
+        }
+    }
+
+    let reg = Arc::new(Registry::new());
+    reg.register_module(
+        "review.reentrant",
+        Box::new(TestModule::new(
+            ModuleAnnotations::default(),
+            |_, _| async { Ok(json!({})) },
+        )),
+    )
+    .unwrap();
+    let candidate = Reentrant {
+        registry: Arc::downgrade(&reg),
+        read: AtomicBool::new(false),
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = reg.clone();
+    std::thread::spawn(move || {
+        tx.send(worker.replace("review.reentrant", candidate, None))
+            .unwrap();
+    });
+    let handle = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("replacement deadlocked")
+        .unwrap();
+    assert_eq!(handle.generation, 2);
+    assert_eq!(
+        reg.get_definition("review.reentrant")
+            .unwrap()
+            .unwrap()
+            .description,
+        "replacement"
+    );
+}
+
+#[test]
+fn registration_and_replacement_enforce_the_same_candidate_checks() {
+    struct Reject;
+    impl apcore::registry::ModuleValidator for Reject {
+        fn validate(
+            &self,
+            _: &dyn Module,
+            _: Option<&ModuleDescriptor>,
+        ) -> apcore::module::ValidationResult {
+            apcore::module::ValidationResult::default()
+        }
+    }
+    let candidate = |schema| {
+        TestModule::new(ModuleAnnotations::default(), |_, _| async { Ok(json!({})) })
+            .with_schemas(schema, json!({"type":"object"}))
+    };
+    let registry = Registry::new();
+    let valid =
+        json!({"type":"object","properties":{"name":{"type":"string","pattern":r"^\p{L}+$"}}});
+    let invalid = json!({"type":"invalid"});
+    registry
+        .register_module("review.slot", Box::new(candidate(valid.clone())))
+        .unwrap();
+    let handle = registry
+        .replace("review.slot", candidate(valid.clone()), None)
+        .unwrap();
+    for schema in [invalid, valid.clone()] {
+        if schema == valid {
+            registry.set_validator(Box::new(Reject));
+        }
+        assert_eq!(
+            registry
+                .register_module("review.second", Box::new(candidate(schema.clone())))
+                .unwrap_err()
+                .code,
+            ErrorCode::GeneralInvalidInput
+        );
+        assert_eq!(
+            registry
+                .replace("review.slot", candidate(schema), None)
+                .unwrap_err()
+                .code,
+            ErrorCode::GeneralInvalidInput
+        );
+        assert_eq!(
+            registry
+                .current_generation_handle("review.slot", None)
+                .unwrap()
+                .generation,
+            handle.generation
+        );
+        assert!(!registry.has("review.second"));
+    }
+}
+
+#[derive(Debug)]
+struct AcquisitionError(ErrorCode);
+#[async_trait]
+impl ResourceFactory for AcquisitionError {
+    fn inject_key_name(&self) -> &str {
+        "resource"
+    }
+    async fn open(
+        &self,
+        _: &ResourceScope,
+        _: &ReadonlyResourceMap,
+    ) -> Result<Box<dyn ResourceLease>, ModuleError> {
+        Err(ModuleError::new(self.0, "resource response lost"))
+    }
+}
+#[async_trait]
+impl UnitOfWorkFactory for AcquisitionError {
+    fn inject_key_name(&self) -> &str {
+        "transaction"
+    }
+    async fn begin(
+        &self,
+        _: &ResourceScope,
+        _: &ReadonlyResourceMap,
+    ) -> Result<Box<dyn UnitOfWork>, ModuleError> {
+        Err(ModuleError::new(self.0, "transaction response lost"))
+    }
+}
+
+#[tokio::test]
+async fn acquisition_error_distinguishes_unconfirmed_begin_from_preceding_resource() {
+    let registry = Arc::new(Registry::new());
+    registry
+        .register_module(
+            "review.fail",
+            Box::new(TestModule::new(
+                ModuleAnnotations::default(),
+                |_, _| async { panic!("unexpected dispatch") },
+            )),
+        )
+        .unwrap();
+    for (stage, code, expected) in [
+        (
+            "begin",
+            ErrorCode::GeneralInternalError,
+            "TRANSACTION_BEGIN_FAILED",
+        ),
+        (
+            "begin",
+            ErrorCode::ExecutionCancelled,
+            "EXECUTION_CANCELLED",
+        ),
+        ("begin", ErrorCode::ModuleTimeout, "MODULE_TIMEOUT"),
+        ("open", ErrorCode::ModuleTimeout, "MODULE_TIMEOUT"),
+        ("open", ErrorCode::ExecutionCancelled, "EXECUTION_CANCELLED"),
+    ] {
+        let mut gov = plain_gov();
+        gov.unit_of_work_factory = Some(Arc::new(AcquisitionError(code)));
+        if stage == "open" {
+            gov.resource_factories
+                .push(Arc::new(AcquisitionError(code)));
+        }
+        let executor = Executor::in_memory_governed(registry.clone(), gov);
+        let out = executor.invoke("review.fail", json!({}), None, None).await;
+        assert_eq!(out.error.unwrap().code, expected);
+        assert_eq!(out.execution_state, ExecutionState::Unknown);
+        assert_eq!(
+            out.commit_state,
+            if stage == "begin" {
+                CommitState::Unknown
+            } else {
+                CommitState::NotStarted
+            }
+        );
+        assert!(!out.retryable);
+        assert_eq!(out.recovery.unwrap().action, RecoveryAction::Reconcile);
+    }
+}
+
+#[tokio::test]
+async fn fallback_timeout_reports_the_step9_budget_including_resource_open() {
+    let reg = Arc::new(Registry::new());
+    let clock = Arc::new(FakeClock::new(0, None));
+    let module_clock = clock.clone();
+    let module = TestModule::new(ModuleAnnotations::default(), move |_, _| {
+        module_clock.advance(18);
+        std::future::pending()
+    });
+    reg.register_module("review.fallback", Box::new(module))
+        .unwrap();
+    let mut gov = plain_gov();
+    gov.clock = Some(clock.clone());
+    gov.resource_factories.push(Arc::new(DeadlineResource {
+        clock,
+        advance_ms: 7,
+        closed: Arc::new(tokio::sync::Notify::new()),
+        finish_close: None,
+    }));
+    let settings = apcore::executor::ExecutorSettings {
+        default_timeout: 25,
+        ..Default::default()
+    };
+    let ex = Executor::in_memory_governed_with_settings(reg, gov, settings);
+    let (mut chunks, completion) =
+        ex.stream_with_completion("review.fallback", json!({}), None, None);
+    let error = tokio::time::timeout(Duration::from_secs(2), chunks.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ModuleTimeout);
+    assert_eq!(error.details.get("timeout_ms"), Some(&json!(25)));
+    assert_eq!(completion.await.reason, StreamEndReason::TimedOut);
+}
+
+#[tokio::test]
+async fn denied_preflight_neither_discloses_approval_nor_audits() {
+    let reg = Arc::new(Registry::new());
+    reg.register_module(
+        "mod.preflight",
+        Box::new(TestModule::new(
+            ModuleAnnotations {
+                requires_approval: true,
+                ..ModuleAnnotations::default()
+            },
+            |_, _| async { Ok(json!({})) },
+        )),
+    )
+    .unwrap();
+    let sink = Arc::new(InMemoryAuditSink::default());
+    let mut config = plain_gov();
+    config.audit_sink = Some(sink.clone());
+    config.authorizer = Some(Arc::new(apcore::authorizer::DenyAllAuthorizer::default()));
+    let executor = Executor::in_memory_governed(reg, config);
+    let result = executor
+        .validate("mod.preflight", &json!({}), None)
+        .await
+        .unwrap();
+    assert!(!result.valid);
+    assert!(!result.requires_approval);
+    assert!(sink.records().is_empty());
+}
+
+#[test]
+fn execution_policy_flags_conformance() {
+    let path = crate::conformance_env::find_fixtures_root().join("execution_policy_flags.json");
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for case in fixture["test_cases"].as_array().unwrap() {
+        let expected = &case["expected"];
+        let result = apcore::ExecutionPolicy::from_value(case["input"].clone());
+        if expected["rejected"] == true {
+            assert!(result.is_err(), "{}", case["id"]);
+        } else {
+            let policy = result.unwrap_or_else(|error| panic!("{}: {error}", case["id"]));
+            assert_eq!(
+                json!(policy.gate_destructive),
+                expected["gate_destructive"],
+                "{}",
+                case["id"]
+            );
+            assert_eq!(json!(policy.strict), expected["strict"], "{}", case["id"]);
+        }
+    }
+}
+
+#[test]
+fn registry_replacement_preserves_overrides() {
+    let path =
+        crate::conformance_env::find_fixtures_root().join("registry_replacement_overrides.json");
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for case in fixture["test_cases"].as_array().unwrap() {
+        let registry = Registry::new();
+        let module_id = "demo.reload";
+        let overrides = &case["registration_overrides"];
+        let mut declared = descriptor(
+            module_id,
+            serde_json::from_value(overrides["annotations"].clone()).unwrap(),
+        );
+        declared.metadata = serde_json::from_value(overrides["metadata"].clone()).unwrap();
+        let plain =
+            || TestModule::new(ModuleAnnotations::default(), |_, _| async { Ok(json!({})) });
+        registry
+            .register(module_id, Box::new(plain()), declared)
+            .unwrap();
+        for _ in 0..2 {
+            let mut replacement = plain();
+            replacement.input_schema = case["replacement_schema"].clone();
+            registry
+                .commit_replace(
+                    registry.begin_reload(module_id, None).unwrap(),
+                    Arc::new(replacement),
+                )
+                .unwrap();
+            let result = registry.get_definition(module_id).unwrap().unwrap();
+            let expected = &case["expected"];
+            assert_eq!(
+                json!(result.annotations.unwrap().requires_approval),
+                expected["requires_approval"]
+            );
+            assert_eq!(result.metadata["labels"], expected["labels"]);
+            assert_eq!(
+                json!(result.input_schema == case["replacement_schema"]),
+                expected["uses_replacement_schema"]
+            );
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PredispatchAuditSink {
+    token: apcore::CancelToken,
+    intent_ack: Option<bool>,
+    disable_on_intent: Option<Arc<Registry>>,
+    records: Mutex<Vec<AuditRecord>>,
+}
+
+#[async_trait]
+impl AuditSink for PredispatchAuditSink {
+    async fn record(&self, record: AuditRecord) -> Result<AuditAck, ModuleError> {
+        self.records.lock().unwrap().push(record.clone());
+        let mut acknowledged = true;
+        if record.phase == apcore::audit::AuditPhase::Intent {
+            if let Some(registry) = &self.disable_on_intent {
+                registry.disable("demo.predispatch").unwrap();
+            }
+            if let Some(intent_ack) = self.intent_ack {
+                self.token.cancel();
+                acknowledged = intent_ack;
+            }
+        }
+        if record.phase == apcore::audit::AuditPhase::Outcome && self.disable_on_intent.is_some() {
+            assert_eq!(
+                record.approval_status,
+                apcore::audit::AuditApprovalStatus::NotRequired
+            );
+        }
+        Ok(AuditAck {
+            acknowledged,
+            record_id: Some(record.audit_id),
+            error: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn conformance_predispatch_audit_outcome() {
+    let path = crate::conformance_env::find_fixtures_root().join("predispatch_audit_outcome.json");
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for case in fixture["test_cases"].as_array().unwrap() {
+        let registry = Arc::new(Registry::new());
+        registry
+            .register_module(
+                "demo.predispatch",
+                Box::new(TestModule::new(
+                    ModuleAnnotations::default(),
+                    |_, _| async { panic!("unexpected dispatch") },
+                )),
+            )
+            .unwrap();
+        let token = apcore::CancelToken::new();
+        if case["cancel_before"].as_bool() == Some(true) {
+            token.cancel();
+        }
+        let clock = Arc::new(FakeClock::new(0, None));
+        let expires = case["expire_in_authorizer"].as_bool() == Some(true);
+        let auth_clock = clock.clone();
+        let deny_rule_id = case["deny_rule_id"].as_str().map(str::to_owned);
+        let mut cfg = plain_gov();
+        cfg.clock = Some(clock);
+        cfg.audit_disabled = case["audit_disabled"].as_bool().unwrap_or(false);
+        cfg.authorizer = Some(Arc::new(apcore::authorizer::CallbackAuthorizer::new(
+            move |request: &AuthorizationRequest| {
+                if expires && request.phase == AuthorizationPhase::PreExecute {
+                    auth_clock.advance(10);
+                }
+                let rule = deny_rule_id.clone();
+                async move {
+                    if let Some(rule_id) = rule {
+                        let mut decision = AccessDecision::deny("fixture denied");
+                        decision.rule_id = Some(rule_id);
+                        Ok(decision)
+                    } else {
+                        Ok(AccessDecision::allow())
+                    }
+                }
+            },
+        )));
+        let sink = Arc::new(PredispatchAuditSink {
+            token: token.clone(),
+            intent_ack: case["intent_ack"].as_bool(),
+            disable_on_intent: (case["disable_on_intent"].as_bool() == Some(true))
+                .then(|| registry.clone()),
+            records: Mutex::new(Vec::new()),
+        });
+        cfg.audit_sink = Some(sink.clone());
+        let executor = Executor::in_memory_governed_with_settings(
+            registry,
+            cfg,
+            apcore::ExecutorSettings {
+                global_timeout: 10,
+                ..Default::default()
+            },
+        );
+        let module_id = if case["invalid_module"].as_bool() == Some(true) {
+            ""
+        } else {
+            "demo.predispatch"
+        };
+        let mut context = Context::anonymous();
+        context.cancel_token = Some(token);
+        let outcome = executor
+            .invoke(module_id, json!({}), Some(&context), None)
+            .await;
+        let expected = &case["expected"];
+        assert_eq!(
+            json!(outcome.error.unwrap().code),
+            expected["error_code"],
+            "{}",
+            case["id"]
+        );
+        assert_eq!(
+            json!(sink
+                .records
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|record| record.phase)
+                .collect::<Vec<_>>()),
+            expected["phases"],
+            "{}",
+            case["id"]
+        );
+        assert_eq!(
+            json!(outcome.execution_state),
+            expected["execution_state"],
+            "{}",
+            case["id"]
+        );
+        assert_eq!(
+            json!(outcome.audit_id.is_some_and(|id| id.starts_with("aud-"))),
+            expected["audit_id_present"],
+            "{}",
+            case["id"]
+        );
+        if let Some(value) = expected.get("auth_verdict") {
+            let mut record = sink.records.lock().unwrap().last().unwrap().clone();
+            let wire = serde_json::to_value(&record).unwrap();
+            assert_eq!(&wire["auth_verdict"], value, "{}", case["id"]);
+            if let Some(rule) = expected.get("auth_rule_id") {
+                assert_eq!(&wire["auth_rule_id"], rule, "{}", case["id"]);
+            }
+            record.prev_hash = Some("fixture-link".into());
+            record.signature = Some("fixture-signature".into());
+            let roundtrip: AuditRecord =
+                serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
+            assert_eq!(roundtrip.prev_hash, record.prev_hash);
+            assert_eq!(roundtrip.signature, record.signature);
+            assert_eq!(roundtrip.auth_verdict, record.auth_verdict);
+        }
+    }
+}
+
+struct ExpiringOutputSchema {
+    test: TestModule,
+    expire: Arc<AtomicBool>,
+    clock: Arc<FakeClock>,
+}
+
+#[async_trait]
+impl Module for ExpiringOutputSchema {
+    fn description(&self) -> &str {
+        self.test.description()
+    }
+    fn input_schema(&self) -> Value {
+        self.test.input_schema()
+    }
+    fn output_schema(&self) -> Value {
+        if self.expire.swap(false, Ordering::SeqCst) {
+            self.clock.advance(10);
+        }
+        self.test.output_schema()
+    }
+    async fn execute(&self, inputs: Value, context: &Context<Value>) -> Result<Value, ModuleError> {
+        self.test.execute(inputs, context).await
+    }
+}
+
+#[tokio::test]
+async fn expired_stream_does_not_spend_call_budget() {
+    let clock = Arc::new(FakeClock::new(0, None));
+    let expire = Arc::new(AtomicBool::new(false));
+    let registry = Arc::new(Registry::new());
+    registry
+        .register_module(
+            "demo.expiring",
+            Box::new(ExpiringOutputSchema {
+                test: TestModule::new(ModuleAnnotations::default(), |_, _| async {
+                    panic!("unexpected dispatch")
+                }),
+                expire: expire.clone(),
+                clock: clock.clone(),
+            }),
+        )
+        .unwrap();
+    let mut config = plain_gov();
+    config.clock = Some(clock);
+    let executor = Executor::in_memory_governed_with_settings(
+        registry,
+        config,
+        apcore::ExecutorSettings {
+            global_timeout: 10,
+            ..Default::default()
+        },
+    );
+    let budget = Arc::new(
+        apcore::CallBudget::new(Some(1), Some(3), [("demo.expiring".into(), 3)].into()).unwrap(),
+    );
+    let context = Context::anonymous().with_budget(Some(budget.clone()));
+    expire.store(true, Ordering::SeqCst);
+    let (mut chunks, completion) =
+        executor.stream_with_completion("demo.expiring", json!({}), Some(&context), None);
+    let error = chunks.next().await.unwrap().unwrap_err();
+    assert_eq!(error.code, ErrorCode::ModuleTimeout);
+    assert_eq!(
+        completion.await.execution_state,
+        Some(ExecutionState::NotExecuted)
+    );
+    let snapshot = budget.snapshot();
+    assert_eq!(
+        (
+            snapshot.calls_used,
+            snapshot.calls_reserved,
+            snapshot.cost_used
+        ),
+        (0, 0, 0)
+    );
+}
+
+#[tokio::test]
+async fn direct_executor_rejects_discarding_audit_before_dispatch() {
+    let reg = Arc::new(Registry::new());
+    let reached = Arc::new(AtomicBool::new(false));
+    let body_reached = reached.clone();
+    reg.register_module(
+        "demo.discard",
+        Box::new(TestModule::new(
+            ModuleAnnotations::default(),
+            move |_, _| {
+                let reached = body_reached.clone();
+                async move {
+                    reached.store(true, Ordering::SeqCst);
+                    Ok(json!({}))
+                }
+            },
+        )),
+    )
+    .unwrap();
+    let mut cfg = plain_gov();
+    cfg.audit_sink = Some(Arc::new(DiscardingSink));
+    let executor = Executor::in_memory_governed(reg, cfg);
+    let result = executor.invoke("demo.discard", json!({}), None, None).await;
+    assert_eq!(result.error.unwrap().code, "CONFIG_INVALID");
+    assert!(!reached.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn explicit_top_level_caller_is_preserved_for_visibility() {
+    let reg = Arc::new(Registry::new());
+    reg.register_module(
+        "demo.caller",
+        Box::new(TestModule::new(
+            ModuleAnnotations::default(),
+            |_, _| async { Ok(json!({"ok": true})) },
+        )),
+    )
+    .unwrap();
+    let mut conf = plain_gov();
+    conf.authorizer = Some(Arc::new(
+        apcore::authorizer::StaticAllowlistAuthorizer::new([(
+            Some("fixture.host".into()),
+            "demo.caller".into(),
+        )]),
+    ));
+    let executor = Executor::in_memory_governed(reg, conf);
+    let mut context = Context::anonymous();
+    context.caller_id = Some("fixture.host".into());
+    let page = executor
+        .list_callable(Some(&context), CapabilityQuery::default())
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert!(executor
+        .call("demo.caller", json!({}), Some(&context), None)
+        .await
+        .is_ok());
+}
+
+#[test]
+fn core_public_surface_conformance() {
+    let path = crate::conformance_env::find_fixtures_root().join("core_public_surface.json");
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for case in fixture["test_cases"].as_array().unwrap() {
+        let available = match (
+            case["surface"].as_str().unwrap(),
+            case["rust"].as_str().unwrap(),
+        ) {
+            ("experimental", "read_artifact") => {
+                let _ = apcore::experimental::read_artifact;
+                true
+            }
+            ("experimental", "InputRequiredError") => {
+                !std::any::type_name::<apcore::experimental::InputRequiredError>().is_empty()
+            }
+            ("contract", "CallBudget") => {
+                !std::any::type_name::<apcore::contract::CallBudget>().is_empty()
+            }
+            ("contract", "executed_from_state") => {
+                let _ = apcore::contract::executed_from_state;
+                true
+            }
+            ("runtime", "compile_bound_entry") => {
+                let _ = apcore::runtime::compile_bound_entry;
+                true
+            }
+            ("runtime", "PublicEntryAuthorizer") => {
+                !std::any::type_name::<apcore::runtime::PublicEntryAuthorizer>().is_empty()
+            }
+            ("runtime", "ScopedAuthorizer") => {
+                !std::any::type_name::<apcore::runtime::ScopedAuthorizer>().is_empty()
+            }
+            ("root", "BoundEntry") => !std::any::type_name::<apcore::BoundEntry>().is_empty(),
+            ("root", "project_safe_outcome_for_model") => {
+                let _ = apcore::project_safe_outcome_for_model;
+                true
+            }
+            _ => false,
+        };
+        assert_eq!(
+            json!(available),
+            case["expected"]["available"],
+            "{}",
+            case["id"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn conformance_invocation_error_projection() {
+    let path =
+        crate::conformance_env::find_fixtures_root().join("invocation_error_projection.json");
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for case in fixture["test_cases"].as_array().unwrap() {
+        let code = case["error_code"].as_str().unwrap().to_owned();
+        let raw = case["raw_message"].as_str().unwrap().to_owned();
+        let outcome = if case["mode"] == "resolve" {
+            let mut input = base_outcome_input();
+            input.audit_id = None;
+            input.audit_status = AuditStatus::Disabled;
+            input.execution_state = ExecutionState::NotExecuted;
+            input.module_outcome = ModuleOutcome::Unknown;
+            input.output = None;
+            input.error_code = Some(code);
+            input.error_message = Some(raw);
+            resolve_invocation_outcome(input)
+        } else {
+            assert_eq!(case["mode"], "invoke");
+            let registry = Arc::new(Registry::new());
+            registry
+                .register_module(
+                    "demo.error",
+                    Box::new(TestModule::new(
+                        ModuleAnnotations::default(),
+                        move |_, _| {
+                            let error = if code == "MODULE_EXECUTE_ERROR" {
+                                ModuleError::new(ErrorCode::ModuleExecuteError, &raw)
+                            } else {
+                                ModuleError::new_custom(&code, &raw).unwrap()
+                            };
+                            async { Err(error) }
+                        },
+                    )),
+                )
+                .unwrap();
+            let mut cfg = plain_gov();
+            cfg.audit_disabled = true;
+            let executor = Executor::in_memory_governed(registry, cfg);
+            executor.invoke("demo.error", json!({}), None, None).await
+        };
+        let err = outcome.error.unwrap();
+        let expected = &case["expected"];
+        assert_eq!(json!(err.code), expected["code"], "{}", case["id"]);
+        assert_eq!(json!(err.message), expected["message"], "{}", case["id"]);
+    }
 }

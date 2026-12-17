@@ -25,8 +25,8 @@ Read these first to build clean, well-typed, well-tested modules:
 Turn on safety guardrails and operational visibility before exposing modules to agents or external callers:
 
 - [Cookbook — Approval Flow](./cookbook-approval-flow.md) — Gate destructive or sensitive modules behind a policy or human reviewer
-- [ACL Configuration](./acl-configuration.md) — Default-deny `caller_id → target_id` rules and audit logging
-- [Writing Middleware](./middleware.md) — Cross-cutting `before` / `after` / `on_error` hooks
+- [ACL Configuration](./acl-configuration.md) — Default-deny `caller_id → target_id` rules (`apcore-kit/config`) wired into Core's two-phase `Authorizer`
+- [Migrate Middleware to Typed Hooks](./middleware.md) — Move legacy `before` / `after` / `on_error` middleware to `Normalizer`, `AdmissionGuard`, `ResourceFactory`, `UnitOfWorkFactory`, and `Observer`
 - [Cookbook — Observability](./cookbook-observability.md) — W3C tracing, structured logging, and `x-sensitive` field redaction
 
 <span id="integration"></span>
@@ -36,7 +36,7 @@ Turn on safety guardrails and operational visibility before exposing modules to 
 Integrate apcore into existing services, multi-language stacks, or custom protocol adapters:
 
 - [Integrating Existing Projects](./integrating-existing-projects.md) — Adopt apcore alongside existing HTTP routes and correlate request IDs with `trace_id`
-- [Runtime Profiles](./runtime-profiles.md) — Choose between the default in-memory client and the full config-driven assembly
+- [Runtime Profiles](./runtime-profiles.md) — Choose between pure-memory Core (`apcore`) and host assembly (`apcore-kit`)
 - [Python Golden Path](https://github.com/apstack/apcore/tree/main/examples/python/golden-path) — End-to-end runnable example calling the same governed module from Python and MCP
 - [Multi-Language](./multi-language.md) — Share YAML schemas and canonical module IDs across Python, TypeScript, and Rust
 - [Adapter Development](./adapter-development.md) — Build a surface adapter or web-framework integration

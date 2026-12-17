@@ -4,6 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
+use crate::schema::in_memory_ref_resolver::decode_fragment;
+
 const LOCAL_ROOT_URI: &str = "apcore://local/redaction-root";
 
 struct LocalSchemas<'a> {
@@ -49,9 +51,42 @@ impl<'a> LocalSchemas<'a> {
         if let Some(anchor) = schema.get("$anchor").and_then(Value::as_str) {
             self.anchors.insert(format!("{resource}#{anchor}"), schema);
         }
+        if draft == referencing::Draft::Draft202012 {
+            if let Some(anchor) = schema.get("$dynamicAnchor").and_then(Value::as_str) {
+                self.anchors.insert(format!("{resource}#{anchor}"), schema);
+            }
+        }
         for child in draft.subresources_of(schema) {
             self.index_schema(child, resource, draft);
         }
+    }
+
+    fn resolve_dynamic(
+        &self,
+        schema: &Value,
+        reference: &str,
+        scope: &[String],
+    ) -> Option<&'a Value> {
+        let initial = self.resolve(schema, reference)?;
+        let anchor = reference
+            .split_once('#')
+            .and_then(|(_, fragment)| decode_fragment(fragment));
+        let Some(anchor) = anchor.filter(|name| self.is_dynamic_anchor(initial, name)) else {
+            return Some(initial);
+        };
+        for resource in scope {
+            if let Some(candidate) = self.anchors.get(&format!("{resource}#{anchor}")) {
+                if self.is_dynamic_anchor(candidate, &anchor) {
+                    return Some(candidate);
+                }
+            }
+        }
+        Some(initial)
+    }
+
+    fn is_dynamic_anchor(&self, schema: &Value, name: &str) -> bool {
+        self.drafts.get(&std::ptr::from_ref(schema)) == Some(&referencing::Draft::Draft202012)
+            && schema.get("$dynamicAnchor").and_then(Value::as_str) == Some(name)
     }
 
     fn resolve(&self, schema: &Value, reference: &str) -> Option<&'a Value> {
@@ -82,60 +117,66 @@ fn resolve_uri(reference: &str, base: &str) -> Option<String> {
     )
 }
 
-fn decode_fragment(fragment: &str) -> Option<String> {
-    let encoded = fragment.as_bytes();
-    let mut decoded = Vec::with_capacity(encoded.len());
-    let mut index = 0;
-    while index < encoded.len() {
-        if encoded[index] == b'%' {
-            let digits = std::str::from_utf8(encoded.get(index + 1..index + 3)?).ok()?;
-            decoded.push(u8::from_str_radix(digits, 16).ok()?);
-            index += 3;
-        } else {
-            decoded.push(encoded[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8(decoded).ok()
-}
-
-pub(super) fn redact(value: &mut Value, schema: &Value) {
+pub(super) fn redact(value: &mut Value, schema: &Value, replacement: &str) {
     let preserve_object_root = value.is_object();
     SchemaTraversal {
         local: LocalSchemas::new(schema),
+        replacement,
         patterns: HashMap::new(),
     }
-    .visit(value, schema, preserve_object_root);
+    .visit(value, schema, preserve_object_root, &[]);
 }
 
 struct SchemaTraversal<'a> {
     local: LocalSchemas<'a>,
+    replacement: &'a str,
     patterns: HashMap<String, Option<jsonschema::Validator>>,
 }
 
 impl<'a> SchemaTraversal<'a> {
-    fn visit(&mut self, value: &mut Value, schema: &'a Value, preserve_object_root: bool) {
-        let mut pending = vec![schema];
+    fn visit(
+        &mut self,
+        value: &mut Value,
+        schema: &'a Value,
+        preserve_object_root: bool,
+        outer_scope: &[String],
+    ) {
+        let mut pending = vec![(schema, outer_scope.to_vec())];
         let mut visited = HashSet::new();
-        while let Some(schema) = pending.pop() {
-            // Identity is stable within the immutable schema and scoped to one data value.
-            if !visited.insert(std::ptr::from_ref(schema)) {
+        while let Some((schema, mut scope)) = pending.pop() {
+            let key = std::ptr::from_ref(schema);
+            if let Some(resource) = self
+                .local
+                .bases
+                .get(&key)
+                .filter(|uri| !scope.contains(uri))
+            {
+                scope.push(resource.clone());
+            }
+            if !visited.insert((key, scope.clone())) {
                 continue;
             }
             if !preserve_object_root && schema.get("x-sensitive") == Some(&Value::Bool(true)) {
                 if !value.is_null() {
-                    *value = Value::String(super::REDACTED_VALUE.to_string());
+                    *value = Value::String(self.replacement.to_string());
                 }
                 return;
             }
             if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
                 if let Some(target) = self.local.resolve(schema, reference) {
-                    pending.push(target);
+                    pending.push((target, scope.clone()));
+                }
+            }
+            if self.local.drafts.get(&key) == Some(&referencing::Draft::Draft202012) {
+                if let Some(reference) = schema.get("$dynamicRef").and_then(Value::as_str) {
+                    if let Some(target) = self.local.resolve_dynamic(schema, reference, &scope) {
+                        pending.push((target, scope.clone()));
+                    }
                 }
             }
             for keyword in ["allOf", "anyOf", "oneOf"] {
                 if let Some(branches) = schema.get(keyword).and_then(Value::as_array) {
-                    pending.extend(branches);
+                    pending.extend(branches.iter().map(|branch| (branch, scope.clone())));
                 }
             }
             match value {
@@ -145,7 +186,7 @@ impl<'a> SchemaTraversal<'a> {
                         for (name, field_schema) in properties {
                             if let Some(field) = object.get_mut(name) {
                                 matched_keys.insert(name.clone());
-                                self.visit_child(field, field_schema);
+                                self.visit(field, field_schema, false, &scope);
                             }
                         }
                     }
@@ -179,7 +220,7 @@ impl<'a> SchemaTraversal<'a> {
                             for name in matching_names {
                                 matched_keys.insert(name.clone());
                                 if let Some(field) = object.get_mut(&name) {
-                                    self.visit_child(field, field_schema);
+                                    self.visit(field, field_schema, false, &scope);
                                 }
                             }
                         }
@@ -194,22 +235,18 @@ impl<'a> SchemaTraversal<'a> {
                             .collect();
                         for name in extra_names {
                             if let Some(field) = object.get_mut(&name) {
-                                self.visit_child(field, additional_schema);
+                                self.visit(field, additional_schema, false, &scope);
                             }
                         }
                     }
                 }
-                Value::Array(items) => self.visit_items(items, schema),
+                Value::Array(items) => self.visit_items(items, schema, &scope),
                 _ => {}
             }
         }
     }
 
-    fn visit_child(&mut self, value: &mut Value, schema: &'a Value) {
-        self.visit(value, schema, false);
-    }
-
-    fn visit_items(&mut self, items: &mut [Value], schema: &'a Value) {
+    fn visit_items(&mut self, items: &mut [Value], schema: &'a Value, scope: &[String]) {
         let modern_items = self.local.drafts.get(&std::ptr::from_ref(schema))
             == Some(&referencing::Draft::Draft202012);
         let prefix = modern_items
@@ -217,24 +254,24 @@ impl<'a> SchemaTraversal<'a> {
             .flatten();
         if let Some(prefix) = prefix {
             for (item, item_schema) in items.iter_mut().zip(prefix) {
-                self.visit_child(item, item_schema);
+                self.visit(item, item_schema, false, scope);
             }
         }
         match schema.get("items") {
             Some(Value::Array(tuple)) if !modern_items => {
                 for (item, item_schema) in items.iter_mut().zip(tuple) {
-                    self.visit_child(item, item_schema);
+                    self.visit(item, item_schema, false, scope);
                 }
                 if let Some(additional) = schema.get("additionalItems") {
                     for item in items.iter_mut().skip(tuple.len()) {
-                        self.visit_child(item, additional);
+                        self.visit(item, additional, false, scope);
                     }
                 }
             }
             Some(Value::Array(_)) | None => {}
             Some(item_schema) => {
                 for item in items.iter_mut().skip(prefix.map_or(0, Vec::len)) {
-                    self.visit_child(item, item_schema);
+                    self.visit(item, item_schema, false, scope);
                 }
             }
         }

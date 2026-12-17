@@ -580,7 +580,6 @@ function _referencesFor(root: RawSchema): RedactionReferenceContext {
 
 function _withReferenceScope<T>(root: RawSchema, from: RawSchema, evaluate: () => T): T {
   const context = _referencesFor(root);
-  if (!context.hasDynamicReferences) return evaluate();
   const scope = schemaResourceUri(context, from);
   let evaluation = referenceEvaluations.get(root);
   const initial = evaluation === undefined;
@@ -588,7 +587,7 @@ function _withReferenceScope<T>(root: RawSchema, from: RawSchema, evaluate: () =
     evaluation = { scopes: new Set([context.rootUri]), activeTargets: [] };
     referenceEvaluations.set(root, evaluation);
   }
-  const entered = !evaluation.scopes.has(scope);
+  const entered = context.hasDynamicReferences && !evaluation.scopes.has(scope);
   if (entered) evaluation.scopes.add(scope);
   try {
     return evaluate();
@@ -680,9 +679,9 @@ function _convertRef(
     [Kind]: REF_KIND,
     apcoreRefTarget: target,
     apcoreRefRoot: root,
-    ...(_referencesFor(root).hasDynamicReferences && {
-      apcoreRefFrom: schema, apcoreRefName: ref, apcoreDynamicAnchor: anchor,
-    }),
+    apcoreRefFrom: schema,
+    apcoreRefName: ref,
+    ...(anchor === undefined ? {} : { apcoreDynamicAnchor: anchor }),
   });
 }
 

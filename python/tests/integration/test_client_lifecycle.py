@@ -25,7 +25,7 @@ from apcore import (
 from apcore.audit import InMemoryAuditSink
 from apcore.authorizer import AllowAllAuthorizer
 from apcore.context import Context
-from apcore.errors import ApprovalDeniedError, ModuleError, ModuleReloadConflictError
+from apcore.errors import ModuleError, ModuleReloadConflictError
 from apcore.module import ModuleAnnotations
 
 
@@ -466,7 +466,7 @@ async def test_host_shutdown_waits_for_inflight_calls_and_unloads_hidden_modules
     try:
         shutdown = asyncio.create_task(client.shutdown())
         await wait_for_drain(client.registry, "fixture.active")
-        with pytest.raises(ApprovalDeniedError) as rejected:
+        with pytest.raises(ModuleReloadConflictError) as rejected:
             await client.call_async("fixture.active")
         assert rejected.value.details["execution_state"] == "not_executed"
         with pytest.raises(InvalidInputError, match="shut down"):

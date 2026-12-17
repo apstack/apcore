@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context as TaskContext, Poll};
 
 static NEXT_EXECUTION: AtomicU64 = AtomicU64::new(1);
@@ -14,7 +14,6 @@ static NEXT_EXECUTION: AtomicU64 = AtomicU64::new(1);
 struct ExecutionState {
     active: Mutex<HashMap<u64, ExecutionRecord>>,
     changed: tokio::sync::Notify,
-    cancelled: tokio::sync::Notify,
     abort_requested: AtomicBool,
 }
 
@@ -195,10 +194,10 @@ impl ExecutionCancelledError {
             );
         }
         if let Some(reason) = self.reason {
-            err.details.insert(
-                "reason".to_string(),
-                serde_json::Value::String(reason.as_str().to_string()),
-            );
+            // Retain the original Rust spelling alongside the cross-SDK detail.
+            for key in ["cancel_reason", "reason"] {
+                err.details.insert(key.to_string(), reason.as_str().into());
+            }
         }
         err
     }
@@ -213,16 +212,28 @@ impl From<ExecutionCancelledError> for ModuleError {
 /// Token used to signal cancellation to a running execution.
 #[derive(Debug, Clone)]
 pub struct CancelToken {
-    cancelled: Arc<AtomicBool>,
-    reason: Arc<Mutex<Option<CancelReason>>>,
+    cancellation: Arc<CancellationState>,
     parent: Option<Arc<CancelToken>>,
     executions: Arc<ExecutionState>,
     cancellation_observed: Option<Arc<AtomicBool>>,
 }
 
+#[derive(Debug, Default)]
+struct CancellationState {
+    cancelled: AtomicBool,
+    facts: Mutex<CancellationFacts>,
+    notification: tokio::sync::Notify,
+}
+
+#[derive(Debug, Default)]
+struct CancellationFacts {
+    reason: Option<CancelReason>,
+    children: Vec<Weak<CancellationState>>,
+}
+
 /// Non-owning identity of an invocation's cancellation scope.
 #[derive(Debug)]
-pub struct InvocationScope(std::sync::Weak<AtomicBool>);
+pub struct InvocationScope(Weak<CancellationState>);
 
 impl InvocationScope {
     /// Whether this scope still has an owner.
@@ -234,7 +245,7 @@ impl InvocationScope {
     /// Whether this token belongs to the same invocation.
     #[must_use]
     pub fn matches(&self, token: &CancelToken) -> bool {
-        self.0.ptr_eq(&Arc::downgrade(&token.cancelled))
+        self.0.ptr_eq(&Arc::downgrade(&token.cancellation))
     }
 }
 
@@ -243,8 +254,7 @@ impl CancelToken {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            cancelled: Arc::new(AtomicBool::new(false)),
-            reason: Arc::new(Mutex::new(None)),
+            cancellation: Arc::new(CancellationState::default()),
             parent: None,
             executions: Arc::new(ExecutionState::default()),
             cancellation_observed: None,
@@ -254,15 +264,29 @@ impl CancelToken {
     /// Observe the identity and lifetime of this invocation without retaining it.
     #[must_use]
     pub fn invocation_scope(&self) -> InvocationScope {
-        InvocationScope(Arc::downgrade(&self.cancelled))
+        InvocationScope(Arc::downgrade(&self.cancellation))
     }
 
     /// Derive an independently cancellable token that observes its parent.
     #[must_use]
     pub fn child(&self) -> Self {
+        let mut parent = self
+            .cancellation
+            .facts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cancellation = Arc::new(CancellationState {
+            cancelled: AtomicBool::new(parent.reason.is_some()),
+            facts: Mutex::new(CancellationFacts {
+                reason: parent.reason,
+                children: Vec::new(),
+            }),
+            ..CancellationState::default()
+        });
+        parent.children.retain(|child| child.strong_count() != 0);
+        parent.children.push(Arc::downgrade(&cancellation));
         Self {
-            cancelled: Arc::new(AtomicBool::new(false)),
-            reason: Arc::new(Mutex::new(None)),
+            cancellation,
             parent: Some(Arc::new(self.clone())),
             executions: Arc::new(ExecutionState::default()),
             cancellation_observed: None,
@@ -282,21 +306,32 @@ impl CancelToken {
 
     /// Signal cancellation with an explicit typed reason (escalates by severity precedence).
     pub fn cancel_with_reason(&self, reason: CancelReason) {
-        {
-            let mut guard = self
-                .reason
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match *guard {
-                None => *guard = Some(reason),
-                Some(current) if reason.precedence() > current.precedence() => {
-                    *guard = Some(reason);
+        let mut pending = vec![Arc::clone(&self.cancellation)];
+        while let Some(state) = pending.pop() {
+            {
+                let mut facts = state
+                    .facts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if facts
+                    .reason
+                    .is_some_and(|current| reason.precedence() <= current.precedence())
+                {
+                    continue;
                 }
-                _ => {}
+                facts.reason = Some(reason);
+                state.cancelled.store(true, Ordering::SeqCst);
+                facts.children.retain(|child| {
+                    if let Some(child) = child.upgrade() {
+                        pending.push(child);
+                        true
+                    } else {
+                        false
+                    }
+                });
             }
+            state.notification.notify_waiters();
         }
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.executions.cancelled.notify_waiters();
     }
 
     /// Return the effective highest-precedence cancellation reason across this token and ancestors.
@@ -305,10 +340,12 @@ impl CancelToken {
         let mut best: Option<CancelReason> = None;
         let mut current = Some(self);
         while let Some(tok) = current {
-            let own = *tok
-                .reason
+            let own = tok
+                .cancellation
+                .facts
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reason;
             if let Some(r) = own {
                 best = match best {
                     None => Some(r),
@@ -338,13 +375,9 @@ impl CancelToken {
     /// Wait until this invocation or one of its parents is cancelled.
     /// Wait for a cooperative cancellation signal from this token or its parent.
     pub async fn cancelled(&self) {
-        let notifications: Vec<_> =
-            std::iter::successors(Some(self), |token| token.parent.as_deref())
-                .map(|token| Box::pin(token.executions.cancelled.notified()))
-                .collect();
-        // Register with each ancestor before rechecking the flag.
+        let notification = self.cancellation.notification.notified();
         if !self.is_cancelled() {
-            futures_util::future::select_all(notifications).await;
+            notification.await;
             if let Some(observed) = &self.cancellation_observed {
                 observed.store(true, Ordering::Release);
             }
@@ -476,7 +509,7 @@ impl CancelToken {
     pub fn is_cancelled(&self) -> bool {
         let mut token = self;
         loop {
-            if token.cancelled.load(Ordering::SeqCst) {
+            if token.cancellation.cancelled.load(Ordering::SeqCst) {
                 if let Some(observed) = &self.cancellation_observed {
                     observed.store(true, Ordering::Release);
                 }
@@ -544,11 +577,13 @@ impl CancelToken {
 
     /// Reset the cancellation flag.
     pub fn reset(&self) {
-        *self
-            .reason
+        let mut facts = self
+            .cancellation
+            .facts
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        self.cancelled.store(false, Ordering::SeqCst);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        facts.reason = None;
+        self.cancellation.cancelled.store(false, Ordering::SeqCst);
     }
 }
 

@@ -1,0 +1,26 @@
+{
+  "profile": "core",
+  "description": "An invocation exposes its own opaque idempotency key without passing it to a nested invocation. An explicitly keyed nested invocation retains its own key.",
+  "test_cases": [
+    {
+      "id": "nested_invocation_binds_its_own_key",
+      "parent_key": "parent-key",
+      "child_key": "child-key",
+      "expected": {
+        "outer": "parent-key",
+        "implicit": null,
+        "explicit": "child-key"
+      }
+    },
+    {
+      "id": "caller_can_explicitly_reuse_the_same_key_value",
+      "parent_key": "reused-key",
+      "child_key": "reused-key",
+      "expected": {
+        "outer": "reused-key",
+        "implicit": null,
+        "explicit": "reused-key"
+      }
+    }
+  ]
+}

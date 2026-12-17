@@ -3,3 +3,6 @@
  */
 
 export { InputRequiredError, prepareInputResume, type InputResume } from './durable-input.js';
+
+
+export { readArtifact, type ArtifactContent, type ArtifactRef, type ArtifactStore } from './artifact.js';

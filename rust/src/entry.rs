@@ -124,7 +124,8 @@ pub struct EntrySpec {
     pub public_open_world: Option<bool>,
     pub public_allow_open_world: bool,
     pub public_resource_scope: Option<String>,
-    pub allowed_targets: Vec<String>,
+    pub allowed_targets: Option<Vec<String>>,
+    pub open_world_grants: Vec<PublicOpenWorldGrant>,
     pub policy_revision: String,
     pub revocation_epoch: u64,
     pub partition_revocation_epochs: HashMap<String, u64>,
@@ -155,7 +156,8 @@ impl Default for EntrySpec {
             public_open_world: None,
             public_allow_open_world: false,
             public_resource_scope: None,
-            allowed_targets: Vec::new(),
+            allowed_targets: None,
+            open_world_grants: Vec::new(),
             policy_revision: "0".to_string(),
             revocation_epoch: 0,
             partition_revocation_epochs: HashMap::new(),
@@ -165,7 +167,14 @@ impl Default for EntrySpec {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicOpenWorldGrant {
+    pub module_id: String,
+    pub module_version: String,
+    pub resource_scope: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryScope {
     pub entry_id: String,
     pub mode: EntryAccessMode,
@@ -174,10 +183,21 @@ pub struct EntryScope {
     pub access_source: EffectiveAccessSource,
     pub audit_mode: EffectiveAuditMode,
     pub allowed_targets: Option<HashSet<String>>,
+    pub open_world_grants: HashMap<(String, String), String>,
     pub policy_revision: String,
     pub revocation_epoch: u64,
     pub partition_revocation_epochs: HashMap<String, u64>,
     pub local_instance_scope_id: Option<String>,
+}
+
+fn scope_with_grants(
+    mut scope: EntryScope,
+    grants: HashMap<(String, String), String>,
+) -> EntryScope {
+    for (key, resource) in grants {
+        scope.open_world_grants.entry(key).or_insert(resource);
+    }
+    scope
 }
 
 fn config_invalid(message: impl Into<String>, field: &str) -> ModuleError {
@@ -445,11 +465,20 @@ pub fn compile_entry_scope(spec: &EntrySpec) -> Result<EntryScope, ModuleError> 
         multi_tenant: spec.multi_tenant,
         access_source,
         audit_mode: effective_audit,
-        allowed_targets: if spec.allowed_targets.is_empty() {
-            None
-        } else {
-            Some(spec.allowed_targets.iter().cloned().collect())
-        },
+        allowed_targets: spec
+            .allowed_targets
+            .as_ref()
+            .map(|targets| targets.iter().cloned().collect()),
+        open_world_grants: spec
+            .open_world_grants
+            .iter()
+            .map(|grant| {
+                (
+                    (grant.module_id.clone(), grant.module_version.clone()),
+                    grant.resource_scope.clone(),
+                )
+            })
+            .collect(),
         policy_revision: spec.policy_revision.clone(),
         revocation_epoch: spec.revocation_epoch,
         partition_revocation_epochs: spec.partition_revocation_epochs.clone(),
@@ -629,7 +658,6 @@ pub fn project_safe_outcome_for_model(outcome: &crate::outcome::InvocationOutcom
 /// `open_world` grants for the resolved version slot.
 fn public_target_allowed(
     scope: &EntryScope,
-    open_world_grants: &HashMap<(String, String), String>,
     module_id: &str,
     module_version: &str,
     live: Option<&crate::module::ModuleAnnotations>,
@@ -646,22 +674,27 @@ fn public_target_allowed(
     if scope.mode != EntryAccessMode::Public {
         return true;
     }
-    let (Some(live_ann), Some(desc_ann)) = (live, descriptor) else {
+    let Some(live_ann) = live else {
         return false;
     };
-    let merged = crate::module::ModuleAnnotations::governance_union(Some(live_ann), Some(desc_ann));
+    let merged = crate::module::ModuleAnnotations::governance_union(Some(live_ann), descriptor);
     let requires_approval = merged.as_ref().is_some_and(|a| a.requires_approval)
         || request.is_some_and(|a| a.requires_approval);
     let destructive =
         merged.as_ref().is_some_and(|a| a.destructive) || request.is_some_and(|a| a.destructive);
-    let readonly = live_ann.readonly && desc_ann.readonly && request.is_none_or(|a| a.readonly);
-    let open_world =
-        live_ann.open_world || desc_ann.open_world || request.is_some_and(|a| a.open_world);
+    let readonly = live_ann.readonly
+        && descriptor.is_none_or(|a| a.readonly)
+        && request.is_none_or(|a| a.readonly);
+    let open_world = live_ann.open_world
+        || descriptor.is_some_and(|a| a.open_world)
+        || request.is_some_and(|a| a.open_world);
     if !readonly || destructive || requires_approval {
         return false;
     }
     if open_world
-        && !open_world_grants.contains_key(&(module_id.to_string(), module_version.to_string()))
+        && !scope
+            .open_world_grants
+            .contains_key(&(module_id.to_string(), module_version.to_string()))
     {
         return false;
     }
@@ -671,13 +704,11 @@ fn public_target_allowed(
 fn request_allowed_by_scope(
     registry: &crate::registry::Registry,
     scope: &EntryScope,
-    open_world_grants: &HashMap<(String, String), String>,
     request: &crate::authorizer::AuthorizationRequest,
 ) -> bool {
     if scope.mode != EntryAccessMode::Public {
         return public_target_allowed(
             scope,
-            open_world_grants,
             &request.module_id,
             &request.module_version,
             None,
@@ -695,7 +726,6 @@ fn request_allowed_by_scope(
     let live_ann = module.annotations();
     public_target_allowed(
         scope,
-        open_world_grants,
         &request.module_id,
         &handle.version_slot,
         Some(&live_ann),
@@ -707,20 +737,11 @@ fn request_allowed_by_scope(
 fn descriptor_allowed_by_scope(
     registry: &crate::registry::Registry,
     scope: &EntryScope,
-    open_world_grants: &HashMap<(String, String), String>,
     module_id: &str,
     descriptor: &crate::registry::ModuleDescriptor,
 ) -> bool {
     if scope.mode != EntryAccessMode::Public {
-        return public_target_allowed(
-            scope,
-            open_world_grants,
-            module_id,
-            &descriptor.version,
-            None,
-            None,
-            None,
-        );
+        return public_target_allowed(scope, module_id, &descriptor.version, None, None, None);
     }
     let requested_version = (!descriptor.version.is_empty()).then_some(descriptor.version.as_str());
     let Ok((module, registry_descriptor, handle)) =
@@ -731,7 +752,6 @@ fn descriptor_allowed_by_scope(
     let live_ann = module.annotations();
     public_target_allowed(
         scope,
-        open_world_grants,
         module_id,
         &handle.version_slot,
         Some(&live_ann),
@@ -743,7 +763,6 @@ fn descriptor_allowed_by_scope(
 fn target_allowed_by_scope(
     registry: &crate::registry::Registry,
     scope: &EntryScope,
-    open_world_grants: &HashMap<(String, String), String>,
     module_id: &str,
     version_hint: Option<&str>,
 ) -> bool {
@@ -761,7 +780,6 @@ fn target_allowed_by_scope(
         let live_ann = module.annotations();
         return public_target_allowed(
             scope,
-            open_world_grants,
             module_id,
             &handle.version_slot,
             Some(&live_ann),
@@ -777,7 +795,6 @@ fn target_allowed_by_scope(
 pub struct PublicEntryAuthorizer {
     registry: std::sync::Arc<crate::registry::Registry>,
     scope: EntryScope,
-    open_world_grants: HashMap<(String, String), String>,
 }
 
 impl PublicEntryAuthorizer {
@@ -789,8 +806,7 @@ impl PublicEntryAuthorizer {
     ) -> Self {
         Self {
             registry,
-            scope,
-            open_world_grants,
+            scope: scope_with_grants(scope, open_world_grants),
         }
     }
 }
@@ -801,12 +817,7 @@ impl crate::authorizer::Authorizer for PublicEntryAuthorizer {
         &self,
         request: &crate::authorizer::AuthorizationRequest,
     ) -> Result<crate::authorizer::AccessDecision, ModuleError> {
-        if request_allowed_by_scope(
-            &self.registry,
-            &self.scope,
-            &self.open_world_grants,
-            request,
-        ) {
+        if request_allowed_by_scope(&self.registry, &self.scope, request) {
             Ok(crate::authorizer::AccessDecision {
                 verdict: crate::authorizer::DecisionVerdict::Allow,
                 reason: None,
@@ -834,13 +845,7 @@ impl crate::authorizer::Authorizer for PublicEntryAuthorizer {
         descriptor: &crate::registry::ModuleDescriptor,
         _context: &crate::context::Context<Value>,
     ) -> Result<crate::authorizer::VisibilityDecision, ModuleError> {
-        if descriptor_allowed_by_scope(
-            &self.registry,
-            &self.scope,
-            &self.open_world_grants,
-            module_id,
-            descriptor,
-        ) {
+        if descriptor_allowed_by_scope(&self.registry, &self.scope, module_id, descriptor) {
             Ok(crate::authorizer::VisibilityDecision::new(
                 true,
                 crate::authorizer::VisibilityHint::Allowed,
@@ -860,7 +865,6 @@ pub struct ScopedAuthorizer {
     registry: std::sync::Arc<crate::registry::Registry>,
     inner: Option<std::sync::Arc<dyn crate::authorizer::Authorizer>>,
     scope: EntryScope,
-    open_world_grants: HashMap<(String, String), String>,
 }
 
 impl ScopedAuthorizer {
@@ -874,8 +878,7 @@ impl ScopedAuthorizer {
         Self {
             registry,
             inner,
-            scope,
-            open_world_grants,
+            scope: scope_with_grants(scope, open_world_grants),
         }
     }
 }
@@ -890,12 +893,7 @@ impl crate::authorizer::Authorizer for ScopedAuthorizer {
         &self,
         request: &crate::authorizer::AuthorizationRequest,
     ) -> Result<crate::authorizer::AccessDecision, ModuleError> {
-        if !request_allowed_by_scope(
-            &self.registry,
-            &self.scope,
-            &self.open_world_grants,
-            request,
-        ) {
+        if !request_allowed_by_scope(&self.registry, &self.scope, request) {
             return Ok(crate::authorizer::AccessDecision {
                 verdict: crate::authorizer::DecisionVerdict::Deny,
                 reason: Some(format!(
@@ -925,13 +923,7 @@ impl crate::authorizer::Authorizer for ScopedAuthorizer {
         descriptor: &crate::registry::ModuleDescriptor,
         context: &crate::context::Context<Value>,
     ) -> Result<crate::authorizer::VisibilityDecision, ModuleError> {
-        if !descriptor_allowed_by_scope(
-            &self.registry,
-            &self.scope,
-            &self.open_world_grants,
-            module_id,
-            descriptor,
-        ) {
+        if !descriptor_allowed_by_scope(&self.registry, &self.scope, module_id, descriptor) {
             return Ok(crate::authorizer::VisibilityDecision::denied(format!(
                 "Target '{module_id}' is outside entry scope '{}'",
                 self.scope.entry_id
@@ -1065,7 +1057,7 @@ pub fn compile_bound_entry_with_approval(
     reconciled.has_host_verifier = spec.has_host_verifier && authorizer.is_some();
     reconciled.has_approval_audit_coordinator = actual_coordinator_present;
 
-    let scope = compile_entry_scope(&reconciled)?;
+    let scope = scope_with_grants(compile_entry_scope(&reconciled)?, open_world_grants);
 
     let mut gov = crate::governed::GovernedConfig::default();
     let compiled_auth: Option<std::sync::Arc<dyn crate::authorizer::Authorizer>> = match scope.mode
@@ -1073,7 +1065,7 @@ pub fn compile_bound_entry_with_approval(
         EntryAccessMode::Public => Some(std::sync::Arc::new(PublicEntryAuthorizer::new(
             std::sync::Arc::clone(&registry),
             scope.clone(),
-            open_world_grants.clone(),
+            HashMap::new(),
         ))),
         EntryAccessMode::Local => {
             if authorizer.is_none() && scope.allowed_targets.is_none() {
@@ -1084,7 +1076,7 @@ pub fn compile_bound_entry_with_approval(
                     std::sync::Arc::clone(&registry),
                     authorizer,
                     scope.clone(),
-                    open_world_grants.clone(),
+                    HashMap::new(),
                 )))
             } else {
                 authorizer
@@ -1096,7 +1088,7 @@ pub fn compile_bound_entry_with_approval(
                     std::sync::Arc::clone(&registry),
                     authorizer,
                     scope.clone(),
-                    open_world_grants.clone(),
+                    HashMap::new(),
                 )))
             } else {
                 authorizer
@@ -1119,7 +1111,7 @@ pub fn compile_bound_entry_with_approval(
         std::sync::Arc::clone(&registry),
         gov,
     ));
-    Ok(BoundEntry::new(registry, ex, scope, open_world_grants))
+    Ok(BoundEntry::new(registry, ex, scope, HashMap::new()))
 }
 
 /// Narrowed runtime entry handle bound to an immutable [`EntryScope`] (APCore 0.35).
@@ -1127,7 +1119,6 @@ pub struct BoundEntry {
     registry: std::sync::Arc<crate::registry::Registry>,
     executor: std::sync::Arc<crate::executor::Executor>,
     scope: EntryScope,
-    open_world_grants: HashMap<(String, String), String>,
     closed: std::sync::atomic::AtomicBool,
 }
 
@@ -1142,8 +1133,7 @@ impl BoundEntry {
         Self {
             registry,
             executor,
-            scope,
-            open_world_grants,
+            scope: scope_with_grants(scope, open_world_grants),
             closed: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -1168,6 +1158,15 @@ impl BoundEntry {
         self.closed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Whether this live entry is enforced by a matching remote Core runtime.
+    #[must_use]
+    pub fn remote_governance_ready(&self) -> bool {
+        !self.is_closed()
+            && self.scope.remote
+            && self.executor_enforces_scope()
+            && self.executor.remote_governance_ready()
+    }
+
     pub fn close(&self) {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1183,20 +1182,16 @@ impl BoundEntry {
     }
 
     fn target_allowed_by_scope(&self, module_id: &str, version_hint: Option<&str>) -> bool {
-        target_allowed_by_scope(
-            &self.registry,
-            &self.scope,
-            &self.open_world_grants,
-            module_id,
-            version_hint,
-        )
+        target_allowed_by_scope(&self.registry, &self.scope, module_id, version_hint)
     }
 
     fn executor_enforces_scope(&self) -> bool {
-        self.executor
-            .governed_config()
-            .and_then(|cfg| cfg.entry_scope.as_ref())
-            .is_some_and(|s| s.entry_id == self.scope.entry_id)
+        std::ptr::eq(self.registry.as_ref(), self.executor.registry())
+            && self
+                .executor
+                .governed_config()
+                .and_then(|cfg| cfg.entry_scope.as_ref())
+                .is_some_and(|scope| scope == &self.scope)
     }
 
     /// Emit the terminal outcome audit for a fallback scope denial.
@@ -1252,7 +1247,8 @@ impl BoundEntry {
                     redacted_inputs: None,
                     redacted_output: None,
                     auth_verdict: Some(crate::authorizer::DecisionVerdict::Deny),
-                    auth_rule_id: Some(format!("scope:{}", self.scope.entry_id)),
+                    auth_rule_id: Some(format!("scope:{}", self.scope.entry_id))
+                        .filter(|id| crate::audit::safe_rule_id(id)),
                     auth_phase: Some(crate::authorizer::AuthorizationPhase::PreExecute),
                     approval_status: crate::audit::AuditApprovalStatus::NotRequired,
                     approval_correlation_id: None,
@@ -1263,6 +1259,8 @@ impl BoundEntry {
                     duration_ms: 0,
                     monotonic_ms: clock.monotonic_ms(),
                     wall_utc_ms: clock.wall_utc_ms(),
+                    prev_hash: None,
+                    signature: None,
                 };
                 let settlement_deadline =
                     crate::governed::audit_settlement_deadline(clock.as_ref());

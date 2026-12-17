@@ -1,0 +1,43 @@
+{
+  "profile": "core",
+  "description": "The static authorizer grants the exact caller and module pairs supplied by the host for authorization and visibility.",
+  "allowed_pairs": [[null, "reports.directory"], ["api.reporting", "reports.detail"], ["api.reporting", "reports.summary"]],
+  "test_cases": [
+    {
+      "id": "anonymous_allowlisted",
+      "caller_id": null,
+      "target_id": "reports.directory",
+      "expected": {"verdict": "allow", "visible": true}
+    },
+    {
+      "id": "named_caller_allowlisted",
+      "caller_id": "api.reporting",
+      "target_id": "reports.detail",
+      "expected": {"verdict": "allow", "visible": true}
+    },
+    {
+      "id": "same_named_caller_second_target",
+      "caller_id": "api.reporting",
+      "target_id": "reports.summary",
+      "expected": {"verdict": "allow", "visible": true}
+    },
+    {
+      "id": "anonymous_requires_own_allowlist_entry",
+      "caller_id": null,
+      "target_id": "reports.detail",
+      "expected": {"verdict": "deny", "visible": false}
+    },
+    {
+      "id": "named_caller_requires_own_allowlist_entry",
+      "caller_id": "api.reporting",
+      "target_id": "reports.directory",
+      "expected": {"verdict": "deny", "visible": false}
+    },
+    {
+      "id": "different_named_caller",
+      "caller_id": "api.monitoring",
+      "target_id": "reports.detail",
+      "expected": {"verdict": "deny", "visible": false}
+    }
+  ]
+}

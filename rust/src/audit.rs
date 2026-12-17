@@ -22,11 +22,11 @@ pub enum AuditPhase {
 #[serde(rename_all = "snake_case")]
 pub enum AuditOutcome {
     Ok,
+    #[serde(alias = "approval_pending")]
     Error,
     Denied,
-    ApprovalPending,
-    Pending,
     Cancelled,
+    #[serde(alias = "pending")]
     Unknown,
 }
 
@@ -156,6 +156,11 @@ pub struct AuditRecord {
     pub canonical_args_digest: Option<String>,
     pub redacted_inputs: Option<Value>,
     pub redacted_output: Option<Value>,
+    #[serde(
+        default,
+        serialize_with = "serialize_audit_verdict",
+        deserialize_with = "deserialize_audit_verdict"
+    )]
     pub auth_verdict: Option<DecisionVerdict>,
     pub auth_rule_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -170,6 +175,47 @@ pub struct AuditRecord {
     pub duration_ms: i64,
     pub monotonic_ms: i64,
     pub wall_utc_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
+#[allow(clippy::ref_option, clippy::trivially_copy_pass_by_ref)] // serde passes field references.
+fn serialize_audit_verdict<S>(
+    verdict: &Option<DecisionVerdict>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match verdict {
+        Some(value) => value.serialize(serializer),
+        None => serializer.serialize_str("not_evaluated"),
+    }
+}
+
+fn deserialize_audit_verdict<'de, D>(deserializer: D) -> Result<Option<DecisionVerdict>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<String>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(value) if value == "not_evaluated" => Ok(None),
+        Some(value) => {
+            DecisionVerdict::deserialize(serde::de::value::StringDeserializer::new(value)).map(Some)
+        }
+    }
+}
+
+pub(crate) fn safe_rule_id(rule_id: &str) -> bool {
+    let mut bytes = rule_id.bytes();
+    rule_id.len() <= 64
+        && bytes
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && bytes
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-'))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

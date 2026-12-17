@@ -51,7 +51,7 @@ If you are evaluating apcore or integrating your first capability, follow these 
 
     ---
 
-    Modules, schemas, behavioral annotations, context, ACL, and the 11-step execution pipeline.
+    Modules, schemas, behavioral annotations, context, two-phase authorization, approval, and the fixed 11-step execution pipeline.
 
     [:octicons-arrow-right-24: Learn Core Concepts](concepts.md)
 
@@ -83,7 +83,7 @@ Jump directly to task guides, subsystem references, or the normative specificati
 
     ---
 
-    Technical layers, system invariants, and the ordered 11-step execution pipeline.
+    Technical layers, system invariants, and the fixed 11-step governed execution pipeline.
 
     [:octicons-arrow-right-24: View Architecture](architecture.md)
 
@@ -111,7 +111,22 @@ Jump directly to task guides, subsystem references, or the normative specificati
 
     [:octicons-arrow-right-24: Troubleshoot](guides/troubleshooting.md)
 
+-   :material-robot-outline:{ .lg .middle } **AI Agents & LLM Ingestion**
+
+    ---
+
+    Compact index (`/llms.txt`), full Markdown bundle (`/llms-full.txt`), and canonical Draft 2020-12 JSON Schemas.
+
+    [:octicons-arrow-right-24: Read llms.txt](https://apcore.apstack.org/llms.txt)
+
 </div>
+
+### Core (`apcore`) vs. Host Suite (`apcore-kit`)
+
+| Need | Package | What you get |
+|---|---|---|
+| Pure-memory capability standard & governed runtime (domain logic, libraries, tests, browser/edge) | **`apcore`** (`apcore-js` in TS) | `APCore`, `Registry`, `Executor`, schemas, two-phase `Authorizer`, `ApprovalHandler`, `AuditSink`, `BoundEntry`, `InvocationOutcome`, typed hooks |
+| YAML config/ACL, filesystem discovery, async tasks, `system.*` ops, MCP/A2A/CLI adapters | **`apcore-kit`** | Re-exports `apcore` as `core` and adds opt-in `config`, `runtime`, `ops`, `toolkit`, `app`, `mcp`, `a2a`, `cli` |
 
 ---
 
@@ -145,7 +160,7 @@ Jump directly to task guides, subsystem references, or the normative specificati
 
 </div>
 
-ACL checks run when the Executor has an attached ACL and its strategy includes `acl_check`. Use `default_effect: deny` as the fallback for unmatched calls in the [ACL ruleset](guides/acl-configuration.md).
+Authorization runs through Core's two-phase `Authorizer` (Steps 3 and 6). For YAML rule files with `default_effect: deny`, wire `apcore-kit/config`'s ACL engine as your `Authorizer` (see the [ACL Configuration Guide](guides/acl-configuration.md)).
 
 ## What It Looks Like
 

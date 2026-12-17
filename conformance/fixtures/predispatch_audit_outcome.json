@@ -1,0 +1,107 @@
+{
+  "profile": "core",
+  "description": "Pre-dispatch outcomes preserve execution state and correlation, and audit settles independently of cancellation or the execution deadline.",
+  "test_cases": [
+    {
+      "id": "cancel_before_lookup_with_audit_disabled",
+      "audit_disabled": true,
+      "cancel_before": true,
+      "expected": {
+        "error_code": "EXECUTION_CANCELLED",
+        "phases": [],
+        "execution_state": "not_executed",
+        "audit_id_present": false
+      }
+    },
+    {
+      "id": "early_invalid_module_still_has_attempt_audit_id",
+      "invalid_module": true,
+      "expected": {
+        "error_code": "INVALID_MODULE_ID",
+        "phases": [],
+        "execution_state": "not_executed",
+        "audit_id_present": true
+      }
+    },
+    {
+      "id": "rejected_intent_wins_over_concurrent_cancellation",
+      "intent_ack": false,
+      "expected": {
+        "error_code": "AUDIT_RESERVATION_FAILED",
+        "phases": [
+          "intent",
+          "outcome"
+        ],
+        "execution_state": "not_executed",
+        "audit_id_present": true
+      }
+    },
+    {
+      "id": "verified_intent_ack_survives_concurrent_cancellation",
+      "intent_ack": true,
+      "expected": {
+        "error_code": "EXECUTION_CANCELLED",
+        "phases": [
+          "intent",
+          "outcome"
+        ],
+        "execution_state": "not_executed",
+        "audit_id_present": true
+      }
+    },
+    {
+      "id": "deadline_expiry_during_pre_execute_still_audits",
+      "expire_in_authorizer": true,
+      "expected": {
+        "error_code": "MODULE_TIMEOUT",
+        "phases": [
+          "outcome"
+        ],
+        "execution_state": "not_executed",
+        "audit_id_present": true,
+        "auth_verdict": "not_evaluated"
+      }
+    },
+    {
+      "id": "disabled_after_policy_preserves_registration_error",
+      "disable_on_intent": true,
+      "expected": {
+        "error_code": "MODULE_DISABLED",
+        "phases": [
+          "intent",
+          "outcome"
+        ],
+        "execution_state": "not_executed",
+        "audit_id_present": true
+      }
+    },
+    {
+      "id": "audit_rule_identity_scoped_rule",
+      "deny_rule_id": "scope:fixture",
+      "expected": {
+        "error_code": "ACL_DENIED",
+        "phases": [
+          "outcome"
+        ],
+        "execution_state": "not_executed",
+        "audit_id_present": true,
+        "auth_verdict": "deny",
+        "auth_rule_id": "scope:fixture"
+      }
+    },
+    {
+      "id": "audit_rule_identity_whitespace",
+      "deny_rule_id": "private\n",
+      "expected": {
+        "error_code": "ACL_DENIED",
+        "phases": [
+          "outcome"
+        ],
+        "execution_state": "not_executed",
+        "audit_id_present": true,
+        "auth_verdict": "deny",
+        "auth_rule_id": null
+      }
+    }
+  ]
+}

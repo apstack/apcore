@@ -79,7 +79,7 @@ async def test_post_validation_policy(case: dict[str, Any]) -> None:
 
     registry = Registry()
     await registry.register_async(module_id, Operation(), version=version)
-    handler = Handler()
+    handler = Handler(default_decision="approved")
     executor = Executor(
         registry,
         authorizer=CallbackAuthorizer(authorize),

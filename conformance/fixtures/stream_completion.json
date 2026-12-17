@@ -5,6 +5,69 @@
   "governed_driver_contract": "Merge each governed_expected override into expected. Output validation runs for every result, fallback payloads reach callers only after successful validation and audit settlement, and observer errors, timeouts, mutations and offered recovery do not change settled results. A terminal outcome can be reported after audit while an active producer still owns its generation lease for pending cleanup.",
   "test_cases": [
     {
+      "id": "native_partial_chunk_rejects_invalid_referenced_value",
+      "input": {
+        "mode": "native",
+        "validation": "pass",
+        "after": "pass",
+        "action": "drain",
+        "chunks": [{"value":{"a":"invalid","b":2}},{"value":{"a":1}}],
+        "output_schema": {
+          "type": "object",
+          "properties": {"value":{"$ref":"#/$defs/record"}},
+          "$defs": {
+            "record": {
+              "type": "object",
+              "properties": {"a":{"type":"integer"},"b":{"type":"integer"}},
+              "required": ["a","b"]
+            }
+          }
+        }
+      },
+      "expected": {
+        "reason": "failed",
+        "output": {"value":{"a":"invalid","b":2}},
+        "output_validation": {"status":"failed","disposition":"unhandled"},
+        "middleware_after": {"status":"skipped","reason":"not_reached"},
+        "error_code": "SCHEMA_VALIDATION_ERROR",
+        "commit_state": "not_applicable",
+        "execution_count": 1,
+        "chunks": []
+      }
+    },
+    {
+      "id": "native_partial_chunks_use_referenced_schema",
+      "input": {
+        "mode": "native",
+        "validation": "pass",
+        "after": "pass",
+        "action": "drain",
+        "chunks": [{"value":{"a":1}},{"value":{"b":2}}],
+        "output_schema": {
+          "type": "object",
+          "properties": {"value":{"$ref":"#/$defs/record"}},
+          "required": ["value"],
+          "$defs": {
+            "record": {
+              "type": "object",
+              "properties": {"a":{"type":"integer"},"b":{"type":"integer"}},
+              "required": ["a","b"]
+            }
+          }
+        }
+      },
+      "expected": {
+        "reason": "completed",
+        "output": {"value":{"a":1,"b":2}},
+        "output_validation": {"status":"passed"},
+        "middleware_after": {"status":"passed"},
+        "error_code": null,
+        "commit_state": "not_applicable",
+        "execution_count": 1,
+        "chunks": [{"value":{"a":1}},{"value":{"b":2}}]
+      }
+    },
+    {
       "id": "native_merge_replaces_arrays",
       "input": {"mode":"native","validation":"pass","after":"pass","action":"drain","chunks":[{"object":{"nest":{"left":1}},"parts":[1]},{"object":{"nest":{"right":2}},"parts":[2]}]},
       "expected": {"reason":"completed","output":{"object":{"nest":{"left":1,"right":2}},"parts":[2]},"output_validation":{"status":"passed"},"middleware_after":{"status":"passed"},"error_code":null,"execution_count":1,"chunks":[{"object":{"nest":{"left":1}},"parts":[1]},{"object":{"nest":{"right":2}},"parts":[2]}]}
@@ -150,8 +213,9 @@
     },
     {
       "id": "producer_fails_after_partial_chunk",
-      "input": {"mode":"native","validation":"pass","after":"pass","action":"fail_after_first","chunks":[{"value":1}]},
-      "expected": {"reason":"failed","output":null,"output_validation":{"status":"skipped","reason":"not_reached"},"middleware_after":{"status":"skipped","reason":"not_reached"},"error_code":"MODULE_EXECUTE_ERROR","execution_count":1,"chunks":[{"value":1}]}
+      "input": {"mode":"native","validation":"pass","after":"pass","action":"fail_after_first","retryable_error":true,"chunks":[{"value":1}]},
+      "expected": {"reason":"failed","output":null,"output_validation":{"status":"skipped","reason":"not_reached"},"middleware_after":{"status":"skipped","reason":"not_reached"},"error_code":"MODULE_EXECUTE_ERROR","execution_count":1,"chunks":[{"value":1}]},
+      "governed_expected": {"execution_state":"executed","audit_status":"recorded","retryable":false}
     },
     {
       "id": "producer_recovery_chunk_keeps_failure",

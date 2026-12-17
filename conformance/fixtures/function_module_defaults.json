@@ -1,0 +1,12 @@
+{
+  "profile": "core",
+  "description": "Function modules use the canonical default module version when the caller omits a version.",
+  "test_cases": [
+    {
+      "id": "function_module_defaults_and_validates_native_annotations",
+      "module_id": "fixture.echo",
+      "annotations": {"cache_ttl": 1.5, "extra": "invalid"},
+      "expected": {"version": "1.0.0", "cache_ttl": 0, "extra": {}}
+    }
+  ]
+}

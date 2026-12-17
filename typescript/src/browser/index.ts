@@ -8,10 +8,11 @@ export { APCore } from '../client.js';
 export type { APCoreOptions, BoundModule, DefineModuleOptions, ModuleOptions } from '../client.js';
 export type { StandardSchemaInput, StandardSchemaIssue, StandardSchemaOutput, StandardSchemaV1 } from '../schema/standard.js';
 export { StandardValidationError } from '../schema/standard.js';
-export type { DrainAbortedContext, DrainAbortReason, DrainContext, LifecycleError, LifecycleEventFlush, LifecycleModuleReport, LifecycleOperation, LifecycleReport, LifecycleStatus, ShutdownOptions, UnregisterOptions } from '../lifecycle.js';
+export type { DrainAbortedContext, DrainAbortReason, DrainContext, LifecycleError, LifecycleEventFlush, LifecycleModuleReport, LifecycleOperation, LifecycleReport, LifecycleStatus, ModuleReloader, ReloadOptions, ShutdownOptions, UnregisterOptions } from '../lifecycle.js';
 export { LifecycleCallbacks, type LifecycleCallbackScope } from '../lifecycle.js';
 
 export { Executor, REDACTED_VALUE } from '../executor.js';
+export type { ExecutionExtensions } from '../executor.js';
 export type {
   CallableDefinition, CapabilityAccessHint, CapabilityPage, CapabilitySearchOptions, CapabilitySearchProvider, ModuleSummary,
 } from '../capability-discovery.js';
@@ -109,6 +110,8 @@ export {
   SchemaCircularRefError,
   SchemaMaxDepthExceededError,
   CallDepthExceededError,
+  DuplicateModuleIdError,
+  StreamingInterfaceError,
   CircularCallError,
   CallFrequencyExceededError,
   InvalidInputError,
@@ -229,6 +232,7 @@ export type {
   AuditStatus,
   ModuleOutcome,
   AuditFailurePolicy,
+  CommitState,
   AuditApprovalStatus,
   AuditRecord,
   AuditAck,

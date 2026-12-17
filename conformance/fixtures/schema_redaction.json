@@ -3,6 +3,58 @@
   "description": "Core schema-directed redaction and field or value pattern matching. Schema cases compare redacted values against the supplied JSON Schema. Pattern cases also check that correlation fields survive.",
   "test_cases": [
     {
+      "id": "deep_capture_preserves_correlation_and_redacts_sensitive_fields",
+      "redaction_config": {"use_defaults":false,"regex_patterns":[],"sensitive_keys":["classified","*id"],"replacement":"[hidden]"},
+      "schema": {"type":"object"},
+      "input": {"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"trace_id":"visible","classified":"sample"}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},
+      "expected": {"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"child":{"trace_id":"visible","classified":"[hidden]"}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}
+    },
+    {
+      "id": "dynamic_reference_uses_outer_redaction_anchor",
+      "redaction_config": {
+        "use_defaults": false,
+        "regex_patterns": [],
+        "sensitive_keys": [],
+        "replacement": "[hidden]"
+      },
+      "schema": {
+        "$id": "https://schemas.apcore.test/redaction",
+        "type": "object",
+        "properties": {"payload": {"$ref": "tree"}},
+        "$defs": {
+          "tree": {
+            "$id": "tree",
+            "$dynamicAnchor": "node",
+            "type": "object",
+            "properties": {"child": {"$dynamicRef": "#node"}}
+          },
+          "outer": {
+            "$dynamicAnchor": "node",
+            "type": "object",
+            "properties": {"label": {"x-sensitive": true}}
+          }
+        }
+      },
+      "input": {"payload":{"label":"visible","child":{"label":"sample"}}},
+      "expected": {"payload":{"label":"visible","child":{"label":"[hidden]"}}}
+    },
+    {
+      "id": "custom_capture_replacement_preserves_null_and_matches_unicode",
+      "redaction_config": {
+        "use_defaults": false,
+        "regex_patterns": [],
+        "sensitive_keys": ["_secret_*", "password"],
+        "replacement": "[hidden]"
+      },
+      "schema": {
+        "type": "object",
+        "properties": {"value": {"x-sensitive": true}},
+        "patternProperties": {"^\\p{Letter}+$": {"type": "string"},"^\\p{Script=Greek}+$": {"x-sensitive": true}}
+      },
+      "input": {"value":"sample","_secret_note":"sample","password":null,"β":"sample","public":"sample"},
+      "expected": {"value":"[hidden]","_secret_note":"[hidden]","password":null,"β":"[hidden]","public":"sample"}
+    },
+    {
       "id": "x_sensitive_inside_an_any_of_branch_is_redacted",
       "_why": "D-152, the shape an optional field takes (`Secret | None` puts the marker in anyOf[0]). `note` is the control on the same object.",
       "redaction_config": {

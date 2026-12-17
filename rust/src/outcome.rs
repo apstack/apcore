@@ -350,7 +350,9 @@ pub fn resolve_invocation_outcome(input: ResolveOutcomeInput) -> InvocationOutco
     }
 
     let final_code = eff_error_code.unwrap_or_else(|| "GENERAL_INTERNAL_ERROR".to_string());
-    let final_msg = eff_error_msg.unwrap_or_else(|| final_code.clone());
+    let final_msg = eff_error_msg
+        .filter(|message| !message.is_empty())
+        .unwrap_or_else(|| final_code.clone());
     let status = status_for_error(&final_code);
 
     let retryable = input.transient_retryable

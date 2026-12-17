@@ -126,7 +126,7 @@ class TestApprovalWithAuthorization:
             executor.call("admin.delete_user", {"user_id": "123"})
 
     def test_authorization_and_approval_allow_dispatch(self, registry: Registry) -> None:
-        executor = governed_executor(registry, InMemoryApprovalHandler())
+        executor = governed_executor(registry, InMemoryApprovalHandler(default_decision="approved"))
         result = executor.call("admin.delete_user", {"user_id": "123"})
         assert result["deleted"] is True
 
@@ -134,7 +134,7 @@ class TestApprovalWithAuthorization:
 class TestApprovalWithMiddleware:
     def test_outcome_observer_runs_after_approval(self, registry: Registry, monkeypatch: pytest.MonkeyPatch) -> None:
         mw = RecordingObserver()
-        handler = InMemoryApprovalHandler()
+        handler = InMemoryApprovalHandler(default_decision="approved")
         sequence = Mock()
         request_approval = AsyncMock(wraps=handler.request_approval)
         observe = Mock(wraps=mw.observe)
@@ -179,7 +179,7 @@ class TestApprovalWithMiddleware:
 
 class TestApprovalHandler:
     def test_handler_receives_identity(self, registry: Registry, monkeypatch: pytest.MonkeyPatch) -> None:
-        handler = InMemoryApprovalHandler()
+        handler = InMemoryApprovalHandler(default_decision="approved")
         request_approval = AsyncMock(wraps=handler.request_approval)
         monkeypatch.setattr(handler, "request_approval", request_approval)
         executor = governed_executor(registry, handler)

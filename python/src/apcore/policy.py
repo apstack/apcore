@@ -229,15 +229,15 @@ class ExecutionPolicy:
         self,
         rules: list[PolicyRule] | None = None,
         *,
-        gate_destructive: bool = True,
-        strict: bool = True,
+        gate_destructive: bool | None = True,
+        strict: bool | None = True,
     ) -> None:
         self._rules: tuple[PolicyRule, ...] = tuple(rules or ())
         for rule in self._rules:
             if not isinstance(rule, PolicyRule):
                 raise ValueError(f"ExecutionPolicy rules must be PolicyRule instances, got {type(rule).__name__}")
-        self.gate_destructive = bool(gate_destructive)
-        self.strict = bool(strict)
+        self.gate_destructive = _require_bool(gate_destructive, "gate_destructive")
+        self.strict = _require_bool(strict, "strict")
 
     @property
     def rules(self) -> tuple[PolicyRule, ...]:
@@ -250,7 +250,7 @@ class ExecutionPolicy:
         annotations: Any = None,
         *,
         arguments: dict[str, Any] | None = None,
-        context: Context | None = None,
+        context: Context[Any] | None = None,
     ) -> PolicyDecision:
         """Compute the effective governance decision for a module.
 

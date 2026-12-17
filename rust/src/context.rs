@@ -246,7 +246,7 @@ impl Identity {
         self.issuer.as_deref()
     }
 
-    fn lineage(&self) -> impl Iterator<Item = &Self> {
+    pub(crate) fn lineage(&self) -> impl Iterator<Item = &Self> {
         std::iter::successors(Some(self), |identity| identity.on_behalf_of())
     }
 
@@ -543,7 +543,11 @@ impl<T: Default> Context<T> {
     where
         T: Clone,
     {
-        let caller_id = self.call_chain.last().cloned();
+        let caller_id = self
+            .call_chain
+            .last()
+            .cloned()
+            .or_else(|| self.caller_id.clone());
         let mut call_chain = self.call_chain.clone();
         call_chain.push(target_module_id.to_string());
 
@@ -849,6 +853,14 @@ impl<T: Default> Context<T> {
     #[must_use]
     pub fn idempotency_key(&self) -> Option<&str> {
         self.runtime.idempotency_key.as_deref()
+    }
+
+    pub(crate) fn idempotency_key_for_invocation(&self) -> Option<&str> {
+        if self.runtime.idempotency_key_depth == Some(self.call_chain.len()) {
+            self.idempotency_key()
+        } else {
+            None
+        }
     }
 
     /// Derive a context carrying an opaque per-invocation idempotency key.

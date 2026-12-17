@@ -94,3 +94,17 @@ class TestContextKey:
         key: ContextKey[int] = ContextKey("test")
         with pytest.raises(AttributeError):
             key.name = "changed"  # type: ignore[misc]
+
+def test_context_key_ownership_fixture() -> None:
+    from conformance.canonical_fixtures import load_fixture
+
+    for case in load_fixture("context_key_ownership.json")["test_cases"]:
+        key: ContextKey[int] = ContextKey(case["key"])
+        ctx = Context.create()
+        expected = case["expected"]
+        assert key.exists(ctx) is expected["exists_before"]
+        assert key.get(ctx) == expected["value_before"]
+        key.set(ctx, case["value"])
+        assert key.get(ctx) == expected["value_after_set"]
+        key.delete(ctx)
+        assert key.exists(ctx) is expected["exists_after_delete"]

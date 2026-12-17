@@ -40,8 +40,21 @@
       "id": "gate_fires_pending",
       "approval_handler_configured": true,
       "module_requires_approval": true,
+      "optional_audit": true,
       "approval_result": {"status": "pending", "approved_by": null, "reason": null, "approval_id": "req-abc123", "metadata": {"review_channel": "ops"}},
-      "expected": {"gate_invoked": true, "outcome": "error", "error_code": "APPROVAL_PENDING", "approval_correlation_id": "review-public-id"}
+      "expected": {
+        "gate_invoked": true,
+        "outcome": "error",
+        "error_code": "APPROVAL_PENDING",
+        "approval_correlation_id": "review-public-id",
+        "audit_record": {
+          "outcome": "error",
+          "error_code": "APPROVAL_PENDING",
+          "approval_status": "pending",
+          "execution_state": "not_executed"
+        },
+        "invocation_status": "pending_approval"
+      }
     },
     {
       "id": "required_pending_audit_needs_confirmation",

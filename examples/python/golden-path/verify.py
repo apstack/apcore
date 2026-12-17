@@ -156,16 +156,22 @@ async def main() -> None:
         mcp_client, _ = build_app(notebook, audit)
         cleanup.push_async_callback(mcp_client.shutdown)
         mcp_reviews = InMemoryApprovalStore()
-        mcp_id, mcp_token = await verify_mcp(build_mcp(mcp_client, mcp_reviews), notebook, mcp_reviews)
+        mcp_id, mcp_token = await verify_mcp(build_mcp(mcp_client, audit, mcp_reviews), notebook, mcp_reviews)
 
     records = audit.records
     assert sum(record.error_code == "ACL_DENIED" and record.module_id == RESTRICTED for record in records) == 2
     archive_records = [record for record in records if record.module_id == ARCHIVE]
-    for phase, outcome in (("outcome", "approval_pending"), ("intent", None), ("outcome", "ok")):
+    for phase, outcome, error_code in (
+        ("outcome", "error", "APPROVAL_PENDING"),
+        ("intent", None, None),
+        ("outcome", "ok", None),
+    ):
         assert {
             record.approval_correlation_id
             for record in archive_records
-            if record.phase == phase and (outcome is None or record.outcome == outcome)
+            if record.phase == phase
+            and (outcome is None or record.outcome == outcome)
+            and record.error_code == error_code
         } == {direct_id, mcp_id}
     assert all(record.trace_id for record in records)
     assert all(token not in repr(records) for token in (direct_token, mcp_token))

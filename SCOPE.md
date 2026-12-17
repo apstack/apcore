@@ -18,7 +18,7 @@
 > How can one application capability retain identical schema validation, authorization, approval, redaction, and audit semantics when called from direct code, CLI, HTTP, MCP, A2A, or future edge bridges?
 
 **Answer**:
-> Require `input_schema`, `output_schema`, and `description`, then enforce a single unbypassable in-memory Policy Enforcement Point (PEP) pipeline for validation, two-phase authorization, snapshot-bound single-use approval, redaction, middleware, and unified audit across Python, TypeScript, and Rust.
+> Require `input_schema`, `output_schema`, and `description`, then enforce a single unbypassable in-memory Policy Enforcement Point (PEP) pipeline for validation, two-phase authorization, snapshot-bound single-use approval, redaction, typed execution hooks, and unified audit across Python, TypeScript, and Rust.
 
 **Layering (`apcore` vs. `apcore-kit`)**:
 ```text

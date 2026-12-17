@@ -21,8 +21,8 @@ conformance:
       - preflight_check_reporting
       - timeout_cancellation
       - canonicalize_name
-    cases: 61
-    passed: 61
+    cases: 60
+    passed: 60
     failed: 0
     skipped: 0
     report:
@@ -32,7 +32,7 @@ conformance:
   known_deviations:
     - feature: Full fixture verification
       spec: Conformance §5.3
-      reason: Only the seven issue-123 fixtures and the bare-name fixture are counted; full Level 1 and Level 2 fixture verification is not certified.
+      reason: This assessment counts five issue-123 fixtures and one canonical-name fixture. Level 1 or 2 certification requires a complete case-level report.
       severity: major
     - feature: Schema migration
       spec: §13.4

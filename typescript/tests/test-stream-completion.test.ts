@@ -3,6 +3,7 @@ import { InMemoryAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Type } from '@sinclair/typebox';
+import { jsonSchemaToTypeBox } from '../src/schema/loader-pure.js';
 import { describe, expect, it, vi } from 'vitest';
 import { APCore as GovernedAPCore } from '../src/client.js';
 import { InMemoryAuditSink, type AuditRecord } from '../src/audit.js';
@@ -297,6 +298,24 @@ describe('streamWithCompletion', () => {
     });
   });
 
+  it('reports an unacknowledged outcome audit when a consumer closes after a chunk', async () => {
+    const client = GovernedAPCore.inMemory({
+      authorizer: new AllowAllAuthorizer(),
+      auditSink: { record: entry => ({ acknowledged: entry.phase === 'intent' }) },
+    });
+    await client.register(moduleId, {
+      ...moduleDefinition,
+      async *stream() { yield { nested: { a: 1 } }; },
+    });
+    const stream = client.streamWithCompletion(moduleId);
+    await expect(stream.chunks.next()).resolves.toMatchObject({ done: false });
+    await expect(stream.close()).rejects.toMatchObject({ code: 'AUDIT_POST_COMMIT_FAILED' });
+    await expect(stream.completion).resolves.toMatchObject({
+      reason: 'failed', auditStatus: 'post_commit_failed', errorCode: 'AUDIT_POST_COMMIT_FAILED',
+      retryable: false,
+    });
+  });
+
   it('does not start validation or produce output when the audit reservation fails', async () => {
     const client = GovernedAPCore.inMemory({
       authorizer: new AllowAllAuthorizer(),
@@ -411,6 +430,8 @@ interface CompletionCase {
       'timeout_during_after' | 'cancel_during_after';
     chunks: Chunk[];
     max_merge_depth?: number;
+    retryable_error?: boolean;
+    output_schema?: Record<string, unknown>;
   };
   expected: {
     reason: StreamCompletionReason;
@@ -418,6 +439,10 @@ interface CompletionCase {
     output_validation: StreamStepOutcome;
     middleware_after: StreamStepOutcome;
     error_code: string | null;
+    retryable?: boolean;
+    commit_state?: string;
+    execution_state?: string;
+    audit_status?: string;
     execution_count: number;
     chunks: Chunk[];
   };
@@ -471,7 +496,9 @@ describe('conformance: governed stream_completion', () => {
       const module = {
         ...moduleDefinition,
         execute,
-        outputSchema: input.validation === 'pass' ? Type.Object({}) : Type.Object({ value: Type.Integer() }),
+        outputSchema: input.output_schema === undefined
+          ? input.validation === 'pass' ? Type.Object({}) : Type.Object({ value: Type.Integer() })
+          : jsonSchemaToTypeBox(input.output_schema),
       };
       await client.register(moduleId, input.mode === 'fallback' ? module : {
         ...module,
@@ -480,7 +507,7 @@ describe('conformance: governed stream_completion', () => {
           yield* chunks;
           if (input.action === 'timeout_after_first') await blocked;
           if (input.action === 'fail_after_first' || input.action === 'recover_after_first') {
-            throw new ModuleExecuteError(moduleId, 'stream failure');
+            throw new ModuleExecuteError(moduleId, 'stream failure', { retryable: input.retryable_error });
           }
         },
       });
@@ -512,6 +539,12 @@ describe('conformance: governed stream_completion', () => {
       expect(completion.outputValidation).toEqual(expected.output_validation);
       expect(completion.middlewareAfter).toEqual(expected.middleware_after);
       expect(completion.errorCode).toEqual(expected.error_code);
+      if ('commit_state' in expected) expect(completion.commitState).toBe(expected.commit_state);
+      if ('retryable' in expected) {
+        expect(completion.retryable).toBe(expected.retryable);
+        expect(completion.executionState).toBe(expected.execution_state);
+        expect(completion.auditStatus).toBe(expected.audit_status);
+      }
       expect(executionCount).toEqual(expected.execution_count);
       expect(actualChunks).toEqual(expected.chunks);
     } finally {
@@ -520,4 +553,37 @@ describe('conformance: governed stream_completion', () => {
       if (timed) vi.useRealTimers();
     }
   });
+});
+
+
+it('records deliberate consumer close as cancellation and closes resources accordingly', async () => {
+  const registry = new Registry();
+  const audit = new InMemoryAuditSink();
+  const close = vi.fn();
+  let observedCancellation = false;
+  const { createInjectKey } = await import('../src/resources.js');
+  await registry.register(moduleId, {
+    ...moduleDefinition,
+    async *stream(_inputs: unknown, context: Context) {
+      try {
+        yield { nested: { a: 1 } };
+        yield { nested: { a: 2 } };
+      } finally {
+        observedCancellation = context.cancelToken?.isCancelled ?? false;
+      }
+    },
+  });
+  const executor = new Executor({
+    registry, authorizer: new AllowAllAuthorizer(), auditSink: audit,
+    resourceFactories: [{ injectKey: createInjectKey('stream-resource'), open: () => ({ value: {}, close }) }],
+  });
+  const receipt = executor.streamWithCompletion(moduleId, {});
+  await expect(receipt.chunks.next()).resolves.toMatchObject({ done: false });
+  await receipt.close();
+  expect(await receipt.completion).toMatchObject({
+    reason: 'consumer_closed', moduleOutcome: 'cancelled', moduleErrorCode: 'EXECUTION_CANCELLED',
+  });
+  expect(observedCancellation).toBe(true);
+  expect(audit.records.at(-1)).toMatchObject({ outcome: 'cancelled', errorCode: 'EXECUTION_CANCELLED' });
+  expect(close).toHaveBeenCalledWith('cancelled');
 });

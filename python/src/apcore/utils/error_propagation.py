@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from apcore.errors import ModuleError, ModuleExecuteError
 
@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 __all__ = ["propagate_error"]
 
 
-def propagate_error(error: Exception, module_id: str, context: Context) -> ModuleError:
+def propagate_error(error: Exception, module_id: str, context: Context[Any]) -> ModuleError:
     """Wrap a raw exception into a standardized ModuleError (Algorithm A11).
 
     If the error is already a ModuleError, enriches it with trace context.

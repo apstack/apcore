@@ -14,234 +14,86 @@
 
 **MCP tells an agent what it *can* call. apcore decides whether *this* call — with these arguments, by this identity — should run at all, and leaves evidence that it did.**
 
-Think of `apcore` as a shared safety and validation checkpoint between callers (AI agents, FastAPI/Django endpoints, CLIs, internal code) and the real actions inside your Python app:
-
-- **SaaS & support copilots** — Validate arguments automatically and block `destructive` / `requires_approval` actions until approved.
-- **Existing Python backends → MCP / CLI / A2A** — Wrap existing functions with `@client.module` or zero-code YAML bindings so every entry point shares the exact same ACL, approval, and audit rules.
-- **Safe multi-step automation** — Default-deny `caller_id → target_id` ACLs, call-depth / cycle guards, `x-sensitive` log redaction, and W3C `trace_id` propagation.
-
 ```bash
 pip install apcore
 ```
 
+## Quick start
+
+Register a refund capability, check that it requires approval, then run it with
+an in-memory approval handler. The final call verifies that validation rejects
+a zero amount. Use automatic approval only for local demonstrations.
+
+<!-- executable-example: quick-start -->
+
 ```python
-from apcore import APCore
+from typing import Annotated
 
-client = APCore()
+from apcore import (
+    APCore, APCoreOptions, AllowAllAuthorizer, ApprovalDeniedError,
+    InMemoryApprovalHandler, InMemoryAuditSink, SchemaValidationError,
+)
+from pydantic import Field
 
-@client.module(id="billing.refund", description="Issue a refund for an order", destructive=True)
-def refund(order_id: str, amount_cents: int) -> dict:
+authorizer = AllowAllAuthorizer()
+audit_sink = InMemoryAuditSink()
+client = APCore(options=APCoreOptions(authorizer=authorizer, audit_sink=audit_sink))
+
+
+@client.module(
+    id="billing.refund",
+    description="Issue a refund for an order",
+    destructive=True,
+)
+def refund(order_id: str, amount_cents: Annotated[int, Field(ge=1)]) -> dict:
     return {"refunded": order_id, "amount_cents": amount_cents}
 
-# Every call passes through schema validation, ACL, approval, middleware, and tracing:
-# - No approval handler configured -> blocked with APPROVAL_DENIED
-# - Invalid arguments              -> rejected with SCHEMA_VALIDATION_ERROR
-client.call("billing.refund", {"order_id": "ord-1", "amount_cents": 2500})
+
+# 1. Destructive modules fail closed until an approval handler is attached.
+try:
+    client.call("billing.refund", {"order_id": "ord-1", "amount_cents": 2500})
+    raise AssertionError("expected ApprovalDeniedError")
+except ApprovalDeniedError as err:
+    print(f"Blocked without handler: {err.code}")
+
+# 2. Configure approval for calls through the same registry.
+client = APCore(options=APCoreOptions(
+    registry=client.registry,
+    authorizer=authorizer,
+    audit_sink=audit_sink,
+    approval_handler=InMemoryApprovalHandler(default_decision="approved"),
+))
+
+# 3. Valid calls run and return validated output.
+result = client.call("billing.refund", {"order_id": "ord-1", "amount_cents": 2500})
+assert result == {"refunded": "ord-1", "amount_cents": 2500}
+print(result)
+
+# 4. Invalid inputs are rejected before your function ever executes.
+try:
+    client.call("billing.refund", {"order_id": "ord-1", "amount_cents": 0})
+    raise AssertionError("expected SchemaValidationError")
+except SchemaValidationError as err:
+    print(f"Rejected invalid input: {err.code}")
 ```
 
 New to apcore? Follow the **[5-Minute Getting Started Guide](https://apcore.apstack.org/getting-started/)** or read **[Why apcore?](https://apcore.apstack.org/POSITIONING/)**.
 
-## Highlights
+## Core API
 
-- **Enforced contracts** — Pydantic models or JSON Schema Draft 2020-12 validated automatically on inputs and outputs; `@client.module` decorators and zero-code YAML bindings.
-- **Runtime governance** — Behavioral annotations (`readonly`, `destructive`, `requires_approval`, `idempotent`, `open_world`), default-deny pattern ACLs, fail-closed sync/async approval gates with `ExecutionPolicy`, and call-depth / circular-call guards.
-- **Middleware & observability** — Onion-model middleware (including `CircuitBreakerMiddleware`), W3C Trace Context spans, Prometheus-ready metrics (`render_prometheus_metrics`), `x-sensitive` redaction, event bus, and `system.*` introspection modules.
-- **Async & extensibility** — Seamless sync/async bridging, streaming, background `AsyncTaskManager`, multi-class discovery, and pluggable stores (`TaskStore`, `ObservabilityStore`, `AuditStore`, `ArtifactStore`).
+| Component | Responsibility |
+|---|---|
+| `APCore` | Register and invoke capabilities in an explicit application instance |
+| `Registry` | Resolve module versions, replace registrations and track active generations |
+| `Executor` | Validate inputs, authorize calls, enforce approval and settle outcomes |
+| `Context` | Carry identity, cancellation, trace information and call scope |
+| `Authorizer` | Evaluate access before and after input validation |
+| `ApprovalHandler` | Request approval, verify a grant and consume it once |
+| `AuditSink` | Acknowledge intent and outcome records |
 
-## API Overview
-
-**Core**
-
-| Class | Description |
-|-------|-------------|
-| `APCore` | High-level client -- register modules, call, stream, validate |
-| `Registry` | Module storage -- discover, register, get, list |
-| `Executor` | Execution engine -- call with middleware pipeline, ACL, approval |
-| `Context` | Request context -- trace ID, identity, call chain, cancel token |
-| `Config` | Configuration -- load from YAML, get/set values, namespace-partitioned Config Bus |
-| `Identity` | Caller identity -- id, type, roles, attributes |
-| `FunctionModule` | Wrapped function module created by `@module` decorator |
-
-**Access Control & Approval**
-
-| Class | Description |
-|-------|-------------|
-| `ACL` | Access control -- rule-based caller/target authorization |
-| `ApprovalHandler` | Pluggable approval gate protocol |
-| `AlwaysDenyHandler` / `AutoApproveHandler` / `CallbackApprovalHandler` | Built-in approval handlers |
-| `ExecutionPolicy` / `PolicyRule` | Execution-time governance overrides (#76) -- force/exempt approval, `gate_destructive`, `strict` fail-closed |
-
-**Middleware**
-
-| Class | Description |
-|-------|-------------|
-| `Middleware` | Pipeline hooks -- before/after/on_error interception |
-| `BeforeMiddleware` / `AfterMiddleware` | Single-phase middleware adapters |
-| `LoggingMiddleware` from `apcore_kit.runtime` | Structured logging middleware |
-| `RetryMiddleware` | Automatic retry with backoff |
-| `ErrorHistoryMiddleware` | Records errors into ErrorHistory |
-| `PlatformNotifyMiddleware` | Emits events on error rate/latency spikes |
-| `ObsLoggingMiddleware` from `apcore_kit.ops` | Observability-aware structured logging middleware |
-| `CircuitBreakerMiddleware` | Circuit breaker keyed on `(module_id, caller_id)` (OPEN/CLOSED/HALF_OPEN) |
-
-**Schema**
-
-| Class | Description |
-|-------|-------------|
-| `SchemaLoader` | Load schemas from YAML or native types |
-| `SchemaValidator` | Validate data against schemas |
-| `SchemaExporter` | Generic JSON Schema export and strict conversion (`export_generic`, `to_strict_schema`); provider-specific projections (MCP, OpenAI, Anthropic) live in the APCore Kit MCP adapter |
-| `RefResolver` | Resolve `$ref` references in JSON Schema |
-
-**Observability**
-
-| Class | Description |
-|-------|-------------|
-| `TracingMiddleware` | Distributed tracing with span export |
-| `BatchSpanProcessor` | Non-blocking OTEL span export with configurable queue (`from apcore.observability import BatchSpanProcessor`) |
-| `MetricsMiddleware` / `MetricsCollector` | Call count, latency, error rate metrics |
-| `ContextLogger` from `apcore_kit.ops` | Context-aware structured logging with `RedactionConfig` |
-| `ErrorHistory` | Min-heap error ring buffer with SHA-256 fingerprint deduplication |
-| `UsageCollector` | Per-module usage statistics, trends, and Prometheus export |
-| `UsageMiddleware` | Per-call usage tracking middleware |
-| `TraceContext` | W3C Trace Context propagation (traceparent/tracestate) |
-| `InMemoryExporter` | Span exporter that stores spans in memory |
-| `StdoutExporter` | Span exporter that writes spans to stdout |
-| `render_prometheus_metrics` | Renders Prometheus exposition text from `MetricsCollector` and optional `UsageCollector` (`from apcore.observability import render_prometheus_metrics`); use `create_prometheus_server` from `apcore_kit.toolkit` (APCore Kit) for HTTP serving |
-
-**Events & Extensions**
-
-| Class | Description |
-|-------|-------------|
-| `EventEmitter` | Event system -- subscribe, emit, flush |
-| `AsyncTaskManager` | Background module execution with pluggable `TaskStore`, retry, and reaper |
-| `TaskStore` / `InMemoryTaskStore` | Pluggable async task persistence backend |
-| `RetryPolicy` / `BackoffStrategy` | **Deprecated** — per-task retry configuration. Use `RetryConfig` for cross-language field-name parity. |
-| `CancelToken` | Cooperative cancellation token |
-| `BindingLoader` | Load modules from YAML binding files |
-| `ErrorCodeRegistry` | Central registry for structured error codes |
-| `ErrorFormatterRegistry` | Surface-specific error formatter registry (MCP, A2A, CLI adapters) |
-
-**Name canonicalization**
-
-`canonicalize_name()` converts a bare ASCII name into one canonical segment,
-retaining the original for display and audit. It rejects Unicode rather than
-dropping or transliterating characters and returns a diagnostic instead of
-throwing for invalid strings. `normalize_to_canonical_id()` remains the
-non-repairing A02 module-ID converter. The name `system` is a valid segment;
-reserved namespace enforcement and name collisions belong to registration
-and scanning, not this utility.
-
-```python
-from apcore import canonicalize_name
-
-source_name = " HTTP / UserProfile "
-result = canonicalize_name(source_name)
-if result.error is None:
-    print({"original_name": result.original_name, "canonical_name": result.canonical_name})
-else:
-    print({"original_name": result.original_name, "error": result.error.value})
-```
-
-## Cross-Language Parity Notes
-
-The Python, TypeScript, and Rust SDKs share contracts for background tasks,
-extensions, circuit breaking, Prometheus metrics, and error recovery. Their
-`AsyncTaskManager` accepts a pluggable `TaskStore` and ships with an in-memory
-backend.
-
-Each SDK withholds module-level preflight and preview when the ACL denies
-access. The result includes the failed ACL check. A permitted call can receive
-module-level preflight and preview even if schema validation fails.
-
-See the [Python changelog](./CHANGELOG.md) for release history.
-
-Intentional cross-language differences (e.g. Python's synchronous `call()` ergonomics,
-the legacy/deprecated `RetryPolicy`/`BackoffStrategy` aliases that exist only in Python,
-and the module-level convenience functions) are documented inline in the relevant feature
-specs as "Cross-language note" admonitions in the canonical protocol repo
-([apcore/docs/features](https://github.com/apstack/apcore/tree/main/docs/features)).
-Anything that differs across SDKs without such a note is drift, not a feature.
-
-## Configuration
-
-### Config Bus and Namespace Registration
-
-`Config` doubles as an ecosystem-level Config Bus. Any package can register a named namespace with optional JSON Schema validation, env prefix, and default values:
-
-```python
-from apcore import Config
-
-# Register a namespace (class-level, shared across all Config instances)
-Config.register_namespace(
-    "my_plugin",
-    schema={"type": "object", "properties": {"timeout_ms": {"type": "integer"}}},
-    env_prefix="MY_PLUGIN__",
-    defaults={"timeout_ms": 5000},
-)
-
-# Load config as usual
-config = Config.load("project.yaml")
-
-# Namespace-aware access
-timeout = config.get("my_plugin.timeout_ms")   # dot-path with namespace resolution
-subtree = config.namespace("my_plugin")          # full subtree as dict
-
-# Typed access
-config.get_typed("my_plugin.timeout_ms", int)
-
-# Mount an external source (no unified YAML required)
-config.mount("my_plugin", from_dict={"timeout_ms": 3000})
-
-# Introspect registered namespaces
-names = Config.registered_namespaces()
-```
-
-### Built-in Namespaces
-
-apcore pre-registers three namespaces that promote its existing flat config keys:
-
-| Namespace | Env prefix | Keys |
-|-----------|-----------|------|
-| `observability` | `APCORE_OBSERVABILITY` | tracing, metrics, logging, error_history, platform_notify |
-| `obs` | `APCORE_OBS` | redaction.regex_patterns, redaction.sensitive_keys, redaction.replacement |
-| `sys_modules` | `APCORE_SYS` | events.thresholds.error_rate, events.thresholds.latency_p99_ms |
-
-### Environment Variable Conventions
-
-| Pattern | When to use | Example |
-|---------|------------|---------|
-| `APCORE_KEY_NAME` | Override a flat top-level apcore key (existing convention) | `APCORE_EXECUTOR_DEFAULT__TIMEOUT=5000` |
-| `APCORE_NAMESPACE` prefix | Override keys inside a registered namespace | `APCORE_OBSERVABILITY_TRACING_ENABLED=true` |
-| Custom prefix declared in `register_namespace` | Third-party packages with their own prefix | `MY_PLUGIN__TIMEOUT_MS=3000` |
-
-The longest-prefix-match dispatch algorithm ensures that `APCORE_OBSERVABILITY_TRACING_ENABLED` routes to the `observability` namespace (not to a core flat key). Within each namespace, a single `_` maps to `.` and `__` maps to a literal `_`.
-
-### New Error Codes (0.15.0)
-
-| Code | Meaning |
-|------|---------|
-| `CONFIG_NAMESPACE_DUPLICATE` | A namespace with this name is already registered |
-| `CONFIG_NAMESPACE_RESERVED` | The namespace name is reserved (`_config`, `apcore`) |
-| `CONFIG_ENV_PREFIX_CONFLICT` | Two namespaces share the same env prefix |
-| `CONFIG_MOUNT_ERROR` | Failed to load or parse a mounted config source |
-| `CONFIG_BIND_ERROR` | Failed to deserialize a namespace subtree into the requested type |
-| `ERROR_FORMATTER_DUPLICATE` | A formatter for this surface is already registered |
-
-### Event Type Names
-
-Canonical event type names use dot-namespaced identifiers. `apcore.*` is reserved for core framework events; adapter packages use their own prefix (e.g., `apcore-mcp.*`).
-
-| Canonical name | Emitted by |
-|---------------|-----------|
-| `apcore.module.toggled` | `system.control.toggle_feature` |
-| `apcore.health.recovered` | `PlatformNotifyMiddleware` (error rate recovery) |
-| `apcore.config.updated` | `system.control.update_config` |
-| `apcore.module.reloaded` | `system.control.reload_module` |
-
-> **v0.18.0 — legacy aliases removed.** Listeners that previously subscribed to
-> `module_health_changed` or `config_changed` will no longer receive events.
-> Migrate subscriptions to the canonical names above.
+Use [APCore Kit](https://github.com/apstack/apcore-kit) for configuration files,
+discovery, ACL rules, background tasks and exporters. See the
+[runtime profiles](https://apcore.apstack.org/guides/runtime-profiles/) for host assembly.
 
 ## Documentation
 
@@ -283,23 +135,7 @@ The default approval gate rejects approval-required calls when no `ApprovalHandl
 python -m pip install --group dev -e .
 ```
 
-## Quick Start
-
-### Simple usage (Global Client)
-
-For simple scripts or prototypes, you can use the global `apcore` functions:
-
-```python
-import apcore
-
-@apcore.module(id="math.add", description="Add two integers")
-def add(a: int, b: int) -> int:
-    return a + b
-
-# Directly call it
-result = apcore.call("math.add", {"a": 10, "b": 5})
-print(result)  # {'result': 15}
-```
+## More examples
 
 ### Simplified Client (Recommended)
 
@@ -370,28 +206,6 @@ result = client.call("weather", {"city": "Tokyo"})
 
 > **Note:** Dict schemas are strictly validated against JSON Schema Draft 2020-12 at the module boundary with the same `SCHEMA_VALIDATION_ERROR` wire contract as Pydantic models. Use Pydantic models when you want typed Python model ergonomics.
 
-### Add middleware
-
-```python
-from apcore_kit.runtime import LoggingMiddleware
-
-client.use(LoggingMiddleware())
-```
-
-
-### Access control
-
-```python
-from apcore import ACL, ACLRule, Executor, Registry
-
-registry = Registry()
-acl = ACL(rules=[
-    ACLRule(callers=["admin.*"], targets=["*"], effect="allow", description="Admins can call anything"),
-    ACLRule(callers=["*"], targets=["admin.*"], effect="deny", description="Others cannot call admin modules"),
-])
-executor = Executor(registry=registry, acl=acl)
-```
-
 ## Examples
 
 The `examples/` directory contains runnable demos:
@@ -420,23 +234,6 @@ def greet(name: str, greeting: str = "Hello") -> dict:
 
 result = client.call("greet", {"name": "Alice"})
 print(result)  # {'message': 'Hello, Alice!'}
-```
-
----
-
-### `global_client` — Minimal global client usage
-
-No explicit initialization needed — use the default global client directly.
-
-```python
-import apcore
-
-@apcore.module(id="math.add")
-def add(a: int, b: int) -> int:
-    return a + b
-
-result = apcore.call("math.add", {"a": 10, "b": 5})
-print(result)  # {'result': 15}
 ```
 
 ---
@@ -548,16 +345,6 @@ class SendEmailModule:
 ```
 
 ---
-
-### `decorated_add` — `@module` decorator for simple functions
-
-```python
-from apcore.decorator import module
-
-@module(description="Add two integers", tags=["math", "utility"])
-def add(a: int, b: int) -> int:
-    return a + b
-```
 
 ## Development
 

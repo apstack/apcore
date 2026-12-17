@@ -47,6 +47,9 @@ impl Module for FixtureModule {
     }
 
     fn output_schema(&self) -> Value {
+        if let Some(schema) = self.input.get("output_schema") {
+            return schema.clone();
+        }
         if self.input["validation"] == "pass" {
             json!({"type": "object"})
         } else {
@@ -88,7 +91,11 @@ impl Module for FixtureModule {
             }
             match input["action"].as_str() {
                 Some("fail_after_first" | "recover_after_first") => {
-                    yield Err(ModuleError::new(ErrorCode::ModuleExecuteError, "producer failed"));
+                    let mut error = ModuleError::new(ErrorCode::ModuleExecuteError, "producer failed");
+                    if let Some(retryable) = input["retryable_error"].as_bool() {
+                        error = error.with_retryable(retryable);
+                    }
+                    yield Err(error);
                 }
                 Some("timeout_after_first" | "block_after_first") => cancel_token.cancelled().await,
                 Some("panic_after_first") => panic!("private fixture panic payload"),
@@ -251,6 +258,17 @@ async fn run_fixture_case(case: &Value) {
         "{id}"
     );
     assert_eq!(result["error_code"], expected["error_code"], "{id}");
+    if expected.get("commit_state").is_some() {
+        assert_eq!(result["commit_state"], expected["commit_state"], "{id}");
+    }
+    if expected.get("retryable").is_some() {
+        assert_eq!(result["retryable"], expected["retryable"], "{id}");
+        assert_eq!(
+            result["execution_state"], expected["execution_state"],
+            "{id}"
+        );
+        assert_eq!(result["audit_status"], expected["audit_status"], "{id}");
+    }
     assert_eq!(json!(error), expected["error_code"], "{id}");
     assert_eq!(json!(received), expected["chunks"], "{id}");
     assert_eq!(

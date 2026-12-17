@@ -42,6 +42,7 @@ from apcore.errors import (
     ErrorCodeCollisionError,
     ErrorCodeRegistry,
     ErrorCodes,
+    InvalidInputError,
     ModuleError,
     ModuleTimeoutError,
     PolicyEvaluationError,
@@ -57,6 +58,27 @@ from apcore.resources import (
     ResourceScope,
     RollbackResult,
 )
+
+
+from conformance.canonical_fixtures import load_fixture
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", load_fixture("public_entry_targets.json")["test_cases"], ids=lambda case: case["id"])
+async def test_public_entry_target_contract(case: dict[str, Any]) -> None:
+    registry = Registry()
+    module = _EchoModule(ModuleAnnotations(readonly=True, open_world=case.get("live_open_world", False)))
+    declared = case.get("descriptor_annotations")
+    registry.register("pub.read", module, metadata={"annotations": declared} if declared else None)
+    grants = (
+        (PublicOpenWorldGrant("pub.read", case["grant_version"], "read-api"),)
+        if "grant_version" in case else ()
+    )
+    entry = _public_bound(registry, tuple(case["allowed_targets"]), grants=grants)
+    expected = case["expected"]
+    assert bool(entry.discover().items) is expected["allowed"]
+    outcome = await entry.invoke("pub.read", {})
+    assert (outcome.status == "succeeded") is expected["allowed"]
 
 
 class _EchoModule:
@@ -145,6 +167,25 @@ def _public_bound(
 # ---------------------------------------------------------------------------
 # Entry / BoundEntry findings
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_remote_readiness_requires_an_open_executor_with_the_same_scope_and_registry() -> None:
+    registry = Registry()
+    registry.register("read.ok", _EchoModule(ModuleAnnotations(readonly=True, open_world=False)))
+    entry = _public_bound(registry, ("read.ok",))
+    assert entry.remote_governance_ready
+    assert entry.allows_target("read.ok")
+    assert not entry.allows_target("read.other")
+    outcome = await entry.invoke("read.ok", {}, invocation_id="review-invocation")
+    assert outcome.invocation_id == "review-invocation"
+
+    mismatched = BoundEntry(registry=Registry(), executor=entry.executor, scope=entry.scope)
+    assert not mismatched.remote_governance_ready
+    await entry.close()
+    assert not entry.remote_governance_ready
+    with pytest.raises(ModuleError):
+        entry.allows_target("read.ok")
 
 
 def test_bound_entry_discover_public_filters_without_total_count_crash() -> None:
@@ -1100,3 +1141,294 @@ async def test_context_idempotency_key_is_audited_and_not_inherited_by_children(
     assert child.idempotency_key is None
     explicit = parent.child("target.mod", idempotency_key="idem-child")
     assert explicit.idempotency_key == "idem-child"
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_replace_refreshes_descriptor_from_candidate_and_explicit_overrides(explicit: bool) -> None:
+    class Tagged(_EchoModule):
+        def __init__(self, name: str, approval: bool) -> None:
+            super().__init__(ModuleAnnotations(requires_approval=approval), description=name)
+            self.tags = [name]
+
+    registry = Registry()
+    metadata = {"description": "host", "tags": [], "annotations": {"requires_approval": True}} if explicit else {}
+    registry.register("demo.swap", Tagged("old", True), version="2.0.0", metadata=metadata)
+    registry.replace("demo.swap", Tagged("new", False))
+    descriptor = registry.get_definition("demo.swap")
+    assert descriptor is not None
+    assert descriptor.version == "2.0.0"
+    assert descriptor.description == ("host" if explicit else "new")
+    assert descriptor.tags == ([] if explicit else ["new"])
+    assert descriptor.annotations is not None
+    assert descriptor.annotations.requires_approval is explicit
+    executor = Executor(registry, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink())
+    result = await executor.invoke("demo.swap", {})
+    if explicit:
+        assert result.error and result.error.code == "APPROVAL_DENIED"
+    else:
+        assert result.output == {"ok": True, "inputs": {}}
+
+
+def test_threshold_capacity_counts_modules_across_metrics() -> None:
+    from apcore.perception import AlertEvent, ThresholdAlertObserver
+
+    alerts: list[AlertEvent] = []
+    observer = ThresholdAlertObserver(on_alert=alerts.append, min_calls=1, latency_threshold_ms=10, max_modules=1)
+    for mid in ("demo.one", "demo.one", "demo.two", "demo.one"):
+        observer.record_outcome(mid, is_error=True, duration_ms=20)
+    assert [(a.module_id, a.metric) for a in alerts] == [
+        (mid, metric)
+        for mid in ("demo.one", "demo.two", "demo.one")
+        for metric in ("error_rate", "avg_latency_ms")
+    ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_observer_measures_only_execution_and_intent_is_zero(stream: bool) -> None:
+    clock = FakeClock(0)
+    audit: list[tuple[str, int]] = []
+    durations: list[float] = []
+
+    class Timed(_EchoModule):
+        async def execute(self, inputs: dict[str, Any], context: Context[Any]) -> dict[str, Any]:
+            clock.advance(20)
+            return {"ok": True}
+
+    def authorize(request: Any) -> AccessDecision:
+        clock.advance(5)
+        return AccessDecision(verdict="allow")
+
+    class Probe:
+        async def record(self, entry: AuditRecord) -> AuditAck:
+            audit.append((entry.phase, entry.duration_ms))
+            if entry.phase == "outcome":
+                clock.advance(50)
+            return AuditAck(acknowledged=True)
+
+        def observe(self, snapshot: dict[str, Any]) -> None:
+            durations.append(snapshot["duration_ms"])
+
+    registry = Registry()
+    registry.register("demo.timed", Timed())
+    executor = Executor(
+        registry, clock=clock, authorizer=CallbackAuthorizer(authorize), audit_sink=Probe(), outcome_observers=[Probe()]
+    )
+    if stream:
+        assert [chunk async for chunk in executor.stream("demo.timed", {})] == [{"ok": True}]
+    else:
+        assert await executor.call_async("demo.timed", {}) == {"ok": True}
+    assert durations == [20]
+    assert audit == [("intent", 0), ("outcome", 30)]
+
+
+def test_replace_uses_registered_approval_override_even_after_descriptor_edits() -> None:
+    registry = Registry()
+    overrides = {"annotations": {"requires_approval": True}}
+    registry.register("demo.approve", _EchoModule(), metadata=overrides)
+    overrides["annotations"]["requires_approval"] = False
+    old = registry.get_definition("demo.approve")
+    assert old is not None
+    old.metadata["annotations"]["requires_approval"] = False
+    registry.replace("demo.approve", _EchoModule())
+    updated = registry.get_definition("demo.approve")
+    assert updated and updated.annotations and updated.annotations.requires_approval
+
+
+def test_replace_validates_candidates_before_publication() -> None:
+    class MissingSchemas:
+        def execute(self, inputs: Any, context: Any) -> Any:
+            return inputs
+
+    class Validator:
+        def validate(self, module: Any) -> list[str]:
+            return ["rejected"] if module.description == "blocked" else []
+
+    registry = Registry()
+    registry.set_validator(Validator())
+    original = _EchoModule()
+    registry.register("demo.swap", original)
+    handle = registry.current_generation_handle("demo.swap")
+    invalid = _EchoModule()
+    invalid.output_schema = {"type": "invalid"}
+    for candidate in (MissingSchemas(), invalid, _EchoModule(description="blocked")):
+        with pytest.raises(InvalidInputError):
+            registry.register("demo.other", candidate)
+        with pytest.raises(InvalidInputError):
+            registry.replace("demo.swap", candidate)
+        assert registry.current_generation_handle("demo.swap") == handle
+        assert registry.get("demo.swap") is original
+    registry.replace("demo.swap", _EchoModule())
+
+
+def test_nested_registration_overrides_are_isolated_across_replacements() -> None:
+    registry = Registry()
+    example = {"title": "first", "inputs": {"a": [1]}, "output": {}}
+    registry.register("demo.swap", _EchoModule(), metadata={"examples": [example]})
+    example.pop("title")
+    descriptor = registry.get_definition("demo.swap")
+    assert descriptor and descriptor.metadata["examples"][0].pop("title") == "first"
+    descriptor.examples[0].inputs["a"].append(2)
+    for _ in range(2):
+        descriptor = registry.get_definition("demo.swap")
+        assert descriptor and descriptor.examples[0].inputs == {"a": [1]}
+        assert descriptor.metadata["examples"][0]["title"] == "first"
+        registry.replace("demo.swap", _EchoModule())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["call", "stream", "begin", "before_begin"])
+@pytest.mark.parametrize("timeout", [True, False])
+async def test_pending_acquisition_retains_capacity_until_cleanup(kind: str, timeout: bool) -> None:
+    clock = FakeClock(0)
+    token = CancelToken()
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+    events: list[str] = []
+
+    class Permit:
+        def record_outcome(self, facts: Any) -> None:
+            events.append(facts.execution_state)
+
+        def release_capacity(self) -> None:
+            events.append("release")
+
+    class Guard:
+        def acquire(self, view: Any) -> Permit:
+            return Permit()
+
+    class Lease:
+        value = {}
+
+        async def close(self, reason: str) -> None:
+            events.append(reason)
+
+    class Factory:
+        inject_key = InjectKey("res", dict)
+        depends_on = ()
+
+        async def open(self, scope: ResourceScope, resources: Mapping[Any, Any]) -> Lease:
+            if kind != "begin":
+                entered.set()
+                await resume.wait()
+            return Lease()
+
+    class Transaction:
+        inject_key = InjectKey("tx", dict)
+        depends_on = ()
+
+        async def begin(self, scope: ResourceScope, resources: Mapping[Any, Any]) -> Any:
+            entered.set()
+            await resume.wait()
+            return await _events_uow_factory(events).begin(scope, resources)
+
+    registry = Registry()
+    module = _StreamModule()
+    registry.register("demo.pending", module)
+    handle = registry.current_generation_handle("demo.pending")
+    executor = Executor(
+        registry, clock=clock, authorizer=AllowAllAuthorizer(), audit_sink=InMemoryAuditSink(),
+        admission_guards=[Guard()], resource_factories=[Factory()],
+        unit_of_work_factory=Transaction() if kind in {"begin", "before_begin"} else None,
+        settings=ExecutorSettings(default_timeout_ms=50),
+    )
+    context = Context.create(clock=clock, cancel_token=token)
+    expected = "MODULE_TIMEOUT" if timeout else "EXECUTION_CANCELLED"
+
+    async def invoke() -> Any:
+        if kind == "stream":
+            stream = executor.stream_with_completion("demo.pending", {}, context)
+            with pytest.raises(ModuleError) as caught:
+                await anext(stream.chunks)
+            assert caught.value.code == expected
+            return await stream.completion()
+        result = await executor.invoke("demo.pending", {}, context)
+        assert result.error and result.error.code == expected
+        assert result.recovery and result.recovery.action == "reconcile"
+        return result
+
+    task = asyncio.create_task(invoke())
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        if timeout:
+            clock.advance(50)
+        else:
+            token.cancel("caller_cancelled")
+        result = await asyncio.wait_for(asyncio.shield(task), 1)
+        assert result.execution_state == "unknown" and result.retryable is False
+        assert result.commit_state == {"begin": "unknown", "before_begin": "not_started"}.get(kind, "not_applicable")
+        assert registry.active_leases(handle) == 1
+        assert events == ["unknown"]
+    finally:
+        resume.set()
+        await asyncio.wait_for(executor.wait_for_active_attempts(), 1)
+    assert registry.active_leases(handle) == 0
+    assert module.calls == 0
+    assert events == ["unknown"] + (["begin", "rollback"] if kind == "begin" else []) + [
+        "timeout" if timeout else "cancelled", "release",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", load_fixture("idempotency_key_ownership.json")["test_cases"], ids=lambda case: case["id"]
+)
+async def test_nested_invocation_uses_only_its_explicit_idempotency_key(case: dict[str, Any]) -> None:
+    class Inner(_EchoModule):
+        async def execute(self, inputs: dict[str, Any], context: Context[Any]) -> dict[str, Any]:
+            return {"key": context.idempotency_key}
+
+    class Outer(_EchoModule):
+        async def execute(self, inputs: dict[str, Any], context: Context[Any]) -> dict[str, Any]:
+            return {
+                "outer": context.idempotency_key,
+                "implicit": (await ex.invoke("mod.inner", {}, context)).idempotency_key,
+                "explicit": (await ex.invoke(
+                    "mod.inner", {}, context.child("mod.inner", idempotency_key=case["child_key"])
+                )).idempotency_key,
+            }
+
+    sink = InMemoryAuditSink()
+    reg = Registry()
+    reg.register("mod.outer", Outer())
+    reg.register("mod.inner", Inner())
+    ex = Executor(reg, authorizer=AllowAllAuthorizer(), audit_sink=sink)
+    output = await ex.call_async("mod.outer", {}, Context.create(idempotency_key=case["parent_key"]))
+    expected = case["expected"]
+    assert output == expected
+    assert [record.idempotency_key for record in sink.records if record.module_id == "mod.inner"] == [
+        expected["implicit"], expected["implicit"], expected["explicit"], expected["explicit"],
+    ]
+
+
+@pytest.mark.parametrize("case", load_fixture("registry_replacement_overrides.json")["test_cases"], ids=lambda case: case["id"])
+def test_registry_replacement_preserves_overrides(case: dict[str, Any]) -> None:
+    registry = Registry()
+    module_id = "demo.reload"
+    registry.register(module_id, _EchoModule(), metadata=case["registration_overrides"])
+    for _ in range(2):
+        replacement = _EchoModule()
+        replacement.input_schema = case["replacement_schema"]
+        registry.commit_replace(registry.begin_reload(module_id), replacement)
+        descriptor = registry.get_definition(module_id)
+        assert descriptor and descriptor.annotations is not None
+        expected = case["expected"]
+        assert descriptor.annotations.requires_approval is expected["requires_approval"]
+        assert descriptor.metadata["labels"] == expected["labels"]
+        assert (descriptor.input_schema == case["replacement_schema"]) is expected["uses_replacement_schema"]
+
+
+def test_direct_executor_rejects_discarding_audit_sink() -> None:
+    from apcore.audit import NoopAuditSink
+
+    with pytest.raises(ModuleError) as error:
+        Executor(Registry(), audit_sink=NoopAuditSink())
+    assert error.value.code == "CONFIG_INVALID"
+
+
+@pytest.mark.asyncio
+async def test_governance_state_includes_default_destructive_gate() -> None:
+    reg = Registry()
+    reg.register_internal("system.control.fixture", _EchoModule(ModuleAnnotations(destructive=True)))
+    executor = Executor(reg, audit_disabled=True, local_zero_config=True)
+    assert executor.governance_state().all_control_modules_require_approval
+    assert (await executor.validate_async("system.control.fixture", {})).requires_approval

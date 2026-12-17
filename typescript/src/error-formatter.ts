@@ -6,7 +6,7 @@
  * formatter is registered for the given adapter.
  */
 
-import { ModuleError } from './errors.js';
+import type { ModuleError } from './errors.js';
 import { ErrorFormatterDuplicateError } from './errors.js';
 
 export interface ErrorFormatter {

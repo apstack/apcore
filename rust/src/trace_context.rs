@@ -465,7 +465,9 @@ impl TraceContext {
             trace_id,
             parent_id,
             trace_flags,
-            tracestate: vec![],
+            tracestate: lookup_header_ci(headers, "tracestate")
+                .map(|value| parse_tracestate(value))
+                .unwrap_or_default(),
         })
     }
 
@@ -477,15 +479,8 @@ impl TraceContext {
     /// is optional, and malformed entries within it are silently dropped per
     /// W3C §3.3.1.
     pub fn extract_context(headers: &HashMap<String, String>) -> Option<TraceContext> {
-        let mut traceparent = Self::extract(headers)?;
-        let tracestate = lookup_header_ci(headers, "tracestate")
-            .map(|v| parse_tracestate(v))
-            .unwrap_or_default();
-        // Mirror the tracestate on the TraceParent so callers that only carry
-        // the parsed TraceParent forward (per the unified Context.create
-        // contract) still see the inbound vendor state. Kept identical on the
-        // wrapping TraceContext for backward-compatible field access.
-        traceparent.tracestate.clone_from(&tracestate);
+        let traceparent = Self::extract(headers)?;
+        let tracestate = traceparent.tracestate.clone();
         Some(TraceContext {
             traceparent,
             tracestate,

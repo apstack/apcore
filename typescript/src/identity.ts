@@ -129,12 +129,17 @@ function principal(identity: Identity): [string | null, string, string] {
   return [identity.issuer ?? null, identity.type, identity.id];
 }
 
-function authorityChain(identity: Identity): unknown[] {
-  const chain: unknown[] = [];
-  for (let actor: Identity | undefined = identity; actor !== undefined; actor = actor.onBehalfOf) {
-    chain.push([principal(actor), sortedSet(actor.roles), actor.scopes ?? null]);
+/** @internal Traverse the current actor and its delegating ancestors. */
+export function identityLineage(identity: Identity | null | undefined): Identity[] {
+  const chain: Identity[] = [];
+  for (let actor = identity; actor != null; actor = actor.onBehalfOf) {
+    chain.push(actor);
   }
   return chain;
+}
+
+function authorityChain(identity: Identity): unknown[] {
+  return identityLineage(identity).map((actor) => [principal(actor), sortedSet(actor.roles), actor.scopes ?? null]);
 }
 
 /** @internal Resolve the native authority key without dispatching to a caller override. */

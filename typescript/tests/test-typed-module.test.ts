@@ -388,3 +388,16 @@ describe('APCore.define', () => {
     });
   });
 });
+
+
+it('previews a typed handle through governed validation without dispatch', async () => {
+  const client = APCore.inMemory({ authorizer: new AllowAllAuthorizer(), auditSink: new InMemoryAuditSink() });
+  const { input, output } = schemas();
+  const execute = vi.fn(() => ({ total: '2' }));
+  const preview = vi.fn(() => ({ changes: [] }));
+  const bound = await client.define({ id, description: 'Quote', input, output, inputSchema: wireInput,
+    outputSchema: wireOutput, execute, preview });
+  await expect(bound.preview({ units: '2' })).resolves.toEqual({ changes: [] });
+  expect(preview).toHaveBeenCalledOnce();
+  expect(execute).not.toHaveBeenCalled();
+});

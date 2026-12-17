@@ -43,9 +43,14 @@ export type {
   LifecycleModuleReport,
   LifecycleOperation,
   LifecycleReport,
+  ModuleReloader,
+  ReloadOptions,
   ShutdownOptions,
   UnregisterOptions,
 } from './lifecycle.js';
 export { resolveInvocationOutcome, toConformanceProjection } from './outcome.js';
 export { ExecutionPolicy, PolicyRule } from './policy.js';
 export { Registry, type GenerationHandle, type RegistryOptions, type SlotReloadReservation } from './registry/registry.js';
+
+
+export type { SlotReloadReservation as ReloadReservation } from './registry/registry.js';

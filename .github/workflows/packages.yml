@@ -2,6 +2,15 @@ name: Core distribution verification
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'python/**'
+      - 'typescript/**'
+      - 'rust/**'
+      - 'docs/**'
+      - 'conformance/**'
+      - '.github/workflows/package*.yml'
 
 permissions:
   contents: read

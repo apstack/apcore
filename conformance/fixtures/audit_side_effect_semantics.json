@@ -133,7 +133,9 @@
       "expected": {
         "secret_in_audit": false,
         "sensitive_redacted": true,
-        "has_correlation_id": true
+        "has_correlation_id": true,
+        "module_starts": 1,
+        "error_code": null
       }
     }
   ]

@@ -65,6 +65,30 @@ impl<I, O> TypedHandle<I, O> {
     }
 }
 
+impl<I: Serialize, O> TypedHandle<I, O> {
+    /// Validate the serialized input through the client's governed preflight.
+    pub async fn validate(
+        &self,
+        client: &APCore,
+        input: I,
+        context: Option<&Context<Value>>,
+    ) -> Result<crate::module::PreflightResult, ModuleError> {
+        let input = encode(&input, "encode_handle_input").map_err(ModuleError::invalid_input)?;
+        client.validate(self.module_id, &input, context).await
+    }
+
+    /// Return only the changes disclosed by governed preflight.
+    pub async fn preview(
+        &self,
+        client: &APCore,
+        input: I,
+        context: Option<&Context<Value>>,
+    ) -> Result<crate::module::PreviewResult, ModuleError> {
+        let result = self.validate(client, input, context).await?;
+        Ok(crate::module::PreviewResult::new(result.predicted_changes))
+    }
+}
+
 impl<I: Serialize, O: DeserializeOwned> TypedHandle<I, O> {
     /// Serialize input, invoke the governed module, and decode its result.
     pub async fn invoke(

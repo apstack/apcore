@@ -15,13 +15,20 @@ export class ContextKey<T> {
 
   /** Return the value for this key, or `defaultValue` if absent. */
   get(ctx: Context, defaultValue?: T): T | undefined {
+    if (!this.exists(ctx)) return defaultValue;
     const val = ctx.data[this.name];
     return val !== undefined ? (val as T) : defaultValue;
   }
 
   /** Store `value` under this key in context.data. */
   set(ctx: Context, value: T): void {
-    ctx.data[this.name] = value;
+    if (this.exists(ctx)) {
+      ctx.data[this.name] = value;
+      return;
+    }
+    Object.defineProperty(ctx.data, this.name, {
+      value, enumerable: true, configurable: true, writable: true,
+    });
   }
 
   /** Remove this key from context.data (no-op if absent). */
@@ -31,7 +38,7 @@ export class ContextKey<T> {
 
   /** Return true if this key is present in context.data. */
   exists(ctx: Context): boolean {
-    return this.name in ctx.data;
+    return Object.hasOwn(ctx.data, this.name);
   }
 
   /** Create a sub-key with `{name}.{suffix}`. */

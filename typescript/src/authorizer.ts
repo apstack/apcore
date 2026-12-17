@@ -132,21 +132,27 @@ export class CallbackAuthorizer implements Authorizer {
 }
 
 export class StaticAllowlistAuthorizer implements Authorizer {
-  private readonly _allowed: Set<string>;
+  private readonly _allowed: ReadonlyMap<string | null, ReadonlySet<string>>;
 
   constructor(allowedPairs: Iterable<readonly [string | null, string]>) {
-    this._allowed = new Set();
+    const allowed = new Map<string | null, Set<string>>();
     for (const [callerId, moduleId] of allowedPairs) {
-      this._allowed.add(`${callerId ?? '<null>'}::${moduleId}`);
+      let modules = allowed.get(callerId);
+      if (modules === undefined) {
+        modules = new Set();
+        allowed.set(callerId, modules);
+      }
+      modules.add(moduleId);
     }
+    this._allowed = allowed;
   }
 
-  private _key(callerId: string | null, moduleId: string): string {
-    return `${callerId ?? '<null>'}::${moduleId}`;
+  private _matches(callerId: string | null, moduleId: string): boolean {
+    return this._allowed.get(callerId)?.has(moduleId) ?? false;
   }
 
   async authorize(request: AuthorizationRequest): Promise<AccessDecision> {
-    if (this._allowed.has(this._key(request.callerId, request.moduleId))) {
+    if (this._matches(request.callerId, request.moduleId)) {
       return Object.freeze({ verdict: 'allow' as const, ruleId: 'static_allowlist' });
     }
     return Object.freeze({
@@ -161,7 +167,7 @@ export class StaticAllowlistAuthorizer implements Authorizer {
     _descriptor: ModuleDescriptor,
     context: Context,
   ): VisibilityDecision {
-    if (this._allowed.has(this._key(context.callerId, moduleId))) {
+    if (this._matches(context.callerId, moduleId)) {
       return Object.freeze({ visible: true, accessHint: 'allowed' as const });
     }
     return Object.freeze({ visible: false, accessHint: 'denied' as const });

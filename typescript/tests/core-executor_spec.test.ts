@@ -26,7 +26,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { NoopAuditSink as LocalTestAuditSink } from '../src/audit.js';
+import { InMemoryAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { AllowAllAuthorizer as LocalTestAuthorizer } from '../src/authorizer.js';
 import { CancelToken } from '../src/cancel.js';
 import { Context, Identity } from '../src/context.js';
