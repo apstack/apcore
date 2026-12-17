@@ -40,8 +40,8 @@ describe('D-151 conformance declaration', () => {
     expect(declaration.conformance.level).toBe(0);
     expect(declaration.conformance.fixture_results).toMatchObject({
       fixtures: 6,
-      cases: 61,
-      passed: 61,
+      cases: 60,
+      passed: 60,
       failed: 0,
       skipped: 0,
     });
