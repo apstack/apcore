@@ -12,8 +12,8 @@ conformance:
   assessment_scope: issue-123-regressions-and-canonical-name
   fixture_results:
     fixtures: 6
-    cases: 61
-    passed: 61
+    cases: 60
+    passed: 60
     failed: 0
     skipped: 0
     report: tests/conformance/test_issue123_contracts.py

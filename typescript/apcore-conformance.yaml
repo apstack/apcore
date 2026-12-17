@@ -21,8 +21,8 @@ conformance:
       - preflight_check_reporting
       - timeout_cancellation
       - canonicalize_name
-    cases: 61
-    passed: 61
+    cases: 60
+    passed: 60
     failed: 0
     skipped: 0
     report:

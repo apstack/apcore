@@ -974,6 +974,8 @@
         "ephemeral_modules.json#register_internal_rejects_an_ephemeral_id"
       ],
       "kit_tests": {
+        "python": ["tests/toolkit/test_registry_canonical_id.py::test_discovery_refuses_reserved_ephemeral_ids"],
+        "typescript": ["tests/toolkit/discovery-metadata.test.ts::rejects reserved ephemeral IDs during filesystem discovery"],
         "rust": [
           "tests/toolkit/discovery_regressions.rs::discovery_that_derives_an_ephemeral_id_fails"
         ]

@@ -62,25 +62,7 @@ def _module(contract: dict[str, Any]) -> Any:
     return Probe()
 
 
-_DISCOVERY_SOURCE = """from pydantic import BaseModel
-class Input(BaseModel):
-    pass
-class Output(BaseModel):
-    ok: bool
-class Probe:
-    input_schema = Input
-    output_schema = Output
-    description = "Ephemeral discovery probe"
-    def execute(self, inputs, context):
-        return {"ok": True}
-"""
-
-
-@pytest.mark.parametrize(
-    "case",
-    [case for case in EPHEMERAL["test_cases"] if case["id"] != "discovery_that_derives_an_ephemeral_id_fails"],
-    ids=lambda case: case["id"],
-)
+@pytest.mark.parametrize("case", EPHEMERAL["test_cases"], ids=lambda case: case["id"])
 def test_ephemeral_modules(case: dict[str, Any]) -> None:
     """D-148, protocol §2.5.1: standard bootstrap, real registry, audit payload."""
     expected = _expect_keys(case, {"error_code", "events", "secret_absent"})
@@ -594,7 +576,7 @@ def test_d151_declaration_matches_verified_fixture_scope_and_package() -> None:
     results = conformance["fixture_results"]
     assert results["fixtures"] == len(results["fixture_names"]) == len(set(results["fixture_names"])) == 6
     cases = sum(len(load_fixture(name + ".json")["test_cases"]) for name in results["fixture_names"])
-    assert results["cases"] == results["passed"] == cases == 61
+    assert results["cases"] == results["passed"] == cases == 60
     assert results["failed"] == results["skipped"] == 0
     assert (root / results["report"]).is_file()
     assert len(results["reports"]) == 2

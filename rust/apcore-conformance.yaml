@@ -11,8 +11,8 @@ conformance:
   fixture_results:
     scope: issue-123-and-canonicalize-name
     fixtures: 6
-    cases: 61
-    passed: 61
+    cases: 60
+    passed: 60
     failed: 0
     skipped: 0
     report:

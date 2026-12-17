@@ -171,7 +171,7 @@ def mutate(value, alternatives: list | None = None, strategy: str = "sibling"):
 #: `expected_score`. The first version measured only `expected` and so silently
 #: skipped 37% of the corpus while reporting a confident number for the rest.
 #:
-#: The prefix is the WHOLE rule, deliberately. An earlier revision also counted
+#: The names are explicit. An earlier revision also counted
 #: `error_code`, which reads like an expectation and is one nowhere: in all 21
 #: cases that carry it — `error_codes.json`, `binding_errors.json` — it is the
 #: code being REGISTERED, an input. Mutating it changed what the test did rather
@@ -187,13 +187,14 @@ _EXTRA_EXPECTATION_KEYS: frozenset[str] = frozenset()
 def expectation_keys(case: dict) -> list[str]:
     """Top-level keys of `case` that state an expectation.
 
-    Anything spelled `expected` or `expected_*`, plus the small set above. A case
-    with none of them cannot be probed by mutation — it is reported rather than
+    This includes `governed_expected`, which some drivers use to override the
+    base `expected` block. A case without an expectation cannot be probed by mutation — it is reported rather than
     counted as passing, because "not measurable" and "measured and fine" are the
     two answers this whole exercise exists to keep apart.
     """
     return sorted(k for k in case
-                  if k == "expected" or k.startswith("expected_") or k in _EXTRA_EXPECTATION_KEYS)
+                  if k in {"expected", "governed_expected"}
+                  or k.startswith("expected_") or k in _EXTRA_EXPECTATION_KEYS)
 
 
 #: Files under `tests/` that are harnesses rather than drivers.

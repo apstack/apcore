@@ -40,6 +40,26 @@ class BatchProbeTests(unittest.TestCase):
             self.assertEqual(found, {"remaining"})
             self.assertEqual(path.read_text(), original)
 
+    def test_batch_mutates_governed_override_read_by_driver(self):
+        case = {"id": "governed", "expected": {"code": None}, "governed_expected": {"code": "DENIED"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "fixture.json"
+            backup = root / "backup.json"
+            original = json.dumps({"test_cases": [case]})
+            path.write_text(original)
+            backup.write_text(original)
+
+            def governed_driver(*_):
+                current = json.loads(path.read_text())["test_cases"][0]
+                failed = current["governed_expected"] != case["governed_expected"]
+                return failed, "short test summary info\nFAILED [governed]" if failed else "ok"
+
+            with patch.object(pinning, "run_drivers_verbose", side_effect=governed_driver):
+                result = pinning.batch_probe("python", root, [], path, backup, [case], "", "append")
+            self.assertEqual(result, {"governed"})
+            self.assertEqual(path.read_text(), original)
+
     def test_batch_restores_fixture_when_driver_raises(self):
         cases = [{"id": "case", "expected": True}]
         with tempfile.TemporaryDirectory() as tmp:

@@ -7,9 +7,8 @@
 import { AllowAllAuthorizer as LocalTestAuthorizer, DenyAllAuthorizer } from '../src/authorizer.js';
 import { InMemoryAuditSink as LocalTestAuditSink } from '../src/audit.js';
 import { legacyExecutorSettings } from './fixtures/node-host.js';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { Type } from '@sinclair/typebox';
 import yaml from 'js-yaml';
 import { describe, expect, it, vi } from 'vitest';
@@ -68,63 +67,53 @@ function contractedModule(contract: JsonObject): JsonObject {
 // D-148, PROTOCOL_SPEC §2.5.1: registry observations carry the contextual payload.
 describe('ephemeral_modules.json', () => {
   interface Operation {
-    op: string; module_id?: string; file?: string;
+    op: string; module_id: string;
     context?: { caller_id: string; identity: { id: string; type: string; roles: string[]; attrs: JsonObject } };
   }
   interface ExpectedEvent {
     event_type: string; module_id: string; payload?: JsonObject; payload_absent_keys?: string[]; identity_id?: string;
   }
   const data = fixture<{ operations: Operation[] }>('ephemeral_modules');
-  it('handles every canonical case and expected field', () => guardCases(data, 7, ['events', 'secret_absent', 'error_code']));
+  it('handles every canonical case and expected field', () => guardCases(data, 6, ['events', 'secret_absent', 'error_code']));
   for (const testCase of data.test_cases) {
     it(testCase.id, async () => {
-      const root = mkdtempSync(join(tmpdir(), 'apcore-ephemeral-'));
-      const registry = new Registry({ extensionsDir: root });
+      const registry = new Registry();
       const events: ObservationEvent[] = [];
-      const ids = new Set(testCase.input.operations.map((operation) => operation.module_id ?? operation.file?.replace(/\//g, '.')).filter(Boolean));
+      const ids = new Set(testCase.input.operations.map((operation) => operation.module_id).filter(Boolean));
       registry.addObserver((event) => {
         if (ids.has(event.moduleId ?? '') && ['registry.register', 'registry.unregister'].includes(event.eventType)) {
           events.push(event);
         }
       });
       let thrown: unknown;
-      try {
-        for (const operation of testCase.input.operations) {
-          let context: Context | undefined;
-          if (operation.context) {
-            const identity = operation.context.identity;
-            context = Context.create(new Identity(identity.id, identity.type, identity.roles, identity.attrs)).child(operation.context.caller_id).child('fixture.registry');
+      for (const operation of testCase.input.operations) {
+        let context: Context | undefined;
+        if (operation.context) {
+          const identity = operation.context.identity;
+          context = Context.create(new Identity(identity.id, identity.type, identity.roles, identity.attrs)).child(operation.context.caller_id).child('fixture.registry');
+        }
+        try {
+          switch (operation.op) {
+            case 'register': await registry.register(operation.module_id!, trivialModule(), null, null, { context }); break;
+            case 'unregister': registry.unregister(operation.module_id!, { context }); break;
+            case 'register_internal': registry.registerInternal(operation.module_id!, trivialModule()); break;
+            default: throw new Error(`Unhandled ephemeral operation ${operation.op}`);
           }
-          try {
-            switch (operation.op) {
-              case 'register': await registry.register(operation.module_id!, trivialModule(), null, null, { context }); break;
-              case 'unregister': registry.unregister(operation.module_id!, { context }); break;
-              case 'register_internal': registry.registerInternal(operation.module_id!, trivialModule()); break;
-              case 'discover': {
-                const file = join(root, `${operation.file}.ts`);
-                mkdirSync(dirname(file), { recursive: true });
-                writeFileSync(file, 'export default {description:"Ephemeral discovery",inputSchema:{type:"object"},outputSchema:{type:"object"},execute(){return {};}};\n');
-                await registry.discover();
-                break;
-              }
-              default: throw new Error(`Unhandled ephemeral operation ${operation.op}`);
-            }
-          } catch (error) { thrown = error; break; }
-        }
-        if ('error_code' in testCase.expected) expect(errorCode(thrown)).toBe(testCase.expected['error_code']);
-        else expect(thrown).toBeUndefined();
-        const expectedEvents = testCase.expected['events'] as ExpectedEvent[];
-        expect(events).toHaveLength(expectedEvents.length);
-        for (const [index, expectedEvent] of expectedEvents.entries()) {
-          const event = events[index];
-          expect(event.eventType).toBe(expectedEvent.event_type === 'apcore.registry.module_registered' ? 'registry.register' : 'registry.unregister');
-          expect(event.moduleId).toBe(expectedEvent.module_id);
-          for (const [key, value] of Object.entries(expectedEvent.payload ?? {})) expect(event.payload[key]).toEqual(value);
-          for (const key of expectedEvent.payload_absent_keys ?? []) expect(event.payload).not.toHaveProperty(key);
-          if (expectedEvent.identity_id) expect((event.payload['identity'] as JsonObject)['id']).toBe(expectedEvent.identity_id);
-        }
-        if ('secret_absent' in testCase.expected) expect(JSON.stringify(events.map((event) => event.payload))).not.toContain(testCase.expected['secret_absent']);
-      } finally { rmSync(root, { recursive: true, force: true }); }
+        } catch (error) { thrown = error; break; }
+      }
+      if ('error_code' in testCase.expected) expect(errorCode(thrown)).toBe(testCase.expected['error_code']);
+      else expect(thrown).toBeUndefined();
+      const expectedEvents = testCase.expected['events'] as ExpectedEvent[];
+      expect(events).toHaveLength(expectedEvents.length);
+      for (const [index, expectedEvent] of expectedEvents.entries()) {
+        const event = events[index];
+        expect(event.eventType).toBe(expectedEvent.event_type === 'apcore.registry.module_registered' ? 'registry.register' : 'registry.unregister');
+        expect(event.moduleId).toBe(expectedEvent.module_id);
+        for (const [key, value] of Object.entries(expectedEvent.payload ?? {})) expect(event.payload[key]).toEqual(value);
+        for (const key of expectedEvent.payload_absent_keys ?? []) expect(event.payload).not.toHaveProperty(key);
+        if (expectedEvent.identity_id) expect((event.payload['identity'] as JsonObject)['id']).toBe(expectedEvent.identity_id);
+      }
+      if ('secret_absent' in testCase.expected) expect(JSON.stringify(events.map((event) => event.payload))).not.toContain(testCase.expected['secret_absent']);
     });
   }
 });

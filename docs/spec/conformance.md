@@ -335,7 +335,7 @@ The following requirements are not met by the SDK implementations in this reposi
 
 ## 8. Conformance Test Fixtures
 
-The repository ships **70 cross-language fixture files** under `conformance/fixtures/` covering **855 test cases**. `conformance-integrity` checks these two numbers, §8.1's per-fixture counts and its Total row against the fixtures themselves. Each fixture is consumed by all three SDK test runners (§5.2). An SDK declaring a conformance level **MUST** pass every fixture whose tested feature is required at that level (§5.3).
+The repository ships **70 cross-language fixture files** under `conformance/fixtures/` covering **854 test cases**. `conformance-integrity` checks these two numbers, §8.1's per-fixture counts and its Total row against the fixtures themselves. Each fixture is consumed by all three SDK test runners (§5.2). An SDK declaring a conformance level **MUST** pass every fixture whose tested feature is required at that level (§5.3).
 
 The closed JSON `InvocationOutcome` projection validated by SDK outcome tests is defined by [`schemas/invocation-outcome.schema.json`](https://github.com/apstack/apcore/blob/main/schemas/invocation-outcome.schema.json).
 
@@ -358,7 +358,7 @@ The closed JSON `InvocationOutcome` projection validated by SDK outcome tests is
 | [`core_profile_governance`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/core_profile_governance.json) | 8 | Core Profile governance defaults and explicit overrides through public preflight and execution, including an injected Executor (spec §7.4 and §7.9) |
 | [`post_validation_policy`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/post_validation_policy.json) | 9 | Final argument policy, combined approval requirements, scoped resumption and stream producer gating (spec §7.4.1) |
 | [`capability_discovery`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/capability_discovery.json) | 14 | Caller-scoped visibility, conditional approval hints and schema lookup (spec §6.10) |
-| [`ephemeral_modules`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/ephemeral_modules.json) | 7 | `ephemeral.*`: one audit event per register / unregister under the standard bootstrap, the bare ID `ephemeral`, `INVALID_MODULE_ID` rejections (spec §2.5.1, D-148) |
+| [`ephemeral_modules`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/ephemeral_modules.json) | 6 | `ephemeral.*`: one audit event per register / unregister under the standard bootstrap, the bare ID `ephemeral`, `INVALID_MODULE_ID` rejections (spec §2.5.1, D-148) |
 | [`error_fingerprinting`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/error_fingerprinting.json) | 5 | Error fingerprint = SHA-256 of `code:module_id:normalized_message` for ErrorHistory dedup |
 | [`error_recovery_metadata`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/error_recovery_metadata.json) | 22 | `retryable` / `ai_guidance` / `user_fixable` / `suggestion` recovery metadata (spec §8) |
 | [`error_serialization`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/error_serialization.json) | 2 | `ModuleError.to_dict()` snake_case wire form (spec §8) |
@@ -413,7 +413,7 @@ The closed JSON `InvocationOutcome` projection validated by SDK outcome tests is
 | [`public_entry_targets`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/public_entry_targets.json) | 6 | Public entry checks live and registry-declared restrictions on discovery and invocation |
 | [`registry_replacement_overrides`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/registry_replacement_overrides.json) | 1 | Slot replacement keeps the original registration overrides and uses the replacement module schema |
 | [`static_allowlist_authorizer`](https://github.com/apstack/apcore/blob/main/conformance/fixtures/static_allowlist_authorizer.json) | 6 | The static authorizer grants the exact caller and module pairs supplied by the host for authorization and visibility |
-| **Total** | **855** | **70 fixtures** |
+| **Total** | **854** | **70 fixtures** |
 
 ### 8.2 Loading Fixtures from a Test Runner
 
