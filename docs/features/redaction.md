@@ -129,9 +129,9 @@ Without them a log line cannot be correlated with its trace, which is exactly wh
 
 ## Where redaction applies
 
-Core applies schema and configured redaction to the validated invocation snapshot used for approval and audit, and to the output snapshot after validation. Observer middleware receives the redacted values. The module itself receives business inputs.
+Core applies schema and configured redaction to the validated invocation snapshot used for approval and audit, and to the output snapshot after validation. Outcome observers receive the redacted values. The module itself receives business inputs.
 
-Kit applies corresponding rules to structured logs through `ContextLogger` and `ObsLoggingMiddleware`. See the [Kit observability reference](https://github.com/apstack/apcore-kit/blob/main/docs/spec/observability.md) for log configuration. A host can compile the YAML settings above into typed Core settings and use the same rules in its log adapter.
+Kit applies corresponding rules to structured logs through `ContextLogger` and `LoggingObserver`. See the [Kit observability reference](https://github.com/apstack/apcore-kit/blob/main/docs/spec/observability.md) for log configuration. A host can compile the YAML settings above into typed Core settings and use the same rules in its log adapter.
 
 For each field the protected-field check comes first, then the name rule, then the value rule for strings. The walk recurses into object and array values. The [default list](#default-sensitive_keys) applies when the host supplies no rules.
 
@@ -187,7 +187,7 @@ Use the in-memory redaction utility to apply custom rules to a JSON-shaped objec
 
 ## See also
 
-- [Observability](./observability.md) — `ContextLogger` and `ObsLoggingMiddleware`
+- [Observability](./observability.md) — `ContextLogger` and `LoggingObserver`
 - [Core Executor](./core-executor.md) — the pipeline steps that capture `redacted_inputs` / `redacted_output`
 - [Context Object](./context-object.md) — `redacted_inputs`, `redacted_output`
 - [Error History](./error-history.md) — records built from redacted data

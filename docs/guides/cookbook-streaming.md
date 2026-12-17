@@ -12,7 +12,7 @@ End-to-end recipe: a module that emits **partial output chunks** as it works (pr
 
 - A module produces output incrementally — LLM tokens, search hits, progress — and callers should see it as it arrives.
 - The final result is the deep merge of all chunks.
-- Middleware and output validation should apply once around the whole stream, not per chunk.
+- The final merged result must satisfy the module's output schema.
 
 ## When NOT to use this pattern
 
@@ -21,13 +21,15 @@ End-to-end recipe: a module that emits **partial output chunks** as it works (pr
 
 ## How a streamed call runs
 
-`client.stream()` runs the same pipeline steps as `call()` up to input validation, then:
+Governed streaming resolves, validates, and admits the invocation before the
+module starts. The executor yields each native chunk and merges it into the
+accumulator. After the last chunk, Step 10 validates the merged output and
+Step 11 settles the outcome and notifies read-only observers.
 
-1. Pulls chunks from the module's `stream()` one at a time and hands each to the caller as soon as it is produced. The generator only advances when the caller asks for the next chunk.
-2. Merges each chunk into an accumulator (recursive deep merge, see section 3).
-3. After the last chunk, runs output validation and the `after` middleware on the merged result.
-
-The chunks have already been delivered by step 3, so a failure there does **not** raise to the caller: the SDK logs a warning and, when events are enabled, emits `apcore.stream.post_validation_failed`. An error raised by the module mid-stream goes through `on_error` middleware as it does for `call()`.
+Use the [stream completion API](../features/streaming.md#observe-completion)
+when the caller needs the final validation result. Receiving chunks confirms
+delivery. Inspect the completion reason and output validation status before
+using the merged output as a validated result.
 
 ---
 
@@ -245,7 +247,7 @@ The accumulator starts as `{}` and each chunk is merged into it recursively:
 | an array | **replaces** the previous array — arrays are never concatenated |
 | `null` | overwrites with `null` (the key is not deleted) |
 
-Recursion stops at `stream.max_merge_depth` levels (default 32, set in `apcore.yaml`). At that depth the chunk's value replaces the previous one wholesale instead of being merged further. The algorithm is [A24 in algorithms.md](../spec/algorithms.md#a24-stream-chunk-aggregation).
+The default merge depth is 32. At the configured cap, object keys are assigned at that level. For other values, the incoming value replaces the previous value. The algorithm is [A24 in algorithms.md](../spec/algorithms.md#a24-stream-chunk-aggregation).
 
 To accumulate a growing list, re-emit the full list in every chunk (as the example does) or give each item its own key.
 
@@ -255,13 +257,13 @@ To accumulate a growing list, re-emit the full list in every chunk (as the examp
 |---------|---------|-----|
 | Yielding only the new items of an array | Merged result holds only the last chunk's items | Re-emit the full running list each chunk |
 | A chunk that is not an object | Stream fails with `GENERAL_INVALID_INPUT` (`details.code = STREAM_CHUNK_NOT_OBJECT`) | Yield objects only |
-| Merged result does not match `output_schema` | No exception — a warning is logged and `apcore.stream.post_validation_failed` is emitted | Make the final merged object valid; validate chunks inside `stream()` if consumers need per-chunk guarantees |
-| Consumer stops reading early | The generator is abandoned at its current `yield`; output validation and `after` middleware do not run | Put cleanup in a `finally` block in `stream()`; pass a `CancelToken` if the producer does work between yields ([Cooperative Cancellation](./cookbook-cancellation.md)) |
+| Merged result does not match `output_schema` | The completion reports an output validation failure | Make the final merged object valid; validate chunks inside `stream()` if consumers need per-chunk guarantees |
+| Consumer stops reading early | Closing the handle ends consumption and reports `consumer_closed` when no terminal outcome has settled | Put cleanup in a `finally` block in `stream()`; pass a `CancelToken` if the producer does work between yields ([Cooperative Cancellation](./cookbook-cancellation.md)) |
 | Not driving the iterator | No chunks are produced | `client.stream()` returns an iterator — consume it with `async for` / `for await` / `.next().await` |
 
 ## 5. Configuration
 
-Streaming needs no configuration. The one related key is `stream.max_merge_depth`. With tracing enabled (`observability.tracing.*`, see [Cookbook — Tracing and Redacted Logs](./cookbook-observability.md)) a streamed call produces one `apcore.module.execute` span covering the whole stream; there are no per-chunk spans.
+The Core executor supplies the merge-depth default through typed execution settings. Hosts configure the bound when assembling the executor and can attach their tracing provider at the transport boundary. See [Tracing and Redacted Logs](./cookbook-observability.md).
 
 ---
 

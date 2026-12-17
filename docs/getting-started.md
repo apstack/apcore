@@ -15,6 +15,9 @@ In 5 minutes, you will install an apcore SDK, define a governed business capabil
 
 ## 1. Installation
 
+These examples target the SDK version listed under [Current Versions](index.md#current-versions).
+Check its availability in your package registry before installing.
+
 === "Python"
 
     ```bash

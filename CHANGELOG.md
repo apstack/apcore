@@ -7,90 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [0.35.0] - 2026-12-11
+## [0.35.0] - 2026-12-17
 
 ### Added
 
-- Add the two-phase `Authorizer`, unified `AuditSink` / `AuditRecord`, typed
-  `ExecutorSettings`, deterministic clock, and pure-memory `perception/`
-  contracts across Python, TypeScript, and Rust.
-- Add the trusted official-layer error-code registration seam and the six
-  Phase 1 `0.35` conformance fixtures.
-- Export the perception fingerprint helpers from the TypeScript and Rust
-  `perception` entry points (`computeErrorFingerprint` /
-  `normalizeErrorMessage`, `compute_error_fingerprint` /
-  `normalize_message`) so all three SDKs expose the documented API.
+- Add a two-phase `Authorizer`, scope-bound single-use approval credentials, and
+  explicit entry binding for public, host-managed, and authorized calls.
+- Add a unified `AuditSink` and an invocation outcome contract covering execution,
+  commit, audit, retryability, and recovery state.
+- Add typed `ExecutorSettings`, deterministic clock and cancellation primitives,
+  and generation-scoped Registry leases and replacement.
+- Expose pure-memory perception, including TypeScript and Rust fingerprint
+  helpers, through the language SDKs.
 
 ### Changed
 
-- Protocol 2.0.0 draft revision 8 forwards the approval cutover to the
-  fixed 0.35 pipeline and documents separate verification, consumption
-  and public correlation.
+- Use a single fixed 11-step governed execution pipeline for calls and streams.
+  Use typed admission guards, resource and unit-of-work factories, and outcome
+  observers to extend execution at the relevant step.
+- Move host configuration, the official ACL rule engine, filesystem discovery,
+  system modules, event delivery, and external telemetry to APCore Kit.
+- Export Core schemas as JSON. Hosts can serialize the JSON envelope as YAML.
+- Align the SDKs and conformance fixtures with protocol 2.0.0 draft revision 8,
+  including the distinction between approval verification, consumption, and
+  public correlation.
 
-- Move the official ACL rule engine, YAML configuration, filesystem discovery,
-  system modules, observability exporters, and surface adapters to APCore Kit
-  `0.3.0`. Core keeps only the PEP pipeline, PDP interfaces, in-memory
-  registry, schema validation, and minimal stubs.
-- Retire the editable `Middleware` execution chain in the same generation.
-  It is **not** moved to Kit: `apcore::middleware`, the root re-exports
-  (`Middleware`, `MiddlewareHandle`, `MiddlewareRegistration`, the
-  `*Middleware` adapters and `TracingMiddleware`), and Kit's
-  `CircuitBreakerMiddleware` / `RetryMiddleware` / `LoggingMiddleware` are all
-  removed. Hosts express the same concerns through Step 8 `AdmissionGuard`,
-  Step 9 `ResourceFactory` / `UnitOfWorkFactory`, and Step 11
-  `OutcomeObserver`.
-- Replace the legacy `protocol-spec.md` ACL rule-engine sections with anchor-
-  preserving forwarding links to the Kit ACL rule engine specification.
-- Align the feature and guide pages with the new boundary: examples for
-  migrated host layers now use `apcore-kit`, retired subsystems point at their
-  replacement, and no page imports a symbol Core no longer ships.
-- Keep the structural `AclProvider` bridge and `Executor.set_acl` /
-  `setAcl` / `set_acl_provider` during the `0.35.0-rc.*` compatibility window;
-  Kit surfaces now consume the Core `Authorizer` instead. The bridge is removed
-  in `0.35.0` final.
-- Extend the legacy `ApprovalHandler` bridge through `0.35.0` under a dated
-  exception; removal target is `0.36.0`. CallPact and FlowVane no longer call
-  `set_acl`, and all three SDKs provide the governed store-backed approval
-  path.
-- Make Core schema export JSON-only. `export_schema` / `exportSchema` reject
-  non-JSON formats so Core carries no PyYAML/js-yaml dependency; hosts that need
-  YAML serialize the JSON envelope in Kit or their own layer.
+### Fixed
+
+- Bind authorization and approval to the final validated inputs and the active
+  registration generation. Separate the public correlation identifier from the
+  private resume credential.
+- Preserve cancellation reasons, generation ownership, and honest retry
+  dispositions across calls and streams. Settle audit and lifecycle state
+  independently of caller cancellation.
+- Align schema validation, redaction, and public outcomes across the three
+  SDKs. Verify the standalone Core distributions and their documentation
+  examples in CI.
 
 ### Removed
 
-- Remove the concrete Core ACL implementation, `ACLRuleError`,
-  `SysModuleRegistrationError`, `SysModulesDisabledError`, and their
-  framework error-code reservations.
-- Remove the public `apcore::middleware` module and its root re-exports,
-  including `Middleware`, `MiddlewareHandle`, `MiddlewareRegistration`,
-  `BeforeMiddleware`, `AfterMiddleware`, `OnErrorOutcome`, `RetrySignal`,
-  `TracingMiddleware`, and `SamplingStrategy`. The module, its
-  `MiddlewareManager`, and the editable `ExecutionStrategy` / `PipelineEngine`
-  / `Step` engine are deleted outright in every SDK: Python
-  (`builtin_steps.py`, the `pipeline` engine, `middleware/`), TypeScript
-  (`builtin-steps.ts`, the `pipeline` engine, `middleware/`), and Rust
-  (`builtin_steps.rs`, `middleware/`, the `pipeline` engine). `pipeline` now
-  exports only the `PipelineTrace` / `StepTrace` / `StepResult` /
-  `StrategyInfo` vocabulary the fixed governed engine emits. The
-  middleware/step/pipeline conformance tests are removed with them.
-- Remove the migrated ACL and system-module conformance fixtures and retire
-  the legacy middleware on-error recovery fixture from Core.
-- Move the 16 host configuration, ACL, binding, metadata, and system-module
-  schemas to `apcore-kit`; Core now ships only `module-schema`,
-  `module-schema-export`, and `artifact-ref`.
-- Remove the migrated and retired conformance fixtures from Core. The retired
-  editable pipeline and middleware fixtures (`pipeline_hardening.json`,
-  `pipeline_step_middleware.json`, `middleware_lifecycle.json`) are removed
-  with their drivers. Core now ships 60 JSON fixtures; the remaining 39 moved
-  fixtures plus `binding_yaml_canonical.yaml` live in `apcore-kit`.
-- Document every property of `schemas/invocation-outcome.schema.json`, link
-  the authoritative outcome projection from the conformance specification and
-  README, and align the feature and contract docs with the fixed governed
-  pipeline and the six new 0.35 Core error codes.
-- Remove the compatibility `registry.conflicts`, `registry.dependencies`, and
-  `middleware.context_namespace` modules. Conflict checks live in
-  `registry.validation`; dependency ordering and context namespace policy are
-  host/toolkit concerns.
+- Remove legacy assembly, global default clients, the `set_acl` compatibility
+  bridge, and the combined approval verification and consumption method.
+- Remove the editable middleware chain, `ExecutionStrategy` and
+  `PipelineEngine`. Retain the pipeline trace and outcome types.
+- Remove Core's host-only configuration, ACL, binding, and system-module
+  schemas. Keep the module, module export, artifact reference, and invocation
+  outcome schemas in Core.
+- Remove retired middleware fixtures and move host-only fixtures to Kit.
+  See the [Core conformance inventory](docs/spec/conformance.md#8-conformance-test-fixtures)
+  for the active fixtures.
 
 ---
 

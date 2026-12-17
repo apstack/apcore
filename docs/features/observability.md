@@ -130,4 +130,4 @@ Configure sampling and export in the application's telemetry SDK. A host adapter
 
 ## Logging
 
-Use Kit Ops for `ContextLogger` and `ObsLoggingMiddleware`. The host chooses the logger output, and structured invocation logs can use Core's redacted context data. See [Kit structured logging](https://apcore-kit.apstack.org/spec/observability/#2-structured-logging) and [Core redaction](./redaction.md).
+Use Kit Ops for `ContextLogger` and `LoggingObserver`. The host chooses the logger output, and structured invocation logs can use Core's redacted context data. See [Kit structured logging](https://apcore-kit.apstack.org/spec/observability/#2-structured-logging) and [Core redaction](./redaction.md).

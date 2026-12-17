@@ -5,16 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.35.0] - 2026-12-17
+
+### Added
+
+- Introduce a two-phase `Authorizer`, unified `AuditSink`, typed
+  `ExecutorSettings`, and scope-bound single-use approval credentials.
+- Add public entry binding, generation-scoped Registry leases, and the
+  fingerprint helpers `computeErrorFingerprint` and `normalizeErrorMessage`
+  through `apcore-js/perception`.
+
+### Changed
+
+- Use a single fixed governed pipeline for calls and streams. Use typed
+  admission guards, resource factories, unit-of-work factories, and outcome
+  observers for extension points.
+- Ship the portable SDK independently of Node host assembly, YAML parsing,
+  and filesystem discovery. Core schema export produces JSON.
+
+### Fixed
+
+- Align final-input approval binding, audit and retry reporting, stream
+  completion, and schema validation with the Python and Rust SDKs.
 
 ### Removed
 
-- Move the `apcore-js/compiler` and `apcore-js/discovery` entry points to `apcore-kit/toolkit`. Core drops its TypeScript compiler peer dependency.
-- Remove the `apcore-js/observability` implementation. Use `apcore-js/perception` for bounded in-memory history and alerts, and `apcore-kit/ops` for metrics, Prometheus text, and usage exports.
-- Remove `apcore-js/events` and the event delivery runtime from the Core distribution. Use `apcore-kit/runtime` for in-memory subscriptions, retry, and dead-letter delivery.
-- Remove the Executor's event sink option and setter. Use `Executor.addObserver` or Kit's `attachEventEmitter` to receive governance and stream observations.
-- Remove `apcore-js/config`. Use `apcore-kit/config` for YAML, namespace registration, and environment dispatch.
-- Remove `apcore-js/full` and the YAML peer. The npm build starts from the portable exports. Use Kit's `app`, `config`, and `toolkit` subpaths for Node host assembly.
+- Remove `apcore-js/full`, `apcore-js/config`, the editable middleware
+  chain, `setAcl`, and the combined approval bridge.
+- Move the compiler and filesystem discovery to `apcore-kit/toolkit`, event
+  delivery to `apcore-kit/runtime`, and host metrics and exports to
+  `apcore-kit/ops`. Compose Node hosts through `apcore-kit/app`.
 
 ## [0.34.1] - 2026-12-02
 

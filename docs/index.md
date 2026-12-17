@@ -214,14 +214,19 @@ Use a protocol SDK directly when a single protocol surface is all you need. Use 
 
 ## Current Versions
 
-| Component | Package | Stable | In development |
-|---|---|---|---|
-| Protocol specification | — | [`1.66.0`](https://github.com/apstack/apcore/blob/v0.33.0/docs/spec/protocol-spec.md) | [`2.0.0` draft revision 6](spec/protocol-spec.md) |
-| Python SDK | `apcore` | `0.34.0` | `0.35.0rc0` candidate |
-| TypeScript SDK | `apcore-js` | `0.34.0` | `0.35.0-rc.0` candidate |
-| Rust SDK | `apcore` | `0.34.0` | `0.35.0-rc.0` candidate |
+| Component | Version documented here | Package registry |
+|---|---|---|
+| Protocol specification | [`2.0.0` draft revision 8](spec/protocol-spec.md) | — |
+| Python SDK | `0.35.0` | [`apcore` on PyPI](https://pypi.org/project/apcore/) |
+| TypeScript SDK | `0.35.0` | [`apcore-js` on npm](https://www.npmjs.com/package/apcore-js) |
+| Rust SDK | `0.35.0` | [`apcore` on crates.io](https://crates.io/crates/apcore) |
 
-The Core SDKs in the `0.35.0-rc` line implement the protocol `2.0.0` draft and are the standard-library + reference-runtime candidate. [APCore Kit](https://apcore-kit.apstack.org/) (`apcore-kit` in all three languages) ships the host layers and the MCP, A2A, and CLI adapters, re-exports the same Core as `core`, and is versioned independently; the paired candidate declares the core range `>=0.35.0-rc.0,<0.36`.
+The package registries show which versions are available to install. For
+applications pinned to `0.34.1`, use the [tagged documentation](https://github.com/apstack/apcore/tree/v0.34.1/docs).
+
+[APCore Kit](https://apcore-kit.apstack.org/) provides the host layers and the MCP,
+A2A, and CLI adapters. It re-exports Core and declares its compatibility in
+its own package metadata.
 
 ---
 

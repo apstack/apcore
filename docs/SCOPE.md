@@ -124,7 +124,7 @@ Before adding any file, public API, or dependency to `apcore`, it **MUST** pass 
 |---|---|
 | **`core`** | Re-exports `apcore` SDK objects with identical runtime identity (`===`) |
 | **`config`** | `Config` YAML/ENV bus, official `ACL` rule engine (`ACLRule`, `acl_handlers`, `acl_loader`), `pipeline_config` (`mcp.pipeline` compiler) |
-| **`runtime`** | `AsyncTaskManager` & `TaskStore`, resilience middleware (`CircuitBreakerMiddleware`, `RetryMiddleware`, `LoggingMiddleware`), minimal in-memory `EventEmitter`, managed `hot_reload_drain` (`ModuleReloader` implementation) |
+| **`runtime`** | `AsyncTaskManager` & `TaskStore`, resilience extensions (`CircuitBreakerGuard` and outer retry drivers), minimal in-memory `EventEmitter`, managed `hot_reload_drain` (`ModuleReloader` implementation) |
 | **`ops`** | `system.*` control-plane modules (`health`, `manifest`, `usage`, `audit`, `identity`, in-memory `update_config`, in-memory `Toggle`), `MetricsCollector`, Prometheus exporter, `ContextLogger`, `UsageExporter`, optional storage persistence |
 | **`toolkit` & `packs`** | Deduplicated `BindingLoader` (metadata-only scan + direct register), file-based `SchemaLoader` & file `$ref` resolution, shared zero-heavy-dep `openai_strict` validator, basic filesystem discovery/scanner, OpenAPI importer, TypeScript `compiler`, Packs distribution |
 | **`app`** | Top-level full-stack host composition (`create_app` / `createApp`) wiring `config`, `runtime`, `ops`, and `toolkit` together without introducing inter-layer cycles |

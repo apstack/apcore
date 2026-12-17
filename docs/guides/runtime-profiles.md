@@ -4,7 +4,7 @@ description: "Choose the in-memory or full APCore runtime and migrate approval, 
 
 # Runtime Profiles
 
-> Start with the lightweight **in-memory** client; switch to the **full** assembly only when you need `apcore.yaml`, directory discovery, OTLP tracing, or built-in `system.*` modules.
+> Use the in-memory Core client for application capabilities. Compose a Kit host for YAML configuration, directory discovery, external telemetry, or `system.*` modules.
 
 ## Which profile should I pick?
 
@@ -13,7 +13,7 @@ description: "Choose the in-memory or full APCore runtime and migrate approval, 
 | Learning apcore, writing unit tests, registering modules in code, or running in a browser / edge / WASM runtime | **In-memory (default)** | `apcore` / `apcore-js` / default Rust features |
 | Running a service that loads `apcore.yaml`, scans `extensions/` or `acl/` files, exports OTLP traces, or enables `system.*` control modules | **Host assembly** | Python `apcore-kit[app]` · TypeScript `apcore-kit/app` · Rust `apcore-kit` (`features = ["app"]`) |
 
-The default Core Profile registers and runs modules in memory — including preflight, approval, cancellation, managed lifecycle, and streaming completion. Choose explicit extras or the full assembly when your application reads configuration or discovers modules from disk.
+The default Core Profile registers and runs modules in memory — including preflight, approval, cancellation, managed lifecycle, and streaming completion. Use Kit for configuration loading and filesystem discovery.
 
 ## Assemble the application
 
@@ -90,30 +90,25 @@ The default Core Profile registers and runs modules in memory — including pref
 
 The default gate rejects an approval-required call with `APPROVAL_DENIED` when
 the host has no handler. An effective `destructive` annotation also requires
-approval. Use the Executor's governance report on the running default or
-injected Executor to identify missing gates and approval coverage. When
-selecting a custom strategy for production, confirm that it includes the
-built-in approval step.
+approval. Use the Executor's governance report to check approval coverage. The
+fixed governed pipeline includes the approval step.
 
 The configuration file declares its own supported document version. Keep the
 document version for the configuration dialect your application uses.
 
-For Node hosts whose lifecycle hooks call back into the client after an
-`await`, the TypeScript full assembly provides per-instance async lifecycle
-context. Hosts that compose a custom Node assembly can supply
-`createNodeLifecyclePlugin()`.
+The Kit Node assembly supplies async lifecycle context for hooks. For custom
+assembly, use the Core Registry's typed lifecycle callbacks.
 
-To retain the earlier behavior during migration, set both `strict` and
-`gate_destructive` to false in the policy supplied to the Executor. Set
-`gate_destructive` alone to false to preserve strict enforcement of approval
-requirements from annotations, ACL decisions, and policy rules. See the
+Set `gate_destructive` to false to remove the default approval requirement for
+destructive operations. Explicit approval requirements from annotations,
+authorization decisions, and policy rules still apply. See the
 [approval system](../features/approval-system.md#execution-policy).
 
 ## Move host integrations
 
 | Existing use | Assembly |
 | --- | --- |
-| Prometheus HTTP server | Pass the Core text renderer to the Toolkit listener or the application's listener. See [Metrics and Usage](../features/metrics-and-usage.md#prometheus-export). |
+| Prometheus HTTP server | Use the Kit Ops metrics renderer with a host-owned listener. See [Metrics and Usage](../features/metrics-and-usage.md#prometheus-export). |
 | A2A event delivery | Supply the A2A adapter's subscriber factory to each host. Keep its existing `type: a2a` or filter delegate declaration. See [Subscriber Factories](../features/event-system.md#subscriber-factories). |
 | Provider tool exports | Use the MCP adapter for MCP tools and the provider converters shipped with it for OpenAI Chat, Responses, and Anthropic. OpenAI and Anthropic use hyphens in place of module ID dots. OpenAI uses strict schemas by default. |
 | Generic schema export | Use the Registry schema export. Pass the strict option to apply the shared strict conversion. See [Schema System](../features/schema-system.md). |

@@ -5,18 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.35.0] - 2026-12-17
+
+### Added
+
+- Introduce a two-phase `Authorizer`, unified `AuditSink`, typed
+  `ExecutorSettings`, and scope-bound single-use approval credentials.
+- Add public entry binding, deterministic clocks, generation-scoped Registry
+  leases, and bounded in-memory perception.
+
+### Changed
+
+- Use a single fixed governed pipeline for local calls, bound entries, and
+  streams. Configure cross-cutting behavior through typed admission guards,
+  resource factories, unit-of-work factories, and outcome observers.
+- Keep Core schema export JSON-only. Move YAML configuration, filesystem
+  discovery, and host composition to `apcore-kit`.
+
+### Fixed
+
+- Bind approval admission to the final validated arguments and registration
+  generation. Align audit outcomes, retryability, cancellation, and output
+  validation across calls and streams.
 
 ### Removed
 
-- Remove dependency extras from the Core distribution. Applications can select host layers through `apcore-kit`. Source-checkout development dependencies are in the `dev` dependency group.
-- Move Python host assembly from `apcore.full` to `apcore_kit.app.create_app`. Use Kit's `Config` and `create_discovery_registry` for filesystem discovery.
-- Move the background task manager, task store APIs, and `TaskStoreError` to `apcore_kit.runtime`. Core still reserves the `TASK_STORE_UNAVAILABLE` wire code.
-- Move `RetryConfig` and `RetryMiddleware` from Core's middleware package to `apcore_kit.runtime`.
-- Move the circuit breaker middleware and its error classes to `apcore_kit.runtime`. Core still reserves the circuit breaker wire error codes.
-- Remove `apcore.events` and the emitter setters on `Registry` and `Executor`. Use Core observers or connect the Kit runtime with `attach_event_emitter`.
-- Move `ErrorHistoryMiddleware` to `apcore.perception` and use the bounded in-memory `ErrorHistory` there.
-- Remove `apcore.observability` and the Registry metrics constructor argument. Use `apcore.perception` for in-memory perception and `apcore_kit.ops` for metrics, Prometheus, and usage exports. W3C trace propagation remains available through `TraceContext`.
+- Remove Core dependency extras, the `apcore.full` profile, and the global
+  default client. Use `apcore_kit.app.create_app` for host assembly.
+- Remove the editable middleware chain, `set_acl`, and the combined approval
+  bridge. Use the `Authorizer` and the three-method `ApprovalHandler`.
+- Move task management and event delivery to `apcore_kit.runtime` and metrics
+  and usage exports to `apcore_kit.ops`. Use `apcore.perception` for
+  bounded in-memory history and alerts.
 
 ## [0.34.1] - 2026-12-02
 

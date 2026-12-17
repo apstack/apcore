@@ -391,7 +391,7 @@ Python `call_async()` is a coroutine distinct from the blocking `call()`. TypeSc
 - `InvalidInputError(code=INVALID_MODULE_ID)`, `ModuleNotFoundError`, `SchemaValidationError` — as for `call()`, raised before the first chunk
 - `ExecutionCancelledError` — propagated if the context's cancel token fires mid-stream
 - Errors raised by the module's `stream()` run the `on_error` chain; a recovery value is yielded as the last chunk (a `RetrySignal` is not honoured mid-stream)
-- Output validation of the accumulated result runs after the last chunk. Chunks already delivered cannot be recalled, so a failure there is logged and published as `apcore.stream.post_validation_failed` instead of being raised (cancellation is still raised). See [Streaming](./streaming.md).
+- Output validation of the accumulated result runs after the last chunk. Use [stream completion](./streaming.md#observe-completion) to check the final validation status after the chunks have been delivered.
 
 ### Returns
 - On success: an async iterator (Python async generator, TypeScript `AsyncGenerator`, Rust `Stream`) yielding output chunks. A module without `stream()` yields its `execute()` output as a single chunk.
@@ -554,7 +554,7 @@ Clients sharing a Registry get the same shutdown operation ID and the same modul
 
 The report status is `pending`, `completed`, or `failed`. A batch has one row per input. If its dispatch deadline leaves entries unstarted, its final status is `failed` with `stop_reason: operation_deadline`. A forced removal records any leases still active at unload and whether they are still settling. The coordinator waits for an active drain hook before unloading.
 
-Use `snapshot()` inside a lifecycle callback to inspect its operation, and await the handle from the host outside that callback. In the default TypeScript entry, the reentry guard covers the synchronous part of a callback. After the callback yields, awaiting its own operation can leave both the callback and the operation waiting indefinitely. In Node, the full assembly or `createNodeLifecyclePlugin()` extends the guard across async callbacks.
+Use `snapshot()` inside a lifecycle callback to inspect its operation, and await the handle from the host outside that callback. In the default TypeScript entry, the reentry guard covers the synchronous part of a callback. After the callback yields, awaiting its own operation can leave both the callback and the operation waiting indefinitely. Kit's Node host assembly supplies lifecycle callbacks that preserve the guard across async callbacks.
 
 === "Python"
 

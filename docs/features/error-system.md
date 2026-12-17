@@ -303,8 +303,7 @@ See [Call Chain Guard](./call-chain-guard.md) and [Call-tree budgets](./context-
 
 | Code | Class | Description |
 |---|---|---|
-| `MIDDLEWARE_CHAIN_ERROR` | `MiddlewareChainError` | Middleware chain failure (carries original exception and middleware list) |
-| `CIRCUIT_BREAKER_OPEN` | `CircuitBreakerOpenError` | `CircuitBreakerMiddleware` rejected the call because the circuit is open (`details`: `module_id`, `caller_id`) |
+| `CIRCUIT_BREAKER_OPEN` | `CircuitBreakerOpenError` | A circuit breaker guard rejected admission because the circuit is open (`details`: `module_id`, `caller_id`) |
 | `STREAMING_INTERFACE_MISMATCH` | `StreamingInterfaceError` | A module declared streaming support but its `stream()` method does not satisfy the [`StreamingModule` interface](./streaming.md). Carries `module_id`, `expected_signature`, `actual_signature`, and `mismatch_reason` (`wrong_arity` / `not_async` / `wrong_return_type` / `missing_marker`). Raised at module-load time |
 | `CONTEXT_BINDING_ERROR` | `ContextBindingError` | An Executor tried to bind to a Context already bound to a different Executor |
 
@@ -333,26 +332,10 @@ See [Async Tasks](./async-tasks.md).
 
 #### Pipeline & Step Configuration Errors
 
-| Code | Class | Description |
-|---|---|---|
-| `PIPELINE_CONFIGURATION_ERROR` | `ConfigurationError` | The `pipeline:` config section names a step or anchor that does not exist, in `remove`, `configure`, or a `steps[].after` / `steps[].before` anchor. Raised at parse time |
-| `PIPELINE_DEPENDENCY_ERROR` | `PipelineDependencyError` | Step `requires` not satisfied by preceding `provides` declarations |
-| `PIPELINE_STEP_ERROR` | `PipelineStepError` | *(Legacy 0.34)* Step-level failure raised by retired `StepMiddleware.on_step_error`; not emitted by the Core 0.35 fixed pipeline |
-| `PIPELINE_ABORT` | `PipelineAbortError` | A step aborted the pipeline |
-| `PIPELINE_STEP_NOT_FOUND` | `PipelineStepNotFoundError` | `configure_step()` called directly on a strategy with an unknown step name |
-| `STEP_NOT_FOUND` | `StepNotFoundError` | Any other direct strategy-API lookup miss: `remove()`, `insert_after()` / `insert_before()` anchor resolution |
-| `STEP_NOT_REMOVABLE` | `StepNotRemovableError` | `remove()` on a step marked non-removable |
-| `STEP_NOT_REPLACEABLE` | `StepNotReplaceableError` | `replace()` on a step marked non-replaceable |
-| `STEP_NAME_DUPLICATE` | `StepNameDuplicateError` | Two steps registered under the same name |
-| `STRATEGY_NOT_FOUND` | `StrategyNotFoundError` | Pipeline strategy preset name (e.g. `standard`, `minimal`) does not exist |
-
-!!! note "Config layer vs strategy API"
-    The same mistake — naming a step that does not exist — produces a **different** code depending on which layer you are in, and the distinction is deliberate:
-
-    - Calling the strategy API directly (`strategy.remove("x")`, `configure_step("x")`, an `insert_after` anchor) raises `STEP_NOT_FOUND` / `PIPELINE_STEP_NOT_FOUND`. The caller is code, and the step name is a program value.
-    - Going through the `pipeline:` config section re-classifies that miss as `PIPELINE_CONFIGURATION_ERROR`. The caller is a YAML file, and `STEP_NOT_FOUND` is too low-level to tell an operator which config key is wrong — the re-classified message names the section (`pipeline.configure:`, `pipeline.steps:`).
-
-    Rust additionally defines `PIPELINE_CONFIG_INVALID` for a malformed config **value** (not a missing step); Python and TypeScript report those as `PIPELINE_CONFIGURATION_ERROR`.
+The fixed Core pipeline has no editable step configuration. Use the
+[typed execution hooks](./middleware-system.md) to extend execution. For
+wire codes from earlier SDKs, see the
+[v0.34.1 error reference](https://github.com/apstack/apcore/blob/v0.34.1/docs/features/error-system.md#pipeline--step-configuration-errors).
 
 #### Governed Execution, Resource & Transaction Errors (0.35)
 
