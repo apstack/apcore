@@ -93,13 +93,13 @@ jobs:
           PY
           )
           url="https://crates.io/api/v1/crates/apcore-macros/$version"
-          if curl -fsS "$url" >/dev/null; then
+          if curl -fsS -A "apstack-release/1.0" -H "Cache-Control: no-cache" "$url" >/dev/null; then
             echo "apcore-macros $version is already published"
             exit 0
           fi
           cargo publish --manifest-path "$source/apcore-macros/Cargo.toml" --locked --no-verify
           for _ in $(seq 1 20); do
-            if curl -fsS "$url" >/dev/null; then
+            if curl -fsS -A "apstack-release/1.0" -H "Cache-Control: no-cache" "$url" >/dev/null; then
               echo "apcore-macros $version is visible on crates.io"
               exit 0
             fi
