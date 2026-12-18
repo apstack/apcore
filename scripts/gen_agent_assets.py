@@ -123,12 +123,13 @@ def load_manifest(root: Path, skill_dir: Path) -> dict:
     references = data.get("references")
     if not isinstance(references, list) or not references:
         raise ValueError(f"{manifest_path}: references must be a non-empty list")
-    seen: set[str] = set()
+    seen_sources: set[str] = set()
+    seen_paths: set[str] = set()
     normalized = []
     for index, item in enumerate(references, 1):
-        if not isinstance(item, dict) or set(item) != {"title", "source"}:
+        if not isinstance(item, dict) or not {"title", "source"} <= set(item) <= {"title", "source", "path"}:
             raise ValueError(
-                f"{manifest_path}: reference #{index} must contain exactly title and source"
+                f"{manifest_path}: reference #{index} must contain title and source, with optional path"
             )
         title, source = item["title"], item["source"]
         if not isinstance(title, str) or not title.strip():
@@ -140,12 +141,24 @@ def load_manifest(root: Path, skill_dir: Path) -> dict:
         normalized_source = posixpath.normpath(source)
         if normalized_source != source or normalized_source.startswith(".."):
             raise ValueError(f"{manifest_path}: invalid source path {source!r}")
-        if source in seen:
+        if source in seen_sources:
             raise ValueError(f"{manifest_path}: duplicate source {source!r}")
-        if source == "docs/index.md":
-            raise ValueError(f"{manifest_path}: docs/index.md collides with references/index.md")
-        seen.add(source)
-        normalized.append({"title": title.strip(), "source": source})
+        seen_sources.add(source)
+        output_path = item.get("path", source[len("docs/") :])
+        if not isinstance(output_path, str) or not output_path.endswith(".md"):
+            raise ValueError(f"{manifest_path}: reference #{index} path must be a .md path")
+        if (
+            "\\" in output_path
+            or output_path.startswith("/")
+            or posixpath.normpath(output_path) != output_path
+            or output_path.startswith("..")
+            or output_path == "index.md"
+        ):
+            raise ValueError(f"{manifest_path}: invalid reference path {output_path!r}")
+        if output_path in seen_paths:
+            raise ValueError(f"{manifest_path}: duplicate reference path {output_path!r}")
+        seen_paths.add(output_path)
+        normalized.append({"title": title.strip(), "source": source, "path": output_path})
     return {"version_from": version_from, "references": normalized}
 
 
@@ -286,11 +299,11 @@ def build_expected(root: Path) -> tuple[dict[str, str], list[dict]]:
                 f"<!-- {product} {version} -->\n\n"
                 f"{body}\n"
             )
-            rel_skill = f"references/{doc_rel}"
+            rel_skill = f"references/{ref['path']}"
             expected[f"skills/{skill_dir.name}/{rel_skill}"] = output
             reference_files.append(rel_skill)
             reference_rows.append(
-                f"| {ref['title']} | [{doc_rel}]({doc_rel}) | {source_url} |"
+                f"| {ref['title']} | [{ref['path']}]({ref['path']}) | {source_url} |"
             )
         index_lines = [
             f"# {product} Agent Skill references",
