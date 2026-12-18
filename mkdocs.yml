@@ -62,6 +62,7 @@ validation:
 
 hooks:
   - scripts/mkdocs_schemas.py
+  - scripts/mkdocs_skills.py
 
 plugins:
   - search
@@ -98,6 +99,7 @@ nav:
       - Core Concepts: concepts.md
       - Architecture: architecture.md
       - Glossary: glossary.md
+  - Agent Skills: skills.md
   - Guides:
       - guides/index.md
       - Foundations:

@@ -115,9 +115,9 @@ Jump directly to task guides, subsystem references, or the normative specificati
 
     ---
 
-    Compact index (`/llms.txt`), full Markdown bundle (`/llms-full.txt`), and canonical Draft 2020-12 JSON Schemas.
+    Compact index (`/llms.txt`), full Markdown bundle (`/llms-full.txt`), canonical Draft 2020-12 JSON Schemas, and an installable [Agent Skill](skills.md).
 
-    [:octicons-arrow-right-24: Read llms.txt](https://apcore.apstack.org/llms.txt)
+    [:octicons-arrow-right-24: Read llms.txt](https://apcore.apstack.org/llms.txt) · [:octicons-arrow-right-24: Install the Agent Skill](skills.md)
 
 </div>
 

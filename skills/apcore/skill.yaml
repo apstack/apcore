@@ -1,0 +1,27 @@
+version_from: python/pyproject.toml
+
+references:
+  - title: Getting Started
+    source: docs/getting-started.md
+  - title: Core Concepts
+    source: docs/concepts.md
+  - title: Architecture
+    source: docs/architecture.md
+  - title: Runtime Profiles
+    source: docs/guides/runtime-profiles.md
+  - title: Creating Modules
+    source: docs/guides/creating-modules.md
+  - title: Schema Definition
+    source: docs/guides/schema-definition.md
+  - title: Core Executor
+    source: docs/features/core-executor.md
+  - title: Execution Pipeline
+    source: docs/features/execution-pipeline.md
+  - title: Governance, Entries & Outcomes
+    source: docs/features/governance-and-entries.md
+  - title: Error System
+    source: docs/features/error-system.md
+  - title: 0.35 Core Contracts
+    source: docs/spec/0.35-core-contracts.md
+  - title: 0.35 Migration Ledger
+    source: docs/spec/0.35-migration-ledger.md

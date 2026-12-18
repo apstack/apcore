@@ -6,11 +6,15 @@ on:
       - main
     paths: &docs-paths
       - 'docs/**'
+      - 'skills/**'
       - 'llms.txt'
       - 'mkdocs.yml'
       - 'schemas/module-schema.schema.json'
       - 'scripts/gen_llms_full.py'
+      - 'scripts/gen_agent_assets.py'
       - 'scripts/mkdocs_schemas.py'
+      - 'scripts/mkdocs_skills.py'
+      - 'scripts/test_gen_agent_assets.py'
       - '.github/workflows/deploy-docs.yml'
   pull_request:
     branches:
@@ -36,6 +40,11 @@ jobs:
           python-version: "3.x"
 
       - run: pip install "mkdocs>=1.6,<2" "mkdocs-material>=9.5,<10" "mkdocs-redirects>=1.2,<2"  # material brings PyYAML, used by gen_llms_full.py
+
+      - name: Verify Agent Skill assets
+        run: |
+          python -m unittest discover -s scripts -p 'test_gen_agent_assets.py'
+          python scripts/gen_agent_assets.py --check
 
       - name: Generate LLM discovery files
         run: |

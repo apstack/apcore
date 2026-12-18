@@ -86,7 +86,7 @@ See [Positioning](./docs/POSITIONING.md) for a detailed comparison with MCP/A2A 
 | [Why apcore?](./docs/POSITIONING.md) — problem, diagram, vs MCP/A2A | [Guides & Cookbooks](./docs/guides/index.md) — modules, schemas, governance, approval flows, existing projects | [Feature Reference](./docs/features/index.md) — one page per runtime subsystem |
 | [Getting Started](./docs/getting-started.md) — 5-minute governed walkthrough | [Runtime Profiles](./docs/guides/runtime-profiles.md) — `apcore` in-memory vs. `apcore-kit` host assembly | [Architecture](./docs/architecture.md) — layers, invariants, and the fixed 11-step PEP |
 | [Core Concepts](./docs/concepts.md) — mental model of the runtime | [Troubleshooting](./docs/guides/troubleshooting.md) — FAQ and error-code fixes | [Protocol Specification](./docs/spec/index.md) — normative spec, 0.35 contracts, conformance |
-| [Glossary](./docs/glossary.md) — key terms on one page | | [llms.txt](./llms.txt) · [CHANGELOG](./CHANGELOG.md) |
+| [Glossary](./docs/glossary.md) — key terms on one page | | [llms.txt](./llms.txt) · [Agent Skill](./skills/apcore/SKILL.md) · [CHANGELOG](./CHANGELOG.md) |
 
 Project documents: [Scope](./SCOPE.md) · [Roadmap](./ROADMAP.md) · [Adopters](./ADOPTERS.md) · [Governance](./GOVERNANCE.md) · [Maintainers](./MAINTAINERS.md) · [Security](./SECURITY.md) · [Code of Conduct](./CODE_OF_CONDUCT.md)
 

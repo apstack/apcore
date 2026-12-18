@@ -58,6 +58,13 @@ Core enforces one unbypassable 11-step Policy Enforcement Point (PEP) sequence a
 - Full Documentation Bundle (LLM ingestion): https://apcore.apstack.org/llms-full.txt
 - APCore Kit Docs: https://apcore-kit.apstack.org/
 
+## Agent Skills
+
+- [APCore Agent Skill](https://apcore.apstack.org/.well-known/agent-skills/apcore/SKILL.md): installable Agent Skills entry point for building with apcore 0.35.
+- [APCore Skill References](https://apcore.apstack.org/.well-known/agent-skills/apcore/references/index.md): generated offline snapshot map of canonical docs.
+- [Agent Skills Discovery Index](https://apcore.apstack.org/.well-known/agent-skills/index.json): well-known discovery index (schema 0.2.0) with archive URL and SHA-256 digest.
+- [APCore Skill Archive](https://apcore.apstack.org/.well-known/agent-skills/apcore.tar.gz): `SKILL.md` and `references/` packaged at the archive root.
+
 ## Boundaries
 
 `apcore` is not an LLM wrapper, agent framework, workflow orchestrator, hosted control plane, OS sandbox, or transport protocol. Schemas make capability contracts machine-readable and validatable; they do not guarantee model understanding or autonomous recovery.
