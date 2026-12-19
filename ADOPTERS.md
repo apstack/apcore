@@ -26,19 +26,9 @@ protocol end-to-end but are **not** independent adoption.
 
 ---
 
-## Organizations using apcore
-
-> This section is intentionally empty until independent adopters opt in. If your team uses
-> apcore in a product, internal tool, or research project, you are the first — and we would
-> love to feature you.
-
-_No independent adopters listed yet. Be the first by opening a PR._
-
----
-
 ## Add yourself
 
-Copy this row into the appropriate table and open a pull request:
+Open a pull request adding your organization or project to this page, using this row format:
 
 ```markdown
 | [Your Org / Project](https://example.com) | <one line: what you build> | <how you use apcore — e.g. "MCP tools with ACL + approval gates"> |
