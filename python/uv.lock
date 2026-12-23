@@ -50,7 +50,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "apdev", extras = ["dev"], specifier = ">=0.2.10" },
+    { name = "apdev", extras = ["dev"], specifier = ">=0.2.11" },
     { name = "mypy", specifier = ">=1.0" },
     { name = "pytest", specifier = ">=7.0" },
     { name = "pytest-asyncio", specifier = ">=0.23" },
@@ -63,11 +63,11 @@ dev = [
 
 [[package]]
 name = "apdev"
-version = "0.2.10"
+version = "0.2.11"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/19/6f/be55097fcea42c55bbc6505537976b9ad9fee0cae7ff158b107d2ac0cfff/apdev-0.2.10.tar.gz", hash = "sha256:15801027cac22d2141eefffc0a2430d3406c0ce16da35484a38241a2e7942a26", size = 41848, upload-time = "2026-12-03T07:26:01.711Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ef/b4/8b020395b436c954c497e7256b575a137f94e64c23761d7c26010276eafb/apdev-0.2.11.tar.gz", hash = "sha256:7d5304351847e6ef58a259d4813ccfd202b04c5c5815d3dc7d954f80ac42e421", size = 41857, upload-time = "2026-12-03T10:31:31.961Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/53/5e/41b04cd2002b0c5d031b6de077f749476ee5851c6c3b06d87decdef33d64/apdev-0.2.10-py3-none-any.whl", hash = "sha256:0dd02b54ef3163fcd0de712b2d2cd69ab677494b200c6e1ce71862dde3fc85bb", size = 30187, upload-time = "2026-12-03T07:26:00.602Z" },
+    { url = "https://files.pythonhosted.org/packages/d2/dc/6e223f1bcd620d913a63809ee483a814fa25f4a5c4fa5a71cfd0c92b1aa1/apdev-0.2.11-py3-none-any.whl", hash = "sha256:2642d996ae6503185f386fbe773eb5f69e4338d6bd9050f88513af3c64210995", size = 30183, upload-time = "2026-12-03T10:31:30.991Z" },
 ]
 
 [package.optional-dependencies]
